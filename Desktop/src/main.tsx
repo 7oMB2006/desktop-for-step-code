@@ -697,6 +697,7 @@ function App() {
   const transcript = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const followedLayout = useRef<{ viewport: HTMLDivElement; top: number; height: number } | undefined>(undefined);
   const scrollIntent = useRef<ScrollIntent | undefined>(undefined);
   const touchY = useRef<number | undefined>(undefined);
   const followLayoutFrame = useRef(0);
@@ -705,6 +706,7 @@ function App() {
     followLayoutFrame.current = 0;
     releaseConversationLayout(scroll.current);
     readingRestore.current = undefined;
+    followedLayout.current = undefined;
     scrollIntent.current = intent;
     const viewport = scroll.current;
     if (intent === 'backward') {
@@ -721,6 +723,7 @@ function App() {
     const viewport = scroll.current;
     releaseConversationLayout(viewport);
     readingRestore.current = undefined;
+    followedLayout.current = undefined;
     scrollIntent.current = viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1 ? 'tail' : undefined;
     follow.current = true;
     setAwayFromBottom(false);
@@ -769,8 +772,10 @@ function App() {
     if (viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1) {
       follow.current = followAfterScroll(follow.current, 0, scrollIntent.current);
     }
-    if (follow.current && viewport) followConversationTail(viewport);
-    else if (viewport) setAwayFromBottom(viewport.scrollHeight > viewport.clientHeight);
+    if (follow.current && viewport) {
+      followConversationTail(viewport);
+      followedLayout.current = { viewport, top: viewport.scrollTop, height: viewport.scrollHeight };
+    } else if (viewport) setAwayFromBottom(viewport.scrollHeight > viewport.clientHeight);
   }, []);
   // A history mount can notify once per disclosure. Restore the viewport once
   // before paint instead of interleaving full-document reads with each child.
@@ -1045,6 +1050,7 @@ function App() {
       if (value.state?.sessionId) errorsBySession.current.delete(value.state.sessionId);
       stoppingRef.current = false; setStopping(false);
       follow.current = saved?.follow ?? true;
+      followedLayout.current = undefined;
       scrollIntent.current = follow.current ? undefined : 'backward';
       touchY.current = undefined;
       setAwayFromBottom(!follow.current);
@@ -2737,8 +2743,11 @@ function App() {
           aria-busy={Boolean(navigationTarget && !navigationTarget.failed)}
           onPointerDown={() => { readingRestore.current = undefined; }}
           onScroll={() => {
-            if (!scroll.current) return;
-            const distance = scroll.current.scrollHeight - scroll.current.scrollTop - scroll.current.clientHeight;
+            const viewport = scroll.current;
+            if (!viewport) return;
+            const { scrollTop: top, scrollHeight: height, clientHeight } = viewport;
+            const distance = height - top - clientHeight;
+            const previousTail = followedLayout.current;
             const pending = navigationPending.current;
             if (pending) {
               follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
@@ -2746,11 +2755,18 @@ function App() {
               return;
             }
             if (readingRestore.current?.expectedTop !== undefined &&
-              Math.abs(scroll.current.scrollTop - readingRestore.current.expectedTop) > 2) readingRestore.current = undefined;
+              Math.abs(top - readingRestore.current.expectedTop) > 2) readingRestore.current = undefined;
             if (!readingRestore.current) {
+              // Native anchoring can scroll forward when media grows, before ResizeObserver follows the new tail.
+              if (follow.current && scrollIntent.current !== 'backward' && previousTail?.viewport === viewport
+                && height > previousTail.height && top >= previousTail.top && distance > 1) {
+                scheduleFollowLayout();
+                return;
+              }
               follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
+              if (!follow.current) followedLayout.current = undefined;
               if (scrollIntent.current === 'tail' && distance <= 1) scrollIntent.current = undefined;
-              setAwayFromBottom(!follow.current && scroll.current.scrollHeight > scroll.current.clientHeight);
+              setAwayFromBottom(!follow.current && height > clientHeight);
             }
           }}>
           {navigationTarget ? navigationTarget.reading ? <div className="messages session-reading-preview" ref={transcript}>

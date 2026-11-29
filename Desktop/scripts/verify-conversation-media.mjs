@@ -24,7 +24,8 @@ try {
   page.on('request', request => { if (request.url().includes('media-fixture.test')) remote.push(request.url()); });
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1200, 860);
+    // A short transcript viewport exercises actual scrolling as the image loads.
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1200, 540);
   });
   const snapshot = await prepareSessionFixture(page);
   const runtimeId = snapshot.runtimeId, sessionId = snapshot.state.sessionId;
@@ -207,11 +208,26 @@ try {
   }
   await page.waitForFunction(atConversationBottom);
 
+  const scrollState = () => page.locator('.conversation').evaluate(scroll => ({
+    viewport: [innerWidth, innerHeight], top: scroll.scrollTop, height: scroll.scrollHeight, visible: scroll.clientHeight,
+    overflowY: getComputedStyle(scroll).overflowY, scrollBehavior: getComputedStyle(scroll).scrollBehavior,
+    contentHeight: scroll.querySelector('.messages')?.getBoundingClientRect().height,
+    selectionCollapsed: window.getSelection()?.isCollapsed, jumpToBottom: Boolean(document.querySelector('.jump-to-bottom')),
+  }));
+  const beforePicture = await scrollState();
   await delta(`The bitmap below is a native screenshot, not an attachment card.\n\n![${chartAlt}](${picturePath})\n\n`);
   const picture = page.getByRole('button', { name: `Preview ${chartAlt}` });
   await picture.waitFor();
   await page.waitForFunction(alt => [...document.images].some(image => image.alt === alt && image.complete && image.naturalWidth === 600), chartAlt);
-  await page.waitForFunction(atConversationBottom);
+  try {
+    await page.waitForFunction(atConversationBottom);
+  } catch (error) {
+    console.error('Conversation media: scroll before/after bitmap', beforePicture, await scrollState());
+    throw error;
+  }
+  const afterPicture = await scrollState();
+  assert.ok(afterPicture.height - afterPicture.visible > 100 && afterPicture.height - beforePicture.height > 180,
+    'the decoded image increases the scrollable height in the short viewport');
   await page.screenshot({ path: 'test-results/conversation-media-light.png' });
   await picture.focus(); await page.keyboard.press('Enter');
   const picturePreview = page.getByRole('dialog', { name: `Preview ${chartAlt}` });

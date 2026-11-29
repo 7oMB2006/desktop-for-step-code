@@ -19,14 +19,17 @@ const chartAlt = 'Workspace screenshot';
 const picturePath = './preview.png';
 try {
   const page = await app.firstWindow();
+  // Native windows can be clamped to the hosted display; layout assertions use CSS viewport sizes.
+  const resizeViewport = (width, height) => page.setViewportSize({ width, height });
   const errors = [], remote = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => { if (request.url().includes('media-fixture.test')) remote.push(request.url()); });
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    // A short transcript viewport exercises actual scrolling as the image loads.
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1200, 540);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
   });
+  // A short transcript viewport exercises actual scrolling as the image loads.
+  await resizeViewport(1200, 540);
   const snapshot = await prepareSessionFixture(page);
   const runtimeId = snapshot.runtimeId, sessionId = snapshot.state.sessionId;
   assert.ok(runtimeId && sessionId);
@@ -259,7 +262,7 @@ try {
   await page.waitForFunction(() => document.documentElement.dataset.palette === 'dark');
   await page.waitForFunction(light => document.querySelector('.message-mermaid-image')?.getAttribute('src') !== light, light);
   await waitForDiagram();
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(650, 760));
+  await resizeViewport(650, 760);
   await diagram.evaluate(image => image.scrollIntoView({ block: 'center' }));
   await page.screenshot({ path: 'test-results/conversation-media-dark-narrow.png' });
   assert.ok(await diagram.evaluate(image => {
@@ -393,7 +396,7 @@ try {
   await page.keyboard.press('ArrowLeft');
   assert.ok((await dimensions()).x > wideEnd.x, 'ArrowLeft moves back toward the start');
   await page.keyboard.press('ArrowRight');
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(740, 760));
+  await resizeViewport(740, 760);
   await page.waitForFunction(() => {
     const stage = document.querySelector('.attachment-preview-image');
     return innerWidth === 740
@@ -407,7 +410,7 @@ try {
   assert.ok(near(fitAgain.shown, fitAgain.stage) && near(fitAgain.x, fitAgain.stageX), 'fit restores the whole diagram');
   await page.mouse.move(stage.x + stage.width / 2, stage.y + stage.height / 4);
   await page.screenshot({ path: 'test-results/conversation-media-diagram-viewer.png' });
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(820, 760));
+  await resizeViewport(820, 760);
   await page.waitForFunction(previous => {
     const stage = document.querySelector('.attachment-preview-image');
     const width = stage.clientWidth;
@@ -415,7 +418,7 @@ try {
   }, fitAgain.stage);
   await actualSize.click();
   assertWideStart(await dimensions());
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(740, 760));
+  await resizeViewport(740, 760);
   await page.waitForFunction(() => {
     const stage = document.querySelector('.attachment-preview-image');
     return innerWidth === 740
@@ -470,7 +473,7 @@ try {
   assert.equal(await app.evaluate(() => globalThis.mediaCopied), invalidSource);
   await syntaxStatus.scrollIntoViewIfNeeded();
   await page.screenshot({ path: 'test-results/conversation-media-diagnostics.png' });
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(650, 760));
+  await resizeViewport(650, 760);
   await page.evaluate(() => window.desktop.preferences({ theme: 'dark' }));
   await page.waitForFunction(() => innerWidth === 650 && document.documentElement.dataset.palette === 'dark');
   await syntaxStatus.scrollIntoViewIfNeeded();
@@ -479,7 +482,7 @@ try {
     return text.getBoundingClientRect().right < action.getBoundingClientRect().left && text.scrollWidth <= text.clientWidth + 1;
   }), true, 'the syntax hint wraps without covering the quote button');
   await page.screenshot({ path: 'test-results/conversation-media-diagnostics-dark-narrow.png' });
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(820, 760));
+  await resizeViewport(820, 760);
   await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
   await page.waitForFunction(() => innerWidth === 820 && document.documentElement.dataset.palette === 'light');
   console.log('Conversation media: focus loop, bounded cursor zoom and drag, keyboard pan to the last participant, fit and export passed');
@@ -575,7 +578,7 @@ try {
   assert.equal(await badBlock.getAttribute('data-mermaid-state'), 'fallback');
   console.log('Conversation media: diagram quotes, focus, deduplication, reload, reveal, and explicit prompt payload passed');
 
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1840, 900));
+  await resizeViewport(1840, 900);
   await page.waitForFunction(() => innerWidth === 1840 && innerHeight === 900);
   const summaryTool = page.locator('.right-tool-rail [aria-controls="summary-board"]');
   const settleInspector = () => page.locator('.summary-track').evaluate(async track => {
@@ -624,7 +627,7 @@ try {
     Retry --> Send
     Record --> Publish[Publish result]
     Publish --> Finish[Return to idle]`;
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1200, 900));
+  await resizeViewport(1200, 900);
   await page.waitForFunction(() => innerWidth === 1200 && innerHeight === 900);
   await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
   await page.waitForFunction(() => document.documentElement.dataset.palette === 'light');
@@ -845,7 +848,7 @@ try {
   assertAccent(jadeFlow, true);
   assert.notEqual(jadeFlow.accent, darkFlow.accent, 'a different dark theme keeps dark neutrals and gets its own accent');
   await page.screenshot({ path: 'test-results/conversation-media-portrait-centered-jade.png' });
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(650, 760));
+  await resizeViewport(650, 760);
   await page.waitForFunction(() => innerWidth === 650 && innerHeight === 760);
   await portraitBlock.evaluate(block => block.scrollIntoView({ block: 'start' }));
   await page.screenshot({ path: 'test-results/conversation-media-portrait-centered-narrow.png' });
@@ -905,7 +908,7 @@ try {
   const workspaceShotName = '\u684c\u9762 \u6837\u5f20.png';
   const workspaceShotAlt = '\u5de5\u4f5c\u533a\u622a\u56fe';
   await writeFile(join(workspace, workspaceShotName), workspaceShot);
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1200, 900));
+  await resizeViewport(1200, 900);
   await page.waitForFunction(() => innerWidth === 1200 && innerHeight === 900);
   await page.evaluate(() => window.desktop.preferences({ language: 'zh', theme: 'light' }));
   await page.waitForFunction(() => document.documentElement.lang === 'zh-CN' && document.documentElement.dataset.palette === 'light');
@@ -926,7 +929,7 @@ try {
   assert.ok(isCenteredPortrait(usageInlineDesktop) && usageInlineDesktop.scale >= .7 && usageInlineDesktop.height <= 1261,
     `the Chinese flow is readable inline and stays centered: ${JSON.stringify(usageInlineDesktop)}`);
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(650, 760));
+  await resizeViewport(650, 760);
   await page.waitForFunction(() => innerWidth === 650 && innerHeight === 760
     && document.querySelector('.app.sidebar-compact.sidebar-hidden .sidebar')?.getBoundingClientRect().right <= 1);
   const usageInlineNarrow = await captureInlineFlow('narrow');

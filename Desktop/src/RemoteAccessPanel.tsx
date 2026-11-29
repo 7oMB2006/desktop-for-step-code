@@ -8,12 +8,14 @@ import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import './remote-access.css';
 
 const feishuIcon = new URL('./assets/feishu.svg', import.meta.url).href;
-export function RemoteAccessPanel({ bridge, language, onBack }: { bridge: DesktopBridge; language: string; onBack: () => void }) {
+export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: {
+  bridge: DesktopBridge; language: string; onBack: () => void; focusSessionId?: string;
+}) {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const [state, setState] = useState<RemoteSnapshot>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [page, setPage] = useState<'channels' | 'connections' | 'runtime'>('channels');
+  const [page, setPage] = useState<'channels' | 'connections' | 'runtime'>(focusSessionId ? 'connections' : 'channels');
   const [channel, setChannel] = useState<'feishu' | 'web' | 'external'>();
   const [step, setStep] = useState(0);
   const [target, setTarget] = useState('');
@@ -75,13 +77,15 @@ export function RemoteAccessPanel({ bridge, language, onBack }: { bridge: Deskto
   const projects = [...new Set(state?.projects?.map(project => project.workspace) ?? state?.sessions.map(session => session.workspace) ?? [])];
   const scope = [...new Set([...(selected ? [selected.workspace] : []), ...workspaces])].filter(workspace => projects.includes(workspace));
   const sessions = state?.sessions.filter(session => !authorized || authorized.workspaces.includes(session.workspace)) ?? [];
+  const recoverSession = sessions.find(session => session.sessionId === focusSessionId
+    && !state?.sharing?.some(item => item.sessionId === focusSessionId));
   const resetPage = (value: typeof page) => { setConfirmation(undefined); setChannel(undefined); setPage(value); setError(''); };
   const feishu = (size: number) => <img className="remote-feishu-icon" src={feishuIcon} width={size} height={size} alt="" aria-hidden="true"/>;
   const ask = (value: 'disconnect' | 'unbind', trigger: HTMLButtonElement) => { confirmTrigger.current = trigger; setConfirmation(value); };
   const closeConfirmation = () => { setConfirmation(undefined); confirmTrigger.current?.focus(); };
   const disconnectButton = <button className="remote-text-action" onClick={event => ask('disconnect', event.currentTarget)}><Unlink size={14}/>{t('断开连接', 'Disconnect')}</button>;
   return <section className="remote-access-view remote-live" aria-label={t('远程访问', 'Remote access')}>
-    <header><button onClick={onBack}><ArrowLeft size={15}/>{t('返回会话', 'Back to conversation')}</button><span>{t('远程访问', 'Remote access')}</span></header>
+    <header><button onClick={onBack}><ArrowLeft size={15}/>{focusSessionId ? t('返回插件', 'Back to plugin') : t('返回会话', 'Back to conversation')}</button><span>{t('远程访问', 'Remote access')}</span></header>
     <div className="remote-scroll"><div className="remote-page">
       <header className="remote-header"><div className="remote-page-title"><Smartphone size={23}/><h1>{t('远程访问', 'Remote access')}</h1><span className="remote-tag">Beta</span></div>
         <span className={`remote-status ${connected ? 'is-online' : ''}`}><i/>{status}</span></header>
@@ -198,9 +202,13 @@ export function RemoteAccessPanel({ bridge, language, onBack }: { bridge: Deskto
             <span className="remote-status">{status}</span><button onClick={event => ask('unbind', event.currentTarget)}><Unlink size={14}/>{t('解除绑定', 'Unbind')}</button></div>
             : <div className="remote-empty"><ShieldCheck size={30}/><h3>{t('暂无已授权连接', 'No authorized connections')}</h3><button onClick={() => resetPage('channels')}>{t('查看接入渠道', 'View channels')}<ArrowUpRight size={14}/></button></div>}
           {authorized && <section className="remote-forwarding"><div className="remote-section-heading"><h3>{t('正在回传的会话', 'Forwarding sessions')}</h3><span>{state?.sharing?.length ?? 0}</span></div>
+            {recoverSession && <div className="remote-authorized-row"><Link2 size={16}/>
+              <div className="remote-authorized-info"><strong>{recoverSession.name}</strong><small>{recoverSession.workspace}</small></div>
+              <button disabled={busy || !connected} onClick={() => void act({ type: 'select', sessionId: recoverSession.sessionId })}>
+                <ArrowRight size={14}/>{t('恢复回传', 'Resume forwarding')}</button></div>}
             {(state?.sharing ?? []).map(item => <div className="remote-authorized-row" key={item.sessionId}><Link2 size={16}/>
               <div className="remote-authorized-info"><strong>{item.name}</strong><small>{item.workspace}</small></div>
-              <button disabled={busy || !connected} onClick={() => void act({ type: 'detach', sessionId: item.sessionId })}><Unlink size={14}/>{t('退出回传', 'Stop forwarding')}</button></div>)}
+              <button disabled={busy || (!connected && state?.status !== 'degraded')} onClick={() => void act({ type: 'detach', sessionId: item.sessionId })}><Unlink size={14}/>{t('退出回传', 'Stop forwarding')}</button></div>)}
             {!state?.sharing?.length && <p className="remote-inline-note">{t('没有会话正在回传，本机任务不受影响。', 'No sessions are forwarding. Local work is unchanged.')}</p>}
           </section>}
         </section>}

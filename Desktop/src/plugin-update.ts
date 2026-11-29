@@ -3,9 +3,17 @@ export interface PluginUpdateCompatibility {
   status: 'compatible' | 'needs-input' | 'unsupported';
   changes: { code: string; field?: string }[];
 }
+export const pluginUpdateSessionReasons = [
+  'cleanup-unconfirmed', 'ownership-unknown', 'plugin-starting', 'remote-attached', 'external',
+  'shared-runtime-busy', 'target-runtime-busy', 'runtime-state-unknown', 'history-unavailable', 'release-unsupported',
+  'pending-approval', 'queued-input', 'remote-input-pending', 'remote-task-active', 'remote-unavailable',
+] as const;
+export type PluginUpdateSessionReason = typeof pluginUpdateSessionReasons[number];
 export interface PluginUpdateSession {
   runtimeId: string; sessionId?: string; name: string;
   status: 'idle' | 'busy' | 'unknown';
+  reason?: PluginUpdateSessionReason;
+  remotePause?: true;
 }
 export interface PluginUpdatePreflight extends PluginUpdateCompatibility {
   token: string; pluginId: string; version: string;
@@ -17,7 +25,8 @@ export interface PluginUpdateOperation {
   id: string; pluginId: string; version: string;
   phase: 'releasing' | 'applying' | 'restoring' | 'done' | 'attention';
   installation: 'unchanged' | 'committed' | 'unknown';
-  sessions: (PluginUpdateSession & { restoration: 'pending' | 'restored' | 'failed' | 'unknown' | 'untouched' })[];
+  sessions: (PluginUpdateSession & { restoration: 'pending' | 'restored' | 'failed' | 'unknown' | 'untouched';
+    remote?: 'paused' | 'restored' | 'not-restored' })[];
   warnings: string[];
   error?: string;
 }

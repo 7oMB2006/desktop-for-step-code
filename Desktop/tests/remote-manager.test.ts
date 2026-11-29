@@ -53,7 +53,10 @@ function fixture(store?: RemotePersistence) {
       if (!worker) throw new Error('Wrong identity');
       return worker;
     },
-    submit: async (worker, message, accepted) => { inputs.push([worker.id, message]); accepted(`queue-${inputs.length}`); },
+    submit: async (worker, message, accepted, _images, valid) => {
+      if (!valid()) throw new Error('Remote input expired');
+      inputs.push([worker.id, message]); accepted(`queue-${inputs.length}`);
+    },
     stop: async worker => { stops.push(worker.id); },
     respond: (worker, answer) => {
       if (!worker.pendingUI.delete(String(answer.id))) throw new Error('Expired');
@@ -105,6 +108,132 @@ test('saved Feishu recovery is distinguished from a later explicit session prepa
   await f.manager.resume(); f.receive('connected'); await tick(); await tick();
   await f.manager.action({ type: 'select', sessionId: 'session-b' });
   assert.deepEqual(prepared, [{ id: 'session-a', recovering: true }, { id: 'session-b', recovering: false }]);
+});
+
+test('maintenance persists an empty selection, rejects paused input and attaches the replacement RPC', async t => {
+  const p = persistence(), f = fixture(p.store);
+  t.after(() => f.manager.shutdown()); await f.connect();
+  const bindingId = await f.bind(0, f.workers.map(worker => worker.cwd));
+  const worker = f.workers[0], originalRpc = worker.rpc;
+  const lease = f.manager.pauseForMaintenance(worker);
+  await lease.ready;
+  assert.equal(p.read()?.access?.sessionId, undefined);
+  assert.deepEqual(p.read()?.access?.workspaces, f.workers.map(worker => worker.cwd));
+  assert.equal(worker.remoteAttached, false);
+  f.receive('input', { bindingId, id: 'paused', text: 'Not queued' });
+  await assert.rejects(f.manager.action({ type: 'select', sessionId: 'session-a' }));
+  worker.rpc = { ...originalRpc };
+  assert.equal(await lease.finish(worker), true);
+  f.receive('input', { bindingId, id: 'after', text: 'New runtime only' });
+  await tick(); await tick();
+  assert.deepEqual(f.inputs, [['a', 'New runtime only']]);
+  assert.equal(worker.remoteAttached, true);
+  assert.equal(p.read()?.access?.sessionId, 'session-a');
+  assert.ok(f.channels[0].calls.some(call => call.type === 'card' && /not accepted; resend/.test(call.args.text)));
+  assert.deepEqual(f.channels[0].calls.filter(call => call.type === 'unbind'), []);
+});
+
+test('maintenance does not steal a different selection or send old input there', async t => {
+  const f = fixture();
+  t.after(() => f.manager.shutdown()); await f.connect();
+  const bindingId = await f.bind(0, f.workers.map(worker => worker.cwd));
+  const lease = f.manager.pauseForMaintenance(f.workers[0]);
+  await lease.ready;
+  f.receive('input', { bindingId, id: 'old-route', text: 'Do not send to B' });
+  await f.manager.action({ type: 'select', sessionId: 'session-b' });
+  f.workers[0].rpc = { ...f.workers[0].rpc };
+  assert.equal(await lease.finish(f.workers[0]), true);
+  assert.equal(f.manager.snapshot().binding?.sessionId, 'session-b');
+  f.receive('input', { bindingId, id: 'new-route', text: 'Send to B' });
+  await tick(); await tick();
+  assert.deepEqual(f.inputs, [['b', 'Send to B']]);
+});
+
+test('maintenance cannot overlap pending work or resurrect a revoked binding', async t => {
+  const p = persistence(), f = fixture(p.store);
+  t.after(() => f.manager.shutdown()); await f.connect(); const bindingId = await f.bind();
+  const worker = f.workers[0], hold = deferred(), submit = f.host.submit;
+  f.host.submit = async (...args) => { await hold.promise; await submit(...args); };
+  f.receive('input', { bindingId, id: 'pending', text: 'Already being handled' });
+  await tick();
+  assert.equal(f.manager.maintenanceBlocker(worker), 'remote-input-pending');
+  assert.throws(() => f.manager.pauseForMaintenance(worker), /remote-maintenance-unavailable/);
+  await f.manager.action({ type: 'unbind' }); hold.resolve(); await tick();
+  assert.deepEqual(f.inputs, []);
+  await f.bind();
+  const lease = f.manager.pauseForMaintenance(worker);
+  await lease.ready;
+  await f.manager.action({ type: 'unbind' });
+  assert.equal(await lease.finish(worker), false);
+  assert.equal(worker.remoteAttached, false);
+  assert.equal(p.read()?.access, undefined);
+});
+
+for (const failure of ['helper', 'storage']) {
+  test(`maintenance fails closed after a ${failure} pause failure`, async t => {
+    const p = persistence(), f = fixture(p.store);
+    t.after(() => f.manager.shutdown());
+    await f.connect(); await f.bind();
+    const hold = deferred(), worker = f.workers[0];
+    if (failure === 'helper') {
+      f.operation(async (type, args) => {
+        if (type === 'sessionScope' && !args.active) await hold.promise;
+      });
+    } else {
+      const save = p.store.save;
+      p.store.save = async value => {
+        if (!value?.access?.sessionId && value?.access) await hold.promise;
+        await save(value);
+      };
+    }
+    const lease = f.manager.pauseForMaintenance(worker);
+    const outcome = assert.rejects(lease.ready, /remote-maintenance-unavailable/);
+    const finished = lease.finish(worker);
+    hold.reject(new Error('Fixture pause failure'));
+    await outcome;
+    assert.equal(await finished, false);
+    assert.equal(worker.remoteAttached, false);
+    assert.equal(f.manager.snapshot().binding, undefined);
+    assert.ok(f.manager.snapshot().authorized);
+    assert.deepEqual(f.channels[0].calls.filter(call => call.type === 'sessionScope').map(call => call.args.active),
+      [true, true, false]);
+  });
+}
+
+test('detaching during helper activation cancels restoration before a new selection can overtake cleanup', async t => {
+  const f = fixture();
+  t.after(() => f.manager.shutdown()); await f.connect(); await f.bind();
+  const worker = f.workers[0], activate = deferred(), deactivate = deferred(), cleaning = deferred();
+  const lease = f.manager.pauseForMaintenance(worker);
+  await lease.ready;
+  f.operation(async (type, args) => {
+    if (type !== 'sessionScope') return;
+    if (args.active) await activate.promise;
+    else { cleaning.resolve(); await deactivate.promise; }
+  });
+  const restoring = lease.finish(worker);
+  await tick();
+  await f.manager.action({ type: 'detach', sessionId: 'session-a' });
+  activate.resolve();
+  await cleaning.promise;
+  await assert.rejects(f.manager.action({ type: 'select', sessionId: 'session-a' }));
+  deactivate.resolve();
+  assert.equal(await restoring, false);
+  assert.equal(worker.remoteAttached, false);
+  await f.manager.action({ type: 'select', sessionId: 'session-a' });
+  assert.equal(worker.remoteAttached, true);
+});
+
+test('degraded Feishu allows explicit per-session detach without revoking its authorization', async t => {
+  const p = persistence(), f = fixture(p.store);
+  t.after(() => f.manager.shutdown()); await f.connect(); await f.bind();
+  f.receive('health', { status: 'degraded' });
+  assert.equal(f.manager.maintenanceBlocker(f.workers[0]), 'remote-unavailable');
+  await f.manager.action({ type: 'detach', sessionId: 'session-a' });
+  assert.equal(f.workers[0].remoteAttached, false);
+  assert.deepEqual(p.read()?.access?.workspaces, ['workspace-a']);
+  assert.equal(p.read()?.access?.sessionId, undefined);
+  assert.ok(!f.channels[0].calls.some(call => call.type === 'unbind'));
 });
 
 function approval(worker: SessionRuntime, id = 'approval'): UIRequest {
@@ -1217,7 +1346,7 @@ test('accepted messages retain their ordered target across a blocked submission 
   const f = fixture(); t.after(() => f.manager.disconnect()); await f.connect();
   const bindingId = await f.bind(0, f.workers.map(worker => worker.cwd));
   const hold = deferred(), submit = f.host.submit;
-  f.host.submit = async (worker, text, accepted) => { await submit(worker, text, accepted); if (text === 'first') await hold.promise; };
+  f.host.submit = async (...args) => { await submit(...args); if (args[1] === 'first') await hold.promise; };
   f.receive('input', { bindingId, id: 'one', text: 'first' });
   f.receive('input', { bindingId, id: 'two', text: 'before switching' });
   const switching = f.manager.action({ type: 'select', sessionId: 'session-b' });
@@ -1350,7 +1479,7 @@ test('queued slash stop never interrupts a newer run in the same session', async
   const f = fixture(); t.after(() => f.manager.disconnect()); await f.connect(); const bindingId = await f.bind();
   f.manager.runtimeEvent(f.workers[0], { type: 'agent_start' });
   const hold = deferred(), submit = f.host.submit;
-  f.host.submit = async (worker, text, accepted) => { await submit(worker, text, accepted); await hold.promise; };
+  f.host.submit = async (...args) => { await submit(...args); await hold.promise; };
   f.receive('input', { bindingId, id: 'hold', text: 'queued input' }); await tick();
   f.receive('input', { bindingId, id: 'stop', text: '/stop' }); await tick();
   f.manager.runtimeEvent(f.workers[0], { type: 'desktop_task_completed' });

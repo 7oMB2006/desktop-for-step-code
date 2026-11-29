@@ -109,11 +109,15 @@ function submissionFixture(kind: 'remote' | 'external') {
   `));
   const submit = create(runtimes, pendingMessages, sessionNavigation,
     { retains: () => state.externalOwned }) as (
-      worker: object, message: string, accepted: (id: string) => void, extra: unknown,
+      worker: object, message: string, accepted: (id: string) => void, extra: unknown, valid?: () => boolean,
     ) => Promise<void>;
   return { worker, state, runtimes, sessionNavigation,
-    submit: (images?: unknown[]) => submit(worker, 'fixture message', id => state.accepted.push(id),
-      kind === 'remote' ? images : () => state.valid) };
+    submit: (images?: unknown[]) => {
+      const accepted = (id: string) => { state.accepted.push(id); };
+      const valid = () => state.valid;
+      return kind === 'remote' ? submit(worker, 'fixture message', accepted, images, valid)
+        : submit(worker, 'fixture message', accepted, valid);
+    } };
 }
 function unaccepted(f: ReturnType<typeof submissionFixture>) {
   assert.deepEqual(f.state.enqueued, []);

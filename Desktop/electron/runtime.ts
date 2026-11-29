@@ -217,6 +217,16 @@ export class RpcProcess {
       || child.exitCode !== null || child.signalCode !== null) throw new Error('capability:release-unconfirmed');
     await this.stopProcess(false, 5000, true);
   }
+  async hasNoJobPayload() {
+    const { child, job, runtimePid } = this;
+    if (!child || !job || !runtimePid || this.disconnected || this.stopping) return false;
+    try {
+      await exec(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', job.script, '-CheckNoPayload', job.name, '-RootPid', String(runtimePid)],
+      { windowsHide: true, timeout: 4500, maxBuffer: 4096 });
+      return this.child === child && this.job === job && this.runtimePid === runtimePid && !this.disconnected && !this.stopping;
+    } catch { return false; }
+  }
   private async verifyJob(job: { name: string; script: string }) {
     await new Promise<void>((resolve, reject) => {
       execFile(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',

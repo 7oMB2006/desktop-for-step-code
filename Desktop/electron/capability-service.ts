@@ -23,22 +23,6 @@ import { parsePluginConfirmations, validPluginConfirmationBinding } from './plug
 const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file']);
 const skillId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
 
-export async function assertPluginUnused(id: string, workers: Iterable<{
-  rpc: { request(type: string): Promise<unknown> };
-}>) {
-  try {
-    for (const worker of workers) {
-      const summary = await worker.rpc.request('get_desktop_summary') as { mcp?: { name: string; status: string }[] };
-      if (!Array.isArray(summary?.mcp) || summary.mcp.some(server =>
-        server.name.startsWith(`${id}__`) && server.status !== 'disabled'))
-        throw new Error('capability:resource-in-use');
-    }
-  } catch {
-    // A missing observation cannot establish that Windows has released a directory.
-    throw new Error('capability:resource-in-use');
-  }
-}
-
 export class CapabilityService {
   private workers = new Set<RpcProcess>();
   private library: PluginLibrary;
@@ -64,7 +48,7 @@ export class CapabilityService {
     selectHostAccount?(ticket: unknown): PluginHostAccountBinding | undefined;
     hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding): Promise<PluginHostRuntime>;
     createWorker?(): RpcProcess;
-    guardRecovery?: (id: string) => Promise<void | (() => void)>;
+    guardRecovery?: (id: string, recover: () => Promise<void>) => Promise<void>;
   }) {
     this.library = new PluginLibrary(options.root, options.validateImage);
     this.repositories = new PluginRepositoryInfo(options.root, { fetch: options.fetchRepository });
@@ -154,14 +138,15 @@ export class CapabilityService {
     const pending = await inspectPluginUpdate(this.options.root);
     if (!pending) return;
     if (!this.options.guardRecovery) throw new Error('capability:update-recovery-required');
-    const release = await this.options.guardRecovery(pending.id);
-    this.desktopRevision++;
-    try {
-      this.options.beforePluginMutation?.();
-      await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
-    }
-    catch (error) { this.runtimeQuarantined = true; throw error; }
-    finally { this.desktopRevision++; release?.(); }
+    await this.options.guardRecovery(pending.id, async () => {
+      this.desktopRevision++;
+      try {
+        this.options.beforePluginMutation?.();
+        await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
+      }
+      catch (error) { this.runtimeQuarantined = true; throw error; }
+      finally { this.desktopRevision++; }
+    });
   }); }
   catalog(): Promise<CapabilityCatalog> { return this.enqueue(() => this.readCatalog()); }
   skillDetail(id: unknown): Promise<CapabilitySkillDetail> {

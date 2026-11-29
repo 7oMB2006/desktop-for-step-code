@@ -13,7 +13,7 @@ import { freemem, homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory } from './session-import';
-import { SessionRuntimes, firstUserText, type SessionRuntime } from './session-runtimes';
+import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -71,7 +71,8 @@ import { AuthVault } from './auth-vault';
 import { RemoteStore } from './remote-store';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
-import { CapabilityService, assertPluginUnused } from './capability-service';
+import { CapabilityService } from './capability-service';
+import { assertPluginUnused } from './plugin-ownership';
 import { CapabilityGate } from './capability-gate';
 import { PluginUpdateCoordinator } from './plugin-update-coordinator';
 import { PluginReloadCoordinator } from './plugin-reload-coordinator';
@@ -407,17 +408,19 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
   hostAccountChoice: () => pluginHostProvider.choice(),
   selectHostAccount: ticket => pluginHostProvider.select(ticket),
   hostStatus: (descriptor, binding) => pluginHosts.status(descriptor, binding),
-  guardRecovery: async id => {
+  guardRecovery: (id, recover) => capabilityGate.run(async () => {
+    if (quitting || quitPending || updateInstalling) throw new Error('capability:busy');
+    if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
     const alreadyMutating = settingsMutation;
     settingsMutation = true;
     try {
       if ([...runtimes.workers.values()].some(externallyOwned)) throw new Error('Stop external tasks before reloading plugins');
-      await runtimes.assertAllIdle({ stopHost: false, resources: true, allowRemote: true });
-      await assertPluginUnused(id, runtimes.workers.values());
-      await runtimes.assertAllIdle({ stopHost: false, resources: true, allowRemote: true });
-      return () => { settingsMutation = alreadyMutating || !capabilityService.runtimeAvailable; };
-    } catch (error) { settingsMutation = alreadyMutating || !capabilityService.runtimeAvailable; throw error; }
-  },
+      await runtimes.assertUpdateIdle([]);
+      await assertPluginUnused(id, runtimes);
+      await runtimes.assertUpdateIdle([]);
+      await recover();
+    } finally { settingsMutation = alreadyMutating || !capabilityService.runtimeAvailable; }
+  }),
   fetchRepository: (url, options) => net.fetch(url instanceof URL ? url.href : url, { ...options, credentials: 'omit' }),
   environment: () => isolatedEnvironment(dataRoot), validateImage: (bytes, maxDimension = 4096) => {
     const image = nativeImage.createFromBuffer(bytes), size = image.getSize();
@@ -807,6 +810,15 @@ const bvrBridge = new BvrBridge(dataRoot, runtimes, () => appliedAuthData,
   () => settingsMutation || providerSettingsPending || providerApplyFailed || quitting || quitPending,
   () => preferences.language, (input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
 const bvrSettings = new BvrSettings(dataRoot, () => bvrBridge.invalidate());
+function acquirePluginRuntimeMutation() {
+  if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
+  settingsMutation = true;
+  return () => { settingsMutation = !capabilityService.runtimeAvailable; };
+}
+const remoteMaintenance = {
+  maintenanceBlocker: (worker: SessionRuntime) => remote.maintenanceBlocker(worker),
+  pauseForMaintenance: (worker: SessionRuntime) => remote.pauseForMaintenance(worker),
+};
 const pluginUpdates = new PluginUpdateCoordinator({
   root: dataRoot, pool: runtimes, gate: capabilityGate,
   check: input => capabilityService.preflightUpdate(input),
@@ -816,11 +828,9 @@ const pluginUpdates = new PluginUpdateCoordinator({
       || providerSettingsPending || providerApplyFailed || miniNavigation.busy) throw new Error('capability:busy');
     if (!capabilityService.available || !capabilityService.runtimeAvailable) throw new Error('capability:management-unavailable');
   },
-  acquire: () => {
-    settingsMutation = true;
-    return () => { settingsMutation = !capabilityService.runtimeAvailable; };
-  },
+  acquire: acquirePluginRuntimeMutation,
   external: worker => externallyOwned(worker),
+  remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
   restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
   refreshed: async () => {
@@ -839,11 +849,9 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
       || providerSettingsPending || providerApplyFailed || miniNavigation.busy) throw new Error('capability:busy');
     if (!capabilityService.available || !capabilityService.runtimeAvailable) throw new Error('capability:management-unavailable');
   },
-  acquire: () => {
-    settingsMutation = true;
-    return () => { settingsMutation = !capabilityService.runtimeAvailable; };
-  },
+  acquire: acquirePluginRuntimeMutation,
   external: worker => externallyOwned(worker),
+  remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
   restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
   refreshed: async () => {
@@ -893,7 +901,7 @@ const pendingMessages = new PendingMessages(worker => {
     remote.queueEvent(worker, id, event);
     externalTasks.queueEvent(worker, id, event);
   }, (worker, payload, valid, dispatched) => runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched));
-const remote = new RemoteManager({
+const remote: RemoteManager = new RemoteManager({
   language: () => preferences.language,
   sessions: remoteSessions,
   projects: remoteProjects,
@@ -913,16 +921,16 @@ const remote = new RemoteManager({
     if (worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
     return worker;
   },
-  submit: async (worker, message, accepted, images) => {
+  submit: async (worker, message, accepted, images, valid) => {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const validate = () => {
-    if (runtimes.workers.get(worker.id) !== worker || worker.status !== 'connected'
-      || worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
-    if (externalTasks.retains(worker)) throw new Error('This session belongs to an external task');
-    if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending || updateInstalling
-      || providerSettingsPending || worker.mutating || worker.stopping || worker.pendingUI.size
-      || worker.failed || worker.interrupted || worker.launch?.goalArmed || worker.launch?.goal?.status === 'active')
-      throw new Error('Review the session on Desktop before sending');
+      if (!valid() || runtimes.workers.get(worker.id) !== worker || worker.status !== 'connected'
+        || worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
+      if (externalTasks.retains(worker)) throw new Error('This session belongs to an external task');
+      if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending || updateInstalling
+        || providerSettingsPending || worker.mutating || worker.stopping || worker.pendingUI.size
+        || worker.failed || worker.interrupted || worker.launch?.goalArmed || worker.launch?.goal?.status === 'active')
+        throw new Error('Review the session on Desktop before sending');
     };
     validate();
     await runtimes.assertExecutionReady(worker);
@@ -1140,6 +1148,7 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
     throw new Error('This runtime does not support safe automatic Cron recovery');
   if (sessionOwnedCron !== Boolean(plan.owner) || plan.owner && Date.now() >= plan.owner.before)
     throw new Error('The reviewed Cron schedule is no longer available');
+  if (settingsMutation) throw new Error('capability:busy');
   // Recovery is explicitly confirmed and starts gated, without changing the viewed chat.
   const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
     { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, plan.sessionPath);
@@ -1364,8 +1373,8 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) });
 function recycleSessionRuntimes() {
-  if (transition && !sessionNavigation.busy) return;
-  void runtimes.recycle(worker => sessionNavigation.pending(worker.state?.sessionId))
+  if (settingsMutation || transition && !sessionNavigation.busy) return;
+  void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
     .catch(error => crashLog.record('runtime-recycle', error));
 }
 setInterval(recycleSessionRuntimes, 60000).unref();
@@ -1589,9 +1598,10 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     independent: draft ? !draft.workspace : !worker || !(await sessionWorkspacePath(worker.cwd)),
   };
 }
-async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number } = {}) {
+async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean } = {}) {
   if (transition) throw new Error('Workspace operation in progress');
   if ([...runtimes.workers.values()].some(externallyOwned)) throw new Error('Stop external tasks before changing shared settings');
+  if (options.verifyState) return runtimes.assertUpdateIdle([]);
   // Saving resources keeps session ownership, but resident Cron can still use them.
   await runtimes.assertAllIdle({ ...options,
     ...(options.stopHost === false ? { allowRemote: true, resources: true } : {}) });
@@ -1970,7 +1980,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
   }
   if (method === 'remoteAction') {
     const action = parseRemoteAction(args[0]);
-    if (!['disconnect', 'unbind'].includes(action.type)
+    if (!['disconnect', 'unbind', 'detach'].includes(action.type)
       && (transition || settingsMutation || undoBusy || quitting || quitPending || updateInstalling || providerSettingsPending))
       throw new Error('Desktop operation in progress');
     return remote.action(action);
@@ -2741,6 +2751,28 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (!worker) return snapshot();
       if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
       if (worker.mutating || worker.operations || worker.stopping) throw new Error('Session operation in progress');
+      if (worker.remoteAttached) {
+        const target = runtimeUpdateTarget(worker);
+        transition = true;
+        let handoff: ReturnType<RemoteManager['pauseForMaintenance']> | undefined;
+        let restored = false, remoteRestored = false;
+        try {
+          await runtimes.assertIdle(worker, { stopHost: true, previewRemotePause: true, verifyState: true });
+          runtimes.assertUpdateRestorable(worker);
+          if (!runtimes.isUpdateTargetCurrent(target) || externallyOwned(worker)) throw new Error('Session operation in progress');
+          handoff = remote.pauseForMaintenance(worker);
+          await handoff.ready;
+          await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
+            ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+          });
+          restored = true;
+        } finally {
+          try {
+            if (handoff) remoteRestored = await handoff.finish(restored || runtimes.isUpdateTargetCurrent(target) ? worker : undefined);
+          } finally { transition = false; }
+        }
+        return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
+      }
       const { cwd, state } = worker;
       transition = true;
       try { await runtimes.assertIdle(worker, { stopHost: true }); await runtimes.remove(worker); }
@@ -3774,14 +3806,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
               if (settingsMutation || undoBusy || transition || updateInstalling || quitting || quitPending)
                 throw new Error('Shared settings operation in progress');
             },
-            acquireRuntime: () => {
-              settingsMutation = true;
-              return () => { settingsMutation = !capabilityService.runtimeAvailable; };
-            },
-            assertIdle: () => guardIdle({ stopHost: false, resources: true }),
+            acquireRuntime: acquirePluginRuntimeMutation,
+            assertIdle: () => guardIdle({ stopHost: false, resources: true,
+              verifyState: policy.pluginId !== undefined }),
             assertResource: async id => {
               markCapabilityPhase?.('resource-check');
-              await assertPluginUnused(id, runtimes.workers.values());
+              await assertPluginUnused(id, runtimes);
             },
           });
           markCapabilityPhase?.('mutation');

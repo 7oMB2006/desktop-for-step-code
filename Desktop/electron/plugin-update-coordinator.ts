@@ -3,12 +3,17 @@ import { basename } from 'node:path';
 import { optionalFile, writePrivateJson } from './plugin-files.mjs';
 import type { PluginUpdateCompatibility, PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateRequest,
   PluginUpdateSession } from '../src/plugin-update';
-import type { SessionRuntime, SessionRuntimes, RuntimeUpdateLease } from './session-runtimes';
+import { pluginUpdateSessionReasons } from '../src/plugin-update';
+import { RuntimeIdleError, runtimeUpdateTarget, sameRuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes,
+  type RuntimeUpdateLease, type RuntimeUpdateTarget } from './session-runtimes';
+import { assertPluginUnused, inspectPluginHolding } from './plugin-ownership';
 import type { CapabilityGuard } from './capability-policy';
 import type { CapabilityGate } from './capability-gate';
+import type { RemoteMaintenanceLease, RemoteManager } from './remote-manager-core';
 
 type Checked = PluginUpdateCompatibility & { stamp: string; identity: string; version: string; scope: 'runtime' | 'theme' };
-type Observation = { sessions: PluginUpdateSession[]; affected: SessionRuntime[]; blockers: string[] };
+type Observation = { sessions: PluginUpdateSession[]; affected: RuntimeUpdateTarget[]; blockers: string[] };
+type ObservationRow = { session?: PluginUpdateSession; target?: RuntimeUpdateTarget; blocker?: string };
 type Preview = { input: PluginUpdateRequest; checked: Checked; observation: Observation; expires: number };
 const copy = <T>(value: T): T => structuredClone(value);
 const failure = (error: unknown) => /capability:[a-z-]+/u.exec(String(error))?.[0] ?? 'capability:operation-failed';
@@ -28,9 +33,12 @@ const recordValid = (value: any): value is PluginUpdateOperation => {
   const ids = new Set<string>();
   for (const item of value.sessions) {
     if (!item || typeof item !== 'object' || Array.isArray(item)
-      || Object.keys(item).some(key => !['runtimeId', 'sessionId', 'name', 'status', 'restoration'].includes(key))
+      || Object.keys(item).some(key => !['runtimeId', 'sessionId', 'name', 'status', 'reason', 'restoration', 'remotePause', 'remote'].includes(key))
       || !text(item.runtimeId, 128) || item.sessionId !== undefined && !text(item.sessionId, 128)
       || !text(item.name, 120) || !['idle', 'busy', 'unknown'].includes(item.status)
+      || item.reason !== undefined && !pluginUpdateSessionReasons.includes(item.reason)
+      || item.remotePause !== undefined && item.remotePause !== true
+      || item.remote !== undefined && (!item.remotePause || !['paused', 'restored', 'not-restored'].includes(item.remote))
       || !['pending', 'restored', 'failed', 'unknown', 'untouched'].includes(item.restoration) || ids.has(item.runtimeId)) return false;
     ids.add(item.runtimeId);
   }
@@ -50,6 +58,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     external(worker: SessionRuntime): boolean;
     canRestore(): boolean;
     restore(lease: RuntimeUpdateLease): Promise<void>;
+    remote?: Pick<RemoteManager, 'maintenanceBlocker' | 'pauseForMaintenance'>;
     refreshed(): Promise<void>;
     releaseSupported?: boolean;
     recordName?: 'update-operation.json' | 'removal-operation.json';
@@ -58,36 +67,50 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
   private async observe(id: string, scope: Checked['scope']): Promise<Observation> {
     if (scope === 'theme') return { sessions: [], affected: [], blockers: [] };
     const { pool } = this.options;
-    const workers = [...pool.workers.values()], sessions: PluginUpdateSession[] = [], affected: SessionRuntime[] = [], blockers: string[] = [];
-    const owners = workers.map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId }));
-    for (const worker of workers) {
-      let status: PluginUpdateSession['status'] = 'idle', used = false;
-      try {
-        if (worker.status !== 'connected') throw new Error('unknown');
-        const summary = await worker.rpc.request('get_desktop_summary');
-        if (!Array.isArray(summary?.mcp)) throw new Error('unknown');
-        used = summary.mcp.some((server: { name: string; status: string }) =>
-          typeof server.name !== 'string' || typeof server.status !== 'string'
-          || server.name.startsWith(`${id}__`) && server.status !== 'disabled');
-        if (this.options.external(worker) || worker.operations || worker.mutating || worker.stopping) status = 'busy';
-        await pool.assertIdle(worker, { stopHost: used, allowRemote: !used, resources: true });
-      } catch { status = worker.status === 'connected' ? 'busy' : 'unknown'; }
-      if (used && status === 'idle') {
-        try { pool.assertUpdateRestorable(worker); }
-        catch { blockers.push('runtime-history-unavailable'); }
+    const releaseSupported = this.options.releaseSupported ?? process.platform === 'win32';
+    const targets = [...pool.workers.values()].map(runtimeUpdateTarget);
+    const draining = pool.hasUnreleasedTransports;
+    const rows = await Promise.all(targets.map(async (target): Promise<ObservationRow> => {
+      const { worker, sessionId } = target;
+      const holding = await inspectPluginHolding(pool, target, id);
+      const affected = holding === 'held' || holding === 'cleanup-unconfirmed';
+      const name = displayText(String(worker.state?.sessionName || basename(worker.cwd) || sessionId || worker.id), 120);
+      const row = { runtimeId: worker.id, sessionId, name: name || (sessionId || worker.id).slice(0, 120) };
+      const issue = (status: PluginUpdateSession['status'], reason: PluginUpdateSession['reason'], blocker: string) =>
+        ({ session: { ...row, status, reason }, blocker });
+      if (holding === 'unknown') return issue('unknown', 'ownership-unknown', 'runtime-ownership-unknown');
+      if (holding === 'starting') return issue('unknown', 'plugin-starting', 'runtime-plugin-starting');
+      if (this.options.external(worker)) return issue('busy', 'external', 'runtime-protected');
+      const remotePause = affected && worker.remoteAttached === true;
+      if (worker.pendingUI.size) return issue('busy', 'pending-approval', 'session-busy');
+      if (worker.queued || worker.state?.pendingMessageCount) return issue('busy', 'queued-input', 'session-busy');
+      const busy = () => issue('busy', affected ? 'target-runtime-busy' : 'shared-runtime-busy', 'session-busy');
+      if (worker.operations || worker.mutating || worker.stopping) return busy();
+      try { await pool.assertIdle(worker, { stopHost: affected, allowRemote: !affected, previewRemotePause: remotePause,
+        resources: true, verifyState: true }); }
+      catch (error) {
+        return pool.isUpdateTargetCurrent(target) && worker.status === 'connected' && error instanceof RuntimeIdleError
+          ? busy() : issue('unknown', 'runtime-state-unknown', 'runtime-state-unknown');
       }
-      if (used) affected.push(worker);
-      if (used || status !== 'idle') {
-        const name = displayText(String(worker.state?.sessionName || basename(worker.cwd) || worker.state?.sessionId || worker.id), 120);
-        sessions.push({ runtimeId: worker.id, sessionId: worker.state?.sessionId,
-          name: name || (worker.state?.sessionId || worker.id).slice(0, 120), status });
-      }
-      if (status !== 'idle') blockers.push(status === 'unknown' ? 'runtime-unknown' : 'session-busy');
-    }
-    if (workers.length !== pool.workers.size || owners.some(({ worker, rpc, sessionId }) =>
-      pool.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== sessionId))
-      blockers.push('runtime-changed');
-    if (affected.length && !(this.options.releaseSupported ?? process.platform === 'win32')) blockers.push('release-unsupported');
+      if (!affected) return {};
+      if (!releaseSupported)
+        return issue('unknown', holding === 'cleanup-unconfirmed' ? 'cleanup-unconfirmed' : 'release-unsupported', 'release-unsupported');
+      try { pool.assertUpdateRestorable(worker); }
+      catch { return issue('unknown', 'history-unavailable', 'runtime-history-unavailable'); }
+      if (remotePause && !this.options.remote) return issue('busy', 'remote-attached', 'runtime-protected');
+      const remoteBlocker = remotePause && this.options.remote?.maintenanceBlocker(worker);
+      if (remoteBlocker) return issue('busy', remoteBlocker, remoteBlocker === 'remote-unavailable'
+        ? 'remote-maintenance-unavailable' : 'session-busy');
+      const session: PluginUpdateSession = { ...row, status: 'idle',
+        ...(remotePause ? { remotePause: true as const } : {}),
+        ...(holding === 'cleanup-unconfirmed' ? { reason: 'cleanup-unconfirmed' } : {}) };
+      return { session, target };
+    }));
+    const sessions = rows.flatMap(row => row.session ? [row.session] : []);
+    const affected = rows.flatMap(row => row.target ? [row.target] : []);
+    const blockers = rows.flatMap(row => row.blocker ? [row.blocker] : []);
+    if (draining || pool.hasUnreleasedTransports) blockers.push('runtime-cleanup-unconfirmed');
+    if (targets.length !== pool.workers.size || targets.some(target => !pool.isUpdateTargetCurrent(target))) blockers.push('runtime-changed');
     return { sessions, affected, blockers: [...new Set(blockers)] };
   }
   async preflight(input: Request): Promise<PluginUpdatePreflight> {
@@ -129,7 +152,8 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
           || !recordValid(op)) throw new Error(recordError);
         // A prior process cannot attest restoration or replay a user's restart consent.
         this.operation = ['done', 'attention'].includes(op.phase) ? op : { ...op, phase: 'attention', installation: 'unknown',
-          sessions: op.sessions.map((item: PluginUpdateOperation['sessions'][number]) => ({ ...item, restoration: 'unknown' })),
+          sessions: op.sessions.map((item: PluginUpdateOperation['sessions'][number]) => ({ ...item, restoration: 'unknown',
+            ...(item.remote === 'paused' ? { remote: 'not-restored' } : {}) })),
           error: this.options.recordName === 'removal-operation.json'
             ? 'capability:removal-operation-interrupted' : 'capability:update-operation-interrupted' };
       }
@@ -147,6 +171,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       || preview.observation.affected.length && !input.release) throw new Error('capability:operation-denied');
     this.running = true;
     const leases: RuntimeUpdateLease[] = [];
+    const remoteLeases = new Map<string, { target: RuntimeUpdateTarget; lease: RemoteMaintenanceLease }>();
     this.operation = { id: input.token, pluginId: preview.input.id, version: preview.checked.version,
       phase: 'releasing', installation: 'unchanged', sessions: preview.observation.sessions.map(session =>
         ({ ...session, restoration: 'pending' })), warnings: [] };
@@ -164,8 +189,12 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               return () => {};
             },
             assertIdle: async () => {
-              if ([...this.options.pool.workers.values()].some(this.options.external)) throw new Error('capability:busy');
-              await this.options.pool.assertUpdateIdle(leases);
+              if ([...this.options.pool.workers.values()].some(this.options.external)) throw new Error('capability:runtime-protected');
+              try { await this.options.pool.assertUpdateIdle(leases); }
+              catch (error) {
+                if (failure(error) !== 'capability:operation-failed') throw error;
+                throw new Error(error instanceof RuntimeIdleError ? 'capability:session-busy' : 'capability:runtime-state-unknown');
+              }
             },
             assertResource: async id => {
               // Recheck configuration before the first interruption, not only before disk commit.
@@ -173,21 +202,31 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               await recheck();
               if (policy.scope === 'theme') return;
               const current = await this.observe(id, preview.checked.scope);
-              if (current.blockers.length || current.affected.length && !input.release
-                || current.affected.some(worker => !preview.observation.affected.includes(worker))
-                || preview.observation.affected.some(worker => !current.affected.includes(worker)))
-                throw new Error('capability:resource-in-use');
+              if (current.blockers.length) throw new Error(`capability:${current.blockers[0]}`);
+              if (current.affected.length && !input.release || current.affected.length !== preview.observation.affected.length
+                || current.affected.some(target => !preview.observation.affected.some(previous => sameRuntimeUpdateTarget(target, previous))
+                  || Boolean(current.sessions.find(row => row.runtimeId === target.worker.id)?.remotePause)
+                    !== Boolean(preview.observation.sessions.find(row => row.runtimeId === target.worker.id)?.remotePause)))
+                throw new Error('capability:runtime-changed');
               await this.persist();
-              await this.options.pool.releaseForUpdate(current.affected, leases);
+              await this.options.pool.releaseForUpdate(current.affected, leases, async target => {
+                if (this.options.external(target.worker)) throw new Error('capability:runtime-protected');
+                const holding = await inspectPluginHolding(this.options.pool, target, id);
+                if (holding !== 'held' && holding !== 'cleanup-unconfirmed') throw new Error('capability:runtime-changed');
+                const item = this.operation!.sessions.find(row => row.runtimeId === target.worker.id)!;
+                if (Boolean(target.worker.remoteAttached) !== Boolean(item.remotePause))
+                  throw new Error('capability:runtime-changed');
+                if (item.remotePause) {
+                  const lease = this.options.remote!.pauseForMaintenance(target.worker);
+                  remoteLeases.set(target.worker.id, { target, lease });
+                  item.remote = 'paused';
+                  await lease.ready;
+                  await this.persist();
+                }
+              });
               const released = new Set(leases.filter(lease => this.options.pool.isReleasedForUpdate(lease)).map(lease => lease.worker));
               if (released.size !== current.affected.length) throw new Error('capability:release-unconfirmed');
-              for (const worker of this.options.pool.workers.values()) {
-                if (released.has(worker)) continue;
-                const summary = await worker.rpc.request('get_desktop_summary');
-                if (!Array.isArray(summary?.mcp) || summary.mcp.some((server: { name: string; status: string }) =>
-                  typeof server.name !== 'string' || server.name.startsWith(`${id}__`) && server.status !== 'disabled'))
-                  throw new Error('capability:resource-in-use');
-              }
+              await assertPluginUnused(id, this.options.pool, leases);
               this.operation!.phase = 'applying';
               await this.persist();
             },
@@ -219,6 +258,15 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               catch { item.restoration = 'failed'; }
               await this.persistProgress();
             }
+            for (const item of this.operation!.sessions) {
+              const paused = remoteLeases.get(item.runtimeId);
+              if (!paused) continue;
+              const { target, lease } = paused;
+              const unchanged = item.restoration === 'pending' && this.options.pool.isUpdateTargetCurrent(target);
+              const safe = this.operation!.installation !== 'unknown' && (item.restoration === 'restored' || unchanged);
+              item.remote = await lease.finish(safe ? target.worker : undefined).catch(() => false) ? 'restored' : 'not-restored';
+              await this.persistProgress();
+            }
           }
         } finally { unlock?.(); }
       });
@@ -233,7 +281,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
         item.restoration = worker?.status === 'connected' && worker.state?.sessionId === item.sessionId && !worker.mutating
           ? 'untouched' : 'unknown';
       }
-      this.operation.phase = this.operation.error || this.operation.sessions.some(item => item.restoration !== 'restored')
+      this.operation.phase = this.operation.error || this.operation.sessions.some(item => item.restoration !== 'restored' || item.remote === 'not-restored')
         ? 'attention' : 'done';
       await this.persistProgress();
       this.running = false;

@@ -24,6 +24,7 @@ const javascript = (source: string) => ts.transpileModule(source, {
 }).outputText;
 const mutationCase = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
   && node.expression.text === 'capabilityMutate') as ts.CaseClause;
+const acquireMutation = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'acquirePluginRuntimeMutation');
 
 function mutationFixture(policy: CapabilityPolicy, unsafeFailure = false, mutationError?: Error, refreshError?: Error) {
   let refreshes = 0, idleChecks = 0, reconciliations = 0;
@@ -46,8 +47,10 @@ function mutationFixture(policy: CapabilityPolicy, unsafeFailure = false, mutati
     javascript(`
       let settingsMutation = false;
       const transition = false, undoBusy = false, updateInstalling = false, quitting = false, quitPending = false;
+      const cronWakeLaunches = { busy: false };
       const runtimes = { workers: new Map() }, preferences = {}, themePacks = { packs: [] };
       const window = { webContents: { send() {} } }, markCapabilityPhase = () => {};
+      ${acquireMutation.getText(file)}
       return { locked: () => settingsMutation, invoke: async args => { ${mutationCase.statements.map(node => node.getText(file)).join('\n')} } };
     `));
   return {
@@ -546,23 +549,24 @@ test('actual main recovery rechecks idle after asynchronous resource observation
   const options = constructor.arguments![0] as ts.ObjectLiteralExpression;
   const guard = options.properties.find(node => ts.isPropertyAssignment(node) && node.name.getText(file) === 'guardRecovery') as ts.PropertyAssignment;
   let observations = 0, changed = false;
-  const create = new Function('runtimes', 'assertPluginUnused', 'externallyOwned', javascript(`
+  const create = new Function('runtimes', 'assertPluginUnused', 'externallyOwned', 'capabilityGate', javascript(`
     let settingsMutation = false;
     const capabilityService = { runtimeAvailable: true };
+    const quitting = false, quitPending = false, updateInstalling = false, cronWakeLaunches = { busy: false };
     const guard = ${guard.initializer.getText(file)};
     return { guard, locked: () => settingsMutation };
   `));
   const workers = new Map<string, object>(), externalWorkers = new Set<object>();
   const value = create({
     workers,
-    async assertAllIdle(options: unknown) {
-      assert.deepEqual(options, { stopHost: false, resources: true, allowRemote: true });
+    async assertUpdateIdle(leases: unknown) {
+      assert.deepEqual(leases, []);
       observations++;
       if (changed) throw new Error('late task');
     },
   }, async (id: string) => { assert.equal(id, 'journal-owner'); changed = true; },
-  (worker: object) => externalWorkers.has(worker));
-  await assert.rejects(value.guard('journal-owner'), /late task/);
+  (worker: object) => externalWorkers.has(worker), new CapabilityGate());
+  await assert.rejects(value.guard('journal-owner', () => assert.fail('Recovery must not write')), /late task/);
   assert.equal(observations, 2);
   assert.equal(value.locked(), false);
   observations = 0;
@@ -570,7 +574,7 @@ test('actual main recovery rechecks idle after asynchronous resource observation
   const external = {};
   workers.set('external', external);
   externalWorkers.add(external);
-  await assert.rejects(value.guard('journal-owner'), /Stop external tasks before reloading plugins/);
+  await assert.rejects(value.guard('journal-owner', () => assert.fail('Recovery must not write')), /Stop external tasks before reloading plugins/);
   assert.equal(observations, 0, 'An external-owned task blocks recovery before idle or resource observation');
   assert.equal(changed, false);
   assert.equal(value.locked(), false);

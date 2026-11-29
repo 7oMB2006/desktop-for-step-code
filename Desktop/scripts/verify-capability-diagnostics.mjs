@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
@@ -17,6 +18,10 @@ const require = createRequire(join(desktop, 'package.json'));
 const { _electron: electron } = require('playwright');
 const output = resolve(process.env.DESKTOP_DIAGNOSTICS_OUTPUT ?? 'test-results/capability-diagnostics');
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
+const stepAudioPackages = [process.env.DESKTOP_DIAGNOSTICS_STEPAUDIO_031, process.env.DESKTOP_DIAGNOSTICS_STEPAUDIO_032];
+if (stepAudioPackages.some(Boolean))
+  assert.ok(process.platform === 'win32' && stepAudioPackages.every(path => path && isAbsolute(path)),
+    'Provide both immutable StepAudio package paths to verify a Windows upgrade');
 const profile = await mkdtemp(join(tmpdir(), 'dfsc-capability-diagnostics-'));
 const root = join(profile, 'step-runtime');
 await mkdir(root);
@@ -81,6 +86,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     bindingId = value.bindingId;
     send({ type: 'fixture_binding', bindingId });
   }
+  if (value.type === 'sessionScope') send({ type: 'fixture_scope',
+    bindingId: value.bindingId, sessionKey: value.sessionKey, active: value.active });
   if (value.type === 'fixture-input') {
     event('input', { id: value.messageId ?? 'offline-remote-input', text: value.text ?? 'Offline guard check.' }); return;
   }
@@ -187,6 +194,7 @@ const releaseMutationHold = async () => {
   });
 };
 const remoteState = () => page.evaluate(() => window.desktop.remoteState());
+const scopeEvents = () => app.evaluate(() => globalThis.diagnosticRemoteScopes);
 const assertRemoteRetained = async runtimeId => {
   const state = await remoteState();
   const { summary, runtime } = await page.evaluate(async id => {
@@ -244,6 +252,204 @@ const assertBusyRemoteRetained = async runtimeId => {
   const runtime = await assertRemoteRetained(runtimeId);
   assert.equal(runtime.status, 'running', 'Allowed management operations must not abort the streaming peer');
   assert.ok(streams.size > 0, 'The loopback response must still be open');
+};
+const verifyStepAudio = async peer => {
+  const id = 'dfsc-stepaudio', service = `${id}__stepaudio`;
+  const market = 'stepaudio-upgrade-fixture', checkout = join(profile, market);
+  const source = join(checkout, 'plugins', id), installed = join(root, 'plugins', id);
+  const marketGit = (...args) => execFileSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: 'pipe' });
+  await mkdir(join(checkout, '.step-plugin'), { recursive: true });
+  await writeFile(join(checkout, '.gitattributes'), '* -text\n');
+  await writeFile(join(checkout, '.step-plugin/marketplace.json'), JSON.stringify({
+    name: market, plugins: [{ name: id, source: `./plugins/${id}`, description: 'Exact StepAudio upgrade artifact' }],
+  }));
+  marketGit('init', '--quiet', '--initial-branch=main');
+  const ipc = (method, input) => page.evaluate(({ method, input }) => window.desktop[method](input), { method, input });
+  const plugin = async () => (await catalog()).plugins.find(item => item.id === id);
+  const sessionId = 'diagnostics-stepaudio-history', cwd = (await remoteState()).binding?.workspace;
+  assert.ok(cwd, 'The StepAudio fixture must be within the peer authorization scope');
+  await mkdir(join(root, 'sessions'), { recursive: true });
+  const history = join(root, 'sessions', `${sessionId}.jsonl`), timestamp = new Date().toISOString();
+  await writeFile(history, [
+    { type: 'session', version: 3, id: sessionId, cwd, timestamp },
+    { type: 'message', id: 'offline-entry', parentId: null, timestamp, message: {
+      role: 'user', content: 'Offline StepAudio history', timestamp: Date.now(),
+    } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n');
+  const publish = async (path, version, entry) => {
+    const manifest = JSON.parse(await readFile(join(path, 'step.plugin.json'), 'utf8'));
+    assert.deepEqual([manifest.id, manifest.version, ...manifest.mcpServers.stepaudio.args], [id, version, entry]);
+    await rm(source, { recursive: true, force: true });
+    await cp(path, source, { recursive: true });
+    marketGit('add', '--all');
+    marketGit('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '--quiet', '-m', `Offline StepAudio ${version}`);
+  };
+  const configure = async () => {
+    const { ref } = (await plugin()).package;
+    const current = await ipc('pluginHostSettings', { ref });
+    const saved = await ipc('pluginSaveHostSettings', {
+      ref, revision: current.revision, mode: 'routed', independentCapabilities: [],
+      configuration: { ref, revision: current.independent.revision,
+        values: { ...current.independent.values, mode: 'openapi', base_url: `http://127.0.0.1:${server.address().port}/v1` },
+        secrets: { api_key: { action: 'replace', value: 'offline-stepaudio-key-not-a-credential' } } },
+    });
+    assert.equal(saved.configurationCurrent, true);
+  };
+  const open = () => ipc('navigateSession', sessionId);
+  const waitForService = async status => {
+    const snapshot = await poll(() => ipc('snapshot'), snapshot => {
+      const startup = snapshot.state?.desktopStartup;
+      return snapshot.state?.sessionId === sessionId && startup?.targetBound && startup.discovery === 'ready'
+        && startup.cleanupConfirmed && startup.toolsSettledAt && startup.tools.some(tool => tool.name === service && tool.status === status);
+    }, `StepAudio ${status} in the native catalog`);
+    return { tool: snapshot.state.desktopStartup.tools.find(tool => tool.name === service), tools: snapshot.state.desktopStartup.tools };
+  };
+  const nativeIdentity = () => app.evaluate((_, id) => globalThis.diagnosticNatives.filter(record => record.sessionId === id)
+    .map(({ generation, pid, supervisorPid }) => ({ generation, pid, supervisorPid })), sessionId);
+  const beforeRequests = modelRequests;
+  await publish(stepAudioPackages[0], '0.3.1', 'dist/index.js');
+  assert.deepEqual((await mutate({ action: 'marketplace-add', source: pathToFileURL(checkout).href })).warnings, []);
+  const candidate = (await catalog()).available.find(item => item.name === id && item.marketplace === market);
+  assert.ok(candidate?.package?.ref, `StepAudio 0.3.1 not projected from ${market}: ${JSON.stringify(
+    (await catalog()).available.filter(item => item.name === id).map(item => [item.marketplace, Boolean(item.package?.ref)]),
+  )}`);
+  await mutate({ action: 'plugin-install', name: id, marketplace: market, ref: candidate.package.ref });
+  await configure();
+  const node = join(executablePath ? join(dirname(executablePath), 'resources') : desktop, 'runtime/node/node.exe');
+  const companion = 'diagnostic_live_stepaudio_peer';
+  await page.evaluate(({ name, command, args }) => window.desktop.saveMcp(name, { command, args, enabled: true }),
+    { name: companion, command: node, args: [mcpHelper] });
+  await open();
+  const failed = await waitForService('failed');
+  assert.equal(failed.tool.hosted, true);
+  assert.equal(failed.tool.toolCount, 0);
+  assert.ok(failed.tools.some(tool => tool.name === companion && tool.status === 'connected'));
+  const legacy = spawn(node, ['--check', join(installed, 'dist/index.js')], {
+    cwd: installed, windowsHide: true, env: { SystemRoot: process.env.SystemRoot, USERPROFILE: profile },
+  });
+  let legacyError = '';
+  legacy.stderr.on('data', bytes => { legacyError += bytes; });
+  assert.notEqual((await once(legacy, 'close'))[0], 0, 'Packaged Node rejects the legacy entry');
+  assert.match(legacyError, /Cannot use import statement outside a module/u);
+  await publish(stepAudioPackages[1], '0.3.2', 'dist/index.mjs');
+  assert.deepEqual((await mutate({ action: 'marketplace-update', name: market })).warnings, []);
+  const old = await plugin();
+  assert.equal(old.version, '0.3.1');
+  assert.equal(old.update?.version, '0.3.2');
+  assert.ok(old.update?.ref);
+  const updateRequest = { id, ref: old.package.ref, candidate: old.update.ref };
+  const receipts = join(root, 'desktop-plugins/installations.json'), switches = join(root, 'config.toml');
+  const bytes = () => Promise.all([readFile(receipts), readFile(switches), readFile(join(installed, 'step.plugin.json'))]);
+  const beforeProofFailure = await bytes();
+  const unconfirmed = await ipc('pluginUpdatePreflight', updateRequest);
+  assert.equal(unconfirmed.readiness, 'needs-release', JSON.stringify(unconfirmed));
+  assert.deepEqual(unconfirmed.sessions.map(({ sessionId, reason }) => [sessionId, reason]),
+    [[sessionId, 'cleanup-unconfirmed']]);
+  await assert.rejects(ipc('pluginUpdateApply', { token: unconfirmed.token, release: false }), /capability:operation-denied/u);
+  await assert.rejects(mutate({ action: 'plugin-update', ...updateRequest }), /capability:runtime-cleanup-unconfirmed/u);
+  assert.deepEqual(await bytes(), beforeProofFailure);
+  await assertRemoteRetained(peer.runtimeId);
+  checks.push('exact-stepaudio-update-with-unproved-job-exit-refuses-writes-while-another-mcp-child-is-alive');
+  await page.evaluate(name => window.desktop.saveMcp(name, null), companion);
+  await ipc('restart');
+  await waitForService('failed');
+  const before = await nativeIdentity();
+  assert.equal(before.length, 2);
+  assert.ok(before[1].pid);
+
+  const update = await ipc('pluginUpdatePreflight', updateRequest);
+  assert.deepEqual([update.status, update.readiness, update.sessions, update.blockers], ['compatible', 'ready', [], []]);
+  const applied = await ipc('pluginUpdateApply', { token: update.token, release: false });
+  assert.deepEqual([applied.phase, applied.installation, applied.sessions], ['done', 'committed', []], JSON.stringify(applied));
+  assert.deepEqual(await nativeIdentity(), before, 'A disposed failed StepAudio process must not cause a runtime restart');
+  assert.equal((await plugin()).version, '0.3.2');
+  assert.deepEqual(await readFile(join(installed, 'dist/index.mjs')), await readFile(join(stepAudioPackages[1], 'dist/index.mjs')));
+  await assertRemoteRetained(peer.runtimeId);
+  checks.push('exact-stepaudio-031-to-032-upgrade-clears-failed-owner-without-restarting-it-or-relatum-remote');
+
+  await configure();
+  await ipc('restart');
+  const connected = await waitForService('connected');
+  assert.equal(connected.tool.toolCount, 3, 'Actual native MCP published all StepAudio tools');
+  const child = spawn(node, [join(installed, 'dist/index.mjs')], {
+    cwd: installed, windowsHide: true, env: { SystemRoot: process.env.SystemRoot, USERPROFILE: profile, HOME: profile },
+  });
+  const childClosed = once(child, 'close');
+  const send = payload => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
+  const lines = createInterface({ input: child.stdout });
+  const reader = lines[Symbol.asyncIterator]();
+  const mcp = async (id, method, params) => {
+    send({ id, method, params });
+    for (;;) {
+      const row = await reader.next();
+      assert.equal(row.done, false, `Awaiting ${method}`);
+      const reply = JSON.parse(row.value);
+      if (reply.id === id) { assert.ok(reply.result, JSON.stringify(reply.error)); return reply.result; }
+    }
+  };
+  const deadline = setTimeout(() => child.kill(), 15000);
+  try {
+    const initialized = await mcp(1, 'initialize', {
+      protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'isolated-diagnostics', version: '1.0.0' },
+    });
+    assert.ok(initialized.capabilities.tools);
+    send({ method: 'notifications/initialized' });
+    const { tools } = await mcp(2, 'tools/list', {});
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ['clone_voice', 'list_voices', 'text_to_speech']);
+  } finally {
+    child.stdin.end();
+    try { assert.deepEqual(await childClosed, [0, null]); }
+    finally { clearTimeout(deadline); lines.close(); }
+  }
+  checks.push('exact-installed-stepaudio-032-native-handshake-and-stdio-tool-names-without-audio-calls');
+
+  await ipc('remoteAction', { type: 'select', sessionId });
+  assert.equal((await remoteState()).binding?.sessionId, sessionId);
+  const scopesBeforeRemoval = (await scopeEvents()).length;
+  const nativesBeforeRemoval = await nativeIdentity();
+  const request = { id, ref: (await plugin()).package.ref };
+  const beforeRemoval = await bytes();
+  const removal = await ipc('pluginRemovalPreflight', request);
+  assert.equal(removal.readiness, 'needs-release', JSON.stringify(removal));
+  assert.deepEqual(removal.sessions.map(item => item.sessionId), [sessionId], 'Only the connected StepAudio consumer needs release');
+  assert.equal(removal.sessions[0].remotePause, true);
+  await assert.rejects(ipc('pluginRemovalApply', { token: removal.token, release: false }), /capability:operation-denied/u);
+  await assert.rejects(mutate({ action: 'plugin-remove', id }), /capability:resource-in-use/u);
+  assert.deepEqual(await bytes(), beforeRemoval, 'Unreleased holder must not change the package, switches or receipt');
+  await page.getByRole('button', { name: /^(插件|插件市场)$/u }).click();
+  await page.getByRole('tab', { name: /^已安装/u }).click();
+  await page.getByRole('button', { name: /^卸载 .*StepAudio/u }).click();
+  const removalDialog = page.getByRole('dialog', { name: '卸载插件', exact: true });
+  const releaseAndRemove = removalDialog.getByRole('button', { name: '暂停回传并卸载', exact: true });
+  await releaseAndRemove.waitFor();
+  await removalDialog.getByText('空闲，将暂停远程回传', { exact: true }).waitFor();
+  await page.screenshot({ path: join(output, 'remote-maintenance-confirmation.png') });
+  await releaseAndRemove.click();
+  await removalDialog.getByText('插件已卸载', { exact: true }).waitFor();
+  const removed = await ipc('pluginRemovalOperation', { pluginId: id });
+  assert.deepEqual([removed.phase, removed.installation, removed.sessions[0]?.restoration, removed.sessions[0]?.remote],
+    ['done', 'committed', 'restored', 'restored'],
+    JSON.stringify(removed));
+  assert.equal((await remoteState()).binding?.sessionId, sessionId);
+  const removalScopes = (await scopeEvents()).slice(scopesBeforeRemoval);
+  assert.deepEqual(removalScopes.map(({ sessionKey, active }) => [sessionKey, active]), [[sessionId, false], [sessionId, true]]);
+  assert.ok(removalScopes.every(event => event.bindingId === remoteIdentity.transport.bindingIds[0]));
+  const nativesAfterRemoval = await nativeIdentity();
+  assert.equal(nativesAfterRemoval.length, nativesBeforeRemoval.length + 1);
+  assert.notEqual(nativesAfterRemoval.at(-1).pid, nativesBeforeRemoval.at(-1).pid);
+  assert.equal(await plugin(), undefined);
+  assert.ok(!(await readdir(join(root, 'plugins'))).includes(id));
+  assert.match(await readFile(history, 'utf8'), /Offline StepAudio history/u);
+  await removalDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await removalDialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: /^(插件|插件市场)$/u }).click();
+  await ipc('remoteAction', { type: 'select', sessionId: peer.state.sessionId });
+  await ipc('remoteAction', { type: 'detach', sessionId });
+  await assertRemoteRetained(peer.runtimeId);
+  assert.equal(modelRequests, beforeRequests);
+  await mutate({ action: 'marketplace-remove', name: market });
+  checks.push('exact-stepaudio-uninstall-keeps-bytes-without-consent-then-replaces-only-its-remote-owned-consumer');
 };
 const holdDirectory = async path => {
   holder = spawn(process.execPath, ['-e', 'process.stdout.write("ready\\n");process.stdin.resume()'],
@@ -320,6 +526,7 @@ try {
     const sessionEntry = join(runtime, 'step/dist/bundle/step.js');
     globalThis.diagnosticNatives = [];
     globalThis.diagnosticBindingIds = [];
+    globalThis.diagnosticRemoteScopes = [];
     globalThis.diagnosticChildren = [];
     globalThis.diagnosticRemoteCards = [];
     globalThis.diagnosticPromptMessages = [];
@@ -354,6 +561,7 @@ try {
         const child = globalThis.diagnosticRemote = remember(original(command, [path], options));
         observe(child, value => {
           if (value.type === 'fixture_binding') globalThis.diagnosticBindingIds.push(value.bindingId);
+          if (value.type === 'fixture_scope') globalThis.diagnosticRemoteScopes.push(value);
           if (value.type === 'fixture_card') globalThis.diagnosticRemoteCards.push(value);
         });
         return child;
@@ -432,6 +640,7 @@ try {
   checks.push('command-only-executable-installed-through-native-marketplace-with-recorded-receipt-before-peer-start');
   const peer = await page.evaluate(() => window.desktop.newIndependentSession());
   await page.evaluate(id => window.desktop.command('get_commands', undefined, id), peer.runtimeId);
+  await page.evaluate(id => window.desktop.command('set_session_name', { name: 'Relatum' }, id), peer.runtimeId);
   await page.evaluate(() => window.desktop.remoteAction({ type: 'connect' }));
   await poll(remoteState, value => value.status === 'connected' && value.saved, 'offline Remote connected');
   await page.evaluate(() => window.desktop.remoteAction({ type: 'armBinding' }));
@@ -440,6 +649,11 @@ try {
     type: 'bind', candidateId: 'fixture-candidate', runtimeId, sessionId,
   }), { runtimeId: peer.runtimeId, sessionId: peer.state.sessionId });
   await assertRemoteRetained(peer.runtimeId);
+  if (stepAudioPackages[0]) {
+    console.log('Capability diagnostics: exact StepAudio upgrade with a retained Remote peer');
+    await verifyStepAudio(peer);
+    await page.evaluate(id => window.desktop.navigateSession(id), peer.state.sessionId);
+  }
   await page.getByRole('button', { name: /^(插件|插件市场)$/u }).click();
   await page.getByRole('tab', { name: '发现', exact: true }).click();
   await page.getByRole('button', { name: '查看 星辰巡航 使用说明', exact: true }).click();
@@ -557,9 +771,11 @@ try {
   await assertRemoteRetained(peer.runtimeId);
   checks.push('idle-remote-preserved-through-native-mcp-save-toggle-on-off-and-removal');
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeId, peer.runtimeId);
-  await assert.rejects(page.evaluate(() => window.desktop.restart()), /Unbind Remote before changing this session runtime/u);
+  const beforeEmptyRestart = await scopeEvents();
+  await assert.rejects(page.evaluate(() => window.desktop.restart()), /capability:runtime-history-unavailable/u);
+  assert.deepEqual(await scopeEvents(), beforeEmptyRestart);
   await assertRemoteRetained(peer.runtimeId);
-  checks.push('native-remote-bound-restart-still-refused-without-changing-identity');
+  checks.push('native-unpersisted-remote-session-is-not-interrupted-or-replaced-with-a-different-session');
 
   const executableManifestPath = join(executableSource, 'step.plugin.json');
   const nextExecutableManifest = JSON.parse(await readFile(executableManifestPath, 'utf8'));
@@ -806,6 +1022,20 @@ try {
   await page.getByRole('button', { name: '查看 星辰巡航 使用说明', exact: true }).waitFor({ state: 'hidden' });
   await assertRemoteRetained(peer.runtimeId);
   checks.push('theme-uninstall-retries-after-release');
+  await page.evaluate(id => window.desktop.navigateSession(id), peer.state.sessionId);
+  const oldRemote = remoteIdentity, scopesBeforeRestart = (await scopeEvents()).length;
+  const restarted = await page.evaluate(() => window.desktop.restart());
+  assert.equal(restarted.state?.sessionId, peer.state.sessionId);
+  assert.equal(restarted.restartRemoteNotRestored, undefined);
+  const restartScopes = (await scopeEvents()).slice(scopesBeforeRestart);
+  assert.deepEqual(restartScopes.map(({ sessionKey, active }) => [sessionKey, active]),
+    [[peer.state.sessionId, false], [peer.state.sessionId, true]]);
+  assert.ok(restartScopes.every(event => event.bindingId === oldRemote.transport.bindingIds[0]));
+  remoteIdentity = undefined;
+  await assertRemoteRetained(peer.runtimeId);
+  assert.notEqual(remoteIdentity.transport.nativePid, oldRemote.transport.nativePid);
+  assert.equal(remoteIdentity.transport.remotePid, oldRemote.transport.remotePid);
+  checks.push('native-idle-remote-restart-replaces-runtime-and-restores-forwarding-without-rebinding');
   const previousRequests = modelRequests;
   await app.evaluate(() => globalThis.diagnosticRemote.stdin.write('{"type":"fixture-input"}\n'));
   await poll(async () => modelRequests, value => value > previousRequests, 'Remote still accepts input after removals');

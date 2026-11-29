@@ -4,7 +4,8 @@ import test from 'node:test';
 import ts from 'typescript';
 import { CapabilityGate } from '../electron/capability-gate';
 import { capabilityPolicy } from '../electron/capability-policy';
-import { assertPluginUnused } from '../electron/capability-service';
+import { assertPluginUnused } from '../electron/plugin-ownership';
+import { ownershipStartup } from './plugin-ownership-fixture';
 import { RemoteManager, type RemoteHost } from '../electron/remote-manager';
 import { SessionRuntimes, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { CapabilityMutation } from '../src/capabilities';
@@ -47,10 +48,12 @@ collect(file);
 class Transport implements WorkerTransport {
   constructor(readonly receive: (event: RuntimeEvent) => void = () => {}) {}
   stopped = false;
-  state: Record<string, unknown> | undefined = { sessionId: 'remote-management', isStreaming: false };
+  state: Record<string, unknown> | undefined = { sessionId: 'remote-management', isStreaming: false,
+    isCompacting: false, pendingMessageCount: 0 };
   mcp: { name: string; status: string }[] | undefined = [];
   beforeState?: () => void;
   beforeSummary?: () => void;
+  startup?: () => unknown;
   stateFailure?: Error;
   start() {}
   respond() {}
@@ -63,7 +66,7 @@ class Transport implements WorkerTransport {
     }
     if (type === 'get_messages') return { messages: [] };
     if (type === 'get_available_models') return { models: [] };
-    if (type === 'get_desktop_summary') { this.beforeSummary?.(); return { mcp: this.mcp }; }
+    if (type === 'desktop_startup') { this.beforeSummary?.(); return this.startup?.(); }
     return {};
   }
 }
@@ -73,9 +76,10 @@ async function fixture() {
   const externalPreparing = new Set<SessionRuntime>(), externalWorkers = new Set<SessionRuntime>();
   const externalTasks = { retains: (worker: SessionRuntime) => externalWorkers.has(worker) };
   const worker = await pool.open('never-spawn', 'step', 'fixture', {});
+  transport.startup = ownershipStartup(worker, () => transport.mcp);
   worker.remoteAttached = true;
   const identity = { rpc: worker.rpc, sessionId: worker.state!.sessionId, id: worker.id };
-  const state = { writes: [] as string[], queued: [] as string[], answers: 0, backgroundSyncs: 0,
+  const state = { writes: [] as string[], queued: [] as string[], answers: 0, backgroundSyncs: 0, cronLaunching: false,
     beforeWrite: undefined as (() => Promise<void>) | undefined };
   const write = async (kind: string) => { await state.beforeWrite?.(); state.writes.push(kind); return {}; };
   const service = {
@@ -98,6 +102,7 @@ async function fixture() {
     javascript(`
       let settingsMutation = false;
       const transition = false, undoBusy = false, updateInstalling = false, quitting = false, quitPending = false;
+      const cronWakeLaunches = { get busy() { return state.cronLaunching === true; } };
       const speechSaving = false, speech = { cancel() {} };
       const providerApplication = undefined, providerSettingsPending = false;
       const sessionNavigation = { busy: false }, miniNavigation = { busy: false };
@@ -122,6 +127,7 @@ async function fixture() {
       };
       const remote = { runtimeEvent() {} };
       ${externalOwnership.getText(file)}
+      ${(find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'acquirePluginRuntimeMutation') as ts.FunctionDeclaration).getText(file)}
       ${idle.getText(file)}
       async function handle(method, args, _surface, markCapabilityPhase) { switch (method) {
         ${clauses.join('\n')}
@@ -140,7 +146,7 @@ async function fixture() {
     invoke(method: string, ...args: unknown[]): Promise<unknown>;
     guardIdle(options?: { stopHost?: boolean; resources?: boolean }): Promise<void>;
     externallyOwned(worker: SessionRuntime): boolean;
-    submit(worker: SessionRuntime, message: string, accepted: (id: string) => void): Promise<void>;
+    submit: RemoteHost['submit'];
     respond(worker: SessionRuntime, answer: object): void;
   };
   return { host, state, worker, pool, transport, externalPreparing, externalWorkers, retained() {
@@ -201,7 +207,7 @@ for (const ownership of ['preparing', 'retained'] as const) {
 test('actual main Remote cannot submit or answer approvals for an external-owned task', async () => {
   const f = await fixture();
   f.externalWorkers.add(f.worker);
-  await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }),
+  await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }, undefined, () => true),
     /This session belongs to an external task/);
   assert.throws(() => f.host.respond(f.worker, { id: 'approval', confirmed: true }),
     /Review external task approvals locally/);
@@ -470,24 +476,43 @@ test('actual recovery callback retains idle Remote and does not reject its ownin
   const constructor = find(node => ts.isNewExpression(node) && node.expression.getText(file) === 'CapabilityService') as ts.NewExpression;
   const property = (constructor.arguments![0] as ts.ObjectLiteralExpression).properties.find(node =>
     ts.isPropertyAssignment(node) && node.name.getText(file) === 'guardRecovery') as ts.PropertyAssignment;
-  const create = new Function('runtimes', 'assertPluginUnused', 'externallyOwned', javascript(`
+  const create = new Function('runtimes', 'assertPluginUnused', 'externallyOwned', 'capabilityGate', javascript(`
     let settingsMutation = false;
     const transition = true, capabilityService = { runtimeAvailable: true };
+    const quitting = false, quitPending = false, updateInstalling = false;
+    const cronWakeLaunches = { busy: false };
     return { guard: ${property.initializer.getText(file)}, locked: () => settingsMutation };
   `));
-  const recovery = create(f.pool, assertPluginUnused, f.host.externallyOwned);
+  const gate = new CapabilityGate();
+  const recovery = create(f.pool, assertPluginUnused, f.host.externallyOwned, gate);
   for (const owners of [f.externalPreparing, f.externalWorkers]) {
     owners.add(f.worker);
-    await assert.rejects(recovery.guard('example'), /Stop external tasks before reloading plugins/);
+    await assert.rejects(recovery.guard('example', () => assert.fail('Recovery must not write')), /Stop external tasks before reloading plugins/);
     assert.equal(recovery.locked(), false);
     f.retained();
     owners.delete(f.worker);
   }
-  const release = await recovery.guard('example');
-  assert.equal(recovery.locked(), true);
-  f.retained();
-  release();
+  await gate.run(async () => {
+    await assert.rejects(recovery.guard('example', () => assert.fail('Recovery must not write')), /capability:busy/);
+  });
+  for (const [inventory, reason] of [
+    [undefined, /runtime-ownership-unknown/],
+    [[{ name: 'example__tools', status: 'connected' }], /resource-in-use/],
+  ] as const) {
+    f.transport.mcp = inventory && [...inventory];
+    await assert.rejects(recovery.guard('example', () => assert.fail('Recovery must not write')), reason);
+    assert.equal(recovery.locked(), false);
+    assert.equal(gate.active, false);
+    f.retained();
+  }
+  f.transport.mcp = [{ name: 'other__tools', status: 'connected' }];
+  await recovery.guard('example', async () => {
+    assert.equal(recovery.locked(), true);
+    assert.equal(gate.active, true);
+    f.retained();
+  });
   assert.equal(recovery.locked(), false);
+  assert.equal(gate.active, false);
 });
 
 for (const action of ['plugin-update', 'plugin-remove'] as const) {
@@ -495,7 +520,7 @@ for (const action of ['plugin-update', 'plugin-remove'] as const) {
     for (const mcp of [undefined, [{ name: 'example__tools', status: 'connected' }]]) {
       const f = await fixture();
       f.transport.mcp = mcp;
-      await assert.rejects(f.host.invoke('capabilityMutate', { action, id: 'example' }), /resource-in-use/);
+      await assert.rejects(f.host.invoke('capabilityMutate', { action, id: 'example' }), /resource-in-use|runtime-ownership-unknown/);
       assert.deepEqual(f.state.writes, []);
       f.retained();
     }
@@ -515,6 +540,34 @@ test('actual main rechecks idle after observing plugin consumers', async () => {
   f.retained();
 });
 
+test('an already reserved Cron launch blocks actual main plugin writes without losing Remote', async () => {
+  const f = await fixture();
+  f.state.cronLaunching = true;
+  for (const action of ['plugin-update', 'plugin-remove'] as const)
+    await assert.rejects(f.host.invoke('capabilityMutate', { action, id: 'example' }), /capability:scheduled-work/);
+  assert.deepEqual(f.state.writes, []);
+  assert.equal(f.host.locked(), false);
+  f.retained();
+});
+
+test('actual main refuses a malformed idle report for plugin removal', async () => {
+  const f = await fixture();
+  delete f.transport.state!.pendingMessageCount;
+  await assert.rejects(f.host.invoke('capabilityMutate', { action: 'plugin-remove', id: 'example' }),
+    /capability:runtime-state-unknown/);
+  assert.deepEqual(f.state.writes, []);
+  f.retained();
+});
+
+test('actual main refuses a shared runtime operation even with no target MCP owner', async () => {
+  const f = await fixture();
+  f.worker.operations++;
+  await assert.rejects(f.host.invoke('capabilityMutate', { action: 'plugin-remove', id: 'example' }),
+    /Session operation in progress/);
+  assert.deepEqual(f.state.writes, []);
+  f.retained();
+});
+
 for (const fails of [false, true]) {
   test(`actual shared write blocks Remote input and approval until ${fails ? 'failure' : 'success'} releases its barrier`, async () => {
     const f = await fixture();
@@ -530,7 +583,7 @@ for (const fails of [false, true]) {
     const outcome = fails ? assert.rejects(operation, /capability:storage/) : operation;
     await entering;
     assert.equal(f.host.locked(), true);
-    await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }), /Review the session/);
+    await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }, undefined, () => true), /Review the session/);
     assert.throws(() => f.host.respond(f.worker, { id: 'approval', confirmed: true }), /Desktop is unavailable/);
     assert.deepEqual(f.state.queued, []);
     assert.equal(f.state.answers, 0);
@@ -538,7 +591,7 @@ for (const fails of [false, true]) {
     finish();
     await outcome;
     assert.equal(f.host.locked(), false);
-    await f.host.submit(f.worker, 'accepted after write', () => { f.state.answers++; });
+    await f.host.submit(f.worker, 'accepted after write', () => { f.state.answers++; }, undefined, () => true);
     assert.deepEqual(f.state.queued, ['accepted after write']);
     assert.equal(f.state.answers, 1);
     f.retained();

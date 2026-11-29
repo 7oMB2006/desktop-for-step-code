@@ -28,7 +28,7 @@ test('every action has a fail-closed trusted scope; only verified package operat
     assert.throws(() => capabilityPolicy(action as any), /invalid-input/);
 });
 
-async function fixture(t: test.TestContext, guardRecovery?: (id: string) => Promise<void | (() => void)>) {
+async function fixture(t: test.TestContext, guardRecovery?: (id: string, recover: () => Promise<void>) => Promise<void>) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-operation-policy-')));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   const calls: { type: string; args: any }[] = [];
@@ -313,9 +313,10 @@ test('a pre-existing journal refusal does not claim that the runtime has been mu
 
 test('failed admitted recovery marks runtime unsafe before its guard releases', async t => {
   let protectedAtRelease = false;
-  const f = await fixture(t, async id => {
+  const f = await fixture(t, async (id, recover) => {
     assert.equal(id, 'theme');
-    return () => { protectedAtRelease = !f.service.runtimeAvailable; };
+    try { await recover(); }
+    finally { protectedAtRelease = !f.service.runtimeAvailable; }
   });
   await mkdir(join(f.root, 'plugins'));
   await mkdir(join(f.root, 'desktop-plugins'));

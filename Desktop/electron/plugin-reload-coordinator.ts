@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 import type { PluginReloadReason, PluginReloadRequest, PluginReloadSession, PluginReloadState } from '../src/plugin-reload';
 import type { CapabilityGate } from './capability-gate';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
+import { markPluginReloadUnconfirmed } from './plugin-ownership';
 
 type Target = { worker: SessionRuntime; rpc: SessionRuntime['rpc']; sessionId: string;
   pluginId: string; root: string; view: PluginReloadSession };
@@ -216,13 +217,18 @@ export class PluginReloadCoordinator {
             if (finalReason) { this.wait(target, finalReason, Boolean(plan.whenIdle)); return; }
             target.view.phase = 'applying'; delete target.view.reason;
             const status = await this.request(target, 'reload');
+            if (status === 'failed') markPluginReloadUnconfirmed(target.rpc, target.pluginId);
             if (!this.current(target)) this.wait(target, 'changed', false);
             else if (status === 'applied') target.view.phase = 'applied';
             else if (status === 'busy') this.wait(target, 'occupied', Boolean(plan.whenIdle));
             else if (status === 'unsupported' || status === 'absent') this.wait(target, status, false);
             else { target.view.phase = 'failed'; target.view.reason = 'failed'; }
           } catch {
-            if (target.view.phase === 'applying') { target.view.phase = 'failed'; target.view.reason = 'failed'; }
+            if (target.view.phase === 'applying') {
+              // An RPC timeout does not cancel native rediscovery or child startup.
+              markPluginReloadUnconfirmed(target.rpc, target.pluginId);
+              target.view.phase = 'failed'; target.view.reason = 'failed';
+            }
             else { target.view.phase = 'cancelled'; target.view.reason = 'changed'; }
           }
         });

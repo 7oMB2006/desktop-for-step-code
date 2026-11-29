@@ -62,16 +62,18 @@ function assertionBlock(startText: string, endText: string, ...parameters: strin
     ${body!.slice(start, end).map(node => node.getText(capabilities)).join('\n')}
   })();`);
 }
-const verifyBlocked = assertionBlock('const unavailableHistory =', 'assert.ok((await page.evaluate',
-  'page', 'assert', 'openExampleRemoval', 'beforeBlockedRemoval', 'window', 'sessionFile', 'rename');
-function blockedFixture(overrides: { owners?: number; buttons?: number; runtimeId?: string; sessionId?: string; messages?: readonly unknown[] } = {}) {
+const verifyBlocked = assertionBlock('const canRelease =', 'assert.ok((await page.evaluate',
+  'page', 'assert', 'openExampleRemoval', 'beforeBlockedRemoval', 'window', 'sessionFile', 'rename', 'process');
+function blockedFixture(platform: 'win32' | 'darwin',
+  overrides: { owners?: number; buttons?: number; runtimeId?: string; sessionId?: string; messages?: readonly unknown[] } = {}) {
   const events: string[] = [];
   const before = { runtimeId: 'resident', state: { sessionId: 'empty' }, messages: [] };
   const after = { runtimeId: overrides.runtimeId ?? before.runtimeId,
     state: { sessionId: overrides.sessionId ?? before.state.sessionId }, messages: overrides.messages ?? [] };
   const dialog = {
     getByText(text: string | RegExp) {
-      assert.ok(text === '需要重新检查' || String(text).includes('持久历史'));
+      if (typeof text === 'string') assert.equal(text, '需要重新检查');
+      else assert.match(platform === 'win32' ? '会话尚无可用的持久历史' : '当前平台尚未提供可验证的自动释放', text);
       return { async waitFor() { events.push('blocked-reason'); } };
     },
     locator(selector: string) {
@@ -97,23 +99,31 @@ function blockedFixture(overrides: { owners?: number; buttons?: number; runtimeI
     events.push(available ? 'hide-history' : 'restore-history');
     available = !available;
   };
-  return { events, run: () => verifyBlocked(page, assert, async () => dialog, before, window, sessionFile, rename) };
+  return { events, run: () => verifyBlocked(page, assert, async () => dialog, before, window, sessionFile, rename, { platform }) };
 }
-test('Occupied removal acceptance cancels read-only preflight and verifies unchanged session identity and history', async () => {
-  const value = blockedFixture();
-  await value.run();
-  assert.deepEqual(value.events, ['hide-history', 'blocked-reason', 'blocked-reason', 'cancel', 'hidden', 'restore-history', 'snapshot']);
-});
-for (const [name, overrides] of [
-  ['missing owner', { owners: 0 }], ['unsafe apply action', { buttons: 1 }],
-  ['replaced worker', { runtimeId: 'replacement' }], ['replaced session', { sessionId: 'other' }],
-  ['modified history', { messages: [{ role: 'user', content: 'unexpected' }] }],
-] as const) {
-  test(`Occupied removal acceptance rejects ${name}`, async () => {
-    const value = blockedFixture(overrides);
-    await assert.rejects(value.run(), assert.AssertionError);
-    assert.ok(value.events.includes('restore-history'));
+for (const platform of ['win32', 'darwin'] as const) {
+  const canRelease = platform === 'win32';
+  test(`Occupied removal acceptance verifies read-only preflight on ${platform}`, async () => {
+    const value = blockedFixture(platform);
+    await value.run();
+    assert.deepEqual(value.events, [
+      ...(canRelease ? ['hide-history'] : []),
+      'blocked-reason', 'blocked-reason', 'cancel', 'hidden',
+      ...(canRelease ? ['restore-history'] : []),
+      'snapshot',
+    ]);
   });
+  for (const [name, overrides] of [
+    ['missing owner', { owners: 0 }], ['unsafe apply action', { buttons: 1 }],
+    ['replaced worker', { runtimeId: 'replacement' }], ['replaced session', { sessionId: 'other' }],
+    ['modified history', { messages: [{ role: 'user', content: 'unexpected' }] }],
+  ] as const) {
+    test(`Occupied removal acceptance rejects ${name} on ${platform}`, async () => {
+      const value = blockedFixture(platform, overrides);
+      await assert.rejects(value.run(), assert.AssertionError);
+      assert.equal(value.events.includes('restore-history'), canRelease);
+    });
+  }
 }
 
 const verifyRemoved = assertionBlock('assert.equal(removedOperation.phase', "await removal.getByRole('button'",

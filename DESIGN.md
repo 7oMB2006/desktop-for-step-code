@@ -39,6 +39,11 @@ force-stop action. Uninstall remains destructive even without runtime owners and
 always requires confirmation. Keep conversation history, unrelated MCP settings
 and production profiles outside removal scope. A failed release blocks deletion;
 an uncertain result offers review instead of an automatic retry.
+An idle affected Remote session can pause forwarding during confirmed maintenance.
+Name the pause in the confirmation action. Preserve the channel authorization and
+show forwarding recovery separately from package and session recovery. When
+forwarding cannot resume, open the corresponding session in Remote Access rather
+than asking the user to unbind or repeat the plugin operation.
 Update blockers list affected sessions without a disclosure. Viewing saved
 details does not start another update. A configuration mismatch is separate
 from ownership, and explicit configuration setup changes are disclosed before

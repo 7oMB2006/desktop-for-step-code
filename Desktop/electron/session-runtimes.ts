@@ -129,6 +129,7 @@ interface RuntimeIdleOptions {
   allowStoppingBackgroundCommands?: boolean;
   recheckChangedCommandState?: boolean;
   allowRemote?: boolean;
+  previewRemotePause?: boolean;
   resources?: boolean;
   allowWaitingCron?: boolean;
   verifyState?: boolean;
@@ -928,7 +929,7 @@ export class SessionRuntimes {
     const assertHost = () => {
       if (this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== sessionId)
         throw new RuntimeIdleError('Session operation in progress');
-      if (worker.remoteAttached && !(options.stopHost === false && options.allowRemote))
+      if (worker.remoteAttached && !(options.stopHost === false && options.allowRemote) && !options.previewRemotePause)
         throw new RuntimeIdleError('Unbind Remote before changing this session runtime');
       if ((requireConnected || worker.remoteAttached && options.allowRemote) && worker.status !== 'connected')
         throw new Error('Runtime is not connected');

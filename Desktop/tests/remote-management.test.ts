@@ -146,7 +146,7 @@ async function fixture() {
     invoke(method: string, ...args: unknown[]): Promise<unknown>;
     guardIdle(options?: { stopHost?: boolean; resources?: boolean }): Promise<void>;
     externallyOwned(worker: SessionRuntime): boolean;
-    submit(worker: SessionRuntime, message: string, accepted: (id: string) => void): Promise<void>;
+    submit: RemoteHost['submit'];
     respond(worker: SessionRuntime, answer: object): void;
   };
   return { host, state, worker, pool, transport, externalPreparing, externalWorkers, retained() {
@@ -207,7 +207,7 @@ for (const ownership of ['preparing', 'retained'] as const) {
 test('actual main Remote cannot submit or answer approvals for an external-owned task', async () => {
   const f = await fixture();
   f.externalWorkers.add(f.worker);
-  await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }),
+  await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }, undefined, () => true),
     /This session belongs to an external task/);
   assert.throws(() => f.host.respond(f.worker, { id: 'approval', confirmed: true }),
     /Review external task approvals locally/);
@@ -583,7 +583,7 @@ for (const fails of [false, true]) {
     const outcome = fails ? assert.rejects(operation, /capability:storage/) : operation;
     await entering;
     assert.equal(f.host.locked(), true);
-    await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }), /Review the session/);
+    await assert.rejects(f.host.submit(f.worker, 'not accepted', () => { f.state.answers++; }, undefined, () => true), /Review the session/);
     assert.throws(() => f.host.respond(f.worker, { id: 'approval', confirmed: true }), /Desktop is unavailable/);
     assert.deepEqual(f.state.queued, []);
     assert.equal(f.state.answers, 0);
@@ -591,7 +591,7 @@ for (const fails of [false, true]) {
     finish();
     await outcome;
     assert.equal(f.host.locked(), false);
-    await f.host.submit(f.worker, 'accepted after write', () => { f.state.answers++; });
+    await f.host.submit(f.worker, 'accepted after write', () => { f.state.answers++; }, undefined, () => true);
     assert.deepEqual(f.state.queued, ['accepted after write']);
     assert.equal(f.state.answers, 1);
     f.retained();

@@ -37,6 +37,7 @@ export function pluginUpdateChangeText(code: string, zh: boolean) {
     'runtime-ownership-unknown': ['无法核实插件占用，请等待运行时连接后重新检查', 'Plugin ownership could not be verified. Wait for the runtime to connect, then check again'],
     'runtime-state-unknown': ['无法核实会话是否空闲，请重新检查', 'Session activity could not be verified. Check again'],
     'runtime-protected': ['以下运行实例受 Remote 或外部任务保护', 'These runtimes are managed by Remote or an external task'],
+    'remote-maintenance-unavailable': ['暂无法暂停远程回传，请检查对应会话的远程连接', 'Remote forwarding could not be paused. Check the affected remote connection'],
     'runtime-plugin-starting': ['插件仍在启动，请等待后重新检查', 'The plugin is still starting. Wait, then check again'],
     'runtime-cleanup-unconfirmed': ['尚无法确认旧进程已退出。请稍后重新检查；仍失败时，退出并重新打开 DFSC', 'Could not verify process exit. Check again shortly. If it persists, quit and reopen DFSC'],
     'runtime-changed': ['会话状态已变化，请重新检查', 'Session state changed; check again'],
@@ -49,18 +50,23 @@ const sessionReasons: Record<PluginUpdateSessionReason, [string, string]> = {
   'cleanup-unconfirmed': ['插件失败，退出未确认', 'Plugin failed; exit unverified'],
   'ownership-unknown': ['无法核实插件占用', 'Plugin ownership unverified'],
   'plugin-starting': ['等待插件启动结束', 'Waiting for plugin startup'],
-  'remote-attached': ['需先解除 Remote 绑定', 'Unbind Remote first'],
+  'remote-attached': ['请先退出此会话的回传', 'Stop forwarding this session first'],
   external: ['由外部任务管理', 'Managed by an external task'],
   'shared-runtime-busy': ['等待会话空闲，非插件占用', 'Waiting for idle; not a plugin owner'],
   'target-runtime-busy': ['插件未释放，等待会话空闲', 'Plugin not released; waiting for idle'],
   'runtime-state-unknown': ['无法核实会话状态', 'Session state unverified'],
   'history-unavailable': ['缺少可恢复的会话历史', 'No restorable session history'],
   'release-unsupported': ['请先手动重启会话', 'Restart the session manually first'],
+  'pending-approval': ['有待处理的审批', 'Approval pending'],
+  'queued-input': ['有消息排队', 'Messages are queued'],
+  'remote-input-pending': ['有远程消息待处理', 'Remote input still pending'],
+  'remote-task-active': ['远程任务正在运行', 'Remote task running'],
+  'remote-unavailable': ['暂无法暂停远程回传', 'Remote forwarding cannot be paused yet'],
 };
 export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession, onRemote }: {
   panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(): void; onCheck(): void;
   onSession?(sessionId: string): void;
-  onRemote?(): void;
+  onRemote?(sessionId?: string): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -84,6 +90,9 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
   const blocked = preflight?.readiness === 'blocked';
   const ready = preflight?.readiness === 'ready';
   const sessions = operation?.sessions ?? preflight?.sessions ?? [];
+  const pauseRemote = needsRelease && sessions.some(item => item.remotePause);
+  const remoteNeedsAttention = operation?.sessions.some(item => item.remote === 'not-restored');
+  const showAffectedSessions = !running && ((!operation && (blocked || pauseRemote || !removing)) || remoteNeedsAttention);
   const phases = sessions.map((item): PluginInstancePhase => {
     if (!('restoration' in item)) return item.status === 'idle' ? 'idle' : item.status === 'busy' ? 'occupied' : 'unknown';
     if (item.restoration === 'unknown') return 'unknown';
@@ -107,16 +116,21 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
       : phase === 'restoring' ? t('正在恢复会话', 'Restoring sessions') : title;
   const version = operation?.version ?? preflight?.version ?? panel.version;
   const sessionList = <ul className="pc-update-sessions">{sessions.map(item => <li key={item.runtimeId}>
-    <span>{item.name}</span><small>{'restoration' in item ? item.restoration === 'restored' ? t('已恢复', 'Restored')
+    <span>{item.name}</span><small>{'restoration' in item ? item.restoration === 'restored' ? t('会话已恢复', 'Session restored')
       : item.restoration === 'failed' ? t('未恢复', 'Not restored')
         : item.restoration === 'unknown' ? t('状态待核对', 'Needs review')
           : item.restoration === 'untouched' ? t('未中断', 'Not interrupted') : t('待恢复', 'Pending restoration')
+      : item.remotePause ? t('空闲，将暂停远程回传', 'Idle; Remote forwarding will pause')
       : item.reason ? sessionReasons[item.reason][zh ? 0 : 1]
       : item.status === 'idle' ? needsRelease ? t('空闲，将重启', 'Idle; will restart') : t('空闲', 'Idle')
-        : item.status === 'busy' ? t('需先处理任务', 'Work needs attention') : t('状态未知', 'Unknown')}</small>
-    {!running && item.reason === 'remote-attached' && onRemote ? <button className="icon-button"
-      aria-label={t('打开 Remote', 'Open Remote')} data-tooltip={t('打开 Remote', 'Open Remote')}
-      onClick={onRemote}><ArrowUpRight size={14}/></button>
+        : item.status === 'busy' ? t('需先处理任务', 'Work needs attention') : t('状态未知', 'Unknown')}
+      {'remote' in item && (item.remote === 'restored' ? t(' · 回传已恢复', ' · Forwarding resumed')
+        : item.remote === 'not-restored' ? t(' · 回传未恢复', ' · Forwarding not restored')
+          : item.remote === 'paused' ? t(' · 回传已暂停', ' · Forwarding paused') : null)}</small>
+    {!running && (item.reason === 'remote-attached' || item.reason === 'remote-unavailable'
+      || 'remote' in item && item.remote === 'not-restored') && onRemote ? <button className="icon-button"
+      aria-label={t('查看远程会话', 'View remote session')} data-tooltip={t('查看远程会话', 'View remote session')}
+      onClick={() => onRemote(item.sessionId)}><ArrowUpRight size={14}/></button>
       : !running && (removing || !needsRelease) && item.sessionId && onSession && <button className="icon-button"
       aria-label={t(`查看会话 ${item.name}`, `View session ${item.name}`)} data-tooltip={t('打开会话', 'Open session')}
       onClick={() => onSession(item.sessionId!)}><ArrowUpRight size={14}/></button>}
@@ -140,8 +154,11 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     {!operation && !removing && blocked && !!sessions.length && <p>{t(
       '请按下方原因处理后重新检查。不会强行停止任何任务。',
       'Review the reasons below, then check again. Work will not be forcibly stopped.')}</p>}
+    {!operation && pauseRemote && <p>{t(
+      '重启受影响的会话，只暂停标记的远程回传。飞书连接和授权保留；暂停期间的消息不会接收，会话恢复后尝试接回。',
+      'Affected sessions will restart, and only the marked sessions will pause forwarding. Feishu stays connected and authorized. Input to a paused session is not accepted; forwarding is retried once the session is restored.')}</p>}
     {running && <p>{t('关闭此窗口不会取消操作。', 'Closing this window will not cancel the operation.')}</p>}
-    {!!sessions.length && (!removing && !operation && !running ? sessionList : <CapabilityDisclosure key={`${panel.pluginId}:${panel.intent ?? 'update'}`}
+    {!!sessions.length && (showAffectedSessions ? sessionList : <CapabilityDisclosure key={`${panel.pluginId}:${panel.intent ?? 'update'}`}
       className="pc-operation-instances" label={<span className="pc-reload-heading">
         <span>{t('运行实例', 'Running instances')}</span><PluginInstanceRing phases={phases} language={language} doneLabel={t('已恢复', 'restored')}/>
         <span key={countLabel} className="lc-instance-count" role="status">{countLabel}</span>
@@ -157,9 +174,14 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     {operation?.installation === 'committed' && operation.sessions.some(item => item.restoration !== 'restored') &&
       <p>{removing ? t('插件已卸载，但部分会话未恢复。请打开对应会话处理，不要重复卸载。', 'The plugin was removed, but some sessions need recovery. Open those sessions; do not repeat removal.')
         : t('新版已安装，但部分会话未恢复。请查看对应会话并重启，不要重复更新。', 'The new version is installed, but some sessions need recovery. Open those sessions and restart them; do not repeat the update.')}</p>}
+    {remoteNeedsAttention && <p>{t(
+      '远程回传未恢复。请在远程访问中检查对应会话，不必重复插件操作。',
+      'Remote forwarding did not resume. Check the affected session in Remote Access; do not repeat the plugin operation.')}</p>}
     <footer><button autoFocus onClick={onClose}>{running || operation ? t('关闭', 'Close') : t('取消', 'Cancel')}</button>
       {!running && !operation && (needsRelease || ready) && <button className={removing ? 'pc-danger-button' : 'primary'} onClick={onApply}>
-        {removing ? <Trash2 size={14}/> : <RotateCcw size={14}/>}{removing ? needsRelease ? t('释放占用并卸载', 'Release sessions and uninstall') : t('卸载插件', 'Uninstall plugin')
+        {removing ? <Trash2 size={14}/> : <RotateCcw size={14}/>}{pauseRemote
+          ? removing ? t('暂停回传并卸载', 'Pause forwarding and uninstall') : t('暂停回传并更新', 'Pause forwarding and update')
+          : removing ? needsRelease ? t('释放占用并卸载', 'Release sessions and uninstall') : t('卸载插件', 'Uninstall plugin')
           : needsRelease ? t('重启相关会话并更新', 'Restart affected sessions and update') : t('安装更新', 'Install update')}</button>}
       {!running && !panel.checkUnavailable && (!operation && !needsRelease && !ready
         || operation?.installation === 'unchanged') && <button onClick={onCheck}>

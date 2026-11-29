@@ -39,6 +39,8 @@ function fixture(config: {
   warnings?: string[];
   removal?: boolean;
   failMutation?: boolean;
+  remoteHandoff?: boolean;
+  failForwarding?: boolean;
 } = {}) {
   const events: Event[] = [], restored: string[] = [], released: string[] = [];
   const enteredMutation = deferred(), finishMutation = deferred();
@@ -131,6 +133,19 @@ function fixture(config: {
       return () => { record('unlock'); locked = false; };
     },
     external: () => false,
+    ...(config.remoteHandoff && { remote: {
+      maintenanceBlocker: () => undefined,
+      pauseForMaintenance(worker: SessionRuntime) {
+        record('remote-pause', { runtimeId: worker.id });
+        worker.remoteAttached = false;
+        return { ready: Promise.resolve(), async finish(replacement?: SessionRuntime) {
+          record('remote-finish', { runtimeId: worker.id });
+          if (!replacement || config.failForwarding) return false;
+          replacement.remoteAttached = true;
+          return true;
+        } };
+      },
+    } }),
     canRestore: () => true,
     async restore(lease) {
       record('restore', { runtimeId: lease.worker.id });
@@ -305,7 +320,39 @@ for (const removal of [false, true]) {
     assert.deepEqual(f.released, []);
     assert.equal(f.workers[0].remoteAttached, true);
   });
+  test(`idle Remote ownership yields without touching another binding (${removal ? 'removal' : 'update'})`, async () => {
+    const f = fixture({ removal, remoteHandoff: true, workers: [{ remote: true }, { remote: true, used: false }] });
+    const preview = await f.coordinator.preflight(request);
+    assert.deepEqual(preview.sessions.map(item => [item.runtimeId, item.remotePause]), [[f.workers[0].id, true]]);
+    assert.equal(preview.readiness, 'needs-release');
+    const result = await f.coordinator.apply({ token: preview.token, release: true });
+    assert.equal(result.installation, 'committed');
+    assert.equal(result.sessions[0].remote, 'restored');
+    assert.deepEqual(f.events.filter(event => ['remote-pause', 'release', 'restore', 'remote-finish'].includes(event.kind))
+      .map(event => [event.kind, event.runtimeId, event.locked]), ['remote-pause', 'release', 'restore', 'remote-finish']
+      .map(kind => [kind, f.workers[0].id, true]));
+    assert.equal(f.workers[1].remoteAttached, true);
+  });
 }
+
+test('Remote forwarding failure does not make a committed plugin operation retryable', async () => {
+  const f = fixture({ remoteHandoff: true, failForwarding: true, workers: [{ remote: true }] });
+  const preview = await f.coordinator.preflight(request);
+  const result = await f.coordinator.apply({ token: preview.token, release: true });
+  assert.deepEqual([result.phase, result.installation, result.sessions[0].restoration, result.sessions[0].remote],
+    ['attention', 'committed', 'restored', 'not-restored']);
+});
+
+test('a new Remote attachment cannot extend previously confirmed restart scope', async () => {
+  const f = fixture({ remoteHandoff: true });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.readiness, 'needs-release');
+  f.workers[0].remoteAttached = true;
+  const result = await f.coordinator.apply({ token: preview.token, release: true });
+  assert.deepEqual([result.installation, result.error], ['unchanged', 'capability:runtime-changed']);
+  assert.deepEqual(f.released, []);
+  assert.equal(f.workers[0].remoteAttached, true);
+});
 
 test('an unproved failed service and a hosted pending service are not false no-owner results', async () => {
   const f = fixture({ workers: [{ mcpStatus: 'failed', remote: true }, { mcpStatus: 'pending' }] });

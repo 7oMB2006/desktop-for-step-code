@@ -443,14 +443,23 @@ function remoteFixture(gate: CapabilityGate) {
     { runtimeEvent: () => { events.push('ui-expired'); } }, gate,
     { retains: (value: SessionRuntime) => externalWorkers.has(value) });
   return {
-    state, worker, queued, answers, events, externalWorkers,
-    submit: () => current().submit(worker, 'remote input', id => { events.push(`accepted:${id}`); }),
+    state, worker, queued, answers, events, externalWorkers, runtimes,
+    submit: (valid = () => true) => current().submit(worker, 'remote input', id => { events.push(`accepted:${id}`); }, undefined, valid),
     respond: () => current().respond(worker, { id: 'approval', confirmed: true }),
     approval: () => worker.pendingUI.set('approval', {
       type: 'extension_ui_request', runtimeId: worker.id, id: 'approval', method: 'confirm', title: 'Fixture approval',
     } satisfies UIRequest),
   };
 }
+
+test('actual main Remote rechecks route authorization immediately before enqueue', async () => {
+  const f = remoteFixture(new CapabilityGate());
+  let valid = true;
+  f.runtimes.assertExecutionReady = async () => { valid = false; };
+  await assert.rejects(f.submit(() => valid), /Remote session identity changed/);
+  assert.deepEqual(f.queued, []);
+  assert.deepEqual(f.events, []);
+});
 
 test('actual main Remote cannot submit or answer approvals for an external-owned task', async () => {
   const f = fixture(), remote = remoteFixture(f.gate);

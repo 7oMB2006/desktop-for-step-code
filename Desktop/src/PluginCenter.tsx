@@ -67,7 +67,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   onChanged(): Promise<void>; onRestart(): Promise<void>; onManageMcp(name?: string): void; onBack(): void;
   onOpenDesktop?(plugin: CapabilityPlugin): void;
   onOpenSession?(id: string): Promise<void>;
-  onOpenRemote?(): void;
+  onOpenRemote?(sessionId?: string): void;
 }) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const [catalog, setCatalog] = useState<CapabilityCatalog>();
@@ -925,7 +925,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setReloadNotice(null)} onDetails={() => {}}/></div>}
     <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language}
       onClose={() => setRemovalOpen(false)} onApply={() => void applyRemoval()}
-      onRemote={onOpenRemote ? () => navigate(() => { setRemovalOpen(false); onOpenRemote(); }) : undefined}
+      onRemote={onOpenRemote ? sessionId => navigate(() => { if (!sessionId) setRemovalOpen(false); onOpenRemote(sessionId); }) : undefined}
       onCheck={() => {
         const plugin = catalog?.plugins.find(item => item.id === removalPanel?.pluginId);
         if (plugin) void requestRemoval(plugin);
@@ -936,7 +936,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       }) : undefined}/>
     <PluginUpdateDialog panel={updatePanelId ? updatePanels[updatePanelId] : undefined} open={active && Boolean(updatePanelId)}
       language={language} onClose={() => setUpdatePanelId(undefined)} onApply={continueUpdate} onCheck={recheckUpdate}
-      onRemote={onOpenRemote ? () => navigate(() => { setUpdatePanelId(undefined); onOpenRemote(); }) : undefined}
+      onRemote={onOpenRemote ? sessionId => navigate(() => { if (!sessionId) setUpdatePanelId(undefined); onOpenRemote(sessionId); }) : undefined}
       onSession={onOpenSession ? sessionId => navigate(() => {
         setUpdatePanelId(undefined);
         void onOpenSession(sessionId).catch(error => setError(capabilityErrorText(error, language === 'zh')));

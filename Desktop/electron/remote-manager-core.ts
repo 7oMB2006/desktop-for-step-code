@@ -35,7 +35,8 @@ export interface RemoteHost {
   createSession(workspace: string): Promise<SessionRuntime>;
   worker(runtimeId: string, sessionId: string): SessionRuntime;
   queued?(worker: SessionRuntime): number;
-  submit(worker: SessionRuntime, message: string, accepted: (queueId: string) => void, images?: RemoteImage[]): Promise<void>;
+  submit(worker: SessionRuntime, message: string, accepted: (queueId: string) => void, images: RemoteImage[] | undefined,
+    valid: () => boolean): Promise<void>;
   withdraw?(worker: SessionRuntime, queueId: string): boolean;
   loadImages?(channel: RemoteChannel, bindingId: string, messageId: string, keys: string[], valid: () => boolean): Promise<RemoteImage[]>;
   sendImage?(channel: RemoteChannel, bindingId: string, sessionId: string, worker: SessionRuntime, path: string, valid: () => boolean, signal?: AbortSignal): Promise<{ messageId: string }>;
@@ -59,8 +60,15 @@ interface Binding {
   imagesAllowed?: boolean;
   imageSetting?: boolean;
   selectionRevision?: number;
+  selecting?: number;
+  maintenanceEpochs?: Map<string, number>;
   unconfirmed?: boolean;
 }
+export interface RemoteMaintenanceLease {
+  ready: Promise<void>;
+  finish(worker?: SessionRuntime): Promise<boolean>;
+}
+class RemoteMaintenanceError extends Error {}
 interface Decision { target: Target; id: string; request: UIRequest; signature: string; key: string; expiresAt: number; expired?: boolean; timer?: NodeJS.Timeout }
 interface InputReceipt {
   target: Target; queueId?: string; state: 'receiving' | 'queued' | 'dispatching' | 'delivered' | 'unknown' | 'removed';
@@ -188,6 +196,9 @@ export class RemoteManager {
   private input = Promise.resolve();
   private routing: Promise<Target | undefined> = Promise.resolve(undefined);
   private inputCount = 0;
+  private maintenanceEpoch = 0;
+  private maintenance = new Map<string, { binding: Binding; cancelled: boolean }>();
+  private retiredTargets = new WeakSet<Target>();
   private cards = new Map<string, Card>();
   private pumping?: object;
   private remembered?: SavedRemote;
@@ -309,6 +320,7 @@ export class RemoteManager {
   }
   retains(worker: SessionRuntime) { return [...this.binding?.targets.values() ?? []].some(target => target.worker === worker); }
   private current(target: Target | undefined): Target {
+    if (target && this.retiredTargets.has(target)) throw new RemoteMaintenanceError();
     if (!target || this.binding?.targets.get(target.session.sessionId) !== target
       || !this.binding.workspaces.includes(target.session.workspace)
       || this.host.worker(target.worker.id, target.session.sessionId) !== target.worker
@@ -335,7 +347,8 @@ export class RemoteManager {
     if (this.binding !== binding || this.state.status !== 'connected') throw new Error('Remote authorization is no longer available');
   }
   private makeRoom(binding: Binding) {
-    if (binding.targets.size < 8) return;
+    const paused = [...this.maintenance.values()].filter(lease => lease.binding === binding).length;
+    if (binding.targets.size + paused < 8) return;
     const idle = [...binding.targets.values()].find(target => target !== binding.current && !target.runId && !target.receipts.size
       && !target.worker.busy && !target.worker.queued && !target.worker.pendingUI.size && !target.worker.operations
       && !target.worker.mutating && !target.worker.stopping && !target.worker.state?.isCompacting
@@ -357,19 +370,29 @@ export class RemoteManager {
     const existing = binding.targets.get(session.sessionId);
     if (existing) return this.current(existing);
     this.makeRoom(binding);
-    const target: Target = { worker, rpc: worker.rpc, session: { ...session, runtimeId: worker.id }, projection: '', receipts: new Map(), progress: new RemoteToolProgress() };
+    const target = this.target(worker, session);
     worker.remoteAttached = true; binding.targets.set(session.sessionId, target); this.ref(binding, session.sessionId);
     void this.channel?.request('sessionScope', { bindingId: binding.id, sessionKey: session.sessionId, active: true }).catch(() => {});
     return target;
   }
-  private async select(binding: Binding, sessionId: string, revision = binding.selectionRevision) {
+  private target(worker: SessionRuntime, session: RemoteSession): Target {
+    return { worker, rpc: worker.rpc, session: { ...session, runtimeId: worker.id }, projection: '',
+      receipts: new Map(), progress: new RemoteToolProgress() };
+  }
+  private assertSelectionAllowed(binding: Binding, sessionId: string, admittedAt: number) {
+    if (this.maintenance.get(sessionId)?.binding === binding || (binding.maintenanceEpochs?.get(sessionId) ?? 0) > admittedAt)
+      throw new RemoteMaintenanceError();
+  }
+  private async select(binding: Binding, sessionId: string, revision = binding.selectionRevision, admittedAt = this.maintenanceEpoch) {
     this.assertBinding(binding);
+    this.assertSelectionAllowed(binding, sessionId, admittedAt);
     const session = this.host.sessions().find(item => item.sessionId === sessionId && binding.workspaces.includes(item.workspace));
     if (!session) throw new Error('Session is unavailable or outside the authorized scope');
     const target = binding.targets.get(sessionId);
     if (!target) this.makeRoom(binding);
     const worker = target ? this.current(target).worker : await this.host.prepare(sessionId, this.recovering);
     this.assertBinding(binding);
+    this.assertSelectionAllowed(binding, sessionId, admittedAt);
     if (binding.selectionRevision !== revision) throw new Error('Selection was superseded by a forwarding change');
     const current = this.host.sessions().find(item => item.sessionId === sessionId && item.workspace === session.workspace);
     if (!current) throw new Error('Session changed while opening');
@@ -391,11 +414,14 @@ export class RemoteManager {
   private queue(binding: Binding, operation: (target?: Target) => Promise<void>, selects = false, detaches = false) {
     const route = this.routing;
     const revision = binding.selectionRevision;
+    if (selects) binding.selecting = (binding.selecting ?? 0) + 1;
     const pending = this.input.then(async () => {
       const target = await route;
       this.assertBinding(binding);
       if (selects && revision !== binding.selectionRevision) throw new Error('Selection was superseded by a forwarding change');
       await operation(target);
+    }).finally(() => {
+      if (selects) binding.selecting = (binding.selecting ?? 1) - 1;
     });
     this.input = pending.catch(() => {});
     // Each accepted message retains the selection barrier before it, not a later global selection.
@@ -408,10 +434,7 @@ export class RemoteManager {
       });
     return pending;
   }
-  private async detach(binding: Binding, target: Target, invalidateSelections = true) {
-    this.assertBinding(binding);
-    this.current(target);
-    if (invalidateSelections) binding.selectionRevision = (binding.selectionRevision ?? 0) + 1;
+  private dropTarget(binding: Binding, target: Target) {
     clearTimeout(target.timer);
     this.clearReceipts(target, true);
     target.worker.remoteAttached = false;
@@ -421,13 +444,96 @@ export class RemoteManager {
       clearTimeout(decision.timer); this.decisions.delete(token);
       void this.channel?.request('revoke', { token, status: 'unavailable' }).catch(() => {});
     }
+  }
+  private async detach(binding: Binding, target: Target, invalidateSelections = true) {
+    if (this.binding !== binding || !['connected', 'degraded'].includes(this.state.status))
+      throw new Error('Remote authorization is no longer available');
+    this.current(target);
+    if (invalidateSelections) binding.selectionRevision = (binding.selectionRevision ?? 0) + 1;
+    this.dropTarget(binding, target);
     if (binding.current === target) {
       binding.current = undefined; binding.unconfirmed = true;
       if (invalidateSelections) this.routing = Promise.resolve(undefined);
     }
     this.publish();
-    await this.channel?.request('sessionScope', { bindingId: binding.id, sessionKey: target.session.sessionId, active: false });
-    await this.saveSelection(binding);
+    const [, saved] = await Promise.all([
+      this.channel?.request('sessionScope', { bindingId: binding.id, sessionKey: target.session.sessionId, active: false }),
+      this.saveSelection(binding),
+    ]);
+    if (!saved) throw new Error('Could not save forwarding selection');
+  }
+  maintenanceBlocker(worker: SessionRuntime): 'remote-input-pending' | 'remote-task-active' | 'remote-unavailable' | undefined {
+    const binding = this.binding, sessionId = worker.state?.sessionId;
+    const target = sessionId && binding?.targets.get(sessionId);
+    if (!worker.remoteAttached) return;
+    if (!binding || !target || target.worker !== worker || target.rpc !== worker.rpc
+      || !this.channel || this.state.status !== 'connected' || this.setupBusy || this.recovering)
+      return 'remote-unavailable';
+    if (target.receipts.size || [...this.receipts.values()].some(receipt => receipt.target === target && !receipt.recalled))
+      return 'remote-input-pending';
+    if (target.runId) return 'remote-task-active';
+  }
+  pauseForMaintenance(worker: SessionRuntime): RemoteMaintenanceLease {
+    if (!worker.remoteAttached || this.maintenanceBlocker(worker) || worker.pendingUI.size || worker.queued
+      || worker.submissions || worker.busy || worker.runActive || worker.state?.pendingMessageCount)
+      throw new Error('capability:remote-maintenance-unavailable');
+    const binding = this.binding!, channel = this.channel!, generation = this.generation;
+    const target = this.current(binding.targets.get(worker.state!.sessionId!));
+    const { sessionId, workspace } = target.session;
+    const route = this.routing, wasCurrent = binding.current === target && !binding.selecting && !binding.unconfirmed;
+    const entry = { binding, cancelled: false };
+    const active = () => this.binding === binding && this.channel === channel && this.generation === generation
+      && this.state.status === 'connected' && this.maintenance.get(sessionId) === entry && !entry.cancelled;
+    this.maintenance.set(sessionId, entry);
+    (binding.maintenanceEpochs ??= new Map()).set(sessionId, ++this.maintenanceEpoch);
+    this.retiredTargets.add(target);
+    this.dropTarget(binding, target);
+    if (binding.current === target) binding.current = undefined;
+    this.publish();
+    const scope = { bindingId: binding.id, sessionKey: sessionId };
+    const ready = Promise.allSettled([
+      channel.request('sessionScope', { ...scope, active: false }),
+      this.saveSelection(binding),
+    ]).then(([scopeResult, saved]) => {
+      if (scopeResult.status !== 'fulfilled' || saved.status !== 'fulfilled' || !saved.value)
+        throw new Error('capability:remote-maintenance-unavailable');
+    });
+    let finished = false;
+    return { ready, finish: async replacement => {
+      if (finished) return false;
+      finished = true;
+      let activated = false;
+      try {
+        await ready;
+        if (!replacement || !active() || !binding.workspaces.includes(workspace)) return false;
+        const validReplacement = () => replacement.status === 'connected' && !replacement.failed && !replacement.interrupted
+          && !replacement.pendingUI.size && this.host.worker(replacement.id, sessionId) === replacement
+          && this.host.sessions().some(session => session.sessionId === sessionId && session.workspace === workspace
+            && session.runtimeId === replacement.id);
+        if (!validReplacement()) return false;
+        activated = true;
+        await channel.request('sessionScope', { ...scope, active: true });
+        if (!active() || !validReplacement()) return false;
+        const fresh = this.target(replacement, target.session);
+        binding.targets.set(sessionId, fresh); replacement.remoteAttached = true;
+        if (wasCurrent && this.routing === route && !binding.current && !binding.selecting) {
+          binding.current = fresh; this.routing = Promise.resolve(fresh);
+        }
+        this.publish();
+        activated = false;
+        if (binding.current === fresh) await this.saveSelection(binding);
+        return this.binding === binding && binding.targets.get(sessionId) === fresh;
+      } catch { return false; }
+      finally {
+        // Keep this session fenced until cleanup has been sent to the same helper.
+        if (activated && this.binding === binding && this.channel === channel)
+          await channel.request('sessionScope', { ...scope, active: false }).catch(() => {});
+        if (this.maintenance.get(sessionId) === entry) this.maintenance.delete(sessionId);
+        if (this.binding === binding && this.routing === route && !binding.current) {
+          binding.unconfirmed = true; this.routing = Promise.resolve(undefined); this.publish();
+        }
+      }
+    } };
   }
   async deliverImage(worker: SessionRuntime, path: string, caption?: string, signal?: AbortSignal) {
     const binding = this.binding, channel = this.channel;
@@ -470,6 +576,7 @@ export class RemoteManager {
     }
     for (const decision of this.decisions.values()) clearTimeout(decision.timer);
     this.binding = undefined; this.savedBinding = undefined; this.clearCode(); this.decisions.clear(); this.probe = undefined;
+    this.maintenance.clear();
     this.receipts.clear();
     this.recalledInputs.clear();
     this.routing = Promise.resolve(undefined); this.cards.clear(); this.pumping = undefined;
@@ -515,6 +622,11 @@ export class RemoteManager {
     }
     if (action.type === 'detach') {
       const binding = this.binding, target = binding?.targets.get(action.sessionId);
+      const paused = this.maintenance.get(action.sessionId);
+      if (binding && paused?.binding === binding) {
+        paused.cancelled = true;
+        return this.snapshot();
+      }
       if (!binding || !target) throw new Error('Session is not forwarding');
       await this.detach(binding, target);
       return this.snapshot();
@@ -640,7 +752,9 @@ export class RemoteManager {
         case 'select': {
           const binding = this.binding;
           if (!binding) throw new Error('Authorize a private chat first');
-          await this.queue(binding, async () => { await this.select(binding, action.sessionId); }, true);
+          const admittedAt = this.maintenanceEpoch;
+          this.assertSelectionAllowed(binding, action.sessionId, admittedAt);
+          await this.queue(binding, async () => { await this.select(binding, action.sessionId, undefined, admittedAt); }, true);
           break;
         }
         case 'stop': await this.host.stop(this.current(this.binding?.current).worker); break;
@@ -725,7 +839,7 @@ export class RemoteManager {
     return suffix ? `${clean(name).slice(0, 32)}${clean(suffix).slice(0, 105)}` : clean(name).slice(0, 70);
   }
   private async command(binding: Binding, command: Exclude<RemoteCommand, { type: 'message' }>, target?: Target,
-    stop?: { target: Target; runId?: string }) {
+    stop?: { target: Target; runId?: string }, admittedAt = this.maintenanceEpoch, pausedAtAdmission?: ReadonlySet<string>) {
     let text = '';
     if ('ref' in command && command.type !== 'new' && command.ref && /^(?:s)?[1-9]\d*$/i.test(command.ref) && !binding.refsReady) {
       if (command.type === 'select') { binding.unconfirmed = true; this.publish(); }
@@ -746,7 +860,14 @@ export class RemoteManager {
           + '\n\n退出回传不停止本机任务或删除排队消息。 / Detach does not stop local work or remove queued input.';
         break;
       case 'detach': {
-        const selected = command.ref ? binding.targets.get(this.lookup(binding, command.ref).sessionId) : target;
+        const sessionId = command.ref ? this.lookup(binding, command.ref).sessionId : target?.session.sessionId;
+        const paused = sessionId && this.maintenance.get(sessionId);
+        if (paused && paused.binding === binding) {
+          paused.cancelled = true;
+          text = '已停止回传；维护结束后不会自动恢复。 / Forwarding will not resume automatically after maintenance.';
+          break;
+        }
+        const selected = sessionId ? binding.targets.get(sessionId) : undefined;
         if (!selected) throw new Error('Choose a forwarding session');
         const label = this.label(selected);
         await this.detach(binding, selected, false);
@@ -812,7 +933,9 @@ export class RemoteManager {
         const revision = binding.selectionRevision;
         await this.host.refresh(); this.assertBinding(binding);
         if (revision !== binding.selectionRevision) throw new Error('Selection was superseded by a forwarding change');
-        target = await this.select(binding, this.lookup(binding, command.ref).sessionId, revision);
+        const sessionId = this.lookup(binding, command.ref).sessionId;
+        if (pausedAtAdmission?.has(sessionId)) throw new RemoteMaintenanceError();
+        target = await this.select(binding, sessionId, revision, admittedAt);
         text = `已切换后续输入 / Future messages target:\n${this.label(target)}\n已有任务不停止，本机视图与草稿不变。 / Existing tasks, local view and drafts are unchanged.`;
         break;
       }
@@ -933,6 +1056,9 @@ export class RemoteManager {
         if (this.state.status !== 'connected' || typeof event.text !== 'string' || (!event.text.trim() && !keys.length) || event.text.length > 12000
           || keys.length > 5 || keys.some(key => typeof key !== 'string' || !key || key.length > 200)) return;
         const command = parseRemoteCommand(event.text);
+        const admittedAt = this.maintenanceEpoch;
+        const paused = binding.maintenanceEpochs?.size ? new Set([...this.maintenance]
+          .filter(([, lease]) => lease.binding === binding).map(([id]) => id)) : undefined;
         let imageUnsupported = false;
         const stopTarget = command.type === 'stop' && command.ref
           ? Promise.resolve().then(() => binding.targets.get(this.lookup(binding, command.ref!).sessionId))
@@ -943,7 +1069,7 @@ export class RemoteManager {
           if (this.recalledInputs.has(event.id)) return;
           if (command.type !== 'message') {
             if (keys.length) throw new Error('Send commands without images');
-            await this.command(binding, command, target, await stop); return;
+            await this.command(binding, command, target, await stop, admittedAt, paused); return;
           }
           const selected = this.current(target);
           if (selected.receipts.size >= 20) throw new Error('Remote receipt limit reached');
@@ -967,8 +1093,8 @@ export class RemoteManager {
             receipt.queueId = queueId; receipt.state = 'queued';
             selected.receipts.set(event.id, { queueId, delivered: false });
             void this.reaction(event.id, true, binding, this.channel, 'queued');
-          }, images);
-        }, command.type === 'select' || command.type === 'new' || command.type === 'invalid' && command.selection === true, command.type === 'detach').catch(() => {
+          }, images, valid);
+        }, command.type === 'select' || command.type === 'new' || command.type === 'invalid' && command.selection === true, command.type === 'detach').catch(error => {
           const receipt = this.receipts.get(event.id);
           if (receipt?.recalled) { this.receipts.delete(event.id); return; }
           if (receipt?.queueId) receipt.state = 'unknown';
@@ -976,7 +1102,9 @@ export class RemoteManager {
           if (this.binding === binding) this.send({ key: 'receipt', title: receipt?.queueId ? 'Delivery unknown / 派发状态未知' : 'Not accepted / 未接收',
             text: receipt?.queueId
               ? '消息曾被本机接收，执行情况无法确认。请检查 /status 或 Desktop，不要盲目重发。 / Previously accepted; execution is uncertain. Check /status or Desktop before resending.'
-              : binding.unconfirmed
+              : error instanceof RemoteMaintenanceError
+                ? '会话正在维护，消息未接收。请在维护完成后重新发送。 / This session is in maintenance. Input was not accepted; resend after it finishes.'
+                : binding.unconfirmed
                 ? '目标待确认，后续正文和图片未发送或缓存。请用 /session <s1> 成功选择会话后重新发送。 / Target unconfirmed. Input was not sent or saved for replay. Select with /session <s1>, then send again.'
                 : keys.length && !binding.imagesAllowed
                   ? '尚未授权图片收发。请在 Desktop 的 Remote 中开启；此输入未发送。 / Images are not authorized. Enable them in Desktop Remote; this input was not sent.'

@@ -86,6 +86,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     bindingId = value.bindingId;
     send({ type: 'fixture_binding', bindingId });
   }
+  if (value.type === 'sessionScope') send({ type: 'fixture_scope',
+    bindingId: value.bindingId, sessionKey: value.sessionKey, active: value.active });
   if (value.type === 'fixture-input') {
     event('input', { id: value.messageId ?? 'offline-remote-input', text: value.text ?? 'Offline guard check.' }); return;
   }
@@ -192,6 +194,7 @@ const releaseMutationHold = async () => {
   });
 };
 const remoteState = () => page.evaluate(() => window.desktop.remoteState());
+const scopeEvents = () => app.evaluate(() => globalThis.diagnosticRemoteScopes);
 const assertRemoteRetained = async runtimeId => {
   const state = await remoteState();
   const { summary, runtime } = await page.evaluate(async id => {
@@ -263,8 +266,8 @@ const verifyStepAudio = async peer => {
   marketGit('init', '--quiet', '--initial-branch=main');
   const ipc = (method, input) => page.evaluate(({ method, input }) => window.desktop[method](input), { method, input });
   const plugin = async () => (await catalog()).plugins.find(item => item.id === id);
-  const sessionId = 'diagnostics-stepaudio-history', cwd = join(profile, 'workspaces', sessionId);
-  await mkdir(cwd, { recursive: true });
+  const sessionId = 'diagnostics-stepaudio-history', cwd = (await remoteState()).binding?.workspace;
+  assert.ok(cwd, 'The StepAudio fixture must be within the peer authorization scope');
   await mkdir(join(root, 'sessions'), { recursive: true });
   const history = join(root, 'sessions', `${sessionId}.jsonl`), timestamp = new Date().toISOString();
   await writeFile(history, [
@@ -401,25 +404,52 @@ const verifyStepAudio = async peer => {
   }
   checks.push('exact-installed-stepaudio-032-native-handshake-and-stdio-tool-names-without-audio-calls');
 
+  await ipc('remoteAction', { type: 'select', sessionId });
+  assert.equal((await remoteState()).binding?.sessionId, sessionId);
+  const scopesBeforeRemoval = (await scopeEvents()).length;
+  const nativesBeforeRemoval = await nativeIdentity();
   const request = { id, ref: (await plugin()).package.ref };
   const beforeRemoval = await bytes();
   const removal = await ipc('pluginRemovalPreflight', request);
   assert.equal(removal.readiness, 'needs-release', JSON.stringify(removal));
   assert.deepEqual(removal.sessions.map(item => item.sessionId), [sessionId], 'Only the connected StepAudio consumer needs release');
+  assert.equal(removal.sessions[0].remotePause, true);
   await assert.rejects(ipc('pluginRemovalApply', { token: removal.token, release: false }), /capability:operation-denied/u);
   await assert.rejects(mutate({ action: 'plugin-remove', id }), /capability:resource-in-use/u);
   assert.deepEqual(await bytes(), beforeRemoval, 'Unreleased holder must not change the package, switches or receipt');
-  const consent = await ipc('pluginRemovalPreflight', request);
-  const removed = await ipc('pluginRemovalApply', { token: consent.token, release: true });
-  assert.deepEqual([removed.phase, removed.installation, removed.sessions[0]?.restoration], ['done', 'committed', 'restored'],
+  await page.getByRole('button', { name: /^(插件|插件市场)$/u }).click();
+  await page.getByRole('tab', { name: /^已安装/u }).click();
+  await page.getByRole('button', { name: /^卸载 .*StepAudio/u }).click();
+  const removalDialog = page.getByRole('dialog', { name: '卸载插件', exact: true });
+  const releaseAndRemove = removalDialog.getByRole('button', { name: '暂停回传并卸载', exact: true });
+  await releaseAndRemove.waitFor();
+  await removalDialog.getByText('空闲，将暂停远程回传', { exact: true }).waitFor();
+  await page.screenshot({ path: join(output, 'remote-maintenance-confirmation.png') });
+  await releaseAndRemove.click();
+  await removalDialog.getByText('插件已卸载', { exact: true }).waitFor();
+  const removed = await ipc('pluginRemovalOperation', { pluginId: id });
+  assert.deepEqual([removed.phase, removed.installation, removed.sessions[0]?.restoration, removed.sessions[0]?.remote],
+    ['done', 'committed', 'restored', 'restored'],
     JSON.stringify(removed));
+  assert.equal((await remoteState()).binding?.sessionId, sessionId);
+  const removalScopes = (await scopeEvents()).slice(scopesBeforeRemoval);
+  assert.deepEqual(removalScopes.map(({ sessionKey, active }) => [sessionKey, active]), [[sessionId, false], [sessionId, true]]);
+  assert.ok(removalScopes.every(event => event.bindingId === remoteIdentity.transport.bindingIds[0]));
+  const nativesAfterRemoval = await nativeIdentity();
+  assert.equal(nativesAfterRemoval.length, nativesBeforeRemoval.length + 1);
+  assert.notEqual(nativesAfterRemoval.at(-1).pid, nativesBeforeRemoval.at(-1).pid);
   assert.equal(await plugin(), undefined);
   assert.ok(!(await readdir(join(root, 'plugins'))).includes(id));
   assert.match(await readFile(history, 'utf8'), /Offline StepAudio history/u);
+  await removalDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await removalDialog.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: /^(插件|插件市场)$/u }).click();
+  await ipc('remoteAction', { type: 'select', sessionId: peer.state.sessionId });
+  await ipc('remoteAction', { type: 'detach', sessionId });
   await assertRemoteRetained(peer.runtimeId);
   assert.equal(modelRequests, beforeRequests);
   await mutate({ action: 'marketplace-remove', name: market });
-  checks.push('exact-stepaudio-uninstall-keeps-bytes-without-release-then-restores-only-its-consumer-and-preserves-remote');
+  checks.push('exact-stepaudio-uninstall-keeps-bytes-without-consent-then-replaces-only-its-remote-owned-consumer');
 };
 const holdDirectory = async path => {
   holder = spawn(process.execPath, ['-e', 'process.stdout.write("ready\\n");process.stdin.resume()'],
@@ -496,6 +526,7 @@ try {
     const sessionEntry = join(runtime, 'step/dist/bundle/step.js');
     globalThis.diagnosticNatives = [];
     globalThis.diagnosticBindingIds = [];
+    globalThis.diagnosticRemoteScopes = [];
     globalThis.diagnosticChildren = [];
     globalThis.diagnosticRemoteCards = [];
     globalThis.diagnosticPromptMessages = [];
@@ -530,6 +561,7 @@ try {
         const child = globalThis.diagnosticRemote = remember(original(command, [path], options));
         observe(child, value => {
           if (value.type === 'fixture_binding') globalThis.diagnosticBindingIds.push(value.bindingId);
+          if (value.type === 'fixture_scope') globalThis.diagnosticRemoteScopes.push(value);
           if (value.type === 'fixture_card') globalThis.diagnosticRemoteCards.push(value);
         });
         return child;
@@ -608,8 +640,7 @@ try {
   checks.push('command-only-executable-installed-through-native-marketplace-with-recorded-receipt-before-peer-start');
   const peer = await page.evaluate(() => window.desktop.newIndependentSession());
   await page.evaluate(id => window.desktop.command('get_commands', undefined, id), peer.runtimeId);
-  if (stepAudioPackages[0])
-    await page.evaluate(id => window.desktop.command('set_session_name', { name: 'Relatum' }, id), peer.runtimeId);
+  await page.evaluate(id => window.desktop.command('set_session_name', { name: 'Relatum' }, id), peer.runtimeId);
   await page.evaluate(() => window.desktop.remoteAction({ type: 'connect' }));
   await poll(remoteState, value => value.status === 'connected' && value.saved, 'offline Remote connected');
   await page.evaluate(() => window.desktop.remoteAction({ type: 'armBinding' }));
@@ -740,9 +771,11 @@ try {
   await assertRemoteRetained(peer.runtimeId);
   checks.push('idle-remote-preserved-through-native-mcp-save-toggle-on-off-and-removal');
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeId, peer.runtimeId);
-  await assert.rejects(page.evaluate(() => window.desktop.restart()), /Unbind Remote before changing this session runtime/u);
+  const beforeEmptyRestart = await scopeEvents();
+  await assert.rejects(page.evaluate(() => window.desktop.restart()), /capability:runtime-history-unavailable/u);
+  assert.deepEqual(await scopeEvents(), beforeEmptyRestart);
   await assertRemoteRetained(peer.runtimeId);
-  checks.push('native-remote-bound-restart-still-refused-without-changing-identity');
+  checks.push('native-unpersisted-remote-session-is-not-interrupted-or-replaced-with-a-different-session');
 
   const executableManifestPath = join(executableSource, 'step.plugin.json');
   const nextExecutableManifest = JSON.parse(await readFile(executableManifestPath, 'utf8'));
@@ -989,6 +1022,20 @@ try {
   await page.getByRole('button', { name: '查看 星辰巡航 使用说明', exact: true }).waitFor({ state: 'hidden' });
   await assertRemoteRetained(peer.runtimeId);
   checks.push('theme-uninstall-retries-after-release');
+  await page.evaluate(id => window.desktop.navigateSession(id), peer.state.sessionId);
+  const oldRemote = remoteIdentity, scopesBeforeRestart = (await scopeEvents()).length;
+  const restarted = await page.evaluate(() => window.desktop.restart());
+  assert.equal(restarted.state?.sessionId, peer.state.sessionId);
+  assert.equal(restarted.restartRemoteNotRestored, undefined);
+  const restartScopes = (await scopeEvents()).slice(scopesBeforeRestart);
+  assert.deepEqual(restartScopes.map(({ sessionKey, active }) => [sessionKey, active]),
+    [[peer.state.sessionId, false], [peer.state.sessionId, true]]);
+  assert.ok(restartScopes.every(event => event.bindingId === oldRemote.transport.bindingIds[0]));
+  remoteIdentity = undefined;
+  await assertRemoteRetained(peer.runtimeId);
+  assert.notEqual(remoteIdentity.transport.nativePid, oldRemote.transport.nativePid);
+  assert.equal(remoteIdentity.transport.remotePid, oldRemote.transport.remotePid);
+  checks.push('native-idle-remote-restart-replaces-runtime-and-restores-forwarding-without-rebinding');
   const previousRequests = modelRequests;
   await app.evaluate(() => globalThis.diagnosticRemote.stdin.write('{"type":"fixture-input"}\n'));
   await poll(async () => modelRequests, value => value > previousRequests, 'Remote still accepts input after removals');

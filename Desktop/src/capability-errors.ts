@@ -46,6 +46,7 @@ export function capabilityErrorText(error: unknown, zh: boolean) {
     'runtime-cleanup-unconfirmed': ['尚无法确认旧进程已退出，未修改插件。请重新检查。', 'Previous process exit could not be confirmed. Nothing was changed. Check again.'],
     'runtime-plugin-starting': ['插件仍在启动，请等待后重新检查。', 'The plugin is still starting. Wait, then check again.'],
     'runtime-protected': ['有运行实例受 Remote 或外部任务保护，请重新检查详情。', 'A runtime is managed by Remote or an external task. Check again for details.'],
+    'remote-maintenance-unavailable': ['暂无法暂停此会话的远程回传，未继续操作。请检查远程访问或稍后重试。', 'Remote forwarding could not be paused. Check Remote Access or try again; the operation did not proceed.'],
     'update-operation-interrupted': ['上次更新被中断，安装与会话恢复结果需要核对。请保留现场，不要重复更新。', 'The previous update was interrupted. Verify installation and session recovery before retrying; preserve the existing files.'],
     'update-operation-record-failed': ['更新进度记录未能保存，请核对安装结果和会话状态，勿重复提交。', 'Update progress could not be saved. Review the installation and sessions; do not repeat the update blindly.'],
     'removal-operation-interrupted': ['上次卸载被中断，插件与会话恢复结果需要核对。请保留现场，不要重复卸载。', 'The previous removal was interrupted. Review the plugin and session recovery; preserve the files and do not repeat removal.'],

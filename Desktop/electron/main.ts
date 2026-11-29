@@ -13,7 +13,7 @@ import { freemem, homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory } from './session-import';
-import { SessionRuntimes, firstUserText, type SessionRuntime } from './session-runtimes';
+import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -815,6 +815,10 @@ function acquirePluginRuntimeMutation() {
   settingsMutation = true;
   return () => { settingsMutation = !capabilityService.runtimeAvailable; };
 }
+const remoteMaintenance = {
+  maintenanceBlocker: (worker: SessionRuntime) => remote.maintenanceBlocker(worker),
+  pauseForMaintenance: (worker: SessionRuntime) => remote.pauseForMaintenance(worker),
+};
 const pluginUpdates = new PluginUpdateCoordinator({
   root: dataRoot, pool: runtimes, gate: capabilityGate,
   check: input => capabilityService.preflightUpdate(input),
@@ -826,6 +830,7 @@ const pluginUpdates = new PluginUpdateCoordinator({
   },
   acquire: acquirePluginRuntimeMutation,
   external: worker => externallyOwned(worker),
+  remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
   restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
   refreshed: async () => {
@@ -846,6 +851,7 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
   },
   acquire: acquirePluginRuntimeMutation,
   external: worker => externallyOwned(worker),
+  remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
   restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
   refreshed: async () => {
@@ -895,7 +901,7 @@ const pendingMessages = new PendingMessages(worker => {
     remote.queueEvent(worker, id, event);
     externalTasks.queueEvent(worker, id, event);
   }, (worker, payload, valid, dispatched) => runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched));
-const remote = new RemoteManager({
+const remote: RemoteManager = new RemoteManager({
   language: () => preferences.language,
   sessions: remoteSessions,
   projects: remoteProjects,
@@ -915,16 +921,16 @@ const remote = new RemoteManager({
     if (worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
     return worker;
   },
-  submit: async (worker, message, accepted, images) => {
+  submit: async (worker, message, accepted, images, valid) => {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const validate = () => {
-    if (runtimes.workers.get(worker.id) !== worker || worker.status !== 'connected'
-      || worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
-    if (externalTasks.retains(worker)) throw new Error('This session belongs to an external task');
-    if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending || updateInstalling
-      || providerSettingsPending || worker.mutating || worker.stopping || worker.pendingUI.size
-      || worker.failed || worker.interrupted || worker.launch?.goalArmed || worker.launch?.goal?.status === 'active')
-      throw new Error('Review the session on Desktop before sending');
+      if (!valid() || runtimes.workers.get(worker.id) !== worker || worker.status !== 'connected'
+        || worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
+      if (externalTasks.retains(worker)) throw new Error('This session belongs to an external task');
+      if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending || updateInstalling
+        || providerSettingsPending || worker.mutating || worker.stopping || worker.pendingUI.size
+        || worker.failed || worker.interrupted || worker.launch?.goalArmed || worker.launch?.goal?.status === 'active')
+        throw new Error('Review the session on Desktop before sending');
     };
     validate();
     await runtimes.assertExecutionReady(worker);
@@ -1974,7 +1980,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
   }
   if (method === 'remoteAction') {
     const action = parseRemoteAction(args[0]);
-    if (!['disconnect', 'unbind'].includes(action.type)
+    if (!['disconnect', 'unbind', 'detach'].includes(action.type)
       && (transition || settingsMutation || undoBusy || quitting || quitPending || updateInstalling || providerSettingsPending))
       throw new Error('Desktop operation in progress');
     return remote.action(action);
@@ -2745,6 +2751,28 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (!worker) return snapshot();
       if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
       if (worker.mutating || worker.operations || worker.stopping) throw new Error('Session operation in progress');
+      if (worker.remoteAttached) {
+        const target = runtimeUpdateTarget(worker);
+        transition = true;
+        let handoff: ReturnType<RemoteManager['pauseForMaintenance']> | undefined;
+        let restored = false, remoteRestored = false;
+        try {
+          await runtimes.assertIdle(worker, { stopHost: true, previewRemotePause: true, verifyState: true });
+          runtimes.assertUpdateRestorable(worker);
+          if (!runtimes.isUpdateTargetCurrent(target) || externallyOwned(worker)) throw new Error('Session operation in progress');
+          handoff = remote.pauseForMaintenance(worker);
+          await handoff.ready;
+          await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
+            ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+          });
+          restored = true;
+        } finally {
+          try {
+            if (handoff) remoteRestored = await handoff.finish(restored || runtimes.isUpdateTargetCurrent(target) ? worker : undefined);
+          } finally { transition = false; }
+        }
+        return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
+      }
       const { cwd, state } = worker;
       transition = true;
       try { await runtimes.assertIdle(worker, { stopHost: true }); await runtimes.remove(worker); }

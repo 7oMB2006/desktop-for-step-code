@@ -7,6 +7,7 @@ import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-vie
 import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
 import { revealFocusedTextField } from './form-focus';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
+import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
 import { BarChart3, MessageCircleQuestion, Plug } from 'lucide-react';
@@ -388,6 +389,7 @@ function App() {
   const [settingsClosing, setSettingsClosing] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
+  const [remotePluginSession, setRemotePluginSession] = useState<string>();
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
@@ -1066,6 +1068,8 @@ function App() {
     setData(value); setBusy(Boolean(value.state?.isStreaming));
     setRequests(value.requests ?? []);
     setRunMetrics(value.state?.sessionId ? metricsBySession.current.get(value.state.sessionId) ?? null : null);
+    if (value.restartRemoteNotRestored) setError(t('运行时已重启，远程回传未恢复。请在远程访问中重新选择此会话。',
+      'Runtime restarted, but Remote forwarding did not resume. Reselect this session in Remote Access.'));
     return true;
   };
   const refresh = async () => {
@@ -1639,9 +1643,9 @@ function App() {
     setFulltextOpen(false); setUsageOpen(false); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
     setScheduledOpen(true); setCompactSidebarOpen(false);
   };
-  const openRemote = () => {
+  const openRemote = (pluginSessionId?: string) => {
     finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false);
-    setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemoteOpen(true);
+    setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemotePluginSession(pluginSessionId); setRemoteOpen(true);
   };
   const openPlugins = (target?: CapabilityTarget) => {
     if (isMini) { void run(() => handoff('plugins', target)); return; }
@@ -2308,7 +2312,14 @@ function App() {
       { label: t('全文搜索', 'Full-text search'), shortcut: keyLabel('search'), action: openSearch },
       { label: t('终端', 'Terminal'), shortcut: keyLabel('terminal'), action: toggleTerminal },
       { label: t('会话统计', 'Session statistics'), disabled: !data.runtimeId || Boolean(navigationTarget), action: () => void run(async () => setDetails(JSON.stringify(await bridge!.command('get_session_stats', undefined, viewId.current), null, 2))) },
-      { label: t('重启运行时', 'Restart runtime'), disabled: !data.runtimeId || busy || loading || Boolean(navigationTarget), action: () => void applySnapshot(() => bridge!.restart()) },
+      { label: t('重启运行时', 'Restart runtime'), disabled: !data.runtimeId || busy || loading || Boolean(navigationTarget),
+        action: () => void applySnapshot(async () => {
+          try { return await bridge!.restart(); } catch (error) {
+            if (/capability:(?:runtime-history-unavailable|remote-maintenance-unavailable)\b/u.test(String(error)))
+              throw new Error(capabilityErrorText(error, data.preferences.language === 'zh'));
+            throw error;
+          }
+        }) },
     ] },
     { id: 'help', label: t('帮助', 'Help'), items: [
       { label: t('设置', 'Settings'), shortcut: keyLabel('settings'), disabled: !bridge, action: () => void openSettings() },
@@ -2661,7 +2672,8 @@ function App() {
     {remoteOpen && bridge && <main inert={settingsOpen || Boolean(removeProject)}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
         <button onClick={() => { setRemoteOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
-      <RemoteAccessPanel bridge={bridge} language={data.preferences.language} onBack={() => setRemoteOpen(false)}/>
+      <RemoteAccessPanel bridge={bridge} language={data.preferences.language} focusSessionId={remotePluginSession}
+        onBack={() => { setRemoteOpen(false); if (remotePluginSession) setPluginsOpen(true); }}/>
     </main>}
     <ConversationDisclosureMemory.Provider value={navigationTarget ? undefined : disclosures}>
     <main hidden={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen} inert={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen || settingsOpen || Boolean(removeProject)}

@@ -99,7 +99,10 @@ delete env.DESKTOP_DEV_URL;
 let app;
 let page;
 const launch = async () => {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  // The local proxy supplies its own upstream; direct Chromium requests must not depend on runner DNS.
+  const args = [...(executablePath ? [] : [resolve('.')]), `--host-resolver-rules=MAP ${new URL(origin).hostname} ^NOTFOUND`];
+  app = await electron.launch({ executablePath, args, env, timeout: 60000 });
   page = await app.firstWindow();
   await app.evaluate(({ BrowserWindow, session }) => {
     const w = BrowserWindow.getAllWindows()[0];
@@ -201,7 +204,9 @@ try {
   hold = false; release();
   await saveNetwork({ mode: 'direct', proxyUrl: '' });
   const before = discoveries;
-  assert.equal((await page.evaluate(url => window.desktop.testNetwork(url), `${origin}/v1/models`)).outcome, 'network');
+  const directProbe = await page.evaluate(url => window.desktop.testNetwork(url), `${origin}/v1/models`);
+  assert.equal(directProbe.route, 'direct');
+  assert.equal(directProbe.outcome, 'network');
   await assert.rejects(page.evaluate(({ provider, key }) => window.desktop.discoverProviderModels(provider, key), { provider, key }));
   assert.equal(discoveries, before);
   await saveNetwork({ mode: 'manual', proxyUrl: 'http://127.0.0.1:1' });

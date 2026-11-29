@@ -560,21 +560,23 @@ try {
   assert.equal(JSON.parse(await readFile(join(profile, 'step-runtime/plugins/example/step.plugin.json'), 'utf8')).version, '1.1.0');
   await page.getByRole('button', { name: '插件', exact: true }).click();
   const beforeBlockedRemoval = await page.evaluate(() => window.desktop.snapshot());
-  // Simulate lost history for the otherwise restartable fixture.
+  // Only Windows can reach the history check; other platforms block automatic release first.
+  const canRelease = process.platform === 'win32';
   const unavailableHistory = `${sessionFile}.unavailable`;
-  await rename(sessionFile, unavailableHistory);
+  if (canRelease) await rename(sessionFile, unavailableHistory);
   try {
     const blockedRemoval = await openExampleRemoval();
     await blockedRemoval.getByText('需要重新检查', { exact: true }).waitFor();
-    await blockedRemoval.locator('.pc-update-reasons').getByText(/会话尚无可用的持久历史/).waitFor();
+    const expectedBlocker = canRelease ? /会话尚无可用的持久历史/ : /当前平台尚未提供可验证的自动释放/;
+    await blockedRemoval.locator('.pc-update-reasons').getByText(expectedBlocker).waitFor();
     assert.equal(await blockedRemoval.locator('.pc-update-sessions li').count(), 1,
-      'Preflight must identify the runtime whose history is unavailable');
+      'Preflight must identify the runtime that cannot be released');
     assert.equal(await blockedRemoval.getByRole('button', { name: /^(释放占用并卸载|卸载插件)$/ }).count(), 0,
-      'A session with unavailable history cannot be released for uninstall');
+      'A blocked runtime cannot be released for uninstall');
     await blockedRemoval.getByRole('button', { name: '取消', exact: true }).click();
     await blockedRemoval.waitFor({ state: 'hidden' });
   } finally {
-    await rename(unavailableHistory, sessionFile);
+    if (canRelease) await rename(unavailableHistory, sessionFile);
   }
   const afterBlockedRemoval = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(afterBlockedRemoval.runtimeId, beforeBlockedRemoval.runtimeId);

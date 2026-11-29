@@ -315,7 +315,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             setUpdatePanels(current => ({ ...current, [pluginId]: { pluginId, name: plugin.name, preflight, running: false } }));
             setUpdateStates(current => ({ ...current, [pluginId]: { phase: preflight.readiness === 'blocked' ? 'blocked' : 'assistance',
               version, detailsAvailable: true, summary: preflight.status === 'compatible' && !setup
-                ? t('查看占用会话与处理方式', 'Review affected sessions and next steps')
+                ? t('查看阻塞原因与处理方式', 'Review blockers and next steps')
                 : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh')).join('; ') } }));
             setUpdatePanelId(pluginId);
           }
@@ -925,6 +925,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setReloadNotice(null)} onDetails={() => {}}/></div>}
     <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language}
       onClose={() => setRemovalOpen(false)} onApply={() => void applyRemoval()}
+      onRemote={onOpenRemote ? () => navigate(() => { setRemovalOpen(false); onOpenRemote(); }) : undefined}
       onCheck={() => {
         const plugin = catalog?.plugins.find(item => item.id === removalPanel?.pluginId);
         if (plugin) void requestRemoval(plugin);
@@ -935,6 +936,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       }) : undefined}/>
     <PluginUpdateDialog panel={updatePanelId ? updatePanels[updatePanelId] : undefined} open={active && Boolean(updatePanelId)}
       language={language} onClose={() => setUpdatePanelId(undefined)} onApply={continueUpdate} onCheck={recheckUpdate}
+      onRemote={onOpenRemote ? () => navigate(() => { setUpdatePanelId(undefined); onOpenRemote(); }) : undefined}
       onSession={onOpenSession ? sessionId => navigate(() => {
         setUpdatePanelId(undefined);
         void onOpenSession(sessionId).catch(error => setError(capabilityErrorText(error, language === 'zh')));

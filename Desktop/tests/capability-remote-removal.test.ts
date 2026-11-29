@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { CapabilityService, assertPluginUnused } from '../electron/capability-service';
+import { CapabilityService } from '../electron/capability-service';
+import { assertPluginUnused } from '../electron/plugin-ownership';
+import { ownershipStartup } from './plugin-ownership-fixture';
 import { isolatedEnvironment } from '../electron/runtime';
 import { SessionRuntimes, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { CapabilityMutation } from '../src/capabilities';
@@ -15,12 +17,13 @@ class Transport implements WorkerTransport {
   stopped = false;
   mcp: { name: string; status: string }[] | undefined = [];
   state: Record<string, unknown> = { sessionId: 'remote-removal', isStreaming: false };
+  startup?: () => unknown;
   start() {}
   async request(type: string): Promise<any> {
     if (type === 'get_state') return this.state;
     if (type === 'get_messages') return { messages: [] };
     if (type === 'get_available_models') return { models: [] };
-    if (type === 'get_desktop_summary') return { mcp: this.mcp };
+    if (type === 'desktop_startup') return this.startup?.();
     return {};
   }
   respond() {}
@@ -36,6 +39,7 @@ async function fixture(t: test.TestContext, nativeMarket = false) {
   const transport = new Transport();
   const pool = new SessionRuntimes(() => {}, () => transport);
   const worker = await pool.open('node', 'step', root, {});
+  transport.startup = ownershipStartup(worker, () => transport.mcp);
   worker.remoteAttached = true;
   const plugin = join(root, 'plugins', 'theme');
   await mkdir(plugin, { recursive: true });
@@ -58,7 +62,7 @@ async function fixture(t: test.TestContext, nativeMarket = false) {
   }
   const guard = async (input: CapabilityMutation, policy: Readonly<CapabilityPolicy>) => {
     if (policy.scope === 'runtime') await pool.assertAllIdle({ stopHost: false, resources: true });
-    if (policy.pluginId) await assertPluginUnused(policy.pluginId, pool.workers.values());
+    if (policy.pluginId) await assertPluginUnused(policy.pluginId, pool);
   };
   t.after(async () => {
     await service.stop();
@@ -402,7 +406,8 @@ test('data-only removal retains MCP usage and unavailable-observation guards', a
   const input = { action: 'plugin-remove', id: 'theme' } as const;
   for (const mcp of [[{ name: 'theme__tools', status: 'connected' }], undefined]) {
     f.transport.mcp = mcp;
-    await assert.rejects(f.service.mutate(input, options => f.guard(input, options)), /resource-in-use/);
+    await assert.rejects(f.service.mutate(input, options => f.guard(input, options)),
+      mcp ? /resource-in-use/ : /runtime-ownership-unknown/);
     assert.ok(await readFile(join(f.plugin, 'step.plugin.json')));
   }
 });

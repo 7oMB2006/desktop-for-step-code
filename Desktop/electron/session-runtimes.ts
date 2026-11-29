@@ -35,6 +35,19 @@ export interface WorkerTransport {
   respond(value: Record<string, unknown>): void;
   stop(): Promise<void>;
   stopForUpdate?(): Promise<void>;
+  hasNoJobPayload?(): Promise<boolean>;
+}
+export interface RuntimeUpdateTarget {
+  readonly worker: SessionRuntime;
+  readonly rpc: WorkerTransport;
+  readonly sessionId: string | undefined;
+  readonly epoch: string | undefined;
+}
+export function runtimeUpdateTarget(worker: SessionRuntime): RuntimeUpdateTarget {
+  return { worker, rpc: worker.rpc, sessionId: worker.state?.sessionId, epoch: worker.startup?.startupEpoch };
+}
+export function sameRuntimeUpdateTarget(left: RuntimeUpdateTarget, right: RuntimeUpdateTarget) {
+  return left.worker === right.worker && left.rpc === right.rpc && left.sessionId === right.sessionId && left.epoch === right.epoch;
 }
 export interface RuntimeUpdateLease {
   readonly worker: SessionRuntime;
@@ -118,8 +131,10 @@ interface RuntimeIdleOptions {
   allowRemote?: boolean;
   resources?: boolean;
   allowWaitingCron?: boolean;
+  verifyState?: boolean;
 }
-class BackgroundCommandStateError extends Error {}
+export class RuntimeIdleError extends Error {}
+class BackgroundCommandStateError extends RuntimeIdleError {}
 function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
   if (!sessionId || !state || typeof state !== 'object' || !('sessionId' in state) || state.sessionId !== sessionId
     || !('desktopBackgroundCommands' in state)) return;
@@ -139,6 +154,7 @@ function cronBlocksResourceWrite(state: CronState | undefined, options: RuntimeI
 // A worker owns one session identity until disposal; edits move its history leaf.
 export class SessionRuntimes {
   private updateLeases = new WeakSet<RuntimeUpdateLease>();
+  private drainingTransports = new Map<WorkerTransport, Promise<void> | undefined>();
   readonly workers = new Map<string, SessionRuntime>();
   readonly unreadSessionIds = new Set<string>();
   activeId?: string;
@@ -179,6 +195,20 @@ export class SessionRuntimes {
       beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void> } = {},
   ) {}
   get active() { return this.activeId ? this.workers.get(this.activeId) : undefined; }
+  get hasUnreleasedTransports() { return this.drainingTransports.size > 0; }
+  private stopTracked(transport: WorkerTransport, stopTransport = () => transport.stop()) {
+    const previous = this.drainingTransports.get(transport);
+    if (previous) return previous;
+    const stop = Promise.resolve().then(stopTransport).then(
+      () => { this.drainingTransports.delete(transport); },
+      error => { this.drainingTransports.set(transport, undefined); throw error; },
+    );
+    this.drainingTransports.set(transport, stop);
+    return stop;
+  }
+  isUpdateTargetCurrent(target: RuntimeUpdateTarget) {
+    return this.workers.get(target.worker.id) === target.worker && sameRuntimeUpdateTarget(runtimeUpdateTarget(target.worker), target);
+  }
   get running() { return [...this.workers.values()].some(worker => this.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive || worker.queued
     || worker.status === 'connected' && (worker.launch?.goal?.status === 'active' || hasScheduledCron(worker.cron))); }
   isBusy(worker: SessionRuntime) { return worker.busy || worker.submissions > 0 || Boolean(worker.state?.isCompacting || worker.state?.pendingMessageCount) || worker.pendingUI.size > 0; }
@@ -710,7 +740,7 @@ export class SessionRuntimes {
         this.hooks.dispose?.(worker);
         for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
       }
-      try { await transport.stop(); }
+      try { await this.stopTracked(transport); }
       catch (stopError) { this.retainFailedStop(worker, transport); throw stopError; }
       if (this.workers.get(worker.id) === worker && worker.rpc === transport) this.workers.delete(worker.id);
       throw error;
@@ -894,22 +924,22 @@ export class SessionRuntimes {
   async assertIdle(worker: SessionRuntime, options: RuntimeIdleOptions = {}) {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const protectCommands = options.stopHost && !options.allowStoppingBackgroundCommands && this.hooks.backgroundCommandsAvailable?.();
-    const requireConnected = options.allowRemote && worker.remoteAttached;
+    const requireConnected = options.verifyState || options.allowRemote && worker.remoteAttached;
     const assertHost = () => {
       if (this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== sessionId)
-        throw new Error('Session operation in progress');
+        throw new RuntimeIdleError('Session operation in progress');
       if (worker.remoteAttached && !(options.stopHost === false && options.allowRemote))
-        throw new Error('Unbind Remote before changing this session runtime');
+        throw new RuntimeIdleError('Unbind Remote before changing this session runtime');
       if ((requireConnected || worker.remoteAttached && options.allowRemote) && worker.status !== 'connected')
         throw new Error('Runtime is not connected');
-      if (worker.btwActive) throw new Error('Finish or cancel the side question first');
-      if (hasBackgroundWork(worker)) throw new Error('Stop background agents before changing this session runtime');
-      if (options.stopHost && hasScheduledCron(worker.cron)) throw new Error('Delete scheduled Cron jobs before restarting or changing this runtime; Cron state must be available');
-      if (cronBlocksResourceWrite(worker.cron, options)) throw new Error('capability:scheduled-work');
-      if (worker.launch?.goal?.status === 'active') throw new Error('Pause the active goal first');
-      if (worker.queued) throw new Error('Send or withdraw the pending messages first');
-      if (worker.stopping) throw new Error('Session operation in progress');
-      if (this.isBusy(worker)) throw new Error('Stop this session task first');
+      if (worker.btwActive) throw new RuntimeIdleError('Finish or cancel the side question first');
+      if (hasBackgroundWork(worker)) throw new RuntimeIdleError('Stop background agents before changing this session runtime');
+      if (options.stopHost && hasScheduledCron(worker.cron)) throw new RuntimeIdleError('Delete scheduled Cron jobs before restarting or changing this runtime; Cron state must be available');
+      if (cronBlocksResourceWrite(worker.cron, options)) throw new RuntimeIdleError('capability:scheduled-work');
+      if (worker.launch?.goal?.status === 'active') throw new RuntimeIdleError('Pause the active goal first');
+      if (worker.queued) throw new RuntimeIdleError('Send or withdraw the pending messages first');
+      if (worker.stopping) throw new RuntimeIdleError('Session operation in progress');
+      if (this.isBusy(worker)) throw new RuntimeIdleError('Stop this session task first');
     };
     assertHost();
     if (protectCommands && worker.status === 'connecting')
@@ -919,9 +949,12 @@ export class SessionRuntimes {
       const state = await worker.rpc.request('get_state', {}, options.stateTimeout);
       assertHost();
       if ((requireConnected || worker.remoteAttached && options.allowRemote)
-        && (state?.sessionId !== sessionId || typeof state?.isStreaming !== 'boolean'))
+        && (!sessionId || state?.sessionId !== sessionId || typeof state?.isStreaming !== 'boolean'))
         throw new Error('Runtime is not connected');
-      if (state.isStreaming || state.isCompacting || state.pendingMessageCount) throw new Error('Stop this session task first');
+      if (options.verifyState && (typeof state.isCompacting !== 'boolean'
+        || !Number.isSafeInteger(state.pendingMessageCount) || state.pendingMessageCount < 0))
+        throw new Error('capability:runtime-state-unknown');
+      if (state.isStreaming || state.isCompacting || state.pendingMessageCount) throw new RuntimeIdleError('Stop this session task first');
       if (!protectCommands) return;
       if (worker.status !== 'connected')
         throw new BackgroundCommandStateError('Cannot verify background commands for this session; try again once the session is connected');
@@ -1045,7 +1078,7 @@ export class SessionRuntimes {
     this.workers.delete(worker.id);
     try {
       this.hooks.dispose?.(worker);
-      await worker.rpc.stop();
+      await this.stopTracked(worker.rpc);
       await this.openWorker(node, entry, worker.cwd, env, sessionFile, undefined, false, worker);
       if (worker.state?.sessionId !== sessionId) throw new Error('Runtime changed session identity');
       await restoreSelectedModel(worker, model);
@@ -1083,6 +1116,7 @@ export class SessionRuntimes {
     throw new Error('capability:runtime-history-unavailable');
   }
   async assertUpdateIdle(leases: readonly RuntimeUpdateLease[]) {
+    if (this.hasUnreleasedTransports) throw new Error('capability:runtime-cleanup-unconfirmed');
     const workers = [...this.workers.values()];
     const released = new Set(leases.map(lease => {
       if (!this.isReleasedForUpdate(lease)) throw new Error('capability:release-unconfirmed');
@@ -1091,21 +1125,27 @@ export class SessionRuntimes {
     const owners = workers.map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId }));
     for (const worker of workers) {
       if (released.has(worker)) continue;
-      if (worker.operations || worker.mutating || worker.stopping) throw new Error('Session operation in progress');
-      await this.assertIdle(worker, { stopHost: false, allowRemote: true, resources: true });
+      if (worker.operations || worker.mutating || worker.stopping) throw new RuntimeIdleError('Session operation in progress');
+      await this.assertIdle(worker, { stopHost: false, allowRemote: true, resources: true, verifyState: true });
     }
+    if (this.hasUnreleasedTransports) throw new Error('capability:runtime-cleanup-unconfirmed');
     if (workers.length !== this.workers.size || owners.some(({ worker, rpc, sessionId }) =>
       this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
-      || !released.has(worker) && (worker.operations || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
+      || !released.has(worker) && (worker.status !== 'connected' || worker.operations || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
         || worker.btwActive || hasBackgroundWork(worker) || worker.launch?.goal?.status === 'active'
         || cronBlocksResourceWrite(worker.cron, { resources: true })))
-      || leases.some(lease => !this.isReleasedForUpdate(lease))) throw new Error('Session operation in progress');
+      || leases.some(lease => !this.isReleasedForUpdate(lease))) throw new RuntimeIdleError('Session operation in progress');
   }
-  async releaseForUpdate(workers: readonly SessionRuntime[], released: RuntimeUpdateLease[]) {
-    for (const worker of workers) {
+  async releaseForUpdate(targets: readonly RuntimeUpdateTarget[], released: RuntimeUpdateLease[], beforeStop?: (target: RuntimeUpdateTarget) => Promise<void>) {
+    for (const target of targets) {
       await this.assertUpdateIdle(released);
-      await this.assertIdle(worker, { stopHost: true, resources: true });
-      if (worker.status !== 'connected' || !worker.state?.sessionId || !worker.rpc.stopForUpdate
+      const { worker } = target;
+      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (beforeStop) await beforeStop(target);
+      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      await this.assertIdle(worker, { stopHost: true, resources: true, verifyState: true });
+      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (worker.remoteAttached || worker.status !== 'connected' || !worker.state?.sessionId || !worker.rpc.stopForUpdate
         || worker.operations || worker.mutating || worker.stopping) throw new Error('capability:release-unconfirmed');
       this.assertUpdateRestorable(worker);
       const lease: RuntimeUpdateLease = { worker, rpc: worker.rpc, sessionId: worker.state.sessionId,
@@ -1118,7 +1158,7 @@ export class SessionRuntimes {
       worker.status = 'disconnected';
       this.hooks.dispose?.(worker);
       try {
-        await lease.rpc.stopForUpdate!();
+        await this.stopTracked(lease.rpc, () => lease.rpc.stopForUpdate!());
         this.updateLeases.add(lease);
         released.push(lease);
       } catch (error) {
@@ -1206,7 +1246,7 @@ export class SessionRuntimes {
       this.hooks.dispose?.(worker);
       for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
     }
-    const stopped = await Promise.allSettled(workers.map(worker => worker.rpc.stop()));
+    const stopped = await Promise.allSettled(workers.map(worker => this.stopTracked(worker.rpc)));
     this.publish();
     const failed = stopped.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;
@@ -1259,7 +1299,7 @@ export class SessionRuntimes {
     this.workers.delete(worker.id);
     if (this.activeId === worker.id) this.activeId = undefined;
     for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
-    try { await transport.stop(); }
+    try { await this.stopTracked(transport); }
     catch (error) { this.retainFailedStop(worker, transport); throw error; }
     finally { this.publish(); }
   }
@@ -1300,9 +1340,13 @@ export class SessionRuntimes {
       this.hooks.dispose?.(worker);
       for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
     }
-    const stopped = await Promise.allSettled(transports.map(transport => transport.stop()));
+    const allTransports = [...new Set([...transports, ...this.drainingTransports.keys()])];
+    const stopped = await Promise.allSettled(allTransports.map(transport => this.stopTracked(transport)));
     stopped.forEach((result, index) => {
-      if (result.status === 'rejected') this.retainFailedStop(workers[index], transports[index]);
+      if (result.status !== 'rejected') return;
+      const transport = allTransports[index];
+      const worker = workers[transports.indexOf(transport)];
+      if (worker) this.retainFailedStop(worker, transport);
     });
     const failed = stopped.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;

@@ -7,6 +7,8 @@ const codes = new Set([
   'operation-failed', 'busy', 'workspace-busy', 'session-busy', 'remote-attached',
   'side-question-active', 'background-active', 'goal-active', 'messages-queued',
   'runtime-unavailable', 'access-denied', 'operation-denied', 'file-in-use',
+  'runtime-ownership-unknown', 'runtime-state-unknown', 'runtime-plugin-starting',
+  'runtime-cleanup-unconfirmed', 'runtime-changed', 'release-unconfirmed',
   'directory-not-empty',
   'management-unavailable', 'management-committed', 'management-uncertain', 'scheduled-work',
   'marketplace-network', 'marketplace-dns', 'marketplace-proxy', 'marketplace-tls',

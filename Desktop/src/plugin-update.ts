@@ -3,9 +3,15 @@ export interface PluginUpdateCompatibility {
   status: 'compatible' | 'needs-input' | 'unsupported';
   changes: { code: string; field?: string }[];
 }
+export const pluginUpdateSessionReasons = [
+  'cleanup-unconfirmed', 'ownership-unknown', 'plugin-starting', 'remote-attached', 'external',
+  'shared-runtime-busy', 'target-runtime-busy', 'runtime-state-unknown', 'history-unavailable', 'release-unsupported',
+] as const;
+export type PluginUpdateSessionReason = typeof pluginUpdateSessionReasons[number];
 export interface PluginUpdateSession {
   runtimeId: string; sessionId?: string; name: string;
   status: 'idle' | 'busy' | 'unknown';
+  reason?: PluginUpdateSessionReason;
 }
 export interface PluginUpdatePreflight extends PluginUpdateCompatibility {
   token: string; pluginId: string; version: string;

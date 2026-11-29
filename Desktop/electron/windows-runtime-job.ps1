@@ -1,4 +1,5 @@
-param([string]$Spec, [string]$Verify, [string]$PreviewJob, [int]$PreviewPort, [long]$PreviewStartedAt)
+param([string]$Spec, [string]$Verify, [string]$PreviewJob, [int]$PreviewPort, [long]$PreviewStartedAt,
+  [string]$CheckNoPayload, [int]$RootPid)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -46,9 +47,11 @@ public static class DfscRuntimeJob {
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int type, ref ExtendedLimits info, uint length);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool QueryInformationJobObject(IntPtr job, int type, out Accounting info, uint length, IntPtr returned);
+  [DllImport("kernel32.dll", EntryPoint="QueryInformationJobObject", SetLastError=true)] static extern bool QueryJobList(IntPtr job, int type, IntPtr info, uint length, IntPtr returned);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool TerminateJobObject(IntPtr job, uint code);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
   [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder image, ref uint size);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, uint flags, ref IntPtr size);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returned);
   [DllImport("kernel32.dll")] static extern void DeleteProcThreadAttributeList(IntPtr list);
@@ -70,10 +73,58 @@ public static class DfscRuntimeJob {
     }
     return text.Append('\\', slashes * 2).Append('"').ToString();
   }
-  static bool Empty(IntPtr job) {
+  static uint ActiveProcesses(IntPtr job) {
     Accounting info;
     Require(QueryInformationJobObject(job, 1, out info, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero));
-    return info.ActiveProcesses == 0;
+    return info.ActiveProcesses;
+  }
+  static bool Empty(IntPtr job) { return ActiveProcesses(job) == 0; }
+  static int[] Pids(IntPtr job) {
+    const int capacity = 16;
+    int bytes = 8 + IntPtr.Size * capacity;
+    IntPtr list = Marshal.AllocHGlobal(bytes);
+    try {
+      if (!QueryJobList(job, 3, list, (uint)bytes, IntPtr.Zero)) return null;
+      int count = Marshal.ReadInt32(list, 4);
+      if (count < 1 || count > capacity || count != Marshal.ReadInt32(list)) return null;
+      int[] pids = new int[count];
+      for (int i = 0; i < count; i++) pids[i] = Marshal.ReadIntPtr(list, 8 + IntPtr.Size * i).ToInt32();
+      Array.Sort(pids);
+      return pids;
+    } finally { Marshal.FreeHGlobal(list); }
+  }
+  static bool LiveMember(IntPtr job, IntPtr process) {
+    bool belongs;
+    return WaitForSingleObject(process, 0) == 258 && IsProcessInJob(process, job, out belongs) && belongs;
+  }
+  public static bool NoPayload(string name, int rootPid) {
+    IntPtr job = OpenJobObject(4, false, name);
+    if (job == IntPtr.Zero) return false;
+    var handles = new System.Collections.Generic.List<IntPtr>();
+    try {
+      int[] before = Pids(job);
+      if (before == null || Array.IndexOf(before, rootPid) < 0) return false;
+      string console = System.IO.Path.Combine(Environment.SystemDirectory, "conhost.exe");
+      foreach (int pid in before) {
+        IntPtr process = OpenProcess(0x101000, false, pid);
+        if (process == IntPtr.Zero) return false;
+        handles.Add(process);
+        if (!LiveMember(job, process)) return false;
+        if (pid == rootPid) continue;
+        // Windows adds its own console host even for some hidden child launches.
+        var image = new StringBuilder(1024); uint size = (uint)image.Capacity;
+        if (!QueryFullProcessImageName(process, 0, image, ref size)
+          || !String.Equals(image.ToString(), console, StringComparison.OrdinalIgnoreCase)) return false;
+      }
+      int[] after = Pids(job);
+      if (after == null || before.Length != after.Length || ActiveProcesses(job) != before.Length) return false;
+      for (int i = 0; i < before.Length; i++)
+        if (before[i] != after[i] || !LiveMember(job, handles[i])) return false;
+      return true;
+    } finally {
+      foreach (IntPtr handle in handles) CloseHandle(handle);
+      CloseHandle(job);
+    }
   }
   public static bool Released(string name) {
     IntPtr job = OpenJobObject(4, false, name);
@@ -149,6 +200,11 @@ public static class DfscRuntimeJob {
 }
 '@
 try {
+  if ($CheckNoPayload) {
+    if ($CheckNoPayload -notmatch '^Local\\DFSC-[a-f0-9-]{36}$' -or $RootPid -lt 1) { exit 2 }
+    if ([DfscRuntimeJob]::NoPayload($CheckNoPayload, $RootPid)) { exit 0 }
+    exit 1
+  }
   if ($PreviewJob) {
     if ($PreviewJob -notmatch '^Local\\DFSC-[a-f0-9-]{36}$' -or $PreviewPort -lt 1 -or $PreviewPort -gt 65535 -or $PreviewStartedAt -lt 1) { exit 2 }
     $listeners = @(Get-NetTCPConnection -LocalPort $PreviewPort -State Listen | Select-Object -ExpandProperty OwningProcess -Unique)

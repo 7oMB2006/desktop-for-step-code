@@ -6,8 +6,10 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
 import { PluginUpdateCoordinator } from '../electron/plugin-update-coordinator';
-import type { RuntimeUpdateLease, SessionRuntime, SessionRuntimes } from '../electron/session-runtimes';
+import { RuntimeIdleError, runtimeUpdateTarget, sameRuntimeUpdateTarget,
+  type RuntimeUpdateLease, type RuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes } from '../electron/session-runtimes';
 import type { PluginUpdateOperation, PluginUpdateRequest } from '../src/plugin-update';
+import type { ToolStartup } from '../src/runtime-startup';
 
 type Options = ConstructorParameters<typeof PluginUpdateCoordinator>[0];
 type Checked = Awaited<ReturnType<Options['check']>> & { scope: 'runtime' | 'theme' };
@@ -28,7 +30,8 @@ function deferred() {
 function fixture(config: {
   root?: string;
   scope?: 'runtime' | 'theme';
-  workers?: { used?: boolean; busy?: boolean; disconnected?: boolean; unknownSummary?: boolean; missingHistory?: boolean }[];
+  workers?: { used?: boolean; busy?: boolean; disconnected?: boolean; unknownSummary?: boolean; missingHistory?: boolean;
+    mcpStatus?: ToolStartup['status']; jobEmpty?: boolean; remote?: boolean }[];
   failReleaseAt?: number;
   failRestoreAt?: number;
   pauseMutation?: boolean;
@@ -47,24 +50,33 @@ function fixture(config: {
       id: randomUUID(), cwd: `C:/coordinator-fixture/project-${index}`,
       status: input.disconnected ? 'disconnected' : 'connected',
       state: { sessionId: randomUUID(), sessionName: `Conversation ${index}`, isStreaming: false },
+      startup: { startupEpoch: randomUUID(), cleanupConfirmed: true, targetBound: true, discovery: 'ready',
+        tools: input.used === false ? [] : [{ name: 'example__server', status: input.mcpStatus ?? 'connected' }] },
       busy: input.busy === true, operations: 0, mutating: false, stopping: false,
+      remoteAttached: input.remote === true,
       pendingUI: new Map(), messages: [], models: [], permissionPreset: 'ask',
-      rpc: { async request(type: string) {
-        assert.equal(type, 'get_desktop_summary');
+      rpc: { async hasNoJobPayload() { return input.jobEmpty === true; }, async request(type: string) {
+        assert.equal(type, 'desktop_startup');
         queries++;
         if (worker.status !== 'connected') throw new Error('Runtime is not connected');
         if (input.unknownSummary) return {};
-        return { mcp: input.used === false ? [] : [{ name: 'example__server', status: 'connected' }] };
+        return worker.startup;
       } },
     } as unknown as SessionRuntime;
     return worker;
   });
+  const workerMap = new Map(workers.map(worker => [worker.id, worker]));
+  const isUpdateTargetCurrent = (target: RuntimeUpdateTarget) => workerMap.get(target.worker.id) === target.worker
+    && sameRuntimeUpdateTarget(target, runtimeUpdateTarget(target.worker));
   const pool = {
-    workers: new Map(workers.map(worker => [worker.id, worker])),
+    workers: workerMap,
+    hasUnreleasedTransports: false,
+    isUpdateTargetCurrent,
+    readStartup(worker: SessionRuntime) { return worker.rpc.request('desktop_startup'); },
     async assertIdle(worker: SessionRuntime) {
       record('idle', { runtimeId: worker.id });
       if (worker.status !== 'connected' || worker.busy || worker.operations || worker.stopping)
-        throw new Error('Session operation in progress');
+        throw new RuntimeIdleError('Session operation in progress');
     },
     assertUpdateRestorable(worker: SessionRuntime) {
       if (config.workers?.[workers.indexOf(worker)]?.missingHistory)
@@ -78,9 +90,12 @@ function fixture(config: {
           throw new Error('Session operation in progress');
       }
     },
-    async releaseForUpdate(affected: readonly SessionRuntime[], leases: RuntimeUpdateLease[]) {
+    async releaseForUpdate(affected: readonly RuntimeUpdateTarget[], leases: RuntimeUpdateLease[],
+      beforeStop: (target: RuntimeUpdateTarget) => Promise<void>) {
       for (let index = 0; index < affected.length; index++) {
-        const worker = affected[index];
+        const target = affected[index], { worker } = target;
+        await beforeStop(target);
+        if (!isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
         record('release', { runtimeId: worker.id });
         worker.status = 'disconnected';
         if (index === config.failReleaseAt) {
@@ -265,7 +280,7 @@ test('preflight blocks an unsaved consumer without releasing any session', async
   const preview = await f.coordinator.preflight(request);
   assert.equal(preview.readiness, 'blocked');
   assert.deepEqual(preview.blockers, ['runtime-history-unavailable']);
-  assert.ok(preview.sessions.every(session => session.status === 'idle'));
+  assert.equal(preview.sessions[0].reason, 'history-unavailable');
   await assert.rejects(f.coordinator.apply({ token: preview.token, release: true }), /capability:operation-denied/);
   assert.deepEqual(f.released, []);
   assert.deepEqual(f.restored, []);
@@ -277,6 +292,38 @@ test('an unused unsaved session does not need restart history', async () => {
   const preview = await f.coordinator.preflight(request);
   assert.equal(preview.readiness, 'ready');
   assert.deepEqual(preview.blockers, []);
+});
+
+for (const removal of [false, true]) {
+  test(`a clean failed service in an idle Remote session never needs release (${removal ? 'removal' : 'update'})`, async () => {
+    const f = fixture({ removal, workers: [{ mcpStatus: 'failed', jobEmpty: true, remote: true }] });
+    const preview = await f.coordinator.preflight(request);
+    assert.equal(preview.readiness, 'ready');
+    assert.deepEqual(preview.sessions, []);
+    const result = await f.coordinator.apply({ token: preview.token, release: false });
+    assert.equal(result.installation, 'committed');
+    assert.deepEqual(f.released, []);
+    assert.equal(f.workers[0].remoteAttached, true);
+  });
+}
+
+test('an unproved failed service and a hosted pending service are not false no-owner results', async () => {
+  const f = fixture({ workers: [{ mcpStatus: 'failed', remote: true }, { mcpStatus: 'pending' }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.readiness, 'blocked');
+  assert.deepEqual(preview.sessions.map(item => item.reason), ['remote-attached', 'plugin-starting']);
+  assert.equal(f.counts().mutations, 0);
+});
+
+test('the same worker object cannot carry release consent across RPC replacement', async () => {
+  const f = fixture();
+  const preview = await f.coordinator.preflight(request);
+  f.workers[0].rpc = { ...f.workers[0].rpc };
+  const result = await f.coordinator.apply({ token: preview.token, release: true });
+  assert.equal(result.installation, 'unchanged');
+  assert.equal(result.error, 'capability:runtime-changed');
+  assert.equal(f.counts().mutations, 0);
+  assert.deepEqual(f.released, []);
 });
 
 test('expired and consumed preview tokens cannot stop a session or apply an update', async () => {
@@ -317,7 +364,7 @@ for (const scenario of ['busy', 'unknown'] as const) {
       ? { used: false, busy: true } : { used: false, disconnected: true }] });
     const preview = await f.coordinator.preflight(request);
     assert.equal(preview.readiness, 'blocked');
-    assert.ok(preview.blockers.includes(scenario === 'busy' ? 'session-busy' : 'runtime-unknown'));
+    assert.ok(preview.blockers.includes(scenario === 'busy' ? 'session-busy' : 'runtime-ownership-unknown'));
     await assert.rejects(f.coordinator.apply({ token: preview.token, release: true }), /capability:operation-denied/);
     assert.deepEqual(f.released, []);
     assert.equal(f.counts().mutations, 0);

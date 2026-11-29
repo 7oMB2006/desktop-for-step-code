@@ -3,7 +3,7 @@ import { ArrowUpRight, Check, CircleAlert, LoaderCircle, RotateCcw, Trash2, X } 
 import { capabilityErrorText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure } from './CapabilitySettings';
 import { PluginInstanceRing, type PluginInstancePhase } from './PluginInstanceRing';
-import type { PluginUpdateOperation, PluginUpdatePreflight } from './plugin-update';
+import type { PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateSessionReason } from './plugin-update';
 
 export interface PluginUpdatePanel {
   intent?: 'remove';
@@ -34,15 +34,33 @@ export function pluginUpdateChangeText(code: string, zh: boolean) {
     'services-changed': ['服务结构、默认开关或凭据边界变化', 'Service structure, defaults or credential boundary changed'],
     'session-busy': ['有会话仍有任务或受保护的运行状态，请处理后重新检查', 'A session has work or protected runtime state; resolve it and check again'],
     'runtime-unknown': ['无法确认会话状态，不会强行停止', 'Session state is unknown; it will not be forcibly stopped'],
+    'runtime-ownership-unknown': ['无法核实插件占用，请等待运行时连接后重新检查', 'Plugin ownership could not be verified. Wait for the runtime to connect, then check again'],
+    'runtime-state-unknown': ['无法核实会话是否空闲，请重新检查', 'Session activity could not be verified. Check again'],
+    'runtime-protected': ['以下运行实例受 Remote 或外部任务保护', 'These runtimes are managed by Remote or an external task'],
+    'runtime-plugin-starting': ['插件仍在启动，请等待后重新检查', 'The plugin is still starting. Wait, then check again'],
+    'runtime-cleanup-unconfirmed': ['尚无法确认旧进程已退出。请稍后重新检查；仍失败时，退出并重新打开 DFSC', 'Could not verify process exit. Check again shortly. If it persists, quit and reopen DFSC'],
     'runtime-changed': ['会话状态已变化，请重新检查', 'Session state changed; check again'],
     'runtime-history-unavailable': ['会话尚无可用的持久历史，不能安全重启。请先关闭未保存的空会话；若已有历史，请保留现场并检查', 'Saved session history is unavailable, so restart is blocked. Close unsaved empty sessions; preserve and review any existing history'],
     'release-unsupported': ['当前平台尚未提供可验证的自动释放', 'Verified automatic release is not available on this platform'],
   };
   return labels[code]?.[zh ? 0 : 1] ?? (zh ? '此变化暂不支持自动处理' : 'This change cannot be handled automatically');
 }
-export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession }: {
+const sessionReasons: Record<PluginUpdateSessionReason, [string, string]> = {
+  'cleanup-unconfirmed': ['插件失败，退出未确认', 'Plugin failed; exit unverified'],
+  'ownership-unknown': ['无法核实插件占用', 'Plugin ownership unverified'],
+  'plugin-starting': ['等待插件启动结束', 'Waiting for plugin startup'],
+  'remote-attached': ['需先解除 Remote 绑定', 'Unbind Remote first'],
+  external: ['由外部任务管理', 'Managed by an external task'],
+  'shared-runtime-busy': ['等待会话空闲，非插件占用', 'Waiting for idle; not a plugin owner'],
+  'target-runtime-busy': ['插件未释放，等待会话空闲', 'Plugin not released; waiting for idle'],
+  'runtime-state-unknown': ['无法核实会话状态', 'Session state unverified'],
+  'history-unavailable': ['缺少可恢复的会话历史', 'No restorable session history'],
+  'release-unsupported': ['请先手动重启会话', 'Restart the session manually first'],
+};
+export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession, onRemote }: {
   panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(): void; onCheck(): void;
   onSession?(sessionId: string): void;
+  onRemote?(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -93,9 +111,13 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
       : item.restoration === 'failed' ? t('未恢复', 'Not restored')
         : item.restoration === 'unknown' ? t('状态待核对', 'Needs review')
           : item.restoration === 'untouched' ? t('未中断', 'Not interrupted') : t('待恢复', 'Pending restoration')
+      : item.reason ? sessionReasons[item.reason][zh ? 0 : 1]
       : item.status === 'idle' ? needsRelease ? t('空闲，将重启', 'Idle; will restart') : t('空闲', 'Idle')
         : item.status === 'busy' ? t('需先处理任务', 'Work needs attention') : t('状态未知', 'Unknown')}</small>
-    {!running && (removing || !needsRelease) && item.sessionId && onSession && <button className="icon-button"
+    {!running && item.reason === 'remote-attached' && onRemote ? <button className="icon-button"
+      aria-label={t('打开 Remote', 'Open Remote')} data-tooltip={t('打开 Remote', 'Open Remote')}
+      onClick={onRemote}><ArrowUpRight size={14}/></button>
+      : !running && (removing || !needsRelease) && item.sessionId && onSession && <button className="icon-button"
       aria-label={t(`查看会话 ${item.name}`, `View session ${item.name}`)} data-tooltip={t('打开会话', 'Open session')}
       onClick={() => onSession(item.sessionId!)}><ArrowUpRight size={14}/></button>}
   </li>)}</ul>;
@@ -110,14 +132,14 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     {!operation && removing && <p>{preflight?.readiness === 'needs-release' ? t(
       '将暂停以下空闲会话，卸载插件后恢复原会话。运行时临时状态会重置，会话记录不会删除。',
       'Pause these idle sessions, uninstall the plugin, then restore the conversations. Runtime-only state resets; conversation history is not deleted.')
-      : preflight?.readiness === 'blocked' ? t('请先打开以下会话处理占用，再重新检查。不会强行停止任务或删除会话记录。', 'Open the sessions below to resolve ownership, then check again. Work will not be forcibly stopped and history will not be deleted.')
+      : preflight?.readiness === 'blocked' ? t('请按下方原因处理后重新检查。不会强行停止任务或删除会话记录。', 'Review the reasons below, then check again. Work will not be forcibly stopped and history will not be deleted.')
         : t('卸载后将不再加载此插件，会话记录不会删除。', 'The plugin will no longer load. Conversation history is not deleted.')}</p>}
     {!operation && !removing && preflight?.readiness === 'needs-release' && <p>{t(
       '将暂停以下空闲会话，安装新版后恢复原会话。运行时临时状态会重置，已有配置和服务开关保持不变。',
       'These idle sessions will pause, then reopen after installation. Runtime-only state resets; saved settings and service switches are kept.')}</p>}
     {!operation && !removing && blocked && !!sessions.length && <p>{t(
-      '可以打开下方会话查看阻塞项；处理后回到这里重新检查。不会强行停止任何任务。',
-      'Open the affected sessions below, resolve their state, then check again. Work will not be forcibly stopped.')}</p>}
+      '请按下方原因处理后重新检查。不会强行停止任何任务。',
+      'Review the reasons below, then check again. Work will not be forcibly stopped.')}</p>}
     {running && <p>{t('关闭此窗口不会取消操作。', 'Closing this window will not cancel the operation.')}</p>}
     {!!sessions.length && (!removing && !operation && !running ? sessionList : <CapabilityDisclosure key={`${panel.pluginId}:${panel.intent ?? 'update'}`}
       className="pc-operation-instances" label={<span className="pc-reload-heading">

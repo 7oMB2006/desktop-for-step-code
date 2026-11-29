@@ -3,7 +3,7 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { SessionRuntimes, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
+import { SessionRuntimes, runtimeUpdateTarget, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { HistoryEntry } from '../electron/session-branching';
 import type { Message, Model, PermissionPreset, RuntimeEvent, RuntimeState, SessionStats } from '../src/contracts';
 
@@ -67,7 +67,7 @@ class UpdateTransport implements WorkerTransport {
   ) {
     this.state = {
       sessionId: options.changedSession ? `${session.id}-changed` : session.id,
-      sessionFile: session.file, isStreaming: false, pendingMessageCount: 0,
+      sessionFile: session.file, isStreaming: false, isCompacting: false, pendingMessageCount: 0,
       model: restoring ? fallback : original, thinkingLevel: restoring ? 'low' : 'high',
     };
     this.messages = structuredClone(session.messages);
@@ -172,11 +172,37 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
 
 async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   const leases: RuntimeUpdateLease[] = [];
-  await pool.releaseForUpdate([worker], leases);
+  await pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases);
   assert.equal(leases.length, 1);
   assert.equal(pool.isReleasedForUpdate(leases[0]), true);
   return leases[0];
 }
+
+test('a removed runtime remains a resource-write blocker until its transport exits', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const done = deferred<void>();
+  worker.rpc.stop = () => done.promise;
+  const stopping = f.pool.remove(worker);
+  assert.equal(f.pool.workers.has(worker.id), false);
+  await assert.rejects(f.pool.assertUpdateIdle([]), /runtime-cleanup-unconfirmed/);
+  done.resolve();
+  await stopping;
+  await f.pool.assertUpdateIdle([]);
+});
+
+test('a replacement during release validation cannot inherit the stop authorization', async t => {
+  const f = await fixture(t);
+  const first = await f.open('first'), second = await f.open('second');
+  const leases: RuntimeUpdateLease[] = [];
+  await assert.rejects(f.pool.releaseForUpdate([first, second].map(runtimeUpdateTarget), leases, async target => {
+    if (target.worker === second) second.rpc = { ...second.rpc, stopForUpdate: async () => assert.fail('replacement stopped') };
+  }), /runtime-changed/);
+  assert.equal(leases.length, 1);
+  assert.equal(leases[0].worker, first);
+  assert.equal(f.transports[1].updateStopCalls, 0);
+  second.rpc = f.transports[1];
+});
 
 for (const missing of ['file', 'empty-file', 'path-with-messages', 'path-with-leaf', 'empty-session'] as const) {
   test(`update refuses unavailable persisted history (${missing}) before stopping the runtime`, async t => {
@@ -194,7 +220,7 @@ for (const missing of ['file', 'empty-file', 'path-with-messages', 'path-with-le
     const savedLeaf = worker.leafId;
     const leases: RuntimeUpdateLease[] = [];
     assert.throws(() => f.pool.assertUpdateRestorable(worker), /capability:runtime-history-unavailable/);
-    await assert.rejects(f.pool.releaseForUpdate([worker], leases), /capability:runtime-history-unavailable/);
+    await assert.rejects(f.pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases), /capability:runtime-history-unavailable/);
     assert.deepEqual(leases, []);
     assert.equal(transport.updateStopCalls, 0);
     assert.equal(transport.stopCalls, 0);

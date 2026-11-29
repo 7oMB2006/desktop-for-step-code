@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
+import { assertPluginUnused } from '../electron/plugin-ownership';
 import { PluginReloadCoordinator } from '../electron/plugin-reload-coordinator';
-import type { SessionRuntime, SessionRuntimes } from '../electron/session-runtimes';
+import { SessionRuntimes, type SessionRuntime } from '../electron/session-runtimes';
+import { ownershipStartup } from './plugin-ownership-fixture';
 
 const input = { id: 'example', ref: 'verified-package' };
 function deferred() {
@@ -211,6 +213,21 @@ test('a failed target is not automatically retried and does not stop subsequent 
   assert.equal(state.sessions[0].phase, 'failed');
   assert.equal(state.sessions[0].reason, 'failed');
   assert.ok(!JSON.stringify(state).includes('private runtime detail'));
+});
+test('a timed-out native reload prevents writes for that plugin even if the startup inventory looks empty', async () => {
+  const f = fixture(1);
+  const [worker] = f.workers;
+  const pool = new SessionRuntimes(() => {});
+  pool.workers.set(worker.id, worker);
+  const read = ownershipStartup(worker, () => []);
+  const request = worker.rpc.request.bind(worker.rpc);
+  worker.rpc.request = async (method, ...args) => method === 'desktop_startup' ? read() : request(method, ...args);
+  await assertPluginUnused(input.id, pool);
+
+  f.beforeRefresh(async () => { throw new Error('Runtime request timed out'); });
+  assert.equal((await f.apply()).sessions[0].phase, 'failed');
+  await assert.rejects(assertPluginUnused(input.id, pool), /runtime-cleanup-unconfirmed/);
+  await assertPluginUnused('other', pool);
 });
 for (const protection of ['external', 'remote-attached', 'operation'] as const) {
   const protect = (f: ReturnType<typeof fixture>, active: boolean) => {

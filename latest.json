@@ -1,35 +1,35 @@
 {
   "schemaVersion": 1,
   "repository": "7oMB2006/desktop-for-step-code",
-  "generatedAt": "2026-11-28T06:28:18.569Z",
+  "generatedAt": "2026-11-29T11:52:26.435Z",
   "channels": {
     "stable": {
-      "version": "1.0.3",
-      "tag": "v1.0.3",
-      "name": "v1.0.3 (Windows)",
+      "version": "1.0.4",
+      "tag": "v1.0.4",
+      "name": "v1.0.4 (Windows)",
       "prerelease": false,
-      "notes": "## 多轮反馈导出\n\n- 从会话历史中回选最多 32 个已保存的轮次。发了新消息后，仍能选到之前失败或手动停止的轮次。\n- 排查跨轮问题时，可附上未选中间轮次的统计摘要，不附带这些轮次的对话正文。\n- 反馈包只保存到本地，不自动上传。你可以先预览内容，再决定交给 Desktop 维护者、Step Code 官方或模型提供方。\n\n## 日常使用\n\n- 完善社区市场入口、模型配置和会话历史。\n- 简洁模式会显示失败的工具调用。\n\n## 修复与安全\n\n- 修复会话重启和工作区迁移时的偶发错误。\n- 限制大图预览的资源占用，并将委托审批绑定到对应的工具调用。\n- 打开 Agent 提供的本地预览前会询问；共享已有浏览器标签页时仅允许查看。\n\n## 安装\n\n本次仅提供 Windows x64 安装包。已有用户可直接覆盖安装，无需先卸载。安装包未签名，Windows 可能提示 SmartScreen。macOS 本次不更新。\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.3",
-      "publishedAt": "2026-11-28T06:27:40Z",
+      "notes": "## 会话中的图和图片\n\n- Mermaid 图表直接显示在会话正文中，颜色随客户端主题变化。可以放大、拖动、查看原尺寸或切回源码，也可复制 PNG、保存 SVG。\n- 图表语法有误时，可以把源码和出错位置一起引用给 Agent，让它针对这张图修改。\n- 会话工作区中的受支持图片可在正文直接预览。远程图片保留为引用，不会因打开会话而自动加载。\n- 正在跟随最新回复时，图片展开后仍保持贴底；向上读历史时不会被拉回底部。\n\n## 个人子代理\n\n- 在「设置 → 子代理」创建并管理自己的角色，为它指定提示词、工具和模型。现有内置角色仍可配置。\n- 这是客户端的个人设置，不向第三方插件开放子代理，也不包含 Agent Team。\n\n## 插件管理\n\n- 修复插件更新预检和卡片布局；重载插件时，无关任务运行不会再被误报为目标插件占用。\n\n## 安装\n\n本次仅提供 Windows x64。已有客户端可直接覆盖安装，无需先卸载。安装包未签名，Windows 可能显示 SmartScreen 提示。macOS 本次不更新。\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.4",
+      "publishedAt": "2026-11-29T11:52:05Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.0.3.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.3/Desktop.for.Step.Code.Setup.1.0.3.exe",
-        "size": 164391106,
+        "name": "Desktop.for.Step.Code.Setup.1.0.4.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.4/Desktop.for.Step.Code.Setup.1.0.4.exe",
+        "size": 156586345,
         "inApp": true
       }
     },
     "preview": {
-      "version": "1.0.3",
-      "tag": "v1.0.3",
-      "name": "v1.0.3 (Windows)",
+      "version": "1.0.4",
+      "tag": "v1.0.4",
+      "name": "v1.0.4 (Windows)",
       "prerelease": false,
-      "notes": "## 多轮反馈导出\n\n- 从会话历史中回选最多 32 个已保存的轮次。发了新消息后，仍能选到之前失败或手动停止的轮次。\n- 排查跨轮问题时，可附上未选中间轮次的统计摘要，不附带这些轮次的对话正文。\n- 反馈包只保存到本地，不自动上传。你可以先预览内容，再决定交给 Desktop 维护者、Step Code 官方或模型提供方。\n\n## 日常使用\n\n- 完善社区市场入口、模型配置和会话历史。\n- 简洁模式会显示失败的工具调用。\n\n## 修复与安全\n\n- 修复会话重启和工作区迁移时的偶发错误。\n- 限制大图预览的资源占用，并将委托审批绑定到对应的工具调用。\n- 打开 Agent 提供的本地预览前会询问；共享已有浏览器标签页时仅允许查看。\n\n## 安装\n\n本次仅提供 Windows x64 安装包。已有用户可直接覆盖安装，无需先卸载。安装包未签名，Windows 可能提示 SmartScreen。macOS 本次不更新。\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.3",
-      "publishedAt": "2026-11-28T06:27:40Z",
+      "notes": "## 会话中的图和图片\n\n- Mermaid 图表直接显示在会话正文中，颜色随客户端主题变化。可以放大、拖动、查看原尺寸或切回源码，也可复制 PNG、保存 SVG。\n- 图表语法有误时，可以把源码和出错位置一起引用给 Agent，让它针对这张图修改。\n- 会话工作区中的受支持图片可在正文直接预览。远程图片保留为引用，不会因打开会话而自动加载。\n- 正在跟随最新回复时，图片展开后仍保持贴底；向上读历史时不会被拉回底部。\n\n## 个人子代理\n\n- 在「设置 → 子代理」创建并管理自己的角色，为它指定提示词、工具和模型。现有内置角色仍可配置。\n- 这是客户端的个人设置，不向第三方插件开放子代理，也不包含 Agent Team。\n\n## 插件管理\n\n- 修复插件更新预检和卡片布局；重载插件时，无关任务运行不会再被误报为目标插件占用。\n\n## 安装\n\n本次仅提供 Windows x64。已有客户端可直接覆盖安装，无需先卸载。安装包未签名，Windows 可能显示 SmartScreen 提示。macOS 本次不更新。\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.4",
+      "publishedAt": "2026-11-29T11:52:05Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.0.3.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.3/Desktop.for.Step.Code.Setup.1.0.3.exe",
-        "size": 164391106,
+        "name": "Desktop.for.Step.Code.Setup.1.0.4.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.4/Desktop.for.Step.Code.Setup.1.0.4.exe",
+        "size": 156586345,
         "inApp": true
       }
     }

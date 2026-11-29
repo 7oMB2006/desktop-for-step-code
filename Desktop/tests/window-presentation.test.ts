@@ -133,6 +133,7 @@ test('the actual renderer installer rejects late pre-transfer snapshots and rest
     active: { owner: { sessionId: 'one' } } as { owner: ComposerOwner } | undefined,
     select(owner?: ComposerOwner) { this.active = owner ? { owner } : undefined; },
   };
+  const previousFollowedLayout = { viewport: {}, top: 180, height: 440 };
   const context = {
     acceptQuitReview: () => {}, presentationRevision: { current: 1 },
     messageRevision: { current: { acceptSnapshot: () => true } }, registerPluginThemes: () => {},
@@ -141,7 +142,8 @@ test('the actual renderer installer rejects late pre-transfer snapshots and rest
     rememberView: () => {}, composerBySession: { current: new Map() },
     composer: { client }, setArrivingUser: () => {}, setError: (value: string) => { errors.push(value); }, setNotice: () => {},
     setDetails: () => {}, errorsBySession: { current: new Map([['one', refused]]) }, stoppingRef: { current: false }, setStopping: () => {},
-    follow: { current: true }, scrollIntent: { current: undefined }, touchY: { current: undefined },
+    follow: { current: true }, followedLayout: { current: previousFollowedLayout },
+    scrollIntent: { current: undefined }, touchY: { current: undefined },
     setAwayFromBottom: () => {}, readingRestore: { current: undefined }, restoreWindowPresentation: () => { restored++; },
     viewId: { current: 'worker' }, setPreparedMarkdown: () => {},
     setWorkspaceAttemptIssue: () => {}, readingCache: { current: { retain: () => {} } },
@@ -154,9 +156,11 @@ test('the actual renderer installer rejects late pre-transfer snapshots and rest
   assert.equal(install(value), false);
   assert.equal(installed, 0);
   assert.equal(context.latestData.current, undefined);
+  assert.equal(context.followedLayout.current, previousFollowedLayout, 'A stale snapshot does not touch the live tail');
   const transferred = { ...value, windowPresentationRevision: 2 };
   assert.equal(install(transferred), true);
   assert.equal(context.latestData.current, transferred, 'same-frame panel actions see the accepted conversation');
+  assert.equal(context.followedLayout.current, undefined, 'A transfer drops the previous viewport geometry');
   assert.equal(restored, 1, 'Same-session transfers still install their authoritative reading position');
   assert.equal(context.presentationRevision.current, 2);
   assert.equal(installed, 1);

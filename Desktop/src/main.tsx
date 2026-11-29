@@ -2,6 +2,9 @@ import { FeedbackExport } from './FeedbackExport';
 import { normalizedWorkspaceKey } from './workspace-key';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
 import { searchSettings } from './settings-search';
+import { DiagramPreviewActions } from './DiagramPreviewActions';
+import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-view';
+import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
 import { revealFocusedTextField } from './form-focus';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
@@ -318,7 +321,8 @@ function App() {
   attachmentsRef.current = attachments;
   const queueSend = useRef<Promise<{ queued?: boolean; id?: string; version?: number }> | null>(null);
   const modelRequests = useRef(new Map<string, Promise<unknown>>());
-  const [preview, setPreview] = useState<{ name: string; src: string } | null>(null);
+  const [preview, setPreview] = useState<{ name: string; src: string; kind?: 'mermaid' } | null>(null);
+  const previewComposerFocus = useRef<string | undefined>(undefined);
   const [imageMenu, setImageMenu] = useState<ImageMenuTarget | null>(null);
   const previewPanel = useRef<HTMLDivElement>(null);
   const previewClosing = useRef(false);
@@ -329,6 +333,8 @@ function App() {
   const [previewDragging, setPreviewDragging] = useState(false);
   const previewTrigger = useRef<HTMLElement | null>(null);
   const previewViewport = useRef<HTMLDivElement>(null);
+  const previewImage = useRef<HTMLImageElement>(null);
+  const previewPlacement = useRef<'fit' | 'actual' | 'manual'>('manual');
   const previewZoomRef = useRef(1);
   const previewDrag = useRef<{ pointerId: number; startX: number; startY: number; panX: number; panY: number } | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -1444,28 +1450,33 @@ function App() {
   }, [data.runtimeId, data.state?.sessionId, data.messages.length > 0, navigationTarget?.session.id,
     Boolean(navigationTarget?.reading), hasPendingReceipt]);
   useEffect(() => { attachmentsRef.current = attachments; }, [attachments]);
-  const openImage = useCallback((src: string, name: string, anchor: HTMLElement) => {
+  const openImage = useCallback<OpenConversationImage>((src, name, anchor, kind) => {
     previewTrigger.current = anchor;
-    previewAnchorRect.current = (anchor.querySelector('img') ?? anchor).getBoundingClientRect();
+    previewComposerFocus.current = undefined;
+    previewAnchorRect.current = (kind === 'mermaid' ? anchor.closest('.message-mermaid')?.querySelector('img') ?? anchor
+      : anchor.querySelector('img') ?? anchor).getBoundingClientRect();
     previewClosing.current = false;
     previewDrag.current = null;
+    previewPlacement.current = kind === 'mermaid' ? 'fit' : 'manual';
     previewZoomRef.current = 1;
     setPreviewZoom(1); setPreviewPan({ x: 0, y: 0 }); setPreviewDragging(false);
-    setPreview({ src, name });
+    setPreview({ src, name, kind });
   }, []);
   const anchorTransform = () => {
     const panel = previewPanel.current;
     const anchor = previewTrigger.current;
     if (!panel) return 'none';
-    const rect = anchor?.isConnected ? (anchor.querySelector('img') ?? anchor).getBoundingClientRect() : previewAnchorRect.current;
+    const rect = anchor?.isConnected ? ((preview?.kind === 'mermaid' ? anchor.closest('.message-mermaid') : anchor)
+      ?.querySelector('img') ?? anchor).getBoundingClientRect() : previewAnchorRect.current;
     if (!rect || rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) return 'scale(.96)';
     // Layout coordinates stay stable even while the panel is mid-animation.
     return `translate(${rect.left - panel.offsetLeft}px, ${rect.top - panel.offsetTop}px) scale(${rect.width / panel.offsetWidth}, ${rect.height / panel.offsetHeight})`;
   };
-  const closePreview = () => {
+  const closePreview = (focusComposer = false) => {
     const panel = previewPanel.current;
     if (!panel || previewClosing.current) return;
     previewClosing.current = true;
+    if (focusComposer) previewComposerFocus.current = quoteScopeRef.current;
     setImageMenu(null);
     previewDrag.current = null; setPreviewDragging(false);
     const from = getComputedStyle(panel).transform;
@@ -1487,14 +1498,23 @@ function App() {
       if (document.querySelector('.image-context')) return;
       if (event.key === 'Escape') { event.preventDefault(); closePreview(); }
       if (event.key === 'Tab') {
-        const controls = [...document.querySelectorAll<HTMLButtonElement>('.attachment-preview-toolbar button:not(:disabled)')];
+        const controls = [...panel.querySelectorAll<HTMLElement>(
+          '.attachment-preview-toolbar button:not(:disabled), .attachment-preview-image[tabindex="0"]',
+        )];
         if (event.shiftKey && document.activeElement === controls[0]) { event.preventDefault(); controls.at(-1)?.focus(); }
         else if (!event.shiftKey && document.activeElement === controls.at(-1)) { event.preventDefault(); controls[0]?.focus(); }
       }
     };
     document.querySelector<HTMLButtonElement>('.attachment-preview-toolbar button:last-child')?.focus();
     document.addEventListener('keydown', onKeyDown);
-    return () => { document.removeEventListener('keydown', onKeyDown); previewAnimation.current?.cancel(); previewDrag.current = null; setPreviewDragging(false); if (previewTrigger.current?.isConnected) previewTrigger.current.focus({ preventScroll: true }); };
+    return () => {
+      document.removeEventListener('keydown', onKeyDown); previewAnimation.current?.cancel();
+      previewDrag.current = null; setPreviewDragging(false);
+      const target = previewComposerFocus.current === quoteScopeRef.current
+        ? document.querySelector<HTMLElement>('main .composer-input') : previewTrigger.current;
+      previewComposerFocus.current = undefined;
+      if (target?.isConnected) target.focus({ preventScroll: true });
+    };
   }, [preview]);
   useEffect(() => {
     applyTheme(data.preferences.theme, systemDark, data.preferences.accentColor);
@@ -1996,22 +2016,72 @@ function App() {
     await bridge.retryMessage(message.entryId, text, id);
     if (viewId.current === id) await refresh();
   };
+  const diagramFit = useCallback(() => {
+    const viewport = previewViewport.current, image = previewImage.current;
+    return viewport && image ? diagramFitZoom(viewport.clientWidth, viewport.clientHeight, image.naturalWidth, image.naturalHeight) : 1;
+  }, []);
+  const constrainDiagramPan = useCallback((pan: { x: number; y: number }, zoom: number) => {
+    const viewport = previewViewport.current, image = previewImage.current;
+    return viewport && image ? clampDiagramPan(pan, viewport.clientWidth, viewport.clientHeight,
+      image.naturalWidth * zoom, image.naturalHeight * zoom) : pan;
+  }, []);
+  const placeDiagramPreview = useCallback((placement: 'fit' | 'actual') => {
+    previewPlacement.current = placement;
+    const viewport = previewViewport.current, image = previewImage.current;
+    previewZoomRef.current = placement === 'fit' ? diagramFit() : 1;
+    setPreviewZoom(previewZoomRef.current);
+    setPreviewPan(placement === 'actual' && viewport && image
+      ? diagramPanLimits(viewport.clientWidth, viewport.clientHeight, image.naturalWidth, image.naturalHeight)
+      : { x: 0, y: 0 });
+  }, [diagramFit]);
+  const syncDiagramPlacement = useCallback(() => {
+    if (previewClosing.current) return;
+    const placement = previewPlacement.current;
+    if (placement === 'manual') {
+      const zoom = previewZoomRef.current;
+      setPreviewPan(pan => constrainDiagramPan(pan, zoom));
+    } else placeDiagramPreview(placement);
+  }, [constrainDiagramPan, placeDiagramPreview]);
+  useLayoutEffect(() => {
+    const viewport = previewViewport.current;
+    if (preview?.kind !== 'mermaid' || !viewport) return;
+    syncDiagramPlacement();
+    const observer = new ResizeObserver(syncDiagramPlacement);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  }, [preview, syncDiagramPlacement]);
+  const diagramMinZoom = useCallback(() => Math.min(.1, diagramFit()), [diagramFit]);
   const changePreviewZoom = useCallback((next: number, anchor?: { x: number; y: number }) => {
     const previous = previewZoomRef.current;
-    const zoom = Math.max(.5, Math.min(5, next));
+    const diagram = preview?.kind === 'mermaid';
+    const zoom = Math.max(diagram ? diagramMinZoom() : .5, Math.min(5, next));
     if (zoom === previous) return;
+    previewPlacement.current = 'manual';
     previewZoomRef.current = zoom;
     if (anchor && previewViewport.current) {
       const rect = previewViewport.current.getBoundingClientRect();
       const x = anchor.x - rect.left - rect.width / 2;
       const y = anchor.y - rect.top - rect.height / 2;
-      setPreviewPan(pan => ({
-        x: x - (x - pan.x) * zoom / previous,
-        y: y - (y - pan.y) * zoom / previous,
-      }));
-    }
+      setPreviewPan(pan => {
+        const anchored = { x: x - (x - pan.x) * zoom / previous, y: y - (y - pan.y) * zoom / previous };
+        return diagram ? constrainDiagramPan(anchored, zoom) : anchored;
+      });
+    } else if (diagram) setPreviewPan(pan => constrainDiagramPan(pan, zoom));
     setPreviewZoom(zoom);
-  }, []);
+  }, [constrainDiagramPan, preview?.kind, diagramMinZoom]);
+  const panDiagramByKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || previewClosing.current || previewDrag.current) return;
+    const step = 64;
+    const x = event.key === 'ArrowLeft' ? step : event.key === 'ArrowRight' ? -step : 0;
+    const y = event.key === 'ArrowUp' ? step : event.key === 'ArrowDown' ? -step : 0;
+    if (!x && !y) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const pan = constrainDiagramPan({ x: previewPan.x + x, y: previewPan.y + y }, previewZoomRef.current);
+    if (pan.x === previewPan.x && pan.y === previewPan.y) return;
+    previewPlacement.current = 'manual';
+    setPreviewPan(pan);
+  };
   useLayoutEffect(() => {
     const viewport = previewViewport.current;
     if (!preview || !viewport) return;
@@ -2347,6 +2417,19 @@ function App() {
       await refresh();
       if (view.current.sessionId === session.id && event.kind === 'approval') setApprovalOpen(true);
     }
+  };
+  const canQuoteDiagram = connected && !loading && !navigationTarget && !composer.conflict
+    && !scheduledOpen && !usageOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && !settingsOpen && !requests.length && !renaming;
+  const addDiagramQuote = (anchor: HTMLElement) => {
+    const quote = canQuoteDiagram && !navigationPending.current && captureDiagramQuote(transcript.current, anchor);
+    if (!quote) return t('\u56fe\u8868\u5df2\u4e0d\u53ef\u5f15\u7528', 'This diagram is no longer available to quote');
+    if (quotes.some(item => sameQuoteSelection(item, quote))) return;
+    if (quotes.length >= MAX_QUOTES) return t('\u6700\u591a\u6dfb\u52a0 8 \u6bb5\u5f15\u7528', 'Maximum 8 quotes');
+    if (quote.text.length > MAX_QUOTE_LENGTH || quotePrompt(draft, [...quotes, quote], data.preferences.language).length > MAX_PROMPT_LENGTH)
+      return t('\u56fe\u8868\u5f15\u7528\u8fc7\u957f\uff0c\u8bf7\u9009\u53d6\u90e8\u5206\u6e90\u7801\u6216\u51cf\u5c11\u5176\u4ed6\u5f15\u7528',
+        'Diagram quote is too long. Select part of its source or remove other quotes.');
+    handleScrollIntent('backward');
+    setQuotes(value => value.some(item => sameQuoteSelection(item, quote)) ? value : [...value, quote]);
   };
   return <CommandContextUsage.Provider value={commandContext}><CommandCatalog.Provider value={commands}><SessionReferenceTitles.Provider value={sessionReferenceTitles}><FileOpeningContext.Provider value={fileOpening}><div ref={appLayout} data-settings-open={settingsOpen || undefined} className={`app ${bridge?.platform === 'darwin' ? 'platform-macos' : ''} ${sidebarVisible ? '' : 'sidebar-hidden'} ${compactSidebar ? 'sidebar-compact' : ''} ${inspectionOpen && !details ? 'summary-open' : ''} ${summaryOverlay ? 'summary-overlay' : ''} ${inspectorExpanded ? 'inspector-expanded' : ''} ${terminalDock === 'bottom' && terminalOpen && !bottomTerminalExpanded ? 'has-bottom-terminal' : ''}`} onContextMenu={e => {
     const element = e.target as HTMLElement;
@@ -2694,6 +2777,12 @@ function App() {
             <QuestionContext.Provider value={questionContext}>
               <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
                 preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
+                mediaSessionId={connected ? data.state?.sessionId : undefined}
+                onQuoteDiagram={canQuoteDiagram ? anchor => {
+                  const error = addDiagramQuote(anchor);
+                  if (error) setError(error);
+                  else document.querySelector<HTMLElement>('main .composer-input')?.focus({ preventScroll: true });
+                } : undefined}
                 searchTarget={searchLocation && searchLocation.sessionId === data.state?.sessionId ? { ...searchLocation, requestId: searchLocateRequest } : undefined}
                 interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision} settledStatus={!busy && hasTaskStatus ? taskStatusControls : undefined} completedStatus={completedStatus}/>
             </QuestionContext.Provider>
@@ -2728,10 +2817,17 @@ function App() {
           reveal={quote => {
             readingRestore.current = undefined;
             const index = quote.entryId ? data.messages.findIndex(message => message.entryId === quote.entryId) : quote.messageIndex;
+            const scope = quoteScope;
             handleScrollIntent('backward');
             afterConversationLayout(transcript.current, () => {
-              transcript.current?.querySelector<HTMLElement>(`[data-message-index="${index}"]`)
-                ?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+              if (scope !== quoteScopeRef.current || navigationPending.current) return;
+              const selector = `[data-message-index="${index}"]`;
+              const message = transcript.current?.querySelector<HTMLElement>(selector);
+              const diagram = quote.diagramIndex === undefined ? undefined
+                : [...(transcript.current?.querySelectorAll<HTMLElement>(`.response-text${selector}, .message.user${selector}`) ?? [])]
+                  .map(source => findQuotedDiagram(source, quote)).find(Boolean);
+              (diagram ?? message)?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+              diagram?.querySelector<HTMLElement>('[data-quote-diagram]')?.focus({ preventScroll: true });
             });
           }}/>
         <QueuePreview key={`queue-${data.runtimeId}`} messages={queuedMessages} language={data.preferences.language}
@@ -3034,9 +3130,35 @@ function App() {
       <IconButton title={t('会话导航', 'Conversation navigation')} data-tooltip-side="left" aria-controls="conversation-navigation-panel" aria-pressed={!details && visibleRightPanel === 'turns'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'turns' ? null : 'turns'); }}><ListTree size={18}/></IconButton>
     </nav></>}
     {preview && <div className="attachment-preview-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) closePreview(); }}>
-      <div className="attachment-preview" ref={previewPanel} role="dialog" aria-modal="true" aria-label={t(`预览 ${preview.name}`, `Preview ${preview.name}`)}>
-        <div className="attachment-preview-toolbar"><span>{preview.name}</span><IconButton title={t('缩小', 'Zoom out')} tooltip={false} disabled={previewZoom <= .5} onClick={() => changePreviewZoom(previewZoom - .25)}><ZoomOut size={17}/></IconButton><span>{Math.round(previewZoom * 100)}%</span><IconButton title={t('放大', 'Zoom in')} tooltip={false} disabled={previewZoom >= 5} onClick={() => changePreviewZoom(previewZoom + .25)}><ZoomIn size={17}/></IconButton><IconButton title={t('关闭预览', 'Close preview')} tooltip={false} onClick={closePreview}><X size={19}/></IconButton></div>
+      <div className={`attachment-preview${preview.kind === 'mermaid' ? ' attachment-preview-diagram' : ''}`} ref={previewPanel} role="dialog" aria-modal="true" aria-label={t(`预览 ${preview.name}`, `Preview ${preview.name}`)}>
+        <div className="attachment-preview-toolbar">
+          <span>{preview.name}</span>
+          {preview.kind === 'mermaid' && <>
+            <DiagramPreviewActions src={preview.src} language={data.preferences.language} image={previewImage}
+              quote={canQuoteDiagram && previewTrigger.current && transcript.current?.contains(previewTrigger.current) ? () => {
+                if (previewClosing.current) return;
+                const error = addDiagramQuote(previewTrigger.current!);
+                if (!error) closePreview(true);
+                return error;
+              } : undefined}/>
+            <IconButton title={t('\u9002\u5e94\u7a97\u53e3', 'Fit to window')} onClick={() => placeDiagramPreview('fit')}><ScanLine size={17}/></IconButton>
+          </>}
+          <IconButton title={t('缩小', 'Zoom out')} tooltip={false}
+            disabled={previewZoom <= (preview.kind === 'mermaid' ? diagramMinZoom() : .5)}
+            onClick={() => changePreviewZoom(preview.kind === 'mermaid' ? previewZoom / 1.25 : previewZoom - .25)}><ZoomOut size={17}/></IconButton>
+          <span className="attachment-preview-zoom">{Math.round(previewZoom * 100)}%</span>
+          <IconButton title={t('放大', 'Zoom in')} tooltip={false} disabled={previewZoom >= 5}
+            onClick={() => changePreviewZoom(preview.kind === 'mermaid' ? previewZoom * 1.25 : previewZoom + .25)}><ZoomIn size={17}/></IconButton>
+          {preview.kind === 'mermaid' && <IconButton title={t('\u5b9e\u9645\u5927\u5c0f\uff08100%\uff09', 'Actual size (100%)')}
+            onClick={() => placeDiagramPreview('actual')}><RotateCcw size={17}/></IconButton>}
+          <IconButton title={t('关闭预览', 'Close preview')} tooltip={false} onClick={() => closePreview()}><X size={19}/></IconButton>
+        </div>
         <div className={`attachment-preview-image ${previewDragging ? 'dragging' : ''}`} ref={previewViewport}
+          tabIndex={preview.kind === 'mermaid' ? 0 : undefined}
+          role={preview.kind === 'mermaid' ? 'group' : undefined}
+          aria-label={preview.kind === 'mermaid' ? t('\u56fe\u8868\u89c6\u56fe', 'Diagram view') : undefined}
+          aria-keyshortcuts={preview.kind === 'mermaid' ? 'ArrowLeft ArrowRight ArrowUp ArrowDown' : undefined}
+          onKeyDown={preview.kind === 'mermaid' ? panDiagramByKey : undefined}
           onPointerDown={e => {
             if (e.button !== 0 || previewClosing.current) return;
             previewDrag.current = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, panX: previewPan.x, panY: previewPan.y };
@@ -3047,7 +3169,20 @@ function App() {
           onPointerMove={e => {
             const drag = previewDrag.current;
             if (!drag || drag.pointerId !== e.pointerId) return;
-            setPreviewPan({ x: drag.panX + e.clientX - drag.startX, y: drag.panY + e.clientY - drag.startY });
+            const dx = e.clientX - drag.startX, dy = e.clientY - drag.startY;
+            if (preview.kind === 'mermaid') {
+              const zoom = previewZoomRef.current;
+              const origin = constrainDiagramPan({ x: drag.panX, y: drag.panY }, zoom);
+              const pan = constrainDiagramPan({ x: origin.x + dx, y: origin.y + dy }, zoom);
+              // Rebase even at an edge so reversing direction moves immediately.
+              drag.startX = e.clientX; drag.startY = e.clientY; drag.panX = pan.x; drag.panY = pan.y;
+              if (pan.x === origin.x && pan.y === origin.y) return;
+              previewPlacement.current = 'manual';
+              setPreviewPan(pan);
+              return;
+            }
+            previewPlacement.current = 'manual';
+            setPreviewPan({ x: drag.panX + dx, y: drag.panY + dy });
           }}
           onPointerUp={e => {
             if (previewDrag.current?.pointerId !== e.pointerId) return;
@@ -3056,7 +3191,9 @@ function App() {
             setPreviewDragging(false);
           }}
           onPointerCancel={() => { previewDrag.current = null; setPreviewDragging(false); }}>
-          <img draggable={false} src={preview.src} alt={preview.name} style={{ transform: `translate3d(${previewPan.x}px, ${previewPan.y}px, 0) scale(${previewZoom})` }}/>
+          <img ref={previewImage} draggable={false} src={preview.src} alt={preview.name}
+            onLoad={preview.kind === 'mermaid' ? syncDiagramPlacement : undefined}
+            style={{ transform: `${preview.kind === 'mermaid' ? 'translate(-50%, -50%) ' : ''}translate3d(${previewPan.x}px, ${previewPan.y}px, 0) scale(${previewZoom})` }}/>
         </div>
       </div>
     </div>}

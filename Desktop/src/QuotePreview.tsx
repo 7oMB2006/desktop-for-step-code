@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { PencilLine, X } from 'lucide-react';
 import { MAX_ANNOTATION_LENGTH, type ChatQuote } from './chat-quotes';
 import { ScrollThumb } from './ConversationScrollThumb';
+import { mermaidDiagnosticText } from './mermaid-diagnostics';
 
 function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight }: {
   quote: ChatQuote; index: number; language: 'zh' | 'en';
@@ -13,6 +14,7 @@ function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight
   const zh = language === 'zh';
   const annotated = quote.annotation !== undefined;
   const name = annotated ? (zh ? '批注' : 'Annotation') : (zh ? '引用' : 'Quote');
+  const diagnostic = quote.diagramFailure && mermaidDiagnosticText(quote.diagramFailure, quote.diagramSyntax, language);
   const scroll = useRef<HTMLDivElement>(null);
   const scrollId = useId();
   return <div className="composer-quote" data-source-range={`${quote.messageIndex}:${quote.blockIndex ?? 0}:${quote.startOffset}:${quote.endOffset}`}
@@ -25,7 +27,11 @@ function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight
       data-tooltip={zh ? '查看原文' : 'Show source'}>{index + 1}.</button>
     <div ref={scroll} id={scrollId} className="quote-excerpt" tabIndex={0}
       role="region" aria-label={`${name} ${index + 1}`}>
-      <div className="quote-excerpt-content">{quote.text}</div>
+      <div className="quote-excerpt-content">
+        {quote.diagramIndex !== undefined && <div className="quote-diagram-meta">Mermaid{diagnostic && `: ${diagnostic.summary}`}</div>}
+        {diagnostic && diagnostic.hint && <div className="mermaid-diagnostic-hint">{diagnostic.hint}</div>}
+        {quote.text}
+      </div>
     </div>
     <div className="quote-controls">
       <button type="button" className="icon-button" aria-label={zh ? `移除${name} ${index + 1}` : `Remove ${name.toLowerCase()} ${index + 1}`}

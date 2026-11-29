@@ -58,17 +58,22 @@ import { incompleteResponse } from './incomplete-response';
 import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser';
 import { useConversationDisclosure } from './ConversationDisclosureState';
 import { attachmentPresentation } from './attachment-references';
+import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, MermaidBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
+import { mermaidDiagnosticText } from './mermaid-diagnostics';
+import { mermaidFence } from './conversation-media';
 
 type Props = {
   preparedMarkdown?: PreparedMarkdown;
   interfaceSettings?: InterfacePreferences;
   interfaceRevision?: number;
   runtimeId?: string;
+  mediaSessionId?: string;
   awaitingToolCalls?: string[];
   modelChanges?: ModelChange[];
   messages: Message[]; language: 'zh' | 'en'; busy: boolean; canEdit: boolean;
   backgroundActivity?: BackgroundLaneActivity;
-  openImage: (src: string, name: string, anchor: HTMLElement) => void;
+  openImage: OpenConversationImage;
+  onQuoteDiagram?: (anchor: HTMLElement) => void;
   edit: (message: Message, text: string) => Promise<void>; onError: (message: string) => void;
   branch: (message: Message) => void;
   onLayoutChange?: () => void;
@@ -83,6 +88,7 @@ type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutCha
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
 const MarkdownPreparation = createContext<PreparedMarkdown | undefined>(undefined);
+const MarkdownSource = createContext({ text: '', stableEnd: true });
 
 function useMessageTimeFormat(language: Props['language']) {
   const shared = useContext(MessageTimeFormat);
@@ -118,16 +124,6 @@ function Image({ block, openImage, language }: { block: Content } & Omit<BodyPro
   return <PreviewImage src={`data:${block.mimeType};base64,${block.data}`} alt={language === 'zh' ? '图片' : 'Image'}
     openImage={openImage} language={language}/>;
 }
-function PreviewImage({ src, alt, openImage, language }: {
-  src: string; alt: string;
-} & Omit<BodyProps, 'onError'>) {
-  return <img src={src} alt={alt} loading="lazy" decoding="async" className="attachment previewable-image" role="button" tabIndex={0}
-    aria-label={`${language === 'zh' ? '预览' : 'Preview'} ${alt}`}
-    onClick={event => openImage(src, alt, event.currentTarget)}
-    onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault(); openImage(src, alt, event.currentTarget);
-    } }}/>;
-}
 function Code({ children, className, node, language, onError }: Omit<ComponentProps<'code'>, 'onError' | 'className'> &
   Pick<Props, 'language' | 'onError'> & { node?: Element; className: string }) {
   const code = useRef<HTMLElement>(null);
@@ -139,7 +135,8 @@ function Code({ children, className, node, language, onError }: Omit<ComponentPr
   </span><code ref={code} className={highlighted?.className ?? pendingCodeClassName(className)}
     data-code-highlight={highlighted ? 'ready' : 'pending'}>{highlighted ? highlighted.children : children}</code></span>;
 }
-export function Text({ text, ...props }: { text: string; streaming?: boolean; commands?: ComposerCommand[] } & BodyProps) {
+type TextOptions = { streaming?: boolean; commands?: ComposerCommand[]; richMedia?: boolean };
+export function Text({ text, ...props }: { text: string } & TextOptions & BodyProps) {
   return text.length > 32_768 ? <LargeText text={text} {...props}/> : <RevealedText text={text} {...props}/>;
 }
 function LargeText({ text, language, onError, searchTarget }: { text: string } & Pick<BodyProps, 'language' | 'onError' | 'searchTarget'>) {
@@ -170,7 +167,7 @@ function LargeText({ text, language, onError, searchTarget }: { text: string } &
     <pre>{text.slice(start, Math.max(end, matchEnd))}</pre>
   </div>;
 }
-function RevealedText({ text, streaming = false, commands, ...props }: { text: string; streaming?: boolean; commands?: ComposerCommand[] } & BodyProps) {
+function RevealedText({ text, streaming = false, commands, richMedia, ...props }: { text: string } & TextOptions & BodyProps) {
   const [reveal, setReveal] = useState<RevealState>({ text: '', active: false, nextId: 0, batches: [] });
   const [segmented, setSegmented] = useState(streaming);
   if (streaming && !segmented) setSegmented(true);
@@ -190,11 +187,13 @@ function RevealedText({ text, streaming = false, commands, ...props }: { text: s
   const paragraph = useMemo(() => streaming || segmented ? undefined : plainMarkdownParagraph(text), [streaming, segmented, text]);
   if (blocks) return <>{blocks.map(block => <MarkdownBlockText key={block.key} block={block}
     batches={blockRevealBatches(block, reveal.batches)} language={props.language}
-    openImage={props.openImage} onError={props.onError} commands={commands}/>)}</>;
+    stableEnd={!streaming || /^[\r\n]/u.test(text.slice(block.to, block.to + 1))}
+    openImage={props.openImage} onError={props.onError} commands={commands} richMedia={richMedia}/>)}</>;
   if (paragraph !== undefined) return <p>{paragraph}</p>;
-  return <MarkdownText text={text} language={props.language} openImage={props.openImage} onError={props.onError} plugins={plugins} commands={commands}/>;
+  return <MarkdownText text={text} language={props.language} openImage={props.openImage} onError={props.onError}
+    plugins={plugins} commands={commands} richMedia={richMedia} stableEnd={!streaming}/>;
 }
-type BlockTextProps = { block: MarkdownBlock; batches: RevealState['batches']; commands?: ComposerCommand[] }
+type BlockTextProps = { block: MarkdownBlock; batches: RevealState['batches']; stableEnd: boolean } & Pick<TextOptions, 'commands' | 'richMedia'>
   & Pick<BodyProps, 'language' | 'openImage' | 'onError'>;
 const MarkdownBlockText = memo(function MarkdownBlockText({ block, batches, ...props }: BlockTextProps) {
   const prepared = useMemo(() => [remarkPreparedBlock, block.tree] as [typeof remarkPreparedBlock, typeof block.tree], [block]);
@@ -202,21 +201,35 @@ const MarkdownBlockText = memo(function MarkdownBlockText({ block, batches, ...p
     ? [...messageContentRehypePlugins!, [rehypeStreamReveal, { batches }]] : messageContentRehypePlugins, [batches]);
   return <MarkdownText text={block.text} prepared={prepared} plugins={plugins} {...props}/>;
 }, (left, right) => left.block === right.block && left.commands === right.commands && left.language === right.language
+  && (!left.richMedia || left.stableEnd === right.stableEnd) && left.richMedia === right.richMedia
   && left.openImage === right.openImage && left.onError === right.onError && sameRevealBatches(left.batches, right.batches));
+function MediaPre({ node, children, language, openImage, onError }: Pick<BodyProps, 'language' | 'openImage' | 'onError'> & {
+  node?: Element; children: ReactNode;
+}) {
+  const { text, stableEnd } = useContext(MarkdownSource);
+  const source = mermaidFence(node, text, stableEnd);
+  const fallback = <pre>{children}</pre>;
+  if (source === undefined) return fallback;
+  return <MermaidBlock key={source} source={source} fallback={fallback} language={language} openImage={openImage}
+    copy={<CopyButton text={source} label={language === 'zh' ? '\u590d\u5236\u6e90\u7801' : 'Copy source'} language={language} onError={onError}/>}/>;
+}
 // Layout-only parent updates must not parse the entire saved Markdown history.
-const MarkdownText = memo(function MarkdownText({ text, language, openImage, onError, plugins, commands, prepared }: {
-  text: string; plugins: ComponentProps<typeof Markdown>['rehypePlugins']; commands?: ComposerCommand[];
+const MarkdownText = memo(function MarkdownText({ text, language, openImage, onError, plugins, commands, prepared, richMedia, stableEnd }: {
+  text: string; plugins: ComponentProps<typeof Markdown>['rehypePlugins'];
+  stableEnd: boolean;
   prepared?: [typeof remarkPreparedBlock, MarkdownBlock['tree']];
-} & Pick<BodyProps, 'language' | 'openImage' | 'onError'>) {
+} & Pick<TextOptions, 'commands' | 'richMedia'> & Pick<BodyProps, 'language' | 'openImage' | 'onError'>) {
   const trees = useContext(MarkdownPreparation);
   const tree = trees?.get(text);
   const source = useMemo<typeof prepared>(() => prepared ?? (tree ? [remarkPreparedBlock, tree] : undefined), [prepared, tree]);
+  const mediaSource = useMemo(() => ({ text: richMedia ? text : '', stableEnd }), [richMedia, stableEnd, text]);
   const remarkPlugins = useMemo<ComponentProps<typeof Markdown>['remarkPlugins']>(() => [
     ...(source ? [source] : []), ...messageRemarkPlugins!,
     ...(commands ? [[remarkCommandReferences, commands] as [typeof remarkCommandReferences, ComposerCommand[]]] : []),
     remarkSessionReferences,
   ], [commands, source]);
   const components = useMemo<ComponentProps<typeof Markdown>['components']>(() => ({
+    ...(richMedia ? { pre: ({ node, children }) => <MediaPre node={node} language={language} openImage={openImage} onError={onError}>{children}</MediaPre> } : {}),
     span: ({ node, children, ...props }) => typeof node?.properties['data-command'] === 'string'
       ? <CommandReference name={node.properties['data-command']} source={String(node.properties['data-command-source'] ?? '')}/>
       : <span {...props}>{children}</span>,
@@ -227,11 +240,10 @@ const MarkdownText = memo(function MarkdownText({ text, language, openImage, onE
       return sessionId ? <SessionReferenceLabel id={sessionId} fallback={children}/>
         : localReference(href) ? <FileReference href={href!}>{children}</FileReference> : <MessageLink href={href} language={language}>{children}</MessageLink>;
     },
-    img: ({ src, alt }) => src?.startsWith('data:image/')
-      ? <PreviewImage src={src} alt={alt ?? 'Image'} language={language} openImage={openImage}/> : <span>{alt}</span>,
-  }), [language, onError, openImage]);
-  return <Markdown skipHtml urlTransform={(url, key) => localReference(url) || key === 'href' && sessionLinkId(url) ? url : defaultUrlTransform(url)} remarkPlugins={remarkPlugins} rehypePlugins={plugins}
-    components={components}>{text}</Markdown>;
+    img: ({ src, alt }) => richMedia ? <ConversationMarkdownImage reference={src} alt={alt} language={language} openImage={openImage}/> : <span>{alt}</span>,
+  }), [language, onError, openImage, richMedia]);
+  return <MarkdownSource.Provider value={mediaSource}><Markdown skipHtml urlTransform={(url, key) => localReference(url) || key === 'href' && sessionLinkId(url) ? url : defaultUrlTransform(url)} remarkPlugins={remarkPlugins} rehypePlugins={plugins}
+    components={components}>{text}</Markdown></MarkdownSource.Provider>;
 });
 function Body({ blocks, ...props }: { blocks: Content[] } & BodyProps) {
   return <div className="message-body">{blocks.map((block, index) =>
@@ -253,17 +265,22 @@ function UserText({ text, ...props }: { text: string } & BodyProps) {
 function UserProse({ text, ...props }: { text: string } & BodyProps) {
   const commands = useContext(CommandCatalog);
   const presentation = useMemo(() => quotePresentation(text), [text]);
-  if (!presentation) return <Text text={text} {...props} commands={commands}/>;
+  if (!presentation) return <Text text={text} {...props} commands={commands} richMedia/>;
   const zh = props.language === 'zh';
   return <div className="sent-quote-message">
-    <div className="sent-quotes">{presentation.quotes.map(quote =>
-      <blockquote className="sent-quote" key={quote.id}>
+    <div className="sent-quotes">{presentation.quotes.map(quote => {
+      const diagnostic = quote.diagramFailure && mermaidDiagnosticText(quote.diagramFailure, quote.diagramSyntax, props.language);
+      return <blockquote className="sent-quote" key={quote.id}>
         <div className="sent-quote-source">{quote.role === 'assistant'
           ? (zh ? '助手' : 'Assistant') : (zh ? '用户' : 'User')}</div>
         <div className="sent-quote-content"><Text text={quote.markdown} {...props}/></div>
+        {diagnostic && <div className="sent-quote-source">{diagnostic.summary}
+          {diagnostic.hint && <span className="mermaid-diagnostic-hint">{diagnostic.hint}</span>}
+        </div>}
         {quote.annotation && <div className="sent-quote-annotation"><span>{zh ? '批注' : 'Annotation'}</span><div>{quote.annotation}</div></div>}
-      </blockquote>)}</div>
-    {presentation.draft && <div className="sent-quote-reply"><Text text={presentation.draft} {...props} commands={commands}/></div>}
+      </blockquote>;
+    })}</div>
+    {presentation.draft && <div className="sent-quote-reply"><Text text={presentation.draft} {...props} commands={commands} richMedia/></div>}
   </div>;
 }
 export function PendingUserMessages({ messages, connected, busy, onRecover, ...props }: {
@@ -628,7 +645,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
           </ThinkingDisclosure>
             : item.type === 'image' ? <Image key={item.key} block={item.block} {...props}/>
               : <div className={`response-prose${simple ? ' turn-process-slot' : ''}`} key={item.key} {...(simple ? slotProps(item) : {})}>
-                <div><div className="response-text" data-message-index={item.index} data-message-entry-id={items.find(entry => entry.index === item.index)?.message.entryId}><Text text={item.block.text ?? ''} streaming={active} {...props}
+                <div><div className="response-text" data-message-index={item.index} data-message-entry-id={items.find(entry => entry.index === item.index)?.message.entryId}><Text text={item.block.text ?? ''} streaming={active} richMedia {...props}
                   searchTarget={searchEntry?.index === item.index ? searchTarget : undefined}/></div></div></div>;
     return <ArtifactContext.Provider value={{ runtimeId, onError: props.onError }}><article className={`message assistant${active ? ' response-active' : ''}`} data-message-index={items[0].index}>
       {modelChange && <ModelChangeNote change={modelChange} language={props.language}/>}
@@ -741,6 +758,8 @@ const UserMessage = memo(function UserMessage({ message, index, arriving, editSt
 });
 export function ConversationMessages(props: Props) {
   const timeFormat = useMessageTimeFormat(props.language);
+  const { runtimeId, mediaSessionId } = props;
+  const imageScope = useMemo(() => runtimeId && mediaSessionId ? { runtimeId, sessionId: mediaSessionId } : undefined, [runtimeId, mediaSessionId]);
   const interfaceSettings = useMemo(() => normalizeInterfaceSettings(props.interfaceSettings), [props.interfaceSettings]);
   // Snapshot object identities change during streaming; only settings or an explicit apply reset disclosure.
   const disclosureReset = JSON.stringify([interfaceSettings, props.interfaceRevision ?? 0]);
@@ -758,6 +777,7 @@ export function ConversationMessages(props: Props) {
     branch: (message: Message) => handlers.current.branch(message),
     onOpenSubagent: (task: SubagentDisplayTask) => handlers.current.onOpenSubagent(task),
     onOpenWorkflow: (id: string) => handlers.current.onOpenWorkflow?.(id),
+    onQuoteDiagram: (anchor: HTMLElement) => handlers.current.onQuoteDiagram?.(anchor),
   }), []);
   const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError,
     onLayoutChange: props.onLayoutChange, interfaceSettings, disclosureReset,
@@ -766,7 +786,8 @@ export function ConversationMessages(props: Props) {
   const lastEntry = entries.at(-1);
   const hasSettledFooter = !props.busy && lastEntry?.type === 'response' && responsePresentation(lastEntry.items).content.length > 0;
   let userTimestamp: number | undefined;
-  return <MarkdownPreparation.Provider value={props.preparedMarkdown}><MessageTimeFormat.Provider value={timeFormat}>{entries.map((entry, index) => {
+  return <ConversationDiagramQuote.Provider value={props.onQuoteDiagram ? callbacks.onQuoteDiagram : undefined}>
+    <ConversationImageScope.Provider value={imageScope}><MarkdownPreparation.Provider value={props.preparedMarkdown}><MessageTimeFormat.Provider value={timeFormat}>{entries.map((entry, index) => {
     if (entry.type === 'user') {
       userTimestamp = entry.item.message.timestamp;
       return <UserMessage key={entry.item.index} message={entry.item.message} index={entry.item.index}
@@ -787,5 +808,6 @@ export function ConversationMessages(props: Props) {
       searchTarget={props.searchTarget?.entryId && entry.items.some(item => item.message.entryId === props.searchTarget!.entryId) ? props.searchTarget : undefined}
       execution={executions.get(entry.index)}
       settledStatus={completedStatus ? <>{completedStatus}{settledStatus}</> : settledStatus}/>;
-  })}{props.settledStatus && !hasSettledFooter && <div className="working working-idle">{props.settledStatus}</div>}</MessageTimeFormat.Provider></MarkdownPreparation.Provider>;
+  })}{props.settledStatus && !hasSettledFooter && <div className="working working-idle">{props.settledStatus}</div>}</MessageTimeFormat.Provider></MarkdownPreparation.Provider></ConversationImageScope.Provider>
+  </ConversationDiagramQuote.Provider>;
 }

@@ -215,6 +215,7 @@ export interface DesktopBridge extends SessionImportBridge, BtwBridge, Backgroun
   fileOpenOptions(target: FileTarget): Promise<FileOpeningOptions>;
   browserOpenLink(address: string, context?: number): Promise<BrowserSnapshot>;
   artifactFiles(runtimeId: string, paths: string[]): Promise<ArtifactFile[]>;
+  conversationImage(runtimeId: string, sessionId: string, reference: string): Promise<string | null>;
   artifactAction(runtimeId: string, path: string, action: 'open' | 'reveal' | 'copy'): Promise<void>;
   linkPreview(url: string): Promise<LinkPreview>;
   summary(runtimeId: string): Promise<SessionSummary>;
@@ -305,6 +306,7 @@ export interface DesktopBridge extends SessionImportBridge, BtwBridge, Backgroun
   importFile(file: File): Promise<ComposerAttachment>;
   importClipboardImage(data: string, mimeType: string, name: string): Promise<ComposerAttachment>;
   imageAction(action: 'copy' | 'save' | 'reveal', src: string, name: string): Promise<boolean>;
+  saveDiagramSvg(svg: string): Promise<boolean>;
   copyText(text: string): Promise<void>;
   listFeedbackTurns(runtimeId: string, sessionId: string): Promise<FeedbackTurn[]>;
   previewFeedback(runtimeId: string, sessionId: string, options: FeedbackOptions): Promise<{ token: string; content: string; defaultDirectory: string }>;

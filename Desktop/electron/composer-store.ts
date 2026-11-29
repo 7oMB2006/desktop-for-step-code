@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { MAX_ANNOTATION_LENGTH, MAX_PROMPT_LENGTH, MAX_QUOTES, MAX_QUOTE_LENGTH, restoreQuotes } from '../src/chat-quotes';
+import { fencedSelection, MAX_ANNOTATION_LENGTH, MAX_PROMPT_LENGTH, MAX_QUOTES, MAX_QUOTE_LENGTH, restoreQuotes } from '../src/chat-quotes';
+import { isMermaidFailure, parseMermaidSyntaxDetail } from '../src/mermaid-diagnostics';
 import { composerKey, emptyComposer, type ComposerOwner, type ComposerReceipt, type ComposerSnapshot, type ComposerUpdate, type ComposerValue, type ComposerWrite } from '../src/window-conversation';
 
 export function parseComposerOwner(value: unknown): ComposerOwner {
@@ -28,12 +29,19 @@ function parseValue(input: ComposerValue): ComposerValue {
       || quote.entryId !== undefined && (typeof quote.entryId !== 'string' || quote.entryId.length > 300)
       || quote.sourceText !== undefined && (typeof quote.sourceText !== 'string' || quote.sourceText.length > MAX_PROMPT_LENGTH))
       throw new Error('Invalid composer quote');
+    const syntax = quote.diagramSyntax === undefined ? undefined : parseMermaidSyntaxDetail(quote.diagramSyntax, quote.text);
     if (quote.origin !== undefined && quote.origin !== 'btw'
-      || quote.blockIndex !== undefined && (!Number.isSafeInteger(quote.blockIndex) || quote.blockIndex < 0))
+      || quote.blockIndex !== undefined && (!Number.isSafeInteger(quote.blockIndex) || quote.blockIndex < 0)
+      || quote.diagramIndex !== undefined && (!Number.isSafeInteger(quote.diagramIndex) || quote.diagramIndex < 0)
+      || quote.diagramFailure !== undefined && (quote.diagramIndex === undefined || !isMermaidFailure(quote.diagramFailure))
+      || quote.diagramSyntax !== undefined && (!syntax || quote.diagramFailure !== 'syntax' || quote.markdown !== fencedSelection(quote.text, 'mermaid')))
       throw new Error('Invalid composer quote source');
     return { id: quote.id, role: quote.role, messageIndex: quote.messageIndex, text: quote.text, markdown: quote.markdown,
       startOffset: quote.startOffset, endOffset: quote.endOffset, entryId: quote.entryId, sourceText: quote.sourceText,
-      origin: quote.origin, blockIndex: quote.blockIndex, annotation: quote.annotation };
+      origin: quote.origin, blockIndex: quote.blockIndex, annotation: quote.annotation,
+      ...(quote.diagramIndex !== undefined ? { diagramIndex: quote.diagramIndex } : {}),
+      ...(quote.diagramFailure !== undefined ? { diagramFailure: quote.diagramFailure } : {}),
+      ...(syntax ? { diagramSyntax: syntax } : {}) };
   });
   const attachments = input.attachments.map(attachment => {
     if (!attachment || typeof attachment.name !== 'string' || attachment.name.length > 255)

@@ -142,6 +142,7 @@ const bridge: DesktopBridge = {
   fileOpenOptions: target => invoke('fileOpenOptions', target),
   browserOpenLink: (address, context) => invoke('browserOpenLink', address, context),
   artifactFiles: (runtimeId, paths) => invoke('artifactFiles', runtimeId, paths),
+  conversationImage: (runtimeId, sessionId, reference) => invoke('conversationImage', runtimeId, sessionId, reference),
   artifactAction: (runtimeId, path, action) => invoke('artifactAction', runtimeId, path, action),
   linkPreview: url => invoke('linkPreview', url),
   rightPanelWidthMenu: (selected, position) => invoke('rightPanelWidthMenu', selected, position),
@@ -241,6 +242,7 @@ const bridge: DesktopBridge = {
   },
   importClipboardImage: (data, mimeType, name) => invoke('importClipboardImage', data, mimeType, name),
   imageAction: (action, src, name) => invoke('imageAction', action, src, name),
+  saveDiagramSvg: svg => invoke('saveDiagramSvg', svg),
   copyText: text => invoke('copyText', text),
   onEvent: callback => { const handler = (_: unknown, event: any) => callback(event); ipcRenderer.on('runtime-event', handler); return () => ipcRenderer.removeListener('runtime-event', handler); },
 };

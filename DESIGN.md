@@ -822,6 +822,70 @@ Conversation text and thinking blocks render `$...$` inline math and `$$...$$` d
 
 Unclosed streaming display formulas remain source until their closing fence arrives. Invalid formulas retain readable source without breaking surrounding Markdown. Single-dollar price pairs such as `$20 and $30` remain text; ambiguous dollar signs can be escaped as `\$`. Formula inputs and macro expansion are bounded, and trusted HTML, external image and link commands are disabled. This is mathematical notation rendering, not full LaTeX document compilation.
 
+## Conversation Diagrams And Images
+
+Main conversation prose renders closed Mermaid fences in place with a theme-aware
+diagram, source toggle, source copy and the shared zoomable image preview. Open
+fences remain ordinary code. Invalid, unsupported or oversized diagrams keep
+their code and show a short local explanation only after rendering fails.
+For syntax failures, show the first reported line counted from the start of
+the fenced source if it can be mapped reliably, and highlight that source line.
+Add a short repair hint only for a recognized cause. Leave the source untouched
+and omit raw parser output.
+The renderer is bundled, loaded on demand and does not activate diagram links.
+Copying the reply preserves the original Markdown.
+
+Inline diagrams are unframed and transparent. Portrait figures center within
+their reading column with the compact controls directly above them. Other
+diagrams align with the start of the prose; source view follows the ordinary
+code block alignment. Wide diagrams stay within the reading column at every
+window size; no diagram upscales to fill it. Keep tall diagrams readable while
+scrolling the transcript instead of fitting the whole figure into one screen.
+Inline portrait height is bounded by 140% of the window height and 1280px.
+Default flowchart steps use a small corner radius and a quiet neutral outline
+without shadows. Default decision nodes lay out as compact horizontal rounded
+rectangles with a thin dashed outline in the active theme's resolved accent
+and a lightly tinted fill. Rounded edge labels keep a neutral, opaque background
+and a stronger weight so connectors do not compete with branch text. Explicit
+decision shapes and styles retain their authored appearance.
+Clicking or keyboard-activating the diagram itself opens the same preview as
+its header action.
+The diagram preview opens fitted without upscaling, preserving the existing
+cursor-centered wheel zoom, drag and keyboard focus return. Actual size (100%)
+starts from the left for horizontal overflow and from the top for vertical
+overflow, centering on any axis that fits. Fit and Actual size respond to
+window changes until the user zooms or pans.
+Tab can focus the diagram viewport, where arrow keys pan toward the requested
+edge. Mouse and keyboard panning stop at the image edges and keep axes that
+fit centered. Zoom and resize respect the same bounds, preserving the cursor
+anchor when possible. The focus indicator stays visible around the viewport;
+ordinary image previews keep their existing interaction.
+The preview toolbar offers PNG clipboard copy and explicit SVG export through
+the native save dialog. Preview and exports use an opaque background to
+preserve contrast outside the transcript. The export accepts only passive,
+self-contained SVG content. Neither action changes the conversation or
+uploads the diagram.
+
+The inline diagram, its source view, failure fallback and enlarged preview
+offer Quote this diagram. Add the original fenced source to the existing
+session-owned quote draft, never the rendered bitmap or SVG. A failed render
+also carries the client's bounded failure type and any verified source line and
+repair hint, separate from user annotation. The draft and sent quote show the
+same diagnostic as the inline failure.
+Return focus to the composer without sending, replacing text or clearing
+attachments. Quoting from the preview closes it; ordinary dismissal still
+returns to the trigger. The quote preview can reveal the exact diagram when
+its source still matches. Repeated clicks on the same diagram do not add
+duplicates.
+
+Markdown images in that prose render in place and use the existing attachment
+preview and image actions. In addition to structured image attachments, explicit
+Markdown references to static PNG, JPEG or WebP in the selected conversation's
+workspace load near the viewport through a bounded main-process read. Missing,
+out-of-scope and unsupported images retain their alternative text. External
+images never trigger a request from the transcript. Ordinary file links, quotes,
+thinking and tool results keep their existing behavior.
+
 ## Composer Attachments
 
 The dictation status shares the fixed composer context row with live changes.

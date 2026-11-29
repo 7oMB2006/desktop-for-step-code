@@ -112,6 +112,8 @@ import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
 import { artifactFile } from './artifact-files';
 import { FilePreviews, fileMode, canOpenExternally, inlineFileExtensions, readPreview } from './file-previews';
+import { readConversationImage } from './conversation-images';
+import { exportableDiagramSvg } from './diagram-export';
 import { LocalPagePreview } from './local-page-preview';
 import { associationRequest, fileApplications, macApplicationPath } from './file-applications';
 import { AppUpdates, updatePreferences } from './app-updates';
@@ -586,8 +588,8 @@ const miniMethods = new Set([
   'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore',
   'beginSession', 'chooseSessionProject', 'createDraftSession', 'sessionStartup', 'navigateSession', 'sessionReading', 'cancelSessionReading', 'renameSession',
   'command', 'projectInstructions', 'branchSession', 'retryMessage', 'preferences',
-  'chooseAttachments', 'importFile', 'importClipboardImage', 'imageAction', 'copyText', 'linkPreview',
-  'fileOpen', 'fileOpenOptions', 'browserOpenLink', 'artifactFiles', 'artifactAction', 'backgroundAgents',
+  'chooseAttachments', 'importFile', 'importClipboardImage', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
+  'fileOpen', 'fileOpenOptions', 'browserOpenLink', 'artifactFiles', 'conversationImage', 'artifactAction', 'backgroundAgents',
   'updateState', 'summary', 'workflows', 'themeScene', 'themePoster', 'themeImage',
   'customBackgroundState', 'customBackgroundImage',
 ]);
@@ -2282,6 +2284,18 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         catch { return { path: text(path, 4096), exists: false, canOpen: false, kind: 'file' }; }
       }));
     }
+    case 'conversationImage': {
+      const runtimeId = text(args[0], 80), sessionId = text(args[1], 300);
+      const worker = runtimes.workers.get(runtimeId);
+      if (!worker) return null;
+      const rpc = worker.rpc;
+      const current = () => !selectedDraft(surface) && selectedRuntime(surface) === runtimeId
+        && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
+        && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+      if (!current()) return null;
+      const image = await readConversationImage(worker.cwd, args[2]);
+      return current() ? image : null;
+    }
     case 'artifactAction': {
       const worker = runtimes.require(text(args[0], 80));
       const file = await artifactFile(worker.cwd, args[1]);
@@ -3918,6 +3932,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const mimeType = imageMime(bytes);
       if (!mimeType || mimeType !== args[1]) throw new Error('Unsupported image');
       return { kind: 'image', name: text(args[2], 255), content: { type: 'image', mimeType, data } };
+    }
+    case 'saveDiagramSvg': {
+      const svg = exportableDiagramSvg(args[0]);
+      const zh = preferences.language === 'zh';
+      const result = await dialog.showSaveDialog(originWindow(), {
+        title: zh ? '\u5bfc\u51fa Mermaid \u56fe\u8868' : 'Export Mermaid diagram',
+        defaultPath: 'mermaid-diagram.svg',
+        filters: [{ name: 'SVG', extensions: ['svg'] }],
+      });
+      if (result.canceled || !result.filePath) return false;
+      if (extname(result.filePath).toLowerCase() !== '.svg') throw new Error('Expected an SVG file');
+      await writeFile(result.filePath, svg, 'utf8');
+      return true;
     }
     case 'imageAction': {
       const action = args[0];

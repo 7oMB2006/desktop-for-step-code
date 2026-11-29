@@ -40,6 +40,8 @@ for (const [source, name] of [
   ['linkedom/LICENSE', 'linkedom.txt'],
   ['unified/license', 'unified.txt'],
   ['remark-parse/license', 'remark-parse.txt'],
+  ['mermaid/LICENSE', 'mermaid.txt'],
+  ['postcss/LICENSE', 'postcss.txt'],
   ['semver/LICENSE', 'semver.txt'],
   ['@xmldom/xmldom/LICENSE', 'xmldom.txt'],
   ['csv-parse/LICENSE', 'csv-parse.txt'],

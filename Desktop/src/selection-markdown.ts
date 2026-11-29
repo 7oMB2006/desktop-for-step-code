@@ -5,6 +5,16 @@ export function selectionMarkdown(fragment: DocumentFragment, fallback: string):
     if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
     if (!(node instanceof Element)) return [...node.childNodes].map(render).join('');
     if (node.matches('.code-header, .katex-html, .katex-mathml')) return '';
+    if (node.matches('.message-mermaid-header, .message-mermaid-diagnostic')) return '';
+    const diagram = node.getAttribute('data-mermaid-source');
+    if (diagram !== null) return `\n\n${fencedSelection(diagram, 'mermaid')}\n\n`;
+    if (node.tagName.toLowerCase() === 'img') {
+      const reference = node.getAttribute('data-conversation-image-reference');
+      if (reference) {
+        const alt = (node.getAttribute('alt') ?? '').replace(/[\\[\]]/gu, '\\$&');
+        return `![${alt}](<${reference.replace(/[<>\r\n]/gu, encodeURIComponent)}>)`;
+      }
+    }
     if (node.matches('.katex')) {
       const formula = node.querySelector('annotation')?.textContent;
       return formula ? `$${formula}$` : '';

@@ -5,6 +5,7 @@ import { WindowComposerClient } from '../src/use-window-composer';
 import { emptyComposer, type ComposerSnapshot, type ComposerValue } from '../src/window-conversation';
 import type { DesktopBridge } from '../src/contracts';
 import { parseWindowPresentation } from '../electron/window-presentation';
+import { fencedSelection, type ChatQuote } from '../src/chat-quotes';
 
 const owner = { sessionId: 'one' };
 const value = (text: string): ComposerValue => ({ ...emptyComposer(), text });
@@ -43,6 +44,25 @@ test('draft promotion preserves input and an in-flight restoration receipt', () 
   store.promote('d', 'one');
   assert.deepEqual(store.read({ draftId: 'd' }).owner, { sessionId: 'one' });
   assert.equal(store.restore(sent.receipt).value.text, 'first');
+});
+test('diagram references retain their source and validate diagnostics at the composer boundary', () => {
+  const store = new ComposerStore(() => {});
+  const text = 'flowchart TD\nA[Call submit(text)]';
+  const quote: ChatQuote = { id: 'diagram', role: 'assistant', messageIndex: 1, startOffset: 0, endOffset: text.length,
+    text, markdown: fencedSelection(text, 'mermaid'), blockIndex: 0, diagramIndex: 2, diagramFailure: 'syntax',
+    diagramSyntax: { line: 2, hint: 'quote-node-label' } };
+  for (const patch of [{ diagramIndex: -1 }, { diagramIndex: undefined }, { diagramFailure: 'unknown' },
+    { diagramFailure: 'limit' }, { diagramSyntax: { line: 3 } }, { diagramSyntax: { line: -1 } },
+    { diagramSyntax: { line: 2, hint: 'raw parser output' } }, { markdown: 'swapped' }]) {
+    assert.throws(() => store.write({ owner, revision: 0, value: { quotes: [{ ...quote, ...patch } as ChatQuote] } }), /Invalid composer quote source/);
+  }
+  assert.equal(store.write({ owner, revision: 0, value: { ...value('Follow-up'), quotes: [quote] } }).accepted, true);
+  const { receipt } = store.take(owner, 1);
+  const draft = store.restore(receipt).value;
+  assert.equal(draft.text, 'Follow-up');
+  assert.deepEqual(draft.quotes.map(q => [q.text, q.markdown, q.blockIndex, q.diagramIndex, q.diagramFailure, q.diagramSyntax]),
+    [[text, quote.markdown, 0, 2, 'syntax', { line: 2, hint: 'quote-node-label' }]]);
+  assert.equal(store.read({ sessionId: 'other' }).value.quotes.length, 0);
 });
 for (const eventFirst of [true, false]) test(`draft creation adopts one composer when the promotion event arrives ${eventFirst ? 'before' : 'after'} the reply`, async () => {
   const { client, store } = fixture();

@@ -192,14 +192,26 @@ try {
   assert.ok(await diagram.evaluate(element => element === document.activeElement));
   console.log('Conversation media: streaming Mermaid, painted SVG, original size, source, and both keyboard preview triggers passed');
 
+  const atConversationBottom = () => {
+    const scroll = document.querySelector('.conversation');
+    return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
+  };
+  const jumpToBottom = page.locator('.jump-to-bottom');
+  // Focusing the earlier diagram can leave a short viewport reading history.
+  // Start the streaming-image check in follow mode, not at the preview opener.
+  if (await jumpToBottom.isVisible()) {
+    await jumpToBottom.click();
+    console.log('Conversation media: resumed following after keyboard previews');
+  } else {
+    await page.locator('.composer-input').focus();
+  }
+  await page.waitForFunction(atConversationBottom);
+
   await delta(`The bitmap below is a native screenshot, not an attachment card.\n\n![${chartAlt}](${picturePath})\n\n`);
   const picture = page.getByRole('button', { name: `Preview ${chartAlt}` });
   await picture.waitFor();
   await page.waitForFunction(alt => [...document.images].some(image => image.alt === alt && image.complete && image.naturalWidth === 600), chartAlt);
-  await page.waitForFunction(() => {
-    const scroll = document.querySelector('.conversation');
-    return scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 2;
-  });
+  await page.waitForFunction(atConversationBottom);
   await page.screenshot({ path: 'test-results/conversation-media-light.png' });
   await picture.focus(); await page.keyboard.press('Enter');
   const picturePreview = page.getByRole('dialog', { name: `Preview ${chartAlt}` });

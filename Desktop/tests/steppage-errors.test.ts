@@ -24,7 +24,7 @@ test('preparation and capability edits retain idle checks without stopping Cron 
   const mutationStart = main.indexOf("case 'capabilityMutate':");
   const mutation = main.slice(mutationStart, main.indexOf("\n    case ", mutationStart + 1));
   assert.match(mutation, /capabilityGate\.guard\(policy/);
-  assert.match(mutation, /assertIdle: \(\) => guardIdle\(\{ stopHost: false, resources: true \}\)/);
+  assert.match(mutation, /assertIdle: \(\) => guardIdle\(\{ stopHost: false, resources: true,\s*verifyState: policy\.pluginId !== undefined \}\)/);
   assert.match(mutation, /assertResource: async id/);
   const bvr = main.slice(main.indexOf("case 'bvrConfiguration':"), main.indexOf("case 'bvrChoosePath':"));
   assert.match(bvr, /if \(method === 'bvrSaveConfiguration'\) await guardIdle\(\{ stopHost: false \}\);\s+try \{/);

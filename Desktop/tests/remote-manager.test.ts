@@ -7,6 +7,8 @@ import { remoteWorkspaceLimit, type RemoteSession, type RemoteSnapshot } from '.
 import type { RemotePersistence, SavedRemote } from '../electron/remote-store';
 import { QUESTION_TITLE } from '../src/questionnaire';
 import { submitAnswer, cancelAnswer } from '../electron/remote-form.mjs';
+import { pauseRemoteForAccountChange } from '../electron/account-remote';
+import { accountRemoteError } from '../src/account-remote';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 function deferred() {
@@ -108,6 +110,82 @@ test('saved Feishu recovery is distinguished from a later explicit session prepa
   await f.manager.resume(); f.receive('connected'); await tick(); await tick();
   await f.manager.action({ type: 'select', sessionId: 'session-b' });
   assert.deepEqual(prepared, [{ id: 'session-a', recovering: true }, { id: 'session-b', recovering: false }]);
+});
+
+const idle = async () => {};
+test('account change blocks active work and pending inputs before touching forwarding', async t => {
+  const p = persistence(), f = fixture(p.store);
+  t.after(() => f.manager.shutdown()); await f.connect();
+  const bindingId = await f.bind();
+  const worker = f.workers[0], targets = [{ worker, name: 'Session a' }];
+  worker.runActive = true;
+  await assert.rejects(pauseRemoteForAccountChange(targets, f.manager, idle, idle),
+    error => accountRemoteError(error)?.reason === 'remote-task-active');
+  worker.runActive = false;
+  const inFlight = deferred(), submit = f.host.submit;
+  f.host.submit = async (...args) => { await inFlight.promise; await submit(...args); };
+  f.receive('input', { bindingId, id: 'pending-account', text: 'Already accepted for handling' });
+  await tick();
+  await assert.rejects(pauseRemoteForAccountChange(targets, f.manager, idle, idle),
+    error => accountRemoteError(error)?.reason === 'remote-input-pending' && accountRemoteError(error)?.name === 'Session a');
+  assert.equal(worker.remoteAttached, true);
+  assert.equal(p.read()?.access?.sessionId, 'session-a');
+  inFlight.resolve(); await tick();
+});
+
+test('account change restores idle forwarding when the final preflight fails', async t => {
+  const p = persistence(), f = fixture(p.store);
+  t.after(() => f.manager.shutdown()); await f.connect(); await f.bind();
+  const worker = f.workers[0];
+  await assert.rejects(pauseRemoteForAccountChange([{ worker, name: 'Session a' }], f.manager, idle, async () => {
+    assert.equal(worker.remoteAttached, false);
+    throw new Error('Desktop became busy');
+  }), error => accountRemoteError(error)?.reason === 'desktop-busy');
+  assert.equal(worker.remoteAttached, true);
+  assert.equal(p.read()?.access?.sessionId, 'session-a');
+  assert.equal(p.read()?.access?.accountReselection, undefined);
+});
+
+test('account change preserves paired scope but requires a fresh local selection even after restart', async t => {
+  const p = persistence(), f = fixture(p.store);
+  await f.connect();
+  const workspaces = f.workers.map(worker => worker.cwd);
+  const bindingId = await f.bind(0, workspaces);
+  await f.manager.action({ type: 'select', sessionId: 'session-b' });
+  const targets = f.workers.map(worker => ({ worker, name: worker.state!.sessionName! }));
+  const lease = await pauseRemoteForAccountChange(targets, f.manager, idle, idle);
+  assert.equal(await lease.requireReselection(), true);
+  await lease.finish(false);
+  assert.deepEqual(f.manager.snapshot().sharing, []);
+  assert.equal(f.manager.snapshot().accountReselection, true);
+  const paused = p.read()!;
+  assert.deepEqual(paused.identity, identity);
+  assert.deepEqual(paused.access?.workspaces, workspaces);
+  assert.ok(paused.access?.sessionRefs?.length);
+  assert.equal(paused.access?.sessionId, undefined);
+  assert.equal(paused.access?.accountReselection, true);
+  f.receive('input', { bindingId, id: 'before-restart', text: '/session s1' });
+  await tick();
+  assert.deepEqual(f.manager.snapshot().sharing, []);
+  await f.manager.shutdown();
+
+  const restarted = fixture(p.store);
+  t.after(() => restarted.manager.shutdown());
+  await restarted.manager.resume(); restarted.receive('connected'); await tick(); await tick();
+  const restoredId = restarted.channels[0].calls.find(call => call.type === 'bindSaved')!.args.bindingId;
+  for (const [index, text] of ['/session s1', '/new p1', 'must not reach the model'].entries())
+    restarted.receive('input', { bindingId: restoredId, id: `locked-${index}`, text });
+  await tick();
+  assert.equal(restarted.workers.length, 2);
+  assert.deepEqual(restarted.inputs, []);
+  assert.equal(restarted.manager.snapshot().accountReselection, true);
+  assert.ok(restarted.channels[0].calls.some(call => call.type === 'card' && /select a session in Desktop Remote Access/.test(call.args.text)));
+  await restarted.manager.action({ type: 'select', sessionId: 'session-b' });
+  assert.equal(p.read()?.access?.accountReselection, undefined);
+  assert.equal(p.read()?.access?.sessionId, 'session-b');
+  restarted.receive('input', { bindingId: restoredId, id: 'new-input', text: 'new account explicitly authorized' });
+  await tick();
+  assert.deepEqual(restarted.inputs, [['b', 'new account explicitly authorized']]);
 });
 
 test('maintenance persists an empty selection, rejects paused input and attaches the replacement RPC', async t => {

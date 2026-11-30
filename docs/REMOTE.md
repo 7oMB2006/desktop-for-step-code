@@ -91,6 +91,15 @@ writes, including when process exit automatically clears a Remote attachment.
 Remote does not gain authority over unrelated files, and saving configuration
 does not mean an existing worker has hot-applied it.
 
+Signing in or out in Desktop pauses idle Feishu forwarding before account
+credentials can change. A running task or pending Remote input blocks the
+operation and the account page points to the session and the next action.
+The encrypted chat pairing, project scope and session handles remain. After
+the account operation, check the account and choose a forwarding session in
+Desktop Remote Access. Neither reconnection nor Feishu `/session`, `/new`, or
+ordinary input can resume forwarding before that local choice. Input received
+during the pause is not replayed.
+
 Marketplace maintenance uses a separate management lease, not the runtime
 settings lock, so it does not detach targets or block Remote input/approvals.
 Data-only theme installation, replacement and removal can also retain targets

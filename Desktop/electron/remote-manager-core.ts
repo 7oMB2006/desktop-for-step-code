@@ -63,6 +63,7 @@ interface Binding {
   selecting?: number;
   maintenanceEpochs?: Map<string, number>;
   unconfirmed?: boolean;
+  accountReselection?: boolean;
 }
 export interface RemoteMaintenanceLease {
   ready: Promise<void>;
@@ -205,6 +206,7 @@ export class RemoteManager {
   private savedBinding?: Binding;
   private recovery?: { channel: RemoteChannel; generation: number; access: SavedRemote['access'] };
   private recovering = false;
+  private loadingSaved = false;
   private writes: Promise<void> = Promise.resolve();
   private saveRevision = 0;
   private state: Omit<RemoteSnapshot, 'sessions'> = { revision: 0, status: 'idle', approvalReady: false };
@@ -214,7 +216,8 @@ export class RemoteManager {
   private get cleanupPending() { return this.disconnecting > 0 || Boolean(this.cleanup); }
   snapshot(): RemoteSnapshot {
     return structuredClone({ ...this.state, binding: this.binding?.current ? this.metadata(this.binding.current) : undefined,
-      targetUnconfirmed: this.binding?.unconfirmed || undefined, imagesAllowed: this.binding?.imagesAllowed || false,
+      targetUnconfirmed: this.binding?.unconfirmed || undefined, accountReselection: this.binding?.accountReselection || undefined,
+      imagesAllowed: this.binding?.imagesAllowed || false,
       sharing: [...this.binding?.targets.values() ?? []].map(target => this.metadata(target)),
       authorized: this.binding ? { workspaces: this.binding.workspaces } : undefined,
       projects: this.projects(), sessions: this.host.sessions() });
@@ -248,19 +251,21 @@ export class RemoteManager {
     this.writes = write.then(() => {});
     return write;
   }
-  private async saveSelection(binding: Binding) {
+  private async saveSelection(binding: Binding, accountReselection = binding.accountReselection) {
     if (!this.persistence) { binding.confirmedRefs = new Map(binding.refs); return true; }
     if (this.savedBinding !== binding || !this.remembered?.access) return false;
     const refs = binding.refsReady ? [...binding.refs] : this.remembered.access.sessionRefs;
     const saved = await this.save({ ...this.remembered, access: { ...this.remembered.access,
-      sessionId: binding.current?.session.sessionId, sessionRefs: refs, imagesAllowed: (binding.imageSetting ?? binding.imagesAllowed) === true } });
+      sessionId: binding.current?.session.sessionId, sessionRefs: refs, accountReselection,
+      imagesAllowed: (binding.imageSetting ?? binding.imagesAllowed) === true } });
     // Failed writes must neither publish provisional handles nor erase the reliable map.
     if (saved && this.binding === binding && refs) binding.confirmedRefs = new Map(refs);
     return saved;
   }
   async resume() {
-    if (!this.persistence || this.channel || this.setupBusy || this.cleanupPending) return;
+    if (!this.persistence || this.channel || this.setupBusy || this.cleanupPending || this.loadingSaved) return;
     const generation = ++this.generation;
+    this.loadingSaved = true;
     try {
       const value = await this.persistence.load();
       if (generation !== this.generation || this.channel || this.setupBusy || this.cleanupPending) return;
@@ -270,7 +275,7 @@ export class RemoteManager {
     } catch {
       if (generation !== this.generation || this.channel) return;
       this.state.status = 'error'; this.state.storageError = true; this.publish();
-    }
+    } finally { this.loadingSaved = false; }
   }
   private async connected(channel: RemoteChannel, generation: number) {
     if (!this.persistence) { this.publish(); return; }
@@ -292,6 +297,7 @@ export class RemoteManager {
         const binding: Binding = { id: this.platform.uuid(), workspaces: [...access.workspaces], targets: new Map(),
           refs: new Map(access.sessionRefs), refsReady: access.sessionRefs !== undefined, lists: new Map(),
           confirmedRefs: new Map(access.sessionRefs), imagesAllowed: access.imagesAllowed === true,
+          accountReselection: access.accountReselection, unconfirmed: access.accountReselection,
           nextRef: Math.max(0, ...(access.sessionRefs ?? []).map(([, ref]) => Number(ref.slice(1)))) + 1 };
         await channel.request('bindSaved', { bindingId: binding.id, peer: remotePeer(access) });
         if (!current()) return;
@@ -299,7 +305,7 @@ export class RemoteManager {
         this.remembered = { version: 1, identity, access };
         this.publish();
         // No worker/run/queue/approval is restored. Reopen only the selected history in Ask.
-        if (access.sessionId) {
+        if (access.sessionId && !access.accountReselection) {
           const selected = this.select(binding, access.sessionId).catch(() => {
             if (current() && this.binding === binding) { this.state.stage = 'runtime'; this.publish(); }
             return undefined;
@@ -310,7 +316,8 @@ export class RemoteManager {
         if (!current() || this.binding !== binding) return;
         await this.saveSelection(binding);
         if (current()) this.send({ key: 'recovery', title: 'Connection restored / 连接已恢复',
-          text: `当前 / Current: ${binding.current ? this.label(binding.current) : '未选择 / Not selected'}\n已恢复连接与会话选择，未恢复执行、旧审批或离线消息。 / Connection and selection restored, not execution, approvals or offline input.` });
+          text: binding.accountReselection ? this.accountReselectionNotice()
+            : `当前 / Current: ${binding.current ? this.label(binding.current) : '未选择 / Not selected'}\n已恢复连接，未恢复执行、旧审批或离线消息。 / Connection restored, not execution, approvals or offline input.` });
       } else await this.save({ version: 1, identity });
     } catch {
       if (current()) this.fail('identity');
@@ -383,8 +390,10 @@ export class RemoteManager {
     if (this.maintenance.get(sessionId)?.binding === binding || (binding.maintenanceEpochs?.get(sessionId) ?? 0) > admittedAt)
       throw new RemoteMaintenanceError();
   }
-  private async select(binding: Binding, sessionId: string, revision = binding.selectionRevision, admittedAt = this.maintenanceEpoch) {
+  private async select(binding: Binding, sessionId: string, revision = binding.selectionRevision, admittedAt = this.maintenanceEpoch, local = false) {
     this.assertBinding(binding);
+    const rearming = binding.accountReselection && local;
+    if (binding.accountReselection && !rearming) throw new Error('Confirm the account in Desktop first');
     this.assertSelectionAllowed(binding, sessionId, admittedAt);
     const session = this.host.sessions().find(item => item.sessionId === sessionId && binding.workspaces.includes(item.workspace));
     if (!session) throw new Error('Session is unavailable or outside the authorized scope');
@@ -408,7 +417,16 @@ export class RemoteManager {
     this.syncDecisions(worker);
     if (this.state.stage === 'runtime') this.state.stage = undefined;
     this.publish();
-    await this.saveSelection(binding);
+    if (rearming) {
+      if (!await this.saveSelection(binding, false)) {
+        if (this.binding === binding && binding.current) await this.detach(binding, binding.current);
+        throw new Error('Could not save forwarding selection');
+      }
+      this.assertBinding(binding);
+      if (binding.selectionRevision !== revision || !binding.current) throw new Error('Selection was superseded by a forwarding change');
+      binding.accountReselection = false;
+      this.publish();
+    } else await this.saveSelection(binding);
     return binding.current;
   }
   private queue(binding: Binding, operation: (target?: Target) => Promise<void>, selects = false, detaches = false) {
@@ -473,6 +491,28 @@ export class RemoteManager {
       return 'remote-input-pending';
     if (target.runId) return 'remote-task-active';
   }
+  accountChangeBlocker() {
+    if (this.binding?.selecting) return 'remote-input-pending' as const;
+    if (this.loadingSaved || this.recovering || this.recovery?.access || this.setupBusy || this.cleanupPending)
+      return 'remote-unavailable' as const;
+  }
+  private accountReselectionNotice() {
+    return '账号操作后，需在 Desktop 的远程访问中重新选择会话。此请求未执行，请确认后重发。 / After an account operation, select a session in Desktop Remote Access. This request was not run; resend after confirming.';
+  }
+  async requireAccountReselection() {
+    const binding = this.binding, access = this.remembered?.access;
+    if (this.accountChangeBlocker() || binding?.targets.size) throw new Error('Remote authorization is changing');
+    if (binding) {
+      binding.accountReselection = binding.unconfirmed = true;
+      binding.selectionRevision = (binding.selectionRevision ?? 0) + 1;
+      this.routing = Promise.resolve(undefined);
+      this.publish();
+      if (!await this.saveSelection(binding)) throw new Error('Could not save Remote account pause');
+    } else if (access && !await this.save({ ...this.remembered!, access: { ...access, accountReselection: true } })) {
+      throw new Error('Could not save Remote account pause');
+    }
+    return Boolean(binding || access);
+  }
   pauseForMaintenance(worker: SessionRuntime): RemoteMaintenanceLease {
     if (!worker.remoteAttached || this.maintenanceBlocker(worker) || worker.pendingUI.size || worker.queued
       || worker.submissions || worker.busy || worker.runActive || worker.state?.pendingMessageCount)
@@ -505,7 +545,7 @@ export class RemoteManager {
       let activated = false;
       try {
         await ready;
-        if (!replacement || !active() || !binding.workspaces.includes(workspace)) return false;
+        if (!replacement || binding.accountReselection || !active() || !binding.workspaces.includes(workspace)) return false;
         const validReplacement = () => replacement.status === 'connected' && !replacement.failed && !replacement.interrupted
           && !replacement.pendingUI.size && this.host.worker(replacement.id, sessionId) === replacement
           && this.host.sessions().some(session => session.sessionId === sessionId && session.workspace === workspace
@@ -754,7 +794,7 @@ export class RemoteManager {
           if (!binding) throw new Error('Authorize a private chat first');
           const admittedAt = this.maintenanceEpoch;
           this.assertSelectionAllowed(binding, action.sessionId, admittedAt);
-          await this.queue(binding, async () => { await this.select(binding, action.sessionId, undefined, admittedAt); }, true);
+          await this.queue(binding, async () => { await this.select(binding, action.sessionId, undefined, admittedAt, true); }, true);
           break;
         }
         case 'stop': await this.host.stop(this.current(this.binding?.current).worker); break;
@@ -1056,6 +1096,11 @@ export class RemoteManager {
         if (this.state.status !== 'connected' || typeof event.text !== 'string' || (!event.text.trim() && !keys.length) || event.text.length > 12000
           || keys.length > 5 || keys.some(key => typeof key !== 'string' || !key || key.length > 200)) return;
         const command = parseRemoteCommand(event.text);
+        if (binding.accountReselection && (command.type === 'message' || command.type === 'select' || command.type === 'new')) {
+          this.processed.set(event.id, this.now() + 600000);
+          this.send({ key: 'receipt', title: 'Not accepted / 未接收', text: this.accountReselectionNotice() });
+          break;
+        }
         const admittedAt = this.maintenanceEpoch;
         const paused = binding.maintenanceEpochs?.size ? new Set([...this.maintenance]
           .filter(([, lease]) => lease.binding === binding).map(([id]) => id)) : undefined;

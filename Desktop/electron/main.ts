@@ -96,6 +96,7 @@ import { submittedInputContent } from '../src/template-input';
 import { clmSnapshot } from './clm';
 import { BackgroundAgents } from './background-agents';
 import { RemoteManager, parseRemoteAction } from './remote-manager';
+import { pauseRemoteForAccountChange } from './account-remote';
 import type { RemoteNavigationWait, RemotePreparationSource } from '../src/remote-navigation';
 import { ExternalConnectorTasks } from './external-connector-tasks';
 import { ConnectorJsonStore, ExternalConnectorGateway } from './external-connector-gateway';
@@ -1598,7 +1599,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     independent: draft ? !draft.workspace : !worker || !(await sessionWorkspacePath(worker.cwd)),
   };
 }
-async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean } = {}) {
+async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean; previewRemotePause?: boolean } = {}) {
   if (transition) throw new Error('Workspace operation in progress');
   if ([...runtimes.workers.values()].some(externallyOwned)) throw new Error('Stop external tasks before changing shared settings');
   if (options.verifyState) return runtimes.assertUpdateIdle([]);
@@ -3597,48 +3598,47 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       await applyProviderSettings();
       return snapshot();
     }
-    case 'login': {
-      await guardIdle();
-      accountAllowance.cancel();
-      await applyProviderSettings();
-      if (providerSettingsPending) throw new Error('Provider changes have not been applied');
-      officialAccountChanging = true;
-      try {
-        const next = await admin.request('login', { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) }, 300000);
-        await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
-        appliedAuthData = authData;
-      } finally { officialAccountChanging = false; }
-      await admin.stop();
-      admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
-      const current = runtimes.active;
-      const draft = sessionDraft;
-      await runtimes.stopAll();
-      if (draft) await beginSession(draft.workspace);
-      else if (current) await connect(current.cwd, current.state?.sessionFile, false);
-      emit({ type: 'desktop_view_changed', surface: 'mini', restorePresentation: true });
-      return null;
-    }
     case 'cancelLogin': return admin.request('cancel_login');
+    case 'login':
     case 'logout': {
-      await guardIdle();
-      accountAllowance.cancel();
-      await applyProviderSettings();
-      if (providerSettingsPending) throw new Error('Provider changes have not been applied');
-      officialAccountChanging = true;
+      const login = method === 'login';
+      const credentials = login ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
+      const targets = [...runtimes.workers.values()].filter(worker => worker.remoteAttached).map(worker => ({
+        worker, name: worker.state?.sessionName || basename(worker.cwd),
+      }));
+      const maintenance = await pauseRemoteForAccountChange(targets, remote,
+        () => guardIdle({ previewRemotePause: targets.length > 0 }), () => guardIdle());
+      let remotePaused = false, enteredAccountChange = false;
       try {
-        const next = await admin.request('logout');
-        await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
-        appliedAuthData = authData;
-      } finally { officialAccountChanging = false; }
-      await admin.stop();
-      admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
-      const current = runtimes.active;
-      const draft = sessionDraft;
-      await runtimes.stopAll();
-      if (draft) await beginSession(draft.workspace);
-      else if (current) await connect(current.cwd, undefined, false);
-      emit({ type: 'desktop_view_changed', surface: 'mini', restorePresentation: true });
-      return null;
+        remotePaused = await maintenance.requireReselection();
+        accountAllowance.cancel();
+        // Applying pending provider settings can already replace workers and routes.
+        enteredAccountChange = providerSettingsPending;
+        await applyProviderSettings();
+        if (providerSettingsPending) throw new Error('Provider changes have not been applied');
+        enteredAccountChange = true;
+        officialAccountChanging = true;
+        try {
+          const next = login ? await admin.request('login', credentials, 300000) : await admin.request('logout');
+          await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
+          appliedAuthData = authData;
+        } finally { officialAccountChanging = false; }
+        await admin.stop();
+        admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+        const current = runtimes.active;
+        const draft = sessionDraft;
+        await runtimes.stopAll();
+        if (draft) await beginSession(draft.workspace);
+        else if (current) await connect(current.cwd, login ? current.state?.sessionFile : undefined, false);
+        emit({ type: 'desktop_view_changed', surface: 'mini', restorePresentation: true });
+        return { remotePaused };
+      } catch (error) {
+        if (remotePaused && enteredAccountChange) {
+          void crashLog.record('account-remote-change', new Error('Account change did not finish; Remote remains paused'));
+          throw new Error('account-remote:remote-paused:');
+        }
+        throw error;
+      } finally { await maintenance.finish(!remotePaused && !enteredAccountChange); }
     }
     case 'capabilityCatalog': {
       if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');

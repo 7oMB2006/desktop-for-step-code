@@ -40,8 +40,6 @@ export function AccountSettings({ settings, profile, onProfile, apiKey, onKey, l
       `${session} is running or waiting for approval. Finish or stop its task before changing accounts.`),
     'remote-unavailable': t(`暂无法安全暂停${session}的转发，未更改账号。请检查远程访问后重试。`,
       `Could not safely pause forwarding for ${session}. The account was not changed. Check Remote Access and retry.`),
-    'desktop-busy': t('本机还有会话或设置操作未完成。请先处理待确认事项，或等待正在运行的任务结束，再重试。',
-      'A local session or settings operation is still active. Resolve pending approvals or wait for active work to finish, then retry.'),
     'remote-paused': t('账号操作未完全完成。飞书配对仍保留，转发已暂停；请核对当前账号后再从远程访问选择会话。',
       'The account operation did not finish. Feishu remains paired, but forwarding is paused. Check the account before selecting a session in Remote Access.'),
     completed: t('飞书配对仍保留，转发已暂停。核对当前账号后，可到远程访问重新选择会话。',
@@ -56,7 +54,7 @@ export function AccountSettings({ settings, profile, onProfile, apiKey, onKey, l
     </div>
     {remoteFeedback && <div className="account-remote-feedback">
       <p role={remoteFeedback.reason === 'completed' ? 'status' : 'alert'}>{feedbackText[remoteFeedback.reason]}</p>
-      {onOpenRemote && remoteFeedback.reason !== 'desktop-busy' && <button type="button" onClick={onOpenRemote}>{t('打开远程访问', 'Open Remote Access')}</button>}
+      {onOpenRemote && <button type="button" onClick={onOpenRemote}>{t('打开远程访问', 'Open Remote Access')}</button>}
     </div>}
     {account.loggedIn && (allowance ?? <dl className="account-details"><div><dt>{active?.title === 'API Key' ? t('账户余额', 'Account balance') : t('套餐与额度', 'Plan and allowance')}</dt><dd>{t('当前接口未提供', 'Unavailable from the current API')}</dd></div></dl>)}
     <h4>{t('登录方式', 'Sign-in method')}</h4>

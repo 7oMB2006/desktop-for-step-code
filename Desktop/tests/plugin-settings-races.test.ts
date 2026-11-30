@@ -68,6 +68,7 @@ function harness(reducedMotion = false) {
     const setSettings = () => {};
     const setLoginProfile = () => {};
     const setKey = () => {};
+    const setAccountRemoteFeedback = () => {};
     const setCapabilityRevision = () => {};
     const setCapabilityTarget = () => {};
     const openPlugins = () => finishSettingsClose();

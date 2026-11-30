@@ -140,10 +140,17 @@ test('account change restores idle forwarding when the final preflight fails', a
   await assert.rejects(pauseRemoteForAccountChange([{ worker, name: 'Session a' }], f.manager, idle, async () => {
     assert.equal(worker.remoteAttached, false);
     throw new Error('Desktop became busy');
-  }), error => accountRemoteError(error)?.reason === 'desktop-busy');
+  }), /Desktop became busy/);
   assert.equal(worker.remoteAttached, true);
   assert.equal(p.read()?.access?.sessionId, 'session-a');
   assert.equal(p.read()?.access?.accountReselection, undefined);
+});
+
+test('account change preserves an unrelated Desktop preflight error without consulting forwarding leases', async () => {
+  const { manager } = fixture();
+  const error = new Error('Workspace operation in progress');
+  await assert.rejects(pauseRemoteForAccountChange([], manager, async () => { throw error; },
+    async () => assert.fail('A failed preflight must not advance')), candidate => candidate === error);
 });
 
 test('account change preserves paired scope but requires a fresh local selection even after restart', async t => {

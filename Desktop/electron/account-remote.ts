@@ -30,9 +30,9 @@ export async function pauseRemoteForAccountChange(
   }
   checkRemote();
   try { await preflight(); }
-  catch {
+  catch (error) {
     checkRemote();
-    throw blocked('desktop-busy');
+    throw error;
   }
   checkRemote();
   const leases: { target: Target; lease: RemoteMaintenanceLease }[] = [];
@@ -49,10 +49,7 @@ export async function pauseRemoteForAccountChange(
       try { await lease.ready; }
       catch { throw blocked('remote-unavailable', target.name); }
     }));
-    if (leases.length) {
-      try { await verifyPaused(); }
-      catch { throw blocked('desktop-busy'); }
-    }
+    if (leases.length) await verifyPaused();
   } catch (error) {
     await finish(true);
     throw error;

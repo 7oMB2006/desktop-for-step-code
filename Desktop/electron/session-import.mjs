@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { discoverExternalSessions } from './session-import-sources.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const agentDir = process.env.STEP_CODING_AGENT_DIR;
@@ -10,7 +11,8 @@ if (!agentDir || !sessionRoot || !process.env.STEPCODE_STORAGE_ROOT_DIR)
 const { SessionImportService } = await import(pathToFileURL(join(root, 'step/dist/bundle/index.js')).href);
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 const service = new SessionImportService({
-  agentDir, sessionRoot, onPersisted: () => send({ type: 'desktop_sessions_changed' }),
+  agentDir, sessionRoot, discoverExternal: discoverExternalSessions,
+  onPersisted: () => send({ type: 'desktop_sessions_changed' }),
 });
 const jobs = values => values.map(job => ({
   ...job, results: job.results.map(({ path, ...result }) => result),
@@ -28,7 +30,10 @@ async function watch(id) {
 }
 async function dispatch(request) {
   switch (request.type) {
-    case 'scan': return service.scan(request.options);
+    case 'scan': {
+      const { source, ...options } = request.options ?? {};
+      return service.scan({ ...options, selectedSource: source });
+    }
     case 'preview': return service.preview(request.candidateId);
     case 'start': {
       const job = await service.start(request.selections);

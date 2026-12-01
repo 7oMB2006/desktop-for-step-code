@@ -1,7 +1,12 @@
-export type ImportSource = 'codex' | 'claude-code';
+export type ImportSource = 'codex' | 'claude-code' | 'dfsc' | 'step-cli' | 'opencode' | 'dsh' | 'zcode';
+export const importSourceNames: Record<ImportSource, string> = {
+  codex: 'Codex', 'claude-code': 'Claude Code', dfsc: 'Desktop for Step Code', 'step-cli': 'Step Code',
+  opencode: 'OpenCode', dsh: 'DSH', zcode: 'ZCode',
+};
 export interface ImportCandidate {
   id: string; source: ImportSource; sessionId: string; title: string; cwd: string;
   modified: string; archived: boolean; version: string;
+  requiresDestination?: boolean;
 }
 export interface ImportPreview extends ImportCandidate {
   fingerprint: string; messageCount: number; toolCount: number;
@@ -17,9 +22,11 @@ export interface ImportJob {
   id: string; createdAt: string; status: 'running' | 'completed' | 'cancelled' | 'interrupted';
   total: number; results: ImportResult[];
 }
-export interface ImportScanOptions { codexRoot?: string; claudeRoot?: string; includeArchived?: boolean }
+export interface ImportScanOptions {
+  source?: ImportSource; sourcePath?: string; codexRoot?: string; claudeRoot?: string; includeArchived?: boolean;
+}
 export interface ImportScanResult {
-  candidates: ImportCandidate[]; errors: { source: ImportSource; message: string }[];
+  candidates: ImportCandidate[]; errors: { source: ImportSource; message: string; code?: 'not-found' | 'database-busy' }[];
 }
 export interface SessionImportBridge {
   importScan(options: ImportScanOptions): Promise<ImportScanResult>;
@@ -28,6 +35,7 @@ export interface SessionImportBridge {
   importJobs(): Promise<ImportJob[]>;
   importCancel(id: string): Promise<ImportJob>;
   importChooseDirectory(): Promise<string | null>;
+  importChooseSource(kind: 'directory' | 'file'): Promise<string | null>;
 }
 
 export function importWarning(code: string, language: string): string {
@@ -43,6 +51,7 @@ export function importWarning(code: string, language: string): string {
     rolled_back_history: ['已按来源回退边界恢复历史', 'History follows the source rollback boundary'],
     unsupported_item: ['部分记录类型不受支持', 'Some record types are unsupported'],
     child_history_excluded: ['子代理记录未迁移', 'Child-agent history was excluded'],
+    inactive_branches_excluded: ['非活动分支未迁移', 'Inactive branches were excluded'],
     tool_result_missing: ['部分历史工具未记录结果', 'Some historical tools have no recorded result'],
     tool_call_missing: ['部分历史结果缺少对应调用', 'Some historical results have no matching call'],
   };

@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef } from 'react';
 import type { ButtonHTMLAttributes, MouseEvent } from 'react';
-import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus } from 'lucide-react';
+import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
 import type { Preferences, Session } from './contracts';
 import { filterSessions } from './session-search';
 import { orderSessions } from './sidebar-order';
@@ -9,10 +9,11 @@ import { SessionSearchText } from './SessionSearchText';
 import { SessionTitleText } from './SessionTitleText';
 import { useSidebarMotion } from './use-sidebar-motion';
 import type { SidebarActivity } from './sidebar-state';
+import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds, visibleSessionLabel, type SessionLabel } from './session-labels';
 
 export type SidebarPreferences = Pick<Preferences, 'language' | 'workspace' | 'workspaces' | 'workspaceNames'
-  | 'archivedSessionIds' | 'sessionSort' | 'sessionOrder' | 'pinnedWorkspaces' | 'collapsedWorkspaces'>;
-export type SidebarContextMenu = { type: 'session' | 'workspace'; id: string; x: number; y: number };
+  | 'archivedSessionIds' | 'sessionSort' | 'sessionOrder' | 'pinnedWorkspaces' | 'collapsedWorkspaces' | 'sessionLabels'>;
+export type SidebarContextMenu = { type: 'session' | 'workspace'; id: string; x: number; y: number; trigger?: HTMLElement };
 type Actions = {
   navigate: (id: string) => void;
   context: (menu: SidebarContextMenu) => void;
@@ -29,6 +30,7 @@ type Props = {
   activities: ReadonlyMap<string, SidebarActivity>;
   disclosure: ReadonlyMap<string, { open: boolean }>;
   query: string;
+  labelFilter?: string;
   highlightQuery: string;
   selected?: string;
   slow?: string;
@@ -63,25 +65,35 @@ type RowProps = {
   session: Session; group: string; language: 'zh' | 'en'; activity: SidebarActivity;
   selected: boolean; slow: boolean; dragging: boolean; drop?: 'before' | 'after';
   searching: boolean; highlightQuery: string; manual: boolean; previous?: string; next?: string;
+  labelIds?: readonly string[]; labels: ReadonlyMap<string, SessionLabel>;
   disabled: boolean; loading: boolean; actions: Actions;
 };
 const SessionRow = memo(function SessionRow({ session, group, language, activity, selected, slow, dragging, drop,
-  searching, highlightQuery, manual, previous, next, disabled, loading, actions }: RowProps) {
+  searching, highlightQuery, manual, previous, next, disabled, loading, actions, labelIds, labels }: RowProps) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const title = session.name || session.firstMessage || t('新会话', 'New session');
   const label = activity === 'waiting' ? t('等待确认', 'Awaiting approval')
     : activity === 'failed' || activity === 'interrupted' ? t('任务已终止', 'Task interrupted')
     : activity === 'completed' ? t('有未读回复', 'Unread reply') : t('正在运行', 'Running');
+  const marker = visibleSessionLabel(labelIds, labels);
+  const tagNames = labelIds?.map(id => labels.get(id)?.[language]).filter(Boolean).join(t('、', ', '));
+  const tagDescription = tagNames ? t(`标签：${tagNames}`, `Labels: ${tagNames}`) : undefined;
+  const activityDot = <i className={`session-activity ${activity}`} role={activity === 'idle' ? undefined : 'img'}
+    aria-hidden={activity === 'idle' ? true : undefined} aria-label={activity === 'idle' ? undefined : label}/>;
   const context = (event: MouseEvent) => {
     event.preventDefault();
-    actions.context({ type: 'session', id: session.id, x: Math.max(8, Math.min(event.clientX, innerWidth - 206)),
-      y: Math.max(8, Math.min(event.clientY, innerHeight - 230)) });
+    if (loading) return;
+    const trigger = event.currentTarget.querySelector<HTMLButtonElement>('button');
+    const rect = trigger?.getBoundingClientRect();
+    actions.context({ type: 'session', id: session.id, x: event.clientX || rect?.left || 8,
+      y: event.clientY || rect?.bottom || 8, trigger: trigger ?? undefined });
   };
   return <div data-reorder-id={session.id} data-reorder-kind="session" data-reorder-group={group} data-reorder-title={title}
     data-reorder-locked={!session.path || ['running', 'waiting'].includes(activity)}
     className={`session-row ${selected ? 'selected' : ''} ${dragging ? 'session-dragging' : ''} ${drop ? `drop-${drop}` : ''}`}
     onContextMenu={context}>
     <button aria-current={selected ? 'page' : undefined} disabled={disabled} onClick={() => actions.navigate(session.id)}
+      aria-description={tagDescription} data-tooltip={tagDescription ? `${title} · ${tagDescription}` : undefined}
       aria-keyshortcuts={!searching && manual && group !== '__archived__' ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
       onKeyDown={event => {
         if (searching || !manual || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key) || group === '__archived__') return;
@@ -89,8 +101,10 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
         const target = event.key === 'ArrowUp' ? previous : next;
         if (target) actions.moveSession(session.id, target, event.key === 'ArrowDown');
       }}>
-      <i className={`session-activity ${activity}`} role={activity === 'idle' ? undefined : 'img'}
-        aria-hidden={activity === 'idle' ? true : undefined} aria-label={activity === 'idle' ? undefined : label}/>
+      {marker ? <i className="session-label-gutter">
+        <span aria-hidden="true">{marker.emoji || <Tag size={13}/>}</span>
+        {activity !== 'idle' && activityDot}
+      </i> : activityDot}
       {searching || highlightQuery ? <span title={searching ? `${title}\n${session.firstMessage}\n${session.cwd}` : undefined}>
         <SessionSearchText text={title} query={highlightQuery}/>
         {searching && session.name && session.firstMessage && <small className="session-search-preview"><SessionSearchText text={session.firstMessage} query={highlightQuery}/></small>}
@@ -99,22 +113,25 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
     </button>
     <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" disabled={loading} onClick={event => {
       const rect = event.currentTarget.getBoundingClientRect();
-      actions.context({ type: 'session', id: session.id, x: Math.min(rect.right, innerWidth - 206), y: Math.min(rect.bottom, innerHeight - 190) });
+      actions.context({ type: 'session', id: session.id, x: rect.right, y: rect.bottom, trigger: event.currentTarget });
     }}><MoreHorizontal size={15}/></IconButton>
   </div>;
 });
 
 const MemoizedTree = memo(function MemoizedTree(props: Props) {
-  const { sessions, preferences, platform, activities, disclosure, query, highlightQuery, selected, slow,
+  const { sessions, preferences, platform, activities, disclosure, query, labelFilter = '', highlightQuery, selected, slow,
     available, loading, navigating, drag, actions } = props;
   const t = (cn: string, en: string) => preferences.language === 'zh' ? cn : en;
   const key = (path: string) => normalizedWorkspaceKey(path, platform);
   const title = (path: string) => preferences.workspaceNames?.[key(path)] || basename(path);
-  const searching = Boolean(query.trim()), manual = preferences.sessionSort !== 'updated';
+  const searching = Boolean(query.trim() || labelFilter), manual = preferences.sessionSort !== 'updated';
+  const labels = useMemo(() => new Map(allSessionLabels({ ...EMPTY_SESSION_LABELS,
+    custom: preferences.sessionLabels?.custom ?? EMPTY_SESSION_LABELS.custom }).map(label => [label.id, label])),
+    [preferences.sessionLabels?.custom]);
   const model = useMemo(() => {
     const groups = new Map<string, { path: string; sessions: Session[] }>();
     for (const path of preferences.workspaces) if (!groups.has(key(path))) groups.set(key(path), { path, sessions: [] });
-    const visible = orderSessions(filterSessions(sessions, preferences, query, platform), preferences);
+    const visible = orderSessions(filterSessions(sessions, preferences, query, platform, labelFilter), preferences);
     const independent: Session[] = [];
     for (const session of visible) {
       const group = key(session.workspacePath ?? session.cwd);
@@ -122,7 +139,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
       else groups.get(group)?.sessions.push(session);
     }
     return { groups, visible, independent };
-  }, [sessions, preferences, query, platform]);
+  }, [sessions, preferences, query, platform, labelFilter]);
   const { groups, visible, independent } = model;
   const pinned = useMemo(() => new Set(preferences.pinnedWorkspaces ?? []), [preferences.pinnedWorkspaces]);
   const closed = useMemo(() => {
@@ -132,15 +149,16 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
   }, [preferences.collapsedWorkspaces, disclosure]);
   const motionKey = useMemo(() => JSON.stringify([preferences.workspaces, preferences.pinnedWorkspaces,
     preferences.sessionOrder, preferences.sessionSort, preferences.archivedSessionIds,
-    query, sessions.map(session => [session.id, session.cwd, session.modified])]),
+    query, labelFilter, labelFilter && visible.map(session => session.id), sessions.map(session => [session.id, session.cwd, session.modified])]),
   [preferences.workspaces, preferences.pinnedWorkspaces, preferences.sessionOrder, preferences.sessionSort,
-    preferences.archivedSessionIds, query, sessions]);
+    preferences.archivedSessionIds, query, labelFilter, visible, sessions]);
   const tree = useSidebarMotion(motionKey);
   const rows = (items: Session[], group: string) => items.map((session, index) => <SessionRow key={session.id}
     session={session} group={group} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
     selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
     drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
-    searching={searching} highlightQuery={highlightQuery} manual={manual}
+    searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}
+    labels={labels} labelIds={sessionLabelIds(preferences.sessionLabels, session.id)}
     previous={items[index - 1]?.id} next={items[index + 1]?.id}
     disabled={!available || loading && !navigating} loading={loading} actions={actions}/>);
   const renderWorkspace = ([id, group]: [string, { path: string; sessions: Session[] }]) => {

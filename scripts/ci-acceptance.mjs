@@ -97,6 +97,7 @@ export const acceptanceGroups = {
     'verify-session-attachments.mjs',
     'verify-conversation-media.mjs',
     'verify-session-import.mjs',
+    'verify-migration-center.mjs',
     'verify-session-move.mjs',
     'verify-import-large-electron.mjs',
   ],

@@ -1,7 +1,10 @@
 import { isAbsolute, join } from 'node:path';
 import { open } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import type { ImportJob, ImportScanOptions, ImportSelection, ImportStartOptions } from '../src/session-import';
+import { importSourceNames } from '../src/session-import';
+import type { SkillMigrationSource } from '../src/skill-migration';
 
 export function importStartOptions(input: unknown): ImportStartOptions {
   if (input === undefined) return { addProjects: false };
@@ -36,19 +39,63 @@ export async function importedProjectDirectory(root: string, sessionId: string):
 
 const boundedText = (value: unknown, max: number) => typeof value === 'string' && value.length > 0
   && value.length <= max && !value.includes('\0');
+const nativeAbsolute = (value: string) => isAbsolute(value) && (process.platform !== 'win32'
+  || /^(?:[a-z]:[\\/]|\\\\(?![?.]\\)[^\\]+\\[^\\]+)/iu.test(value));
 export function importEnvironment(root: string, parent: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const allowed = new Set(['SYSTEMROOT', 'WINDIR', 'PATH', 'PATHEXT', 'COMSPEC', 'TEMP', 'TMP',
     'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR']);
   return isolatedEnvironment(root, Object.fromEntries(Object.entries(parent).filter(([key]) => allowed.has(key.toUpperCase()))));
 }
-export function importScanOptions(input: unknown): ImportScanOptions {
+function homePath(home: string, value?: string) {
+  const path = value?.trim();
+  if (!path || !boundedText(path, 4096)) return undefined;
+  if (/^~[\\/]/u.test(path)) return join(home, path.slice(2));
+  return nativeAbsolute(path) ? path : undefined;
+}
+function defaultSourcePath(source: unknown, env: NodeJS.ProcessEnv, home: string) {
+  const absolute = (value?: string) => homePath(home, value);
+  if (source === 'step-cli') {
+    const stepHome = absolute(env.HOME) ?? absolute(env.USERPROFILE) ?? home;
+    return absolute(env.STEP_CODING_AGENT_SESSION_DIR)
+      ?? join(absolute(env.STEP_CODING_AGENT_DIR) ?? join(stepHome, '.stepcode', 'agent'), 'sessions');
+  }
+  if (source === 'opencode') return join(absolute(env.XDG_DATA_HOME) ?? join(home, '.local', 'share'), 'opencode', 'opencode.db');
+  if (source === 'zcode') return join(home, '.zcode', 'cli', 'db', 'db.sqlite');
+  if (source === 'dsh') return join(absolute(env.DSH_HOME) ?? join(home, '.dsh'), 'sessions');
+}
+
+export function localSkillRoots(source: SkillMigrationSource, env = process.env, home = homedir()): string[] {
+  const absolute = (value?: string) => homePath(home, value);
+  switch (source) {
+    case 'step-cli': return [join(absolute(env.STEP_CODING_AGENT_DIR)
+      ?? join(absolute(env.HOME) ?? absolute(env.USERPROFILE) ?? home, '.stepcode', 'agent'), 'skills')];
+    case 'codex': return [join(home, '.agents', 'skills'), join(absolute(env.CODEX_HOME) ?? join(home, '.codex'), 'skills')];
+    case 'claude-code': return [join(absolute(env.CLAUDE_CONFIG_DIR) ?? join(home, '.claude'), 'skills')];
+    case 'opencode': return [join(absolute(env.XDG_CONFIG_HOME) ?? join(home, '.config'), 'opencode', 'skills')];
+    case 'dsh': return [join(absolute(env.DSH_HOME) ?? join(home, '.dsh'), 'skills'),
+      join(absolute(env.DSH_AGENTS_HOME) ?? join(home, '.agents'), 'skills')];
+    case 'zcode': return [join(home, '.zcode', 'skills')];
+  }
+}
+
+export function importScanOptions(input: unknown, env = process.env, home = homedir()): ImportScanOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid import options');
   const value = input as Record<string, unknown>;
-  if (Object.keys(value).some(key => !['codexRoot', 'claudeRoot', 'includeArchived'].includes(key))
+  if (Object.keys(value).some(key => !['source', 'sourcePath', 'codexRoot', 'claudeRoot', 'includeArchived'].includes(key))
     || value.includeArchived !== undefined && typeof value.includeArchived !== 'boolean') throw new Error('Invalid import options');
-  for (const key of ['codexRoot', 'claudeRoot'])
-    if (value[key] !== undefined && (!boundedText(value[key], 4096) || !isAbsolute(value[key] as string)))
-      throw new Error('Choose an absolute source directory');
+  if (value.source !== undefined && (typeof value.source !== 'string' || !Object.hasOwn(importSourceNames, value.source)))
+    throw new Error('Invalid import source');
+  const external = value.source !== undefined && !['codex', 'claude-code'].includes(String(value.source));
+  if (external ? value.codexRoot !== undefined || value.claudeRoot !== undefined
+    : value.sourcePath !== undefined) throw new Error('Invalid import source location');
+  for (const key of ['codexRoot', 'claudeRoot', 'sourcePath'])
+    if (value[key] !== undefined && (!boundedText(value[key], 4096) || !nativeAbsolute(value[key] as string)))
+      throw new Error('Choose an absolute source location');
+  if (external && value.sourcePath === undefined) {
+    const sourcePath = defaultSourcePath(value.source, env, home);
+    if (!sourcePath) throw new Error('Invalid import source location');
+    return { ...value, sourcePath };
+  }
   return value as ImportScanOptions;
 }
 export function importSelections(input: unknown): ImportSelection[] {
@@ -57,7 +104,7 @@ export function importSelections(input: unknown): ImportSelection[] {
   return input.map(value => {
     if (!value || typeof value !== 'object' || Array.isArray(value)
       || !boundedText(value.candidateId, 80) || !/^[a-f0-9]{64}$/.test(value.fingerprint)
-      || !boundedText(value.cwd, 4096) || !isAbsolute(value.cwd) || seen.has(value.candidateId))
+      || !boundedText(value.cwd, 4096) || !nativeAbsolute(value.cwd) || seen.has(value.candidateId))
       throw new Error('Invalid selection. Preview each session and choose its destination project');
     seen.add(value.candidateId);
     return { candidateId: value.candidateId, fingerprint: value.fingerprint, cwd: value.cwd };

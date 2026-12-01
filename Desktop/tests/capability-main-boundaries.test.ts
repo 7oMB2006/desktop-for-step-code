@@ -9,6 +9,7 @@ import { CapabilityService } from '../electron/capability-service';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
 import { resolveTheme } from '../src/theme';
+import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
 const file = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
   ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -245,13 +246,16 @@ function deleteSessionFixture() {
   const dialogEntered = new Promise<void>(resolve => { entered = resolve; });
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
   const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[] };
-  const create = new Function('state', 'confirmation', 'entered', javascript(`
+  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', javascript(`
     let settingsMutation = false, transition = false;
-    const deletingArchived = false, preferences = { language: 'en' }, miniView = {}, window = {};
+    const deletingArchived = false, preferences = { language: 'en', sessionLabels }, miniView = {}, window = {};
     const worker = { id: 'background', state: { sessionId: 'saved' }, mutating: false, operations: 0 };
     const runtimes = { workers: new Map([[worker.id, worker]]),
       async assertIdle() {}, async remove() { state.removes++; } };
     const text = value => value, listSessions = async () => [{ id: 'saved', path: 'saved.jsonl' }];
+    let sessionCatalog = [{ id: 'saved' }], savedLabels;
+    const sessionLabelWrites = Promise.resolve();
+    const savePreferences = async () => { savedLabels = preferences.sessionLabels; };
     const externallyOwned = () => false;
     const cronWakeLaunches = new Set();
     const ${cronGuard.getText(file)};
@@ -265,9 +269,11 @@ function deleteSessionFixture() {
     const workflowBindings = { async remove() {} }, usageEstimates = { async remove() {} };
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
       reserveCronOwner: () => cronWakeLaunches.add('saved'),
+      savedLabels: () => savedLabels,
       invoke: async () => { const args = ['saved']; ${clause.statements.map(node => node.getText(file)).join('\n')} } };
   `));
-  return { ...create(state, confirmation, entered), state, confirm, dialogEntered };
+  const labels = normalizeSessionLabels({ bySession: { saved: ['resume'], other: ['status-red'] } });
+  return { ...create(state, confirmation, entered, labels, forgetSessionLabels), state, confirm, dialogEntered };
 }
 
 test('actual deletion refuses the update lock before prompting and rechecks it after confirmation', async () => {
@@ -295,6 +301,7 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.equal(ready.state.removes, 1);
   assert.equal(ready.state.trashed, 1);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
+  assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
 });
 
 test('actual deletion checks a Cron wake reservation before and after asking for confirmation', async () => {

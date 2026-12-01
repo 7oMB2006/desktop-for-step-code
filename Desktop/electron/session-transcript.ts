@@ -1,4 +1,5 @@
 import type { Message } from '../src/contracts';
+import { importSourceNames } from '../src/session-import';
 import { activeHistory, type HistoryEntry } from './session-branching';
 
 type Entry = HistoryEntry & {
@@ -6,7 +7,7 @@ type Entry = HistoryEntry & {
   customType?: string; content?: Message['content']; display?: boolean;
   details?: Message['details']; timestamp?: string; summary?: string;
 };
-export const isImportedHistoryEntry = (entry: Entry) => ['codex', 'claude-code'].includes(entry.imported?.source ?? '')
+export const isImportedHistoryEntry = (entry: Entry) => Object.hasOwn(importSourceNames, entry.imported?.source ?? '')
   && typeof entry.imported?.sessionId === 'string' && typeof entry.imported?.itemId === 'string';
 const historicalCallId = (entry: Entry, id: string) => `desktop-import:${JSON.stringify([entry.imported?.source, entry.imported?.sessionId, id])}`;
 

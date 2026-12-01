@@ -12,6 +12,8 @@ await viteBuild({ base: './', define, build: { outDir: 'dist/renderer', emptyOut
 await mkdir('dist/licenses', { recursive: true });
 await cp('electron/feedback-upstream/LICENSE', 'dist/licenses/step-feedback.txt');
 await cp('src/assets/providers/NOTICE.txt', 'dist/licenses/provider-marks.txt');
+for (const name of ['NOTICE.txt', 'dsh-license.txt', 'step-code-license.txt', 'zcode-license.txt', 'zcode-notice.txt'])
+  await cp(`src/assets/migration/${name}`, `dist/licenses/migration-${name.toLowerCase()}`);
 await cp('src/assets/icons/NOTICE.txt', 'dist/licenses/tabler-icons.txt');
 await cp('public/fonts/Orbitron-OFL.txt', 'dist/licenses/Orbitron-OFL.txt');
 await mkdir('dist/file-opening', { recursive: true });

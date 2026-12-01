@@ -1,5 +1,6 @@
 import type { Preferences, Session } from './contracts';
 import { normalizedWorkspaceKey } from './workspace-key';
+import { sessionLabelIds } from './session-labels';
 
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replaceAll('\\', '/');
 
@@ -30,12 +31,14 @@ export function sessionSearchParts(text: string, query: string): { text: string;
 }
 
 export function filterSessions(sessions: readonly Session[], preferences: Pick<Preferences,
-  'archivedSessionIds' | 'workspaces' | 'workspaceNames' | 'language'>, query: string, platform = 'win32'): Session[] {
+  'archivedSessionIds' | 'workspaces' | 'workspaceNames' | 'language' | 'sessionLabels'>, query: string, platform = 'win32',
+  labelId = ''): Session[] {
   const archived = new Set(preferences.archivedSessionIds ?? []);
   const terms = normalize(query).trim().split(/\s+/u).filter(Boolean);
   const projects = new Set(preferences.workspaces.map(path => normalizedWorkspaceKey(path, platform)));
   return sessions.filter(session => {
     if (archived.has(session.id)) return false;
+    if (labelId && !sessionLabelIds(preferences.sessionLabels, session.id)?.includes(labelId)) return false;
     if (!terms.length) return true;
     const path = session.workspacePath ?? session.cwd;
     const key = normalizedWorkspaceKey(path, platform);

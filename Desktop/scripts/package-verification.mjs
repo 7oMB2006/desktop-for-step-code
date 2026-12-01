@@ -10,6 +10,7 @@ import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = dirname(desktop);
 const requested = process.argv[2];
+const dirOnly = process.argv[3] === '--dir';
 assert.equal(process.platform, 'win32', 'This verification package currently targets Windows');
 assert.ok(requested && isAbsolute(requested), 'Pass a new absolute package output directory');
 const output = resolve(requested);
@@ -52,7 +53,7 @@ for (const name of copiedHelpers) {
   helpers[name] = hash(bytes);
 }
 for (const name of ['compaction-configuration.mjs', 'project-instructions.mjs', 'remote-markdown.mjs',
-  'session-reading-worker.mjs']) {
+  'session-reading-worker.mjs', 'session-import-sources.mjs']) {
   const bytes = await readFile(join(runtime, name));
   assert.ok(bytes.length > 0, `Missing bundled runtime helper: ${name}`);
   helpers[name] = hash(bytes);
@@ -95,7 +96,7 @@ await writeFile(join(output, 'source-receipt.json'), JSON.stringify(receipt, nul
 const require = createRequire(join(desktop, 'package.json'));
 const { build, Platform, Arch } = require('electron-builder');
 const packageOutput = join(output, 'package');
-await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget('nsis', Arch.x64), publish: 'never',
+await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(dirOnly ? 'dir' : 'nsis', Arch.x64), publish: 'never',
   config: { ...config, npmRebuild: false, electronVersion: devDependencies.electron,
     electronDist, directories: { output: packageOutput } } });
 const resources = join(packageOutput, 'win-unpacked/resources');
@@ -113,11 +114,12 @@ for (const [name, expected] of Object.entries(helpers))
 assert.deepEqual(await json(join(resources, 'runtime/manifest.json')), manifest);
 assert.equal(hash(await readFile(join(resources, 'runtime/node/node.exe'))), manifest.nodeSha256);
 assert.equal(hash(await readFile(join(resources, 'runtime', manifest.entry))), hash(await readFile(join(runtime, manifest.entry))));
-const installer = `Desktop.for.Step.Code.Setup.${metadata.version}.exe`;
-const sha256 = hash(await readFile(join(packageOutput, installer)));
+const artifact = dirOnly ? 'win-unpacked/Desktop for Step Code.exe' : `Desktop.for.Step.Code.Setup.${metadata.version}.exe`;
+const sha256 = hash(await readFile(join(packageOutput, artifact)));
+const artifactRecord = dirOnly ? { executable: artifact } : { installer: artifact };
 await writeFile(join(output, 'package-integrity.json'), JSON.stringify({
-  installer, sha256, desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
+  ...artifactRecord, sha256, desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
   runtimePin: manifest.commit, scope: 'File integrity only; application behavior is verified separately.',
 }, null, 2) + '\n');
-await writeFile(join(output, 'SHA256SUMS.txt'), `${sha256}  package/${installer}\n`);
-console.log(JSON.stringify({ output, installer, sha256 }));
+await writeFile(join(output, 'SHA256SUMS.txt'), `${sha256}  package/${artifact}\n`);
+console.log(JSON.stringify({ output, ...artifactRecord, sha256 }));

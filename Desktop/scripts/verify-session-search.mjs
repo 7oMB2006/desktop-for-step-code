@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
+import { outlineWidthsAtScale } from './assert-focus-visible.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-session-search-')));
 const project = join(profile, 'project');
@@ -51,7 +52,8 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.STEP_API_KEY;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
-const app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+const launch = () => electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+let app = await launch();
 const errors = [];
 let phase = 'startup';
 try {
@@ -117,6 +119,156 @@ try {
   assert.equal(await searchToggle.evaluate(button => document.activeElement === button), true);
   assert.deepEqual(await rowIds(), beforeIds);
   assert.equal(await projectGroup.locator('.workspace-disclosure').getAttribute('aria-hidden'), 'true');
+  phase = 'session labels and right-click menu';
+  const labelMenu = page.getByRole('group', { name: '会话操作', exact: true });
+  const quick = labelMenu.getByRole('group', { name: '最近使用的标签' });
+  const more = quick.getByRole('button', { name: '更多标签' });
+  const allLabels = page.getByRole('region', { name: '全部标签', exact: true });
+  const filter = page.getByRole('button', { name: /^筛选标签:/ });
+  const filterMenu = page.getByRole('menu', { name: '筛选标签', exact: true });
+  const chooseLabel = async name => {
+    await filter.click();
+    await filterMenu.getByRole('menuitemradio', { name, exact: true }).click();
+  };
+  assert.equal(await filter.count(), 0);
+  await searchToggle.click();
+  await search.fill('登录');
+  assert.equal(await rowIds().then(ids => ids.length), 2);
+  const alpha = tree.locator('[data-reorder-id="search-alpha"] > button').first();
+  const titleX = () => alpha.locator(':scope > span').first().evaluate(text => text.getBoundingClientRect().x);
+  const originalTitleX = await titleX();
+  await alpha.click({ button: 'right' });
+  await labelMenu.waitFor();
+  assert.equal(await quick.getByRole('button').count(), 6, 'Five quick tags and a chevron');
+  assert.equal(await labelMenu.getByRole('menuitem', { name: '重命名' }).isVisible(), true);
+  const checkQuickAlignment = async () => {
+    const offsets = await quick.getByRole('button').evaluateAll(buttons => {
+      const centerX = node => {
+        const bounds = node.getBoundingClientRect();
+        return bounds.left + bounds.width / 2;
+      };
+      return buttons.flatMap(button => {
+        const x = centerX(button);
+        return [...button.querySelectorAll(':scope > .session-label-emoji, :scope > .session-label-check, :scope > svg')]
+          .map(node => ({ label: button.getAttribute('aria-label'), offset: centerX(node) - x }));
+      });
+    });
+    assert.equal(offsets.length, 11, 'Five quick icons, five selection marks and the chevron');
+    for (const { label, offset } of offsets) {
+      assert.ok(Math.abs(offset) <= 0.5, `${label}: quick controls must be centered, offset was ${offset}px`);
+    }
+  };
+  await checkQuickAlignment();
+  const resume = quick.getByRole('button', { name: '待续', exact: true });
+  const setTag = async (button, pressed) => {
+    await button.click();
+    await page.waitForFunction(({ id, pressed }) =>
+      [...document.querySelectorAll(`.session-label-context [data-label-id="${id}"]`)]
+        .some(button => !button.closest('[inert]') && button.getAttribute('aria-pressed') === pressed),
+    { id: await button.getAttribute('data-label-id'), pressed: String(pressed) });
+  };
+  const pressAndSample = async (button, pressed) => {
+    await button.evaluate(element => {
+      const observer = new MutationObserver(() => {
+        const fill = element.querySelector('.session-label-fill');
+        const motion = fill.getAnimations().find(animation => animation.effect.getTiming().duration === 210);
+        const keyframes = motion?.effect.getKeyframes() ?? [];
+        element.dataset.sampledMotion = JSON.stringify(keyframes.map(frame => [frame.offset, Number(frame.opacity), frame.easing]));
+        observer.disconnect();
+      });
+      observer.observe(element, { attributes: true, attributeFilter: ['aria-pressed'] });
+    });
+    await setTag(button, pressed);
+    return JSON.parse(await button.getAttribute('data-sampled-motion'));
+  };
+  const applying = await pressAndSample(resume, true);
+  await checkQuickAlignment();
+  assert.deepEqual(applying.map(frame => frame[0]), [0, .24, .72, 1]);
+  assert.deepEqual(applying.map(frame => frame[1]), [0, .14, .9, 1]);
+  assert.ok(applying.slice(0, 3).every(frame => frame[2].startsWith('cubic-bezier')));
+  await alpha.locator('.session-label-gutter', { hasText: '📝' }).waitFor();
+  assert.equal(await titleX(), originalTitleX, 'The label does not indent the title');
+  await resume.evaluate(button => Promise.all(button.getAnimations({ subtree: true }).map(motion => motion.finished)));
+  const removing = await pressAndSample(resume, false);
+  assert.deepEqual(removing.map(frame => Number(frame[1].toFixed(2))), [1, .86, .1, 0]);
+  assert.equal(await alpha.locator('.session-label-gutter').count(), 0);
+  await setTag(resume, true);
+  await more.press('ArrowRight');
+  await allLabels.waitFor();
+  await setTag(allLabels.getByRole('button', { name: '红', exact: true }), true);
+  await setTag(allLabels.getByRole('button', { name: '黄', exact: true }), true);
+  await alpha.locator('.session-label-gutter', { hasText: '🟡' }).waitFor();
+  assert.equal(await allLabels.getByRole('button', { name: '红', exact: true }).getAttribute('aria-pressed'), 'false');
+  await allLabels.getByRole('button', { name: '新建标签…', exact: true }).click();
+  const labelName = allLabels.getByRole('textbox', { name: '标签名称' });
+  assert.equal(await labelName.evaluate(input => document.activeElement === input), true);
+  const nextIcons = allLabels.getByRole('button', { name: '下一页图标' });
+  for (let pageIndex = 2; pageIndex <= 4; pageIndex++) {
+    await nextIcons.click();
+    await allLabels.getByText(new RegExp(`${pageIndex} / 4`)).waitFor();
+  }
+  await allLabels.getByRole('button', { name: '握手' }).click();
+  await labelName.fill('待续');
+  await labelName.press('Enter');
+  await allLabels.getByRole('alert').getByText('已有同名标签').waitFor();
+  await labelName.fill('发布确认');
+  await labelName.press('Enter');
+  await allLabels.getByRole('button', { name: '发布确认', exact: true, pressed: true }).waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await more.evaluate(button => document.activeElement === button), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await alpha.evaluate(button => document.activeElement === button), true);
+  phase = 'session label filtering and existing search';
+  await chooseLabel('发布确认');
+  assert.deepEqual(await rowIds(), ['search-alpha']);
+  await search.fill('登录测试');
+  await page.getByText('没有匹配的会话', { exact: true }).waitFor();
+  await search.fill('');
+  assert.deepEqual(await rowIds(), ['search-alpha']);
+  assert.equal(await page.getByRole('button', { name: '搜索聊天记录', exact: true }).isVisible(), true);
+  await filter.press('Escape');
+  assert.deepEqual(await rowIds(), beforeIds);
+  assert.equal(await filter.count(), 0);
+  const storedLabels = (await snapshot()).preferences.sessionLabels;
+  const custom = storedLabels.custom.find(label => label.zh === '发布确认');
+  assert.equal(custom?.emoji, '🤝');
+  assert.deepEqual(storedLabels.bySession['search-alpha'], ['resume', 'status-yellow', custom.id]);
+  phase = 'bounded label popovers';
+  for (const [theme, width] of [['light', 1200], ['dark', 600]]) {
+    const size = await app.evaluate(({ BrowserWindow }, width) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setSize(width, 660);
+      return window.getContentSize();
+    }, width);
+    await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, size);
+    await page.evaluate(theme => window.desktop.preferences({ theme }), theme);
+    if (width < 760) {
+      await page.waitForFunction(() => document.querySelector('.app')?.classList.contains('sidebar-compact'));
+      const toggle = page.locator('.window-sidebar-toggle');
+      if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+    }
+    await searchToggle.click();
+    await search.fill('修复登录');
+    await alpha.click({ button: 'right' });
+    await checkQuickAlignment();
+    if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
+    await more.click();
+    await allLabels.getByRole('button', { name: '新建标签…', exact: true }).click();
+    await settleLayout(allLabels);
+    assert.equal(await allLabels.evaluate(element => {
+      const { top, left, bottom, right } = element.getBoundingClientRect();
+      return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+    }), true, `${theme} ${width}px: label panel must stay within the window`);
+    assert.equal(await allLabels.evaluate(element => element.scrollHeight <= element.clientHeight), true,
+      'The inactive page must not add an outer scrollbar to the editor');
+    await page.screenshot({ path: `test-results/session-labels-${theme}-${width}.png` });
+    await labelName.press('Escape');
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await search.press('Escape');
+  }
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1200, 850));
+  await page.waitForFunction(() => innerWidth > 760 && !document.querySelector('.app')?.classList.contains('sidebar-compact'));
   phase = 'light, dark, narrow and keyboard focus bounds';
   for (const [theme, width] of [['light', 1200], ['dark', 1200], ['light', 600], ['dark', 600]]) {
     phase = `keyboard focus bounds (${theme}, ${width}px)`;
@@ -149,7 +301,8 @@ try {
       }
       return { outline: style.outlineWidth, outlineStyle: style.outlineStyle, contained, noOverflow: document.documentElement.scrollWidth <= innerWidth };
     });
-    assert.deepEqual(focus, { outline: '1px', outlineStyle: 'solid', contained: true, noOverflow: true });
+    assert.deepEqual(focus, { outline: (await page.evaluate(outlineWidthsAtScale)).normal,
+      outlineStyle: 'solid', contained: true, noOverflow: true });
     await page.locator('.sidebar').evaluate(async element => {
       await Promise.all(element.getAnimations({ subtree: true }).filter(animation =>
         animation.effect?.getTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => {})));
@@ -171,6 +324,7 @@ try {
   await page.getByText('No matching sessions', { exact: true }).waitFor();
   phase = 'focus fade and accessible overrides';
   const row = page.locator('.sidebar-utility-row');
+  const outline = await page.evaluate(outlineWidthsAtScale);
   const motion = () => row.evaluate(element => {
     const { transitionProperty, transitionDuration, outlineWidth, outlineStyle } = getComputedStyle(element);
     return { transitionProperty, transitionDuration, outlineWidth, outlineStyle };
@@ -182,23 +336,34 @@ try {
   await englishSearch.focus();
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const { transitionProperty: _reducedTransition, ...reducedFocus } = await motion();
-  assert.deepEqual(reducedFocus, { transitionDuration: '0s', outlineWidth: '1px', outlineStyle: 'solid' });
+  assert.deepEqual(reducedFocus, { transitionDuration: '0s', outlineWidth: outline.normal, outlineStyle: 'solid' });
   await page.emulateMedia({ reducedMotion: 'no-preference', forcedColors: 'active' });
   const { transitionProperty: _forcedTransition, ...forcedFocus } = await motion();
-  assert.deepEqual(forcedFocus, { transitionDuration: '0s', outlineWidth: '2px', outlineStyle: 'solid' });
+  assert.deepEqual(forcedFocus, { transitionDuration: '0s', outlineWidth: outline.forced, outlineStyle: 'solid' });
   await englishSearch.press('Escape');
   assert.equal((await motion()).outlineStyle, 'none');
   assert.equal(await page.getByRole('button', { name: 'Search', exact: true }).evaluate(element => element === document.activeElement), true);
+  phase = 'session labels survive a complete desktop restart';
+  await closeDesktopFixture(app);
+  app = undefined;
+  app = await launch();
+  const reopened = await app.firstWindow();
+  reopened.on('pageerror', error => errors.push(error.message));
+  await reopened.waitForFunction(() => document.querySelectorAll('.session-row').length === 4 && !document.querySelector('.new-chat')?.disabled);
+  const restored = await reopened.evaluate(() => window.desktop.snapshot());
+  assert.deepEqual(restored.preferences.sessionLabels, storedLabels);
+  await assert.rejects(reopened.evaluate(() => window.desktop.changeSessionLabel('missing', { type: 'toggle', id: 'resume' })),
+    /session-label:unavailable/);
   assert.deepEqual(errors, []);
-  console.log('PASS: session search, saved ordering, temporary expansion, archived exclusion, draft/runtime isolation, filtered navigation, IME, focus bounds, themes and narrow layouts');
+  console.log('PASS: session search, labels and restart persistence, ordering, temporary expansion, archive exclusion, draft/runtime isolation, filtered navigation, IME, focus bounds, themes and narrow layouts');
 } catch (error) {
   console.error(`Session search phase: ${phase}`);
-  const page = await app.firstWindow().catch(() => null);
+  const page = await app?.firstWindow().catch(() => null);
   if (page) {
     await page.screenshot({ path: 'test-results/session-search-failure.png' }).catch(() => {});
     console.error(await page.locator('.app-error-banner').allTextContents().catch(() => []));
   }
   throw error;
 } finally {
-  await closeDesktopFixture(app);
+  if (app) await closeDesktopFixture(app);
 }

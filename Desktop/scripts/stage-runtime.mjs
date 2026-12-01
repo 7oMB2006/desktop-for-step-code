@@ -146,6 +146,9 @@ await cp('electron/plugin-update.mjs', join(runtime, 'plugin-update.mjs'));
 await cp('electron/plugin-schema-update.mjs', join(runtime, 'plugin-schema-update.mjs'));
 await cp('electron/plugin-configuration.mjs', join(runtime, 'plugin-configuration.mjs'));
 await cp('electron/session-import.mjs', join(runtime, 'session-import.mjs'));
+await build({ entryPoints: ['electron/session-import-sources.mjs'], outfile: join(runtime, 'session-import-sources.mjs'),
+  bundle: true, platform: 'node', format: 'esm',
+  banner: { js: "import { createRequire as desktopCreateRequire } from 'node:module'; const require = desktopCreateRequire(import.meta.url);" } });
 await cp('electron/session-history.mjs', join(runtime, 'session-history.mjs'));
 await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join(runtime, 'session-reading-worker.mjs'),
   bundle: true, platform: 'node', format: 'esm', target: 'node24', external: ['./session-history.mjs'] });

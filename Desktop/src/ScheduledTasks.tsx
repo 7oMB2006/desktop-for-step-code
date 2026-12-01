@@ -5,6 +5,8 @@ import { AppMenu, type AppMenuItem } from './AppMenu';
 import type { CronAssociation, CronAutomaticRecovery, CronHistoryEntry, CronHost, CronRecoveryPreview, CronTask, Session } from './contracts';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import { normalizedWorkspaceKey } from './workspace-key';
+import { SessionLabelFilter } from './SessionLabelFilter';
+import type { SessionLabel } from './session-labels';
 import './scheduled-tasks.css';
 
 export function ScheduledTaskSelect({ label, value, options, onChange, name, placeholder = label }: {
@@ -60,7 +62,7 @@ const schedulingLabel: Record<NonNullable<CronTask['scheduling']>, string> = {
   missed: '已错过，未运行', 'session-missing': '所属会话缺失',
 };
 
-export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh' }: {
+export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
   selected: boolean;
   pluginsSelected?: boolean;
   pluginsAttention?: boolean;
@@ -71,6 +73,9 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
   onUsage?: () => void;
   onSearchChange?: (query: string) => void;
   onFulltextSearch?: (query: string, trigger: HTMLButtonElement) => void;
+  sessionLabels?: readonly SessionLabel[];
+  labelFilter?: string;
+  onLabelFilterChange?: (id: string) => void;
   fulltextOpen?: boolean;
   disabled?: boolean;
   language?: 'zh' | 'en';
@@ -79,10 +84,13 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const searchId = useId();
+  const filtersId = useId();
   const searchInput = useRef<HTMLInputElement>(null);
   const searchTrigger = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (searchOpen) searchInput.current?.focus(); }, [searchOpen]);
-  const closeSearch = () => { setSearchOpen(false); setQuery(''); onSearchChange?.(''); searchTrigger.current?.focus(); };
+  const closeSearch = () => {
+    setSearchOpen(false); setQuery(''); onSearchChange?.(''); onLabelFilterChange?.(''); searchTrigger.current?.focus();
+  };
   return <div className="sidebar-task-actions" role="group" aria-label={zh ? '快捷入口' : 'Quick actions'}>
     <div className="sidebar-primary-actions">
       <button type="button" className="new-chat" disabled={disabled} onClick={onNewSession}>
@@ -122,7 +130,7 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
         </div>
         <button ref={searchTrigger} type="button" className="sidebar-search-toggle" disabled={disabled}
           aria-label={searchOpen ? zh ? '收起搜索' : 'Close search' : zh ? '搜索' : 'Search'}
-          aria-expanded={searchOpen} aria-controls={searchId}
+          aria-expanded={searchOpen} aria-controls={`${searchId}${onFulltextSearch || onLabelFilterChange ? ` ${filtersId}` : ''}`}
           data-tooltip={searchOpen ? zh ? '收起搜索' : 'Close search' : zh ? '搜索' : 'Search'}
           onClick={() => searchOpen ? closeSearch() : setSearchOpen(true)}>
           <Search size={15} className="sidebar-search-open-icon" aria-hidden="true"/>
@@ -130,11 +138,16 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
         </button>
       </>}
     </div>
-    {onFulltextSearch && <div className="sidebar-fulltext-disclosure" data-open={searchOpen} aria-hidden={!searchOpen} inert={!searchOpen}><div>
-      <button type="button" className="sidebar-fulltext-entry" disabled={disabled}
+    {(onFulltextSearch || onLabelFilterChange) && <div id={filtersId} className="sidebar-fulltext-disclosure" data-open={searchOpen}
+      aria-hidden={!searchOpen} inert={!searchOpen} onKeyDown={event => {
+        if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); closeSearch(); }
+      }}><div>
+      {sessionLabels && onLabelFilterChange && <SessionLabelFilter labels={sessionLabels} selected={labelFilter}
+        onSelect={onLabelFilterChange} searchOpen={searchOpen} disabled={disabled} language={language}/>}
+      {onFulltextSearch && <button type="button" className="sidebar-fulltext-entry" disabled={disabled}
         aria-pressed={fulltextOpen} onClick={event => onFulltextSearch(query, event.currentTarget)}>
         <TextSearch size={16}/><span>{zh ? '搜索聊天记录' : 'Search chat history'}</span><ArrowRight size={14}/>
-      </button>
+      </button>}
     </div></div>}
   </div>;
 }

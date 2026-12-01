@@ -136,6 +136,22 @@ try {
   assert.ok(!(await page.locator('.messages').textContent()).includes('RUN-A output'));
   await mkdir('test-results', { recursive: true });
   await page.screenshot({ path: 'test-results/concurrent-two-running.png' });
+  const tagged = page.locator(`[data-reorder-id="${a.state.sessionId}"]`);
+  await page.evaluate(id => window.desktop.changeSessionLabel(id, { type: 'toggle', id: 'status-red' }), a.state.sessionId);
+  const taggedPulse = tagged.locator('.session-label-gutter > .session-activity.running');
+  await taggedPulse.waitFor();
+  assert.equal(await taggedPulse.evaluate(dot => {
+    const icon = dot.parentElement.getBoundingClientRect(), bounds = dot.getBoundingClientRect();
+    const row = dot.closest('.session-row').getBoundingClientRect();
+    return getComputedStyle(dot).animationName === 'pulse' && bounds.top < icon.top && bounds.left > icon.left + icon.width / 2 &&
+      icon.right <= row.left;
+  }), true, 'A running dot stays at the upper-right of the label icon in the gutter');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(await taggedPulse.evaluate(dot => getComputedStyle(dot).animationName), 'none');
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.screenshot({ path: 'test-results/session-labels-running-dot.png' });
+  await page.evaluate(id => window.desktop.changeSessionLabel(id, { type: 'toggle', id: 'status-red' }), a.state.sessionId);
+  await tagged.locator('button > .session-activity.running').waitFor();
   await input.fill('Draft B');
   await page.evaluate(() => {
     const start = performance.now();

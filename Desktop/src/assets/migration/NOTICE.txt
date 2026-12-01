@@ -1,0 +1,10 @@
+Migration source marks identify compatible import sources. They do not imply
+affiliation or endorsement.
+
+Step Code CLI pelican: stepfun-ai/Step-Code, apps/cli/assets/pelican-bike/logo-20x18.png.
+DSH mark: deepseek-ai/deepseek-harness, apps/web/public/favicon.svg.
+ZCode mark: zai-org/ZCode, packages/desktop/build/icon.png.
+OpenCode light and dark marks: OpenCode brand assets (opencode.ai/brand).
+
+See the accompanying source notices. Source repository licenses do not by
+themselves establish permission to distribute all brand artwork.

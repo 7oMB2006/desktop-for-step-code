@@ -33,8 +33,31 @@ test('offline importer inherits only system paths and explicit discovery roots, 
 test('source options allow bounded directories, not credentials or arbitrary operations', () => {
   assert.deepEqual(importScanOptions({}), {});
   assert.deepEqual(importScanOptions({ codexRoot: process.cwd(), includeArchived: false }), { codexRoot: process.cwd(), includeArchived: false });
+  assert.deepEqual(importScanOptions({ source: 'dsh', sourcePath: process.cwd() }), { source: 'dsh', sourcePath: process.cwd() });
+  assert.equal(importScanOptions({ source: 'step-cli' }, {}, process.cwd()).sourcePath, join(process.cwd(), '.stepcode', 'agent', 'sessions'));
+  if (process.platform === 'win32') {
+    assert.equal(importScanOptions({ source: 'dfsc', sourcePath: '\\\\wsl.localhost\\test\\home\\archive' }).sourcePath,
+      '\\\\wsl.localhost\\test\\home\\archive');
+    assert.throws(() => importScanOptions({ source: 'dfsc', sourcePath: '/home/archive' }));
+    assert.throws(() => importScanOptions({ source: 'dfsc', sourcePath: '\\\\.\\pipe\\archive' }));
+  }
+  for (const input of [{ source: 'invalid' }, { source: 'dfsc' }, { source: 'dsh', sourcePath: process.cwd(), codexRoot: process.cwd() },
+    { source: 'codex', sourcePath: process.cwd() }]) assert.throws(() => importScanOptions(input));
   for (const input of [undefined, [], { codexRoot: '../profile' }, { claudeRoot: '\0' }, { includeArchived: 'yes' }, { apiKey: 'secret' }])
     assert.throws(() => importScanOptions(input));
+});
+
+test('local migration discovers only the configured or default data roots', () => {
+  const home = join(process.cwd(), 'test-home');
+  const scan = (source: string, env = {}, path?: string) => importScanOptions({ source, sourcePath: path }, env, home).sourcePath;
+  assert.equal(scan('zcode'), join(home, '.zcode', 'cli', 'db', 'db.sqlite'));
+  assert.equal(scan('dsh'), join(home, '.dsh', 'sessions'));
+  assert.equal(scan('dsh', { DSH_HOME: '~/custom-dsh' }), join(home, 'custom-dsh', 'sessions'));
+  assert.equal(scan('opencode', { XDG_DATA_HOME: 'relative' }), join(home, '.local', 'share', 'opencode', 'opencode.db'));
+  assert.equal(scan('opencode', { XDG_DATA_HOME: home }), join(home, 'opencode', 'opencode.db'));
+  assert.equal(scan('step-cli', { STEP_CODING_AGENT_DIR: home }), join(home, 'sessions'));
+  assert.equal(scan('step-cli', { STEP_CODING_AGENT_SESSION_DIR: home }), home);
+  assert.equal(scan('opencode', { XDG_DATA_HOME: home }, process.cwd()), process.cwd());
 });
 
 test('import selections require unique reviewed snapshots and absolute destinations', () => {

@@ -19,8 +19,10 @@ import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, Marketpla
 import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateRequest } from '../src/plugin-update';
 import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src/plugin-confirmations';
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
+import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 
-const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file']);
+const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file',
+  'skill-migration-scan', 'skill-migration-preview', 'skill-migration-file']);
 const skillId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
 
 export class CapabilityService {
@@ -36,6 +38,7 @@ export class CapabilityService {
   private desktopRead?: Promise<CapabilityCatalog>;
   private desktopRevision = 0;
   private initialized = false;
+  private migration = new Map<string, { directory: string; expires: number; reviewed?: SkillMigrationPreview }>();
   get available() { return !this.quarantined; }
   get runtimeAvailable() { return !this.runtimeQuarantined; }
   constructor(private options: {
@@ -630,6 +633,50 @@ export class CapabilityService {
     await this.initializeStorage();
     this.options.beforePluginMutation?.();
     return this.request('import', { path }, true);
+  }); }
+  scanSkillMigration(path: string | string[]): Promise<SkillMigrationScan> { return this.enqueue(async () => {
+    this.migration.clear();
+    const raw = await this.request('skill-migration-scan', { path }) as {
+      candidates: (Omit<SkillMigrationCandidate, 'id'> & { directory: string })[]; skipped: number; unreadableRoots?: number;
+    };
+    return { skipped: raw.skipped, unreadableRoots: raw.unreadableRoots, candidates: raw.candidates.map(({ directory, ...candidate }) => {
+      const id = randomUUID();
+      this.migration.set(id, { directory, expires: Date.now() + 30 * 60_000 });
+      return { ...candidate, id };
+    }) };
+  }); }
+  private skillMigrationEntry(id: unknown) {
+    const entry = typeof id === 'string' ? this.migration.get(id) : undefined;
+    if (!entry || entry.expires <= Date.now()) throw new Error('capability:stale');
+    return entry;
+  }
+  previewSkillMigration(id: unknown): Promise<SkillMigrationPreview> { return this.enqueue(async () => {
+    const entry = this.skillMigrationEntry(id);
+    const reviewed = await this.request('skill-migration-preview', { path: entry.directory }) as SkillMigrationPreview;
+    // Keep just the capability metadata in main, not a second copy of the source text.
+    entry.reviewed = { ...reviewed, document: '' };
+    return reviewed;
+  }); }
+  fileSkillMigration(id: unknown, fingerprint: unknown, file: unknown): Promise<string | null> { return this.enqueue(async () => {
+    const entry = this.skillMigrationEntry(id);
+    if (!entry.reviewed || fingerprint !== entry.reviewed.fingerprint || !entry.reviewed.files.some(item => item.path === file))
+      throw new Error('capability:stale');
+    return this.request('skill-migration-file', { path: entry.directory, fingerprint, file });
+  }); }
+  applySkillMigration(input: unknown): Promise<SkillMigrationResult[]> { return this.enqueue(async () => {
+    if (!Array.isArray(input) || !input.length || input.length > 50) throw new Error('capability:invalid-input');
+    const ids = new Set<string>();
+    const items = input.map((item: SkillMigrationSelection) => {
+      if (!item || typeof item.id !== 'string' || ids.has(item.id) || typeof item.name !== 'string'
+        || item.name.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(item.name)) throw new Error('capability:invalid-input');
+      const entry = this.skillMigrationEntry(item.id);
+      if (!entry.reviewed || item.fingerprint !== entry.reviewed.fingerprint) throw new Error('capability:stale');
+      ids.add(item.id);
+      return { id: item.id, name: item.name, fingerprint: item.fingerprint, directory: entry.directory };
+    });
+    await this.initializeStorage();
+    this.options.beforePluginMutation?.();
+    return this.request('skill-migration-apply', { items }, true);
   }); }
   async stop() {
     await Promise.all([...this.workers].map(async worker => {

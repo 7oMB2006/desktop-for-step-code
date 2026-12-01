@@ -1200,10 +1200,10 @@ index 0000000000000000000000000000000000000000..806835c29d1fe9583170019bf0d4d432
 +}
 diff --git a/packages/coding-agent/src/core/session-import/service.ts b/packages/coding-agent/src/core/session-import/service.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68cec647ad0
+index 0000000000000000000000000000000000000000..f8f3ff6c5a263e19af894f5680cf44b913f47f7f
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-import/service.ts
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,723 @@
 +import { createHash, randomUUID } from "node:crypto";
 +import {
 +	link,
@@ -1312,6 +1312,20 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +	candidate: ImportCandidate;
 +	path: string;
 +	root: string;
++	read?: () => Promise<{ parsed: ParsedImport; fingerprint: string }>;
++	singleFile?: boolean;
++}
++
++type ExternalImportSource = Exclude<ImportSource, "codex" | "claude-code">;
++type ExternalDiscovery = (source: ExternalImportSource, path: string, sessionRoot: string) => Promise<{
++	files: CandidateFile[];
++	errors: ImportScanResult["errors"];
++}>;
++
++function requiresDestination(cwd: string, sourcePath: string): boolean {
++	const wsl = /^\\\\(?:wsl\$|wsl\.localhost)\\/iu;
++	if (wsl.test(sourcePath) || wsl.test(cwd)) return true;
++	return process.platform === "win32" ? !/^(?:[a-z]:[\\/]|\\\\[^\\])/iu.test(cwd) : !cwd.startsWith("/");
 +}
 +
 +interface ReviewedSnapshot {
@@ -1322,6 +1336,8 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +}
 +
 +export interface ImportScanOptions {
++	selectedSource?: ImportSource;
++	sourcePath?: string;
 +	codexRoot?: string;
 +	claudeRoot?: string;
 +	includeArchived?: boolean;
@@ -1345,6 +1361,7 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +	private readonly agentDir: string;
 +	private readonly sessionRoot: string;
 +	private readonly onPersisted?: (event: SessionFilePersistedEvent) => void;
++	private readonly discoverExternal?: ExternalDiscovery;
 +	private readonly candidates = new Map<string, CandidateFile>();
 +	private readonly jobs = new Map<string, ImportJob>();
 +	private readonly running = new Map<string, Promise<void>>();
@@ -1357,16 +1374,26 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +		agentDir: string;
 +		sessionRoot?: string;
 +		onPersisted?: (event: SessionFilePersistedEvent) => void;
++		discoverExternal?: ExternalDiscovery;
 +	}) {
 +		this.agentDir = resolve(options.agentDir);
 +		this.sessionRoot = resolve(options.sessionRoot ?? join(this.agentDir, "sessions"));
 +		this.onPersisted = options.onPersisted;
++		this.discoverExternal = options.discoverExternal;
 +	}
 +
 +	async scan(options: ImportScanOptions = {}): Promise<ImportScanResult> {
 +		if (this.closed) throw new SessionImportError("Importer is closed", 503);
 +		const result: ImportScanResult = { candidates: [], errors: [] };
-+		const roots: [ImportSource, string][] = [
++		if (options.selectedSource && options.selectedSource !== "codex" && options.selectedSource !== "claude-code") {
++			if (!options.sourcePath || !this.discoverExternal) throw new SessionImportError("Choose a supported source");
++			const discovered = await this.discoverExternal(options.selectedSource, options.sourcePath, this.sessionRoot);
++			this.candidates.clear();
++			for (const file of discovered.files) this.candidates.set(file.candidate.id, file);
++			return { candidates: discovered.files.map(file => file.candidate)
++				.sort((a, b) => b.modified.localeCompare(a.modified)), errors: discovered.errors };
++		}
++		const roots: ["codex" | "claude-code", string][] = [
 +			["codex", options.codexRoot?.trim() || process.env.CODEX_HOME?.trim() || join(homedir(), ".codex")],
 +			[
 +				"claude-code",
@@ -1377,8 +1404,18 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +		// Replace capabilities only after the scan finishes. In-flight previews keep their own file reference.
 +		const candidates = new Map<string, CandidateFile>();
 +		for (const [source, input] of roots) {
++			if (options.selectedSource && options.selectedSource !== source) continue;
 +			try {
 +				const root = await realpath(input);
++				if ((await stat(root)).isFile()) {
++					const candidate = await this.discover(source, root, resolve(root, ".."));
++					if (candidate && (!candidate.archived || options.includeArchived)) {
++						candidate.requiresDestination = requiresDestination(candidate.cwd, input);
++						result.candidates.push(candidate);
++						candidates.set(candidate.id, { candidate, path: root, root: resolve(root, ".."), singleFile: true });
++					}
++					continue;
++				}
 +				if (root.split(sep).includes("archived_sessions") && !options.includeArchived) continue;
 +				const rootEntries = await readdir(root, { withFileTypes: true });
 +				const codexHome =
@@ -1443,6 +1480,7 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +								const candidate = await this.discover(source, path, root);
 +								if (!candidate || (candidate.archived && !options.includeArchived)) continue;
 +								candidate.title = titles.get(candidate.sessionId) || candidate.title;
++								candidate.requiresDestination = requiresDestination(candidate.cwd, input);
 +								candidates.set(candidate.id, { candidate, path, root });
 +								result.candidates.push(candidate);
 +							} catch (error) {
@@ -1467,7 +1505,7 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +		return result;
 +	}
 +
-+	private async discover(source: ImportSource, path: string, root: string): Promise<ImportCandidate | undefined> {
++	private async discover(source: "codex" | "claude-code", path: string, root: string): Promise<ImportCandidate | undefined> {
 +		const handle = await open(path, "r");
 +		try {
 +			const info = await handle.stat();
@@ -1547,6 +1585,10 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +		file = this.candidates.get(id),
 +	): Promise<{ parsed: ParsedImport; preview: ImportPreview }> {
 +		if (!file) throw new SessionImportError("Candidate expired; scan again", 409);
++		if (file.read) {
++			const { parsed, fingerprint } = await file.read();
++			return this.describeSnapshot(file, parsed, fingerprint);
++		}
 +		const path = await realpath(file.path);
 +		const rel = relative(file.root, path);
 +		if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel) || (await lstat(file.path)).isSymbolicLink())
@@ -1570,8 +1612,16 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +		} finally {
 +			await handle.close();
 +		}
-+		const attachments = await sourceAttachments(input, file.root);
++		const attachments = file.singleFile ? { input, digest: "" } : await sourceAttachments(input, file.root);
++		if (file.candidate.source !== "codex" && file.candidate.source !== "claude-code")
++			throw new SessionImportError("Missing source adapter");
 +		const parsed = parseForeignSession(file.candidate.source, attachments.input);
++		const fingerprint = createHash("sha256").update(input)
++			.update(attachments.digest ? `\0${attachments.digest}` : "").digest("hex");
++		return this.describeSnapshot(file, parsed, fingerprint);
++	}
++
++	private describeSnapshot(file: CandidateFile, parsed: ParsedImport, fingerprint: string) {
 +		if (parsed.child || parsed.sessionId !== file.candidate.sessionId)
 +			throw new SessionImportError("Source identity changed", 409);
 +		if (parsed.archived && !file.candidate.archived)
@@ -1584,10 +1634,7 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +				title: file.candidate.title.includes(` · ${file.candidate.sessionId.slice(0, 8)}`)
 +					? parsed.title || file.candidate.title
 +					: file.candidate.title,
-+				fingerprint: createHash("sha256")
-+					.update(input)
-+					.update(attachments.digest ? `\0${attachments.digest}` : "")
-+					.digest("hex"),
++				fingerprint,
 +				messageCount: messages.length,
 +				toolCount: messages.reduce(
 +					(n, e) =>
@@ -1882,13 +1929,13 @@ index 0000000000000000000000000000000000000000..9ce143eb8dae8ced14f717d55d0ff68c
 +}
 diff --git a/packages/coding-agent/src/core/session-import/types.ts b/packages/coding-agent/src/core/session-import/types.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b8c7f68a9c3e02fcc2aa73aac4e847486c79ffa
+index 0000000000000000000000000000000000000000..e13e8bbccd45e34e7f350ef2f7ba1cd2c9e9ac3e
 --- /dev/null
 +++ b/packages/coding-agent/src/core/session-import/types.ts
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +import type { FileEntry, SessionEntry } from "../session-manager.ts";
 +
-+export type ImportSource = "codex" | "claude-code";
++export type ImportSource = "codex" | "claude-code" | "dfsc" | "step-cli" | "opencode" | "dsh" | "zcode";
 +
 +export interface ImportProvenance {
 +	source: ImportSource;
@@ -1906,6 +1953,7 @@ index 0000000000000000000000000000000000000000..7b8c7f68a9c3e02fcc2aa73aac4e8474
 +	modified: string;
 +	archived: boolean;
 +	version: string;
++	requiresDestination?: boolean;
 +}
 +
 +export interface ImportWarning {
@@ -1965,7 +2013,8 @@ index 0000000000000000000000000000000000000000..7b8c7f68a9c3e02fcc2aa73aac4e8474
 +	if (!value || typeof value !== "object") return false;
 +	const record = value as Record<string, unknown>;
 +	return (
-+		(record.source === "codex" || record.source === "claude-code") &&
++		typeof record.source === "string" &&
++		["codex", "claude-code", "dfsc", "step-cli", "opencode", "dsh", "zcode"].includes(record.source) &&
 +		typeof record.sessionId === "string" &&
 +		typeof record.itemId === "string"
 +	);

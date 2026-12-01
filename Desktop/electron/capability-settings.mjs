@@ -1,7 +1,7 @@
 // Desktop adapter for the upstream MVP's user-scope management operations.
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { link, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, rmdir, cp, writeFile, open } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, rmdir, cp, writeFile, open, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { dataOnlyThemeFingerprint, installationReceipt, object, optionalFile, packageFingerprint, plainFile, readReceipts, scanInstalled,
@@ -20,6 +20,7 @@ const SKILL_ID = /^[a-f0-9]{64}$/u;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu;
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const hash = value => createHash('sha256').update(value).digest('hex');
+const unlinkIfPresent = path => unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
 const inside = (root, target) => {
   const rel = relative(resolve(root), resolve(target));
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -1364,7 +1365,191 @@ export function createCapabilitySettings(upstream, options) {
     await cp(path, target, { recursive: true, force: false, errorOnExist: true });
     return { warnings: [], skillId: hash(join(target, 'SKILL.md')) };
   }
+  const migrationBytesLimit = 24 * 1024 * 1024;
+  async function migrationDocument(path) {
+    const bytes = await plainFile(path, 'SKILL.md', SKILL_TEXT_LIMIT);
+    if ((await lstat(join(path, 'SKILL.md'))).nlink !== 1) throw new CapabilityError('invalid-path');
+    const document = decodeSkillText(bytes);
+    if (document === undefined) throw new CapabilityError('invalid-input');
+    const metadata = skillFrontmatter(upstream, document).frontmatter;
+    if (typeof metadata.description !== 'string' || !metadata.description.trim())
+      throw new CapabilityError('invalid-input');
+    return { bytes, document, name: skillName(metadata.name ?? basename(path)),
+      description: capabilityText(metadata.description, 1024) };
+  }
+  async function migrationSource(input) {
+    const path = await realpath(text(input, 4096));
+    // Also reject ancestors of the destination, so scanning cannot rediscover the active profile.
+    if (path === root || inside(root, path) || inside(path, root)) throw new CapabilityError('invalid-path');
+    return path;
+  }
+  async function migrationNames() {
+    const existing = await userSkills();
+    const names = new Set([...existing, ...(await pluginSkillEntries()).skills].map(skill => skill.name.toLowerCase()));
+    const base = await plainPath(join(agentDir, 'skills'));
+    for (const name of await readdir(base).catch(error => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    })) names.add(name.toLowerCase());
+    return names;
+  }
+  async function scanSkillMigration(input) {
+    await assertNoPendingUpdate();
+    const local = Array.isArray(input);
+    const roots = local ? [...new Set(input)] : [input];
+    if (!roots.length || roots.length > 4) throw new CapabilityError('invalid-input');
+    const names = await migrationNames();
+    const candidates = [];
+    const visited = new Set();
+    let entries = 0, skipped = 0, unreadableRoots = 0;
+    async function visit(path, directory, depth) {
+      if (depth > 8) { skipped++; return; }
+      if (resolve(await realpath(directory)) !== directory) { skipped++; return; }
+      if (visited.has(directory)) return;
+      visited.add(directory);
+      const contents = await readdir(directory, { withFileTypes: true });
+      if ((entries += contents.length) > 10000 || candidates.length >= 500)
+        throw new CapabilityError('too-large');
+      if (contents.some(entry => /^skill\.md$/iu.test(entry.name))) {
+        try {
+          const { name, description } = await migrationDocument(directory);
+          const location = relative(path, directory) || basename(directory);
+          candidates.push({ directory, name, description, location: roots.length > 1
+            ? join(basename(dirname(path)), basename(path), relative(path, directory)) : location,
+            conflict: names.has(name) });
+        } catch { skipped++; }
+        return;
+      }
+      for (const entry of contents) {
+        if (entry.isSymbolicLink()) { skipped++; continue; }
+        if (entry.isDirectory() && entry.name !== 'node_modules' && !entry.name.startsWith('.'))
+          await visit(path, join(directory, entry.name), depth + 1);
+      }
+    }
+    for (const inputPath of roots) {
+      try {
+        const path = await migrationSource(inputPath);
+        // Automatic discovery only reads the named root, not a redirected location.
+        if (local && relative(resolve(inputPath), path)) { unreadableRoots++; continue; }
+        await visit(path, path, 0);
+      } catch (error) {
+        if (!local) throw error;
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') unreadableRoots++;
+      }
+    }
+    const counts = new Map();
+    for (const item of candidates) counts.set(item.name, (counts.get(item.name) ?? 0) + 1);
+    for (const item of candidates) item.conflict ||= counts.get(item.name) > 1;
+    return { candidates: candidates.sort((a, b) => a.name.localeCompare(b.name) || a.location.localeCompare(b.location)), skipped, unreadableRoots };
+  }
+  async function snapshotSkillMigration(input) {
+    const path = await migrationSource(input);
+    if (path !== input) throw new CapabilityError('stale');
+    const doc = await migrationDocument(path);
+    const files = [];
+    const digest = createHash('sha256').update(doc.bytes);
+    let bytes = doc.bytes.length, entries = 0, omitted = 0;
+    async function visit(directory, prefix, depth) {
+      if (resolve(await realpath(directory)) !== directory) throw new CapabilityError('stale');
+      const contents = (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+      if ((entries += contents.length) > 10000 || depth > 16) throw new CapabilityError('too-large');
+      if (prefix && contents.some(entry => /^skill\.md$/iu.test(entry.name))) { omitted++; return; }
+      const names = new Set();
+      for (const entry of contents) {
+        if (!prefix && entry.name === 'SKILL.md') continue;
+        const file = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isSymbolicLink() || !validSkillPath(file)) { omitted++; continue; }
+        const key = entry.name.toLowerCase();
+        if (names.has(key)) throw new CapabilityError('invalid-path');
+        names.add(key);
+        const diskPath = join(directory, entry.name);
+        if (entry.isDirectory()) await visit(diskPath, file, depth + 1);
+        else if (entry.isFile() && (await lstat(diskPath)).nlink === 1) {
+          const data = await plainFile(path, file, migrationBytesLimit - bytes);
+          bytes += data.length;
+          digest.update(JSON.stringify([file, data.length])).update(data);
+          files.push({ path: file, data, size: data.length });
+        } else omitted++;
+      }
+    }
+    await visit(path, '', 0);
+    const fingerprint = digest.update(`\0${omitted}`).digest('hex');
+    return { ...doc, files, omitted, fingerprint };
+  }
+  async function previewSkillMigration(path) {
+    const { document, files, omitted, fingerprint } = await snapshotSkillMigration(path);
+    return { document, files: files.map(({ path, size }) => ({ path, size })), omitted, fingerprint };
+  }
+  async function fileSkillMigration(path, fingerprint, file) {
+    const reviewed = await snapshotSkillMigration(path);
+    if (reviewed.fingerprint !== fingerprint) throw new CapabilityError('stale');
+    const item = reviewed.files.find(value => value.path === file);
+    if (!item) throw new CapabilityError('not-found');
+    return item.size <= SKILL_TEXT_LIMIT ? decodeSkillText(item.data) ?? null : null;
+  }
+  async function applySkillMigration(items) {
+    await assertNoPendingUpdate();
+    if (!Array.isArray(items) || !items.length || items.length > 50) throw new CapabilityError('invalid-input');
+    const names = await migrationNames();
+    const base = await plainPath(join(agentDir, 'skills'));
+    await plainPath(join(root, 'config.toml'));
+    await plainPath(join(root, '.stepcode', 'config.toml'));
+    const { settings } = await packageManager(true);
+    await mkdir(base, { recursive: true });
+    const results = [];
+    for (const { id, directory, name: input, fingerprint } of items) {
+      let name = input;
+      let status = 'failed';
+      try {
+        name = skillName(input);
+        if (names.has(name)) { results.push({ id, name, status: 'conflict' }); continue; }
+        const reviewed = await snapshotSkillMigration(directory);
+        if (reviewed.fingerprint !== fingerprint) { results.push({ id, name, status: 'changed' }); continue; }
+        const target = await plainPath(join(base, name));
+        const file = join(target, 'SKILL.md');
+        const source = name === reviewed.name ? reviewed.document : editSkillDocument(upstream, reviewed.document, { name });
+        await mkdir(target);
+        const written = [];
+        try {
+          for (const { path, data } of reviewed.files) {
+            const destination = await plainPath(join(target, path));
+            await mkdir(dirname(destination), { recursive: true });
+            await writeFile(destination, data, { flag: 'wx', mode: 0o600 });
+            written.push(destination);
+          }
+          await plainPath(join(agentDir, 'settings.json'));
+          const pattern = relative(agentDir, file);
+          const old = settings.getGlobalSettings().skills ?? [];
+          const patterns = old.filter(item => (/^[!+-]/u.test(item) ? item.slice(1) : item) !== pattern);
+          settings.setSkillPaths([...patterns, `-${pattern}`]);
+          await flush(settings);
+          // Publish the entry point only after its disable rule is durable.
+          const staged = join(target, `.${randomUUID()}.tmp`);
+          try {
+            await writeFile(staged, source, { flag: 'wx', mode: 0o600 });
+            await link(staged, file);
+          } finally { await unlinkIfPresent(staged); }
+          names.add(name);
+          status = 'imported';
+        } catch (error) {
+          for (const path of written.reverse()) await unlinkIfPresent(path).catch(() => {});
+          // Never recursively remove the target; external changes may have added files.
+          const dirs = new Set();
+          for (const path of written) for (let parent = dirname(path); inside(target, parent); parent = dirname(parent))
+            dirs.add(parent);
+          for (const dir of [...dirs].sort((a, b) => b.length - a.length)) await rmdir(dir).catch(() => {});
+          await rmdir(target).catch(() => {});
+          throw error;
+        }
+      } catch (error) {
+        status = error.code === 'EEXIST' ? 'conflict' : ['stale', 'ENOENT'].includes(error.code) ? 'changed' : 'failed';
+      }
+      results.push({ id, name, status });
+    }
+    return results;
+  }
   return { catalog, desktopCatalog, hostDescriptor, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
+    scanSkillMigration, previewSkillMigration, fileSkillMigration, applySkillMigration,
     preflightUpdate: (input, signal) => {
       if (input?.action !== 'plugin-update') throw new CapabilityError('invalid-input');
       return mutate(input, signal, true);

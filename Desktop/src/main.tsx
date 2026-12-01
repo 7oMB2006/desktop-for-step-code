@@ -89,7 +89,7 @@ import { playCompletionSound, prepareCompletionSound } from './completion-sound'
 import { sessionReference } from './session-reference';
 import { SessionReferenceTitles } from './SessionReferenceLabel';
 import { moveSession, reconcileSessionOrder } from './sidebar-order';
-import { SidebarTree, type SidebarPreferences } from './SidebarTree';
+import { SidebarTree, type SidebarContextMenu, type SidebarPreferences } from './SidebarTree';
 import { createSidebarActivityReader, updateSidebarSessionNames } from './sidebar-state';
 import { SessionSearchPanel } from './SessionSearchPanel';
 import { ConversationSearchLocation } from './ConversationSearchLocation';
@@ -120,7 +120,7 @@ import { getPluginDesktopEntries, type PluginDesktopEntry } from './plugin-deskt
 import type { CapabilityPlugin } from './capabilities';
 import './plugin-surfaces.css';
 import { capabilityCommand, type CapabilityTarget } from './capability-command';
-import { SessionImportSettings } from './SessionImportSettings';
+import { MigrationSettings } from './MigrationSettings';
 import { NewSession } from './NewSession';
 import { FirstRun } from './FirstRun';
 import { useAppUpdates } from './AppUpdates';
@@ -173,6 +173,8 @@ import './settings-dialog.css';
 import { AccountAllowancePanel } from './AccountAllowancePanel';
 import { CronManager } from './CronManager';
 import { SidebarTaskActions } from './ScheduledTasks';
+import { SessionLabelContext } from './SessionLabelContext';
+import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds } from './session-labels';
 import { EstimateRules } from './EstimateRules';
 import { QuitConfirmation } from './QuitConfirmation';
 import type { QuitReviewState } from './quit-confirmation';
@@ -374,7 +376,10 @@ function App() {
   const workspaceDisclosureSave = useRef<Promise<void>>(Promise.resolve());
   const [sidebar, setSidebar] = useState(true);
   const [sessionQuery, setSessionQuery] = useState('');
-  const searchingSessions = Boolean(sessionQuery.trim());
+  const [sessionLabelFilter, setSessionLabelFilter] = useState('');
+  const sessionLabels = data.preferences.sessionLabels ?? EMPTY_SESSION_LABELS;
+  const availableLabels = useMemo(() => allSessionLabels(sessionLabels), [sessionLabels.custom]);
+  const searchingSessions = Boolean(sessionQuery.trim() || sessionLabelFilter);
   const stellarSearchQuery = data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
     ? sessionQuery : '';
   const [compactSidebar, setCompactSidebar] = useState(() => window.innerWidth <= 760);
@@ -651,7 +656,22 @@ function App() {
   const [renameError, setRenameError] = useState('');
   const [renameSaving, setRenameSaving] = useState(false);
   const renameLock = useRef(false);
-  const [contextMenu, setContextMenu] = useState<{ type: 'session' | 'workspace'; id: string; x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(null);
+  const closeSessionContext = (restoreFocus: boolean) => {
+    const trigger = contextMenu?.trigger;
+    setContextMenu(null);
+    if (restoreFocus) {
+      const target = trigger?.isConnected ? trigger : document.querySelector<HTMLElement>('.sidebar-label-filter-trigger');
+      target?.focus({ preventScroll: true });
+    }
+  };
+  useEffect(() => {
+    if (contextMenu?.type === 'session' && sessionLabelFilter &&
+      !sessionLabelIds(sessionLabels, contextMenu.id)?.includes(sessionLabelFilter)) {
+      setContextMenu(null);
+      document.querySelector<HTMLElement>('.sidebar-label-filter-trigger')?.focus({ preventScroll: true });
+    }
+  }, [contextMenu, sessionLabelFilter, sessionLabels]);
   const [removeProject, setRemoveProject] = useState<string | null>(null);
   const [sessionMove, setSessionMove] = useState<{ session: Session; destination?: string } | null>(null);
   const [workspaceAttemptIssue, setWorkspaceAttemptIssue] = useState<string | null>(null);
@@ -688,9 +708,10 @@ function App() {
     workspaceNames: data.preferences.workspaceNames, archivedSessionIds: data.preferences.archivedSessionIds,
     sessionSort: data.preferences.sessionSort, sessionOrder: data.preferences.sessionOrder,
     pinnedWorkspaces: data.preferences.pinnedWorkspaces, collapsedWorkspaces: data.preferences.collapsedWorkspaces,
+    sessionLabels: data.preferences.sessionLabels,
   }), [data.preferences.language, data.preferences.workspace, data.preferences.workspaces, data.preferences.workspaceNames,
     data.preferences.archivedSessionIds, data.preferences.sessionSort, data.preferences.sessionOrder,
-    data.preferences.pinnedWorkspaces, data.preferences.collapsedWorkspaces]);
+    data.preferences.pinnedWorkspaces, data.preferences.collapsedWorkspaces, data.preferences.sessionLabels]);
   const readSidebarActivities = useMemo(createSidebarActivityReader, []);
   const sidebarActivities = useMemo(() => readSidebarActivities(data.runtimes ?? [], sessionActivity.current, data.unreadSessionIds ?? []),
     [data.runtimes, data.unreadSessionIds, readSidebarActivities]);
@@ -1573,10 +1594,15 @@ function App() {
     if (!contextMenu) return;
     const dismiss = () => setContextMenu(null);
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') dismiss(); };
+    const scroll = (event: Event) => { if (event.target instanceof Element && event.target.matches('.workspace-tree')) dismiss(); };
     document.addEventListener('pointerdown', dismiss);
     document.addEventListener('keydown', escape);
+    document.addEventListener('scroll', scroll, true);
     window.addEventListener('resize', dismiss);
-    return () => { document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape); window.removeEventListener('resize', dismiss); };
+    return () => {
+      document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape);
+      document.removeEventListener('scroll', scroll, true); window.removeEventListener('resize', dismiss);
+    };
   }, [contextMenu]);
   useEffect(() => {
     if (quitReview.request) return;
@@ -1688,7 +1714,7 @@ function App() {
     ['subagents', Bot, '子代理', 'Subagents'],
     ['instructions', FileText, '全局指令', 'Global instructions'], ['general', SunMoon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Pencil, '外观', 'Appearance'],
-    ['import', ArrowRightLeft, '会话迁移', 'Session migration'], ['archived', Archive, '已归档', 'Archived'],
+    ['import', ArrowRightLeft, '迁移中心', 'Migration center'], ['archived', Archive, '已归档', 'Archived'],
     ['about', Info, '关于', 'About'],
   ] as const;
   const searchingSettings = Boolean(settingsQuery.trim());
@@ -2296,7 +2322,7 @@ function App() {
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       const action = appShortcut(event, bridge?.platform);
-      if (!action || !bridge || event.target instanceof Element && event.target.closest('.xterm, .user-message-editor, [role="dialog"], [role="menu"]')
+      if (!action || !bridge || event.target instanceof Element && event.target.closest('.xterm, .user-message-editor, .session-label-context, [role="dialog"], [role="menu"]')
         || feedbackTarget || settingsOpen || preview || renaming || removeProject || imageMenu || windowMenuOpen
         || requests.length && approvalOpen || speechConsentOpen || projectPickerOpen) return;
       if (isMini && !['new-session', 'settings'].includes(action)) return;
@@ -2554,9 +2580,8 @@ function App() {
     {imageMenu && <ImageContextMenu target={imageMenu} language={data.preferences.language}
       canAdd={Boolean(bridge) && attachments.length < 10 && attachments.filter(item => item.kind === 'image').length < 5}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
-    {contextMenu && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
+    {contextMenu?.type === 'workspace' && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
       <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={!bridge || loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
-      {contextMenu.type === 'workspace' ? <>
         <button role="menuitem" onClick={() => {
           const key = workspaceKey(contextMenu.id);
           const next = pinnedWorkspaces.has(key) ? [...pinnedWorkspaces].filter(path => path !== key) : [...pinnedWorkspaces, key];
@@ -2567,7 +2592,11 @@ function App() {
         <button role="menuitem" disabled={!bridge || loading} onClick={() => { const path = contextMenu.id; setContextMenu(null); void repairProject(path); }}><FolderOpen size={15}/>{t('重新定位目录…', 'Locate folder...')}</button>
         <div className="context-separator"/>
         <button role="menuitem" className="project-remove-menu" disabled={!bridge || loading} onClick={() => { confirmRemoveProject(contextMenu.id); setContextMenu(null); }}><Trash2 size={15}/>{t('移除项目…', 'Remove project...')}</button>
-      </> : <>
+    </div>}
+    {contextMenu?.type === 'session' && bridge && <SessionLabelContext key={contextMenu.id} x={contextMenu.x} y={contextMenu.y}
+      id={contextMenu.id} language={data.preferences.language} state={sessionLabels}
+      close={closeSessionContext} onAction={action => bridge.changeSessionLabel(contextMenu.id, action)}>
+        <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
         <button role="menuitem" disabled={!bridge || loading || !data.sessions.some(session => session.id === contextMenu.id && session.path
           && !archived.has(session.id) && data.preferences.workspaces.some(path => workspaceKey(path) !== workspaceKey(session.cwd))) ||
           data.runtimes?.some(runtime => runtime.sessionId === contextMenu.id && ['running', 'waiting'].includes(runtime.status))}
@@ -2590,8 +2619,7 @@ function App() {
           onClick={() => { const id = contextMenu.id; setContextMenu(null); void createBranch(() => bridge!.cloneSession(id)); }}>
           <GitBranch size={15}/>{t('分支', 'Branch')}
         </button>
-      </>}
-    </div>}
+    </SessionLabelContext>}
     {error && (settingsOpen || removeProject || mcpEdit || requests.length > 0) && <div className="modal-error" role="alert"><AlertCircle size={16}/><span>{reviewErrorText(error, zh)}</span><IconButton title="Dismiss" onClick={() => setError('')}><X size={16}/></IconButton></div>}
     {!isMini && compactSidebar && <button type="button" className="sidebar-backdrop" aria-label={t('关闭侧栏', 'Close sidebar')} aria-hidden={!compactSidebarOpen} inert={!compactSidebarOpen} onClick={() => setCompactSidebarOpen(false)}/>}
     {!isMini && <aside className="sidebar" inert={settingsOpen || Boolean(removeProject) || !sidebarVisible}>
@@ -2602,6 +2630,7 @@ function App() {
       <SidebarTaskActions selected={scheduledOpen} pluginsSelected={pluginsOpen && !desktopMainId} language={data.preferences.language} disabled={!bridge || loading} onNewSession={() => { if (bridge && !loading) void newSession(); }}
         pluginsAttention={!navigationTarget && startupNeedsAttention(data.state?.desktopStartup)}
         onSearchChange={setSessionQuery}
+        sessionLabels={availableLabels} labelFilter={sessionLabelFilter} onLabelFilterChange={setSessionLabelFilter}
         fulltextOpen={fulltextOpen}
         onFulltextSearch={openSearch}
         usageSelected={usageOpen}
@@ -2609,7 +2638,7 @@ function App() {
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
-        activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} highlightQuery={stellarSearchQuery}
+        activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
         selected={scheduledOpen || pluginsOpen || remoteOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
@@ -3339,7 +3368,7 @@ function App() {
           setData(current => ({ ...current, preferences }));
         }}/>
       </>}
-      {tab === 'import' && bridge ? <SessionImportSettings bridge={bridge} language={data.preferences.language}
+      {tab === 'import' && bridge ? <MigrationSettings bridge={bridge} language={data.preferences.language}
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
       : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}

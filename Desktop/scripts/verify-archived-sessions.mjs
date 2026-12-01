@@ -18,6 +18,7 @@ const names = ['主线 · 左栏整理', '优化流式输出', '引用与回复'
 const archivedIds = names.map((_, index) => `archive-${index}`);
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   theme: 'light', language: 'zh', workspaces: projects, archivedSessionIds: archivedIds,
+  sessionLabels: { bySession: { 'archive-0': ['resume'], 'archive-8': ['reference'], current: ['status-red'] } },
   workspaceNames: Object.fromEntries(projects.map((path, index) => [process.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() : path, `Custom project ${index}`])),
 }));
 const turns = [
@@ -90,7 +91,8 @@ async function screenshot(page, path) {
   await page.screenshot({ path });
 }
 const row = (page, index) => page.locator(`[data-archived-session-id="archive-${index}"]`);
-const persistedIds = async () => JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).archivedSessionIds;
+const savedPreferences = async () => JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8'));
+const persistedIds = async () => (await savedPreferences()).archivedSessionIds;
 try {
   let page = await launch();
   assert.equal(await page.locator('.archived-group').count(), 0);
@@ -137,6 +139,7 @@ try {
   await row(page, 8).getByRole('button', { name: '取消归档', exact: true }).click();
   await row(page, 8).waitFor({ state: 'detached' });
   assert.ok(!(await persistedIds()).includes('archive-8'));
+  assert.deepEqual((await savedPreferences()).sessionLabels.bySession['archive-8'], ['reference'], 'Unarchive preserves labels');
   assert.ok(await readFile(join(sessionDir, 'archive-8.jsonl'), 'utf8'));
   // Direct deletion keeps IPC authorization and path guards, without a second confirmation.
   await assert.rejects(page.evaluate(() => window.desktop.deleteArchivedSessions(['current'])), /Only known archived/);
@@ -146,6 +149,7 @@ try {
   await row(page, 0).waitFor({ state: 'detached' });
   await assert.rejects(readFile(join(sessionDir, 'archive-0.jsonl')), /ENOENT/);
   assert.ok(!(await persistedIds()).includes('archive-0'));
+  assert.deepEqual((await savedPreferences()).sessionLabels.bySession, { 'archive-8': ['reference'], current: ['status-red'] });
   assert.deepEqual(await app.evaluate(() => globalThis.archiveDialogs), []);
   await page.getByRole('button', { name: '外观', exact: true }).click();
   await page.getByRole('button', { name: '暗', exact: true }).click();

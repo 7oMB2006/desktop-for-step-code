@@ -53,6 +53,20 @@ async function launch(unavailable = false) {
     dialog.showMessageBox = async () => ({ response: 1 });
   });
   page.on('pageerror', error => errors.push(error.message));
+  const recordSidebarEvents = () => {
+    const events = window.sidebarAcceptanceEvents = [];
+    const record = event => {
+      const target = event.target;
+      if (event.type === 'scroll' && !target?.matches?.('.workspace-tree')) return;
+      events.push({ type: event.type, button: event.button,
+        project: target?.closest?.('[data-reorder-kind="workspace"]')?.dataset.reorderId,
+        scrollTop: document.querySelector('.workspace-tree')?.scrollTop });
+      if (events.length > 12) events.shift();
+    };
+    for (const type of ['contextmenu', 'scroll', 'resize']) window.addEventListener(type, record, true);
+  };
+  await page.addInitScript(recordSidebarEvents);
+  await page.evaluate(recordSidebarEvents);
   mark('runtime ready');
   if (unavailable) await page.locator('.app-error-banner').waitFor({ timeout: 60000 });
   else await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
@@ -72,8 +86,11 @@ const settle = locator => locator.evaluate(async element => {
     .map(animation => animation.finished.catch(() => {})));
 });
 async function openProjectMenu(page, group) {
+  const trigger = group.locator('.workspace-heading > .workspace-toggle');
+  // A click which first scrolls into view can open the menu before the scroll event dismisses it.
+  await trigger.evaluate(element => element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }));
   await settleLayout(page.locator('.workspace-tree'));
-  await group.locator('.workspace-heading').click({ button: 'right' });
+  await trigger.click({ button: 'right' });
 }
 async function drag(page, from, to, after = false, cancel = false) {
   const scrollArea = page.locator('.workspace-tree');
@@ -476,6 +493,7 @@ try {
   console.error(`Sidebar acceptance failed during ${phase}`);
   const page = await app?.firstWindow().catch(() => undefined);
   if (page) {
+    console.error('Sidebar context diagnostic', await page.evaluate(() => window.sidebarAcceptanceEvents).catch(() => undefined));
     await page.screenshot({ path: 'test-results/sidebar-order-failure.png' }).catch(() => {});
     console.error('Sidebar pointer diagnostic', dragDestination, await page.evaluate(point => {
       const tree = document.querySelector('.workspace-tree'), preview = document.querySelector('.session-drag-preview');

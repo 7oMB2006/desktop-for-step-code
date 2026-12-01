@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "authors": [{ "name": "Desktop for Step Code contributors" }],
+  "license": "MIT",
+  "categories": ["development"],
+  "keywords": ["GitHub", "Issue", "Pull Request", "Actions", "Release"],
+  "requirements": {
+    "external": [
+      {
+        "name": "支持 GitHub 集成的 DFSC 构建",
+        "description": "只有包含原生 GitHub 工作区和连接设置的构建可以使用此插件。仅安装市场资源不会为旧版添加宿主能力。",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code"
+      },
+      {
+        "name": "GitHub.com 账号与细粒度访问令牌",
+        "description": "在 DFSC 的 GitHub 账户设置中连接，仅授权要操作的仓库和所需权限。GitHub 组织可能需要批准。",
+        "url": "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens"
+      }
+    ]
+  },
+  "documentation": { "readme": "README.md" }
+}

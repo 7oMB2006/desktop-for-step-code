@@ -183,6 +183,15 @@ failure.
 
 ## Existing Components
 
+Use the trackless `ScrollThumb` from `Desktop/src/ConversationScrollThumb.tsx`
+as the default vertical scrollbar for Desktop-owned UI. Use its `compact`
+variant for short lists and popovers, as in the composer quote preview and the
+session label menu. Keep native wheel, touch and keyboard scrolling on the
+content, hide its native scrollbar when using the shared thumb, and leave room
+for the thumb and its focus indicator without covering content. The thumb
+appears only when content overflows. Keep native scrolling controls where a
+surface is owned by the OS or an embedded component.
+
 MiniChat is a native view of a normal conversation, not BTW or a second agent.
 Reuse the actual conversation/composer/queue/approval components and shared
 tokens; omit unrelated rails and the performance footer. The titlebar entry

@@ -9,7 +9,7 @@ const evidence = resolve(process.env.DESKTOP_PREVIEW_EVIDENCE ?? 'test-results/u
 await mkdir(evidence, { recursive: true });
 const profile = await mkdtemp(join(evidence, 'profile-'));
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
-await seedUsageCharts(profile);
+const fixtureHour = await seedUsageCharts(profile);
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.STEP_API_KEY;
@@ -42,7 +42,7 @@ try {
   }
   await openUsage();
   const card = page.getByRole('tooltip', { name: '图表数据', exact: true });
-  const hour = page.locator('.hour-bar[data-hour="18"]');
+  const hour = page.locator(`.hour-bar[data-hour="${fixtureHour}"]`);
   async function readPointer() {
     const point = await page.evaluate(() => globalThis.usagePreviewPointer);
     assert.ok(point && Number.isFinite(point.x) && Number.isFinite(point.y), 'A real pointer event must reach the chart');
@@ -72,12 +72,12 @@ try {
   const pointer = await hoverHour();
   await checkPosition(pointer);
   const readRow = label => card.locator('dl > div').filter({ has: page.getByText(label, { exact: true }) }).locator('dd').innerText();
-  const input = Number(await hour.getAttribute('data-input')), cached = Number(await hour.getAttribute('data-cached'));
+  const input = 620000, cached = 15000, written = 300;
   assert.equal(await readRow('未缓存输入'), input.toLocaleString('zh-CN'));
   assert.equal(await readRow('缓存读取'), cached.toLocaleString('zh-CN'));
-  const written = Number((await readRow('缓存写入')).replaceAll(',', ''));
+  assert.equal(await readRow('缓存写入'), written.toLocaleString('zh-CN'));
   assert.equal(await readRow('缓存命中率'), `${(cached / (input + cached + written) * 100).toFixed(1)}%`);
-  assert.equal(await readRow('Token 合计'), Number(await hour.getAttribute('data-tokens')).toLocaleString('zh-CN'));
+  assert.equal(await readRow('Token 合计'), (641300).toLocaleString('zh-CN'));
   assert.equal(await page.locator('.app-tooltip').count(), 0, 'Chart hover must not also open the text tooltip');
   const cardNode = await card.elementHandle();
   await page.mouse.move(pointer.x + 4, pointer.y + 8);
@@ -178,7 +178,7 @@ try {
   const date = await page.locator('.daily-analysis').getAttribute('data-date');
   const expectedDate = new Date(`${date}T12:00:00`).toLocaleDateString('en-US', { month: 'long', day: 'numeric' });
   assert.ok((await page.locator('.daily-date h2').innerText()).includes(expectedDate));
-  await page.locator('.hour-bar[data-hour="18"] .chart-hit-area').hover({ position: { x: 4, y: 20 } });
+  await hour.locator('.chart-hit-area').hover({ position: { x: 4, y: 20 } });
   await englishCard.waitFor();
   assert.equal(await englishCard.locator('dt').filter({ hasText: /^Uncached input$/ }).count(), 1);
   assert.equal(await englishCard.locator('dt').filter({ hasText: /^Cache hit rate$/ }).count(), 1);

@@ -18,6 +18,7 @@
 
 ## P1
 
+- [ ] 正文 tool 态页脚收回
 - [ ] 插件市场与 Runtime 异步
 - [ ] 本机占用情况
 - [ ] ComputerUse

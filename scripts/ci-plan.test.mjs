@@ -78,10 +78,13 @@ test('classification uses the entire PR diff, not only the latest explanatory co
     return readFileSync(output, 'utf8');
   };
   writeFileSync(join(directory, 'README.md'), 'Explanation only\n');
-  assert.equal(route(commit()), 'docs-only=true\n');
+  assert.equal(route(commit()), 'docs-only=true\ngithub-marketplace-https=false\n');
   writeFileSync(join(directory, 'Desktop', 'fixture.txt'), 'Changed code\n');
+  assert.equal(route(commit()), 'docs-only=false\ngithub-marketplace-https=false\n');
+  mkdirSync(join(directory, 'Desktop', 'electron'));
+  writeFileSync(join(directory, 'Desktop', 'electron', 'github-fixture.ts'), 'export {};\n');
   commit();
   writeFileSync(join(directory, 'README.md'), 'Later explanation\n');
-  assert.equal(route(commit()), 'docs-only=false\n');
-  assert.equal(route('not-a-sha', 'workflow_dispatch'), 'docs-only=false\n');
+  assert.equal(route(commit()), 'docs-only=false\ngithub-marketplace-https=true\n');
+  assert.equal(route('not-a-sha', 'workflow_dispatch'), 'docs-only=false\ngithub-marketplace-https=false\n');
 });

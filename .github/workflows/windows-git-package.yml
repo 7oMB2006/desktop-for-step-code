@@ -1,0 +1,168 @@
+name: Windows x64 Git candidate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-git-package.yml'
+      - '.github/actions/verify-github-marketplace-https/**'
+      - 'Desktop/electron/git-history.ts'
+      - 'Desktop/electron/git-workbench*.ts'
+      - 'Desktop/electron/github-*.ts'
+      - 'Desktop/electron/repository-diff.ts'
+      - 'Desktop/electron/repository-status.ts'
+      - 'Desktop/src/GitHistory.tsx'
+      - 'Desktop/src/GitWorkbenchPanel.tsx'
+      - 'Desktop/src/GitHub*.tsx'
+      - 'Desktop/src/git-history.ts'
+      - 'Desktop/src/git-workbench*.ts'
+      - 'Desktop/src/github-*.ts'
+      - 'Desktop/scripts/package-verification.mjs'
+      - 'Desktop/scripts/verify-git-workbench.mjs'
+      - 'Desktop/scripts/verify-github-workspace.mjs'
+      - 'scripts/ci-windows-git-package.mjs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-git-package-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    name: Package and smoke-test Windows x64 Git candidate
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DFSC_CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out the exact PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+
+      - name: Verify native Windows x64 and candidate source
+        id: candidate
+        run: |
+          $platform = node -p "process.platform + '/' + process.arch"
+          if ($LASTEXITCODE -ne 0 -or $platform -cne 'win32/x64') { throw 'Expected a native Windows x64 runner' }
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:DFSC_CANDIDATE_SHA) { throw 'Checkout does not match the PR head' }
+          $dirty = @(git status --porcelain=v1 --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count) { throw 'Expected a clean candidate checkout' }
+          $root = node -p "require('node:fs').realpathSync.native(process.cwd())"
+          if ($LASTEXITCODE -ne 0 -or -not $root) { throw 'Could not resolve the checkout' }
+          $parent = Split-Path -Parent $root
+          $output = Join-Path $parent "dfsc-windows-git-${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}"
+          "directory=$output" >> $env:GITHUB_OUTPUT
+          Write-Host "Windows x64 candidate: $head"
+
+      - name: Prepare the pinned Step Code source and native canvas
+        run: |
+          node scripts/ci-step-code.mjs fetch
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch pinned Step Code revision' }
+          node scripts/ci-step-code.mjs patch
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to apply the pinned Step Code integration changes' }
+          node scripts/ci-canvas-prebuild.mjs "$env:RUNNER_TEMP/dfsc-canvas-prebuilds"
+          if ($LASTEXITCODE -ne 0) { throw 'Canvas prebuild preparation failed' }
+
+      - name: Install and build Step Code
+        working-directory: Step-Code
+        env:
+          npm_config_canvas_local_prebuilds: ${{ runner.temp }}/dfsc-canvas-prebuilds
+        run: |
+          corepack pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Step Code install failed' }
+          corepack pnpm build:offline
+          if ($LASTEXITCODE -ne 0) { throw 'Step Code build failed' }
+
+      - name: Install Desktop and stage the native runtime
+        working-directory: Desktop
+        env:
+          electron_config_cache: ${{ runner.temp }}/dfsc-electron-cache
+        run: |
+          corepack pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop install failed' }
+          node ../scripts/ci-electron-prebuild.mjs "$env:electron_config_cache"
+          if ($LASTEXITCODE -ne 0) { throw 'Electron prebuild preparation failed' }
+          node node_modules/electron/install.js
+          if ($LASTEXITCODE -ne 0) { throw 'Electron install failed' }
+          corepack pnpm stage:runtime
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime staging failed' }
+
+      - name: Build and verify the unpublished NSIS candidate
+        working-directory: Desktop
+        env:
+          DFSC_CANDIDATE_DIRECTORY: ${{ steps.candidate.outputs.directory }}
+        run: |
+          corepack pnpm build
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
+          node scripts/package-verification.mjs "$env:DFSC_CANDIDATE_DIRECTORY"
+          if ($LASTEXITCODE -ne 0) { throw 'Package build or integrity verification failed' }
+
+      - name: Run packaged Git and GitHub smoke checks
+        working-directory: Desktop
+        timeout-minutes: 12
+        env:
+          DFSC_CANDIDATE_DIRECTORY: ${{ steps.candidate.outputs.directory }}
+        run: |
+          node ../scripts/ci-windows-git-package.mjs smoke "$env:DFSC_CANDIDATE_DIRECTORY" "$env:DFSC_CANDIDATE_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaged acceptance failed' }
+
+      - name: Install and remove the GitHub plugin over anonymous HTTPS
+        uses: ./.github/actions/verify-github-marketplace-https
+        with:
+          app-sha: ${{ github.event.pull_request.head.sha }}
+          executable: ${{ steps.candidate.outputs.directory }}/package/win-unpacked/Desktop for Step Code.exe
+          output: ${{ steps.candidate.outputs.directory }}/marketplace-https
+
+      - name: Seal the packaged candidate and HTTPS evidence
+        working-directory: Desktop
+        env:
+          DFSC_CANDIDATE_DIRECTORY: ${{ steps.candidate.outputs.directory }}
+        run: |
+          node ../scripts/ci-windows-git-package.mjs seal "$env:DFSC_CANDIDATE_DIRECTORY" "$env:DFSC_CANDIDATE_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not bind the marketplace verification to this Windows candidate' }
+
+      - name: Upload verified PR candidate and receipts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-git-preview-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.candidate.outputs.directory }}/package/Desktop.for.Step.Code.Setup.*.exe
+            ${{ steps.candidate.outputs.directory }}/SHA256SUMS.txt
+            ${{ steps.candidate.outputs.directory }}/source-receipt.json
+            ${{ steps.candidate.outputs.directory }}/package-integrity.json
+            ${{ steps.candidate.outputs.directory }}/windows-git-package-smoke.json
+            ${{ steps.candidate.outputs.directory }}/windows-git-package-receipt.json
+            ${{ steps.candidate.outputs.directory }}/git-workbench.json
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/verified-marketplace.json
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/result.json
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/plugin-installed.png
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/github-settings.png
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload packaged fixture failure screenshots
+        if: failure() && steps.candidate.outputs.directory != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-git-fixture-failure-${{ github.run_attempt }}
+          path: |
+            Desktop/test-results/git-workbench-failure.png
+            Desktop/test-results/github-workspace-failure.png
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/failure.png
+          if-no-files-found: ignore
+          retention-days: 7

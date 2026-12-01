@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs-only: ${{ steps.classify.outputs.docs-only }}
+      github-marketplace-https: ${{ steps.classify.outputs.github-marketplace-https }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -146,13 +147,19 @@ jobs:
           if-no-files-found: ignore
 
   interface:
-    needs: prepare
+    needs: [changes, prepare]
     uses: ./.github/workflows/macos-acceptance.yml
     with:
       group: interface
       commit: ${{ needs.prepare.outputs.commit }}
       sha256: ${{ needs.prepare.outputs.sha256 }}
       artifact-id: ${{ needs.prepare.outputs.artifact-id }}
+      github-marketplace-https: >-
+        ${{ github.event_name == 'pull_request'
+            && github.repository == '7oMB2006/desktop-for-step-code'
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && github.event.pull_request.base.ref == 'main'
+            && needs.changes.outputs.github-marketplace-https == 'true' }}
 
   sessions:
     needs: prepare

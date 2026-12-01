@@ -60,8 +60,12 @@ test('Mac CI runs the same serial inventory against source and package and stage
   assert.match(workflow, /^  group: macos-preview-\$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}$/m);
   assert.match(workflow, /^  cancel-in-progress: true$/m);
   for (const group of Object.keys(macosAcceptanceGroups)) {
-    assert.match(workflow, new RegExp(`  ${group}:\\n    needs: prepare\\n    uses: ./\\.github/workflows/macos-acceptance.yml\\n    with:\\n      group: ${group}`));
+    const needed = group === 'interface' ? '\\[changes, prepare\\]' : 'prepare';
+    assert.match(workflow, new RegExp(`  ${group}:\\n    needs: ${needed}\\n    uses: ./\\.github/workflows/macos-acceptance.yml\\n    with:\\n      group: ${group}`));
   }
+  assert.match(workflow, /needs\.changes\.outputs\.github-marketplace-https == 'true'/);
+  assert.match(acceptance, /if: inputs\.group == 'interface' && inputs\.github-marketplace-https/);
+  assert.ok(acceptance.indexOf('Verify and extract this run\'s candidate') < acceptance.indexOf('Packaged official HTTPS GitHub marketplace acceptance'));
   assert.doesNotMatch(workflow, /continue-on-error|strategy:|fail-fast:/);
   assert.doesNotMatch(acceptance, /continue-on-error|strategy:|fail-fast:/);
   assert.match(workflow, /needs: \[changes, documentation, prepare, interface, sessions, runtime\]/);

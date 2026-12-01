@@ -15,6 +15,9 @@ on:
       artifact-id:
         required: true
         type: string
+      github-marketplace-https:
+        type: boolean
+        default: false
     outputs:
       group:
         description: Validated acceptance group
@@ -81,6 +84,14 @@ jobs:
           DESKTOP_VERIFY_EXE: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/MacOS/Desktop for Step Code
           DESKTOP_MACOS_RESOURCES: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/Resources
         run: node ../scripts/ci-macos.mjs
+      - name: Packaged official HTTPS GitHub marketplace acceptance
+        id: github-marketplace
+        if: inputs.group == 'interface' && inputs.github-marketplace-https
+        uses: ./.github/actions/verify-github-marketplace-https
+        with:
+          app-sha: ${{ inputs.commit }}
+          executable: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/MacOS/Desktop for Step Code
+          output: ${{ github.workspace }}/Desktop/test-results/dfsc-github-https
       - name: Packaged native terminal acceptance
         id: terminal
         if: inputs.group == 'runtime'
@@ -102,11 +113,33 @@ jobs:
           path: Desktop/test-results/ci-macos-receipt-${{ inputs.group }}.json
           retention-days: 7
           if-no-files-found: error
+      - name: Upload official marketplace acceptance evidence
+        if: always() && steps.github-marketplace.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-github-marketplace-https-${{ github.run_attempt }}
+          path: |
+            Desktop/test-results/dfsc-github-https/verified-marketplace.json
+            Desktop/test-results/dfsc-github-https/market-install-*/result.json
+            Desktop/test-results/dfsc-github-https/market-install-*/plugin-installed.png
+            Desktop/test-results/dfsc-github-https/market-install-*/github-settings.png
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload official marketplace failure screenshot
+        if: failure() && steps.github-marketplace.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-github-marketplace-https-failure-${{ github.run_attempt }}
+          path: Desktop/test-results/dfsc-github-https/market-install-*/failure.png
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Upload fixture diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: macos-fixture-diagnostics-${{ inputs.group }}-${{ github.run_attempt }}
-          path: Desktop/test-results/
+          path: |
+            Desktop/test-results/
+            !Desktop/test-results/dfsc-github-https/**
           retention-days: 7
           if-no-files-found: ignore

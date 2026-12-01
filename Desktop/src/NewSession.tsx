@@ -159,8 +159,8 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         aria-describedby={taskWorkspace.isolated ? worktreeHint : undefined}
         onChange={event => taskWorkspace.onChange(event.currentTarget.checked)}/>
         {zh ? '独立工作区' : 'Isolated worktree'}</label>
-      {taskWorkspace.isolated && <p id={worktreeHint}>{zh ? '从项目当前提交新建分支。文件单独存放，沿用现有工具权限。'
-        : 'Starts a branch at the project’s current commit. Files are separate and the usual tool permissions apply.'}</p>}
+      {taskWorkspace.isolated && <p id={worktreeHint}>{zh ? '分支从项目当前提交开始。工具仍可访问现有权限允许的路径。'
+        : 'Starts a branch at the project’s current commit. Tools can still access paths allowed by their current permissions.'}</p>}
     </div>}
     <button type="button" className="new-session-settings" disabled={disabled} onClick={onSettings}><Settings size={14}/>{zh ? '账户设置' : 'Account settings'}</button>
   </section>;

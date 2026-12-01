@@ -1,0 +1,423 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { _electron as electron } from 'playwright';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
+import { submitColdSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { mkdtemp } from './test-profile.mjs';
+
+const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-task-workspace-')));
+const project = join(profile, 'Task fixture project');
+const untrusted = join(profile, 'Untrusted fixture project');
+const runtime = join(profile, 'step-runtime');
+const taskRoot = join(profile, 'task-worktrees');
+const failWorker = join(profile, 'fail-next-task-worker');
+const workerLaunches = join(profile, 'task-worker-launches.jsonl');
+const shared = 'shared.txt';
+const originalShared = 'original dirty worktree\n';
+const originalFiles = [shared, 'staged.txt', 'untracked.txt'];
+const content = async (cwd, path) => readFile(join(cwd, path), 'utf8');
+const privateKeyring = process.platform === 'linux' ? process.env.DFSC_TASK_FIXTURE_DBUS : undefined;
+const desktopKeys = /^(?:PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|TMP|TEMP|TMPDIR|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|LANG|LC_ALL)$/iu;
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => desktopKeys.test(key)));
+Object.assign(env, { HOME: profile, USERPROFILE: profile, XDG_CACHE_HOME: join(profile, 'cache'),
+  DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' });
+if (privateKeyring) Object.assign(env, { DBUS_SESSION_BUS_ADDRESS: privateKeyring, XDG_CURRENT_DESKTOP: 'GNOME' });
+const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
+  GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0' };
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args],
+  { cwd, env: gitEnv, encoding: 'utf8', windowsHide: true, timeout: 10000 }).trimEnd();
+
+await mkdir(join(runtime, 'agent'), { recursive: true });
+await writeFile(gitEnv.GIT_CONFIG_GLOBAL, '');
+for (const directory of [project, untrusted]) {
+  await mkdir(directory);
+  git(directory, 'init', '--initial-branch=main', '--template=');
+  await writeFile(join(directory, shared), 'checked-in base\n');
+  await writeFile(join(directory, 'staged.txt'), 'checked-in index base\n');
+  git(directory, 'add', '--', shared, 'staged.txt');
+  git(directory, '-c', 'user.name=Task Fixture', '-c', 'user.email=task-fixture@example.invalid', 'commit', '-m', 'Fixture baseline');
+}
+await writeFile(join(project, shared), originalShared);
+await writeFile(join(project, 'staged.txt'), 'original staged change\n');
+git(project, 'add', '--', 'staged.txt');
+await writeFile(join(project, 'untracked.txt'), 'original untracked change\n');
+const sourceState = async () => ({
+  branch: git(project, 'branch', '--show-current'),
+  head: git(project, 'rev-parse', 'HEAD'),
+  index: git(project, 'ls-files', '--stage', '-z'),
+  status: git(project, 'status', '--porcelain=v1', '-z'),
+  files: await Promise.all(originalFiles.map(path => content(project, path))),
+});
+const before = await sourceState();
+const sourceTrees = git(project, 'worktree', 'list', '--porcelain');
+const sourceRefs = git(project, 'for-each-ref', '--format=%(refname) %(objectname)');
+const untrustedTrees = git(untrusted, 'worktree', 'list', '--porcelain');
+const untrustedRefs = git(untrusted, 'for-each-ref', '--format=%(refname) %(objectname)');
+const trustFile = join(runtime, 'agent', 'trust.json');
+await writeFile(trustFile, JSON.stringify({ [project]: true }));
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+  language: 'zh', theme: 'dark', workspace: project, workspaces: [project, untrusted], autoGenerateSessionTitles: false,
+}));
+const workerPreload = join(profile, 'task-worker-fixture.cjs');
+await writeFile(workerPreload, `
+  const { appendFileSync, existsSync } = require('node:fs');
+  const { dirname } = require('node:path');
+  appendFileSync(${JSON.stringify(workerLaunches)}, JSON.stringify(process.cwd()) + '\\n');
+  if (dirname(process.cwd()) === ${JSON.stringify(taskRoot)} && existsSync(${JSON.stringify(failWorker)})) process.exit(64);
+`);
+const entry = join(profile, 'task-electron-fixture.cjs');
+await writeFile(entry, `
+  const electron = require('electron');
+  if (process.env.DESKTOP_TEST_USER_DATA !== ${JSON.stringify(profile)}) throw new Error('Expected the disposable fixture profile');
+  // Playwright selects its basic backend unless this disposable fixture supplies its own D-Bus keyring.
+  if (process.platform === 'linux') {
+    if (${Boolean(privateKeyring)}) electron.app.commandLine.appendSwitch('password-store', 'gnome-libsecret');
+    else electron.safeStorage.setUsePlainTextEncryption(true);
+  }
+  (${installRuntimeFixturePreload.toString()})(electron, { preload: ${JSON.stringify(workerPreload)}, admin: false });
+  require(${JSON.stringify(resolve('dist/main.cjs'))});
+`);
+
+const lanes = ['alpha', 'bravo'].map(label => ({ label, prompt: `TASK-WORKTREE-${label}`, bytes: `${label} worktree changed\n` }));
+const fixtureErrors = [];
+const rendererErrors = [];
+let modelRequests = 0;
+const responseChunk = (lane, delta, finish_reason = null) => `data: ${JSON.stringify({
+  id: lane.prompt, object: 'chat.completion.chunk', model: 'fixture', created: 1,
+  choices: [{ index: 0, delta, finish_reason }],
+})}\n\n`;
+const finish = (lane, response, reason = 'stop') => response.end(responseChunk(lane, {}, reason) + 'data: [DONE]\n\n');
+const server = createServer(async (request, response) => {
+  try {
+    if (request.url?.endsWith('/models')) {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'fixture' }] }));
+      return;
+    }
+    modelRequests++;
+    const parts = [];
+    let size = 0;
+    for await (const part of request) {
+      size += part.length;
+      if (size > 8 * 1024 * 1024) throw new Error('Oversized fixture request');
+      parts.push(part);
+    }
+    const payload = JSON.parse(Buffer.concat(parts));
+    const index = payload.messages.findLastIndex(message => message.role === 'user'
+      && lanes.some(lane => JSON.stringify(message.content).includes(lane.prompt)));
+    assert.notEqual(index, -1, 'only the two normal composer prompts can call the model');
+    const lane = lanes.find(item => JSON.stringify(payload.messages[index].content).includes(item.prompt));
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const toolResult = payload.messages.slice(index + 1).findLast(message => message.role === 'tool');
+    if (toolResult) {
+      assert.equal(lane.followup, undefined, 'each accepted prompt has one tool result');
+      lane.followup = response;
+      response.on('close', () => { lane.followupClosed = true; });
+      response.write(responseChunk(lane, { role: 'assistant', content: `${lane.label} edit applied. ` }));
+      return;
+    }
+    assert.equal(lane.opening, undefined, 'the first prompt must not be replayed');
+    assert.ok(payload.tools?.some(tool => tool.function.name === 'write_file'), 'the native runtime must expose write_file');
+    lane.opening = response;
+    response.write(responseChunk(lane, { role: 'assistant', content: `Starting task ${lane.label}. ` }));
+  } catch (error) {
+    fixtureErrors.push(error.message);
+    if (!response.headersSent) response.writeHead(500);
+    response.end();
+  }
+});
+
+const wait = async (condition, label) => {
+  const deadline = Date.now() + 30000;
+  do {
+    assert.deepEqual(fixtureErrors, []);
+    if (await condition()) return;
+    await delay(50);
+  } while (Date.now() < deadline);
+  assert.fail(`Timed out waiting for ${label}`);
+};
+const state = (page, predicate, label) => waitForSessionFixtureSnapshot(page, predicate, label);
+const checkbox = page => page.getByRole('checkbox', { name: '独立工作区', exact: true });
+const sessionRow = (page, id) => page.locator(`.session-row[data-reorder-id=${JSON.stringify(id)}]`);
+let app;
+let appProcess;
+let credentialBackend;
+let acceptanceFailed = false;
+let phase = 'starting local provider';
+try {
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  await writeFile(join(runtime, 'config.toml'), [
+    'defaultProvider = "fixture"', 'defaultModel = "fixture"', 'permissionPreset = "approve-for-me"',
+    '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false', '',
+  ].join('\n'));
+  await writeFile(join(runtime, 'models.json'), JSON.stringify({ providers: { fixture: {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'local-task-fixture',
+    models: [{ id: 'fixture', name: 'Task worktree fixture', contextWindow: 32768, maxTokens: 2048 }],
+  } } }));
+
+  const launch = async () => {
+    app = await electron.launch({ args: [entry], env, timeout: 60000 });
+    appProcess = app.process();
+    assert.equal(await realpath(await app.evaluate(({ app }) => app.getPath('userData'))), profile);
+    const page = await app.firstWindow();
+    if (process.platform === 'linux') {
+      credentialBackend = await app.evaluate(({ safeStorage }) => safeStorage.getSelectedStorageBackend());
+      if (privateKeyring) assert.equal(credentialBackend, 'gnome_libsecret');
+    }
+    page.on('pageerror', error => rendererErrors.push(error.message));
+    await app.evaluate(({ app, BrowserWindow, shell }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setSize(1280, 900);
+      window.showInactive();
+      app.taskFixtureReveals = [];
+      // Observe the final OS hand-off after the real preload and host validation.
+      shell.openPath = async path => { app.taskFixtureReveals.push(path); return ''; };
+    });
+    await waitForNewSessionButton(page);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    return page;
+  };
+  let page = await launch();
+  const pickProject = async name => {
+    await page.locator('.new-session-project-trigger').click();
+    const picker = page.getByRole('dialog', { name: '选择项目', exact: true });
+    await picker.getByRole('button', { name, exact: true }).click();
+  };
+
+  phase = 'rejecting a registered untrusted project';
+  await pickProject('Untrusted fixture project');
+  await state(page, value => value.draftId && value.preferences.workspace === untrusted, 'untrusted project draft');
+  await checkbox(page).click();
+  await page.getByRole('alert').filter({ hasText: /信任|trust/i }).waitFor();
+  assert.equal(await checkbox(page).isChecked(), false);
+  const rejected = await page.evaluate(() => window.desktop.snapshot());
+  assert.equal(rejected.runtimeId, undefined);
+  assert.equal(rejected.taskWorkspace, undefined);
+  assert.deepEqual(rejected.sessions, []);
+  assert.equal(git(untrusted, 'worktree', 'list', '--porcelain'), untrustedTrees);
+  assert.equal(git(untrusted, 'for-each-ref', '--format=%(refname) %(objectname)'), untrustedRefs);
+  await pickProject('Task fixture project');
+
+  phase = 'rejecting trust revoked after draft selection';
+  await state(page, value => value.draftId && value.preferences.workspace === project, 'trusted project draft');
+  await checkbox(page).click();
+  const readyToRevoke = await state(page, value => value.draftTaskWorkspace === true, 'isolated worktree choice before revocation');
+  await writeFile(trustFile, '{}');
+  const composer = page.getByRole('textbox', { name: '消息', exact: true });
+  await composer.fill('TASK-WORKTREE-REVOKED');
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: /信任|trust/i }).waitFor();
+  const revoked = await page.evaluate(() => window.desktop.snapshot());
+  assert.equal(revoked.draftId, readyToRevoke.draftId);
+  assert.equal(revoked.runtimeId, undefined);
+  assert.equal(revoked.taskWorkspace, undefined);
+  assert.deepEqual(revoked.sessions, []);
+  assert.equal(await composer.evaluate(element => element.value), 'TASK-WORKTREE-REVOKED');
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), sourceTrees);
+  assert.equal(git(project, 'for-each-ref', '--format=%(refname) %(objectname)'), sourceRefs);
+  await writeFile(trustFile, JSON.stringify({ [project]: true }));
+  await checkbox(page).click();
+  await state(page, value => value.draftTaskWorkspace === false, 'resetting worktree choice for a normal launch');
+  await composer.fill('');
+
+  phase = 'opening two isolated tasks from the project composer';
+  let retainedWorktree;
+  for (const [index, lane] of lanes.entries()) {
+    if (index) await page.getByRole('button', { name: '新建会话', exact: true }).click();
+    const draft = await state(page, value => value.draftId && value.preferences.workspace === project, 'normal project draft');
+    assert.equal(draft.permissionPreset, 'approve-for-me');
+    assert.equal(draft.draftTaskWorkspace, false, 'each new task defaults to its shared project');
+    assert.equal(await checkbox(page).isChecked(), false);
+    const treesBeforeChoice = git(project, 'worktree', 'list', '--porcelain');
+    await checkbox(page).click();
+    const chosen = await state(page, value => value.draftTaskWorkspace === true, 'selected isolated worktree');
+    assert.equal(await checkbox(page).isChecked(), true);
+    assert.equal(chosen.runtimeId, undefined, 'the worktree choice alone launches no runtime');
+    assert.equal(git(project, 'worktree', 'list', '--porcelain'), treesBeforeChoice);
+    await composer.fill(lane.prompt);
+    const send = () => page.getByRole('button', { name: '发送', exact: true }).click();
+    if (!index) {
+      phase = 'failing just after the first worktree is created';
+      await writeFile(failWorker, '');
+      await send();
+      const retainedNotice = page.getByRole('alert').filter({ hasText: '工作区已保留，可在当前草稿重试' });
+      await retainedNotice.waitFor();
+      const failed = await page.evaluate(() => window.desktop.snapshot());
+      assert.equal(failed.draftId, chosen.draftId);
+      assert.equal(failed.runtimeId, undefined);
+      assert.equal(failed.taskWorkspace, undefined);
+      assert.deepEqual(failed.sessions, []);
+      assert.equal(lane.opening, undefined, 'the failed runtime did not call the model');
+      assert.equal(await composer.evaluate(element => element.value), lane.prompt);
+      const trees = git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u)
+        .filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+      assert.equal(trees.length, 2, 'the failure retains the original and exactly one new worktree');
+      retainedWorktree = await realpath(trees.find(path => path !== project));
+      const retained = relative(taskRoot, retainedWorktree);
+      assert.ok(retained && retained !== '..' && !isAbsolute(retained) && !retained.includes(sep));
+      assert.ok((await retainedNotice.textContent()).includes(retainedWorktree), 'the error shows the retained task directory');
+      assert.equal(await content(retainedWorktree, shared), 'checked-in base\n');
+      assert.deepEqual(await sourceState(), before);
+      await unlink(failWorker);
+      phase = 'retrying the first task in its retained worktree';
+    }
+    await submitColdSessionFixture(page, send);
+    await wait(() => Boolean(lane.opening), `${lane.label} provider stream`);
+    const running = await state(page, value => value.taskWorkspace && value.state?.sessionId && value.state.isStreaming, 'task runtime and binding');
+    assert.equal(running.permissionPreset, 'approve-for-me');
+    lane.sessionId = running.state.sessionId;
+    lane.runtimeId = running.runtimeId;
+    lane.workspace = running.taskWorkspace;
+    const { path, branch, project: parent } = lane.workspace;
+    const inside = relative(profile, await realpath(path));
+    assert.ok(inside && !isAbsolute(inside) && inside !== '..' && !inside.startsWith(`..${sep}`),
+      'the fixture worktree stays under the disposable profile');
+    assert.equal(parent, project);
+    assert.notEqual(path, project);
+    if (!index) assert.equal(path, retainedWorktree, 'retry uses the preserved worktree and creates no duplicate');
+    assert.equal(running.preferences.workspace, path);
+    assert.equal(git(path, 'branch', '--show-current'), branch);
+    assert.notEqual(branch, before.branch);
+    assert.equal(git(path, 'rev-parse', 'HEAD'), before.head);
+    assert.equal(await realpath(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')),
+      await realpath(git(project, 'rev-parse', '--path-format=absolute', '--git-common-dir')));
+    assert.equal(await content(path, shared), 'checked-in base\n');
+    assert.equal(await content(path, 'staged.txt'), 'checked-in index base\n');
+  }
+  for (const field of ['sessionId', 'runtimeId']) assert.notEqual(lanes[0][field], lanes[1][field]);
+  for (const field of ['path', 'branch']) assert.notEqual(lanes[0].workspace[field], lanes[1].workspace[field]);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u).filter(line => line.startsWith('worktree ')).length, 3);
+  await state(page, value => lanes.every(lane => value.runtimes?.some(item =>
+    item.runtimeId === lane.runtimeId && item.status === 'running')), 'both native tasks running at once');
+
+  phase = 'relative native writes in the two worktrees';
+  for (const lane of lanes) {
+    lane.opening.write(responseChunk(lane, { tool_calls: [{ index: 0, id: `${lane.label}-write`, type: 'function',
+      function: { name: 'write_file', arguments: JSON.stringify({ path: shared, content: lane.bytes }) },
+    }] }));
+    finish(lane, lane.opening, 'tool_calls');
+  }
+  await wait(() => lanes.every(lane => Boolean(lane.followup)), 'two independent native tool results');
+  for (const lane of lanes) assert.equal(await content(lane.workspace.path, shared), lane.bytes);
+  assert.deepEqual(await sourceState(), before, 'concurrent tool writes must preserve source branch, index and every local change');
+
+  phase = 'stopping one active task without deleting its worktree';
+  const [alpha, bravo] = lanes;
+  await page.getByRole('button', { name: '停止此轮', exact: true }).click();
+  await state(page, value => value.runtimes?.some(item => item.runtimeId === bravo.runtimeId && item.status === 'interrupted')
+    && value.runtimes?.some(item => item.runtimeId === alpha.runtimeId && item.status === 'running'), 'only Bravo stopped');
+  await wait(() => bravo.followupClosed, 'only Bravo provider response disconnected');
+  assert.equal(alpha.followupClosed, undefined);
+  assert.equal(await content(bravo.workspace.path, shared), bravo.bytes);
+  finish(alpha, alpha.followup);
+  await wait(() => alpha.followupClosed, 'Alpha provider response completed');
+
+  phase = 'restarting and reviewing changes from the restored task';
+  await closeDesktopFixtureAndWait(app);
+  app = undefined;
+  assert.deepEqual(await sourceState(), before);
+  for (const lane of lanes) {
+    assert.equal(await content(lane.workspace.path, shared), lane.bytes);
+    assert.equal(git(lane.workspace.path, 'branch', '--show-current'), lane.workspace.branch);
+  }
+  let replacedWorktreeRejected;
+  if (process.platform === 'linux') {
+    phase = 'refusing a replaced worktree on cold sidebar reopen';
+    const path = alpha.workspace.path;
+    const saved = join(profile, 'alpha-worktree-before-replacement');
+    const launchesBefore = await readFile(workerLaunches, 'utf8');
+    const launchedDirectories = launchesBefore.trimEnd().split('\n').map(line => JSON.parse(line));
+    assert.ok(lanes.every(lane => launchedDirectories.includes(lane.workspace.path)), 'recording observes the actual task workers');
+    const requestsBefore = modelRequests;
+    await rename(path, saved);
+    try {
+      await symlink(untrusted, path, 'dir');
+      try {
+        assert.equal(await realpath(path), untrusted);
+        page = await launch();
+        await sessionRow(page, alpha.sessionId).locator('button').first().click();
+        await page.getByText('运行时未连接 · 模型未就绪', { exact: true }).waitFor();
+        const rejected = await page.evaluate(() => window.desktop.snapshot());
+        assert.equal(rejected.runtimeId, undefined);
+        assert.equal(rejected.taskWorkspace, undefined);
+        assert.equal(rejected.runtimes.length, 0);
+        assert.notEqual(rejected.preferences.workspace, untrusted);
+        assert.equal(rejected.sessions.find(session => session.id === alpha.sessionId).cwd, path);
+        assert.equal(await readFile(workerLaunches, 'utf8'), launchesBefore, 'reopen must refuse before spawning a worker');
+        assert.equal(modelRequests, requestsBefore, 'reopen must not call the model');
+        assert.equal(await page.locator('.task-worktree').count(), 0);
+        assert.equal(await content(untrusted, shared), 'checked-in base\n');
+        replacedWorktreeRejected = true;
+      } finally { await unlink(path); }
+    } finally { await rename(saved, path); }
+  } else page = await launch();
+
+  phase = 'reopening the verified task directories and their diffs';
+  await state(page, value => lanes.every(lane => value.sessions.some(session =>
+    session.id === lane.sessionId && session.cwd === lane.workspace.path && session.workspacePath === project)),
+  'both restored tasks grouped under the original project');
+  await mkdir('test-results', { recursive: true });
+  let screenshotCaptured = false;
+  for (const lane of lanes) {
+    await sessionRow(page, lane.sessionId).locator('button').first().click();
+    const restored = await state(page, value => value.state?.sessionId === lane.sessionId && value.taskWorkspace, 'restored task workspace');
+    assert.deepEqual(restored.taskWorkspace, lane.workspace);
+    assert.equal(restored.preferences.workspace, lane.workspace.path);
+    const details = page.locator('.task-worktree');
+    await details.getByText('任务工作区', { exact: true }).click();
+    await details.getByText(lane.workspace.path, { exact: true }).waitFor();
+    await details.getByText(lane.workspace.branch, { exact: true }).waitFor();
+    await details.getByRole('button', { name: '打开工作区目录', exact: true }).click();
+    await wait(async () => (await app.evaluate(({ app }) => app.taskFixtureReveals)).at(-1) === lane.workspace.path, 'actual directory handed to Electron shell');
+    await details.getByRole('button', { name: '查看变更', exact: true }).click();
+    const review = page.getByRole('complementary', { name: '变更', exact: true });
+    const file = review.getByRole('button', { name: `预览变更 ${shared}`, exact: true });
+    await review.getByText(lane.workspace.branch, { exact: true }).waitFor();
+    await file.click();
+    await review.getByText(lane.bytes.trim(), { exact: false }).waitFor();
+    assert.equal(await review.getByText(originalShared.trim(), { exact: false }).count(), 0);
+    assert.equal(await review.getByText(lanes.find(peer => peer !== lane).bytes.trim(), { exact: false }).count(), 0);
+    assert.equal(await review.getByRole('button', { name: '预览变更 staged.txt', exact: true }).count(), 0);
+    if (lane === bravo) {
+      try {
+        await page.screenshot({ path: 'test-results/task-workspaces-review.png', animations: 'disabled', timeout: 5000 });
+        screenshotCaptured = true;
+      } catch (error) { console.warn(`Supplemental task screenshot unavailable (${error.name}).`); }
+    }
+    await review.getByRole('button', { name: '关闭变更', exact: true }).click();
+  }
+  assert.deepEqual(await sourceState(), before);
+  assert.deepEqual(rendererErrors, []);
+  assert.deepEqual(fixtureErrors, []);
+  const runtimeManifest = JSON.parse(await readFile('runtime/manifest.json', 'utf8'));
+  await writeFile('test-results/task-workspaces.json', JSON.stringify({
+    electron: true, platform: process.platform, arch: process.arch, model: 'loopback fixture', credentialBackend,
+    runtimeCommit: runtimeManifest.commit, concurrentlyRunning: true, sourcePreserved: true,
+    failedStartupRetryReusedWorktree: true, retainedWorktreeErrorShowsPath: true,
+    untrustedRejected: true, revokedTrustRejected: true, restoredTaskWorktrees: true, actualFolderReveal: true, taskDiffsVerified: true,
+    replacedWorktreeRejected, screenshotCaptured,
+    tasks: lanes.map(lane => ({ label: lane.label, id: lane.sessionId, ...lane.workspace })),
+  }, null, 2) + '\n');
+  console.log('Task worktree acceptance passed: untrusted project rejected, two concurrent native edits, source unchanged, stop/restart retention and task changes.');
+  if (replacedWorktreeRejected) console.log('Cold sidebar reopen rejected the replaced worktree before spawning a worker or calling the model.');
+} catch (error) {
+  acceptanceFailed = true;
+  console.error(`Task worktree acceptance failed during ${phase}.`, { fixtureErrors, rendererErrors }, error);
+  throw error;
+} finally {
+  try {
+    if (app && appProcess?.exitCode === null && appProcess.signalCode === null) await closeDesktopFixtureAndWait(app);
+  } catch (error) {
+    if (!acceptanceFailed) throw error;
+    console.error('The failed Electron fixture could not be closed.', error);
+  }
+  finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}

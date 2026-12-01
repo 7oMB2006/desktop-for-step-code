@@ -16,7 +16,7 @@ export function TaskWorkspaceDetails({ workspace, language, disabled, onOpenFold
     <div className="task-worktree-content">
       <dl>
         <dt>{zh ? '目录' : 'Folder'}</dt><dd dir="ltr">{workspace.path}</dd>
-        <dt>{zh ? '分支' : 'Branch'}</dt><dd dir="ltr">{workspace.branch}</dd>
+        <dt>{zh ? '任务分支' : 'Assigned branch'}</dt><dd dir="ltr">{workspace.branch}</dd>
       </dl>
       <div className="task-worktree-actions">
         <button type="button" disabled={disabled} onClick={onOpenFolder}><FolderOpen size={14}/>{zh ? '打开工作区目录' : 'Open worktree folder'}</button>

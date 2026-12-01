@@ -130,6 +130,90 @@ test('rejects ineligible source paths without mutating a project', async t => {
   assert.equal(await new TaskWorkspaces(profile).find('unbound-task'), undefined);
 });
 
+test('profile aliases recognize both managed paths and cannot retarget the service', async t => {
+  const { git, profile, project, root } = await fixture(t);
+  const alias = join(root, 'profile alias');
+  const other = join(root, 'different profile');
+  const canonicalRoot = join(profile, 'task-worktrees');
+  const aliasRoot = join(alias, 'task-worktrees');
+  await mkdir(other);
+  await symlink(profile, alias, 'junction');
+
+  const service = new TaskWorkspaces(alias);
+  assert.equal(service.ownsPath(canonicalRoot), true);
+  assert.equal(service.ownsPath(aliasRoot), true);
+  assert.equal(service.ownsPath(join(profile, 'task-worktrees-other')), false);
+  assert.equal(service.ownsPath(join(aliasRoot, '..', 'outside')), false);
+  const task = await service.create(project);
+  assert.equal(service.ownsPath(task.path), true);
+  assert.equal(service.ownsPath(join(aliasRoot, task.branch.slice('dfsc-task-'.length))), true);
+  assert.equal(await realpath(task.path), task.path);
+  assert.equal(git(task.path, 'symbolic-ref', '--short', 'HEAD'), task.branch);
+  await service.bind('alias-task', task, task.path);
+
+  await rename(alias, join(root, 'retained alias'));
+  await symlink(other, alias, 'junction');
+  assert.equal(service.ownsPath(task.path), true);
+  assert.equal(service.ownsPath(join(other, 'task-worktrees')), false);
+  await assert.rejects(service.find('alias-task'), /profile location changed/);
+  await assert.rejects(service.create(project), /profile location changed/);
+  assert.deepEqual(await new TaskWorkspaces(profile).find('alias-task'), task);
+  await assert.rejects(readFile(join(other, 'task-worktrees')), { code: 'ENOENT' });
+});
+
+test('task checkout and Changes ignore configured external attributes and excludes', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const attributes = join(root, 'outside attributes');
+  const excludes = join(root, 'outside excludes');
+  await writeFile(attributes, 'shared.txt eol=crlf\n');
+  await writeFile(excludes, 'hidden-by-external.txt\n');
+  git(project, 'config', 'core.attributesFile', attributes);
+  git(project, 'config', 'core.excludesFile', excludes);
+  assert.equal(git(project, 'check-attr', 'eol', '--', 'shared.txt'), 'shared.txt: eol: crlf');
+  const task = await service.create(project);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+  await writeFile(join(task.path, 'hidden-by-external.txt'), 'task output\n');
+  const diff = await repositoryDiff(task.path, 'HEAD', await service.diffGit(task));
+  assert.deepEqual(diff.files.map(file => file.path), ['hidden-by-external.txt']);
+  assert.equal(git(project, 'config', 'core.attributesFile'), attributes);
+  assert.equal(git(project, 'config', 'core.excludesFile'), excludes);
+
+  // Ordinary in-repository Git metadata still participates in checkout and diff.
+  await writeFile(join(project, '.git', 'info', 'attributes'), 'shared.txt eol=crlf\n');
+  await writeFile(join(project, '.git', 'info', 'exclude'), 'hidden-by-project.txt\n');
+  const local = await service.create(project);
+  assert.equal(await readFile(join(local.path, 'shared.txt'), 'utf8'), 'base\r\n');
+  await writeFile(join(local.path, 'hidden-by-project.txt'), 'ignored\n');
+  const localDiff = await repositoryDiff(local.path, 'HEAD', await service.diffGit(local));
+  assert.deepEqual(localDiff.files, []);
+});
+
+test('redirected Git info and alternate object stores cannot escape the project', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const common = join(project, '.git');
+  const external = join(root, 'outside Git data');
+  await mkdir(external);
+  const before = git(project, 'worktree', 'list', '--porcelain');
+  const alternates = join(common, 'objects', 'info', 'alternates');
+  await writeFile(alternates, `${external}\n`);
+  await assert.rejects(service.create(project), /inside the selected project/);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), before);
+
+  const local = join(common, 'local object store');
+  await mkdir(local);
+  await writeFile(alternates, '../local object store\n');
+  const task = await service.create(project);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+
+  const info = join(common, 'info');
+  await rename(info, join(common, 'retained-info'));
+  await symlink(external, info, 'junction');
+  await writeFile(join(external, 'attributes'), 'shared.txt eol=crlf\n');
+  await assert.rejects(service.verify(task), /inside the selected project/);
+  await assert.rejects(service.create(project), /inside the selected project/);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+});
+
 test('the protected checkout does not run repository hooks or filters', async t => {
   const { git, project, root, service } = await fixture(t);
   const hookDirectory = join(project, '.git', 'hooks');

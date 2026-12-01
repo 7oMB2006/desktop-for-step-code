@@ -365,7 +365,7 @@ const outdatedInstructions = new WeakSet<SessionRuntime>();
 const independentRoot = join(app.getPath('userData'), 'workspaces', 'independent');
 const taskWorkspaces = new TaskWorkspaces(app.getPath('userData'));
 const pathKey = (path: string) => normalizedWorkspaceKey(resolve(path), process.platform);
-const isTaskWorktreePath = (path: string) => pathKey(path).startsWith(`${pathKey(join(app.getPath('userData'), 'task-worktrees'))}/`);
+const isTaskWorktreePath = (path: string) => taskWorkspaces.ownsPath(path);
 function browserOwner(draft: typeof sessionDraft, worker?: SessionRuntime) {
   return composerKey(draft ? { draftId: draft.id } : worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined);
 }
@@ -1821,6 +1821,25 @@ async function navigationSnapshot(worker: SessionRuntime) {
   try { return { worker, value: await snapshot(worker, false, true) }; }
   finally { worker.operations--; }
 }
+async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file: string }, signal?: AbortSignal) {
+  await capabilityService.recover();
+  await authorizedTaskProject(task.project);
+  // Pass the recorded path directly. Resolving a replacement link after the
+  // identity check would turn a rejected directory into a new valid cwd.
+  await taskWorkspaces.verify(task);
+  signal?.throwIfAborted();
+  const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), task.path,
+    authEnvironment(), history?.file, undefined, true);
+  try {
+    if (!worker.state?.sessionId || history && worker.state.sessionId !== history.id || pathKey(worker.cwd) !== pathKey(task.path))
+      throw new Error('Task session or working directory changed during startup');
+    await taskWorkspaces.verify(task);
+    return worker;
+  } catch (error) {
+    await runtimes.remove(worker).catch(error => crashLog.record('task-worktree-startup-stop', error));
+    throw error;
+  }
+}
 const openingSessions = new Map<string, Promise<SessionRuntime>>();
 async function prepareSession(id: string, signal: AbortSignal) {
   assertCronOwnerNotOpening(id);
@@ -1837,18 +1856,22 @@ async function prepareSession(id: string, signal: AbortSignal) {
     // Coalesce rapid clicks before spawning. Once started, let the worker finish:
     // session_start can restore background work which must not be force-stopped.
     await delay(60, undefined, { signal });
-    await verifyTaskSession(id, target.cwd, true);
-    const canonical = await workspaceDirectory(target.cwd, signal);
+    const task = await verifyTaskSession(id, target.cwd, true);
+    const canonical = task?.path ?? await workspaceDirectory(target.cwd, signal);
     signal.throwIfAborted();
-    await capabilityService.recover();
+    if (!task) await capabilityService.recover();
     signal.throwIfAborted();
     assertCronOwnerNotOpening(id);
     let opening = openingSessions.get(id);
     const resident = [...runtimes.workers.values()].find(item => item.state?.sessionId === id && item.status === 'connected');
-    if (!opening && resident) return navigationSnapshot(resident);
+    if (!opening && resident) {
+      if (task) await verifyTaskSession(id, resident.cwd, true);
+      return navigationSnapshot(resident);
+    }
     if (!opening) {
-      opening = runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-        { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true)
+      opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
+        : runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
@@ -1876,21 +1899,22 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
 });
 const miniNavigation = new SessionNavigation(prepareSession,
   ({ worker, value }) => commitSessionNavigation(worker, value, 'mini'), () => {}, { settled: recycleSessionRuntimes });
-async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main') {
+async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main', taskId?: string) {
   if (transition) throw new Error('Workspace operation in progress');
   transition = true;
   try {
-    const canonical = await workspaceDirectory(cwd);
-    if (isTaskWorktreePath(canonical) && !sessionPath) throw new Error('Open this worktree from its original task');
+    const task = taskId ? await verifyTaskSession(taskId, cwd, true) : undefined;
+    const canonical = task?.path ?? await workspaceDirectory(cwd);
+    if ((taskId || isTaskWorktreePath(cwd) || isTaskWorktreePath(canonical)) && (!task || !sessionPath))
+      throw new Error('Open this worktree from its original task');
     status = 'connecting';
-    await capabilityService.recover();
-    const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-      { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath, undefined, true);
+    if (!task) await capabilityService.recover();
+    const worker = task && taskId && sessionPath ? await startTaskWorker(task, { id: taskId, file: sessionPath })
+      : await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath,
+        join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+        { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath, undefined, true);
     selectRuntime(surface, worker);
-    if (surface === 'main') {
-      const task = worker.state?.sessionId ? await taskWorkspaces.find(worker.state.sessionId, canonical).catch(() => undefined) : undefined;
-      preferences.workspace = task?.project ?? canonical;
-    }
+    if (surface === 'main') preferences.workspace = task?.project ?? canonical;
     if (rememberProject && !pathKey(canonical).startsWith(`${pathKey(independentRoot)}/`)) {
       const previous = await Promise.all(preferences.workspaces.map(async path => ({ path, same: await samePath(path, canonical) })));
       const existingIndex = previous.findIndex(entry => entry.same);
@@ -2468,13 +2492,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           const project = await authorizedTaskProject(draft.workspace!);
           candidate = draft.taskCandidate ??= await taskWorkspaces.create(project);
           if (candidate.project !== project) throw new Error('Task worktree project changed');
-          await authorizedTaskProject(project);
-          await taskWorkspaces.verify(candidate);
         }
         if (candidate) {
-          await capabilityService.recover();
-          worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), candidate.path,
-            authEnvironment(), undefined, undefined, true);
+          worker = await startTaskWorker(candidate);
         } else {
           created = await (draft.workspace ? connect(draft.workspace, undefined, true, false, surface) : newIndependentSession(surface));
           worker = runtimes.require(created.runtimeId);
@@ -2909,7 +2929,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (transition) throw new Error('Workspace operation in progress');
       const worker = runtimes.active;
       if (!worker) return snapshot();
-      if (worker.state?.sessionId) await verifyTaskSession(worker.state.sessionId, worker.cwd, true);
+      const task = worker.state?.sessionId ? await verifyTaskSession(worker.state.sessionId, worker.cwd, true) : undefined;
       if (transition || runtimes.active !== worker) throw new Error('Workspace operation in progress');
       if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
       if (worker.mutating || worker.operations || worker.stopping) throw new Error('Session operation in progress');
@@ -2942,7 +2962,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try { await runtimes.assertIdle(worker, { stopHost: true }); await runtimes.remove(worker); }
       finally { transition = false; }
       return connect(cwd, sessionFile, false,
-        Boolean(state?.sessionId && preferences.workspaceSessionRedirects?.[state.sessionId]));
+        Boolean(state?.sessionId && preferences.workspaceSessionRedirects?.[state.sessionId]), surface, task ? state?.sessionId : undefined);
     }
     case 'moveSessionToProject': {
       if (transition || deletingArchived || sessionNavigation.busy || quitting || quitPending)
@@ -3116,8 +3136,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       assertCronOwnerNotOpening(id);
       if (!target) throw new Error('Unknown session');
       if (!target.path) throw new Error('This empty session runtime is unavailable');
-      await verifyTaskSession(id, target.cwd, true);
-      return connect(target.cwd, target.path, false, Boolean(preferences.workspaceSessionRedirects?.[target.id]));
+      const task = await verifyTaskSession(id, target.cwd, true);
+      return connect(target.cwd, target.path, false, Boolean(preferences.workspaceSessionRedirects?.[target.id]), surface, task ? id : undefined);
     }
     case 'cloneSession': {
       if (transition || deletingArchived) throw new Error('Workspace operation in progress');
@@ -3844,7 +3864,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         else if (current) {
           const sessionPath = login ? current.state?.sessionFile : undefined;
           if (!sessionPath && isTaskWorktreePath(current.cwd)) await beginSession(preferences.workspace);
-          else await connect(current.cwd, sessionPath, false);
+          else await connect(current.cwd, sessionPath, false, false, 'main',
+            isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined);
         }
         emit({ type: 'desktop_view_changed', surface: 'mini', restorePresentation: true });
         return { remotePaused };

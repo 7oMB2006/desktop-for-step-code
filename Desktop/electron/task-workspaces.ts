@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -11,6 +12,7 @@ const taskBranch = /^dfsc-task-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u;
 const fileIdentity = /^\d+:\d+$/u;
 const limit = 4 * 1024 * 1024;
 const disabledOptions = '.git-options-disabled';
+const managedDirectory = 'task-worktrees';
 const gitEnvironmentKeys = /^(?:path|pathext|systemroot|systemdrive|windir|comspec|tmp|tmpdir|temp)$/iu;
 
 export type TaskWorkspace = Readonly<{
@@ -43,6 +45,52 @@ async function existingPath(path: string) {
   return lstat(path).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   });
+}
+
+async function localGitData(project: string, path: string, directory = false) {
+  const outside = () => new Error('Task workspaces require Git metadata and object stores inside the selected project');
+  if (!contains(project, path)) throw outside();
+  const info = await existingPath(path);
+  if (!info) return undefined;
+  const canonical = await realpath(path);
+  if (!contains(project, canonical)) throw outside();
+  const data = info.isSymbolicLink() ? await lstat(canonical) : info;
+  if (directory ? !data.isDirectory() : !data.isFile()) throw new Error('Invalid local Git metadata');
+  return canonical;
+}
+
+async function assertLocalGitData(project: string, common: string) {
+  await localGitData(project, join(common, 'info'), true);
+  for (const name of ['attributes', 'exclude']) await localGitData(project, join(common, 'info', name));
+
+  const stores = new Set<string>();
+  async function visit(path: string) {
+    const objects = await localGitData(project, path, true);
+    if (!objects) throw new Error('Git object store is unavailable');
+    if (stores.has(key(objects))) return;
+    if (stores.size === 32) throw new Error('Too many Git object stores');
+    stores.add(key(objects));
+
+    await localGitData(project, join(objects, 'info'), true);
+    const pack = await localGitData(project, join(objects, 'pack'), true);
+    if (pack) for (const entry of await readdir(pack, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() && /^(?:pack-.*[.](?:pack|idx|bitmap|rev|mtimes|promisor)|multi-pack-index)$/u.test(entry.name))
+        await localGitData(project, join(pack, entry.name));
+    }
+    for (const entry of await readdir(objects, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() && /^[0-9a-f]{2}$/u.test(entry.name))
+        await localGitData(project, join(objects, entry.name), true);
+    }
+
+    const alternates = await localGitData(project, join(objects, 'info', 'alternates'));
+    if (!alternates) return;
+    for (const alternate of (await regularFile(alternates, 32_768)).split(/\r?\n/u)) {
+      if (!alternate) continue;
+      if (alternate.startsWith('"') || alternate.includes('\0')) throw new Error('Invalid Git object store reference');
+      await visit(resolve(objects, alternate));
+    }
+  }
+  await visit(join(common, 'objects'));
 }
 
 async function directoryIdentity(path: string) {
@@ -81,7 +129,8 @@ function gitIn(root: string, maxBuffer = limit, timeout = 60_000): Git {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: disabled, GIT_ATTR_NOSYSTEM: '1',
     GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
   });
-  const options = ['-c', `core.hooksPath=${disabled}`, '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false',
+  const options = ['-c', `core.hooksPath=${disabled}`, '-c', `core.attributesFile=${disabled}`, '-c', `core.excludesFile=${disabled}`,
+    '-c', 'core.fsmonitor=false', '-c', 'submodule.recurse=false',
     '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-c', 'protocol.allow=never'];
   return async (cwd, ...args) => {
     try {
@@ -126,11 +175,25 @@ function validSessionId(id: unknown): id is string {
 /** Local Git worktrees and their durable, host-only conversation associations. */
 export class TaskWorkspaces {
   private writing: Promise<unknown> = Promise.resolve();
+  private readonly lexicalRoot: string;
+  private canonicalRoot?: string;
 
-  constructor(private readonly profile: string) {}
+  constructor(private readonly profile: string) {
+    this.lexicalRoot = join(resolve(profile), managedDirectory);
+    try { this.canonicalRoot = join(realpathSync(profile), managedDirectory); }
+    catch { /* Electron can create its isolated profile after the service is constructed. */ }
+  }
+
+  ownsPath(path: string): boolean {
+    if (!isAbsolute(path)) return false;
+    const target = resolve(path);
+    return contains(this.lexicalRoot, target) || this.canonicalRoot !== undefined && contains(this.canonicalRoot, target);
+  }
 
   private async root(create = false, project?: string) {
-    const root = join(await realpath(this.profile), 'task-worktrees');
+    const root = join(await realpath(this.profile), managedDirectory);
+    if (this.canonicalRoot !== undefined && !same(root, this.canonicalRoot)) throw new Error('Task workspace profile location changed');
+    this.canonicalRoot ??= root;
     if (project && (contains(project, root) || contains(root, project)))
       throw new Error('The task workspace directory overlaps the selected project');
     if (create) await mkdir(root, { recursive: true, mode: 0o700 });
@@ -155,6 +218,7 @@ export class TaskWorkspaces {
     const root = (await this.root(true, project))!;
     const git = await this.controls(root);
     await assertLocalConfig(git, root, common);
+    await assertLocalGitData(project, common);
     const workingRoot = outputPath(await git(project, 'rev-parse', '--show-toplevel'));
     const gitDirectory = outputPath(await git(project, 'rev-parse', '--absolute-git-dir'));
     const commonDirectory = outputPath(await git(project, 'rev-parse', '--path-format=absolute', '--git-common-dir'));
@@ -217,6 +281,7 @@ export class TaskWorkspaces {
       || !same(resolve(gitDirectory, linkedCommon), common) || await existingPath(join(common, 'commondir')))
       throw new Error('Task workspace registration changed');
     await assertLocalConfig(git, root, common, gitDirectory);
+    await assertLocalGitData(project, common);
 
     const top = outputPath(await git(path, 'rev-parse', '--show-toplevel'));
     const actualGit = outputPath(await git(path, 'rev-parse', '--absolute-git-dir'));

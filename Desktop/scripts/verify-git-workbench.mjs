@@ -244,6 +244,18 @@ try {
   const history = panel.getByRole('region', { name: 'Development history', exact: true });
   const graph = history.getByLabel('Browse development graph from left to right', { exact: true });
   const details = history.locator('.git-history-details');
+  const checkoutHead = await git('rev-parse', 'HEAD');
+  assert.equal(checkoutHead, head);
+  assert.equal(await git('rev-parse', `${upstreamHead}^`), checkoutHead);
+  const displayedHistory = await page.evaluate(workspace => window.desktop.repositoryGitHistory({ kind: 'project', path: workspace }), project);
+  const upstreamPosition = displayedHistory.commits.findIndex(commit => commit.sha === upstreamHead);
+  const checkoutPosition = displayedHistory.commits.findIndex(commit => commit.sha === checkoutHead);
+  assert.ok(upstreamPosition >= 0 && checkoutPosition > upstreamPosition, 'the newer upstream commit must precede the checkout HEAD in the history response');
+  await details.getByRole('heading', { name: 'Git fixture commit', exact: true }).waitFor();
+  await details.locator(`code[title="${checkoutHead}"]`).waitFor();
+  const initiallySelected = graph.getByRole('button', { pressed: true });
+  await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
+
   const selectCommit = async (sha, subject) => {
     const node = graph.getByRole('button').filter({ has: page.getByText(sha.slice(0, 8), { exact: true }) });
     await node.click();
@@ -252,11 +264,11 @@ try {
     await details.locator(`code[title="${sha}"]`).waitFor();
   };
   await selectCommit(upstreamHead, 'advance local upstream');
-  await selectCommit(head, 'Git fixture commit');
+  await selectCommit(checkoutHead, 'Git fixture commit');
   await details.getByText('Workbench Fixture', { exact: true }).waitFor();
   await details.getByRole('button', { name: /previous\.txt/ }).click();
   await details.locator('.turn-diff-table').getByText('new staging during approval', { exact: true }).waitFor();
-  checks.push('the graph selects current and upstream commits by SHA and opens the reviewed commit diff');
+  checks.push('the graph defaults to the real checkout HEAD before clicks, selects both commits by SHA, and opens the reviewed commit diff');
   assert.deepEqual(errors, []);
   await writeFile('test-results/git-workbench.json', JSON.stringify({ checks, errors, baseline, head }, null, 2));
   console.log(`Git workbench acceptance: ${checks.length} scenarios passed`);

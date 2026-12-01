@@ -115,7 +115,13 @@ try {
     BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
   });
   await tab.click();
-  await settings.getByRole('checkbox', { name: 'Enable GitHub workspace' }).check();
+  const enableWorkspace = { name: 'Enable GitHub workspace', exact: true };
+  await settings.getByRole('checkbox', { ...enableWorkspace, checked: false }).click();
+  await settings.getByRole('checkbox', { ...enableWorkspace, checked: true }).waitFor();
+  assert.deepEqual(await app.evaluate(() => {
+    const { enabled, calls } = globalThis.githubWorkspaceFixture;
+    return { enabled, writes: calls.filter(call => call.method === 'githubSetEnabled').map(call => call.input) };
+  }), { enabled: true, writes: [true] });
   await settings.getByLabel('Account label (optional)', { exact: true }).fill('Work fixture');
   await settings.getByRole('button', { name: 'Connect GitHub' }).click();
   await settings.getByText('Verified and saved @fixture-one.').waitFor();
@@ -130,7 +136,11 @@ try {
   };
   await openWorkspace();
   const workspace = page.getByRole('dialog', { name: 'GitHub workspace', exact: true });
-  await workspace.getByRole('combobox', { name: 'Project default account' }).selectOption('fixture-connection');
+  const accountSelect = workspace.getByRole('combobox', { name: 'Project default account' });
+  await accountSelect.selectOption('fixture-connection');
+  await workspace.getByText('@fixture-one', { exact: true }).waitFor();
+  assert.equal(await accountSelect.inputValue(), 'fixture-connection');
+  assert.equal(await app.evaluate(() => globalThis.githubWorkspaceFixture.selected), 'fixture-connection');
   await workspace.getByText('SSH · Account resolved by local Git', { exact: true }).waitFor();
   await workspace.getByText('Fixture Git Author · fixture@example.invalid', { exact: true }).waitFor();
 

@@ -5,7 +5,7 @@ import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { prepareSessionFixture, waitForSessionFixtureTools } from './session-fixture.mjs';
+import { prepareSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-model-switch-')));
@@ -261,12 +261,26 @@ try {
   const missing = await missingPage.evaluate(() => window.desktop.snapshot());
   assert.equal(missing.state.model.id, 'model-b', 'an unavailable remembered model remains visible, not replaced with model-a');
   await assert.rejects(missingPage.evaluate(id => window.desktop.createDraftSession(id), missing.draftId), /当前不可用|unavailable/);
-  await assert.rejects(missingPage.evaluate(id => window.desktop.switchSession(id), history.state.sessionId), /当前不可用|unavailable/);
-  assert.equal(requests.length, beforeMissing, 'failed restoration makes no model request on another provider/model');
   await missingPage.evaluate(() => window.desktop.command('set_model', { provider: 'switch-fixture', modelId: 'model-a' }));
   const recoveredDraft = await missingPage.evaluate(() => window.desktop.snapshot());
   const recovered = await missingPage.evaluate(id => window.desktop.createDraftSession(id), recoveredDraft.draftId);
   assert.equal(recovered.state.model.id, 'model-a', 'explicitly choosing an available alternative restores new-session creation');
+  await missingPage.evaluate(id => window.desktop.switchSession(id), history.state.sessionId);
+  const historical = await waitForSessionFixtureSnapshot(missingPage, value =>
+    value.state?.sessionId === history.state.sessionId && value.state.modelAvailabilityIssue, 'history with an unavailable model');
+  assert.equal(historical.status, 'connected', 'history is reachable without a usable saved model');
+  assert.equal(historical.state.model, undefined, 'a fallback is not silently selected');
+  assert.equal(historical.state.modelAvailabilityIssue.model.id, 'model-b');
+  assert.equal(historical.state.modelAvailabilityIssue.reason, 'not-listed');
+  assert.equal(historical.modelChanges.length, history.modelChanges.length);
+  await assert.rejects(missingPage.evaluate(id => window.desktop.command('prompt', { message: 'Do not send' }, id), historical.runtimeId),
+    /select an available model/);
+  await missingPage.evaluate(id => window.desktop.command('set_model', { provider: 'switch-fixture', modelId: 'model-a' }, id),
+    historical.runtimeId);
+  await waitForSessionFixtureSnapshot(missingPage, value =>
+    value.runtimeId === historical.runtimeId && value.state?.model?.id === 'model-a' && !value.state.modelAvailabilityIssue,
+    'explicit model recovery of the same historical session');
+  assert.equal(requests.length, beforeMissing, 'opening and recovering history makes no model request');
   console.log('Model switch passed: active selection, effort, cancellation, reload, navigation, old-model steering, new-model FIFO dispatch, sidecar history, styles, persistent defaults, independent session models, missing-model protection and explicit recovery.');
 } catch (error) {
   console.error(error);

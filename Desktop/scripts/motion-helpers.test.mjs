@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { sampleMotion } from './sample-motion.mjs';
 import { captureWaapi } from './capture-waapi.mjs';
 import { settleLayout } from './settle-layout.mjs';
+import { outlineWidthsAtScale } from './assert-focus-visible.mjs';
 
 // Browser regressions stay outside the protocol-only tests/*.test.ts inventory.
 // Run after installing the test browser: node --test scripts/motion-helpers.test.mjs
@@ -233,11 +234,12 @@ test('session search acceptance waits for sidebar entrance and still rejects per
   };
   visit(source);
   assert.ok(statements, 'Exercise the native verifier focus measurement and assertion');
-  const inspect = new Function('search', 'settleLayout', 'assert', `return (async () => { ${statements} })();`);
+  const inspect = new Function('page', 'search', 'settleLayout', 'assert', 'outlineWidthsAtScale',
+    `return (async () => { ${statements} })();`);
   const css = (await Promise.all(['layout.css', 'scheduled-tasks.css', 'session-search.css', 'form-focus.css']
     .map(name => readFile(new URL(`../src/${name}`, import.meta.url), 'utf8')))).join('\n');
   for (const width of [1200, 600]) {
-    const page = await browser.newPage({ viewport: { width, height: 850 } });
+    const page = await browser.newPage({ viewport: { width, height: 850 }, deviceScaleFactor: width < 760 ? 1.5 : 1 });
     try {
       await page.setContent(`<style>
         * { box-sizing: border-box; }
@@ -268,18 +270,19 @@ test('session search acceptance waits for sidebar entrance and still rejects per
       });
       assert.ok(before < 0, 'The focus ring is initially outside the clipping viewport');
       let settled = false;
-      await inspect(search, async locator => {
+      await inspect(page, search, async locator => {
         await page.locator('.sidebar').evaluate(element => {
           for (const animation of element.getAnimations()) animation.play();
         });
         await settleLayout(locator);
         settled = true;
-      }, assert);
+      }, assert, outlineWidthsAtScale);
       assert.equal(settled, true, 'Geometry must be measured after the native sidebar animation finishes');
       await page.locator('.sidebar-utility-row').evaluate(element => { element.style.marginLeft = '-20px'; });
-      await assert.rejects(inspect(search, settleLayout, assert), error =>
+      const outline = await page.evaluate(outlineWidthsAtScale);
+      await assert.rejects(inspect(page, search, settleLayout, assert, outlineWidthsAtScale), error =>
         error instanceof assert.AssertionError && error.actual?.contained === false
-        && error.actual?.outline === '1px', 'A genuinely clipped focus ring must still fail after settling');
+        && error.actual?.outline === outline.normal, 'A genuinely clipped focus ring must still fail after settling');
     } finally { await page.close(); }
   }
 });

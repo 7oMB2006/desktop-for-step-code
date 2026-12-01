@@ -26,7 +26,7 @@ const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'dfsc-worker-phas
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const journalPath = join(root, 'desktop-plugins/update-transaction.json');
 const mutations = [], hooks = {};
-const writes = new Set(['mkdir', 'mkdtemp', 'rename', 'rm', 'rmdir', 'cp', 'link', 'writeFile']);
+const writes = new Set(['mkdir', 'mkdtemp', 'rename', 'rm', 'rmdir', 'cp', 'link', 'writeFile', 'unlink']);
 const filesystem = Object.fromEntries(Object.entries(fs).map(([key, value]) => [key, async (...args) => {
   if (writes.has(key) || key === 'open' && args[1] !== 'r') {
     for (const target of ['rename', 'cp', 'link'].includes(key) ? args.slice(0, 2) : args.slice(0, 1)) {

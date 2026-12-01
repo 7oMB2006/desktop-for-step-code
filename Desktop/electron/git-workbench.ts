@@ -427,9 +427,12 @@ function pinnedRemoteConfig(name: string, url: string): [string, string][] {
   // name. This keeps the real remote name for transport config and hooks and
   // pins the endpoint without putting a potentially private URL in process args.
   const alias = `dfsc-approved-${randomUUID()}`;
-  return [[`remote.${name}.url`, ''], [`remote.${name}.url`, alias], [`remote.${name}.pushurl`, ''],
+  const config: [string, string][] = [[`remote.${name}.url`, ''], [`remote.${name}.url`, alias], [`remote.${name}.pushurl`, ''],
     [`remote.${name}.pushurl`, alias], [`url.${url}.insteadOf`, alias], [`remote.${name}.mirror`, 'false'],
     ['http.followRedirects', 'false']];
+  // Git prioritizes matching URL-specific HTTP options over the general one.
+  if (/^https?:\/\//i.test(url)) config.push([`http.${url}.followRedirects`, 'false']);
+  return config;
 }
 
 async function performRemote(repo: ReadyRepository, operation: RemoteOperation, expected: string, verify?: VerifyContext) {
@@ -487,6 +490,12 @@ async function performRemote(repo: ReadyRepository, operation: RemoteOperation, 
     throw new GitWorkbenchError('This branch cannot be fast-forwarded to its upstream. Fetch completed; the local branch was not changed.');
   }
   await assertCurrentContext(verify);
+  await assertNoSequencer(refreshed);
+  const [live, tracked] = await Promise.all([
+    readyRepository(repo.root), git(repo.root, ['rev-parse', '--verify', `${target.trackingRef}^{commit}`]).then(value => value.trim()),
+  ]);
+  if (fingerprint(live) !== fingerprint(repo) || tracked !== next) throw new GitWorkbenchError(changed);
+  assertCleanForCheckout(live);
   await git(repo.root, ['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-squash', '--no-autostash',
     '--no-edit', '--no-overwrite-ignore', next]);
   if ((await git(repo.root, ['rev-parse', '--verify', 'HEAD'])).trim() !== next) {

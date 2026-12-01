@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -348,6 +349,17 @@ test('fetch, fast-forward pull and normal push update only explicit local-fixtur
   const remoteHead = await git(other, 'rev-parse', 'HEAD');
   assert.equal(await git(root, 'rev-parse', 'refs/remotes/origin/main'), remoteHead);
   assert.notEqual(await git(root, 'rev-parse', 'HEAD'), remoteHead);
+  await git(root, 'branch', 'same-base');
+  const originalHead = await git(root, 'rev-parse', 'HEAD');
+  const switched = await service.prepare(root, { kind: 'pull', remote: 'origin', branch: 'main' });
+  let checks = 0;
+  await assert.rejects(service.apply(root, switched.id, confirm, async () => {
+    if (++checks === 4) await git(root, 'switch', 'same-base');
+    return true;
+  }), /changed/);
+  assert.equal(await git(root, 'symbolic-ref', '--short', 'HEAD'), 'same-base');
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), originalHead);
+  await git(root, 'switch', 'main');
   await git(root, 'config', 'branch.main.mergeOptions', '--squash');
   const pull = await service.prepare(root, { kind: 'pull', remote: 'origin', branch: 'main' });
   await service.apply(root, pull.id, confirm);
@@ -399,4 +411,26 @@ test('remote approval rechecks URLs and rejects fetch refspecs that target local
   await assert.rejects(service.prepare(root, { kind: 'push', remote: 'origin', branch: 'main' }), /outside its tracking/);
   await git(root, 'config', 'remote.Origin/overlapping.url', join(dir, 'different'));
   await assert.rejects(service.prepare(root, { kind: 'fetch', remote: 'origin' }), /share tracking branch paths/);
+});
+
+test('an HTTP Git remote cannot opt back into redirects through a URL-specific config', async t => {
+  const { root, service } = await fixture(t);
+  const paths: string[] = [];
+  const server = createServer((request, response) => {
+    paths.push(request.url ?? '');
+    if (request.url?.startsWith('/approved/')) {
+      response.writeHead(302, { location: '/redirected/info/refs?service=git-upload-pack' });
+    } else response.writeHead(404);
+    response.end();
+  });
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const url = `http://127.0.0.1:${address.port}/approved`;
+  await git(root, 'remote', 'add', 'loopback', url);
+  await git(root, 'config', `http.${url}.followRedirects`, 'true');
+  const fetch = await service.prepare(root, { kind: 'fetch', remote: 'loopback' });
+  await assert.rejects(service.apply(root, fetch.id, confirm), /could not fetch/);
+  assert.deepEqual(paths, ['/approved/info/refs?service=git-upload-pack']);
 });

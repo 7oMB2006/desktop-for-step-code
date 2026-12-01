@@ -2688,7 +2688,7 @@ function App() {
       close={closeSessionContext} onAction={action => bridge.changeSessionLabel(contextMenu.id, action)}>
         <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
         {githubStatus?.enabled && githubContextProject && githubContextSession && <button role="menuitem" disabled={loading} onClick={async () => {
-          closeSessionContext();
+          closeSessionContext(false);
           if (!await navigateSession(githubContextSession)) return;
           openGitHubWorkspace({ workspace: githubContextProject, sessionId: githubContextSession.id }, undefined, githubContextSession);
         }}><GitHubMark size={15}/>{t('GitHub 工作区', 'GitHub workspace')}</button>}

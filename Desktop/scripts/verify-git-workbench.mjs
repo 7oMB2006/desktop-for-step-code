@@ -197,6 +197,10 @@ try {
 
   phase = 'branch and local remote operations';
   await panel.getByRole('button', { name: 'Branches & sync', exact: true }).click();
+  const worktrees = panel.locator('.git-workbench-worktrees');
+  const projectWorktree = worktrees.getByRole('listitem').filter({ has: page.getByText(project, { exact: true }) });
+  await projectWorktree.getByText('Current', { exact: true }).waitFor();
+  assert.equal(await worktrees.getByText('Current', { exact: true }).count(), 1);
   await panel.getByRole('combobox', { name: 'Branch to switch to', exact: true }).selectOption('parallel');
   await panel.getByText('This branch is already checked out in', { exact: false }).waitFor();
   assert.equal(await panel.getByRole('button', { name: 'Switch branch', exact: true }).isDisabled(), true);

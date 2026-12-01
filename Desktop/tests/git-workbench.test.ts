@@ -290,6 +290,7 @@ test('parallel linked worktrees have isolated index writes and refuse an occupie
   assert.equal(await git(second, 'diff', '--cached', '--name-only'), 'linked.txt');
   const details = await service.details(root);
   assert.equal(details.commonDir, join(root, '.git'));
+  assert.equal(details.worktrees.find(tree => tree.branch === 'main')?.path, details.root);
   assert.equal(details.branches.find(branch => branch.name === 'feature')?.checkedOutAt, second);
   const create = await service.prepare(root, { kind: 'create-branch', branch: 'another' });
   await service.apply(root, create.id, confirm);

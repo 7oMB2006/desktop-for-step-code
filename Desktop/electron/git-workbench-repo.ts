@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, normalize } from 'node:path';
 import { createPatch } from 'diff';
 import { redactDiffText, sensitiveDiffPath } from '../src/review-source';
 import type { RepositoryStatusEntry, RepositoryStatusGroup } from '../src/contracts';
@@ -158,7 +158,10 @@ export async function worktrees(root: string): Promise<Worktree[]> {
   let current: Worktree | undefined;
   for (const field of fields) {
     if (field.startsWith('worktree ')) {
-      current = { path: field.slice(9), branch: null, head: null };
+      const path = field.slice(9);
+      // Git emits forward slashes on Windows, while repositoryLocation uses
+      // native separators. Keep literal POSIX worktree paths intact.
+      current = { path: process.platform === 'win32' ? normalize(path) : path, branch: null, head: null };
       result.push(current);
     } else if (current && field.startsWith('HEAD ') && oidPattern.test(field.slice(5)) && !/^0+$/.test(field.slice(5))) {
       current.head = field.slice(5);

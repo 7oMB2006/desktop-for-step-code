@@ -15,7 +15,7 @@
 .git-history-toolbar button[aria-pressed="true"],
 .git-history-list button[aria-pressed="true"] {
   background: var(--control-bg, var(--surface));
-  border-color: var(--accent);
+  border-color: var(--primary);
 }
 .git-history-viewport {
   overflow: auto;
@@ -51,12 +51,12 @@
 .git-history-node > span {
   width: 14px;
   height: 14px;
-  border: 2px solid var(--accent);
+  border: 2px solid var(--primary);
   border-radius: 50%;
   background: var(--bg);
 }
 .git-history-node[aria-pressed="true"] > span {
-  background: var(--accent);
+  background: var(--primary);
 }
 .git-history-node :is(code, bdi) {
   max-width: 100%;

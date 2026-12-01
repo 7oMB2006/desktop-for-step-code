@@ -255,6 +255,12 @@ try {
   await details.locator(`code[title="${checkoutHead}"]`).waitFor();
   const initiallySelected = graph.getByRole('button', { pressed: true });
   await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
+  const marker = await initiallySelected.locator('span').evaluate(node => {
+    const style = getComputedStyle(node);
+    return { border: style.borderTopStyle, stroke: style.borderTopColor, fill: style.backgroundColor };
+  });
+  assert.equal(marker.border, 'solid');
+  assert.equal(marker.fill, marker.stroke, 'the selected commit must use a visible filled marker');
 
   const selectCommit = async (sha, subject) => {
     const node = graph.getByRole('button').filter({ has: page.getByText(sha.slice(0, 8), { exact: true }) });

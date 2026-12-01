@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, FolderOpen, MessageSquare, Plus, Search, Settings } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
@@ -14,14 +14,16 @@ interface Props {
   title: (path: string) => string;
   disabled: boolean;
   composing: boolean;
+  taskWorkspace?: { isolated: boolean; disabled: boolean; onChange: (isolated: boolean) => void };
   onSelect: (path?: string) => void;
   onOpenProject: () => void;
   onSettings: () => void;
   onOpenChange: (open: boolean) => void;
 }
 
-export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, disabled, composing, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
+export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, disabled, composing, taskWorkspace, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
   const zh = language === 'zh';
+  const worktreeHint = useId();
   const [text, setText] = useState(() => selectFirstGreeting(language));
   const greetingLanguage = useRef(language);
   const [count, setCount] = useState(0);
@@ -152,6 +154,14 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         </div>
       </div>, document.body)}
     </div>
+    {taskWorkspace && <div className="new-session-worktree">
+      <label><input type="checkbox" checked={taskWorkspace.isolated} disabled={disabled || taskWorkspace.disabled}
+        aria-describedby={taskWorkspace.isolated ? worktreeHint : undefined}
+        onChange={event => taskWorkspace.onChange(event.currentTarget.checked)}/>
+        {zh ? '独立工作区' : 'Isolated worktree'}</label>
+      {taskWorkspace.isolated && <p id={worktreeHint}>{zh ? '从项目当前提交新建分支。文件单独存放，沿用现有工具权限。'
+        : 'Starts a branch at the project’s current commit. Files are separate and the usual tool permissions apply.'}</p>}
+    </div>}
     <button type="button" className="new-session-settings" disabled={disabled} onClick={onSettings}><Settings size={14}/>{zh ? '账户设置' : 'Account settings'}</button>
   </section>;
 }

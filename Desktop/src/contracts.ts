@@ -246,6 +246,7 @@ export interface DesktopBridge extends SessionImportBridge, BtwBridge, Backgroun
   terminalPasteText(): Promise<string>;
   onTerminalEvent(callback: (event: TerminalEvent) => void): () => void;
   reviewMenu(runtimeId: string | undefined, kind: 'source' | 'base', selected: string, position: { x: number; y: number }): Promise<string | undefined>;
+  repositoryStatus(runtimeId: string): Promise<RepositoryWorkbenchStatus>;
   repositoryDiff(runtimeId: string, base?: string): Promise<RepositoryDiff>;
   repositoryFileDiff(runtimeId: string, base: string, path: string): Promise<RepositoryFileDiff>;
   turnUndo(runtimeId: string, toolIds: string[], action: 'status' | 'prepare' | 'undo', token?: string): Promise<TurnUndoState>;
@@ -381,6 +382,29 @@ export type TerminalEvent = { type: 'state'; terminal: TerminalInfo } | { type: 
 export interface RepositoryFile {
   path: string; status: 'M' | 'A' | 'D' | '?'; added: number; removed: number; binary: boolean; unavailable?: boolean;
 }
+export interface RepositoryStatusEntry {
+  path: string;
+  code: string;
+  originalPath?: string;
+}
+
+export interface RepositoryStatusSnapshot {
+  branch: string | null;
+  head: string | null;
+  upstream: string | null;
+  ahead: number | null;
+  behind: number | null;
+  staged: RepositoryStatusEntry[];
+  unstaged: RepositoryStatusEntry[];
+  untracked: RepositoryStatusEntry[];
+  conflicts: RepositoryStatusEntry[];
+}
+
+export type RepositoryStatusGroup = 'staged' | 'unstaged' | 'untracked' | 'conflicts';
+export type RepositoryWorkbenchStatus =
+  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
+  | { state: 'not-git' | 'unavailable' | 'failed' };
+
 export interface RepositoryDiff {
   state: 'ready' | 'not-git' | 'unborn' | 'unavailable';
   root?: string; branch?: string; bases: string[]; base?: string; revision?: string;

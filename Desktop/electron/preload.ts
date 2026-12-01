@@ -176,6 +176,7 @@ const bridge: DesktopBridge = {
     return () => ipcRenderer.removeListener('terminal-event', listener);
   },
   reviewMenu: (runtimeId, kind, selected, position) => invoke('reviewMenu', runtimeId, kind, selected, position),
+  repositoryStatus: runtimeId => invoke('repositoryStatus', runtimeId),
   repositoryDiff: (runtimeId, base) => invoke('repositoryDiff', runtimeId, base),
   summary: runtimeId => invoke('summary', runtimeId),
   backgroundAgents: (runtimeId, sessionId) => invoke('backgroundAgents', runtimeId, sessionId),

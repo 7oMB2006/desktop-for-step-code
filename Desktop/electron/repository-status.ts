@@ -2,23 +2,8 @@ import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
-export interface RepositoryStatusEntry {
-  path: string;
-  code: string;
-  originalPath?: string;
-}
-
-export interface RepositoryStatusSnapshot {
-  branch: string | null;
-  head: string | null;
-  upstream: string | null;
-  ahead: number | null;
-  behind: number | null;
-  staged: RepositoryStatusEntry[];
-  unstaged: RepositoryStatusEntry[];
-  untracked: RepositoryStatusEntry[];
-  conflicts: RepositoryStatusEntry[];
-}
+import { basename } from 'node:path';
+import type { RepositoryStatusSnapshot, RepositoryWorkbenchStatus } from '../src/contracts';
 
 export type RepositoryStatus =
   | { state: 'ready'; root: string; gitDir: string; commonDir: string } & RepositoryStatusSnapshot
@@ -140,4 +125,17 @@ export async function repositoryStatus(cwd: string): Promise<RepositoryStatus> {
     // Never surface raw Git diagnostics or environment values through IPC.
     return { state: 'failed' };
   }
+}
+
+export async function repositoryStatusForWorkbench(cwd: string): Promise<RepositoryWorkbenchStatus> {
+  const result = await repositoryStatus(cwd);
+  if (result.state !== 'ready') return result;
+  const { root, gitDir, commonDir, staged, unstaged, untracked, conflicts, ...summary } = result;
+  const limit = 200;
+  return {
+    ...summary, worktreeName: basename(root), linkedWorktree: gitDir !== commonDir,
+    staged: staged.slice(0, limit), unstaged: unstaged.slice(0, limit),
+    untracked: untracked.slice(0, limit), conflicts: conflicts.slice(0, limit),
+    totals: { staged: staged.length, unstaged: unstaged.length, untracked: untracked.length, conflicts: conflicts.length },
+  };
 }

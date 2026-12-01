@@ -1,0 +1,21 @@
+.git-workbench-body {
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.git-workbench-location {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 0;
+}
+.git-workbench-location > svg { flex: none; }
+.git-workbench-location p { margin: 4px 0; }
+.git-workbench-upstream { color: var(--muted); }
+.git-workbench-list { border-top: 1px solid var(--border); padding: 8px 0; }
+.git-workbench-list h3 { margin: 0; font-size: 12px; }
+.git-workbench-list h3 span { margin-inline-start: 5px; color: var(--muted); }
+.git-workbench-list ul { padding: 0; list-style: none; margin: 4px 0 0; }
+.git-workbench-list li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 6px; padding: 4px 0; }
+.git-workbench-list li code { color: var(--muted); }
+.git-workbench-panel .icon-button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }

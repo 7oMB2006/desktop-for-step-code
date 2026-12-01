@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { parseRepositoryStatus, repositoryStatus } from '../electron/repository-status.ts';
+import { parseRepositoryStatus, repositoryStatus, repositoryStatusForWorkbench } from '../electron/repository-status.ts';
 
 const exec = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await exec('git', ['-C', cwd, ...args], { windowsHide: true })).stdout.trim();
@@ -117,4 +117,18 @@ test('porcelain parser preserves whitespace and fails closed on incomplete recor
   assert.deepEqual(parseRepositoryStatus('? a b\tc\nd\0').untracked, [{ path: 'a b\tc\nd', code: '?' }]);
   assert.throws(() => parseRepositoryStatus('? truncated'));
   assert.throws(() => parseRepositoryStatus('2 R. N... 100644 100644 100644 a b R100 new\0'));
+});
+
+
+test('workbench receives a bounded list and no absolute repository paths', async t => {
+  const { root } = await fixture(t);
+  await Promise.all(Array.from({ length: 201 }, (_, n) => writeFile(join(root, `file-${n}.txt`), '')));
+  const result = await repositoryStatusForWorkbench(root);
+  assert.equal(result.state, 'ready');
+  if (result.state !== 'ready') return;
+  assert.equal(result.worktreeName, 'root');
+  assert.equal(result.linkedWorktree, false);
+  assert.equal(result.untracked.length, 200);
+  assert.equal(result.totals.untracked, 201);
+  for (const field of ['root', 'gitDir', 'commonDir']) assert.ok(!(field in result));
 });

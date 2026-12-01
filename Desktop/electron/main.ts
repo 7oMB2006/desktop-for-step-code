@@ -91,6 +91,7 @@ import { permissionPresets } from './permission-status';
 import { isFullAccessRisk } from '../src/full-access-risk';
 import { TurnUndoStore } from './turn-undo';
 import { repositoryDiff, repositoryFileDiff } from './repository-diff';
+import { repositoryStatusForWorkbench } from './repository-status';
 import { sessionSummary } from './session-summary';
 import { submittedInputContent } from '../src/template-input';
 import { clmSnapshot } from './clm';
@@ -277,6 +278,10 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
   browser?.sync();
 };
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
+const repositoryStatusReads = new WeakMap<SessionRuntime, {
+  cwd: string;
+  pending: ReturnType<typeof repositoryStatusForWorkbench>;
+}>();
 function replaceMiniRuntime(worker: SessionRuntime) {
   const previous = miniView.worker;
   if (!previous || previous === worker || previous.state?.sessionId !== worker.state?.sessionId) return;
@@ -2583,6 +2588,29 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const summary = sessionSummary(result, sessionId);
       summary.status = { ...summary.status, ...build };
       return summary;
+    }
+    case 'repositoryStatus': {
+      const runtimeId = text(args[0], 80);
+      const worker = runtimes.require(runtimeId);
+      const cwd = worker.cwd;
+      const sessionId = worker.state?.sessionId;
+      const rpc = worker.rpc;
+      const isCurrent = () => surface === 'main' && runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
+        && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
+        && worker.cwd === cwd && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+      if (!isCurrent()) throw new Error('Session changed');
+      let read = repositoryStatusReads.get(worker);
+      if (!read || read.cwd !== cwd) {
+        const next = { cwd, pending: repositoryStatusForWorkbench(cwd) };
+        repositoryStatusReads.set(worker, next);
+        void next.pending.finally(() => {
+          if (repositoryStatusReads.get(worker) === next) repositoryStatusReads.delete(worker);
+        }).catch(() => {});
+        read = next;
+      }
+      const result = await read.pending;
+      if (!isCurrent()) throw new Error('Session changed');
+      return result;
     }
     case 'repositoryDiff': {
       const worker = runtimes.require(text(args[0], 80));

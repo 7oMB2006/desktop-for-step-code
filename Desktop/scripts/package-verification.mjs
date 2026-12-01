@@ -86,10 +86,11 @@ const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclud
   { cwd: repository, encoding: 'utf8' }).split('\0').filter(Boolean);
 const sourceHashes = {};
 for (const path of [...new Set(files)]) sourceHashes[path] = hash(await readFile(join(repository, path)));
+const status = execFileSync('git', ['status', '--porcelain=v1', '--untracked-files=all'], { cwd: repository, encoding: 'utf8' });
 const receipt = {
   kind: 'local-unpublished-unsigned-verification', builtAt: new Date().toISOString(),
   desktopBase: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim(),
-  includesUncommittedChanges: true, runtime: manifest, desktopRuntimeHelpers: helpers,
+  includesUncommittedChanges: status.length > 0, runtime: manifest, desktopRuntimeHelpers: helpers,
   sourceHashes, distHashes: built,
   scope: 'Pinned staged runtime with current Desktop helpers. No real-account acceptance.',
 };

@@ -9,7 +9,7 @@ export type RightPanelWidth = 'standard' | 'wide' | 'fullscreen';
 export function RightPanelWidthControl({ value, language, panel, onChange, onError }: {
   value: RightPanelWidth;
   language: 'zh' | 'en';
-  panel: 'browser' | 'terminal' | 'file' | 'context' | 'review' | 'btw';
+  panel: 'browser' | 'terminal' | 'file' | 'context' | 'review' | 'git' | 'btw';
   onChange: (value: RightPanelWidth) => void;
   onError?: (message: string) => void;
 }) {
@@ -19,8 +19,9 @@ export function RightPanelWidthControl({ value, language, panel, onChange, onErr
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const title = panel === 'browser' ? (zh ? '浏览器宽度' : 'Browser width') : panel === 'terminal' ? (zh ? '终端宽度' : 'Terminal width')
     : panel === 'context' ? (zh ? '上下文宽度' : 'Context width') : panel === 'review' ? (zh ? '变更宽度' : 'Changes width')
-      : panel === 'btw' ? (zh ? '旁问宽度' : 'Side question width') : (zh ? '文件预览宽度' : 'File preview width');
-  const localMenu = panel === 'file' || panel === 'context' || panel === 'review' || panel === 'btw';
+      : panel === 'git' ? (zh ? 'Git 工作台宽度' : 'Git workbench width')
+        : panel === 'btw' ? (zh ? '旁问宽度' : 'Side question width') : (zh ? '文件预览宽度' : 'File preview width');
+  const localMenu = panel !== 'browser' && panel !== 'terminal';
   const label = value === 'fullscreen' ? (zh ? '全屏' : 'Fullscreen')
     : value === 'wide' ? (zh ? '宽幅' : 'Wide') : (zh ? '标准' : 'Standard');
   const choose = async () => {

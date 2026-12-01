@@ -32,6 +32,7 @@ new MutationObserver(() => {
 }).observe(document, { attributes: true, attributeFilter: ['data-theme'], subtree: true });
 
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
+const github = (method: string, value?: unknown) => ipcRenderer.invoke('desktop-github', method, value);
 const bridge: DesktopBridge = {
   networkSettings: () => invoke('networkSettings'),
   saveNetwork: config => invoke('saveNetwork', config),
@@ -89,6 +90,17 @@ const bridge: DesktopBridge = {
   pluginConnectionState: input => invoke('pluginConnectionState', input),
   pluginConnectionChooseProfile: input => invoke('pluginConnectionChooseProfile', input),
   pluginConnectionForgetProfile: input => invoke('pluginConnectionForgetProfile', input),
+  githubStatus: scope => github('githubStatus', scope),
+  githubSetEnabled: enabled => github('githubSetEnabled', enabled),
+  githubConnect: input => github('githubConnect', input),
+  githubDisconnect: input => github('githubDisconnect', input),
+  githubSelect: input => github('githubSelect', input),
+  githubRead: input => github('githubRead', input),
+  githubChooseAsset: scope => github('githubChooseAsset', scope),
+  githubPrepare: input => github('githubPrepare', input),
+  githubConfirm: input => github('githubConfirm', input),
+  githubReceipts: scope => github('githubReceipts', scope),
+  githubVerify: input => github('githubVerify', input),
   pluginRepositoryInfo: input => invoke('pluginRepositoryInfo', input),
   pluginConfiguration: input => invoke('pluginConfiguration', input),
   pluginSaveConfiguration: input => invoke('pluginSaveConfiguration', input),
@@ -181,6 +193,16 @@ const bridge: DesktopBridge = {
     return () => ipcRenderer.removeListener('terminal-event', listener);
   },
   reviewMenu: (runtimeId, kind, selected, position) => invoke('reviewMenu', runtimeId, kind, selected, position),
+  repositoryStatus: scope => invoke('repositoryStatus', scope),
+  repositoryGitGuidance: scope => invoke('repositoryGitGuidance', scope),
+  repositoryGitDetails: scope => invoke('repositoryGitDetails', scope),
+  repositoryGitDiff: (scope, group, path) => invoke('repositoryGitDiff', scope, group, path),
+  repositoryGitPrepare: (scope, operation) => invoke('repositoryGitPrepare', scope, operation),
+  repositoryGitPreviewDiff: (scope, id, path) => invoke('repositoryGitPreviewDiff', scope, id, path),
+  repositoryGitApply: (scope, id) => invoke('repositoryGitApply', scope, id),
+  repositoryGitHistory: (scope, cursor) => invoke('repositoryGitHistory', scope, cursor),
+  repositoryGitCommit: (scope, sha, parent, path) => invoke('repositoryGitCommit', scope, sha, parent, path),
+  saveGitTemplates: (project, templates) => invoke('saveGitTemplates', project, templates),
   repositoryDiff: (runtimeId, base) => invoke('repositoryDiff', runtimeId, base),
   summary: runtimeId => invoke('summary', runtimeId),
   backgroundAgents: (runtimeId, sessionId) => invoke('backgroundAgents', runtimeId, sessionId),

@@ -21,7 +21,7 @@ import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 
-const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file',
+const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'github-installation', 'target-catalog', 'skill-detail', 'skill-file',
   'skill-migration-scan', 'skill-migration-preview', 'skill-migration-file']);
 const skillId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
 
@@ -152,6 +152,12 @@ export class CapabilityService {
     });
   }); }
   catalog(): Promise<CapabilityCatalog> { return this.enqueue(() => this.readCatalog()); }
+  githubInstallation(): Promise<string | undefined> {
+    return this.enqueue(async () => {
+      const result = await this.request('github-installation');
+      return typeof result?.binding === 'string' && /^[a-f0-9]{64}$/u.test(result.binding) ? result.binding : undefined;
+    });
+  }
   skillDetail(id: unknown): Promise<CapabilitySkillDetail> {
     if (!skillId(id)) return Promise.reject(new Error('capability:invalid-input'));
     return this.enqueue(() => this.request('skill-detail', { skillId: id }));

@@ -1,0 +1,91 @@
+.github-workspace {
+  width: min(790px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: clamp(14px, 2.6vw, 24px);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.github-workspace > header { align-items: center; margin-bottom: 12px; }
+.github-workspace > header h2 { display: flex; align-items: center; gap: 8px; }
+.github-workspace > header > button { margin: 0; }
+.github-mark { display: inline-block; flex: none; vertical-align: -2px; background: currentColor; mask: url('./github-mark.svg') center / contain no-repeat; }
+.github-workspace h3, .github-settings h3 { font-size: 14px; }
+.github-workspace h4, .github-settings h4, .github-branch h4 { font-size: 13px; }
+.github-workspace p, .github-settings p, .github-branch p { margin: 0; }
+.github-workspace :is(h3, h4), .github-settings :is(h3, h4), .github-branch h4 { margin: 0; }
+.github-settings, .github-workspace-body, .github-branch, .github-stack {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+}
+.github-workspace [hidden] { display: none; }
+.github-section { padding-block: 11px 4px; border-top: 1px solid var(--border); }
+.github-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.github-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.github-row > .github-grow { flex: 1 1 135px; min-width: 0; overflow-wrap: anywhere; }
+.github-field { display: grid; align-content: start; gap: 6px; min-width: 0; }
+.github-field :is(input:not([type='checkbox']), textarea, select) {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  min-height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--ink);
+  background: var(--bg);
+  font: inherit;
+}
+.github-field textarea { resize: vertical; }
+.github-field .disclosure-select { display: block; min-width: 0; }
+.github-field .disclosure-select select { padding-inline-end: 32px; text-overflow: ellipsis; }
+.github-workspace :is(input:not([type='checkbox']), textarea, select):focus-visible,
+.github-settings :is(input:not([type='checkbox']), textarea, select):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.github-workspace .github-button, .github-settings .github-button, .github-branch .github-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--ink);
+  background: var(--bg);
+  font: inherit;
+  font-size: 12px;
+}
+.github-workspace .github-button:hover:not(:disabled), .github-settings .github-button:hover:not(:disabled),
+.github-branch .github-button:hover:not(:disabled) { background: var(--surface); }
+.github-workspace .github-button.is-primary, .github-settings .github-button.is-primary {
+  border-color: var(--primary);
+  color: var(--on-primary);
+  background: var(--primary);
+}
+.github-workspace .github-button.is-primary:hover:not(:disabled), .github-settings .github-button.is-primary:hover:not(:disabled) {
+  background: var(--primary);
+  filter: brightness(1.08);
+}
+.github-item-list, .github-facts { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+.github-item-list > li {
+  border-bottom: 1px solid var(--border);
+  padding: 4px 0 8px;
+  overflow-wrap: anywhere;
+}
+.github-facts { grid-template-columns: repeat(auto-fit, minmax(min(151px, 100%), 1fr)); }
+.github-facts > div { min-width: 0; }
+.github-facts dt { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
+.github-facts dd { margin: 0; overflow-wrap: anywhere; }
+.github-workspace code, .github-branch code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.github-mono { font-variant-numeric: tabular-nums; }
+.github-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.github-muted { color: var(--muted); }
+.github-error { color: var(--danger, #ba2828); white-space: pre-wrap; overflow-wrap: anywhere; }
+.github-status { margin-inline: 2px; color: var(--ink); }
+.github-result .github-section { border-top: none; padding-top: 4px; }
+@media (max-width: 530px) {
+  .github-pair { grid-template-columns: minmax(0, 1fr); }
+}

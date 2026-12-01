@@ -5,6 +5,8 @@ export const acceptanceGroups = {
   interface: [
     'verify-startup.mjs',
     'verify-first-run.mjs',
+    'verify-git-workbench.mjs',
+    'verify-github-workspace.mjs',
     'verify-app-updates.mjs',
     'verify-update-installer.mjs',
     'verify-native-update-download.mjs',

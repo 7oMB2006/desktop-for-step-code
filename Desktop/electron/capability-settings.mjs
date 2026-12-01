@@ -557,6 +557,26 @@ export function createCapabilitySettings(upstream, options) {
     return { root: directory, fingerprint: receipt.fingerprint, kind: 'installed', provenance: 'recorded',
       id: receipt.id, name: receipt.folder, instance: receipt.instance, source: receipt.source, marketplace: receipt.marketplace };
   }
+  async function githubInstallation() {
+    await assertNoPendingUpdate();
+    const candidates = (await scanInstalled(root)).filter(item => item.id === 'dfsc-github');
+    if (candidates.length !== 1) return null;
+    const receipts = await readReceipts(root);
+    const receipt = receipts.installations.find(item => item.id === 'dfsc-github'
+      && item.folder === candidates[0].folder && item.state === 'installed');
+    if (!receipt) return null;
+    const directory = await plainPath(join(pluginsDir, receipt.folder), pluginsDir);
+    if (receipt.marketplace !== 'dfsc-community') return null;
+    const source = (await sources()).find(item => item.kind === 'git' && sourceIdentity(item) === receipt.source
+      && /^https:\/\/github\.com\/7oMB2006\/dfsc-community-plugins(?:\.git)?\/?$/iu.test(item.origin));
+    if (!source || await packageFingerprint(directory) !== receipt.fingerprint) return null;
+    const read = JSON.parse((await plainFile(directory, 'step.plugin.json', 64 * 1024)).toString('utf8'));
+    if (read.id !== 'dfsc-github' || ['commands', 'skills', 'agents'].some(key =>
+      !Array.isArray(read[key]) || read[key].length !== 0)
+      || (read.mcpServers !== undefined && (!object(read.mcpServers) || Object.keys(read.mcpServers).length))
+      || (await installed()).plugins.some(plugin => plugin.id === 'dfsc-github' && resolve(plugin.rootPath) !== directory)) return null;
+    return { binding: hash(JSON.stringify([receipt.instance, receipt.fingerprint, receipt.source])) };
+  }
   async function selectedSource(directory) {
     const sourceName = relative(marketplacesDir, directory).split(sep)[0];
     if (!NAME.test(sourceName)) throw new CapabilityError('stale');
@@ -1548,7 +1568,7 @@ export function createCapabilitySettings(upstream, options) {
     }
     return results;
   }
-  return { catalog, desktopCatalog, hostDescriptor, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
+  return { catalog, desktopCatalog, hostDescriptor, githubInstallation, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
     scanSkillMigration, previewSkillMigration, fileSkillMigration, applySkillMigration,
     preflightUpdate: (input, signal) => {
       if (input?.action !== 'plugin-update') throw new CapabilityError('invalid-input');

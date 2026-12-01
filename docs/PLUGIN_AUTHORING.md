@@ -112,6 +112,45 @@ v1.0.0 已接入 Broker、一次性原生启动绑定及插件中心的通用模
 保存后需显式重启会话，首次调用宿主能力仍须用户确认。模型、渠道、地区和授权只显示查询快照，
 不代表余额、套餐或计费承诺。
 
+### GitHub 项目工作台
+
+`dfsc-github` 是社区市场内可选的数据包。DFSC 主进程会核对唯一安装、
+安装回执、包指纹和 `dfsc-community` 的固定 Git 来源，才开放 GitHub 工作台。
+包本身仅提供说明与展示资料。凭据输入和写入确认由 Desktop 创建的独立本机窗口承载。
+GitHub 凭据保存在该设备的系统保护存储中。窗口、Step Code 运行时和插件宿主模型
+Broker 各自保有原权限。可用的 GitHub 调用仅限工作台实现的动作。
+安装、启用和账户连接是独立的步骤。断开连接会移除设备中的凭据，
+GitHub 的令牌撤销由账户所有者在 GitHub 设置中完成。
+
+连接使用为此用途创建的 GitHub.com 细粒度个人访问令牌。按项目选择默认连接，
+必要时给当前会话指定覆盖连接。GitHub API 帐号、实际 Git 提交作者、
+Git 推送目标和 HTTPS／SSH 传输分开显示。仓库和端点按 GitHub 的实际权限返回，
+连接到某个帐号不授予仓库写权限。GitHub 原生 merge 的预期 SHA 与
+评审证据绑定。合并确认列出当前有效规则和经典分支保护要求的 CI 检查，
+在确认后重新读取规则、检查、PR head 和 base。GitHub 给测试合并提交报告检查时，
+按 GitHub 的规则核验该提交。缺失、等待、失败、读取不完整或不可核验都会阻止工作台合并；
+明确核验未配置必需 CI 的仓库可以继续。读取经典保护配置可能需要 Administration 读取权限；
+GitHub 在执行合并时判定其余分支保护条件。
+[GitHub 必需状态检查](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+和 [GitHub 经典分支保护](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection)。
+
+草稿 PR 创建通过分支名提交，发出前核对远端 head，响应返回后
+再次核对。GitHub 的创建接口没有预期 SHA 参数，若分支在请求期间改变，
+工作台记录待核验结果。可从该记录查询已发出动作的结果。
+[GitHub 令牌权限](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
+和 [GitHub PR 接口](https://docs.github.com/en/rest/pulls/pulls)。
+
+Release 流程从已经推送并可解析到准确提交的 tag 开始。选择附件后，工作台
+记录文件名、大小与 SHA‑256。确认后上传一份已核对的本机临时快照。
+发布要求一个处于执行状态的仓库级 tag 规则集覆盖目标 tag，
+明确限制更新和删除，且 API 返回空的绕过名单。当前核验覆盖精确 tag
+与无排除项的全量 tag 规则。规则或绕过名单无法核验时，发布入口会给出原因。
+在传输前后复核 tag。Release API 在 tag 不存在时会尝试使用
+`target_commitish` 创建 tag，工作台发送一个无法解析的 Git ref 作为后备值。
+GitHub 如何校验该字段以及组织权限和保护规则的真实组合仍需要授权测试仓库验收。
+[GitHub Release 接口](https://docs.github.com/en/rest/releases/releases)
+和 [GitHub 规则集接口](https://docs.github.com/en/rest/repos/rules)。
+
 ## 固定布局
 
 ```text

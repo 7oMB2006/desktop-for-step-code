@@ -1,0 +1,110 @@
+.git-history {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+.git-history :is(h3, p, ul) {
+  margin: 0;
+}
+.git-history-toolbar,
+.git-history-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.git-history-toolbar button[aria-pressed="true"],
+.git-history-list button[aria-pressed="true"] {
+  background: var(--control-bg, var(--surface));
+  border-color: var(--primary);
+}
+.git-history-viewport {
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.git-history-graph {
+  position: relative;
+}
+.git-history-graph svg {
+  position: absolute;
+  inset: 0;
+  fill: none;
+  stroke: var(--muted, currentColor);
+  stroke-width: 1.5px;
+}
+.git-history-graph .is-boundary {
+  stroke-dasharray: 2 3;
+}
+.git-history-node {
+  position: absolute;
+  transform: translate(-50%, -11px);
+  z-index: 1;
+  display: grid;
+  justify-items: center;
+  width: 80px;
+  padding: 3px 1px;
+  border: 0;
+  background: transparent;
+  font-size: 10px;
+  text-align: center;
+}
+.git-history-node > span {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--primary);
+  border-radius: 50%;
+  background: var(--bg);
+}
+.git-history-node[aria-pressed="true"] > span {
+  background: var(--primary);
+}
+.git-history-node :is(code, bdi) {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-inline: 2px;
+  background: var(--bg);
+}
+.git-history-list,
+.git-history-files,
+.git-history-refs {
+  list-style: none;
+  padding: 4px;
+  max-height: 280px;
+  overflow: auto;
+}
+.git-history-list > li,
+.git-history-files > li {
+  padding-block: 2px;
+}
+.git-history-list button,
+.git-history-files button {
+  max-width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.git-history-list small {
+  display: inline-block;
+  padding-inline: 4px;
+}
+.git-history-details {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.git-history-details label {
+  display: grid;
+  gap: 5px;
+  padding-inline: 4px;
+}
+.git-history-refs > li {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: baseline;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}

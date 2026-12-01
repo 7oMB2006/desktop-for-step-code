@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef } from 'react';
 import type { ButtonHTMLAttributes, MouseEvent } from 'react';
-import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
+import { Folder, FolderOpen, GitBranch, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
 import type { Preferences, Session } from './contracts';
 import { filterSessions } from './session-search';
 import { orderSessions } from './sidebar-order';
@@ -22,6 +22,7 @@ type Actions = {
   moveWorkspace: (id: string, target: string, after: boolean) => void;
   create: (path: string) => void;
   openProject: () => void;
+  openGit?: (path: string) => void;
 };
 type Props = {
   sessions: Session[];
@@ -39,6 +40,7 @@ type Props = {
   navigating: boolean;
   drag: { id: string; target?: string; after: boolean; workspaceTarget?: string } | null;
   actions: Actions;
+  gitBadge?: { path: string; branch: string | null; count: number };
 };
 const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 function IconButton({ title, children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { title: string }) {
@@ -57,7 +59,8 @@ export function SidebarTree({ actions, ...props }: Props) {
     moveWorkspace: (id, target, after) => handlers.current.moveWorkspace(id, target, after),
     create: path => handlers.current.create(path),
     openProject: () => handlers.current.openProject(),
-  }), []);
+    openGit: actions.openGit ? path => handlers.current.openGit?.(path) : undefined,
+  }), [Boolean(actions.openGit)]);
   return <MemoizedTree {...props} actions={callbacks}/>;
 }
 
@@ -120,7 +123,7 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
 
 const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const { sessions, preferences, platform, activities, disclosure, query, labelFilter = '', highlightQuery, selected, slow,
-    available, loading, navigating, drag, actions } = props;
+    available, loading, navigating, drag, actions, gitBadge } = props;
   const t = (cn: string, en: string) => preferences.language === 'zh' ? cn : en;
   const key = (path: string) => normalizedWorkspaceKey(path, platform);
   const title = (path: string) => preferences.workspaceNames?.[key(path)] || basename(path);
@@ -164,6 +167,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const renderWorkspace = ([id, group]: [string, { path: string; sessions: Session[] }]) => {
     if (searching && !group.sessions.length) return null;
     const expanded = searching || !closed.has(id);
+    const badge = gitBadge?.path === group.path ? gitBadge : undefined;
     return <section key={id} className={`workspace-group ${drag?.id === id ? 'session-dragging' : ''} ${drag?.target === id ? drag.after ? 'drop-after' : 'drop-before' : ''} ${drag?.workspaceTarget === group.path ? 'session-drop-target' : ''}`}
       aria-label={group.path} data-session-workspace={group.path} data-reorder-id={id} data-reorder-kind="workspace"
       data-reorder-group={pinned.has(id) ? '__pinned__' : '__projects__'} data-reorder-title={title(group.path)}>
@@ -182,6 +186,12 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
             const target = siblings[siblings.indexOf(id) + (event.key === 'ArrowUp' ? -1 : 1)];
             if (target) actions.moveWorkspace(id, target, event.key === 'ArrowDown');
           }}>{expanded ? <FolderOpen size={15}/> : <Folder size={15}/>}<span><SessionSearchText text={title(group.path)} query={highlightQuery}/></span></button>
+        {actions.openGit && <button type="button" className="workspace-git-button" aria-label={`${title(group.path)} · Git`}
+          title={badge ? `${badge.branch ?? t('游离 HEAD', 'Detached HEAD')} · ${badge.count}` : t('打开 Git 工作台', 'Open Git workbench')}
+          disabled={!available || loading} onClick={() => actions.openGit?.(group.path)}>
+          <GitBranch size={14} aria-hidden="true"/>
+          {badge && <><span>{badge.branch ?? 'HEAD'}</span><small>{badge.count}</small></>}
+        </button>}
         <IconButton title={t(`在 ${basename(group.path)} 新建会话`, `New session in ${basename(group.path)}`)}
           disabled={!available || loading} onClick={() => actions.create(group.path)}><Plus size={15}/></IconButton>
         <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" onClick={event => {

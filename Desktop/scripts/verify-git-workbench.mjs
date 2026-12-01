@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { _electron as electron } from 'playwright';
+import { mkdtemp } from './test-profile.mjs';
+
+const exec = promisify(execFile);
+const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-git-workbench-')));
+const project = join(profile, 'Workspace Git');
+const parallel = join(profile, 'Parallel Git');
+const unregistered = join(profile, 'Unregistered repo');
+const remote = join(profile, 'Local remote.git');
+const upstreamCheckout = join(profile, 'Upstream checkout');
+const path = 'docs/说明 文档.md';
+const env = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name))),
+  DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
+};
+delete env.ELECTRON_RUN_AS_NODE;
+const gitAt = async (cwd, ...args) => (await exec('git', ['-C', cwd, ...args], { env, windowsHide: true })).stdout.trim();
+const git = (...args) => gitAt(project, ...args);
+await mkdir(join(project, 'docs'), { recursive: true });
+await mkdir(unregistered);
+await gitAt(profile, 'init', '--bare', remote);
+await git('init', '-b', 'main');
+await git('config', 'user.name', 'Workbench Fixture');
+await git('config', 'user.email', 'fixture@example.invalid');
+await git('config', 'commit.gpgsign', 'false');
+await git('config', 'core.hooksPath', join(profile, 'no-hooks'));
+await git('config', 'core.autocrlf', 'false');
+await git('config', 'core.quotePath', 'false');
+const lines = Array.from({ length: 32 }, (_, index) => `original line ${index + 1}`);
+await writeFile(join(project, path), lines.join('\n') + '\n');
+await writeFile(join(project, 'previous.txt'), 'original contents\n');
+await git('add', '--', '.');
+await git('commit', '-m', 'fixture baseline');
+const baseline = await git('rev-parse', 'HEAD');
+await git('remote', 'add', 'origin', remote);
+await git('push', '-u', 'origin', 'main');
+await git('worktree', 'add', '-b', 'parallel', parallel, 'main');
+const changed = [...lines];
+changed[2] = 'first workspace change';
+changed[26] = 'second workspace change';
+await writeFile(join(project, path), changed.join('\n') + '\n');
+await writeFile(join(project, 'previous.txt'), 'pre-existing staged contents\n');
+await git('add', '--', 'previous.txt');
+await writeFile(join(project, 'untracked.txt'), 'untracked workspace file\n');
+await writeFile(join(parallel, 'parallel-only.txt'), 'parallel worktree file\n');
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({ theme: 'light', language: 'en', workspaces: [project, parallel] }));
+await mkdir('test-results', { recursive: true });
+
+const executablePath = process.env.DESKTOP_VERIFY_EXE;
+let app;
+let page;
+let phase = 'workbench launch';
+const checks = [];
+const errors = [];
+try {
+  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+  page = await app.firstWindow();
+  page.on('pageerror', error => errors.push(error.message));
+  await app.evaluate(({ BrowserWindow, dialog }) => {
+    const main = BrowserWindow.getAllWindows()[0];
+    main.setOpacity(0);
+    main.setIgnoreMouseEvents(true);
+    main.showInactive();
+    main.setSize(1380, 870);
+    globalThis.gitFixture = { calls: [], mode: 'cancel', finish: null };
+    dialog.showMessageBox = async (...args) => {
+      const options = args.at(-1);
+      const fixture = globalThis.gitFixture;
+      fixture.calls.push({ title: options.title, buttons: options.buttons, defaultId: options.defaultId, cancelId: options.cancelId });
+      if (fixture.mode === 'hold') return new Promise(done => {
+        fixture.finish = (approve = true) => {
+          fixture.finish = null;
+          done({ response: approve ? options.buttons.findIndex((_, index) => index !== options.cancelId) : options.cancelId });
+        };
+      });
+      return { response: fixture.mode === 'cancel' ? options.cancelId : options.buttons.findIndex((_, index) => index !== options.cancelId) };
+    };
+  });
+  await page.getByText('Step Code connected', { exact: true }).waitFor({ timeout: 60000 });
+  const panel = page.getByRole('complementary', { name: 'Git workbench', exact: true });
+  const ready = () => page.waitForFunction(() => {
+    const button = document.querySelector('#git-panel [aria-label="Refresh Git status"]');
+    return button && !button.disabled;
+  });
+  const open = async title => {
+    const projectRow = page.getByRole('region', { name: title === 'Workspace Git' ? project : parallel, exact: true });
+    await projectRow.locator('.workspace-heading').hover();
+    await projectRow.getByRole('button', { name: `${title} · Git`, exact: true }).click();
+    await panel.waitFor();
+    await ready();
+  };
+  const group = label => panel.getByRole('region', { name: label, exact: true });
+  const success = () => panel.getByText('Git operation completed.', { exact: true }).waitFor();
+  const nativeMode = mode => app.evaluate((_, mode) => { globalThis.gitFixture.mode = mode; }, mode);
+  const preparedDialog = page.getByRole('dialog', { name: 'Commit preview', exact: true });
+  const submit = message => panel.getByRole('textbox', { name: 'Commit message', exact: true }).fill(message);
+  const preview = () => panel.getByRole('button', { name: 'Preview commit', exact: true }).click();
+  const commit = () => preparedDialog.getByRole('button', { name: 'Commit all staged files', exact: true }).click();
+
+  phase = 'normal project entry and separate worktrees';
+  await open('Workspace Git');
+  await group('Untracked').getByRole('button', { name: 'Preview diff untracked.txt', exact: true }).waitFor();
+  assert.equal(await panel.getByText('parallel-only.txt', { exact: true }).count(), 0);
+  await open('Parallel Git');
+  await group('Untracked').getByRole('button', { name: 'Preview diff parallel-only.txt', exact: true }).waitFor();
+  assert.equal(await panel.getByText('untracked.txt', { exact: true }).count(), 0);
+  await open('Workspace Git');
+  await assert.rejects(page.evaluate(path => window.desktop.repositoryStatus({ kind: 'project', path }), unregistered));
+  checks.push('project-title entry opens the actual worktree; registered linked worktrees keep independent files and index');
+
+  phase = 'safe hunk staging and unstaging';
+  await group('Unstaged').getByRole('button', { name: `Preview diff ${path}`, exact: true }).click();
+  await panel.getByRole('button', { name: 'Stage hunk 1', exact: true }).click();
+  await success();
+  await ready();
+  assert.match(await git('diff', '--cached', '--', path), /first workspace change/);
+  assert.doesNotMatch(await git('diff', '--cached', '--', path), /second workspace change/);
+  assert.match(await git('diff', '--', path), /second workspace change/);
+  const stagedFile = group('Staged').getByRole('button', { name: `Preview diff ${path}`, exact: true });
+  await stagedFile.click();
+  await panel.getByRole('button', { name: 'Unstage hunk 1', exact: true }).click();
+  await success();
+  await ready();
+  assert.equal(await git('diff', '--cached', '--', path), '');
+  assert.match(await git('diff', '--', path), /first workspace change/);
+  await group('Unstaged').getByRole('button', { name: `Stage ${path}`, exact: true }).click();
+  await success();
+  await ready();
+  assert.match(await git('diff', '--cached', '--', path), /second workspace change/);
+  checks.push('staging and unstaging an approved text block touches only that block; whole-file staging preserves the other staged file');
+
+  phase = 'frozen commit preview and default cancellation';
+  await submit('Git fixture commit');
+  await panel.getByRole('button', { name: 'Branches & sync', exact: true }).click();
+  await panel.getByRole('button', { name: 'Workspace', exact: true }).click();
+  assert.equal(await panel.getByRole('textbox', { name: 'Commit message', exact: true }).inputValue(), 'Git fixture commit');
+  const cancelledTree = await git('write-tree');
+  await preview();
+  await preparedDialog.getByText('Workbench Fixture <fixture@example.invalid>', { exact: true }).waitFor();
+  await preparedDialog.getByText(cancelledTree, { exact: true }).waitFor();
+  await preparedDialog.getByRole('button', { name: /previous\.txt/ }).click();
+  await preparedDialog.locator('.turn-diff-table').getByText('pre-existing staged contents', { exact: true }).waitFor();
+  assert.match(await preparedDialog.innerText(), /commit all 2 staged files/i);
+  const dialogCount = await app.evaluate(() => globalThis.gitFixture.calls.length);
+  await commit();
+  await panel.getByText('Git operation cancelled.', { exact: true }).waitFor();
+  await ready();
+  const confirmation = await app.evaluate(() => globalThis.gitFixture.calls.at(-1));
+  assert.equal(await app.evaluate(() => globalThis.gitFixture.calls.length), dialogCount + 1);
+  assert.equal(confirmation.defaultId, confirmation.cancelId);
+  assert.ok(confirmation.buttons[confirmation.cancelId]);
+  assert.equal(await git('rev-parse', 'HEAD'), baseline);
+  assert.equal(await git('write-tree'), cancelledTree);
+
+  phase = 'external index change during native approval';
+  await nativeMode('hold');
+  await preview();
+  await preparedDialog.waitFor();
+  await commit();
+  const deadline = Date.now() + 10000;
+  while (!(await app.evaluate(() => Boolean(globalThis.gitFixture.finish)))) {
+    if (Date.now() >= deadline) assert.fail('Git commit did not request native approval');
+    await new Promise(done => setTimeout(done, 40));
+  }
+  await writeFile(join(project, 'previous.txt'), 'new staging during approval\n');
+  await git('add', '--', 'previous.txt');
+  await app.evaluate(() => globalThis.gitFixture.finish());
+  await panel.getByRole('alert').waitFor();
+  await ready();
+  assert.equal(await git('rev-parse', 'HEAD'), baseline);
+  assert.match(await git('diff', '--cached', '--', 'previous.txt'), /new staging during approval/);
+  checks.push('native cancel leaves HEAD and index intact; a concurrent index change makes the original approval stale');
+
+  phase = 'commit the exact approved index';
+  await nativeMode('approve');
+  const approvedTree = await git('write-tree');
+  await preview();
+  await preparedDialog.getByText(approvedTree, { exact: true }).waitFor();
+  await commit();
+  await panel.getByText('Committed', { exact: false }).waitFor();
+  await ready();
+  const head = await git('rev-parse', 'HEAD');
+  assert.notEqual(head, baseline);
+  assert.equal(await git('rev-parse', 'HEAD^{tree}'), approvedTree);
+  assert.equal(await git('show', '-s', '--format=%s', 'HEAD'), 'Git fixture commit');
+  assert.equal((await readFile(join(project, 'untracked.txt'), 'utf8')).trim(), 'untracked workspace file');
+  assert.equal(await gitAt(parallel, 'rev-parse', 'HEAD'), baseline);
+  assert.equal(await gitAt(parallel, 'diff', '--cached'), '');
+  checks.push('HEAD tree matches the reviewed index; other worktree and untracked contents survive the commit');
+
+  phase = 'branch and local remote operations';
+  await panel.getByRole('button', { name: 'Branches & sync', exact: true }).click();
+  const worktrees = panel.locator('.git-workbench-worktrees');
+  const projectWorktree = worktrees.getByRole('listitem').filter({ has: page.getByText(project, { exact: true }) });
+  await projectWorktree.getByText('Current', { exact: true }).waitFor();
+  assert.equal(await worktrees.getByText('Current', { exact: true }).count(), 1);
+  await panel.getByRole('combobox', { name: 'Branch to switch to', exact: true }).selectOption('parallel');
+  await panel.getByText('This branch is already checked out in', { exact: false }).waitFor();
+  assert.equal(await panel.getByRole('button', { name: 'Switch branch', exact: true }).isDisabled(), true);
+  await panel.getByRole('textbox', { name: 'New branch name', exact: true }).fill('fixture-topic');
+  await panel.getByRole('button', { name: 'Create branch', exact: true }).click();
+  await success();
+  await ready();
+  assert.equal(await git('rev-parse', 'refs/heads/fixture-topic'), head);
+  assert.equal(await git('branch', '--show-current'), 'main');
+  assert.equal(await panel.getByRole('textbox', { name: 'Destination branch for push', exact: true }).inputValue(), 'main');
+  await panel.getByRole('button', { name: 'Push', exact: true }).click();
+  await success();
+  await ready();
+  assert.equal(await gitAt(remote, 'rev-parse', 'refs/heads/main'), head);
+
+  await gitAt(profile, 'clone', '--branch', 'main', remote, upstreamCheckout);
+  const upstreamGit = (...args) => gitAt(upstreamCheckout, ...args);
+  await upstreamGit('config', 'user.name', 'Upstream Fixture');
+  await upstreamGit('config', 'user.email', 'fixture@example.invalid');
+  await upstreamGit('config', 'commit.gpgsign', 'false');
+  await writeFile(join(upstreamCheckout, 'upstream.txt'), 'Fast-forward target\n');
+  await upstreamGit('add', '--', 'upstream.txt');
+  await upstreamGit('commit', '-m', 'advance local upstream');
+  await upstreamGit('push', 'origin', 'main');
+  const upstreamHead = await upstreamGit('rev-parse', 'HEAD');
+  await panel.getByRole('button', { name: 'Fetch', exact: true }).click();
+  await success();
+  await ready();
+  assert.equal(await git('rev-parse', 'refs/remotes/origin/main'), upstreamHead);
+  assert.equal(await git('rev-parse', 'HEAD'), head);
+  await panel.getByRole('button', { name: 'Fast-forward pull', exact: true }).click();
+  await success();
+  await ready();
+  assert.equal(await git('rev-parse', 'HEAD'), upstreamHead);
+  assert.equal((await readFile(join(project, 'untracked.txt'), 'utf8')).trim(), 'untracked workspace file');
+  await panel.getByRole('combobox', { name: 'Branch to switch to', exact: true }).selectOption('fixture-topic');
+  await panel.getByRole('button', { name: 'Switch branch', exact: true }).click();
+  await success();
+  await ready();
+  assert.equal(await git('branch', '--show-current'), 'fixture-topic');
+  checks.push('branch creation and worktree occupancy, normal push, fetch, fast-forward pull, and branch switch operate on their explicit targets');
+
+  phase = 'development graph selects exact commit and diff';
+  await panel.getByRole('button', { name: 'History', exact: true }).click();
+  const history = panel.getByRole('region', { name: 'Development history', exact: true });
+  const graph = history.getByLabel('Browse development graph from left to right', { exact: true });
+  const details = history.locator('.git-history-details');
+  const checkoutHead = await git('rev-parse', 'HEAD');
+  assert.equal(checkoutHead, head);
+  assert.equal(await git('rev-parse', `${upstreamHead}^`), checkoutHead);
+  const displayedHistory = await page.evaluate(workspace => window.desktop.repositoryGitHistory({ kind: 'project', path: workspace }), project);
+  const upstreamPosition = displayedHistory.commits.findIndex(commit => commit.sha === upstreamHead);
+  const checkoutPosition = displayedHistory.commits.findIndex(commit => commit.sha === checkoutHead);
+  assert.ok(upstreamPosition >= 0 && checkoutPosition > upstreamPosition, 'the newer upstream commit must precede the checkout HEAD in the history response');
+  await details.getByRole('heading', { name: 'Git fixture commit', exact: true }).waitFor();
+  await details.locator(`code[title="${checkoutHead}"]`).waitFor();
+  const initiallySelected = graph.getByRole('button', { pressed: true });
+  await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
+  const marker = await initiallySelected.locator('span').evaluate(node => {
+    const style = getComputedStyle(node);
+    return { border: style.borderTopStyle, stroke: style.borderTopColor, fill: style.backgroundColor };
+  });
+  assert.equal(marker.border, 'solid');
+  assert.equal(marker.fill, marker.stroke, 'the selected commit must use a visible filled marker');
+
+  const selectCommit = async (sha, subject) => {
+    const node = graph.getByRole('button').filter({ has: page.getByText(sha.slice(0, 8), { exact: true }) });
+    await node.click();
+    assert.equal(await node.getAttribute('aria-pressed'), 'true');
+    await details.getByRole('heading', { name: subject, exact: true }).waitFor();
+    await details.locator(`code[title="${sha}"]`).waitFor();
+  };
+  await selectCommit(upstreamHead, 'advance local upstream');
+  await selectCommit(checkoutHead, 'Git fixture commit');
+  await details.getByText('Workbench Fixture', { exact: true }).waitFor();
+  await details.getByRole('button', { name: /previous\.txt/ }).click();
+  await details.locator('.turn-diff-table').getByText('new staging during approval', { exact: true }).waitFor();
+  checks.push('the graph defaults to the real checkout HEAD before clicks, selects both commits by SHA, and opens the reviewed commit diff');
+  assert.deepEqual(errors, []);
+  await writeFile('test-results/git-workbench.json', JSON.stringify({ checks, errors, baseline, head }, null, 2));
+  console.log(`Git workbench acceptance: ${checks.length} scenarios passed`);
+} catch (error) {
+  console.error(`Git workbench acceptance failed during ${phase}`);
+  await page?.screenshot({ path: 'test-results/git-workbench-failure.png', animations: 'disabled', timeout: 3000 }).catch(() => {});
+  throw error;
+} finally {
+  await app?.evaluate(() => {
+    if (!globalThis.gitFixture) return;
+    globalThis.gitFixture.mode = 'cancel';
+    globalThis.gitFixture.finish?.(false);
+  }).catch(() => {});
+  await app?.close();
+}

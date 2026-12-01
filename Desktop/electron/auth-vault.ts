@@ -1,4 +1,4 @@
-import type { safeStorage as safeStorageType } from 'electron';
+import { assertSystemCredentialStorage, type SystemCredentialStorage } from './system-credential-storage';
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -7,7 +7,7 @@ import { PLUGIN_HOST_ACCOUNT_FIELD } from './plugin-host-account';
 import { WEB_SEARCH_FIELD } from './web-search-config';
 
 type AuthData = Record<string, unknown>;
-type SafeStorageLike = Pick<typeof safeStorageType, 'isEncryptionAvailable' | 'encryptString' | 'decryptString'>;
+type SafeStorageLike = SystemCredentialStorage;
 
 async function optionalFile(path: string): Promise<Buffer | undefined> {
   try { return await readFile(path); }
@@ -78,7 +78,7 @@ export class AuthVault {
 
   async load(): Promise<AuthData> {
     const safeStorage = await this.backend();
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('System credential protection is unavailable');
+    assertSystemCredentialStorage(safeStorage);
     const retired = await optionalFile(this.retiredPath);
     if (retired) {
       if (Object.keys(parseAuth(retired.toString('utf8'))).length !== 0) {
@@ -114,11 +114,11 @@ export class AuthVault {
 
   async save(data: AuthData): Promise<void> {
     const safeStorage = await this.backend();
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('System credential protection is unavailable');
+    assertSystemCredentialStorage(safeStorage);
     const encrypted = safeStorage.encryptString(JSON.stringify(data));
     const temp = `${this.path}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temp, encrypted, { flag: 'wx' });
+      await writeFile(temp, encrypted, { flag: 'wx', mode: 0o600 });
       await rename(temp, this.path);
     } catch (error) {
       await unlink(temp).catch(() => {});

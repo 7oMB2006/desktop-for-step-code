@@ -2195,9 +2195,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       runtime: bundledStepCode(runtimeManifest),
     };
     case 'updateState': return { ...updates.snapshot(), transfer: installer.snapshot() };
-    case 'checkUpdates': await updates.check(); return { ...updates.snapshot(), transfer: installer.snapshot() };
+    case 'checkUpdates':
+      if (process.platform === 'linux') throw new Error('Automatic updates are unavailable for the experimental Linux archive');
+      await updates.check(); return { ...updates.snapshot(), transfer: installer.snapshot() };
     case 'openUpdate': return shell.openExternal(updates.openTarget(args[0]));
     case 'downloadUpdate': {
+      if (process.platform === 'linux') throw new Error('Automatic updates are unavailable for the experimental Linux archive');
       await maintainUpdateCache();
       const state = updates.snapshot();
       if (!state.updateAvailable || !state.release) throw new Error('No available update');
@@ -2205,6 +2208,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'cancelUpdateDownload': return installer.cancel();
     case 'installUpdate': {
+      if (process.platform === 'linux') throw new Error('Automatic updates are unavailable for the experimental Linux archive');
       if (!window || window.isDestroyed() || quitPending) throw new Error('Window unavailable');
       const zh = preferences.language === 'zh';
       const confirmation = await dialog.showMessageBox(window, {
@@ -4365,7 +4369,7 @@ else app.whenReady().then(async () => {
     return { systemDark: nativeTheme.shouldUseDarkColors };
   });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'"] } }));
-  window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !backgroundAcceptance, webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, ...(backgroundAcceptance ? { backgroundThrottling: false } : {}) } });
+  window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform !== 'win32' ? 'icon.png' : 'icon.ico') : resolve(process.platform !== 'win32' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !backgroundAcceptance, webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, ...(backgroundAcceptance ? { backgroundThrottling: false } : {}) } });
   watchComposerWindow(window);
   miniChat = new MiniChatWindow({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
@@ -4442,7 +4446,7 @@ else app.whenReady().then(async () => {
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
   try {
-    tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'tray.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/tray.png' : 'build/icon.ico'),
+    tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform !== 'win32' ? 'tray.png' : 'icon.ico') : resolve(process.platform !== 'win32' ? 'build/tray.png' : 'build/icon.ico'),
       () => preferences.language, showMainWindow, () => app.quit(), {
         theme: resolvedTheme, colors: resolvedColors, material: themeMaterial, motion: () => preferences.themeMotion !== false,
         quitting: () => quitting, noFocus: backgroundAcceptance,

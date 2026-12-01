@@ -10,8 +10,13 @@ process.on('message', (message: any) => {
   try {
     if (message.type === 'start' && !pty) {
       const initialize = "if (Get-Module -ListAvailable PSReadLine) { Import-Module PSReadLine; Set-PSReadLineOption -HistorySaveStyle SaveNothing; if ((Get-Command Set-PSReadLineOption).Parameters.ContainsKey('PredictionSource')) { Set-PSReadLineOption -PredictionSource None } }";
-      pty = spawn(message.shell, process.platform === 'win32' ? ['-NoLogo', '-NoProfile', '-NoExit', '-Command', initialize] : ['-l'], {
-        name: 'xterm-256color', cwd: message.cwd, env: process.env,
+      const linux = process.platform === 'linux';
+      const args = process.platform === 'win32' ? ['-NoLogo', '-NoProfile', '-NoExit', '-Command', initialize]
+        : linux ? ['--noprofile', '--norc', '-i'] : ['-l'];
+      // Keep the integrated Linux shell out of the user's Bash startup files and history.
+      const env = linux ? { ...process.env, HISTFILE: '/dev/null', HISTSIZE: '0', HISTFILESIZE: '0' } : process.env;
+      pty = spawn(message.shell, args, {
+        name: 'xterm-256color', cwd: message.cwd, env,
         cols: message.cols, rows: message.rows, useConpty: true,
       });
       send({ type: 'ready' });

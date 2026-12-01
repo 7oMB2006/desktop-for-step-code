@@ -10,7 +10,7 @@ import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.
 
 const upstream = resolve(process.argv[2] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
 const runtime = resolve(process.argv[3] ?? 'runtime');
-if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
+if (!((['win32', 'linux'].includes(process.platform) && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows/Linux x64 or macOS arm64/x64');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
 const { name: baseline, manifest: integrationManifest } = await readRuntimeBaseline();
 const platformManifest = integrationManifest.platforms?.[process.platform];

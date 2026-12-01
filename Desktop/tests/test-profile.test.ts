@@ -169,7 +169,8 @@ test('canonical paths remain registered when created under a symlinked parent', 
 test('acceptance scripts use the shared creator and do not bypass registered root cleanup', () => {
   const scripts = fileURLToPath(new URL('../scripts/', import.meta.url));
   for (const name of readdirSync(scripts).filter(name => name.endsWith('.mjs'))) {
-    if (['test-profile.mjs', 'package-macos.mjs'].includes(name)) continue;
+    // Packaging stages contain build inputs, not user/test profiles.
+    if (['test-profile.mjs', 'package-macos.mjs', 'package-linux.mjs'].includes(name)) continue;
     const source = readFileSync(join(scripts, name), 'utf8');
     const tree = ts.createSourceFile(name, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
     const imported = new Map<string, string>();

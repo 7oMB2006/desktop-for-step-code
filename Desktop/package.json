@@ -16,7 +16,8 @@
     "stage:runtime": "node scripts/stage-runtime.mjs",
     "package": "pnpm build && pnpm stage:runtime && electron-builder --win nsis --x64",
     "start": "electron .",
-    "package:mac": "pnpm build && pnpm stage:runtime && node scripts/package-macos.mjs"
+    "package:mac": "pnpm build && pnpm stage:runtime && node scripts/package-macos.mjs",
+    "package:linux": "pnpm build && pnpm stage:runtime && node scripts/package-linux.mjs"
   },
   "dependencies": {
     "@number-flow/react": "0.6.2",

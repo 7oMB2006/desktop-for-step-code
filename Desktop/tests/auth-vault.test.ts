@@ -17,7 +17,7 @@ const mask = (buffer: Buffer) => {
   return bytes;
 };
 const safeStorageMock = {
-  isEncryptionAvailable: () => true,
+  isEncryptionAvailable: () => true, getSelectedStorageBackend: () => 'gnome_libsecret' as const,
   encryptString: (plain: string) => mask(Buffer.from(plain, 'utf8')),
   decryptString: (buffer: Buffer) => mask(buffer).toString('utf8'),
 };

@@ -62,8 +62,8 @@ export class TerminalSessions {
     const number = (this.numbers.get(directory) ?? 0) + 1;
     this.numbers.set(directory, number);
     const pwsh = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe');
-    const shell = process.platform === 'darwin' ? '/bin/zsh' : existsSync(pwsh) ? pwsh : join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const entry: Entry = { info: { id: randomUUID(), cwd, title: `${process.platform === 'darwin' ? 'zsh' : 'PowerShell'} ${number}`, status: 'starting', cols, rows }, chunks: [], bytes: 0, seq: 0 };
+    const shell = process.platform === 'linux' ? '/bin/bash' : process.platform === 'darwin' ? '/bin/zsh' : existsSync(pwsh) ? pwsh : join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const entry: Entry = { info: { id: randomUUID(), cwd, title: `${process.platform === 'linux' ? 'bash' : process.platform === 'darwin' ? 'zsh' : 'PowerShell'} ${number}`, status: 'starting', cols, rows }, chunks: [], bytes: 0, seq: 0 };
     this.entries.set(entry.info.id, entry);
     const child = spawn(this.node, [this.host], { cwd, env: terminalEnvironment(process.env),
       windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });

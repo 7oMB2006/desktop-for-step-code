@@ -55,7 +55,7 @@ async function regularPath(root: string, path: string) {
     current = join(current, part);
     if ((await lstat(current)).isSymbolicLink()) throw new Error('Unsupported file');
   }
-  if (!(await lstat(target)).isFile() || resolve(await realpath(target)).toLowerCase() !== target.toLowerCase())
+  if (!(await lstat(target)).isFile() || (process.platform === 'linux' ? resolve(await realpath(target)) !== target : resolve(await realpath(target)).toLowerCase() !== target.toLowerCase()))
     throw new Error('Unsupported file');
   return target;
 }

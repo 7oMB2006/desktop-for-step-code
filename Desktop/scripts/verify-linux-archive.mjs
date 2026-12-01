@@ -43,7 +43,7 @@ try {
  await page.getByText('ARCHIVE_RUNTIME_REPLY_270',{exact:true}).first().waitFor({timeout:60000});
  console.log('reply received');
  const snapshot=await page.evaluate(()=>window.desktop.snapshot());const sessionId=snapshot.state.sessionId;
- checks.push('bundled v017 runtime local simulated model conversation');
+ checks.push('bundled runtime local simulated model conversation');
  const terminal=await page.evaluate(id=>window.desktop.terminalCreate(id),snapshot.runtimeId);
  await page.evaluate(id=>window.desktop.terminalWrite(id,"printf 'ARCHIVE_PTY_%s\\n' OK\r"),terminal.id);
  await page.waitForFunction(async()=>JSON.stringify(await window.desktop.terminalList()).includes('ARCHIVE_PTY_OK'),undefined,{timeout:15000});

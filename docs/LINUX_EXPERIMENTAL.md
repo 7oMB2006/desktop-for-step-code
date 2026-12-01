@@ -1,31 +1,28 @@
 # Linux x86_64 experimental archive
 
-This local port starts at Desktop commit `6bb5801852dfbe3503fd856aacb01a4ffc8535dd`
-(PR #270). It does not merge/rebase the old Linux draft or change the Windows
-1.0.0 release. Default runtime remains v017, upstream
-`29eb460780489801ce8afc8bffc1a2efae7cbded`, with the current verified Desktop patches.
-No remote publication, push, PR, real OAuth or paid model calls are part of this work.
+This port restores the previous Linux work on Desktop main at
+`c1844945d14c3d6c413bdaf6a0d903fbfa70b0dd` (PR #293). It uses the same default
+v018 runtime as Windows and macOS, pinned to upstream
+`5309624e5deff3d8fee031f0853fe7e07bc68801` with the Desktop patches.
 
 ## Requirements and launch
 
-Tested on Debian 13 x86_64, glibc 2.41, Linux 6.18.57. Other distributions and
-older glibc versions are unverified. A graphical X11/Wayland session, Bash,
-working Chromium user namespaces or correctly installed system sandbox helper,
-and an unlocked Secret Service/KWallet system keyring are required. Do not use
-`--no-sandbox`, `--disable-setuid-sandbox`, or a plaintext password store.
+The development build uses Debian 13 x86_64 and glibc 2.41. A graphical session,
+Bash, a working Chromium sandbox and an unlocked Secret Service or KWallet
+keyring are required. Distro and glibc compatibility require separate checks.
 
 ```sh
-sha256sum DFSC-0.6.0-experimental-linux-x86_64.tar.gz
+sha256sum DFSC-1.0.5-experimental-linux-x86_64.tar.gz
 mkdir dfsc-test
- tar -xzf DFSC-0.6.0-experimental-linux-x86_64.tar.gz -C dfsc-test
+tar -xzf DFSC-1.0.5-experimental-linux-x86_64.tar.gz -C dfsc-test
 ./dfsc-test/linux-unpacked/dfsc
 ```
 
-The archive includes native x64 Electron 44.4.5, Node 24.22.3, v017 runtime,
+The archive includes native x64 Electron 44.4.5, Node 24.22.3, the v018 runtime,
 and node-pty 1.1.0 built for bundled Node. Linux private background-directory
 identity also checks creation time to reject a replaced directory even when its
 inode is immediately reused. No system Node installation is needed
-to launch. This is an unsigned portable experimental archive, not an installer.
+to launch. This is an unsigned, portable experimental archive.
 Linux automatic update operations are explicitly unavailable so Windows assets
 cannot be offered as Linux updates. External application discovery, desktop
 integration, distribution packaging and real account login remain outside acceptance.
@@ -41,11 +38,9 @@ The cloud build used its existing HTTPS proxy with `NODE_USE_ENV_PROXY=1` and
 ```sh
 git clone https://github.com/7oMB2006/desktop-for-step-code.git dfsc-linux
 cd dfsc-linux
-git switch -c experimental/linux-x64-270 6bb5801852dfbe3503fd856aacb01a4ffc8535dd
-git apply /path/to/linux-x64.patch
-git clone https://github.com/stepfun-ai/Step-Code.git Step-Code
-git -C Step-Code checkout --detach 29eb460780489801ce8afc8bffc1a2efae7cbded
-node scripts/apply-step-code-desktop-patch.mjs Step-Code patches/v017/step-code-desktop.patch
+git switch -c experimental/linux-x64 c1844945d14c3d6c413bdaf6a0d903fbfa70b0dd
+git am /path/to/linux-x64-main.mbox
+node scripts/ci-step-code.mjs
 (cd Step-Code && corepack pnpm install --frozen-lockfile && corepack pnpm build:offline)
 cd Desktop
 corepack pnpm install --frozen-lockfile
@@ -56,9 +51,8 @@ corepack pnpm stage:runtime
 node scripts/package-linux.mjs /absolute/writable/output
 ```
 
-The recipe reproduces the build process; byte-identical tar output is not claimed
-because generated artifacts and archive metadata contain timestamps. The
-handoff SHA-256 identifies the actual accepted archive.
+Generated artifacts and archive metadata can contain timestamps. Use the
+candidate's SHA-256 to identify the exact archive being tested.
 
 ## Archive acceptance
 
@@ -67,14 +61,14 @@ checks against an existing build directory alone are insufficient.
 
 ```sh
 mkdir /absolute/fresh-extract
-tar -xzf /absolute/output/DFSC-0.6.0-experimental-linux-x86_64.tar.gz -C /absolute/fresh-extract
+tar -xzf /absolute/output/DFSC-1.0.5-experimental-linux-x86_64.tar.gz -C /absolute/fresh-extract
 node scripts/verify-linux-package.mjs /absolute/fresh-extract/linux-unpacked
 # Run in a disposable graphical/DBus session with a disposable unlocked keyring.
 node scripts/verify-linux-archive.mjs /absolute/fresh-extract/linux-unpacked/dfsc /absolute/evidence/native
 node scripts/verify-linux-negative.mjs /absolute/fresh-extract/linux-unpacked/dfsc /absolute/evidence/negative
 ```
 
-`verify-linux-archive` uses the standard packaged executable, the current v017
+`verify-linux-archive` uses the standard packaged executable, the bundled
 runtime, local OpenAI-compatible SSE fixtures and synthetic credentials. It
 checks native PTY, encrypted credential migration, 0600 mode, clean exits and
 conversation recovery after restarting the same isolated profile. Playwright
@@ -87,9 +81,3 @@ password store, confirms startup refuses credential access, leaves the
 synthetic migration source untouched, and writes no encrypted credential file.
 Unit tests additionally cover an encryption-available `basic_text` backend,
 unknown/absent backends, all allowed keyrings and Windows/macOS policy.
-
-The handoff includes an archive fault-injection receipt: a separate copy of the
-tar had only the main executable's mode changed to 0644. Its extracted normal
-entry failed with EACCES while the untouched build directory remained executable.
-The accepted archive was not altered. This is a simulated packaging regression,
-not a claim that the final archive contains that defect.

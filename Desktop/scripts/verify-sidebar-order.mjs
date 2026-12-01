@@ -71,16 +71,22 @@ const settle = locator => locator.evaluate(async element => {
   await Promise.all(element.getAnimations({ subtree: true }).filter(animation => animation.effect?.getTiming().iterations !== Infinity)
     .map(animation => animation.finished.catch(() => {})));
 });
-async function drag(page, from, to, after = false, cancel = false) {
+async function openProjectMenu(page, group) {
   await settleLayout(page.locator('.workspace-tree'));
+  await group.locator('.workspace-heading').click({ button: 'right' });
+}
+async function drag(page, from, to, after = false, cancel = false) {
+  const scrollArea = page.locator('.workspace-tree');
+  await from.evaluate(element => element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }));
+  await settleLayout(scrollArea);
   await from.hover({ position: { x: 65, y: 17 } });
   await page.mouse.down();
   await page.locator('.session-drag-preview').waitFor();
-  await settleLayout(page.locator('.workspace-tree'));
+  await settleLayout(scrollArea);
   // Re-resolve the target after the hold; native/package layout can settle meanwhile.
   const target = await to.boundingBox();
   assert.ok(target, 'the drag destination is visible');
-  const tree = await page.locator('.workspace-tree').boundingBox();
+  const tree = await scrollArea.boundingBox();
   assert.ok(tree, 'the sidebar scroll area is visible');
   // Locator.hover can scroll a project to the edge and trigger edge-autoscroll.
   // Keep the pointer in the visible destination half, outside the 32px edge zones.
@@ -89,7 +95,7 @@ async function drag(page, from, to, after = false, cancel = false) {
   assert.ok(top <= bottom, 'the intended drop half has a visible area away from edge-autoscroll');
   dragDestination = { target: await to.getAttribute('data-reorder-id'), after,
     x: target.x + Math.min(65, target.width / 2), y: (top + bottom) / 2, bounds: target, tree };
-  await page.mouse.move(dragDestination.x, dragDestination.y, { steps: 8 });
+  await page.mouse.move(dragDestination.x, dragDestination.y);
   if (await to.getAttribute('data-reorder-kind') === 'workspace') {
     await page.waitForFunction(({ id, after }) =>
       [...document.querySelectorAll('[data-reorder-kind="workspace"]')].some(row =>
@@ -154,13 +160,13 @@ try {
   await drag(page, project(page, 2).locator('.workspace-toggle'), project(page, 0));
   await waitOrder(page, [key(projects[2]), key(projects[0]), key(projects[1])]);
   assert.equal(await project(page, 2).locator('.workspace-toggle').getAttribute('aria-expanded'), 'true', 'drag must not toggle project');
-  await project(page, 0).locator('.workspace-heading').click({ button: 'right' });
+  await openProjectMenu(page, project(page, 0));
   await page.getByRole('menuitem', { name: '置顶项目', exact: true }).click();
   await page.locator('.pinned-projects').waitFor();
   assert.equal(await page.locator('.workspace-tree').evaluate(tree => tree.firstElementChild.classList.contains('independent-group')), true);
   assert.equal(await page.locator('.pinned-projects > .section-label button').count(), 0);
   assert.equal(await page.locator(`[data-reorder-kind="workspace"][data-reorder-id="${key(projects[0])}"]`).count(), 1);
-  await project(page, 1).locator('.workspace-heading').click({ button: 'right' });
+  await openProjectMenu(page, project(page, 1));
   await page.getByRole('menuitem', { name: '置顶项目', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.pinned-projects > .workspace-group').length === 2);
   await drag(page, project(page, 1).locator('.workspace-toggle'), project(page, 0));
@@ -215,7 +221,7 @@ try {
   await page.getByRole('button', { name: '添加工作区', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.new-chat')?.disabled);
   assert.deepEqual((await page.evaluate(() => window.desktop.snapshot())).preferences.workspaces.map(key), [key(projects[2]), key(projects[0]), key(projects[1])]);
-  await project(page, 0).locator('.workspace-heading').click({ button: 'right' });
+  await openProjectMenu(page, project(page, 0));
   await page.getByRole('menuitem', { name: '取消置顶', exact: true }).click();
   await page.waitForFunction(() => document.querySelectorAll('.pinned-projects > .workspace-group').length === 1);
   assert.deepEqual(await projectOrder(page), [key(projects[1]), key(projects[2]), key(projects[0])]);
@@ -394,7 +400,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.session-row.selected')?.dataset.reorderId === 'sidebar-4' &&
     !document.querySelector('.new-chat')?.disabled);
   const relocatedGroup = page.locator(`[data-reorder-kind="workspace"][data-reorder-id="${key(relocated)}"]`);
-  await relocatedGroup.locator('.workspace-heading').click({ button: 'right' });
+  await openProjectMenu(page, relocatedGroup);
   await page.getByRole('menuitem', { name: '移除项目…', exact: true }).click();
   const removal = page.getByRole('dialog', { name: '移除项目', exact: true });
   await removal.waitFor();
@@ -408,7 +414,7 @@ try {
   await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
   await page.reload();
   await relocatedGroup.waitFor();
-  await relocatedGroup.locator('.workspace-heading').click({ button: 'right' });
+  await openProjectMenu(page, relocatedGroup);
   await page.getByRole('menuitem', { name: '移除项目…', exact: true }).click();
   await removal.waitFor();
   await settle(page.locator('.project-removal-backdrop'));

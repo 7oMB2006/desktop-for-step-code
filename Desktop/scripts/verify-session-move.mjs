@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { expectCronBlockedMove } from './expect-cron-blocked-move.mjs';
 import { waitForSessionFixtureTools } from './session-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-session-move-')));
 const root = join(profile, 'step-runtime');
@@ -188,11 +189,17 @@ try {
     await page.getByRole('menuitem', { name: '移至项目…', exact: true }).click();
     await dialog().getByRole('radio').first().check();
     await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setSize(width, 900), width);
+    await page.waitForFunction(narrow => (innerWidth <= 760) === narrow, width <= 760);
+    await settleLayout(dialog());
     assert.equal(await dialog().evaluate(element => element.scrollWidth <= element.clientWidth + 1), true);
     await page.screenshot({ path: `test-results/session-move-${theme}-${width}.png`, animations: 'disabled' });
     await page.keyboard.press('Escape');
+    await dialog().waitFor({ state: 'detached' });
   }
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1200, 900));
+  // Native resize can return before Chromium leaves the compact sidebar layout.
+  await page.waitForFunction(() => innerWidth > 760 && document.querySelector('.sidebar')?.inert === false);
+  await settleLayout(row(page, 'move-one'));
   await row(page, 'move-one').click({ button: 'right' });
   await page.getByRole('menuitem', { name: '移至项目…', exact: true }).click();
   await dialog().getByRole('radio').first().check();

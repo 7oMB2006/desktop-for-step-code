@@ -481,9 +481,8 @@ function App() {
     ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(data.preferences.workspace!))
     : undefined;
   const gitPath = gitProject ?? activeGitProject;
-  const gitRuntimeId = !data.draftId && data.status === 'connected' ? data.runtimeId : undefined;
-  const gitScope = useMemo<GitWorkbenchScope | undefined>(() => gitPath ? { kind: 'project', path: gitPath }
-    : gitRuntimeId ? { kind: 'session', runtimeId: gitRuntimeId } : undefined, [gitPath, gitRuntimeId]);
+  const gitScope = useMemo<Extract<GitWorkbenchScope, { kind: 'project' }> | undefined>(() => gitPath ? { kind: 'project', path: gitPath }
+    : undefined, [gitPath]);
   const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => gitPath ? { workspace: gitPath,
     remote: githubWorkbenchRemote?.workspace === gitPath ? githubWorkbenchRemote.remote : undefined,
   } : undefined, [gitPath, githubWorkbenchRemote]);
@@ -1047,7 +1046,7 @@ function App() {
     setGitHubTarget({ scope, pull, workspaceName: workspaceTitle(scope.workspace), sessionName: session ? sessionTitle(session, t('会话', 'Conversation')) : undefined });
   };
   const closeGitHubWorkspace = () => { setGitHubTarget(undefined); setGitHubWorkbenchVersion(value => value + 1); };
-  function openGitWorkbench(path?: string) {
+  function openGitWorkbench(path: string) {
     setGitProject(path);
     setCompactSidebarOpen(false);
     setUsageOpen(false); setRemoteOpen(false); setScheduledOpen(false); setPluginsOpen(false); setFulltextOpen(false);
@@ -3168,7 +3167,7 @@ function App() {
       overlay={!summarySpace} runtimeId={data.runtimeId} messages={data.messages} busy={busy} language={data.preferences.language}
       onClose={closeRightPanel} onError={setError}/>
     {visibleRightPanel === 'git' && !details && gitScope && <GitWorkbenchPanel
-      key={`${panelOwner}:${gitPath ?? gitRuntimeId}`} scope={gitScope}
+      key={`${panelOwner}:${gitScope.path}`} scope={gitScope}
       busy={gitPath ? Boolean(data.runtimes?.some(runtime => (runtime.status === 'running' || runtime.status === 'waiting')
         && workspaceKey(runtime.cwd) === workspaceKey(gitPath)))
         || (gitPath === activeGitProject && busy) : busy}
@@ -3315,9 +3314,6 @@ function App() {
           setDetails(''); setRightPanel(!details && visibleRightPanel === 'btw' ? null : 'btw');
         }}><MessageCircleQuestion size={18}/></IconButton>
       <IconButton title={t('变更', 'Changes')} data-tooltip-side="left" aria-controls="review-panel" aria-pressed={!details && visibleRightPanel === 'review'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'review' ? null : 'review'); }}><FileDiff size={18} strokeWidth={1.5}/></IconButton>
-      <IconButton title="Git" data-tooltip-side="left" aria-controls="git-panel" aria-pressed={!details && visibleRightPanel === 'git'}
-        disabled={!gitScope || loading}
-        onClick={() => { if (!details && visibleRightPanel === 'git') closeRightPanel(); else openGitWorkbench(); }}><GitBranch size={18}/></IconButton>
       <IconButton title={t('终端', 'Terminal')} data-tooltip-side="left" aria-controls="terminal-panel" aria-pressed={terminalOpen}
         onClick={toggleTerminal}><Terminal size={18}/></IconButton>
       <IconButton title={t('浏览器', 'Browser')} data-tooltip-side="left" aria-controls="browser-panel" aria-pressed={!details && visibleRightPanel === 'browser'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'browser' ? null : 'browser'); }}><Globe size={18}/></IconButton>

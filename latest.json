@@ -1,35 +1,35 @@
 {
   "schemaVersion": 1,
   "repository": "7oMB2006/desktop-for-step-code",
-  "generatedAt": "2026-11-29T12:48:01.335Z",
+  "generatedAt": "2026-12-01T08:05:17.911Z",
   "channels": {
     "stable": {
-      "version": "1.0.4",
-      "tag": "v1.0.4",
-      "name": "v1.0.4 (Windows / macOS)",
+      "version": "1.0.5",
+      "tag": "v1.0.5",
+      "name": "v1.0.5 (Windows x64)",
       "prerelease": false,
-      "notes": "## 会话中的图和图片\n\n- Mermaid 图表直接显示在会话正文中，颜色随客户端主题变化。可以放大、拖动、查看原尺寸或切回源码，也可复制 PNG、保存 SVG。\n- 图表语法有误时，可以把源码和出错位置一起引用给 Agent，让它针对这张图修改。\n- 会话工作区中的受支持图片可在正文直接预览。远程图片保留为引用，不会因打开会话而自动加载。\n- 正在跟随最新回复时，图片展开后仍保持贴底；向上读历史时不会被拉回底部。\n\n## 个人子代理\n\n- 在「设置 → 子代理」创建并管理自己的角色，为它指定提示词、工具和模型。现有内置角色仍可配置。\n- 这是客户端的个人设置，不向第三方插件开放子代理，也不包含 Agent Team。\n\n## 插件管理\n\n- 修复插件更新预检和卡片布局；重载插件时，无关任务运行不会再被误报为目标插件占用。\n\n## macOS Apple Silicon 补发\n\nMac 版从 1.0.0 直接更新到 1.0.4，新增会话 Mermaid 和本地图片、个人子代理和本地脱敏反馈导出，并补齐星辰巡航设置。Agent 打开本地预览会请求确认，已共享的原标签仅允许查看。\n\n## 安装\n\n- Windows x64 已有客户端可直接覆盖安装，无需先卸载。安装包未签名，Windows 可能显示 SmartScreen 提示。\n- macOS Apple Silicon（macOS 13.5 或以上）请下载 `Desktop.for.Step.Code.1.0.4.arm64.zip`，退出旧版后解压并替换「应用程序」中的旧应用。可用 `SHA256SUMS-macos-arm64.txt` 核对 ZIP。应用没有 Developer ID 签名，未公证，首次打开时可能遇到 macOS 安全提示。\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.4",
-      "publishedAt": "2026-11-29T11:52:05Z",
+      "notes": "# Desktop for Step Code 1.0.5\r\n\r\n相对上一稳定版 `1.0.4` 的更新：\r\n\r\n- **会话标签**：在侧栏右键菜单快速添加或取消标签，常用和最近使用的标签可直接点选。「更多」提供完整预设和自定义 Emoji；红、黄、绿也可作为手动状态。标签显示在原状态图标列，不挤占标题；可在会话搜索中按标签筛选，默认列表顺序不变。\r\n- **迁移中心**：按来源选择 Step Code、Codex、Claude Code、OpenCode、DSH 或 ZCode，再勾选要扫描的会话、Skills 或两者。也可从旧 Desktop for Step Code 资料导入会话。迁移创建 Desktop 副本，不改动来源；Windows 可以手动选择已经可访问的 WSL 位置。\r\n- **批量迁移 Skills**：预览文档及附属文件，遇到同名可改名或跳过；导入后默认停用。「预览下一项」复用审批按钮的流动高亮，并遵循减少动态效果设置。MCP、全局指令和子代理不在迁移范围。\r\n- **Remote 与飞书**：空闲的 Remote 会话可在本地运行时维护时让行；改进飞书转发期间的账号切换保护。浏览器预览工具优先使用内置浏览器。\r\n\r\n## 安装与平台\n\n- **Windows x64**：下载 `Desktop.for.Step.Code.Setup.1.0.5.exe`。已从公开版 `1.0.4` 验证覆盖安装，无需先卸载。安装器未签名，Windows 可能显示 SmartScreen 提示。校验值见 `SHA256SUMS.txt`。\n- **macOS Apple Silicon**：本版不提供 macOS 安装包，继续使用 `v1.0.4`。\n\n发布源码对应 `a6d6a6577f5abdde2aa396b330cb02ff2eda1efe`。Windows 安装器实际构建自 `53165075ca127a6ec88f203f11a4eff0e7f046c5`；两者只差三个验收脚本与 `TODO.md`。本次发布沿用覆盖验收的原安装器。\r\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.5",
+      "publishedAt": "2026-12-01T08:04:56Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.0.4.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.4/Desktop.for.Step.Code.Setup.1.0.4.exe",
-        "size": 156586345,
+        "name": "Desktop.for.Step.Code.Setup.1.0.5.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.5/Desktop.for.Step.Code.Setup.1.0.5.exe",
+        "size": 166045995,
         "inApp": true
       }
     },
     "preview": {
-      "version": "1.0.4",
-      "tag": "v1.0.4",
-      "name": "v1.0.4 (Windows / macOS)",
+      "version": "1.0.5",
+      "tag": "v1.0.5",
+      "name": "v1.0.5 (Windows x64)",
       "prerelease": false,
-      "notes": "## 会话中的图和图片\n\n- Mermaid 图表直接显示在会话正文中，颜色随客户端主题变化。可以放大、拖动、查看原尺寸或切回源码，也可复制 PNG、保存 SVG。\n- 图表语法有误时，可以把源码和出错位置一起引用给 Agent，让它针对这张图修改。\n- 会话工作区中的受支持图片可在正文直接预览。远程图片保留为引用，不会因打开会话而自动加载。\n- 正在跟随最新回复时，图片展开后仍保持贴底；向上读历史时不会被拉回底部。\n\n## 个人子代理\n\n- 在「设置 → 子代理」创建并管理自己的角色，为它指定提示词、工具和模型。现有内置角色仍可配置。\n- 这是客户端的个人设置，不向第三方插件开放子代理，也不包含 Agent Team。\n\n## 插件管理\n\n- 修复插件更新预检和卡片布局；重载插件时，无关任务运行不会再被误报为目标插件占用。\n\n## macOS Apple Silicon 补发\n\nMac 版从 1.0.0 直接更新到 1.0.4，新增会话 Mermaid 和本地图片、个人子代理和本地脱敏反馈导出，并补齐星辰巡航设置。Agent 打开本地预览会请求确认，已共享的原标签仅允许查看。\n\n## 安装\n\n- Windows x64 已有客户端可直接覆盖安装，无需先卸载。安装包未签名，Windows 可能显示 SmartScreen 提示。\n- macOS Apple Silicon（macOS 13.5 或以上）请下载 `Desktop.for.Step.Code.1.0.4.arm64.zip`，退出旧版后解压并替换「应用程序」中的旧应用。可用 `SHA256SUMS-macos-arm64.txt` 核对 ZIP。应用没有 Developer ID 签名，未公证，首次打开时可能遇到 macOS 安全提示。\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.4",
-      "publishedAt": "2026-11-29T11:52:05Z",
+      "notes": "# Desktop for Step Code 1.0.5\r\n\r\n相对上一稳定版 `1.0.4` 的更新：\r\n\r\n- **会话标签**：在侧栏右键菜单快速添加或取消标签，常用和最近使用的标签可直接点选。「更多」提供完整预设和自定义 Emoji；红、黄、绿也可作为手动状态。标签显示在原状态图标列，不挤占标题；可在会话搜索中按标签筛选，默认列表顺序不变。\r\n- **迁移中心**：按来源选择 Step Code、Codex、Claude Code、OpenCode、DSH 或 ZCode，再勾选要扫描的会话、Skills 或两者。也可从旧 Desktop for Step Code 资料导入会话。迁移创建 Desktop 副本，不改动来源；Windows 可以手动选择已经可访问的 WSL 位置。\r\n- **批量迁移 Skills**：预览文档及附属文件，遇到同名可改名或跳过；导入后默认停用。「预览下一项」复用审批按钮的流动高亮，并遵循减少动态效果设置。MCP、全局指令和子代理不在迁移范围。\r\n- **Remote 与飞书**：空闲的 Remote 会话可在本地运行时维护时让行；改进飞书转发期间的账号切换保护。浏览器预览工具优先使用内置浏览器。\r\n\r\n## 安装与平台\n\n- **Windows x64**：下载 `Desktop.for.Step.Code.Setup.1.0.5.exe`。已从公开版 `1.0.4` 验证覆盖安装，无需先卸载。安装器未签名，Windows 可能显示 SmartScreen 提示。校验值见 `SHA256SUMS.txt`。\n- **macOS Apple Silicon**：本版不提供 macOS 安装包，继续使用 `v1.0.4`。\n\n发布源码对应 `a6d6a6577f5abdde2aa396b330cb02ff2eda1efe`。Windows 安装器实际构建自 `53165075ca127a6ec88f203f11a4eff0e7f046c5`；两者只差三个验收脚本与 `TODO.md`。本次发布沿用覆盖验收的原安装器。\r\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.5",
+      "publishedAt": "2026-12-01T08:04:56Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.0.4.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.4/Desktop.for.Step.Code.Setup.1.0.4.exe",
-        "size": 156586345,
+        "name": "Desktop.for.Step.Code.Setup.1.0.5.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.5/Desktop.for.Step.Code.Setup.1.0.5.exe",
+        "size": 166045995,
         "inApp": true
       }
     }

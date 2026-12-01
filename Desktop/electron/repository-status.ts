@@ -115,8 +115,8 @@ export async function repositoryStatus(cwd: string): Promise<RepositoryStatus> {
 
   try {
     const [gitDir, commonDir, status] = await Promise.all([
-      git(root, ['rev-parse', '--absolute-git-dir']).then(pathLine).then(realpath),
-      git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then(pathLine).then(realpath),
+      git(root, ['rev-parse', '--absolute-git-dir']).then(pathLine).then(path => realpath(path, { encoding: 'utf8' })),
+      git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then(pathLine).then(path => realpath(path, { encoding: 'utf8' })),
       git(root, ['status', '--porcelain=v2', '-z', '--branch', '--ahead-behind',
         '--untracked-files=all', '--renames', '--ignore-submodules=dirty']).then(decodeGit),
     ]);

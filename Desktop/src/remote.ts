@@ -31,6 +31,7 @@ export interface RemoteSnapshot {
   saved?: boolean;
   storageError?: boolean;
   targetUnconfirmed?: boolean;
+  accountReselection?: boolean;
   imagesAllowed?: boolean;
   sharing?: RemoteSession[];
   sessions: RemoteSession[];

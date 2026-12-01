@@ -44,6 +44,7 @@ import { MINI_INDEPENDENT_PROJECT, miniChatCatalog } from './mini-chat-sessions'
 import { ConversationDisclosureMemory, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { useWindowComposer } from './use-window-composer';
 import { composerErrorText, composerKey, composerOwner, type ComposerOwner, type ComposerReceipt, type WindowPresentation } from './window-conversation';
+import { accountRemoteError, type AccountRemoteReason } from './account-remote';
 import './session-navigation.css';
 import { startupBlocked, startupNeedsAttention, startupWaiting } from './runtime-startup';
 import { WindowBar, type WindowMenu } from './WindowBar';
@@ -380,6 +381,8 @@ function App() {
   const [compactSidebarOpen, setCompactSidebarOpen] = useState(false);
   const compactSidebarRef = useRef(compactSidebar);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [accountRemoteFeedback, setAccountRemoteFeedback] = useState<{ reason: AccountRemoteReason | 'completed'; name?: string }>();
+  const [loggingOut, setLoggingOut] = useState(false);
   // The renderer cannot read the Windows dark mode itself: prefers-color-scheme
   // stays light in this packaged renderer, so the main process owns it and
   // pushes changes here.
@@ -973,6 +976,26 @@ function App() {
         && owner === composerKey(composerOwner(latestData.current))) showOperationError(error, path);
     }
   };
+  const changeOfficialAccount = (login: boolean) => void run(async () => {
+    const setChanging = login ? setLoggingIn : setLoggingOut;
+    setChanging(true);
+    setAccountRemoteFeedback(undefined);
+    try {
+      const result = login ? await bridge!.login(loginProfile, key) : await bridge!.logout();
+      if (login) setKey('');
+      if (result?.remotePaused) setAccountRemoteFeedback({ reason: 'completed' });
+      setSettings(await bridge!.settings());
+      await applySnapshot(() => bridge!.snapshot());
+    } catch (error) {
+      const detail = accountRemoteError(error);
+      if (!detail) throw error;
+      setAccountRemoteFeedback(detail);
+      if (detail.reason === 'remote-paused') {
+        setSettings(await bridge!.settings());
+        await applySnapshot(() => bridge!.snapshot());
+      }
+    } finally { setChanging(false); }
+  });
   const rememberView = (persist = true) => {
     const previous = view.current;
     if (previous.sessionId) composerBySession.current.set(previous.sessionId, {
@@ -1604,6 +1627,7 @@ function App() {
     setSettingsClosing(false);
     setSettingsQuery('');
     setSettingsLocation(undefined);
+    setAccountRemoteFeedback(undefined);
     setKey('');
     setCapabilityRevision(value => value + 1);
   }, [closeMcpEdit]);
@@ -3326,7 +3350,8 @@ function App() {
         activeModel={data.state?.model}
         onSave={async (provider, key) => { installSnapshot(await bridge!.saveProvider(provider, key)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}
         onDelete={async id => { installSnapshot(await bridge!.deleteProvider(id)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}/>
-      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={setKey} loggingIn={loggingIn} busy={anyBusy} language={data.preferences.language} onLogin={() => void run(async () => { setLoggingIn(true); try { await bridge!.login(loginProfile, key); setKey(''); setSettings(await bridge!.settings()); await applySnapshot(() => bridge!.snapshot()); } finally { setLoggingIn(false); } })} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => void run(async () => { await bridge!.logout(); setSettings(await bridge!.settings()); await applySnapshot(() => bridge!.snapshot()); })}
+      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={setKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount(true)} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount(false)}
+        remoteFeedback={accountRemoteFeedback} onOpenRemote={() => openRemote()}
         allowance={<><AccountAllowancePanel bridge={bridge!} account={settings.account} language={data.preferences.language} active={!settingsClosing}/>
           <EstimateRules key={`${settings.account.profile}:${settings.account.userId ?? ''}`} bridge={bridge!} account={settings.account}
             language={data.preferences.language} disabled={loggingIn || anyBusy} onChanged={async () => { await applySnapshot(() => bridge!.snapshot()); }}/></>}/>

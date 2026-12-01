@@ -145,7 +145,9 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
               </>}
               {step === 1 && <>
                 {authorized ? <><div className="remote-binding"><Link2 size={20}/><div><span className="remote-binding-caption">{t('当前远程会话', 'Current remote session')}</span><strong>{binding?.name ?? t('尚未选择', 'Not selected')}</strong><small>{binding?.workspace}</small></div><span className="remote-tag">{t('可切换', 'Switchable')}</span></div>
-                  {state?.targetUnconfirmed && <p className="remote-stage-error" role="status">{t('输入目标待确认。成功选择会话前，新的正文和图片不会发送。', 'Input target is unconfirmed. Select a session before sending more text or images.')}</p>}
+                  {state?.targetUnconfirmed && <p className="remote-stage-error" role="status">{state.accountReselection
+                    ? t('账号操作后转发已暂停。核对当前账号，再在此处选择会话恢复转发。', 'Forwarding is paused after an account operation. Check the account, then select a session here to resume.')
+                    : t('输入目标待确认。成功选择会话前，新的正文和图片不会发送。', 'Input target is unconfirmed. Select a session before sending more text or images.')}</p>}
                   <label><span>{t('目标会话', 'Target session')}</span><ScheduledTaskSelect label={t('目标会话', 'Target session')} value={target || binding?.sessionId || ''}
                     options={[{ id: '', label: t('选择会话', 'Choose a session') }, ...sessions.map(session => ({ id: session.sessionId, label: session.name }))]}
                     onChange={setTarget}/></label>

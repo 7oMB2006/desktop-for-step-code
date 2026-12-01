@@ -7,7 +7,7 @@ import { automationNavigation, type AutomationScope } from './browser-policy';
 
 type Content = { type: 'text'; text: string } | { type: 'image'; mimeType: 'image/png'; data: string };
 export type PreviewResult = { content: Content[]; isError?: boolean };
-export type PreviewInput = { action: string; url?: string; ref?: string; text?: string; key?: string };
+export type PreviewInput = { action: string; url?: string; ref?: string; text?: string; key?: string; level?: 'error' | 'warning' | 'info' };
 type Request = { resolve: (value: any) => void; reject: (error: Error) => void };
 const operations = new Map([
   ['start', ['url']], ['attach', []], ['navigate', ['url']], ['click', ['ref']], ['type', ['ref', 'text']], ['press', ['key']],
@@ -17,9 +17,15 @@ const operations = new Map([
 export function previewInput(raw: Record<string, unknown>): PreviewInput {
   const action = raw.operation;
   const keys = typeof action === 'string' ? operations.get(action) : undefined;
-  if (typeof action !== 'string' || !keys || Object.keys(raw).length !== keys.length + 2)
+  const hasLevel = action === 'console' && Object.hasOwn(raw, 'level');
+  if (typeof action !== 'string' || !keys || Object.keys(raw).length !== keys.length + 2 + Number(hasLevel))
     throw new Error('Invalid Playwright operation');
   const input: PreviewInput = { action };
+  if (hasLevel) {
+    if (raw.level !== 'error' && raw.level !== 'warning' && raw.level !== 'info')
+      throw new Error('Invalid Playwright console level');
+    input.level = raw.level;
+  }
   for (const key of keys as Array<'url' | 'ref' | 'text' | 'key'>) {
     const value = raw[key];
     if (typeof value !== 'string' || value.length > 4096
@@ -61,6 +67,8 @@ export class PlaywrightPreview {
   private started?: Request;
   private inflight?: Request;
   private inflightAction?: string;
+  private tail: Promise<unknown> = Promise.resolve();
+  private queuedCalls = 0;
   private output?: Promise<string>;
   private closed = false;
   private cleaning = false;
@@ -158,7 +166,15 @@ export class PlaywrightPreview {
       throw new Error('This browser grant does not allow that operation');
     if (input.action === 'navigate' && !automationNavigation(input.url, this.boundary))
       throw new Error('Address is outside the attached browser site');
-    if (this.inflight) throw new Error('A Playwright operation is already in progress');
+    if (this.queuedCalls >= 4) throw new Error('Too many operations for this built-in tab; wait before retrying.');
+    this.queuedCalls++;
+    const next = this.tail.then(() => this.execute(input, signal, onActivity));
+    this.tail = next.catch(() => {});
+    try { return await next; }
+    finally { this.queuedCalls--; }
+  }
+
+  private async execute(input: PreviewInput, signal?: AbortSignal, onActivity?: (busy: boolean) => void): Promise<PreviewResult> {
     let started = false;
     try {
       return await this.wait<PreviewResult>(request => {

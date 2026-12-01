@@ -1057,7 +1057,7 @@ export class SessionRuntimes {
       || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
       || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
       || worker.btwActive || hasBackgroundWork(worker) || worker.launch?.goal?.status === 'active'
-      || worker.remoteAttached && !(options.stopHost === false && options.allowRemote)
+      || worker.remoteAttached && !(options.stopHost === false && options.allowRemote) && !options.previewRemotePause
       || (requireConnected || worker.remoteAttached && options.allowRemote) && worker.status !== 'connected'
       || options.stopHost !== false && hasScheduledCron(worker.cron)
       || cronBlocksResourceWrite(worker.cron, options)))

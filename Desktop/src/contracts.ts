@@ -297,9 +297,9 @@ export interface DesktopBridge extends SessionImportBridge, BtwBridge, Backgroun
   testProvider(provider: CustomProvider, modelId: string, key?: string): Promise<ProviderDiagnostic>;
   cancelProviderTest(): Promise<void>;
   deleteProvider(id: string): Promise<Snapshot>;
-  login(profile: string, key?: string): Promise<void>;
+  login(profile: string, key?: string): Promise<import('./account-remote').AccountChangeResult>;
   cancelLogin(): Promise<void>;
-  logout(): Promise<void>;
+  logout(): Promise<import('./account-remote').AccountChangeResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
   preferences(patch: Partial<Preferences> & { modelFavorite?: import('./model-favorites').ModelFavoriteChange }): Promise<Preferences>;
   images(): Promise<Content[]>;

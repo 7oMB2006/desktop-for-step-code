@@ -54,7 +54,7 @@ const tools = {
   click: input => ['browser_click', { target: input.ref }],
   type: input => ['browser_type', { target: input.ref, text: input.text }],
   press: input => ['browser_press_key', { key: input.key }],
-  console: () => ['browser_console_messages', { level: 'error' }],
+  console: input => ['browser_console_messages', { level: input.level ?? 'error' }],
   network: () => ['browser_network_requests', { static: false }],
   screenshot: () => ['browser_take_screenshot', { type: 'png' }],
 };

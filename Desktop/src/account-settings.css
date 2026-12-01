@@ -9,6 +9,9 @@
 .account-status.is-invalid { color: var(--danger); }
 .account-user-id { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .account-logout { flex-shrink: 0; font-size: 11px; }
+.account-remote-feedback { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 4px; border-bottom: 1px solid var(--border); }
+.account-remote-feedback p { flex: 1 1 220px; min-width: 0; margin: 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.account-remote-feedback p[role=alert] { color: var(--danger); }
 .account-details { margin: 0; padding: 14px 0; border-bottom: 1px solid var(--border); font-size: 11px; }
 .account-details > div { display: flex; justify-content: space-between; gap: 12px; }
 .account-details dt { color: var(--muted); }

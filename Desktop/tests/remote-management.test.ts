@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
 import { CapabilityGate } from '../electron/capability-gate';
@@ -7,6 +8,7 @@ import { capabilityPolicy } from '../electron/capability-policy';
 import { assertPluginUnused } from '../electron/plugin-ownership';
 import { ownershipStartup } from './plugin-ownership-fixture';
 import { RemoteManager, type RemoteHost } from '../electron/remote-manager';
+import { pauseRemoteForAccountChange } from '../electron/account-remote';
 import { SessionRuntimes, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { CapabilityMutation } from '../src/capabilities';
 import type { RuntimeEvent } from '../src/contracts';
@@ -98,7 +100,7 @@ async function fixture() {
   };
   // Execute the production IPC, cases and Remote callbacks in one shared closure.
   const create = new Function('runtimes', 'capabilityService', 'capabilityGate', 'assertPluginUnused', 'state', 'write',
-    'externalPreparing', 'externalTasks',
+    'externalPreparing', 'externalTasks', 'basename', 'pauseRemoteForAccountChange',
     javascript(`
       let settingsMutation = false;
       const transition = false, undoBusy = false, updateInstalling = false, quitting = false, quitPending = false;
@@ -125,7 +127,7 @@ async function fixture() {
         enqueue(_worker, message) { state.queued.push(message); return 'queue-1'; },
         resumed() {}, async drain() {},
       };
-      const remote = { runtimeEvent() {} };
+      const remote = { runtimeEvent() {}, maintenanceBlocker: () => 'remote-unavailable' };
       ${externalOwnership.getText(file)}
       ${(find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'acquirePluginRuntimeMutation') as ts.FunctionDeclaration).getText(file)}
       ${idle.getText(file)}
@@ -141,7 +143,7 @@ async function fixture() {
       };
     `));
   const host = create(pool, service, new CapabilityGate(), assertPluginUnused, state, write,
-    externalPreparing, externalTasks) as {
+    externalPreparing, externalTasks, basename, pauseRemoteForAccountChange) as {
     locked(): boolean;
     invoke(method: string, ...args: unknown[]): Promise<unknown>;
     guardIdle(options?: { stopHost?: boolean; resources?: boolean }): Promise<void>;
@@ -309,15 +311,20 @@ test('StepPage waiting-Cron exception rejects unavailable, malformed and changin
   }
 });
 
-test('actual main retains default and login/logout Remote ownership protection', async () => {
+test('actual main retains default Remote protection and refuses an unsafe account pause', async () => {
   const f = await fixture();
   for (const options of [undefined, { stopHost: true }])
     await assert.rejects(f.host.guardIdle(options), /Unbind Remote/);
-  for (const method of ['login', 'logout'])
-    await assert.rejects(f.host.invoke(method), /Unbind Remote/);
   await assert.rejects(f.pool.assertIdle(f.worker, { allowRemote: true }), /Unbind Remote/);
   await assert.rejects(f.pool.assertIdle(f.worker, { stopHost: false }), /Unbind Remote/);
   await assert.rejects(f.pool.refresh(f.worker, 'never-spawn', 'step', {}), /Unbind Remote/);
+  for (const method of ['login', 'logout']) {
+    f.worker.runActive = true;
+    await assert.rejects(f.host.invoke(method, 'platform_cn', 'fixture'), /account-remote:remote-task-active:/);
+    f.worker.runActive = false;
+    await assert.rejects(f.host.invoke(method, 'platform_cn', 'fixture'), /account-remote:remote-unavailable:/);
+    assert.equal(f.host.locked(), false);
+  }
   assert.deepEqual(f.state.writes, []);
   f.retained();
 });

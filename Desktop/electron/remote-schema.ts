@@ -8,7 +8,7 @@ export interface RemotePeer { actor: string; chat: string }
 export interface SavedRemote {
   version: 1;
   identity: RemoteIdentity;
-  access?: RemotePeer & { workspaces: string[]; sessionId?: string; sessionRefs?: [string, string][]; imagesAllowed?: boolean };
+  access?: RemotePeer & { workspaces: string[]; sessionId?: string; sessionRefs?: [string, string][]; imagesAllowed?: boolean; accountReselection?: boolean };
 }
 export interface RemotePersistence {
   load(): Promise<SavedRemote | undefined>;
@@ -38,7 +38,8 @@ export function savedRemote(value: any): SavedRemote {
       || access.workspaces.length > remoteWorkspaceLimit || access.workspaces.some((path: unknown) => !bounded(path, 4096))
       || new Set(access.workspaces).size !== access.workspaces.length
       || access.sessionId !== undefined && !bounded(access.sessionId)
-      || access.imagesAllowed !== undefined && typeof access.imagesAllowed !== 'boolean') throw new Error('Invalid saved Remote scope');
+      || access.imagesAllowed !== undefined && typeof access.imagesAllowed !== 'boolean'
+      || access.accountReselection !== undefined && typeof access.accountReselection !== 'boolean') throw new Error('Invalid saved Remote scope');
     const refs = access.sessionRefs;
     if (refs !== undefined && (!Array.isArray(refs) || refs.length > remoteSessionRefLimit
       || refs.some((entry: unknown) => !Array.isArray(entry) || entry.length !== 2 || !bounded(entry[0])
@@ -47,7 +48,7 @@ export function savedRemote(value: any): SavedRemote {
       || new Set(refs.map((entry: string[]) => entry[1])).size !== refs.length))
       throw new Error('Invalid saved Remote session handles');
     result.access = { ...remotePeer(access), workspaces: [...access.workspaces],
-      ...(access.sessionId ? { sessionId: access.sessionId } : {}),
+      ...(access.accountReselection === true ? { accountReselection: true } : access.sessionId ? { sessionId: access.sessionId } : {}),
       ...(access.imagesAllowed === true ? { imagesAllowed: true } : {}),
       ...(refs !== undefined ? { sessionRefs: refs.map((entry: string[]) => [entry[0], entry[1]] as [string, string]) } : {}) };
   }

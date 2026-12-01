@@ -229,7 +229,7 @@ try {
   await page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u }).click();
   await app.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get('desktop');
-    globalThis.accountFixture = { calls: 0, login: undefined, release: undefined, finished: false };
+    globalThis.accountFixture = { calls: 0, login: undefined, release: undefined, finished: false, logout: 0 };
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
       if (method === 'settings') {
@@ -243,6 +243,11 @@ try {
       if (method === 'login') {
         globalThis.accountFixture.login = { profile: args[0], matches: args[1] === 'overseas-race-fixture' };
         throw new Error('Fixture login intercepted');
+      }
+      if (method === 'logout') {
+        if (++globalThis.accountFixture.logout === 1)
+          throw new Error('account-remote:remote-input-pending:' + encodeURIComponent('Feishu QA session'));
+        return { remotePaused: true };
       }
       return original(event, method, ...args);
     });
@@ -267,6 +272,13 @@ try {
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'Fixture login intercepted' }).waitFor();
   assert.deepEqual(await app.evaluate(() => globalThis.accountFixture.login), { profile: 'platform_oversea', matches: true });
+  const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
+  await signOut.click();
+  await page.locator('.account-remote-feedback [role="alert"]').filter({ hasText: 'Feishu QA session' }).waitFor();
+  await page.getByRole('button', { name: 'Open Remote Access', exact: true }).waitFor();
+  await signOut.click();
+  await page.locator('.account-remote-feedback [role="status"]').filter({ hasText: 'Feishu remains paired' }).waitFor();
+  await page.screenshot({ path: 'test-results/account-settings-remote-feedback.png' });
   assert.deepEqual(errors, []);
   console.log('Account channels, UID projection, credential states, API login/logout, thinking fallback through the first provider request, themes and narrow layouts passed with isolated fixtures.');
 } finally {

@@ -40,6 +40,8 @@ const html = `<!doctype html><title>Playwright preview fixture</title><body styl
       event.preventDefault();
       document.querySelector('p').textContent = 'Applied: ' + document.querySelector('input').value;
       console.error('fixture-console-message');
+      console.warn('fixture-console-warning');
+      console.info('fixture-console-info');
       void fetch('/pulse?fixture-secret=mcp-diagnostics');
     };
     </script>`;
@@ -130,7 +132,8 @@ try {
     ['type', () => ({ ref: ref(resultByOperation.get('snapshot'), 'textbox "Name"'), text: 'Right sidebar' })],
     ['snapshot'],
     ['click', () => ({ ref: ref(resultByOperation.get('snapshot'), 'button "Apply example"') })],
-    ['console'], ['network'], ['screenshot'], ['show'], ['show'], ['snapshot'], ['start', () => ({ url: origin })],
+    ['console'], ['console', () => ({ level: 'warning' })], ['screenshot'], ['network'],
+    ['show'], ['show'], ['snapshot'], ['start', () => ({ url: origin })],
   ];
   const normalOperations = [['start', () => ({ url: origin })], ['snapshot']];
   const deniedOperations = [['start', () => ({ url: origin })], ['start', () => ({ url: 'https://127.0.0.1/' })]];
@@ -199,7 +202,15 @@ try {
           assert.doesNotMatch(system, /(?:kept|shared) an existing browser tab/);
       }
       providerSteps.push([scenario, stage, last?.tool_call_id]);
-      if (stage > 0) {
+      if (scenario === 'stopped' && stage === 9) {
+        for (const [index, label] of [[6, 'warnings'], [7, 'screenshot'], [8, 'network']]) {
+          const id = `pw-call-stopped-${index}`;
+          const result = payload.messages.find(message => message.role === 'tool' && message.tool_call_id === id);
+          assert.ok(result, `missing result for parallel browser operation ${label}`);
+          resultByOperation.set(label, contentText(result.content));
+          pendingTools.delete(id);
+        }
+      } else if (stage > 0) {
         assert.equal(last?.tool_call_id, `pw-call-${scenario}-${stage - 1}`, 'expected the matching runtime tool result');
         pendingTools.delete(last.tool_call_id);
         const [operation] = operations[stage - 1];
@@ -219,21 +230,24 @@ try {
         if (stage === operations.length || scenario === 'live' && stage > 1 && liveProfile.test(contentText(last?.content))) {
           complete(); return;
         }
-        const [operation, args] = operations[stage];
-        const id = `pw-call-${scenario}-${stage}`;
-        pendingTools.set(id, scenario);
-        stages[scenario]++;
-        const call = operation === 'command'
-          ? { name: 'run_command', arguments: JSON.stringify({ command: 'node owned-preview.cjs', run_in_background: true }) }
-          : { name: tool, arguments: JSON.stringify({ operation, ...args?.() }) };
-        response.end(chunk({ tool_calls: [{ index: 0, id, type: 'function', function: call }] })
+        const count = scenario === 'stopped' && stage === 6 ? 3 : 1;
+        const calls = operations.slice(stage, stage + count).map(([operation, args], index) => {
+          const id = `pw-call-${scenario}-${stage + index}`;
+          pendingTools.set(id, scenario);
+          const call = operation === 'command'
+            ? { name: 'run_command', arguments: JSON.stringify({ command: 'node owned-preview.cjs', run_in_background: true }) }
+            : { name: tool, arguments: JSON.stringify({ operation, ...args?.() }) };
+          return { index, id, type: 'function', function: call };
+        });
+        stages[scenario] += count;
+        response.end(chunk({ tool_calls: calls })
           + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
       };
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       if (scenario === 'stopped' && stage === 1) { response.write(chunk({ role: 'assistant' })); afterStart = send; }
       else if (scenario === 'stopped' && stage === 5) { response.write(chunk({ role: 'assistant' })); afterClick = send; }
-      else if (scenario === 'stopped' && stage === 9) { response.write(chunk({ role: 'assistant' })); afterShow = send; }
-      else if (scenario === 'stopped' && stage === 10) { response.write(chunk({ role: 'assistant' })); afterHiddenShow = send; }
+      else if (scenario === 'stopped' && stage === 10) { response.write(chunk({ role: 'assistant' })); afterShow = send; }
+      else if (scenario === 'stopped' && stage === 11) { response.write(chunk({ role: 'assistant' })); afterHiddenShow = send; }
       else if (scenario === 'stopped' && stage === stoppedOperations.length) {
         response.write(chunk({ role: 'assistant' })); afterReconnect = send;
       } else if (scenario === 'background' && stage === 1) {
@@ -409,6 +423,10 @@ try {
   afterClick();
   await waitFor(() => afterShow, 'background Playwright operations and show completed');
   assert.match(resultByOperation.get('console'), /fixture-console-message/);
+  assert.doesNotMatch(resultByOperation.get('console'), /fixture-console-warning/);
+  assert.match(resultByOperation.get('warnings'), /fixture-console-warning/);
+  assert.match(resultByOperation.get('warnings'), /fixture-console-message/);
+  assert.doesNotMatch(resultByOperation.get('warnings'), /fixture-console-info/);
   assert.match(resultByOperation.get('network'), /GET \/pulse \[418\]/);
   assert.doesNotMatch(resultByOperation.get('network'), /fixture-secret/);
   const shots = await page.evaluate(() => window.previewFixture.images);

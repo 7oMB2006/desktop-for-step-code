@@ -497,6 +497,8 @@ try {
   assert.ok(!received.includes('MUST-NOT-RUN-RECALLED'));
   await inject('input', { id: 'switch-while-running', text: `/session ${remoteNew.sessionId}` });
   await waitState(current => current.binding?.sessionId === remoteNew.sessionId);
+  await assert.rejects(page.evaluate(() => window.desktop.logout()), /account-remote:remote-task-active:/);
+  assert.equal((await state()).binding.sessionId, remoteNew.sessionId, 'A running Remote target blocks sign-out without changing routing');
   await inject('input', { id: 'stop-original', text: '/stop s1' });
   await waitCard(card => card.key === running.key && card.reply === 'interrupted');
   assert.equal((await state()).binding.sessionId, remoteNew.sessionId,
@@ -568,6 +570,22 @@ try {
   const detachedLocal = await page.evaluate(() => window.desktop.snapshot());
   assert.ok(detachedLocal.runtimes.some(runtime => runtime.runtimeId === attached.runtimeId),
     'Exiting forwarding must not terminate the resident local session');
+  await page.evaluate(sessionId => window.desktop.remoteAction({ type: 'select', sessionId }), attached.sessionId);
+  const beforeAccount = received.length, beforeAccountCards = (await cards()).length;
+  assert.deepEqual(await page.evaluate(() => window.desktop.login('platform_cn', 'isolated-official-key')), { remotePaused: true });
+  assert.equal(await page.evaluate(async () => (await window.desktop.settings()).account.loggedIn), true);
+  assert.deepEqual(await page.evaluate(() => window.desktop.logout()), { remotePaused: true });
+  assert.equal(await page.evaluate(async () => (await window.desktop.settings()).account.loggedIn), false);
+  const paused = await state();
+  assert.ok(paused.saved && paused.authorized && paused.accountReselection);
+  assert.deepEqual(paused.sharing, []);
+  await inject('input', { id: 'account-remote-reselect', text: `/session ${attached.sessionId}` });
+  await waitCard(card => card.text?.includes('select a session in Desktop Remote Access'), beforeAccountCards);
+  assert.equal((await state()).binding, undefined);
+  assert.equal(received.length, beforeAccount);
+  await page.evaluate(sessionId => window.desktop.remoteAction({ type: 'select', sessionId }), attached.sessionId);
+  assert.equal((await state()).binding.sessionId, attached.sessionId);
+  assert.equal((await state()).accountReselection, undefined);
   await button('远程访问').click();
   await page.getByRole('tab', { name: '已授权连接', exact: true }).click();
   await confirmRemoteAction('解除绑定');

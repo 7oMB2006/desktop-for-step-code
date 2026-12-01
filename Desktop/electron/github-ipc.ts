@@ -141,9 +141,19 @@ export function registerGitHubIpc(options: {
     },
     async confirm(preview) {
       const [en, cn] = actions[preview.kind];
+      const checks = preview.requiredChecks;
+      if (preview.kind === 'pull-merge' && (checks?.headSha === undefined
+        || (checks.state !== 'none' && checks.state !== 'passing'))) return fail('REQUIRED_CHECKS_UNVERIFIED');
+      const checkLines = checks ? [
+        checks.state === 'none' ? text('GitHub reports no configured required CI checks.', 'GitHub 显示未配置必需的 CI 检查。')
+          : text('All verified required CI checks passed.', '所有已核实的必需 CI 检查均已通过。'),
+        ...(checks.evaluatedSha && checks.evaluatedSha !== checks.headSha
+          ? [text(`Test merge commit ${checks.evaluatedSha}`, `测试合并提交 ${checks.evaluatedSha}`)] : []),
+        ...checks.checks.map(check => `${check.name}${check.integrationId ? ` · App #${check.integrationId}` : ''} · ${text('Passed', '已通过')}`),
+      ] : [];
       const didConfirm = await modal(text(en, cn), false,
         `@${preview.account} · ${preview.repository} · ${preview.target}`,
-        [...preview.lines, ...(preview.kind === 'job-rerun' ? [text(
+        [...preview.lines, ...checkLines, ...(preview.kind === 'job-rerun' ? [text(
           'GitHub also reruns the selected job’s dependent jobs.', 'GitHub 会同时重跑依赖此作业的作业。')] : [])].join('\n\n'), text(en, cn));
       return didConfirm === true;
     },

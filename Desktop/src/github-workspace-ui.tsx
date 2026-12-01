@@ -58,7 +58,15 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
     case 'REPOSITORY_CHANGED': return t('仓库或 remote 已变化，请重新选择目标。', 'The repository or remote changed. Select the target again.');
     case 'REPOSITORY_REQUIRED': return t('请选择对应的 GitHub.com 远端。', 'Select the GitHub.com remote for this action.');
     case 'HEAD_CHANGED': return t('提交已变化，请刷新并核对当前 head。', 'The commit changed. Refresh and check the current head.');
+    case 'BASE_CHANGED': return t('目标分支已变化，请刷新 PR。', 'The base branch changed. Refresh the PR.');
+    case 'BASE_UPDATE_REQUIRED': return t('仓库规则要求来源分支跟上当前目标分支。', 'Repository rules require the head branch to be up to date with the base branch.');
     case 'CHECK_CHANGED': return t('此任务或运行尝试已变化。请刷新当前 head 的检查。', 'The job or run attempt changed. Refresh the checks for the current head.');
+    case 'CHECKS_INCOMPLETE': return t('GitHub 返回的检查结果不完整。', 'GitHub returned incomplete check results.');
+    case 'MERGE_QUEUE': return t('目标分支使用 GitHub 合并队列。', 'The base branch uses the GitHub merge queue.');
+    case 'WORKFLOWS_REQUIRED': return t('仓库规则需要核实指定的工作流。', 'Repository rules require verification of specific workflows.');
+    case 'REQUIRED_CHECKS_PENDING': return t('当前 head 的部分必需检查仍在等待结果。请刷新 PR。', 'Some required checks are still pending for this head. Refresh the PR.');
+    case 'REQUIRED_CHECKS_FAILED': return t('当前 head 的必需检查未通过。请刷新 PR。', 'Required checks failed for this head. Refresh the PR.');
+    case 'REQUIRED_CHECKS_UNVERIFIED': return t('无法核实当前 head 的必需检查。请刷新 PR。', 'Required checks could not be verified for this head. Refresh the PR.');
     case 'TAG_CHANGED': return t('远端 tag 不存在或指向的提交已变化。请重新核对。', 'The remote tag is missing or points to a different commit. Check again.');
     case 'TAG_PROTECTION_UNVERIFIED': return t('无法验证此 tag 禁止更新和删除的 GitHub 仓库规则。', 'GitHub repository rules protecting this tag against updates and deletion could not be verified.');
     case 'STALE': return t('预览已失效，请重新读取目标并生成预览。', 'The preview expired. Reload the target and prepare the action again.');

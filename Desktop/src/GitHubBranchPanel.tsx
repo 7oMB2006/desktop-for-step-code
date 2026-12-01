@@ -3,6 +3,7 @@ import { RotateCw } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { GitHubBridge, GitHubScope } from './github-contract';
 import type { GitHubWorkspaceTarget } from './GitHubWorkspace';
+import { GitHubRequiredChecksView, requiredChecksForHead } from './GitHubRequiredChecks';
 import { GitHubChecks } from './GitHubWorkflow';
 import { gitHubError, GitHubLink, GitHubMark, githubTranslate, useGitHubRead, type GitHubLanguage } from './github-workspace-ui';
 import './github-workspace.css';
@@ -56,6 +57,8 @@ export function GitHubBranchPanel({ bridge, scope, headSha, language, onOpen, on
     </li>)}</ul>}
     {detail.value && <div className="github-stack">
       <h4>{t(`PR #${detail.value.pull.number} 的当前 head 检查`, `Current-head checks for PR #${detail.value.pull.number}`)}</h4>
+      {detail.value.pull.state === 'open' && <GitHubRequiredChecksView
+        requiredChecks={requiredChecksForHead(detail.value.requiredChecks, detail.value.pull.headSha)} t={t}/>}
       {detail.value.checksUnavailable ? <p className="github-error">{gitHubError(detail.value.checksUnavailable, t)}</p> : <GitHubChecks checks={detail.value.checks.items} t={t}/>}
       {detail.value.statusesUnavailable && <p className="github-error">{gitHubError(detail.value.statusesUnavailable, t)}</p>}
       {detail.value.statuses && <GitHubChecks checks={detail.value.statuses.items} t={t}/>}

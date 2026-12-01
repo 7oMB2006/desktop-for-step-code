@@ -171,6 +171,8 @@ test('merge uses current accepted review and sends expected SHA', async t => {
     if (url.pathname === `${prefix}/pulls/2/reviews`) return Response.json([
       { id: 333, commit_id: reviewHead, state: 'APPROVED', user: { id: 55 } },
     ]);
+    if (url.pathname === `${prefix}/branches/main`) return Response.json({ name: 'main', commit: { sha: base }, protected: false });
+    if (url.pathname === `${prefix}/rules/branches/main`) return Response.json([]);
     if (url.pathname === `${prefix}/pulls/2/merge`) {
       assert.equal(method, 'PUT');
       assert.deepEqual(body, { sha: head, merge_method: 'squash' });
@@ -186,7 +188,9 @@ test('merge uses current accepted review and sends expected SHA', async t => {
   await assert.rejects(confirm(await prepare()), { code: 'REVIEW_REQUIRED' });
   reviewHead = head;
   f.controls.confirm = async () => true;
-  assert.equal((await confirm(await prepare())).status, 'succeeded');
+  const preview = await prepare();
+  assert.equal(preview.requiredChecks?.state, 'none');
+  assert.equal((await confirm(preview)).status, 'succeeded');
   assert.equal(f.requests.filter(x => x.method === 'PUT').length, 1);
 });
 
@@ -257,4 +261,72 @@ test('parses credential-free GitHub.com SSH and HTTPS remotes', () => {
   for (const remote of ['https://user@github.com/octo/test', 'git@evil.example:octo/test', 'https://github.com/octo/..',
     'https://github.com/octo/test?query=yes', 'https://github.com/octo/test\nhttps://github.com/attacker/test'])
     assert.equal(githubRemote(remote), undefined);
+});
+
+test('required CI is pinned into merge approval and changes during native confirmation prevent dispatch', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const mode: { value: 'passing' | 'pending' | 'failed' | 'incomplete' | 'forbidden' | 'changed' } = { value: 'passing' };
+  f.controls.request = async (url, method, body) => {
+    const path = url.pathname;
+    if (path === `${prefix}/pulls/2`) return Response.json({
+      id: 10, number: 2, title: 'Change', state: 'open', draft: false, mergeable: true,
+      head: { sha: head, ref: 'feature', repo: { full_name: 'octo/test' } },
+      base: { sha: base, ref: 'main', repo: { full_name: 'octo/test' } },
+    });
+    if (path === `${prefix}/pulls/2/reviews`) return Response.json([{ id: 333, commit_id: head, state: 'APPROVED', user: { id: 55 } }]);
+    if (path === `${prefix}/branches/main`) return Response.json({ name: 'main', commit: { sha: base }, protected: false });
+    if (path === `${prefix}/rules/branches/main`) return mode.value === 'forbidden' ? new Response(null, { status: 403 }) : Response.json([
+      { type: 'required_status_checks', ruleset_id: 8,
+        parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'Build', integration_id: 303 }] } },
+    ]);
+    if (path === '/graphql') {
+      assert.equal(method, 'POST');
+      const graph = body as { query: string; variables: Record<string, unknown> };
+      assert.match(graph.query, /^query RequiredPullChecks/u);
+      assert.equal(graph.variables.head, head);
+      assert.equal(graph.variables.number, 2);
+      return Response.json({ data: { repository: {
+        nameWithOwner: 'octo/test', pullRequest: { number: 2, headRefOid: head, baseRefName: 'main', baseRefOid: base },
+        head: { oid: head, statusCheckRollup: { contexts: { totalCount: 1, pageInfo: { hasNextPage: mode.value === 'incomplete' },
+          nodes: [{ __typename: 'CheckRun', id: mode.value === 'changed' ? 'CI-2' : 'CI-1', name: 'Build',
+            isRequired: true, status: mode.value === 'pending' ? 'IN_PROGRESS' : 'COMPLETED',
+            conclusion: mode.value === 'failed' ? 'FAILURE' : 'SUCCESS', checkSuite: { app: { databaseId: 303 } } }],
+        } } },
+      } } });
+    }
+    if (path === `${prefix}/pulls/2/merge`) {
+      assert.equal(method, 'PUT');
+      assert.deepEqual(body, { sha: head, merge_method: 'merge' });
+      return Response.json({ merged: true });
+    }
+  };
+  const mutation = { kind: 'pull-merge', number: 2, headSha: head, method: 'merge' } as const;
+  const prepare = () => f.service.githubPrepare({ scope, mutation }, owner);
+  const confirm = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
+  for (const [value, code] of [
+    ['pending', 'REQUIRED_CHECKS_PENDING'], ['failed', 'REQUIRED_CHECKS_FAILED'],
+    ['incomplete', 'REQUIRED_CHECKS_UNVERIFIED'], ['forbidden', 'REQUIRED_CHECKS_UNVERIFIED'],
+  ] as const) {
+    mode.value = value;
+    await assert.rejects(prepare(), { code });
+  }
+  mode.value = 'passing';
+  const beforeFailure = await prepare();
+  assert.deepEqual(beforeFailure.requiredChecks, { state: 'passing', headSha: head, evaluatedSha: head,
+    checks: [{ name: 'Build', integrationId: 303, state: 'passing' }] });
+  f.controls.confirm = async preview => {
+    assert.equal(preview.requiredChecks?.state, 'passing');
+    mode.value = 'failed';
+    return true;
+  };
+  await assert.rejects(confirm(beforeFailure), { code: 'REQUIRED_CHECKS_FAILED' });
+  mode.value = 'passing';
+  f.controls.confirm = async () => { mode.value = 'changed'; return true; };
+  await assert.rejects(confirm(await prepare()), { code: 'STALE' });
+  assert.equal(f.requests.filter(request => request.method === 'PUT').length, 0);
+  mode.value = 'passing';
+  f.controls.confirm = async () => true;
+  assert.equal((await confirm(await prepare())).status, 'succeeded');
+  assert.equal(f.requests.filter(request => request.method === 'PUT').length, 1);
 });

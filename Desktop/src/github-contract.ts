@@ -69,7 +69,15 @@ export interface GitHubRelease {
   targetSha?: string;
 }
 export interface GitHubPage<T> { items: T[]; complete: boolean }
+export interface GitHubRequiredChecks {
+  state: 'passing' | 'pending' | 'failed' | 'none' | 'unverified';
+  headSha: string;
+  evaluatedSha?: string;
+  reason?: string;
+  checks: { name: string; integrationId?: number; state: 'passing' | 'pending' | 'failed' | 'unverified' }[];
+}
 export interface GitHubPullDetails {
+  requiredChecks?: GitHubRequiredChecks;
   pull: GitHubPull;
   reviews: GitHubPage<GitHubReview>;
   checks: GitHubPage<GitHubCheck>;
@@ -110,6 +118,7 @@ export type GitHubMutation =
   | { kind: 'release-publish'; releaseId: number; tag: string; targetSha: string };
 export interface GitHubFileGrant { id: string; name: string; size: number; sha256: string }
 export interface GitHubPreview {
+  requiredChecks?: GitHubRequiredChecks;
   id: string;
   kind: GitHubMutation['kind'];
   account: string;

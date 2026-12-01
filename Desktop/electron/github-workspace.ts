@@ -384,7 +384,7 @@ export function createGitHubWorkspace(options: {
         id: randomUUID(), kind: mutation.kind, repository: ctx.pin.repository, account: ctx.access.actor,
         target: display(redact(operation.target, ctx.account.token)),
         lines: operation.lines.map(line => redact(line, ctx.account.token)),
-        expiresAt: now() + approvalWindow,
+        expiresAt: now() + approvalWindow, requiredChecks: operation.requiredChecks,
       };
       pending.set(preview.id, { preview, owner, pin: ctx.pin, operation, mutation, file,
         headPin: head ? { slug: head.client.slug, repositoryId: head.repositoryId } : undefined });

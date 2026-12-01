@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { GitHubFileGrant, GitHubMutation } from '../src/github-contract';
+import type { GitHubFileGrant, GitHubMutation, GitHubRequiredChecks } from '../src/github-contract';
 import { fail, GitHubError, githubSha, type GitHubRemoteClient, type GitHubRow, id, positive, row, rows, segment, userId } from './github-rest';
 
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex');
@@ -74,6 +74,7 @@ export function parseMutation(value: unknown): GitHubMutation {
 }
 
 type Operation = {
+  requiredChecks?: GitHubRequiredChecks;
   target: string;
   lock: string;
   snapshot: string;
@@ -246,8 +247,14 @@ export async function prepareMutation(client: GitHubRemoteClient, mutation: GitH
       }
       case 'pull-merge': {
         if (pull.draft !== false || pull.mergeable !== true) return fail('MERGE_NOT_READY');
-        const approvals = await sameReviewHead(client, number, headSha);
-        return { target, lock, snapshot: hash([...original, approvals]), lines: [...lines, mutation.method],
+        const [approvals, ci] = await Promise.all([
+          sameReviewHead(client, number, headSha), client.requiredChecks(pull),
+        ]);
+        if (ci.summary.state === 'pending') return fail('REQUIRED_CHECKS_PENDING');
+        if (ci.summary.state === 'failed') return fail('REQUIRED_CHECKS_FAILED');
+        if (ci.summary.state === 'unverified' || !ci.evidence) return fail('REQUIRED_CHECKS_UNVERIFIED');
+        return { target, lock, snapshot: hash([...original, approvals, ci.evidence]), lines: [...lines, mutation.method],
+          requiredChecks: ci.summary,
           wire: rest('PUT', `${path}/merge`, { sha: headSha, merge_method: mutation.method }),
           evidence: { kind: 'merge', number, headSha } };
       }

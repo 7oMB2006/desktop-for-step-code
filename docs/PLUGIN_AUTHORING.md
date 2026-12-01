@@ -126,7 +126,15 @@ GitHub 的令牌撤销由账户所有者在 GitHub 设置中完成。
 必要时给当前会话指定覆盖连接。GitHub API 帐号、实际 Git 提交作者、
 Git 推送目标和 HTTPS／SSH 传输分开显示。仓库和端点按 GitHub 的实际权限返回，
 连接到某个帐号不授予仓库写权限。GitHub 原生 merge 的预期 SHA 与
-评审证据绑定。草稿 PR 创建通过分支名提交，发出前核对远端 head，响应返回后
+评审证据绑定。合并确认列出当前有效规则和经典分支保护要求的 CI 检查，
+在确认后重新读取规则、检查、PR head 和 base。GitHub 给测试合并提交报告检查时，
+按 GitHub 的规则核验该提交。缺失、等待、失败、读取不完整或不可核验都会阻止工作台合并；
+明确核验未配置必需 CI 的仓库可以继续。读取经典保护配置可能需要 Administration 读取权限；
+GitHub 在执行合并时判定其余分支保护条件。
+[GitHub 必需状态检查](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+和 [GitHub 经典分支保护](https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection)。
+
+草稿 PR 创建通过分支名提交，发出前核对远端 head，响应返回后
 再次核对。GitHub 的创建接口没有预期 SHA 参数，若分支在请求期间改变，
 工作台记录待核验结果。可从该记录查询已发出动作的结果。
 [GitHub 令牌权限](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)

@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { RotateCw, Settings2, X } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { GitHubBridge, GitHubMutation, GitHubOutcome, GitHubPreview, GitHubScope, GitHubStatus } from './github-contract';
+import { GitHubRequiredChecksView, requiredChecksAllowMerge } from './GitHubRequiredChecks';
 import { GitHubIssues, GitHubPulls, GitHubReleases, type GitHubFormProps } from './GitHubWorkflow';
 import { gitHubError, GitHubFacts, GitHubLink, GitHubMark, githubTranslate, useGitHubRead, type GitHubLanguage, type GitHubTranslate } from './github-workspace-ui';
 import './quit-confirmation.css';
@@ -151,6 +152,7 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
   const receipts = useGitHubRead(() => bridge.githubReceipts(scope), `receipts:${readRevision}`);
   const pending = receipts.value?.filter(item => item.status === 'unknown') ?? [];
   const hasUnknown = pending.length > 0 || outcome?.status === 'unknown';
+  const previewAllowed = preview?.kind !== 'pull-merge' || requiredChecksAllowMerge(preview.requiredChecks);
   const run = async (work: () => Promise<void>) => {
     if (lock.current) return;
     lock.current = true; setBusy(true); onBusy(true); setError(undefined);
@@ -168,7 +170,7 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
     });
   };
   const accept = () => {
-    if (!preview) return;
+    if (!preview || !previewAllowed) return;
     void run(async () => {
       try {
         setOutcome(await bridge.githubConfirm({ id: preview.id }));
@@ -200,10 +202,13 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
         [t('账户', 'Account'), `@${preview.account}`], [t('仓库', 'Repository'), preview.repository],
         [t('目标', 'Target'), <code>{preview.target}</code>],
       ]}/>
+      {preview.requiredChecks && <GitHubRequiredChecksView requiredChecks={preview.requiredChecks} t={t}/>}
+      {!previewAllowed && <p role="alert" className="github-error">{t('无法核实预览中的必需检查。请刷新后重新预览。',
+        'Required checks in this preview could not be verified. Refresh and prepare a new preview.')}</p>}
       {preview.lines.length > 0 && <ul className="github-item-list">{preview.lines.map((line, index) => <li className="github-text" key={index}>{line}</li>)}</ul>}
       <div className="github-row">
         <button type="button" className="github-button" disabled={busy} onClick={() => setPreview(undefined)}>{t('返回编辑', 'Return to edit')}</button>
-        <button type="button" className="github-button is-primary" disabled={busy} onClick={accept}>{t('打开确认', 'Open confirmation')}</button>
+        <button type="button" className="github-button is-primary" disabled={busy || !previewAllowed} onClick={accept}>{t('打开确认', 'Open confirmation')}</button>
       </div>
     </section> : null}
     <div hidden={Boolean(preview)} className="github-stack">

@@ -30,7 +30,8 @@ try {
   await app.evaluate(({ BrowserWindow, ipcMain }, { project, head, base, repository }) => {
     const window = BrowserWindow.getAllWindows()[0];
     window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1170, 850);
-    const fixture = { installed: false, enabled: false, accounts: [], selected: undefined, calls: [], staged: null, receipts: [] };
+    const fixture = { installed: false, enabled: false, accounts: [], selected: undefined, calls: [], staged: null, receipts: [],
+      requiredState: 'failed', includeMergeProof: true };
     globalThis.githubWorkspaceFixture = fixture;
     const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
     const pull = { ...issue, number: 8, title: 'Fixture pull', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
@@ -41,6 +42,11 @@ try {
     const release = { id: 12, tag: 'v1.0.0', title: 'Fixture release', body: 'Fixture release notes', draft: true, prerelease: false,
       url: `https://github.com/${repository}/releases/tag/v1.0.0`, targetSha: base, assets: [] };
     const list = items => ({ items, complete: true });
+    const requiredChecks = () => ({
+      state: fixture.requiredState, headSha: head, evaluatedSha: head,
+      checks: fixture.requiredState === 'none' ? [] : [{ name: 'Required fixture check', integrationId: 21, state: fixture.requiredState }],
+      ...(fixture.requiredState === 'unverified' ? { reason: 'FORBIDDEN' } : {}),
+    });
     const pushFixtureStatus = () => window.webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
     ipcMain.removeHandler('desktop-github');
     ipcMain.handle('desktop-github', async (_event, method, input) => {
@@ -73,6 +79,7 @@ try {
         if (query.kind === 'pulls') return list([pull]);
         if (query.kind === 'pull' && query.number === pull.number) return {
           pull, reviews: list([]), checks: list([{ id: 2, name: 'Exact head fixture', status: 'completed', conclusion: 'failure' }]), actions: list([run]),
+          requiredChecks: requiredChecks(),
         };
         if (query.kind === 'jobs' && query.headSha === head && query.runId === run.id && query.attempt === run.attempt) return list([job]);
         if (query.kind === 'releases') return list([release]);
@@ -81,7 +88,8 @@ try {
       if (method === 'githubPrepare') {
         const target = input.mutation.kind === 'release-publish' ? release.tag : '#8';
         fixture.staged = { id: `${input.mutation.kind}-fixture`, target, kind: input.mutation.kind, account: 'fixture-one', repository,
-          lines: [head], expiresAt: Date.now() + 60_000 };
+          lines: [head], expiresAt: Date.now() + 60_000,
+          ...(input.mutation.kind === 'pull-merge' && fixture.includeMergeProof ? { requiredChecks: requiredChecks() } : {}) };
         return fixture.staged;
       }
       if (method === 'githubConfirm' && input.id === fixture.staged?.id) {
@@ -158,6 +166,43 @@ try {
   assert.deepEqual(calls.filter(row => row.method === 'githubPrepare').at(-1).input.mutation,
     { kind: 'job-rerun', number: 8, headSha: head, runId: 5, attempt: 3, jobId: 7 });
 
+  phase = 'required checks and merge preview';
+  const pr = workspace.getByRole('region', { name: 'Pull request details' });
+  const requirements = pr.getByRole('region', { name: 'Required merge checks' });
+  const options = pr.getByRole('button', { name: 'Merge options', exact: true });
+  const previewMerge = pr.getByRole('button', { name: 'Preview write', exact: true });
+  const refresh = pr.getByRole('button', { name: 'Refresh', exact: true }).first();
+  for (const [state, label, allowed] of [
+    ['failed', 'Required checks failed', false],
+    ['pending', 'Required checks are queued, running, or awaiting results', false],
+    ['unverified', 'Required checks could not be verified', false],
+    ['none', 'No required checks are configured for the base branch', true],
+    ['passing', 'Required checks passed for this head', true],
+  ]) {
+    await app.evaluate((_electron, state) => { globalThis.githubWorkspaceFixture.requiredState = state; }, state);
+    await refresh.click();
+    await requirements.getByText(label, { exact: true }).waitFor();
+    await requirements.getByText(head, { exact: true }).waitFor();
+    await options.click();
+    assert.equal(await previewMerge.count(), allowed ? 1 : 0);
+  }
+  await app.evaluate(() => { globalThis.githubWorkspaceFixture.includeMergeProof = false; });
+  await previewMerge.click();
+  await preview.getByText('Required checks in this preview could not be verified.', { exact: false }).waitFor();
+  assert.equal(await preview.getByRole('button', { name: 'Open confirmation' }).isDisabled(), true);
+  await preview.getByRole('button', { name: 'Return to edit' }).click();
+  await app.evaluate(() => { globalThis.githubWorkspaceFixture.includeMergeProof = true; });
+  await previewMerge.click();
+  const reviewChecks = preview.getByRole('region', { name: 'Required merge checks' });
+  await reviewChecks.getByText('Required checks passed for this head', { exact: true }).waitFor();
+  await reviewChecks.getByText('Required fixture check · Passed · GitHub App #21', { exact: true }).waitFor();
+  await preview.getByRole('button', { name: 'Open confirmation' }).click();
+  await workspace.getByText('· Cancelled', { exact: false }).waitFor();
+  calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);
+  assert.deepEqual(calls.filter(row => row.method === 'githubPrepare').at(-1).input.mutation,
+    { kind: 'pull-merge', number: 8, headSha: head, method: 'merge' });
+  assert.equal(calls.filter(row => row.method === 'githubConfirm' && row.input.id === 'pull-merge-fixture').length, 1);
+
   phase = 'unknown release receipt and read-only verification';
   await workspace.getByRole('button', { name: 'Releases', exact: true }).click();
   await workspace.getByRole('button', { name: 'Details', exact: true }).click();
@@ -173,7 +218,7 @@ try {
   assert.equal(calls.filter(row => row.method === 'githubConfirm' && row.input.id === 'release-publish-fixture').length, 1);
   assert.equal(calls.filter(row => row.method === 'githubVerify').length, 1);
   assert.deepEqual(errors, []);
-  console.log('GitHub workspace fixture passed optional settings, project identity, linked PR preview, exact job, and durable outcome verification.');
+  console.log('GitHub workspace fixture passed optional settings, project identity, linked PR preview, exact job, required merge checks, and durable outcome verification.');
 } catch (error) {
   await page?.screenshot({ path: 'test-results/github-workspace-failure.png' }).catch(() => {});
   throw new Error(`GitHub workspace acceptance failed during ${phase}`, { cause: error });

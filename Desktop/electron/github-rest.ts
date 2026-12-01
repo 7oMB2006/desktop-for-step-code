@@ -1,3 +1,4 @@
+import { requiredChecksForPull } from './github-required-checks';
 import type { GitHubAsset, GitHubCheck, GitHubIssue, GitHubPage, GitHubPull, GitHubPullDetails,
   GitHubQuery, GitHubRelease, GitHubReview, GitHubRun, GitHubJob, GitHubPRLabel } from '../src/github-contract';
 
@@ -111,6 +112,11 @@ export function githubTransport(request = fetch) {
     const actual = row(await json(await send(token, api, '/user', 'GET')));
     if (typeof actual.login !== 'string' || !/^[a-zA-Z0-9-]{1,39}$/u.test(actual.login)) return fail('BAD_RESPONSE');
     return { id: id(actual.id), login: actual.login };
+  }
+  async function graph(token: string, query: string, variables: Record<string, unknown>) {
+    const result = row(await json(await send(token, api, '/graphql', 'POST', { query, variables })));
+    if (Array.isArray(result.errors) && result.errors.length) return fail('GRAPHQL_REJECTED');
+    return row(result.data);
   }
   function repository(token: string, slug: string) {
     if (!validRepo(slug)) return fail('BAD_INPUT');
@@ -269,6 +275,9 @@ export function githubTransport(request = fetch) {
         return { code: error.code };
       }
     }
+    const requiredChecks = (pull: GitHubRow) => requiredChecksForPull({
+      slug, get, all, rawPull, label: text, graph: (query, variables) => graph(token, query, variables),
+    }, pull);
     async function read(query: GitHubQuery) {
       if (query.kind === 'issues') {
         const result = await page('/issues', item => item.pull_request ? undefined : issue(item),
@@ -317,7 +326,7 @@ export function githubTransport(request = fetch) {
         await rawJob(query.number, head, query.runId, query.attempt);
         return { items, complete: result.complete };
       }
-      const [reviews, checks, actions, statuses] = await Promise.all([
+      const [reviews, checks, actions, statuses, required] = await Promise.all([
         all(`/pulls/${query.number}/reviews`, review),
         optional(headPage(`/commits/${head}/check-runs`, 'check_runs', head, check, { filter: 'latest' })),
         optional(headPage('/actions/runs', 'workflow_runs', head, (item): GitHubRun => ({
@@ -330,22 +339,19 @@ export function githubTransport(request = fetch) {
             id: id(item.id), name: text(item.context, 240), status: text(item.state, 80),
           })) };
         })),
+        initial.state === 'open' ? requiredChecks(initial) : undefined,
       ]);
       const current = pull(await rawPull(query.number, head));
       if (current.state !== pr.state || current.baseSha !== pr.baseSha || current.draft !== pr.draft)
         return fail('STALE');
       return {
-        pull: current, reviews, checks: checks.data ?? { items: [], complete: false },
+        pull: current, reviews, requiredChecks: required?.summary, checks: checks.data ?? { items: [], complete: false },
         actions: actions.data ?? { items: [], complete: false }, checksUnavailable: checks.code, actionsUnavailable: actions.code,
         statuses: statuses.data, statusesUnavailable: statuses.code,
       } satisfies GitHubPullDetails;
     }
-    return { slug, web, get, change, upload, page, all, read, rawPull, rawRelease, rawJob, attemptJobs, tagCommit };
+    return { slug, web, get, change, upload, page, all, read, rawPull, rawRelease, rawJob, attemptJobs, tagCommit, requiredChecks };
   }
-  return { actor, repository, graph: async (token: string, query: string, variables: Record<string, unknown>) => {
-    const result = row(await json(await send(token, api, '/graphql', 'POST', { query, variables })));
-    if (Array.isArray(result.errors) && result.errors.length) return fail('GRAPHQL_REJECTED');
-    return row(result.data);
-  } };
+  return { actor, repository, graph };
 }
 export type GitHubRemoteClient = ReturnType<ReturnType<typeof githubTransport>['repository']>;

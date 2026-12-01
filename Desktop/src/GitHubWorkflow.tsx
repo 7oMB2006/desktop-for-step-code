@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, RotateCw } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery,
   GitHubReadResult, GitHubRelease, GitHubRun, GitHubScope, GitHubStatus } from './github-contract';
+import { GitHubRequiredChecksView, requiredChecksAllowMerge, requiredChecksForHead } from './GitHubRequiredChecks';
 import type { GitHubPullTemplate, GitHubWorkspaceTarget } from './GitHubWorkspace';
 import { gitHubError, GitHubFacts, GitHubLink, githubTranslate, useGitHubRead, type GitHubLanguage, type GitHubTranslate } from './github-workspace-ui';
 
@@ -201,6 +202,7 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
   const detail = useQuery(props, { kind: 'pull', number: selected.number, headSha: selected.headSha });
   const [run, setRun] = useState<GitHubRun>();
   const pull = detail.value?.pull;
+  const requiredChecks = pull && requiredChecksForHead(detail.value?.requiredChecks, pull.headSha);
   const chooseRun = (next: GitHubRun) => setRun(current => current?.id === next.id && current.attempt === next.attempt ? undefined : next);
   return <section className="github-stack github-section" aria-label={t('PR 详情', 'Pull request details')}>
     <div className="github-row"><h4 className="github-grow">{pull ? <GitHubLink url={pull.url}>#{pull.number} {pull.title}</GitHubLink> : `#${selected.number}`}</h4>
@@ -226,6 +228,7 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
         </section>
         <section className="github-stack" aria-label={t('当前 head 的检查', 'Checks for the current head')}>
           <h4>{t('当前 head 的检查', 'Checks for the current head')}</h4>
+          {pull.state === 'open' && requiredChecks && <GitHubRequiredChecksView requiredChecks={requiredChecks} t={t}/>}
           {detail.value.checksUnavailable && <p className="github-error">{gitHubError(detail.value.checksUnavailable, t)}</p>}
           {!detail.value.checksUnavailable && <GitHubChecks checks={detail.value.checks.items} t={t}/>}
           {!detail.value.checks.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看完整检查', 'See all checks on GitHub')}</GitHubLink>}
@@ -247,7 +250,8 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
         {!detail.value.actions.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部工作流运行', 'See all workflow runs on GitHub')}</GitHubLink>}
         {run && <GitHubJobs key={`${pull.headSha}:${run.id}:${run.attempt}`} {...props} pull={pull} run={run}/>}
       </section>
-      {pull.state === 'open' && <GitHubPullActions key={`${pull.number}:${pull.headSha}:${pull.title}:${pull.body}`} {...props} pull={pull}/>}
+      {pull.state === 'open' && <GitHubPullActions key={`${pull.number}:${pull.headSha}:${pull.title}:${pull.body}`} {...props}
+        pull={pull} requiredChecksPassing={requiredChecksAllowMerge(requiredChecks)} onRefreshChecks={() => { setRun(undefined); detail.reload(); }}/>}
     </>}
   </section>;
 }
@@ -277,7 +281,9 @@ function GitHubJobs(props: GitHubFormProps & { pull: GitHubPull; run: GitHubRun 
   </section>;
 }
 
-function GitHubPullActions({ pull, language, disabled, prepare }: GitHubFormProps & { pull: GitHubPull }) {
+function GitHubPullActions({ pull, language, disabled, prepare, requiredChecksPassing, onRefreshChecks }: GitHubFormProps & {
+  pull: GitHubPull; requiredChecksPassing: boolean; onRefreshChecks(): void;
+}) {
   const t = githubTranslate(language);
   const [action, setAction] = useState<'edit' | 'review' | 'merge'>();
   const [title, setTitle] = useState(pull.title);
@@ -309,15 +315,19 @@ function GitHubPullActions({ pull, language, disabled, prepare }: GitHubFormProp
       <PrepareButton t={t} disabled={disabled || review !== 'APPROVE' && !reviewBody.trim()}/>
     </form>}
     {action === 'merge' && !pull.draft && <form className="github-stack" onSubmit={event => {
-      event.preventDefault(); prepare({ kind: 'pull-merge', ...target, method });
+      event.preventDefault();
+      if (requiredChecksPassing) prepare({ kind: 'pull-merge', ...target, method });
     }}>
       <label className="github-field">{t('合并方式', 'Merge method')}
         <DisclosureSelect value={method} disabled={disabled} onChange={event => setMethod(event.target.value as typeof method)}>
           <option value="merge">{t('合并提交', 'Merge commit')}</option><option value="squash">Squash</option><option value="rebase">Rebase</option>
         </DisclosureSelect>
       </label>
-      <p className="github-muted">{t('宿主会复核已评审的 head，GitHub 执行仓库的保护规则。', 'The host rechecks the reviewed head. GitHub enforces repository protection rules.')}</p>
-      <PrepareButton t={t} disabled={disabled}/>
+      <p className="github-muted">{requiredChecksPassing
+        ? t('宿主会在发送合并前复核当前评审和所需检查。', 'DFSC rechecks the current review and required checks before sending the merge.')
+        : t('必需检查通过，或核实目标分支未配置必需检查后，即可预览合并。', 'Preview the merge after required checks pass or DFSC verifies that the base branch has none.')}</p>
+      {requiredChecksPassing ? <PrepareButton t={t} disabled={disabled}/>
+        : <div className="github-row"><RefreshButton t={t} disabled={disabled} onClick={onRefreshChecks}/></div>}
     </form>}
   </section>;
 }

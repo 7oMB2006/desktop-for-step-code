@@ -2527,8 +2527,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         composers.promote(draftId, sessionId);
         if (sessionDraft === draft) selectRuntime('main', worker);
         if (miniView.draft === draft) selectRuntime('mini', worker);
+        // A promoted task must be catalogued before the renderer reads its new composer owner.
+        const taskSnapshot = boundTask ? await viewSnapshot(worker) : undefined;
         emit({ type: 'desktop_draft_created', draftId, runtimeId: worker.id, sessionId: worker.state?.sessionId });
-        return await viewSnapshot(worker);
+        return taskSnapshot ?? await viewSnapshot(worker);
       } catch (error) {
         worker ??= created?.runtimeId ? runtimes.workers.get(created.runtimeId) : undefined;
         if (!boundTask && worker && (isolated || !worker.messages.length && !runtimes.isBusy(worker))) {

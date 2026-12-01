@@ -3,7 +3,7 @@ import type { DesktopBridge } from './contracts';
 import { composerKey, emptyComposer, type ComposerOwner, type ComposerReceipt, type ComposerSnapshot, type ComposerUpdate, type ComposerValue } from './window-conversation';
 
 type RecordState = {
-  owner: ComposerOwner; value: ComposerValue; confirmed?: ComposerSnapshot; loading?: Promise<void>;
+  owner: ComposerOwner; value: ComposerValue; confirmed?: ComposerSnapshot; loading?: Promise<void>; promoting?: Promise<void>;
   writing?: Promise<void>; pending?: { revision: number; version: number; value: ComposerValue };
   taking?: { revision: number; version: number }; resyncing?: Promise<void>; dirty: boolean; conflict: boolean; version: number; failed?: unknown;
 };
@@ -33,7 +33,7 @@ export class WindowComposerClient {
       }
       for (const [id, cached] of this.records) {
         if (this.records.size <= 128) break;
-        if (cached !== this.active && !cached.dirty && !cached.loading && !cached.writing && !cached.taking
+        if (cached !== this.active && !cached.dirty && !cached.loading && !cached.promoting && !cached.writing && !cached.taking
           && !cached.value.text && !cached.value.quotes.length && !cached.value.attachments.length) this.records.delete(id);
       }
     }
@@ -75,7 +75,13 @@ export class WindowComposerClient {
     this.records.delete(key);
     record.owner = { sessionId };
     this.records.set(composerKey(record.owner), record);
-    void this.bridge?.composerRead(record.owner).then(snapshot => this.accept(snapshot, record)).catch(reason => this.error(String(reason)));
+    // Promotion advances the host revision even if the text did not change.
+    const pending = this.bridge?.composerRead(record.owner).then(snapshot => this.accept(snapshot, record))
+      .catch(reason => { record.failed = reason; this.error(String(reason)); });
+    if (pending) {
+      record.promoting = pending;
+      void pending.then(() => { if (record.promoting === pending) record.promoting = undefined; });
+    }
   }
   update(owner: ComposerOwner, action: (value: ComposerValue) => ComposerValue) {
     const record = this.record(owner);
@@ -89,6 +95,7 @@ export class WindowComposerClient {
   }
   private async flushRecord(record: RecordState): Promise<void> {
     await record.loading;
+    await record.promoting;
     await record.resyncing;
     if (record.failed) throw record.failed;
     if (record.writing) { await record.writing; return this.flushRecord(record); }

@@ -106,6 +106,39 @@ for (const eventFirst of [true, false]) test(`draft creation adopts one composer
   assert.equal(store.read(session).value.text, a.active!.value.text);
   assert.equal(a.active!.conflict, false);
 });
+test('the first send waits for the promoted composer revision and consumes it once', async () => {
+  const { client, store, bridge } = fixture();
+  const a = client(), draft = { draftId: 'worktree-draft' }, session = { sessionId: 'worktree-session' };
+  const input = value('keep this first message');
+  a.select(draft);
+  a.update(draft, () => input);
+  await a.flush();
+  let release!: () => void;
+  const read = bridge.composerRead;
+  bridge.composerRead = async target => {
+    if ('sessionId' in target && target.sessionId === session.sessionId)
+      await new Promise<void>(resolve => { release = resolve; });
+    return read(target);
+  };
+  const revisions: number[] = [];
+  const take = bridge.composerTake;
+  bridge.composerTake = (target, revision) => { revisions.push(revision); return take(target, revision); };
+  store.promote(draft.draftId, session.sessionId);
+  const promotedRevision = store.read(session).revision;
+  a.promote(draft.draftId, session.sessionId);
+  a.promote(draft.draftId, session.sessionId);
+  a.select(session);
+  const sending = a.take(input).then(receipt => ({ receipt }), error => ({ error }));
+  await new Promise(resolve => setImmediate(resolve));
+  const earlyTakes = revisions.slice();
+  release();
+  const result = await sending;
+  assert.deepEqual(earlyTakes, [], 'never take with the pre-promotion revision');
+  assert.deepEqual(revisions, [promotedRevision]);
+  assert.ok('receipt' in result && result.receipt);
+  assert.deepEqual(result.receipt.value, input);
+  assert.equal(store.read(session).value.text, '');
+});
 test('settled receipts cannot restore already accepted messages', () => {
   const store = new ComposerStore(() => {});
   store.write({ owner, revision: 0, value: value('sent') });

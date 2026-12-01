@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -20,6 +20,7 @@ const failWorker = join(profile, 'fail-next-task-worker');
 const workerLaunches = join(profile, 'task-worker-launches.jsonl');
 const shared = 'shared.txt';
 const originalShared = 'original dirty worktree\n';
+const concurrentSourceEdit = 'original worktree edited while both tasks run\n';
 const originalFiles = [shared, 'staged.txt', 'untracked.txt'];
 const content = async (cwd, path) => readFile(join(cwd, path), 'utf8');
 const privateKeyring = process.platform === 'linux' ? process.env.DFSC_TASK_FIXTURE_DBUS : undefined;
@@ -30,14 +31,16 @@ Object.assign(env, { HOME: profile, USERPROFILE: profile, XDG_CACHE_HOME: join(p
 if (privateKeyring) Object.assign(env, { DBUS_SESSION_BUS_ADDRESS: privateKeyring, XDG_CURRENT_DESKTOP: 'GNOME' });
 const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
   GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0' };
-const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args],
-  { cwd, env: gitEnv, encoding: 'utf8', windowsHide: true, timeout: 10000 }).trimEnd();
+const gitBytes = (cwd, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args],
+  { cwd, env: gitEnv, windowsHide: true, timeout: 10000 });
+const git = (cwd, ...args) => gitBytes(cwd, ...args).toString('utf8').trimEnd();
 
 await mkdir(join(runtime, 'agent'), { recursive: true });
 await writeFile(gitEnv.GIT_CONFIG_GLOBAL, '');
 for (const directory of [project, untrusted]) {
   await mkdir(directory);
   git(directory, 'init', '--initial-branch=main', '--template=');
+  git(directory, 'config', 'core.autocrlf', 'false');
   await writeFile(join(directory, shared), 'checked-in base\n');
   await writeFile(join(directory, 'staged.txt'), 'checked-in index base\n');
   git(directory, 'add', '--', shared, 'staged.txt');
@@ -55,6 +58,11 @@ const sourceState = async () => ({
   files: await Promise.all(originalFiles.map(path => content(project, path))),
 });
 const before = await sourceState();
+const headFiles = [shared, 'staged.txt'].map(path => [path, gitBytes(project, 'show', `${before.head}:${path}`)]);
+const assertCommittedFiles = async cwd => {
+  for (const [path, bytes] of headFiles) assert.deepEqual(await readFile(join(cwd, path)), bytes, `${path} matches the original HEAD`);
+  await assert.rejects(lstat(join(cwd, 'untracked.txt')), { code: 'ENOENT' });
+};
 const sourceTrees = git(project, 'worktree', 'list', '--porcelain');
 const sourceRefs = git(project, 'for-each-ref', '--format=%(refname) %(objectname)');
 const untrustedTrees = git(untrusted, 'worktree', 'list', '--porcelain');
@@ -237,6 +245,8 @@ try {
     await checkbox(page).click();
     const chosen = await state(page, value => value.draftTaskWorkspace === true, 'selected isolated worktree');
     assert.equal(await checkbox(page).isChecked(), true);
+    assert.match(await checkbox(page).evaluate(input =>
+      document.getElementById(input.getAttribute('aria-describedby'))?.textContent ?? ''), /未提交的改动不会带入/u);
     assert.equal(chosen.runtimeId, undefined, 'the worktree choice alone launches no runtime');
     assert.equal(git(project, 'worktree', 'list', '--porcelain'), treesBeforeChoice);
     await composer.fill(lane.prompt);
@@ -261,7 +271,7 @@ try {
       const retained = relative(taskRoot, retainedWorktree);
       assert.ok(retained && retained !== '..' && !isAbsolute(retained) && !retained.includes(sep));
       assert.ok((await retainedNotice.textContent()).includes(retainedWorktree), 'the error shows the retained task directory');
-      assert.equal(await content(retainedWorktree, shared), 'checked-in base\n');
+      await assertCommittedFiles(retainedWorktree);
       assert.deepEqual(await sourceState(), before);
       await unlink(failWorker);
       phase = 'retrying the first task in its retained worktree';
@@ -286,14 +296,20 @@ try {
     assert.equal(git(path, 'rev-parse', 'HEAD'), before.head);
     assert.equal(await realpath(git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')),
       await realpath(git(project, 'rev-parse', '--path-format=absolute', '--git-common-dir')));
-    assert.equal(await content(path, shared), 'checked-in base\n');
-    assert.equal(await content(path, 'staged.txt'), 'checked-in index base\n');
+    await assertCommittedFiles(path);
   }
   for (const field of ['sessionId', 'runtimeId']) assert.notEqual(lanes[0][field], lanes[1][field]);
   for (const field of ['path', 'branch']) assert.notEqual(lanes[0].workspace[field], lanes[1].workspace[field]);
   assert.equal(git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u).filter(line => line.startsWith('worktree ')).length, 3);
   await state(page, value => lanes.every(lane => value.runtimes?.some(item =>
     item.runtimeId === lane.runtimeId && item.status === 'running')), 'both native tasks running at once');
+
+  phase = 'editing the original worktree while both tasks await their tool calls';
+  assert.deepEqual(await sourceState(), before);
+  await writeFile(join(project, shared), concurrentSourceEdit);
+  const editedSource = { ...before, files: [concurrentSourceEdit, ...before.files.slice(1)] };
+  assert.deepEqual(await sourceState(), editedSource, 'only the original worktree file was edited');
+  for (const lane of lanes) await assertCommittedFiles(lane.workspace.path);
 
   phase = 'relative native writes in the two worktrees';
   for (const lane of lanes) {
@@ -304,7 +320,7 @@ try {
   }
   await wait(() => lanes.every(lane => Boolean(lane.followup)), 'two independent native tool results');
   for (const lane of lanes) assert.equal(await content(lane.workspace.path, shared), lane.bytes);
-  assert.deepEqual(await sourceState(), before, 'concurrent tool writes must preserve source branch, index and every local change');
+  assert.deepEqual(await sourceState(), editedSource, 'concurrent tool writes preserve the source branch, index and local edit');
 
   phase = 'stopping one active task without deleting its worktree';
   const [alpha, bravo] = lanes;
@@ -313,14 +329,15 @@ try {
     && value.runtimes?.some(item => item.runtimeId === alpha.runtimeId && item.status === 'running'), 'only Bravo stopped');
   await wait(() => bravo.followupClosed, 'only Bravo provider response disconnected');
   assert.equal(alpha.followupClosed, undefined);
-  assert.equal(await content(bravo.workspace.path, shared), bravo.bytes);
+  for (const lane of lanes) assert.equal(await content(lane.workspace.path, shared), lane.bytes);
+  assert.deepEqual(await sourceState(), editedSource);
   finish(alpha, alpha.followup);
   await wait(() => alpha.followupClosed, 'Alpha provider response completed');
 
   phase = 'restarting and reviewing changes from the restored task';
   await closeDesktopFixtureAndWait(app);
   app = undefined;
-  assert.deepEqual(await sourceState(), before);
+  assert.deepEqual(await sourceState(), editedSource);
   for (const lane of lanes) {
     assert.equal(await content(lane.workspace.path, shared), lane.bytes);
     assert.equal(git(lane.workspace.path, 'branch', '--show-current'), lane.workspace.branch);
@@ -368,6 +385,7 @@ try {
     const restored = await state(page, value => value.state?.sessionId === lane.sessionId && value.taskWorkspace, 'restored task workspace');
     assert.deepEqual(restored.taskWorkspace, lane.workspace);
     assert.equal(restored.preferences.workspace, lane.workspace.path);
+    assert.equal(await content(lane.workspace.path, shared), lane.bytes);
     const details = page.locator('.task-worktree');
     await details.getByText('任务工作区', { exact: true }).click();
     const directory = details.getByText(lane.workspace.path, { exact: true });
@@ -393,6 +411,7 @@ try {
       && rect.right <= pathLayout.reviewLeft + 1 && rect.top >= pathLayout.detailsTop - 1 && rect.bottom <= pathLayout.detailsBottom + 1),
     `Every line of the worktree folder remains visible beside the open diff panel: ${JSON.stringify(pathLayout)}`);
     assert.equal(await review.getByText(originalShared.trim(), { exact: false }).count(), 0);
+    assert.equal(await review.getByText(concurrentSourceEdit.trim(), { exact: false }).count(), 0);
     assert.equal(await review.getByText(lanes.find(peer => peer !== lane).bytes.trim(), { exact: false }).count(), 0);
     assert.equal(await review.getByRole('button', { name: '预览变更 staged.txt', exact: true }).count(), 0);
     if (lane === bravo) {
@@ -403,19 +422,20 @@ try {
     }
     await review.getByRole('button', { name: '关闭变更', exact: true }).click();
   }
-  assert.deepEqual(await sourceState(), before);
+  assert.deepEqual(await sourceState(), editedSource);
   assert.deepEqual(rendererErrors, []);
   assert.deepEqual(fixtureErrors, []);
   const runtimeManifest = JSON.parse(await readFile('runtime/manifest.json', 'utf8'));
   await writeFile('test-results/task-workspaces.json', JSON.stringify({
     electron: true, platform: process.platform, arch: process.arch, model: 'loopback fixture', credentialBackend,
     runtimeCommit: runtimeManifest.commit, concurrentlyRunning: true, sourcePreserved: true,
+    committedBaselineVerified: true, simultaneousSourceEditPreserved: true,
     failedStartupRetryReusedWorktree: true, retainedWorktreeErrorShowsPath: true,
     untrustedRejected: true, revokedTrustRejected: true, restoredTaskWorktrees: true, actualFolderReveal: true, taskDiffsVerified: true,
     replacedWorktreeRejected, directoryTextVisibleBesideReview: true, screenshotCaptured,
     tasks: lanes.map(lane => ({ label: lane.label, id: lane.sessionId, ...lane.workspace })),
   }, null, 2) + '\n');
-  console.log('Task worktree acceptance passed: untrusted project rejected, two concurrent native edits, source unchanged, stop/restart retention and task changes.');
+  console.log('Task worktree acceptance passed: committed baselines, two concurrent native edits, unrelated source edit preserved, stop/restart retention and task changes.');
   if (replacedWorktreeRejected) console.log('Cold sidebar reopen rejected the replaced worktree before spawning a worker or calling the model.');
 } catch (error) {
   acceptanceFailed = true;

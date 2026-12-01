@@ -11,9 +11,10 @@ const columnWidth = 82;
 const laneHeight = 37;
 const labelHeight = 24;
 
-export function GitHistory({ scope, language, refresh, layout, onError, commitLabel }: {
+export function GitHistory({ scope, language, refresh, layout, onError, currentHead, commitLabel }: {
   scope: GitWorkbenchScope; language: 'zh' | 'en'; refresh: number; layout: DiffLayout;
   onError: (message: string) => void;
+  currentHead: string | null;
   commitLabel?: (commit: GitHistoryCommit) => ReactNode;
 }) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
@@ -34,12 +35,14 @@ export function GitHistory({ scope, language, refresh, layout, onError, commitLa
     scrollTo.current = 'end';
     void desktop.repositoryGitHistory(scope).then(page => {
       if (request !== sequence.current) return;
-      setHistory(page); setSelected(page.commits[0]?.sha ?? '');
+      const index = page.commits.findIndex(commit => commit.sha === currentHead);
+      if (index > 0) scrollTo.current = Math.max(0, (index - 2) * columnWidth);
+      setHistory(page); setSelected(page.commits[Math.max(0, index)]?.sha ?? '');
     }).catch(() => {
       if (request === sequence.current) setError(language === 'zh' ? '无法读取 Git 历史。' : 'Could not read Git history.');
     }).finally(() => { if (request === sequence.current) setBusy(false); });
     return () => { sequence.current++; };
-  }, [scope, refresh, language]);
+  }, [scope, refresh, language, currentHead]);
 
   useLayoutEffect(() => {
     const element = viewport.current;

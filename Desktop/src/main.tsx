@@ -3184,7 +3184,7 @@ function App() {
       github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
         bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} language={data.preferences.language}
         onRemote={remote => setGitHubWorkbenchRemote({ workspace: githubWorkbenchScope.workspace, remote })} onOpen={openGitHubWorkspace}/> : undefined}
-      history={(_status, refresh) => <GitHistory scope={gitScope} refresh={refresh} layout={panelPreferences.diffLayout}
+      history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status.head} refresh={refresh} layout={panelPreferences.diffLayout}
         language={data.preferences.language} onError={setError}
         commitLabel={bridge && githubWorkbenchScope && githubStatus?.enabled ? commit =>
           <GitHistoryGitHubLabel key={`${commit.sha}:${githubWorkbenchKey}`} bridge={bridge} scope={githubWorkbenchScope} commitSha={commit.sha}/> : undefined}/>}

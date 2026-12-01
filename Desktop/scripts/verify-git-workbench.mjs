@@ -239,8 +239,24 @@ try {
   assert.equal(await git('branch', '--show-current'), 'fixture-topic');
   checks.push('branch creation and worktree occupancy, normal push, fetch, fast-forward pull, and branch switch operate on their explicit targets');
 
+  phase = 'development graph selects exact commit and diff';
   await panel.getByRole('button', { name: 'History', exact: true }).click();
-  await panel.getByText('Git fixture commit', { exact: true }).first().waitFor();
+  const history = panel.getByRole('region', { name: 'Development history', exact: true });
+  const graph = history.getByLabel('Browse development graph from left to right', { exact: true });
+  const details = history.locator('.git-history-details');
+  const selectCommit = async (sha, subject) => {
+    const node = graph.getByRole('button').filter({ has: page.getByText(sha.slice(0, 8), { exact: true }) });
+    await node.click();
+    assert.equal(await node.getAttribute('aria-pressed'), 'true');
+    await details.getByRole('heading', { name: subject, exact: true }).waitFor();
+    await details.locator(`code[title="${sha}"]`).waitFor();
+  };
+  await selectCommit(upstreamHead, 'advance local upstream');
+  await selectCommit(head, 'Git fixture commit');
+  await details.getByText('Workbench Fixture', { exact: true }).waitFor();
+  await details.getByRole('button', { name: /previous\.txt/ }).click();
+  await details.locator('.turn-diff-table').getByText('new staging during approval', { exact: true }).waitFor();
+  checks.push('the graph selects current and upstream commits by SHA and opens the reviewed commit diff');
   assert.deepEqual(errors, []);
   await writeFile('test-results/git-workbench.json', JSON.stringify({ checks, errors, baseline, head }, null, 2));
   console.log(`Git workbench acceptance: ${checks.length} scenarios passed`);

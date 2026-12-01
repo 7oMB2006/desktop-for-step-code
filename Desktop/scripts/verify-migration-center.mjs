@@ -40,7 +40,9 @@ await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   theme: 'dark', language: 'zh', workspaces: [fixture.workspace], workspace: fixture.workspace,
 }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
-  HOME: nativeHome, USERPROFILE: nativeHome, DSH_HOME: join(nativeHome, '.dsh'),
+  // Packaged macOS startup needs the native login HOME for safeStorage.
+  ...(process.platform === 'darwin' ? {} : { HOME: nativeHome }),
+  USERPROFILE: nativeHome, DSH_HOME: join(nativeHome, '.dsh'),
   STEP_CODING_AGENT_DIR: join(nativeHome, '.stepcode', 'agent'),
   XDG_DATA_HOME: join(nativeHome, '.local', 'share'), STEP_CODING_AGENT_SESSION_DIR: native['step-cli'] };
 delete env.ELECTRON_RUN_AS_NODE;
@@ -65,6 +67,31 @@ const sessionScope = () => page.getByRole('checkbox', { name: '会话', exact: t
 const skillScope = () => page.getByRole('checkbox', { name: 'Skills', exact: true });
 const options = () => page.getByRole('button', { name: '来源选项', exact: true });
 const scanButton = () => page.getByRole('button', { name: '扫描所选', exact: true });
+async function scanDefaultSession(source, answer) {
+  await page.locator(`[data-import-source="${source}"]`).click();
+  assert.equal(await sessionScope().isChecked(), false);
+  assert.equal(await skillScope().isChecked(), false);
+  assert.equal(await scanButton().isEnabled(), false);
+  await sessionScope().check();
+  // Only ZCode's default path needs homedir(); other fixtures use source-specific env.
+  const redirectHome = process.platform === 'darwin' && source === 'zcode';
+  const oldHome = redirectHome ? await app.evaluate((_, home) => {
+    const previous = process.env.HOME;
+    process.env.HOME = home;
+    return previous;
+  }, nativeHome) : undefined;
+  try {
+    await scanButton().click();
+    await page.getByRole('button', { name: /^预览 / }).click();
+    await page.locator('.import-preview pre').filter({ hasText: answer }).waitFor();
+    assert.equal(await page.locator('.import-candidate').count(), 1);
+  } finally {
+    if (redirectHome) await app.evaluate((_, home) => {
+      if (home === undefined) delete process.env.HOME;
+      else process.env.HOME = home;
+    }, oldHome);
+  }
+}
 async function importSelection() {
   const previous = (await page.evaluate(() => window.desktop.importJobs())).map(job => job.id);
   await page.getByRole('button', { name: '导入所选会话', exact: true }).click();
@@ -106,15 +133,7 @@ try {
   for (const [source, answer] of Object.entries({
     'step-cli': 'Native v3 answer', opencode: 'OpenCode fixture answer', dsh: 'DSH fixture answer', zcode: 'ZCode fixture answer',
   })) {
-    await page.locator(`[data-import-source="${source}"]`).click();
-    assert.equal(await sessionScope().isChecked(), false);
-    assert.equal(await skillScope().isChecked(), false);
-    assert.equal(await scanButton().isEnabled(), false);
-    await sessionScope().check();
-    await scanButton().click();
-    await page.getByRole('button', { name: /^预览 / }).click();
-    await page.locator('.import-preview pre').filter({ hasText: answer }).waitFor();
-    assert.equal(await page.locator('.import-candidate').count(), 1);
+    await scanDefaultSession(source, answer);
     if (source === 'opencode') await page.screenshot({ path: join(evidence, 'opencode-local.png'), animations: 'disabled' });
     await page.getByRole('button', { name: '返回来源目录', exact: true }).click();
   }

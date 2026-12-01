@@ -1,0 +1,413 @@
+import { useState } from 'react';
+import { ChevronLeft, ChevronRight, RotateCw } from 'lucide-react';
+import { DisclosureSelect } from './DisclosureSelect';
+import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery,
+  GitHubReadResult, GitHubRelease, GitHubRun, GitHubScope, GitHubStatus } from './github-contract';
+import type { GitHubPullTemplate, GitHubWorkspaceTarget } from './GitHubWorkspace';
+import { gitHubError, GitHubFacts, GitHubLink, githubTranslate, useGitHubRead, type GitHubLanguage, type GitHubTranslate } from './github-workspace-ui';
+
+export interface GitHubFormProps {
+  bridge: GitHubBridge;
+  scope: GitHubScope;
+  language: GitHubLanguage;
+  disabled: boolean;
+  revision: number;
+  prepare(mutation: GitHubMutation): void;
+}
+
+function useQuery<Q extends GitHubQuery>(props: GitHubFormProps, query?: Q) {
+  return useGitHubRead<GitHubReadResult<Q>>(query ? () => props.bridge.githubRead({ scope: props.scope, query }) : undefined,
+    `${props.revision}:${JSON.stringify(query)}`);
+}
+
+function ReadFeedback({ reading, t }: { reading: { loading: boolean; error: unknown }; t: GitHubTranslate }) {
+  if (reading.loading) return <p className="github-muted" role="status">{t('正在读取 GitHub…', 'Reading GitHub…')}</p>;
+  if (reading.error !== undefined) return <p className="github-error" role="alert">{gitHubError(reading.error, t)}</p>;
+  return null;
+}
+
+function Pagination({ page, result, setPage, t, busy }: {
+  page: number; result: GitHubPage<unknown>; setPage(page: number): void; t: GitHubTranslate; busy?: boolean;
+}) {
+  if (page === 1 && result.complete) return null;
+  return <div className="github-row">
+    <button type="button" className="github-button" disabled={page === 1 || busy} onClick={() => setPage(page - 1)}><ChevronLeft size={13}/>{t('上一页', 'Previous')}</button>
+    <span className="github-mono">{t(`第 ${page} 页`, `Page ${page}`)}</span>
+    <button type="button" className="github-button" disabled={result.complete || busy} onClick={() => setPage(page + 1)}>{t('下一页', 'Next')}<ChevronRight size={13}/></button>
+  </div>;
+}
+
+function TitleBodyFields({ title, body, setTitle, setBody, t, disabled }: {
+  title: string; body: string; setTitle(title: string): void; setBody(body: string): void; t: GitHubTranslate; disabled: boolean;
+}) {
+  return <>
+    <label className="github-field">{t('标题', 'Title')}
+      <input value={title} maxLength={250} disabled={disabled} required onChange={event => setTitle(event.target.value)}/>
+    </label>
+    <label className="github-field">{t('正文', 'Body')}
+      <textarea value={body} rows={4} maxLength={16_000} disabled={disabled} onChange={event => setBody(event.target.value)}/>
+    </label>
+  </>;
+}
+
+function PrepareButton({ t, disabled }: { t: GitHubTranslate; disabled: boolean }) {
+  return <div className="github-row"><button type="submit" className="github-button is-primary" disabled={disabled}>{t('预览写入', 'Preview write')}</button></div>;
+}
+
+function RefreshButton({ t, disabled, onClick }: { t: GitHubTranslate; disabled: boolean; onClick(): void }) {
+  return <button type="button" className="github-button" disabled={disabled} onClick={onClick}><RotateCw size={13}/>{t('刷新', 'Refresh')}</button>;
+}
+
+export function GitHubIssues(props: GitHubFormProps & { onPull(number: number): void }) {
+  const { language, disabled, prepare, onPull } = props;
+  const t = githubTranslate(language);
+  const [page, setPage] = useState(1);
+  const [showCreate, setShowCreate] = useState(false);
+  const [title, setTitle] = useState('');
+  const [body, setBody] = useState('');
+  const [selected, setSelected] = useState<number>();
+  const [comment, setComment] = useState('');
+  const issues = useQuery(props, { kind: 'issues', page });
+  const current = issues.value?.items.find(issue => issue.number === selected);
+  return <section className="github-stack">
+    <div className="github-row"><h3 className="github-grow">{t('议题', 'Issues')}</h3>
+      <RefreshButton t={t} disabled={issues.loading} onClick={issues.reload}/>
+      <button type="button" className="github-button" aria-expanded={showCreate} disabled={disabled} onClick={() => setShowCreate(value => !value)}>{t('新建议题', 'New issue')}</button>
+    </div>
+    {showCreate && <form className="github-stack github-section" onSubmit={event => {
+      event.preventDefault(); prepare({ kind: 'issue-create', title: title.trim(), body });
+    }}>
+      <TitleBodyFields {...{ title, body, setTitle, setBody, t, disabled }}/><PrepareButton t={t} disabled={disabled || !title.trim()}/>
+    </form>}
+    <ReadFeedback reading={issues} t={t}/>
+    {issues.value?.items.length === 0 && <p className="github-muted">{t('此页无议题。', 'No issues on this page.')}</p>}
+    {issues.value && <>
+      <ul className="github-item-list">{issues.value.items.map(issue => <li key={issue.number} className="github-row">
+        <span className="github-grow"><GitHubLink url={issue.url}>#{issue.number} {issue.title}</GitHubLink> · @{issue.author} · {issue.state === 'open' ? t('开放', 'Open') : t('已关闭', 'Closed')}</span>
+        <button type="button" className="github-button" aria-expanded={selected === issue.number} onClick={() => {
+          setSelected(selected === issue.number ? undefined : issue.number); setComment('');
+        }}>{t('详情', 'Details')}</button>
+      </li>)}</ul>
+      <Pagination page={page} result={issues.value} setPage={setPage} t={t}/>
+    </>}
+    {current && <section className="github-stack github-section" aria-label={t('议题详情', 'Issue details')}>
+      <h4>#{current.number} {current.title}</h4>
+      {current.body && <p className="github-text">{current.body}</p>}
+      {current.state === 'open' && <div className="github-row"><button type="button" className="github-button" disabled={disabled} onClick={() => onPull(current.number)}>
+        {t('关联草稿 PR', 'Draft a linked pull request')}
+      </button></div>}
+      <form className="github-stack" onSubmit={event => {
+        event.preventDefault(); prepare({ kind: 'issue-comment', number: current.number, body: comment });
+      }}>
+        <label className="github-field">{t('议题评论', 'Issue comment')}<textarea required rows={3} value={comment} maxLength={16_000} disabled={disabled} onChange={event => setComment(event.target.value)}/></label>
+        <PrepareButton t={t} disabled={disabled || !comment.trim()}/>
+      </form>
+    </section>}
+  </section>;
+}
+
+type PullTarget = NonNullable<GitHubWorkspaceTarget['pull']>;
+
+export function GitHubPulls(props: GitHubFormProps & {
+  status: GitHubStatus; initialPull?: PullTarget; issueNumber?: number;
+  resolvePullTemplate?: (inputs: { issueNumber?: number; branch?: string; repository?: string }) => GitHubPullTemplate;
+}) {
+  const { language, disabled, initialPull, issueNumber } = props;
+  const t = githubTranslate(language);
+  const [page, setPage] = useState(1);
+  const [showCreate, setShowCreate] = useState(issueNumber !== undefined);
+  const [selected, setSelected] = useState<PullTarget | undefined>(initialPull);
+  const [number, setNumber] = useState(initialPull ? `${initialPull.number}` : '');
+  const pulls = useQuery(props, { kind: 'pulls', page });
+  return <section className="github-stack">
+    <div className="github-row"><h3 className="github-grow">{t('拉取请求', 'Pull requests')}</h3>
+      <RefreshButton t={t} disabled={pulls.loading} onClick={pulls.reload}/>
+      <button type="button" className="github-button" aria-expanded={showCreate} disabled={disabled} onClick={() => setShowCreate(value => !value)}>{t('新建草稿 PR', 'New draft PR')}</button>
+    </div>
+    {showCreate && <GitHubPullCreate {...props}/>}
+    <form className="github-row" onSubmit={event => {
+      event.preventDefault(); if (Number.isSafeInteger(Number(number)) && Number(number) > 0) setSelected({ number: Number(number) });
+    }}>
+      <label className="github-field github-grow">{t('PR 编号', 'PR number')}
+        <input type="number" min={1} step={1} value={number} required onChange={event => setNumber(event.target.value)}/>
+      </label>
+      <button type="submit" className="github-button">{t('查询 PR', 'Look up PR')}</button>
+    </form>
+    {selected && <GitHubPullDetail key={`${selected.number}:${selected.headSha ?? ''}`} {...props} selected={selected}/>}
+    <ReadFeedback reading={pulls} t={t}/>
+    {pulls.value?.items.length === 0 && <p className="github-muted">{t('此页无 PR。', 'No pull requests on this page.')}</p>}
+    {pulls.value && <>
+      <ul className="github-item-list">{pulls.value.items.map(pull => <li key={pull.number} className="github-row">
+        <span className="github-grow"><GitHubLink url={pull.url}>#{pull.number} {pull.title}</GitHubLink> · {pullState(pull, t)}</span>
+        <button type="button" className="github-button" aria-pressed={selected?.number === pull.number} onClick={() => {
+          setNumber(`${pull.number}`); setSelected({ number: pull.number });
+        }}>{t('评审与检查', 'Review and checks')}</button>
+      </li>)}</ul>
+      <Pagination page={page} result={pulls.value} setPage={setPage} t={t}/>
+    </>}
+  </section>;
+}
+
+function pullState(pull: GitHubPull, t: GitHubTranslate) {
+  return pull.merged ? t('已合并', 'Merged') : pull.state === 'closed' ? t('已关闭', 'Closed') : pull.draft ? t('草稿', 'Draft') : t('开放', 'Open');
+}
+
+function GitHubPullCreate({ status, issueNumber, resolvePullTemplate, language, prepare, disabled }: GitHubFormProps & {
+  status: GitHubStatus; issueNumber?: number;
+  resolvePullTemplate?: (inputs: { issueNumber?: number; branch?: string; repository?: string }) => GitHubPullTemplate;
+}) {
+  const t = githubTranslate(language);
+  const [base, setBase] = useState('');
+  const [head, setHead] = useState(status.branch ?? '');
+  const [sha, setSha] = useState(status.headSha ?? '');
+  const [headRemote, setHeadRemote] = useState('');
+  const [issue, setIssue] = useState(issueNumber ? `${issueNumber}` : '');
+  const defaults = resolvePullTemplate?.({ issueNumber: Number(issue) || undefined, branch: head, repository: status.repository });
+  const [titleOverride, setTitle] = useState<string>();
+  const [bodyOverride, setBody] = useState<string>();
+  const title = titleOverride ?? defaults?.prTitle ?? '';
+  const body = bodyOverride ?? defaults?.prBody ?? '';
+  return <form className="github-stack github-section" onSubmit={event => {
+    event.preventDefault();
+    prepare({ kind: 'pull-create', baseRef: base.trim(), headRef: head.trim(), headSha: sha.trim().toLowerCase(), headRemote: headRemote || undefined,
+      title: title.trim(), body, issueNumber: Number(issue) || undefined });
+  }}>
+    <h4>{t('新建草稿 PR', 'New draft PR')}</h4>
+    <div className="github-pair">
+      <label className="github-field">{t('目标分支', 'Base branch')}<input required maxLength={255} value={base} disabled={disabled} onChange={event => setBase(event.target.value)}/></label>
+      <label className="github-field">{t('已推送的来源分支', 'Pushed head branch')}<input required maxLength={255} value={head} disabled={disabled} onChange={event => setHead(event.target.value)}/></label>
+      <label className="github-field">{t('来源远端', 'Head remote')}
+        <DisclosureSelect value={headRemote} disabled={disabled} onChange={event => setHeadRemote(event.target.value)}>
+          <option value="">{t('使用目标仓库的远端', 'Use the target repository remote')}</option>
+          {status.remotes.map(remote => <option value={remote.name} key={remote.name}>{remote.name} · {remote.repository}</option>)}
+        </DisclosureSelect>
+      </label>
+      <label className="github-field">{t('已推送的来源提交 SHA', 'Pushed head SHA')}
+        <input required maxLength={40} minLength={40} pattern="[A-Fa-f0-9]{40}" spellCheck={false} value={sha} disabled={disabled} onChange={event => setSha(event.target.value)}/>
+      </label>
+      <label className="github-field">{t('关联议题编号（可选）', 'Linked issue number (optional)')}
+        <input type="number" min={1} step={1} value={issue} disabled={disabled} onChange={event => setIssue(event.target.value)}/>
+      </label>
+    </div>
+    <TitleBodyFields {...{ title, body, setTitle, setBody, t, disabled }}/>
+    {defaults?.source && <p className="github-muted">{t('仓库模板来源', 'Repository template source')} · <code>{defaults.source}</code></p>}
+    <PrepareButton t={t} disabled={disabled || !base.trim() || !head.trim() || !/^[a-f\d]{40}$/i.test(sha) || !title.trim()}/>
+  </form>;
+}
+
+function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
+  const { language, disabled, selected } = props;
+  const t = githubTranslate(language);
+  const detail = useQuery(props, { kind: 'pull', number: selected.number, headSha: selected.headSha });
+  const [run, setRun] = useState<GitHubRun>();
+  const pull = detail.value?.pull;
+  const chooseRun = (next: GitHubRun) => setRun(current => current?.id === next.id && current.attempt === next.attempt ? undefined : next);
+  return <section className="github-stack github-section" aria-label={t('PR 详情', 'Pull request details')}>
+    <div className="github-row"><h4 className="github-grow">{pull ? <GitHubLink url={pull.url}>#{pull.number} {pull.title}</GitHubLink> : `#${selected.number}`}</h4>
+      <RefreshButton t={t} disabled={detail.loading || disabled} onClick={() => { setRun(undefined); detail.reload(); }}/></div>
+    <ReadFeedback reading={detail} t={t}/>
+    {detail.value && pull && <>
+      <GitHubFacts values={[
+        [t('状态', 'State'), pullState(pull, t)], [t('来源分支', 'Head ref'), <code>{pull.headRepository ? `${pull.headRepository}:${pull.headRef}` : pull.headRef}</code>],
+        [t('目标分支', 'Base ref'), <code>{pull.baseRef}</code>], [t('当前 head', 'Current head'), <code>{pull.headSha}</code>],
+        [t('GitHub 合并状态', 'GitHub merge state'), pull.mergeableState || t('暂无', 'Unavailable')],
+      ]}/>
+      {pull.body && <p className="github-text">{pull.body}</p>}
+      <div className="github-pair github-section">
+        <section className="github-stack" aria-label={t('评审记录', 'Review history')}>
+          <h4>{t('评审记录', 'Review history')}</h4>
+          {detail.value.reviews.items.length === 0 && <p className="github-muted">{t('暂无评审记录。', 'No reviews returned.')}</p>}
+          <ul className="github-item-list">{detail.value.reviews.items.map(review => <li key={review.id}>
+            <p>@{review.author} · {review.state} · {review.commitSha === pull.headSha
+              ? t('当前 head', 'Current head') : review.commitSha ? t('其他提交', 'Other commit') : t('提交未提供', 'Commit unavailable')}</p>
+            {review.body && <p className="github-text">{review.body}</p>}
+          </li>)}</ul>
+          {!detail.value.reviews.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看完整评审记录', 'See the complete review history on GitHub')}</GitHubLink>}
+        </section>
+        <section className="github-stack" aria-label={t('当前 head 的检查', 'Checks for the current head')}>
+          <h4>{t('当前 head 的检查', 'Checks for the current head')}</h4>
+          {detail.value.checksUnavailable && <p className="github-error">{gitHubError(detail.value.checksUnavailable, t)}</p>}
+          {!detail.value.checksUnavailable && <GitHubChecks checks={detail.value.checks.items} t={t}/>}
+          {!detail.value.checks.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看完整检查', 'See all checks on GitHub')}</GitHubLink>}
+          {detail.value.statusesUnavailable && <p className="github-error">{gitHubError(detail.value.statusesUnavailable, t)}</p>}
+          {detail.value.statuses && <>
+            <p>{t('提交状态', 'Commit statuses')} · {detail.value.statuses.state}</p>
+            <GitHubChecks checks={detail.value.statuses.items} t={t}/>
+          </>}
+        </section>
+      </div>
+      <section className="github-stack github-section" aria-label="GitHub Actions">
+        <h4>GitHub Actions</h4>
+        {detail.value.actionsUnavailable && <p className="github-error">{gitHubError(detail.value.actionsUnavailable, t)}</p>}
+        {!detail.value.actionsUnavailable && detail.value.actions.items.length === 0 && <p className="github-muted">{t('此 head 暂无工作流运行。', 'No workflow runs returned for this head.')}</p>}
+        <ul className="github-item-list">{detail.value.actions.items.map(item => <li key={item.id} className="github-row">
+          <span className="github-grow">{item.name} · {item.status}{item.conclusion ? ` · ${item.conclusion}` : ''} · {t(`尝试 ${item.attempt}`, `Attempt ${item.attempt}`)}</span>
+          <button type="button" className="github-button" aria-expanded={run?.id === item.id && run.attempt === item.attempt} onClick={() => chooseRun(item)}>{t('查看任务', 'View jobs')}</button>
+        </li>)}</ul>
+        {!detail.value.actions.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部工作流运行', 'See all workflow runs on GitHub')}</GitHubLink>}
+        {run && <GitHubJobs key={`${pull.headSha}:${run.id}:${run.attempt}`} {...props} pull={pull} run={run}/>}
+      </section>
+      {pull.state === 'open' && <GitHubPullActions key={`${pull.number}:${pull.headSha}:${pull.title}:${pull.body}`} {...props} pull={pull}/>}
+    </>}
+  </section>;
+}
+
+export function GitHubChecks({ checks, t }: { checks: GitHubCheck[]; t: GitHubTranslate }) {
+  return checks.length ? <ul className="github-item-list">{checks.map(check => <li key={check.id}>
+    {check.name} · {check.status}{check.conclusion ? ` · ${check.conclusion}` : ''}
+  </li>)}</ul> : <p className="github-muted">{t('暂无检查记录。', 'No checks returned.')}</p>;
+}
+
+function GitHubJobs(props: GitHubFormProps & { pull: GitHubPull; run: GitHubRun }) {
+  const { language, pull, run, disabled, prepare } = props;
+  const t = githubTranslate(language);
+  const jobs = useQuery(props, { kind: 'jobs', number: pull.number, headSha: pull.headSha, runId: run.id, attempt: run.attempt });
+  return <section className="github-stack github-section" aria-label={t('工作流任务', 'Workflow jobs')}>
+    <ReadFeedback reading={jobs} t={t}/>
+    <ul className="github-item-list">{jobs.value?.items.map(job => <li key={job.id} className="github-stack">
+      <div className="github-row"><span className="github-grow">{job.name} · {job.status}{job.conclusion ? ` · ${job.conclusion}` : ''}</span>
+        {job.status === 'completed' && job.conclusion && job.conclusion !== 'success' && <button type="button" className="github-button" disabled={disabled}
+          onClick={() => prepare({ kind: 'job-rerun', number: pull.number, headSha: pull.headSha, jobId: job.id, runId: job.runId, attempt: job.attempt })}>{t('预览重跑此任务', 'Preview rerun for this job')}</button>}
+      </div>
+      {job.steps?.some(step => step.conclusion !== 'success') && <ul className="github-item-list">{job.steps.filter(step => step.conclusion !== 'success').map((step, index) =>
+        <li key={index}>{step.name} · {step.status}{step.conclusion ? ` · ${step.conclusion}` : ''}</li>)}</ul>}
+    </li>)}</ul>
+    {jobs.value?.items.length === 0 && <p className="github-muted">{t('此尝试暂无任务。', 'No jobs returned for this attempt.')}</p>}
+    {jobs.value && !jobs.value.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部任务', 'See all jobs on GitHub')}</GitHubLink>}
+  </section>;
+}
+
+function GitHubPullActions({ pull, language, disabled, prepare }: GitHubFormProps & { pull: GitHubPull }) {
+  const t = githubTranslate(language);
+  const [action, setAction] = useState<'edit' | 'review' | 'merge'>();
+  const [title, setTitle] = useState(pull.title);
+  const [body, setBody] = useState(pull.body);
+  const [review, setReview] = useState<'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT'>('COMMENT');
+  const [reviewBody, setReviewBody] = useState('');
+  const [method, setMethod] = useState<'merge' | 'squash' | 'rebase'>('merge');
+  const target = { number: pull.number, headSha: pull.headSha };
+  return <section className="github-stack github-section" aria-label={t('PR 操作', 'Pull request actions')}>
+    <div className="github-row">
+      {pull.draft && <button type="button" className="github-button" aria-expanded={action === 'edit'} disabled={disabled} onClick={() => setAction(action === 'edit' ? undefined : 'edit')}>{t('编辑草稿 PR', 'Edit draft PR')}</button>}
+      <button type="button" className="github-button" aria-expanded={action === 'review'} disabled={disabled} onClick={() => setAction(action === 'review' ? undefined : 'review')}>{t('提交评审', 'Submit review')}</button>
+      {pull.draft ? <button type="button" className="github-button" disabled={disabled} onClick={() => prepare({ kind: 'pull-ready', ...target })}>{t('预览转为待评审', 'Preview marking ready for review')}</button>
+        : <button type="button" className="github-button" aria-expanded={action === 'merge'} disabled={disabled} onClick={() => setAction(action === 'merge' ? undefined : 'merge')}>{t('合并选项', 'Merge options')}</button>}
+    </div>
+    {action === 'edit' && pull.draft && <form className="github-stack" onSubmit={event => {
+      event.preventDefault(); prepare({ kind: 'pull-update', ...target, title: title.trim(), body });
+    }}><TitleBodyFields {...{ title, body, setTitle, setBody, t, disabled }}/><PrepareButton t={t} disabled={disabled || !title.trim()}/></form>}
+    {action === 'review' && <form className="github-stack" onSubmit={event => {
+      event.preventDefault(); prepare({ kind: 'pull-review', ...target, event: review, body: reviewBody });
+    }}>
+      <label className="github-field">{t('评审结论', 'Review decision')}
+        <DisclosureSelect value={review} disabled={disabled} onChange={event => setReview(event.target.value as typeof review)}>
+          <option value="COMMENT">{t('评论', 'Comment')}</option><option value="APPROVE">{t('批准当前 head', 'Approve current head')}</option>
+          <option value="REQUEST_CHANGES">{t('请求修改', 'Request changes')}</option>
+        </DisclosureSelect>
+      </label>
+      <label className="github-field">{t('评审正文', 'Review body')}<textarea required={review !== 'APPROVE'} rows={3} value={reviewBody} maxLength={16_000} disabled={disabled} onChange={event => setReviewBody(event.target.value)}/></label>
+      <PrepareButton t={t} disabled={disabled || review !== 'APPROVE' && !reviewBody.trim()}/>
+    </form>}
+    {action === 'merge' && !pull.draft && <form className="github-stack" onSubmit={event => {
+      event.preventDefault(); prepare({ kind: 'pull-merge', ...target, method });
+    }}>
+      <label className="github-field">{t('合并方式', 'Merge method')}
+        <DisclosureSelect value={method} disabled={disabled} onChange={event => setMethod(event.target.value as typeof method)}>
+          <option value="merge">{t('合并提交', 'Merge commit')}</option><option value="squash">Squash</option><option value="rebase">Rebase</option>
+        </DisclosureSelect>
+      </label>
+      <p className="github-muted">{t('宿主会复核已评审的 head，GitHub 执行仓库的保护规则。', 'The host rechecks the reviewed head. GitHub enforces repository protection rules.')}</p>
+      <PrepareButton t={t} disabled={disabled}/>
+    </form>}
+  </section>;
+}
+
+export function GitHubReleases(props: GitHubFormProps & { onAsset(work: () => Promise<void>): void; assetBusy: boolean }) {
+  const { language, disabled } = props;
+  const t = githubTranslate(language);
+  const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<number>();
+  const [showCreate, setShowCreate] = useState(false);
+  const releases = useQuery(props, { kind: 'releases', page });
+  const detail = useQuery(props, selected === undefined ? undefined : { kind: 'release', releaseId: selected });
+  return <section className="github-stack">
+    <div className="github-row"><h3 className="github-grow">{t('发布', 'Releases')}</h3>
+      <RefreshButton t={t} disabled={releases.loading || props.assetBusy} onClick={() => { releases.reload(); detail.reload(); }}/>
+      <button type="button" className="github-button" aria-expanded={showCreate} disabled={disabled} onClick={() => setShowCreate(value => !value)}>{t('新建发布草稿', 'New release draft')}</button>
+    </div>
+    {showCreate && <GitHubReleaseForm {...props}/>}
+    <ReadFeedback reading={releases} t={t}/>
+    {releases.value?.items.length === 0 && <p className="github-muted">{t('此页无发布记录。', 'No releases on this page.')}</p>}
+    {releases.value && <>
+      <ul className="github-item-list">{releases.value.items.map(release => <li key={release.id} className="github-row">
+        <span className="github-grow"><GitHubLink url={release.url}>{release.title || release.tag}</GitHubLink> · <code>{release.tag}</code> · {release.draft ? t('草稿', 'Draft') : t('已发布', 'Published')}</span>
+        <button type="button" className="github-button" aria-expanded={selected === release.id} disabled={props.assetBusy} onClick={() => setSelected(selected === release.id ? undefined : release.id)}>{t('详情', 'Details')}</button>
+      </li>)}</ul>
+      <Pagination page={page} result={releases.value} setPage={setPage} t={t}/>
+    </>}
+    <ReadFeedback reading={detail} t={t}/>
+    {detail.value && <GitHubReleaseDetail key={`${detail.value.id}:${detail.value.targetSha ?? ''}`} {...props} release={detail.value}/>}
+  </section>;
+}
+
+function GitHubReleaseForm({ release, language, disabled, prepare }: GitHubFormProps & { release?: GitHubRelease }) {
+  const t = githubTranslate(language);
+  const [tag, setTag] = useState(release?.tag ?? '');
+  const [sha, setSha] = useState(release?.targetSha ?? '');
+  const [title, setTitle] = useState(release?.title ?? '');
+  const [body, setBody] = useState(release?.body ?? '');
+  const [prerelease, setPrerelease] = useState(release?.prerelease ?? false);
+  return <form className="github-stack github-section" onSubmit={event => {
+    event.preventDefault();
+    const values = { tag: tag.trim(), targetSha: sha.trim().toLowerCase(), title: title.trim(), body, prerelease };
+    prepare(release ? { kind: 'release-update', releaseId: release.id, ...values } : { kind: 'release-create', ...values });
+  }}>
+    <h4>{release ? t('编辑发布草稿', 'Edit release draft') : t('新建发布草稿', 'New release draft')}</h4>
+    <div className="github-pair">
+      <label className="github-field">{t('现有远端 tag', 'Existing remote tag')}<input required maxLength={255} value={tag} disabled={disabled || Boolean(release)} onChange={event => setTag(event.target.value)}/></label>
+      <label className="github-field">{t('tag 目标提交 SHA', 'Tag target SHA')}
+        <input required maxLength={40} minLength={40} pattern="[A-Fa-f0-9]{40}" spellCheck={false} value={sha} disabled={disabled || Boolean(release?.targetSha)} onChange={event => setSha(event.target.value)}/>
+      </label>
+    </div>
+    <TitleBodyFields {...{ title, body, setTitle, setBody, t, disabled }}/>
+    <label className="github-row"><input type="checkbox" checked={prerelease} disabled={disabled} onChange={event => setPrerelease(event.target.checked)}/>{t('预发布', 'Pre-release')}</label>
+    <PrepareButton t={t} disabled={disabled || !tag.trim() || !/^[a-f\d]{40}$/i.test(sha) || !title.trim()}/>
+  </form>;
+}
+
+function GitHubReleaseDetail(props: GitHubFormProps & { release: GitHubRelease; onAsset(work: () => Promise<void>): void }) {
+  const { bridge, scope, language, release, disabled, prepare, onAsset } = props;
+  const t = githubTranslate(language);
+  const [file, setFile] = useState<GitHubFileGrant>();
+  const [editing, setEditing] = useState(false);
+  const target = release.targetSha ? { releaseId: release.id, tag: release.tag, targetSha: release.targetSha } : undefined;
+  return <section className="github-stack github-section" aria-label={t('发布详情', 'Release details')}>
+    <h4><GitHubLink url={release.url}>{release.title || release.tag}</GitHubLink></h4>
+    <GitHubFacts values={[
+      [t('现有远端 tag', 'Existing remote tag'), release.tag],
+      [t('tag 目标提交 SHA', 'Tag target SHA'), release.targetSha ? <code>{release.targetSha}</code> : t('未验证', 'Unverified')],
+      [t('状态', 'State'), release.draft ? t('草稿', 'Draft') : t('已发布', 'Published')],
+    ]}/>
+    {release.body && <p className="github-text">{release.body}</p>}
+    <h4>{t('附件', 'Assets')}</h4>
+    {release.assets.length === 0 ? <p className="github-muted">{t('暂无附件。', 'No assets returned.')}</p>
+      : <ul className="github-item-list">{release.assets.map(asset => <li key={asset.id}>{asset.name} · {asset.size.toLocaleString()} B{asset.sha256 ? <> · <code>{asset.sha256}</code></> : null}</li>)}</ul>}
+    {release.draft && <>
+      <div className="github-row">
+        <button type="button" className="github-button" aria-expanded={editing} disabled={disabled} onClick={() => setEditing(value => !value)}>{t('编辑草稿', 'Edit draft')}</button>
+        <button type="button" className="github-button" disabled={disabled || !target} onClick={() => onAsset(async () => {
+          const chosen = await bridge.githubChooseAsset(scope); if (chosen) setFile(chosen);
+        })}>{t('选择附件…', 'Choose asset…')}</button>
+        <button type="button" className="github-button" disabled={disabled || !target} onClick={() => {
+          if (target) prepare({ kind: 'release-publish', ...target });
+        }}>{t('预览发布', 'Preview publication')}</button>
+      </div>
+      {file && target && <div className="github-row">
+        <span className="github-grow">{file.name} · {file.size.toLocaleString()} B · <code>{file.sha256}</code></span>
+        <button type="button" className="github-button" disabled={disabled} onClick={() => setFile(undefined)}>{t('取消选择', 'Clear selection')}</button>
+        <button type="button" className="github-button" disabled={disabled} onClick={() => prepare({ kind: 'release-asset', ...target, assetGrant: file.id })}>{t('预览上传', 'Preview upload')}</button>
+      </div>}
+      {editing && <GitHubReleaseForm {...props} release={release}/>}
+    </>}
+  </section>;
+}

@@ -25,9 +25,11 @@ export function removeWorkspace(preferences: Preferences, path: string, platform
   if (!preferences.workspaces.some(value => identity(value) === key)) throw new Error('Unknown workspace');
   const names = { ...preferences.workspaceNames };
   delete names[key];
+  const git = preferences.git && { ...preferences.git, projects: { ...preferences.git.projects } };
+  if (git) delete git.projects[key];
   return { ...preferences, workspaces: preferences.workspaces.filter(value => identity(value) !== key),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? undefined : preferences.workspace,
-    workspaceNames: names, pinnedWorkspaces: preferences.pinnedWorkspaces?.filter(value => identity(value) !== key),
+    workspaceNames: names, ...(git ? { git } : {}), pinnedWorkspaces: preferences.pinnedWorkspaces?.filter(value => identity(value) !== key),
     collapsedWorkspaces: preferences.collapsedWorkspaces?.filter(value => identity(value) !== key) };
 }
 
@@ -43,6 +45,12 @@ export function relocateWorkspace(preferences: Preferences, path: string, destin
   const name = names[key];
   delete names[key];
   if (name) names[nextKey] = name;
+  const git = preferences.git && { ...preferences.git, projects: { ...preferences.git.projects } };
+  if (git && key !== nextKey) {
+    const templates = git.projects[key];
+    delete git.projects[key];
+    if (templates) git.projects[nextKey] = templates;
+  }
   // Bind existing histories, never future sessions created at a reused path.
   const redirects = Object.fromEntries(Object.entries(preferences.workspaceSessionRedirects ?? {})
     .map(([source, target]) => [source, identity(target) === key ? destination : target]));
@@ -51,7 +59,7 @@ export function relocateWorkspace(preferences: Preferences, path: string, destin
   }
   return { ...preferences, workspaces: preferences.workspaces.map(value => identity(value) === key ? destination : value),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? destination : preferences.workspace,
-    workspaceNames: names, workspaceSessionRedirects: redirects,
+    workspaceNames: names, workspaceSessionRedirects: redirects, ...(git ? { git } : {}),
     pinnedWorkspaces: preferences.pinnedWorkspaces?.map(value => identity(value) === key ? nextKey : value),
     collapsedWorkspaces: preferences.collapsedWorkspaces?.map(value => identity(value) === key ? nextKey : value) };
 }

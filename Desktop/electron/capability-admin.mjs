@@ -45,6 +45,7 @@ input.on('line', line => {
         : request.type === 'skill-detail' ? await manager.skillDetail(request.skillId)
         : request.type === 'skill-file' ? await manager.skillFile(request.skillId, request.fileId)
         : request.type === 'desktop-catalog' ? await manager.desktopCatalog()
+        : request.type === 'github-installation' ? await manager.githubInstallation()
         : request.type === 'host-descriptor' ? await manager.hostDescriptor(request.input)
         : request.type === 'target-catalog' ? await manager.targetCatalog(request.input)
         : request.type === 'initialize' ? await manager.initialize()

@@ -51,6 +51,8 @@ export const acceptanceGroups = {
     'verify-message-links.mjs',
     'verify-turn-artifacts.mjs',
     'verify-file-preview.mjs',
+    'verify-git-workbench.mjs',
+    'verify-github-workspace.mjs',
     'verify-sidebar-scrollbar.mjs',
     'verify-sidebar-order.mjs',
     'verify-session-search.mjs',

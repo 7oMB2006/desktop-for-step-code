@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { _electron as electron } from 'playwright';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { mkdtemp } from './test-profile.mjs';
+
+const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-github-workspace-')));
+const project = join(profile, 'Fixture GitHub project');
+const head = 'a'.repeat(40);
+const base = 'b'.repeat(40);
+const repository = 'fixture/example';
+await mkdir(project);
+await mkdir('test-results', { recursive: true });
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+  language: 'en', theme: 'light', workspaces: [project], workspace: project,
+  git: { defaults: { prTitle: 'Track issue {{issue}}' }, projects: {} },
+}));
+const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
+delete env.ELECTRON_RUN_AS_NODE;
+let app, page;
+let phase = 'launch';
+const errors = [];
+try {
+  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
+    ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  page = await app.firstWindow();
+  page.on('pageerror', error => errors.push(error.message));
+  await app.evaluate(({ BrowserWindow, ipcMain }, { project, head, base, repository }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1170, 850);
+    const fixture = { installed: false, enabled: false, accounts: [], selected: undefined, calls: [], staged: null, receipts: [] };
+    globalThis.githubWorkspaceFixture = fixture;
+    const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
+    const pull = { ...issue, number: 8, title: 'Fixture pull', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
+      headRef: 'feature', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
+    const run = { id: 5, name: 'CI fixture', status: 'completed', conclusion: 'failure', attempt: 3 };
+    const job = { id: 7, name: 'Exact fixture job', status: 'completed', conclusion: 'failure', runId: run.id, attempt: run.attempt, headSha: head,
+      steps: [{ name: 'Fixture step', status: 'completed', conclusion: 'failure' }] };
+    const release = { id: 12, tag: 'v1.0.0', title: 'Fixture release', body: 'Fixture release notes', draft: true, prerelease: false,
+      url: `https://github.com/${repository}/releases/tag/v1.0.0`, targetSha: base, assets: [] };
+    const list = items => ({ items, complete: true });
+    const pushFixtureStatus = () => window.webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
+    ipcMain.removeHandler('desktop-github');
+    ipcMain.handle('desktop-github', async (_event, method, input) => {
+      fixture.calls.push({ method, input });
+      if (method === 'githubStatus') return {
+        installed: fixture.installed, enabled: fixture.enabled, connections: fixture.accounts,
+        ...(input?.workspace === project ? {
+          selectedId: fixture.selected, projectConnectionId: fixture.selected, repository,
+          remotes: [{ name: 'origin', repository, pushIdentity: 'ssh' }], branch: 'feature', headSha: head,
+          author: { name: 'Fixture Git Author', email: 'fixture@example.invalid' },
+        } : { remotes: [] }),
+      };
+      if (method === 'githubSetEnabled') { fixture.enabled = input; pushFixtureStatus(); return; }
+      if (method === 'githubConnect') {
+        const account = { id: 'fixture-connection', accountId: 4, login: 'fixture-one', label: input.label ?? 'Fixture account', revision: 'fixture-v1' };
+        fixture.accounts = [account]; return account;
+      }
+      if (method === 'githubSelect') { fixture.selected = input.connectionId; return; }
+      if (method === 'githubReceipts') return fixture.receipts;
+      if (method === 'githubVerify') {
+        const receipt = fixture.receipts.find(row => row.id === input.id);
+        if (!receipt) throw Error('unexpected verification');
+        const observed = { ...receipt, status: 'observed' };
+        fixture.receipts = [observed]; return observed;
+      }
+      if (method === 'githubRead') {
+        const query = input.query;
+        if (input.scope.workspace !== project || fixture.selected !== 'fixture-connection') throw Error('unexpected repository/account');
+        if (query.kind === 'issues') return list([issue]);
+        if (query.kind === 'pulls') return list([pull]);
+        if (query.kind === 'pull' && query.number === pull.number) return {
+          pull, reviews: list([]), checks: list([{ id: 2, name: 'Exact head fixture', status: 'completed', conclusion: 'failure' }]), actions: list([run]),
+        };
+        if (query.kind === 'jobs' && query.headSha === head && query.runId === run.id && query.attempt === run.attempt) return list([job]);
+        if (query.kind === 'releases') return list([release]);
+        if (query.kind === 'release' && query.releaseId === release.id) return release;
+      }
+      if (method === 'githubPrepare') {
+        const target = input.mutation.kind === 'release-publish' ? release.tag : '#8';
+        fixture.staged = { id: `${input.mutation.kind}-fixture`, target, kind: input.mutation.kind, account: 'fixture-one', repository,
+          lines: [head], expiresAt: Date.now() + 60_000 };
+        return fixture.staged;
+      }
+      if (method === 'githubConfirm' && input.id === fixture.staged?.id) {
+        const { id, kind, target, account, repository } = fixture.staged;
+        const outcome = { id, kind, target, account, repository, status: kind === 'release-publish' ? 'unknown' : 'cancelled' };
+        fixture.staged = null;
+        if (outcome.status === 'unknown') fixture.receipts = [outcome];
+        return outcome;
+      }
+      throw Error(`unexpected GitHub fixture operation ${method}`);
+    });
+    pushFixtureStatus();
+  }, { project, head, base, repository });
+
+  phase = 'optional settings and connection';
+  await page.locator('.sidebar-settings').click();
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+  const tab = settings.getByRole('button', { name: 'GitHub', exact: true });
+  await settings.waitFor();
+  assert.equal(await tab.count(), 0);
+  await app.evaluate(({ BrowserWindow }) => {
+    globalThis.githubWorkspaceFixture.installed = true;
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
+  });
+  await tab.click();
+  await settings.getByRole('checkbox', { name: 'Enable GitHub workspace' }).check();
+  await settings.getByLabel('Account label (optional)', { exact: true }).fill('Work fixture');
+  await settings.getByRole('button', { name: 'Connect GitHub' }).click();
+  await settings.getByText('Verified and saved @fixture-one.').waitFor();
+  assert.equal(await settings.locator('input[type="password"]').count(), 0);
+  await settings.getByRole('button', { name: 'Close', exact: true }).click();
+  await settings.waitFor({ state: 'hidden' });
+
+  phase = 'project workspace and separate identities';
+  const openWorkspace = async () => {
+    await page.getByRole('region', { name: project, exact: true }).locator('.workspace-heading').click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'GitHub workspace', exact: true }).click();
+  };
+  await openWorkspace();
+  const workspace = page.getByRole('dialog', { name: 'GitHub workspace', exact: true });
+  await workspace.getByRole('combobox', { name: 'Project default account' }).selectOption('fixture-connection');
+  await workspace.getByText('SSH · Account resolved by local Git', { exact: true }).waitFor();
+  await workspace.getByText('Fixture Git Author · fixture@example.invalid', { exact: true }).waitFor();
+
+  phase = 'linked draft PR and native write preview';
+  await workspace.getByRole('button', { name: 'Details', exact: true }).click();
+  await workspace.getByText('<script>fixture issue text</script>', { exact: true }).waitFor();
+  await workspace.getByRole('button', { name: 'Draft a linked pull request' }).click();
+  assert.equal(await workspace.getByLabel('Linked issue number (optional)').inputValue(), '3');
+  assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Track issue 3');
+  await workspace.getByLabel('Title', { exact: true }).fill('Explicit fixture title');
+  await workspace.getByLabel('Base branch', { exact: true }).fill('main');
+  await workspace.getByRole('button', { name: 'Preview write' }).click();
+  const preview = workspace.getByRole('region', { name: 'Write preview' });
+  await preview.getByText(repository, { exact: true }).waitFor();
+  let calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);
+  assert.deepEqual(calls.find(row => row.method === 'githubPrepare').input.mutation, {
+    kind: 'pull-create', baseRef: 'main', headRef: 'feature', headSha: head,
+    headRemote: undefined, title: 'Explicit fixture title', body: '', issueNumber: 3,
+  });
+  assert.equal(calls.some(row => row.method === 'githubConfirm'), false);
+  await preview.getByRole('button', { name: 'Open confirmation' }).click();
+  await workspace.getByText('· Cancelled', { exact: false }).waitFor();
+
+  phase = 'specific head, workflow attempt and job';
+  await workspace.getByLabel('PR number', { exact: true }).fill('8');
+  await workspace.getByRole('button', { name: 'Look up PR' }).click();
+  await workspace.getByText('Exact head fixture · completed · failure').waitFor();
+  await workspace.getByRole('button', { name: 'View jobs' }).click();
+  await workspace.getByText('Fixture step · completed · failure').waitFor();
+  await workspace.getByRole('button', { name: 'Preview rerun for this job' }).click();
+  await preview.getByRole('button', { name: 'Return to edit' }).click();
+  calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);
+  assert.deepEqual(calls.filter(row => row.method === 'githubPrepare').at(-1).input.mutation,
+    { kind: 'job-rerun', number: 8, headSha: head, runId: 5, attempt: 3, jobId: 7 });
+
+  phase = 'unknown release receipt and read-only verification';
+  await workspace.getByRole('button', { name: 'Releases', exact: true }).click();
+  await workspace.getByRole('button', { name: 'Details', exact: true }).click();
+  await workspace.getByRole('button', { name: 'Preview publication' }).click();
+  await preview.getByRole('button', { name: 'Open confirmation' }).click();
+  await workspace.getByText('An outcome needs verification.', { exact: false }).waitFor();
+  await workspace.getByRole('button', { name: 'Close GitHub workspace' }).click();
+  await openWorkspace();
+  await workspace.getByRole('button', { name: 'Activity (1)' }).click();
+  await workspace.getByRole('button', { name: 'Verify outcome', exact: true }).click();
+  await workspace.getByText('Verified on GitHub', { exact: false }).first().waitFor();
+  calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);
+  assert.equal(calls.filter(row => row.method === 'githubConfirm' && row.input.id === 'release-publish-fixture').length, 1);
+  assert.equal(calls.filter(row => row.method === 'githubVerify').length, 1);
+  assert.deepEqual(errors, []);
+  console.log('GitHub workspace fixture passed optional settings, project identity, linked PR preview, exact job, and durable outcome verification.');
+} catch (error) {
+  await page?.screenshot({ path: 'test-results/github-workspace-failure.png' }).catch(() => {});
+  throw new Error(`GitHub workspace acceptance failed during ${phase}`, { cause: error });
+} finally {
+  if (app) await closeDesktopFixtureAndWait(app);
+}

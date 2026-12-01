@@ -60,7 +60,7 @@ async function regularPath(root: string, path: string) {
   return target;
 }
 
-async function untrackedText(root: string, path: string) {
+export async function untrackedText(root: string, path: string) {
   const target = await regularPath(root, path);
   const handle = await open(target, 'r');
   try {
@@ -76,6 +76,15 @@ async function untrackedText(root: string, path: string) {
     if (text.includes('\0') || !Buffer.from(text).equals(data)) return { reason: 'binary' as const };
     return { text };
   } finally { await handle.close(); }
+}
+
+export function renderRepositoryPatch(patch: string, path: string): RepositoryFileDiff {
+  const result: RepositoryFileDiff = { path, added: 0, removed: 0, rows: [] };
+  if (sensitiveDiffPath(path) || /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(patch)) return { ...result, reason: 'sensitive' };
+  if (/^(?:GIT binary patch|Binary files .* differ)$/m.test(patch)) return { ...result, reason: 'binary' };
+  const edit = parseToolPatch(patch, path);
+  return edit ? { path, added: edit.added, removed: edit.removed, rows: edit.rows.map(row => ({ ...row, text: redactDiffText(row.text) })) }
+    : { ...result, reason: 'no-text-change' };
 }
 
 export async function repositoryDiff(cwd: string, selected?: string): Promise<RepositoryDiff> {
@@ -154,8 +163,6 @@ export async function repositoryFileDiff(cwd: string, base: string, path: string
   } catch (error) {
     return { ...result, reason: (error as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too-large' : 'unsupported' };
   }
-  const edit = parseToolPatch(patch, path);
-  if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(patch)) return { ...result, reason: 'sensitive' };
-  return edit ? { path, added: edit.added, removed: edit.removed, rows: edit.rows.map(row => ({ ...row, text: redactDiffText(row.text) })) }
-    : { ...result, reason: patch.includes('Binary files') ? 'binary' : 'no-text-change' };
+  const rendered = renderRepositoryPatch(patch, path);
+  return rendered.reason ? { ...result, reason: rendered.reason } : rendered;
 }

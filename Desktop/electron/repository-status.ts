@@ -23,6 +23,9 @@ const repoOverrides = new Set([
 async function git(cwd: string, args: string[]) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !repoOverrides.has(key.toUpperCase())));
   env.LC_ALL = 'C';
+  env.GIT_NO_REPLACE_OBJECTS = '1';
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_ALLOW_PROTOCOL = '';
   const { stdout } = await exec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
     env, encoding: 'buffer', windowsHide: true, timeout, maxBuffer,
   });
@@ -100,29 +103,36 @@ export function parseRepositoryStatus(output: string): RepositoryStatusSnapshot 
   return result;
 }
 
-export async function repositoryStatus(cwd: string): Promise<RepositoryStatus> {
-  let root: string;
+type RepositoryLocation =
+  | { state: 'ready'; root: string; gitDir: string; commonDir: string }
+  | { state: 'not-git' | 'unavailable' | 'failed' };
+
+export async function repositoryLocation(cwd: string): Promise<RepositoryLocation> {
   try {
     const inside = decodeGit(await git(cwd, ['rev-parse', '--is-inside-work-tree']));
     if (inside.trim() !== 'true') return { state: 'not-git' };
-    root = await realpath(pathLine(await git(cwd, ['rev-parse', '--show-toplevel'])));
+    const root = await realpath(pathLine(await git(cwd, ['rev-parse', '--show-toplevel'])));
+    const [gitDir, commonDir] = await Promise.all([
+      git(root, ['rev-parse', '--absolute-git-dir']).then(pathLine).then(path => realpath(path, { encoding: 'utf8' })),
+      git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then(pathLine).then(path => realpath(path, { encoding: 'utf8' })),
+    ]);
+    return { state: 'ready', root, gitDir, commonDir };
   } catch (error) {
     const issue = error as NodeJS.ErrnoException & { stderr?: Buffer };
     if (issue.code === 'ENOENT') return { state: 'unavailable' };
     if (/fatal: not a git repository\b/.test(issue.stderr?.toString() ?? '')) return { state: 'not-git' };
     return { state: 'failed' };
   }
+}
 
+export async function repositoryStatus(cwd: string): Promise<RepositoryStatus> {
+  const location = await repositoryLocation(cwd);
+  if (location.state !== 'ready') return location;
   try {
-    const [gitDir, commonDir, status] = await Promise.all([
-      git(root, ['rev-parse', '--absolute-git-dir']).then(pathLine).then(path => realpath(path, { encoding: 'utf8' })),
-      git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).then(pathLine).then(path => realpath(path, { encoding: 'utf8' })),
-      git(root, ['status', '--porcelain=v2', '-z', '--branch', '--ahead-behind',
-        '--untracked-files=all', '--renames', '--ignore-submodules=dirty']).then(decodeGit),
-    ]);
-    return { state: 'ready', root, gitDir, commonDir, ...parseRepositoryStatus(status) };
+    const status = decodeGit(await git(location.root, ['status', '--porcelain=v2', '-z', '--branch', '--ahead-behind',
+      '--untracked-files=all', '--renames', '--ignore-submodules=dirty']));
+    return { ...location, ...parseRepositoryStatus(status) };
   } catch {
-    // Never surface raw Git diagnostics or environment values through IPC.
     return { state: 'failed' };
   }
 }
@@ -134,6 +144,7 @@ export async function repositoryStatusForWorkbench(cwd: string): Promise<Reposit
   const limit = 200;
   return {
     ...summary, worktreeName: basename(root), linkedWorktree: gitDir !== commonDir,
+    changedCount: new Set([...staged, ...unstaged, ...untracked, ...conflicts].map(entry => entry.path)).size,
     staged: staged.slice(0, limit), unstaged: unstaged.slice(0, limit),
     untracked: untracked.slice(0, limit), conflicts: conflicts.slice(0, limit),
     totals: { staged: staged.length, unstaged: unstaged.length, untracked: untracked.length, conflicts: conflicts.length },

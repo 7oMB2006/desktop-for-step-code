@@ -20,7 +20,7 @@ import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateReque
 import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src/plugin-confirmations';
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
 
-const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file']);
+const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'github-installation', 'target-catalog', 'skill-detail', 'skill-file']);
 const skillId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value);
 
 export class CapabilityService {
@@ -149,6 +149,12 @@ export class CapabilityService {
     });
   }); }
   catalog(): Promise<CapabilityCatalog> { return this.enqueue(() => this.readCatalog()); }
+  githubInstallation(): Promise<string | undefined> {
+    return this.enqueue(async () => {
+      const result = await this.request('github-installation');
+      return typeof result?.binding === 'string' && /^[a-f0-9]{64}$/u.test(result.binding) ? result.binding : undefined;
+    });
+  }
   skillDetail(id: unknown): Promise<CapabilitySkillDetail> {
     if (!skillId(id)) return Promise.reject(new Error('capability:invalid-input'));
     return this.enqueue(() => this.request('skill-detail', { skillId: id }));

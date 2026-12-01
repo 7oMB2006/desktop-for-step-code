@@ -1,0 +1,260 @@
+import { strict as assert } from 'node:assert';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import type { GitHubPreview } from '../src/github-contract';
+import { createGitHubWorkspace } from '../electron/github-workspace';
+import { githubRemote } from '../electron/github-local';
+
+const alpha = 'github_pat_synthetic_alpha_test_token_123';
+const alphaNew = 'github_pat_synthetic_alpha_test_token_456';
+const beta = 'github_pat_synthetic_beta_test_token_123';
+const head = 'a'.repeat(40), next = 'b'.repeat(40), base = 'c'.repeat(40), tagObject = 'd'.repeat(40);
+const scope = { workspace: 'parent-project' }, sessionScope = { ...scope, sessionId: 'saved-session' };
+const owner = 'main-window:first-generation', prefix = '/repos/octo/test', checkOwner = () => {};
+const issue = { kind: 'issue-create', title: 'One issue', body: 'Use guarded operations' } as const;
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'dfsc-github-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const key = randomBytes(32), runtime = join(root, 'runtime');
+  await mkdir(runtime);
+  const requests: { method: string; path: string; token: string }[] = [];
+  const controls = {
+    installation: 'verified-installation', token: alpha, timestamp: Date.UTC(2026, 11, 1, 10), head,
+    confirm: async (_preview: GitHubPreview) => true,
+    selectedFile: undefined as string | undefined,
+    request: async (_url: URL, _method: string, _body: unknown) => undefined as Response | undefined,
+  };
+  const options: Parameters<typeof createGitHubWorkspace>[0] = {
+    root: runtime, credentialsDirectory: join(root, 'creds'),
+    storage: {
+      isEncryptionAvailable: () => true,
+      encryptString(value: string) {
+        const nonce = randomBytes(12), ctx = createCipheriv('aes-256-gcm', key, nonce);
+        return Buffer.concat([nonce, ctx.update(value, 'utf8'), ctx.final(), ctx.getAuthTag()]);
+      },
+      decryptString(value: Buffer) {
+        const ctx = createDecipheriv('aes-256-gcm', key, value.subarray(0, 12));
+        ctx.setAuthTag(value.subarray(-16));
+        return Buffer.concat([ctx.update(value.subarray(12, -16)), ctx.final()]).toString('utf8');
+      },
+    },
+    installation: async () => controls.installation || undefined,
+    resolveScope: async scope => ({ project: scope.workspace,
+      worktree: scope.sessionId ? '/fixtures/session-worktree' : '/fixtures/project-worktree', sessionId: scope.sessionId }),
+    enterCredential: async () => controls.token,
+    chooseAsset: async () => controls.selectedFile,
+    confirm: preview => controls.confirm(preview),
+    clock: () => controls.timestamp,
+    local: async (worktree, preferred) => {
+      const remote = { repository: 'octo/test', name: 'origin', pushIdentity: 'ssh' as const };
+      return { root: worktree, commonDir: '/fixtures/common', branch: 'feature', headSha: controls.head,
+        current: !preferred || preferred === 'origin' ? remote : undefined,
+        remotes: [remote], author: { name: 'Git author', email: 'git@example.test' } };
+    },
+    request: async (input, options) => {
+      const url = new URL(String(input));
+      const token = new Headers(options?.headers).get('authorization')?.replace(/^Bearer /u, '') ?? '';
+      const method = options?.method ?? 'GET';
+      const body = typeof options?.body === 'string' ? JSON.parse(options.body) : options?.body;
+      assert(['https://api.github.com', 'https://uploads.github.com'].includes(url.origin));
+      assert.equal(options?.redirect, 'error');
+      assert([alpha, alphaNew, beta].includes(token));
+      requests.push({ path: url.pathname, method, token });
+      const mocked = await controls.request(url, method, body);
+      if (mocked) return mocked;
+      if (url.pathname === '/user') return Response.json(token === beta ? { id: 22, login: 'beta' } : { id: 11, login: 'alpha' });
+      if (url.pathname === prefix) return Response.json({ id: 765, full_name: 'octo/test' });
+      throw new Error('Unexpected mocked request');
+    },
+  };
+  const service = createGitHubWorkspace(options);
+  const connect = async () => {
+    const account = await service.githubConnect({ label: 'repository scoped' });
+    assert(account);
+    await service.githubSelect({ scope, connectionId: account.id });
+    return account;
+  };
+  return { root, controls, options, requests, service, connect };
+}
+
+test('project and session credentials stay isolated, with no fallback on disconnect', async t => {
+  const f = await fixture(t);
+  const project = await f.connect();
+  f.controls.token = beta;
+  const session = await f.service.githubConnect({ label: 'session' });
+  assert(session);
+  assert(!JSON.stringify([project, session]).includes('github_pat'));
+  await f.service.githubSelect({ scope: sessionScope, connectionId: session.id });
+  f.controls.request = async url => url.pathname === `${prefix}/issues` ? Response.json([
+    { number: 1, title: `Remote text ${alpha}`, state: 'open', user: { login: 'someone' } },
+  ]) : undefined;
+  const snapshots = await Promise.all([scope, sessionScope].map(scope => f.service.githubRead({ scope, query: { kind: 'issues' } })));
+  assert(snapshots.every(value => value.items[0].title === 'Remote text [redacted]'));
+  assert.deepEqual(new Set(f.requests.filter(row => row.path.endsWith('/issues')).map(row => row.token)), new Set([alpha, beta]));
+  assert.equal((await f.service.githubStatus(sessionScope)).selectedId, session.id);
+  assert.equal((await f.service.githubStatus(sessionScope)).author?.name, 'Git author');
+  assert.equal(await f.service.githubDisconnect(session), true);
+  await assert.rejects(f.service.githubRead({ scope: sessionScope, query: { kind: 'issues' } }), { code: 'ACCOUNT_CHANGED' });
+  await f.service.githubSelect({ scope: sessionScope, connectionId: null });
+  assert.equal((await f.service.githubStatus(sessionScope)).selectedId, project.id);
+  const disk = await readFile(join(f.options.credentialsDirectory, 'github-accounts-v1.enc'));
+  assert(!disk.includes(alpha) && !disk.includes(beta));
+});
+
+test('confirmation cancellation, changed head and rotated credential send no mutation', async t => {
+  const f = await fixture(t);
+  const account = await f.connect();
+  const prepare = () => f.service.githubPrepare({ scope, mutation: issue }, owner);
+  const confirm = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
+  f.controls.confirm = async preview => {
+    assert.equal(preview.account, 'alpha');
+    assert.deepEqual(preview.lines, [issue.title, issue.body]);
+    return false;
+  };
+  const cancelled = await prepare();
+  assert.equal((await confirm(cancelled)).status, 'cancelled');
+  await assert.rejects(confirm(cancelled), { code: 'STALE' });
+  f.controls.confirm = async () => { f.controls.head = next; return true; };
+  await assert.rejects(confirm(await prepare()), { code: 'STALE' });
+  f.controls.head = head;
+  f.controls.confirm = async () => {
+    f.controls.token = alphaNew;
+    await f.service.githubConnect({ id: account.id, revision: account.revision });
+    return true;
+  };
+  await assert.rejects(confirm(await prepare()), { code: 'STALE' });
+  assert(f.requests.every(request => request.method === 'GET'));
+});
+
+test('journals before a mutation and uses reads to resolve an uncertain result after restart', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  let writes = 0;
+  f.controls.request = async (url, method, body) => {
+    if (url.pathname !== `${prefix}/issues`) return;
+    if (method === 'POST') {
+      writes++;
+      assert.deepEqual(body, { title: issue.title, body: issue.body });
+      const disk = await readFile(join(f.options.root, 'desktop-plugins', 'github-workbench.json'), 'utf8');
+      assert.equal(JSON.parse(disk).receipts[0].status, 'unknown');
+      assert(!disk.includes(issue.body));
+      throw new Error('simulated disconnect after issue was accepted');
+    }
+    return Response.json(writes ? [{ number: 9, title: issue.title, body: issue.body,
+      user: { id: 11 }, created_at: new Date(f.controls.timestamp).toISOString() }] : []);
+  };
+  const preview = await f.service.githubPrepare({ scope, mutation: issue }, owner);
+  assert.equal((await f.service.githubConfirm(preview, owner, checkOwner)).status, 'unknown');
+  const restarted = createGitHubWorkspace(f.options);
+  assert.equal((await restarted.githubReceipts(scope))[0].status, 'unknown');
+  await assert.rejects(restarted.githubPrepare({ scope, mutation: issue }, owner), { code: 'PENDING_VERIFICATION' });
+  const outcome = await restarted.githubVerify(preview, checkOwner);
+  assert.equal(outcome.status, 'observed');
+  assert.equal(outcome.url, 'https://github.com/octo/test/issues/9');
+  assert.equal(writes, 1);
+});
+
+test('merge uses current accepted review and sends expected SHA', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  let reviewHead = next;
+  f.controls.request = async (url, method, body) => {
+    if (url.pathname === `${prefix}/pulls/2`) return Response.json({
+      id: 10, number: 2, title: 'Change', state: 'open', draft: false, mergeable: true,
+      head: { sha: head, ref: 'feature', repo: { full_name: 'octo/test' } },
+      base: { sha: base, ref: 'main', repo: { full_name: 'octo/test' } },
+    });
+    if (url.pathname === `${prefix}/pulls/2/reviews`) return Response.json([
+      { id: 333, commit_id: reviewHead, state: 'APPROVED', user: { id: 55 } },
+    ]);
+    if (url.pathname === `${prefix}/pulls/2/merge`) {
+      assert.equal(method, 'PUT');
+      assert.deepEqual(body, { sha: head, merge_method: 'squash' });
+      return Response.json({ merged: true, sha: next });
+    }
+  };
+  const mutation = { kind: 'pull-merge', number: 2, headSha: head, method: 'squash' } as const;
+  const prepare = () => f.service.githubPrepare({ scope, mutation }, owner);
+  const confirm = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
+  await assert.rejects(prepare(), { code: 'REVIEW_REQUIRED' });
+  reviewHead = head;
+  f.controls.confirm = async () => { reviewHead = next; return true; };
+  await assert.rejects(confirm(await prepare()), { code: 'REVIEW_REQUIRED' });
+  reviewHead = head;
+  f.controls.confirm = async () => true;
+  assert.equal((await confirm(await prepare())).status, 'succeeded');
+  assert.equal(f.requests.filter(x => x.method === 'PUT').length, 1);
+});
+
+test('checks release asset bytes, tag target and published draft protection at approval', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const tag = 'v0.1.0', releaseId = 42;
+  const original = { id: releaseId, tag_name: tag, draft: true, prerelease: false, name: 'Fixture', body: 'Release notes' };
+  let rule: unknown = { id: 17 }, actual = head, released = false, digest = '';
+  let asset: { id: number; name: string; size: number; state: string; digest: string } | undefined;
+  f.controls.request = async (url, method, body) => {
+    const path = decodeURIComponent(url.pathname);
+    if (path === `${prefix}/git/ref/tags/${tag}`) return Response.json({ ref: `refs/tags/${tag}`, object: { sha: tagObject, type: 'tag' } });
+    if (path === `${prefix}/git/tags/${tagObject}`) return Response.json({ sha: tagObject, object: { sha: actual, type: 'commit' } });
+    if (path === `${prefix}/rulesets`) return Response.json([{ id: 17 }]);
+    if (path === `${prefix}/rulesets/17`) return Response.json(rule);
+    if (path === `${prefix}/releases/42/assets`) {
+      if (method === 'GET') return Response.json(asset ? [asset] : []);
+      assert.equal(url.origin, 'https://uploads.github.com');
+      assert.equal(url.searchParams.get('name'), 'fixture.zip');
+      assert(body instanceof Blob);
+      assert.equal(await body.text(), 'example');
+      asset = { id: 27, name: 'fixture.zip', size: body.size, state: 'uploaded', digest: `sha256:${digest}` };
+      return Response.json(asset);
+    }
+    if (path === `${prefix}/releases/42`) {
+      if (method === 'PATCH') {
+        assert.deepEqual(body, { tag_name: tag, draft: false, target_commitish: 'refs/heads/.dfsc-requires-existing-tag' });
+        released = true;
+      }
+      return Response.json({ ...original, draft: !released });
+    }
+  };
+  const publish = { kind: 'release-publish', releaseId, tag, targetSha: head } as const;
+  const prepare = () => f.service.githubPrepare({ scope, mutation: publish }, owner);
+  const confirm = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
+  await assert.rejects(prepare(), { code: 'TAG_PROTECTION_UNVERIFIED' });
+  rule = { id: 17, source_type: 'Repository', source: 'octo/test', target: 'tag', enforcement: 'active',
+    conditions: { ref_name: { include: [`refs/tags/${tag}`], exclude: [] } }, rules: [{ type: 'update' }, { type: 'deletion' }],
+    bypass_actors: [] };
+  f.controls.selectedFile = join(f.root, 'fixture.zip');
+  const prepareAsset = async () => {
+    const file = await f.service.githubChooseAsset(scope, owner, checkOwner);
+    assert(file);
+    digest = file.sha256;
+    return f.service.githubPrepare({ scope, mutation: { ...publish, kind: 'release-asset', assetGrant: file.id } }, owner);
+  };
+  await writeFile(f.controls.selectedFile, 'example');
+  const selected = await prepareAsset();
+  await writeFile(f.controls.selectedFile, 'changed');
+  await assert.rejects(confirm(selected), { code: 'ASSET_CHANGED' });
+  await writeFile(f.controls.selectedFile, 'example');
+  assert.equal((await confirm(await prepareAsset())).status, 'succeeded');
+  f.controls.confirm = async () => { actual = next; return true; };
+  await assert.rejects(confirm(await prepare()), { code: 'TAG_CHANGED' });
+  f.controls.confirm = async () => true;
+  actual = head;
+  const outcome = await confirm(await prepare());
+  assert.equal(outcome.status, 'succeeded');
+  assert.equal(outcome.url, `https://github.com/octo/test/releases/tag/${tag}`);
+  assert.equal(f.requests.filter(row => row.method === 'PATCH').length, 1);
+});
+
+test('parses credential-free GitHub.com SSH and HTTPS remotes', () => {
+  assert.deepEqual(githubRemote('https://github.com/octo/test.git'), { repository: 'octo/test', transport: 'https' });
+  assert.deepEqual(githubRemote('git@github.com:octo/test'), { repository: 'octo/test', transport: 'ssh' });
+  assert.deepEqual(githubRemote('ssh://git@github.com/octo/test'), { repository: 'octo/test', transport: 'ssh' });
+  for (const remote of ['https://user@github.com/octo/test', 'git@evil.example:octo/test', 'https://github.com/octo/..',
+    'https://github.com/octo/test?query=yes', 'https://github.com/octo/test\nhttps://github.com/attacker/test'])
+    assert.equal(githubRemote(remote), undefined);
+});

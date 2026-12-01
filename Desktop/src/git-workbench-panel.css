@@ -1,21 +1,202 @@
 .git-workbench-body {
-  padding: 12px 16px;
+  padding: 8px 16px 20px;
   overflow-wrap: anywhere;
   font-size: 12px;
+  scroll-padding: 8px 0;
+}
+.git-workbench-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.git-workbench-tabs > button {
+  position: relative;
+  min-height: 36px;
+  padding-inline: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.git-workbench-tabs > button[aria-current] { color: var(--ink); }
+.git-workbench-tabs > button[aria-current]::after {
+  content: '';
+  position: absolute;
+  inset: auto 10px 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--primary);
 }
 .git-workbench-location {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 8px 0;
+  gap: 10px;
+  margin: 4px 0 10px;
 }
-.git-workbench-location > svg { flex: none; }
-.git-workbench-location p { margin: 4px 0; }
-.git-workbench-upstream { color: var(--muted); }
-.git-workbench-list { border-top: 1px solid var(--border); padding: 8px 0; }
-.git-workbench-list h3 { margin: 0; font-size: 12px; }
-.git-workbench-list h3 span { margin-inline-start: 5px; color: var(--muted); }
-.git-workbench-list ul { padding: 0; list-style: none; margin: 4px 0 0; }
-.git-workbench-list li { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 6px; padding: 4px 0; }
-.git-workbench-list li code { color: var(--muted); }
-.git-workbench-panel .icon-button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.git-workbench-location > svg { flex: none; margin-top: 3px; color: var(--muted); }
+.git-workbench-location strong { font-size: 14px; font-weight: 600; }
+.git-workbench-location p { margin: 4px 0; color: var(--muted); }
+.git-workbench-facts {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  align-items: start;
+  gap: 6px 10px;
+  margin: 0;
+  line-height: 1.5;
+}
+.git-workbench-location-facts { margin: 0 0 14px; }
+.git-workbench-facts dt { color: var(--muted); max-inline-size: 18ch; }
+.git-workbench-facts dd { margin: 0; }
+.git-workbench-tracking { display: block; color: var(--muted); }
+.git-workbench-list, .git-workbench-property-section {
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+.git-workbench-list > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; }
+.git-workbench-list h3, .git-workbench-property-section h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.git-workbench-list h3 span, .git-workbench-property-section h3 span {
+  margin-inline-start: 4px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.git-workbench-list header > small, .git-workbench-list > p, .git-workbench-property-section p { color: var(--muted); }
+.git-workbench-list ul, .git-workbench-worktrees, .git-workbench-commit-files {
+  list-style: none;
+  padding: 0;
+  margin: 5px 0 0;
+}
+.git-workbench-file-row { display: flex; align-items: flex-start; gap: 5px; }
+.git-workbench-file-trigger {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  width: 100%;
+  min-width: 0;
+  min-height: 30px;
+  align-items: start;
+  gap: 6px;
+  padding: 5px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: start;
+}
+.git-workbench-file-trigger:hover, .git-workbench-file-trigger[aria-expanded=true] { background: var(--surface); }
+.git-workbench-file-trigger > svg { align-self: center; color: var(--muted); }
+.git-workbench-file-action.icon-button { flex: none; width: 28px; height: 28px; min-height: 28px; color: var(--muted); }
+.git-workbench-badge {
+  min-width: 2ch;
+  padding: 2px 3px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--muted);
+  text-align: center;
+}
+.git-workbench-badge.is-staged { background: var(--diff-add-bg); color: var(--diff-add); }
+.git-workbench-badge.is-conflicts { background: var(--diff-remove-bg); color: var(--diff-remove); }
+.git-workbench-path { overflow-wrap: anywhere; }
+.git-workbench-inline-diff {
+  margin: 3px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.git-workbench-hunks > section + section { border-top: 1px solid var(--border); }
+.git-workbench-hunk-button { margin: 6px; min-height: 26px; padding: 4px 8px; font-size: 11px; }
+.git-workbench-panel .git-workbench-inline-diff .turn-diff-scroll,
+.git-workbench-commit-review .git-workbench-inline-diff .turn-diff-scroll { max-height: min(48vh, 360px); }
+.git-workbench-form { display: grid; gap: 9px; padding: 5px 4px; }
+.git-workbench-form :is(input, textarea, select) { width: 100%; min-width: 0; }
+.git-workbench-form label { display: grid; align-content: start; min-width: 0; gap: 6px; }
+.git-workbench-form textarea { resize: vertical; }
+.git-workbench-form button { justify-self: start; min-height: 30px; padding: 4px 9px; }
+.git-workbench-form > p, .git-workbench-form .git-workbench-facts { margin: 2px 0; }
+.git-workbench-commit-form { border-top: 1px solid var(--border); padding-top: 12px; }
+.git-workbench-inline-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.git-workbench-form > .git-workbench-inline-form { padding: 0; }
+.git-workbench-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.git-workbench-worktrees li { display: flex; gap: 6px; align-items: flex-start; padding: 5px 2px; }
+.git-workbench-worktrees li > svg { flex: none; margin-top: 2px; color: var(--muted); }
+.git-workbench-worktrees li small { margin-inline-start: 5px; color: var(--muted); }
+.git-workbench-worktrees li > div > div { margin-top: 2px; color: var(--muted); }
+.git-workbench-notice {
+  margin: 5px 0 10px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  color: var(--muted);
+  background: var(--side);
+}
+.git-workbench-notice.is-error { color: var(--danger); }
+.git-workbench-guidance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  margin: 5px 0 8px;
+  color: var(--muted);
+}
+.git-workbench-guidance ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.git-workbench-guidance code { color: var(--ink); }
+.git-workbench-panel :is(button, summary):focus-visible,
+.git-workbench-commit-review :is(button, summary):focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.git-workbench-commit-review {
+  width: min(740px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  margin: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12px;
+  overflow: hidden;
+}
+.git-workbench-commit-review[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+.git-workbench-commit-review::backdrop { background: #0005; backdrop-filter: blur(3px); }
+.git-workbench-commit-review > header, .git-workbench-commit-review > footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+}
+.git-workbench-commit-review > header { border-bottom: 1px solid var(--border); }
+.git-workbench-commit-review > header > h2 { margin: 0; font-size: 15px; }
+.git-workbench-commit-review > footer { border-top: 1px solid var(--border); justify-content: end; }
+.git-workbench-commit-review > footer button { min-height: 32px; padding-inline: 11px; }
+.git-workbench-commit-content {
+  padding: 12px 16px 16px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scroll-padding: 6px 0;
+}
+.git-workbench-commit-message {
+  margin: 10px 0 12px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.git-workbench-commit-scope { margin: 8px 0 4px; }
+.git-workbench-commit-files > li + li { border-top: 1px solid var(--border); }
+@media (max-width: 520px) {
+  .git-workbench-body { padding-inline: 10px; }
+  .git-workbench-inline-form { grid-template-columns: minmax(0, 1fr); }
+}

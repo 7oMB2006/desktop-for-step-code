@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
+import { outlineWidthsAtScale } from './assert-focus-visible.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-session-search-')));
 const project = join(profile, 'project');
@@ -300,7 +301,8 @@ try {
       }
       return { outline: style.outlineWidth, outlineStyle: style.outlineStyle, contained, noOverflow: document.documentElement.scrollWidth <= innerWidth };
     });
-    assert.deepEqual(focus, { outline: '1px', outlineStyle: 'solid', contained: true, noOverflow: true });
+    assert.deepEqual(focus, { outline: (await page.evaluate(outlineWidthsAtScale)).normal,
+      outlineStyle: 'solid', contained: true, noOverflow: true });
     await page.locator('.sidebar').evaluate(async element => {
       await Promise.all(element.getAnimations({ subtree: true }).filter(animation =>
         animation.effect?.getTiming().iterations !== Infinity).map(animation => animation.finished.catch(() => {})));
@@ -322,6 +324,7 @@ try {
   await page.getByText('No matching sessions', { exact: true }).waitFor();
   phase = 'focus fade and accessible overrides';
   const row = page.locator('.sidebar-utility-row');
+  const outline = await page.evaluate(outlineWidthsAtScale);
   const motion = () => row.evaluate(element => {
     const { transitionProperty, transitionDuration, outlineWidth, outlineStyle } = getComputedStyle(element);
     return { transitionProperty, transitionDuration, outlineWidth, outlineStyle };
@@ -333,10 +336,10 @@ try {
   await englishSearch.focus();
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const { transitionProperty: _reducedTransition, ...reducedFocus } = await motion();
-  assert.deepEqual(reducedFocus, { transitionDuration: '0s', outlineWidth: '1px', outlineStyle: 'solid' });
+  assert.deepEqual(reducedFocus, { transitionDuration: '0s', outlineWidth: outline.normal, outlineStyle: 'solid' });
   await page.emulateMedia({ reducedMotion: 'no-preference', forcedColors: 'active' });
   const { transitionProperty: _forcedTransition, ...forcedFocus } = await motion();
-  assert.deepEqual(forcedFocus, { transitionDuration: '0s', outlineWidth: '2px', outlineStyle: 'solid' });
+  assert.deepEqual(forcedFocus, { transitionDuration: '0s', outlineWidth: outline.forced, outlineStyle: 'solid' });
   await englishSearch.press('Escape');
   assert.equal((await motion()).outlineStyle, 'none');
   assert.equal(await page.getByRole('button', { name: 'Search', exact: true }).evaluate(element => element === document.activeElement), true);

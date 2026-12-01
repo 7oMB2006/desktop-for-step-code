@@ -3,7 +3,7 @@ import { cp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
-import { assertFocusVisible } from './assert-focus-visible.mjs';
+import { assertFocusVisible, outlineWidthsAtScale } from './assert-focus-visible.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
 
@@ -47,14 +47,10 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
       const style = getComputedStyle(element), probe = document.createElement('span');
       const box = element.getBoundingClientRect();
       probe.style.color = 'var(--form-focus-color)';
-      probe.style.outline = '1px solid';
       element.parentElement.append(probe);
-      const probeStyle = getComputedStyle(probe);
-      const { color: expectedColor, outlineWidth: expectedWidth } = probeStyle;
-      probe.style.outlineWidth = '2px';
-      const expectedForcedWidth = probeStyle.outlineWidth;
+      const expectedColor = getComputedStyle(probe).color;
       probe.remove();
-      return { width: style.outlineWidth, expectedWidth, expectedForcedWidth, offset: style.outlineOffset, color: style.outlineColor,
+      return { width: style.outlineWidth, offset: style.outlineOffset, color: style.outlineColor,
         expectedColor, border: style.borderColor, shadow: style.boxShadow, widthPx: box.width, heightPx: box.height,
         property: style.transitionProperty, duration: style.transitionDuration, curve: style.transitionTimingFunction };
     });
@@ -62,6 +58,7 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
       await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 840), width);
       await page.waitForFunction(width => innerWidth === width, width);
       const key = `${theme.replace(':', '-')}-${width}`;
+      const outline = await page.evaluate(outlineWidthsAtScale);
       const check = async (field, name, pointer = true) => {
         await field.scrollIntoViewIfNeeded();
         const before = await measure(field);
@@ -69,7 +66,7 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
         else { await page.keyboard.press('Tab'); await field.focus(); }
         await assertFocusVisible(page, field, `${key}/${name}`, { focus: false });
         const after = await measure(field);
-        assert.equal(after.width, after.expectedWidth, `${key}/${name}: shared 1px ring width at native scale`);
+        assert.equal(after.width, outline.normal, `${key}/${name}: shared 1px ring width at native scale`);
         assert.equal(after.offset, '2px', `${key}/${name}: shared ring offset`);
         assert.equal(after.color, after.expectedColor, `${key}/${name}: softened theme color`);
         for (const property of ['border', 'shadow', 'widthPx', 'heightPx'])
@@ -114,7 +111,7 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
       await page.emulateMedia({ reducedMotion: 'reduce', forcedColors: 'active' });
       await codex.focus();
       const forced = await measure(codex);
-      assert.equal(forced.width, forced.expectedForcedWidth, `${key}: forced colors retain a 2px ring`);
+      assert.equal(forced.width, outline.forced, `${key}: forced colors retain a 2px ring`);
       await page.emulateMedia({ reducedMotion: 'reduce', forcedColors: 'none' });
     }
   } finally {

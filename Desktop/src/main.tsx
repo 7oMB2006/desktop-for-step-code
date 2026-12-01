@@ -44,6 +44,7 @@ import { MINI_INDEPENDENT_PROJECT, miniChatCatalog } from './mini-chat-sessions'
 import { ConversationDisclosureMemory, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { useWindowComposer } from './use-window-composer';
 import { composerErrorText, composerKey, composerOwner, type ComposerOwner, type ComposerReceipt, type WindowPresentation } from './window-conversation';
+import { imageBatchTooLarge, MAX_ATTACHMENTS, MAX_IMAGE_BYTES } from './attachment-limits';
 import { accountRemoteError, type AccountRemoteReason } from './account-remote';
 import './session-navigation.css';
 import { startupBlocked, startupNeedsAttention, startupWaiting } from './runtime-startup';
@@ -1801,14 +1802,16 @@ function App() {
       ? { sessionId: id } : { draftId: id } : undefined;
     const previous = background && owner ? composer.client.peek(owner)?.attachments ?? [] : attachmentsRef.current;
     const next = [...previous, ...added];
-    if (next.length > 10 || next.filter(item => item.kind === 'image').length > 5) throw new Error(t('最多添加 10 个附件，其中图片最多 5 张', 'Maximum 10 attachments, including 5 images'));
+    if (next.length > MAX_ATTACHMENTS) throw new Error(t('最多添加 10 个附件', 'Maximum 10 attachments'));
+    if (imageBatchTooLarge(next.flatMap(item => item.kind === 'image' ? [item.content] : [])))
+      throw new Error(t('图片合计不能超过 20 MiB', 'Total image size exceeds 20 MiB'));
     if (background && owner) composer.client.update(owner, value => ({ ...value, attachments: [...value.attachments, ...added] }));
     else { attachmentsRef.current = next; setAttachments(next); }
   };
   const importFiles = async (files: File[]) => run(async () => {
     const id = view.current.sessionId ?? view.current.draftId;
     if (!files.length) return;
-    if (files.length + attachmentsRef.current.length > 10) throw new Error(t('最多添加 10 个附件', 'Maximum 10 attachments'));
+    if (files.length + attachmentsRef.current.length > MAX_ATTACHMENTS) throw new Error(t('最多添加 10 个附件', 'Maximum 10 attachments'));
     const added: ComposerAttachment[] = [];
     for (const file of files) {
       if (file.size > 50 * 1024 * 1024) throw new Error(t('文件不能超过 50 MiB', 'File exceeds 50 MiB'));
@@ -1816,15 +1819,46 @@ function App() {
         added.push(await bridge!.importFile(file));
       } catch (error) {
         if (!file.type.startsWith('image/') || !String(error).includes('no local path')) throw error;
-        if (file.size > 10 * 1024 * 1024) throw new Error(t('图片不能超过 10 MiB', 'Image exceeds 10 MiB'));
+        if (file.size > MAX_IMAGE_BYTES) throw new Error(t('图片不能超过 10 MiB', 'Image exceeds 10 MiB'));
         const bytes = new Uint8Array(await file.arrayBuffer());
         let binary = '';
         for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
         added.push(await bridge!.importClipboardImage(btoa(binary), file.type, file.name || 'clipboard.png'));
       }
+      if (imageBatchTooLarge(added.flatMap(item => item.kind === 'image' ? [item.content] : [])))
+        throw new Error(t('图片合计不能超过 20 MiB', 'Total image size exceeds 20 MiB'));
     }
     addAttachments(added, id);
   });
+  const canDropFiles = connected && !loading && !navigationTarget && !settingsOpen && !preview
+    && !(approvalOpen && requests.length);
+  useEffect(() => {
+    dragDepth.current = 0;
+    setDraggingFiles(false);
+  }, [canDropFiles, data.state?.sessionId, data.draftId]);
+  const fileDropHandlers: React.DOMAttributes<HTMLDivElement> = {
+    onDragEnter: e => {
+      if (!e.dataTransfer.types.includes('Files')) return;
+      e.preventDefault();
+      if (canDropFiles) { dragDepth.current++; setDraggingFiles(true); }
+    },
+    onDragOver: e => {
+      if (!e.dataTransfer.types.includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = canDropFiles ? 'copy' : 'none';
+    },
+    onDragLeave: () => {
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (!dragDepth.current) setDraggingFiles(false);
+    },
+    onDrop: e => {
+      if (!e.dataTransfer.types.includes('Files') && !e.dataTransfer.files.length) return;
+      e.preventDefault();
+      dragDepth.current = 0;
+      setDraggingFiles(false);
+      if (canDropFiles && !navigationPending.current) void importFiles(Array.from(e.dataTransfer.files));
+    },
+  };
   const stop = async () => {
     if (navigationPending.current) return;
     if (!composerBusy || !connected || stoppingRef.current) return;
@@ -1901,7 +1935,7 @@ function App() {
       else { setDetails(''); setRightPanel(local.name === 'clm' ? 'clm' : 'status'); }
       return;
     }
-    if (navigationPending.current || startupBlocked(data.state?.desktopStartup)
+    if (navigationPending.current || latestData.current.state?.modelAvailabilityIssue || startupBlocked(data.state?.desktopStartup)
       || (!draft.trim() && !attachments.length && !quotes.length) || !connected || loading || firstSend.current) return;
     const message = draft; const attached = attachments; const sentQuotes = quotes; const scope = quoteScope;
     let id = viewId.current;
@@ -2578,7 +2612,7 @@ function App() {
         installSnapshot(result); setWorkspaceAttemptIssue(null); setError(''); return true;
       }}/>}
     {imageMenu && <ImageContextMenu target={imageMenu} language={data.preferences.language}
-      canAdd={Boolean(bridge) && attachments.length < 10 && attachments.filter(item => item.kind === 'image').length < 5}
+      canAdd={Boolean(bridge) && attachments.length < MAX_ATTACHMENTS}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
     {contextMenu?.type === 'workspace' && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
       <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={!bridge || loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
@@ -2779,7 +2813,7 @@ function App() {
         {navigationTarget.readingUnavailable && !navigationTarget.reading
           ? t(' · 历史预览不可用', ' · History preview unavailable') : ''}
       </div>}
-      <div className="conversation-shell"
+      <div className="conversation-shell" {...fileDropHandlers}
           onWheelCapture={event => {
             if ((event.target as HTMLElement).closest('.thinking-scroll')) return;
             readingRestore.current = undefined;
@@ -2924,7 +2958,7 @@ function App() {
         <ComposerMenu key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? ''} draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
           scope={data.state?.sessionId ?? data.draftId ?? ''} disabled={!connected || loading || Boolean(navigationTarget)}
           referencesOpen={referencesOpen} setReferencesOpen={setReferencesOpen} messages={data.messages}
-          canAddFiles={attachments.length < 10}
+          canAddFiles={attachments.length < MAX_ATTACHMENTS}
           inspectProjectInstructions={() => bridge!.projectInstructions(data.draftId ? { draftId: data.draftId }
             : { runtimeId: data.runtimeId, sessionId: data.state?.sessionId })}
           permissionsSupported={Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension')}
@@ -2945,11 +2979,7 @@ function App() {
             if (action === 'mcp') { if (isMini) void run(() => handoff('settings', 'mcp')); else { setTab('mcp'); void openSettings(); } }
             else requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(action === 'model' ? '.model-effort-trigger' : '.permission-trigger')?.click());
           }}>
-        <div className={`composer ${draggingFiles ? 'composer-file-drop' : ''}`}
-          onDragEnter={e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); dragDepth.current++; setDraggingFiles(true); } }}
-          onDragOver={e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } }}
-          onDragLeave={e => { e.preventDefault(); dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDraggingFiles(false); }}
-          onDrop={e => { if (!e.dataTransfer.files.length) return; e.preventDefault(); dragDepth.current = 0; setDraggingFiles(false); if (connected && !loading) void importFiles(Array.from(e.dataTransfer.files)); }}>
+        <div className={`composer ${draggingFiles ? 'composer-file-drop' : ''}`} {...fileDropHandlers}>
           {!navigationTarget && attachments.length > 0 && <div className="attachments" aria-label={t('待发送附件', 'Pending attachments')}>{attachments.map((item, i) => <div className={`attachment-card ${item.kind}`} key={item.kind === 'file' ? item.id : `${item.name}-${i}`}>
             {item.kind === 'image' ? <button type="button" className="attachment-open" aria-label={t(`预览 ${item.name}`, `Preview ${item.name}`)} onClick={e => openImage(`data:${item.content.mimeType};base64,${item.content.data}`, item.name, e.currentTarget)}><img src={`data:${item.content.mimeType};base64,${item.content.data}`} alt={item.name}/></button> : <div className="attachment-file"><FileText size={27}/><span>{item.name}</span><small>{t('本地文件引用', 'Local file reference')}</small></div>}
             <IconButton title={t('移除附件', 'Remove attachment')} tooltip={false} className="attachment-remove" onClick={() => { const next = attachmentsRef.current.filter((_, n) => n !== i); attachmentsRef.current = next; setAttachments(next); }}><X size={13}/></IconButton>
@@ -2964,7 +2994,7 @@ function App() {
           }}/>
           <div className="composer-tools" inert={Boolean(navigationTarget)} aria-hidden={Boolean(navigationTarget)}>
             <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen} disabled={!connected || loading} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
-            <PermissionPicker preset={data.permissionPreset} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend} supported={Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension')} onSelect={preset => command('set_permission_preset', { preset })}
+            <PermissionPicker preset={data.permissionPreset} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)} supported={Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension')} onSelect={preset => command('set_permission_preset', { preset })}
               launch={data.launch} busy={busy} launchSupported={{
                 plan: Boolean(data.draftId) || commands.some(c => c.name === 'plan' && c.source === 'extension'),
                 goal: Boolean(data.draftId) || commands.some(c => c.name === 'goal' && c.source === 'extension'),
@@ -2977,7 +3007,7 @@ function App() {
             <LaunchStatus key={data.runtimeId ?? data.draftId}
               state={{ plan: Boolean(data.launch?.planArmed), ultracode: Boolean(data.launch?.ultracodeArmed), goalArmed: Boolean(data.launch?.goalArmed),
                 reviewArmed: data.launch?.reviewArmed }}
-              language={data.preferences.language} disabled={!connected || loading || preparingFirstSend}
+              language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)}
               onMode={(mode, enabled) => rawCommand('set_launch_mode', { mode, enabled })}
               onAction={(action, value) => rawCommand('goal_action', { action, value })}/>
             <div className="spacer"/>
@@ -2992,15 +3022,22 @@ function App() {
               }}
               onConfigure={() => { setTab('general'); void openSettings(); }}/>}
             {navigationTarget ? <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed}/>
-              : <ModelEffortPicker model={data.modelSelection?.model ?? data.state?.model} models={data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={levels} pending={Boolean(data.modelSelection)} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend} onModel={m => command('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
+              : <ModelEffortPicker model={data.modelSelection?.model ?? data.state?.model} models={data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={levels} pending={Boolean(data.modelSelection)} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend} availabilityIssue={data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
               if (isMini) void run(() => handoff('settings', 'providers'));
               else { setTab('providers'); void openSettings(); }
             }}/>}
-            <IconButton title={preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
+            <IconButton title={preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
               className="composer-action-button" data-action={preparingFirstSend ? 'cancel' : action.mode}
               disabled={Boolean(navigationTarget) || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
-                || (action.mode === 'stop' ? stopping : startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
-              onClick={() => pendingFirstSend.current ? cancelFirstSend() : void (action.mode === 'stop' ? stop() : send())}><ComposerActionIcon stop={preparingFirstSend || action.mode === 'stop'}/></IconButton>
+                || (action.mode === 'stop' ? stopping : Boolean(data.state?.modelAvailabilityIssue) || startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
+              onClick={event => {
+                if (pendingFirstSend.current) { cancelFirstSend(); return; }
+                if (action.mode === 'stop') { void stop(); return; }
+                // The same button can become Stop when the draft clears. Do not leave it focused.
+                if (document.activeElement === event.currentTarget)
+                  event.currentTarget.closest('.composer')?.querySelector<HTMLElement>('.composer-input')?.focus({ preventScroll: true });
+                void send();
+              }}><ComposerActionIcon stop={preparingFirstSend || action.mode === 'stop'}/></IconButton>
           </div>
         </div></ComposerMenu>{!isMini && interfaceSettings.performanceVisible && <PerformanceBar run={runMetrics} stats={data.stats} connected={connected} language={data.preferences.language} now={clock}/>}
         </div>

@@ -9,7 +9,9 @@
     "step-code-desktop-gemini-api.patch": "a10fcb0e8ea12de1cdc350b0866748de7225f398",
     "step-code-desktop-web-search.patch": "1394659364742280c5d55f9458cbab25c7955c2d",
     "step-code-desktop-ci-fixtures.patch": "2bfcf2bbc8f67b77bde69a67697fd98155459175",
-    "step-code-desktop-custom-subagents.patch": "2dd02f23804b962f61a78a9b0e9b47b501458a38"
+    "step-code-desktop-custom-subagents.patch": "2dd02f23804b962f61a78a9b0e9b47b501458a38",
+    "step-code-desktop-usage-recency.patch": "f625d8e608111c0d62f023b667066dd53a64ba8a",
+    "step-code-desktop-usage-ledger.patch": "0a8f2f79a3836f525b31d49bbff81e29cb2b4725"
   },
   "patchIds": [
     "windows-build",
@@ -46,7 +48,9 @@
     "desktop-cron-session-ownership-v1",
     "desktop-background-command-state",
     "desktop-subagent-session-privacy",
-    "desktop-custom-subagents"
+    "desktop-custom-subagents",
+    "desktop-usage-recency",
+    "desktop-usage-ledger"
   ],
   "sources": {
     "apps/cli/src/ui/view/dialogs/settings-selector.ts": "a573544e1ca59cb4963e8e902e7fc4e53f23fc3d",
@@ -89,6 +93,7 @@
     "packages/coding-agent/src/step/plugins.ts": "c4f5242cc8ad259d7d3b462eedb94efc2c02159a",
     "packages/coding-agent/src/step/stepcode-config.ts": "65e2cdce68e127b392d923ee682609ea697a4c78",
     "packages/coding-agent/src/step/tool-profile.ts": "313f7a2a8b37b191a9528c44ab8e3d61844dfd3c",
+    "packages/coding-agent/src/step/usage/activity-engine.ts": "bb14c5a7cadc4ac179d45d3c0362bad79da824e8",
     "packages/coding-agent/src/step/usage/recording.ts": "5c0de4e28c331c6145711ac38fb15bc0cfae3b26",
     "packages/coding-agent/src/theme/theme.ts": "24ec0510d415f6926d0cec9f87b28f940bbc88fd",
     "packages/coding-agent/src/utils/process-tree.ts": "eccd68cd1caea00f6dedb1a2d86f924e614f8955",
@@ -138,7 +143,7 @@
     "packages/coding-agent/src/core/session-import/parsers.ts": "806835c29d1fe9583170019bf0d4d432bec83235",
     "packages/coding-agent/src/core/session-import/service.ts": "f8f3ff6c5a263e19af894f5680cf44b913f47f7f",
     "packages/coding-agent/src/core/session-import/types.ts": "e13e8bbccd45e34e7f350ef2f7ba1cd2c9e9ac3e",
-    "packages/coding-agent/src/core/session-manager.ts": "239ecacd177ebfa6f35c4354815baac47469f6cc",
+    "packages/coding-agent/src/core/session-manager.ts": "28b7328ac5de71fefa178cefb586e57a5de6dbba",
     "packages/coding-agent/src/core/tools/bash.ts": "7d4216d85563ed9ed543314dbd52b568439d1256",
     "packages/coding-agent/src/core/usage-totals.ts": "4385d8ad5913e7935ee01ec0034660d8a2696cd9",
     "packages/coding-agent/src/features/plan-mode-tools.ts": "abbfa48e2e7246b0174ad3438e0612d199d663c9",
@@ -173,6 +178,7 @@
     "packages/coding-agent/src/step/plugins.ts": "4e6201b691982799d69b8c0131b2c7f80c0aa274",
     "packages/coding-agent/src/step/stepcode-config.ts": "0eb41a6aba45cebaa0294315a3ba75d2ad197cfe",
     "packages/coding-agent/src/step/tool-profile.ts": "ab34399e2c46a97a7cdd10aa8c1eeebc6c8a3f64",
+    "packages/coding-agent/src/step/usage/activity-engine.ts": "7da46003b36701d3a18a5582273e8057b3103b15",
     "packages/coding-agent/src/step/usage/recording.ts": "89a3150013609bc9bac70d87a7f1c682664552bf",
     "packages/coding-agent/src/theme/theme.ts": "264b8ec8a7fc8f007fe1eab6791d8f5f024c52fc",
     "packages/coding-agent/src/utils/process-tree.ts": "6e7ad6019f0aa8431b4d51cd2d82dca151ebcf30",

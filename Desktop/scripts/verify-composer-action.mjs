@@ -25,9 +25,10 @@ try {
   const snapshot = await prepareSessionFixture(page);
   // Only this isolated process uses a command recorder; no prompt reaches a model.
   await app.evaluate(({ ipcMain }, snapshot) => {
+    const original = ipcMain._invokeHandlers.get('desktop');
     globalThis.composerFixture = { snapshot, calls: [], failAbort: false };
     ipcMain.removeHandler('desktop');
-    ipcMain.handle('desktop', (_event, method, ...args) => {
+    ipcMain.handle('desktop', (event, method, ...args) => {
       const fixture = globalThis.composerFixture;
       if (method === 'snapshot') return fixture.snapshot;
       if (method === 'command') {
@@ -39,12 +40,21 @@ try {
         kind: 'image', name: 'fixture.png',
         content: { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nwAAAABJRU5ErkJggg==' },
       }];
-      throw new Error(`Unexpected fixture method: ${method}`);
+      return original(event, method, ...args);
     });
   }, snapshot);
   const emit = type => app.evaluate(({ BrowserWindow }, type) => BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type }), type);
   const button = page.locator('.composer-action-button');
   const input = page.getByRole('textbox', { name: '消息', exact: true });
+  const calls = () => app.evaluate(() => globalThis.composerFixture.calls);
+  const waitForCalls = async count => {
+    for (let i = 0; i < 150; i++) {
+      const recorded = await calls();
+      if (recorded.length >= count) return recorded;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail(`Expected ${count} composer commands, got ${JSON.stringify(await calls())}`);
+  };
   const settle = () => button.evaluate(async element => {
     await Promise.all(element.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {})));
   });
@@ -65,7 +75,7 @@ try {
   assert.equal(await button.getAttribute('aria-label'), '发送');
   await capture('send');
   await button.click();
-  assert.equal((await app.evaluate(() => globalThis.composerFixture.calls)).at(-1)[0], 'prompt');
+  assert.equal((await waitForCalls(1)).at(-1)[0], 'prompt');
   await emit('agent_start');
   await page.waitForFunction(() => document.querySelector('.composer-action-button').dataset.action === 'stop');
   const stopBounds = await button.boundingBox();
@@ -78,17 +88,18 @@ try {
   await capture('queue');
   assert.deepEqual(await button.boundingBox(), stopBounds);
   await button.click();
-  assert.equal((await app.evaluate(() => globalThis.composerFixture.calls)).at(-1)[0], 'prompt');
+  assert.equal((await waitForCalls(2)).at(-1)[0], 'prompt');
   await page.waitForFunction(() => document.querySelector('.composer-action-button').dataset.action === 'stop');
-  await input.fill('temporary');
-  await input.fill('');
   assert.equal(await button.getAttribute('data-action'), 'stop');
-  await input.press('Enter');
-  const enterCalls = await app.evaluate(() => globalThis.composerFixture.calls);
+  assert.equal(await input.evaluate(element => document.activeElement === element), true, 'queueing returns focus to the editor');
+  await page.keyboard.press('Enter');
+  const enterCalls = await waitForCalls(3);
   assert.equal(enterCalls.length, 3);
   assert.equal(enterCalls.at(-1)[0], 'queue_steer_first', 'empty Enter steers the oldest queued message');
   assert.ok(enterCalls.every(call => call[0] !== 'abort'), 'Enter must not abort');
   await page.getByRole('button', { name: '添加附件', exact: true }).click();
+  await page.getByRole('option', { name: /文件和图片/ }).click();
+  await page.locator('.attachment-card').waitFor();
   assert.equal(await button.getAttribute('data-action'), 'send');
   await page.locator('.attachment-card').hover();
   await page.getByRole('button', { name: '移除附件', exact: true }).click();
@@ -99,7 +110,9 @@ try {
   assert.equal(await button.isDisabled(), false, 'failed abort restores stop control');
   await page.getByRole('button', { name: '关闭', exact: true }).click();
   await app.evaluate(() => { globalThis.composerFixture.failAbort = false; });
-  await button.click();
+  await button.focus();
+  await page.keyboard.press('Enter');
+  assert.equal((await waitForCalls(5)).at(-1)[0], 'abort', 'a deliberately focused Stop is still keyboard accessible');
   assert.equal(await button.getAttribute('aria-label'), '正在停止此轮');
   assert.equal(await button.isDisabled(), true);
   await emit('agent_end');

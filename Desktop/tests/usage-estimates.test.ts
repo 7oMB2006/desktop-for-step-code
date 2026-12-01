@@ -113,8 +113,10 @@ test('rule/record persistence survives restart without storing prompts or creden
   await restored.initialize(); await restored.load('session-1');
   assert.equal(restored.settings().rules.planProtected, true);
   assert.equal(restored.summary(f.worker).active?.amount, 27.35);
-  await restored.remove('session-1');
+  restored.evict('session-1');
   assert.equal(restored.summary(f.worker).active, undefined);
+  await restored.load('session-1');
+  assert.equal(restored.summary(f.worker).active?.amount, 27.35);
 }));
 test('separate accounts, keys, sessions and regions never inherit each other’s totals or manual rules', () => fixture(async f => {
   await f.service.setRules({ ...defaultEstimateRules, planProtected: true }, f.service.settings().accountRef);

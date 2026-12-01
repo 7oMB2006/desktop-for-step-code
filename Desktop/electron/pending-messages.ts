@@ -130,7 +130,7 @@ export class PendingMessages {
   }
   resumed(worker: SessionRuntime) { this.paused.delete(worker); }
   async drain(worker: SessionRuntime) {
-    if (this.draining.has(worker) || this.paused.has(worker) || !worker.queued || worker.busy || worker.failed || worker.interrupted || worker.submissions || worker.mutating || worker.state?.isCompacting || worker.pendingUI?.size || worker.status !== 'connected') return;
+    if (this.draining.has(worker) || this.paused.has(worker) || !worker.queued || worker.busy || worker.failed || worker.interrupted || worker.submissions || worker.mutating || worker.modelUnavailable || worker.state?.isCompacting || worker.pendingUI?.size || worker.status !== 'connected') return;
     if (this.entries.get(worker)?.some(item => item.sending)) return;
     this.draining.add(worker);
     try {

@@ -155,6 +155,8 @@ await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join
 await cp('electron/session-search.mjs', join(runtime, 'session-search.mjs'));
 await cp('electron/steppage-config.mjs', join(runtime, 'steppage-config.mjs'));
 await cp('electron/usage-overview.mjs', join(runtime, 'usage-overview.mjs'));
+await cp('electron/usage-ledger.cjs', join(runtime, 'usage-ledger.cjs'));
+await cp('electron/usage-ledger-overview.mjs', join(runtime, 'usage-ledger-overview.mjs'));
 await cp('electron/desktop-sessions.mjs', join(runtime, 'desktop-sessions.mjs'));
 await cp('electron/desktop-remote.mjs', join(runtime, 'desktop-remote.mjs'));
 await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));

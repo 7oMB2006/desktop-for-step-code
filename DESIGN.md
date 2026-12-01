@@ -748,6 +748,12 @@ Model and effort changes update only the owning draft or runtime. Do not refresh
 the history catalog for a picker selection. Idle runtime changes still await
 Step Code confirmation; an immediate send waits for the pending choice.
 
+If the saved model is unavailable, the opened conversation keeps its history
+and editable draft. Its model trigger opens the same model list, with the saved
+model ID, reason and a provider settings entry. No provisional default is marked
+selected, and execution stays blocked until Step Code confirms an available
+model, either by restoring the original configuration or by explicit selection.
+
 The model list expands upward from the fixed bottom edge to at most 510px,
 bounded by the room above the trigger. If even the compact view cannot fit above
 and there is more room below, the popover opens on that side instead. The thinking
@@ -939,9 +945,15 @@ dismissal, recording stops immediately; the last visible status exits inert
 while the live changes chip returns smoothly to its standalone position.
 Reduced motion removes the status immediately.
 
+Activating Finish Dictation returns focus to the composer editor. Sending
+stays blocked until the final transcription completes; a fresh Enter then
+uses the normal composer action. Finishing never sends the draft by itself.
+
 ### Pending Sends
 
 During a running turn, sending queues an editable Desktop-owned draft. New composer content continues queueing; Enter with an empty composer and no quotes or attachments steers the oldest undelivered draft. The main process selects that item atomically, rather than depending on a possibly stale renderer list. Per-item controls can explicitly steer a different draft. Shift+Enter, IME confirmation and held Enter do not steer. Steering is upstream boundary delivery, not forced interruption.
+
+Activating Send or Queue from the focused composer action button returns focus to the editor before the button can become Stop. Stop remains keyboard-accessible when explicitly focused.
 
 The 30px queue trigger shares the existing composer context row with quotes, live changes and return-to-bottom. A 200ms hover or click reveals an upward anchored list. Long messages open a scrollable full view and inline editor in that same surface. Edit preserves quote and attachment payloads without replacing the composer draft. Enter/exit, internal view changes and live-diff relocation use cubic motion with reduced-motion support. Closing the last queue item returns the diff to its centered position; remaining items retain the shifted layout.
 
@@ -949,7 +961,7 @@ Queues are worker-scoped and held in memory in the main process, not in the mode
 
 Steering immediately moves the selected draft out of the queue chip into a right-aligned transcript receipt below the ongoing response and its working indicator. The receipt preserves the normal user-message/quote presentation and adds a small pulsing "Sent / Awaiting agent" status. RPC acknowledgement alone does not remove it: the matching upstream user-message event replaces it with authoritative history, after which subsequent agent output follows that user message. Receipts survive renderer reload and session switching without inventing model history. Stopping or disconnecting displays a static waiting/unconfirmed status rather than claiming delivery. While the queue docks the live-diff trigger at the right, its popover right-aligns with that trigger and opens leftward into the main view; the centered mode remains centered. Open popovers follow the trigger through its cubic relocation.
 
-The composer accepts file selection, pasted images and file drops. PNG/JPEG/WebP images are inline model inputs; other regular files are explicit local path references for runtime tools, not natively parsed document inputs. The limit is ten attachments including five images, with 10 MiB per image and 50 MiB per other file. File paths remain behind opaque IDs in the main process.
+The composer accepts file selection, pasted images and file drops. Dropping files over the active conversation transcript highlights the composer as the destination and adds them to the current draft without sending. PNG/JPEG/WebP images are inline model inputs; other regular files are explicit local path references for runtime tools, not natively parsed document inputs. The ten attachment slots are shared by images and files. Limits are 10 MiB per image, 20 MiB for all images in a message, and 50 MiB per other file. File paths remain behind opaque IDs in the main process.
 
 The `desktop_session_attachments` tool lets the main Agent list or export user images from its own conversation's saved active branch, including inputs before compaction. Export defaults to the latest image-bearing user message; explicit selection uses a stable message ID and optional one-based image index. It preserves the received bytes and order and returns only temporary paths and metadata. Hidden inputs, assistant images, tool screenshots, and other branches or conversations are excluded. A bounded Desktop-owned cache reuses paths for repeated exports and clears the files on worker disconnect or app quit. Normal file tool and output permissions still apply.
 

@@ -146,6 +146,7 @@ import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile }
 import { changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
+import { imageBatchTooLarge } from '../src/attachment-limits';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
 app.setName('Desktop for Step Code');
@@ -329,14 +330,28 @@ async function importAttachment(path: string) {
     if (bytes.length > MAX_IMAGE_BYTES) throw new Error('Image exceeds 10 MiB');
     const mimeType = imageMime(bytes);
     if (!mimeType) throw new Error('Unsupported image');
-    return { kind: 'image', name: basename(canonical), content: { type: 'image', mimeType, data: bytes.toString('base64') } };
+    return { kind: 'image' as const, name: basename(canonical), content: { type: 'image', mimeType, data: bytes.toString('base64') } };
   }
   if (attachedFiles.size >= 100) attachedFiles.delete(attachedFiles.keys().next().value!);
   const id = randomUUID();
   attachedFiles.set(id, canonical);
-  return { kind: 'file', id, name: basename(canonical), size: info.size };
+  return { kind: 'file' as const, id, name: basename(canonical), size: info.size };
+}
+async function importSelectedAttachments(paths: string[]) {
+  const items: Awaited<ReturnType<typeof importAttachment>>[] = [];
+  const images: { data: string }[] = [];
+  for (const path of paths) {
+    const item = await importAttachment(path);
+    if (item.kind === 'image') {
+      images.push(item.content);
+      if (imageBatchTooLarge(images)) throw new Error('Total image size exceeds 20 MiB');
+    }
+    items.push(item);
+  }
+  return items;
 }
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
+const runtimeManifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const subagentRoleStore = new SubagentRoleStore(join(dataRoot, 'desktop-subagent-models.json'));
 const pluginConnections = new PluginConnections(dataRoot);
@@ -483,7 +498,12 @@ const terminals = new TerminalSessions(nodePath,
   app.isPackaged ? join(process.resourcesPath, 'terminal-runtime/host.cjs') : resolve('terminal-runtime/host.cjs'),
   event => { if (window && !window.isDestroyed()) window.webContents.send('terminal-event', event); });
 crashLog.setPhase('runtime staged');
-const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_CACHE: join(dataRoot, 'compile-cache') };
+const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_CACHE: join(dataRoot, 'compile-cache'),
+  ...(runtimeManifest.patches?.includes('desktop-usage-ledger') ? {
+    STEPCODE_DESKTOP_USAGE_ROOT: join(app.getPath('userData'), 'usage-ledger'),
+    STEPCODE_DESKTOP_USAGE_MODULE: join(runtimeRoot, 'usage-ledger.cjs'),
+  } : {}),
+};
 const vault = new AuthVault(dataRoot);
 let authData: Record<string, unknown> = {};
 let appliedAuthData: Record<string, unknown> = {};
@@ -493,6 +513,8 @@ const usageEstimates = new UsageEstimates(join(app.getPath('userData'), 'usage-e
 const btwUsageLedger = new BtwUsageLedger(join(app.getPath('userData'), 'btw-usage'),
   () => { void crashLog.record('btw-usage', new Error('Side question usage could not be saved')); });
 let usageOverviewPending: Promise<import('../src/usage-overview').UsageOverview> | undefined;
+const prepareUsageHistory = () => env.STEPCODE_DESKTOP_USAGE_ROOT
+  ? admin.request('prepare_usage', {}, 120000) : Promise.resolve();
 const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
   (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
   Date.now, () => performance.now(), 12000, async signal => {
@@ -618,8 +640,11 @@ function publishModelSelection(worker: import('./session-runtimes').SessionRunti
   emit({ type: 'desktop_model_selection', runtimeId: worker.id, sessionId: worker.state?.sessionId,
     runtimeRevision: ++worker.revision, modelSelection: modelSelections.selection(worker),
     modelChanges: modelSelections.changes(worker),
-    state: worker.state ? { model: worker.state.model ? providerModelNames([worker.state.model], appliedAuthData)[0] : undefined,
-      thinkingLevel: worker.state.thinkingLevel } : undefined });
+    state: worker.state ? {
+      model: !worker.modelUnavailable && worker.state.model ? providerModelNames([worker.state.model], appliedAuthData)[0] : undefined,
+      thinkingLevel: worker.modelUnavailable ? undefined : worker.state.thinkingLevel,
+      modelAvailabilityIssue: worker.modelUnavailable ?? null,
+    } : undefined });
 }
 const sessionTitles = new SessionTitles({
   enabled: () => preferences.autoGenerateSessionTitles !== false,
@@ -1058,7 +1083,6 @@ const externalConnectors = new ExternalConnectorGateway(externalRoot, {
 function externallyOwned(worker: SessionRuntime) {
   return externalPreparing.has(worker) || externalTasks.retains(worker);
 }
-const runtimeManifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
 const sessionOwnedCron = runtimeManifest.patches?.includes('desktop-cron-session-ownership-v1') === true;
 const backgroundAgents = new BackgroundAgents(runtimes.workers,
   () => transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending,
@@ -1587,8 +1611,9 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     customBackground: backgroundState, providerSettingsPending, providerApplyFailed,
     status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
     state: draft ? { isStreaming: false, ...draftModelState(draft) }
-      : worker?.state ? { ...worker.state, desktopStartup: worker.startup,
-        model: worker.state.model ? providerModelNames([worker.state.model], appliedAuthData)[0] : undefined } : undefined,
+      : worker?.state ? { ...worker.state, desktopStartup: worker.startup, modelAvailabilityIssue: worker.modelUnavailable,
+        thinkingLevel: worker.modelUnavailable ? undefined : worker.state.thinkingLevel,
+        model: !worker.modelUnavailable && worker.state.model ? providerModelNames([worker.state.model], appliedAuthData)[0] : undefined } : undefined,
     modelSelection: worker ? modelSelections.selection(worker) : undefined,
     modelChanges: worker ? modelSelections.changes(worker) : [],
     estimate: usageEstimates.summary(worker),
@@ -1777,7 +1802,7 @@ async function prepareSession(id: string, signal: AbortSignal) {
     if (!opening && resident) return navigationSnapshot(resident);
     if (!opening) {
       opening = runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-        { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path)
+        { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true)
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
@@ -1813,7 +1838,7 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
     status = 'connecting';
     await capabilityService.recover();
     const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-      { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath);
+      { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath, undefined, true);
     selectRuntime(surface, worker);
     if (surface === 'main') preferences.workspace = canonical;
     if (rememberProject && !pathKey(canonical).startsWith(`${pathKey(independentRoot)}/`)) {
@@ -3107,13 +3132,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (transition || settingsMutation) throw new Error('Session operation in progress');
         transition = true;
         try {
+          await prepareUsageHistory();
           for (const target of targets) {
             const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === target.id);
             if (worker) await runtimes.remove(worker);
             await deleteManagedSessionFile(join(dataRoot, 'sessions'), target.path);
             browser?.discard(composerKey({ sessionId: target.id }));
             await conversationTiming.remove(target.id);
-            await usageEstimates.remove(target.id);
+            usageEstimates.evict(target.id);
             await modelSelections.remove(target.id);
             await workflowBindings.remove(target.id);
             sessionCatalog = sessionCatalog.filter(session => session.id !== target.id);
@@ -3155,6 +3181,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       transition = true;
       try {
         await sessionLabelWrites.catch(() => {});
+        await prepareUsageHistory();
         if (worker) {
           await runtimes.assertIdle(worker, { stopHost: true, allowStoppingBackgroundCommands: true });
           await runtimes.remove(worker);
@@ -3162,7 +3189,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (target.path) await shell.trashItem(target.path);
         browser?.discard(composerKey({ sessionId: target.id }));
         await workflowBindings.remove(target.id);
-        await usageEstimates.remove(target.id);
+        usageEstimates.evict(target.id);
         sessionCatalog = sessionCatalog.filter(session => session.id !== target.id);
         const labels = forgetSessionLabels(preferences.sessionLabels, target.id);
         if (labels !== preferences.sessionLabels) {
@@ -3229,6 +3256,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (surface === 'mini' && runtimeId !== miniView.runtimeId) throw new Error('MiniChat conversation changed');
       const worker = ['queue_edit', 'queue_remove'].includes(type) ? runtimes.workers.get(runtimeId!) : runtimes.require(runtimeId);
       if (!worker) throw new Error('This session runtime is unavailable');
+      if (worker.modelUnavailable && ['prompt', 'queue_steer', 'queue_steer_first', 'queue_recover', 'compact',
+        'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'set_thinking_level', 'set_permission_preset'].includes(type))
+        await runtimes.assertExecutionReady(worker);
       const preparedEpoch = type === 'prompt' && data.preparedStartupEpoch !== undefined
         ? text(data.preparedStartupEpoch, 80) : undefined;
       const preparationCurrent = () => preparedEpoch === undefined || (selectedRuntime(surface) === worker.id
@@ -3276,6 +3306,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             const model = worker.models.find(model => model.provider === provider && model.id === modelId);
             if (!model) throw new Error('Unknown model');
             const configured = providerModelNames([model], appliedAuthData)[0];
+            if (worker.modelUnavailable) {
+              await runtimes.recoverModel(worker, configured);
+              publishModelSelection(worker);
+              await rememberModel(configured).catch(error => crashLog.record('remember-model', error));
+              return;
+            }
             modelSelections.select(worker, { ...configured, thinkingLevels: modelThinkingLevels(configured) });
           } else modelSelections.selectEffort(worker, text(data.level, 30));
           if (!runtimes.isBusy(worker)) await modelSelections.apply(worker);
@@ -3383,10 +3419,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           }
           if (data.images) {
             if (!Array.isArray(data.images) || data.images.length > MAX_IMAGES || data.images.length + (data.files?.length ?? 0) > MAX_ATTACHMENTS) throw new Error('Too many attachments');
-            payload.images = data.images.map((i: any) => {
+            const images = data.images.map((i: any) => {
               if (i.type !== 'image' || !['image/png', 'image/jpeg', 'image/webp'].includes(i.mimeType)) throw new Error('Unsupported image');
               return { type: 'image', mimeType: i.mimeType, data: text(i.data, 14000000) };
             });
+            if (imageBatchTooLarge(images)) throw new Error('Total image size exceeds 20 MiB');
+            payload.images = images;
           }
           if (wasStreaming || worker.state?.isCompacting) {
             if (preparedEpoch !== undefined) throw new Error('STARTUP_NOT_READY: submission context changed');
@@ -3999,14 +4037,16 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'images': {
       const result = await dialog.showOpenDialog(window, { properties: ['openFile', 'multiSelections'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
       if (result.canceled) return [];
-      if (result.filePaths.length > 5) throw new Error('Maximum 5 images');
-      return Promise.all(result.filePaths.map(async path => { if ((await stat(path)).size > 10 * 1024 * 1024) throw new Error('Image exceeds 10 MiB'); return { type: 'image', mimeType: extname(path).toLowerCase() === '.png' ? 'image/png' : extname(path).toLowerCase() === '.webp' ? 'image/webp' : 'image/jpeg', data: (await readFile(path)).toString('base64') }; }));
+      if (result.filePaths.length > MAX_IMAGES) throw new Error('Maximum 10 images');
+      const images = await importSelectedAttachments(result.filePaths);
+      if (images.some(item => item.kind !== 'image')) throw new Error('Unsupported image');
+      return images.flatMap(item => item.kind === 'image' ? [item.content] : []);
     }
     case 'chooseAttachments': {
       const result = await dialog.showOpenDialog(originWindow(), { properties: ['openFile', 'multiSelections'] });
       if (result.canceled) return [];
       if (result.filePaths.length > MAX_ATTACHMENTS) throw new Error('Maximum 10 attachments');
-      return Promise.all(result.filePaths.map(importAttachment));
+      return importSelectedAttachments(result.filePaths);
     }
     case 'importFile': return importAttachment(text(args[0], 4096));
     case 'importClipboardImage': {
@@ -4277,6 +4317,7 @@ else app.whenReady().then(async () => {
   try { await writeFile(join(dataRoot, 'config.toml'), 'permissionPreset = "ask"\n[telemetry]\nenabled = false\n', { flag: 'wx' }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
   startupCheckpoint('admin');
   admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+  void prepareUsageHistory().catch(() => { void crashLog.record('usage-ledger', new Error('Usage migration did not finish')); });
   startupCheckpoint('external-connectors');
   try {
     await externalTasks.initialize();

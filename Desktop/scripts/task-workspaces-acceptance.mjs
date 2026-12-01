@@ -370,7 +370,8 @@ try {
     assert.equal(restored.preferences.workspace, lane.workspace.path);
     const details = page.locator('.task-worktree');
     await details.getByText('任务工作区', { exact: true }).click();
-    await details.getByText(lane.workspace.path, { exact: true }).waitFor();
+    const directory = details.getByText(lane.workspace.path, { exact: true });
+    await directory.waitFor();
     await details.getByText(lane.workspace.branch, { exact: true }).waitFor();
     await details.getByRole('button', { name: '打开工作区目录', exact: true }).click();
     await wait(async () => (await app.evaluate(({ app }) => app.taskFixtureReveals)).at(-1) === lane.workspace.path, 'actual directory handed to Electron shell');
@@ -380,6 +381,17 @@ try {
     await review.getByText(lane.workspace.branch, { exact: true }).waitFor();
     await file.click();
     await review.getByText(lane.bytes.trim(), { exact: false }).waitFor();
+    const pathLayout = await directory.evaluate(element => {
+      const review = document.getElementById('review-panel').getBoundingClientRect();
+      const details = element.closest('.task-worktree-content').getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      return { reviewLeft: review.left, detailsTop: details.top, detailsBottom: details.bottom,
+        text: Array.from(range.getClientRects(), ({ right, top, bottom, width }) => ({ right, top, bottom, width })) };
+    });
+    assert.ok(pathLayout.text.length > 0 && pathLayout.text.every(rect => rect.width > 0
+      && rect.right <= pathLayout.reviewLeft + 1 && rect.top >= pathLayout.detailsTop - 1 && rect.bottom <= pathLayout.detailsBottom + 1),
+    `Every line of the worktree folder remains visible beside the open diff panel: ${JSON.stringify(pathLayout)}`);
     assert.equal(await review.getByText(originalShared.trim(), { exact: false }).count(), 0);
     assert.equal(await review.getByText(lanes.find(peer => peer !== lane).bytes.trim(), { exact: false }).count(), 0);
     assert.equal(await review.getByRole('button', { name: '预览变更 staged.txt', exact: true }).count(), 0);
@@ -400,7 +412,7 @@ try {
     runtimeCommit: runtimeManifest.commit, concurrentlyRunning: true, sourcePreserved: true,
     failedStartupRetryReusedWorktree: true, retainedWorktreeErrorShowsPath: true,
     untrustedRejected: true, revokedTrustRejected: true, restoredTaskWorktrees: true, actualFolderReveal: true, taskDiffsVerified: true,
-    replacedWorktreeRejected, screenshotCaptured,
+    replacedWorktreeRejected, directoryTextVisibleBesideReview: true, screenshotCaptured,
     tasks: lanes.map(lane => ({ label: lane.label, id: lane.sessionId, ...lane.workspace })),
   }, null, 2) + '\n');
   console.log('Task worktree acceptance passed: untrusted project rejected, two concurrent native edits, source unchanged, stop/restart retention and task changes.');

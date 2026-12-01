@@ -1,4 +1,4 @@
-.task-worktree { flex-shrink: 0; width: min(var(--conversation-width), calc(100% - 28px)); margin: 4px auto 0; font-size: 12px; }
+.task-worktree { flex-shrink: 0; width: min(420px, calc(100% - 28px)); margin: 4px auto 0 max(14px, calc((100% - var(--conversation-width)) / 2)); font-size: 12px; }
 .task-worktree > summary { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; list-style: none; padding: 6px 8px; border-radius: 6px; cursor: pointer; color: var(--muted); }
 .task-worktree > summary::-webkit-details-marker { display: none; }
 .task-worktree > summary:hover, .task-worktree[open] > summary { background: var(--surface); color: var(--ink); }

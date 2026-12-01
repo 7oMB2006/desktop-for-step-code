@@ -139,6 +139,35 @@ test('the first send waits for the promoted composer revision and consumes it on
   assert.deepEqual(result.receipt.value, input);
   assert.equal(store.read(session).value.text, '');
 });
+test('a failed promotion read preserves the draft and a later send rechecks its revision', async () => {
+  const { client, store, bridge } = fixture();
+  const a = client(), draft = { draftId: 'retry-worktree' }, session = { sessionId: 'retry-session' };
+  const input = value('retry from this draft');
+  a.select(draft);
+  a.update(draft, () => input);
+  await a.flush();
+  let reads = 0, takes = 0;
+  let failRead!: (error: Error) => void;
+  const read = bridge.composerRead, take = bridge.composerTake;
+  bridge.composerRead = async target => {
+    if ('sessionId' in target && target.sessionId === session.sessionId && ++reads === 1)
+      await new Promise<void>((_, reject) => { failRead = reject; });
+    return read(target);
+  };
+  bridge.composerTake = (target, revision) => { takes++; return take(target, revision); };
+  store.promote(draft.draftId, session.sessionId);
+  a.promote(draft.draftId, session.sessionId);
+  a.select(session);
+  const first = assert.rejects(a.take(input), /promotion read disconnected/);
+  await new Promise(resolve => setImmediate(resolve));
+  failRead(new Error('promotion read disconnected'));
+  await first;
+  assert.deepEqual(store.read(session).value, input);
+  assert.equal(takes, 0);
+  assert.deepEqual((await a.take(input))?.value, input);
+  assert.equal(reads, 2);
+  assert.equal(takes, 1);
+});
 test('settled receipts cannot restore already accepted messages', () => {
   const store = new ComposerStore(() => {});
   store.write({ owner, revision: 0, value: value('sent') });

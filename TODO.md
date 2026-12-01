@@ -18,6 +18,7 @@
 
 ## P1
 
+- [ ] 插件市场与 Runtime 异步
 - [ ] 本机占用情况
 - [ ] ComputerUse
 - [ ] 重构会话导入A · 支持导入来自更多Harness

@@ -62,6 +62,7 @@ const bridge: SessionImportBridge = {
   importJobs: async () => structuredClone(jobs),
   importCancel: async id => jobs.find(job => job.id === id)!,
   importChooseDirectory: async () => 'D:\\Projects\\migration-demo',
+  importChooseSource: async () => 'D:\\Projects\\migration-demo',
 };
 createRoot(document.getElementById('root')!).render(
   <div className="modal-backdrop settings-backdrop" style={{ position: 'absolute' }}>

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Preferences, Session } from '../src/contracts';
 import { filterSessions, sessionSearchParts } from '../src/session-search';
+import { normalizeSessionLabels } from '../src/session-labels';
 
 const preferences: Preferences = {
   theme: 'light', language: 'zh', workspaces: ['D:\\Projects\\App', 'D:\\Projects\\Other'],
@@ -19,6 +20,16 @@ test('empty and whitespace queries retain catalog order but exclude archived ses
   assert.deepEqual(ids(''), ['named', 'untitled', 'independent']);
   assert.deepEqual(ids(' \n　'), ids(''));
   assert.deepEqual(preferences.archivedSessionIds, ['archived']);
+});
+test('label filters intersect keyword search and never show archived sessions', () => {
+  const prefs = { ...preferences, sessionLabels: normalizeSessionLabels({
+    bySession: { named: ['resume', 'status-red'], independent: ['resume'], archived: ['resume', 'status-red'] },
+  }) };
+  const matching = (query: string, label: string) => filterSessions(sessions, prefs, query, 'win32', label).map(session => session.id);
+  assert.deepEqual(matching('', 'resume'), ['named', 'independent']);
+  assert.deepEqual(matching('token', 'status-red'), ['named']);
+  assert.deepEqual(matching('API', 'status-red'), []);
+  assert.deepEqual(matching('', ''), ids(''));
 });
 test('matches titles, first prompts and renamed project labels without case sensitivity', () => {
   assert.deepEqual(ids('登录'), ['named']);

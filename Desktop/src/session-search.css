@@ -8,4 +8,16 @@
 .sidebar-task-actions .sidebar-fulltext-entry { display: flex; width: calc(100% - 8px); align-items: center; justify-content: flex-start; gap: 8px; background: transparent; border: 0; margin: 7px 4px 4px; padding: 8px 10px; color: var(--muted); }
 .sidebar-fulltext-entry span { flex: 1; text-align: left; }
 .sidebar-fulltext-entry[aria-pressed=true] { color: var(--ink); }
-@media (prefers-reduced-motion: reduce) { .sidebar-fulltext-disclosure { transition: none; transform: none; } }
+.sidebar-label-filter { display: flex; justify-content: flex-end; margin: 4px 4px 0; padding: 2px; }
+.sidebar-label-filter .sidebar-label-filter-trigger {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 26px; min-width: 0;
+  padding: 3px 5px; border: 0; background: transparent; color: var(--ink); font-size: 12px;
+}
+.sidebar-label-filter-trigger > svg { flex-shrink: 0; }
+.sidebar-label-filter-trigger > svg:last-child { transition: transform 180ms cubic-bezier(.215,.61,.355,1); }
+.sidebar-label-filter-trigger[aria-expanded=true] > svg:last-child { transform: rotate(180deg); }
+.sidebar-label-filter-trigger:is(:hover:not(:disabled), [aria-expanded=true]) { background: var(--surface); }
+.sidebar-label-filter-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-fulltext-disclosure, .sidebar-label-filter-trigger > svg:last-child { transition: none; transform: none; }
+}

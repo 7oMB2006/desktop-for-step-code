@@ -93,7 +93,9 @@
 }
 .settings-dialog .settings-layout > nav button.selected svg { color: var(--primary); }
 .settings-dialog .settings-content {
-  padding: 28px 36px;
+  --settings-inset-block: 28px;
+  --settings-inset-inline: 36px;
+  padding: var(--settings-inset-block) var(--settings-inset-inline);
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   animation: settings-content-enter 160ms ease-out;
@@ -172,7 +174,10 @@
   .settings-dialog .settings-layout > nav button {
     font-size: 0; gap: 0; justify-content: center; padding: 8px;
   }
-  .settings-dialog .settings-content { padding: 20px; }
+  .settings-dialog .settings-content {
+    --settings-inset-block: 20px;
+    --settings-inset-inline: 20px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .settings-content [data-settings-located] { animation: none; }

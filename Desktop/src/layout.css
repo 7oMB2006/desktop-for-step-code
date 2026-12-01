@@ -746,7 +746,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 .permission-trigger.permission-full-access { color: oklch(.49 .15 55); }
 :root[data-theme=dark] .permission-trigger.permission-full-access { color: oklch(.78 .13 70); }
 .permission-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.permission-trigger.permission-review {
+:is(.permission-trigger.permission-review, .review-flow-action:not(:disabled)) {
   --review-flow: linear-gradient(110deg, transparent 38%, color-mix(in srgb, var(--primary) 14%, transparent) 50%, transparent 62%);
   color: color-mix(in oklch, var(--primary) 85%, var(--ink)); border-radius: 5px;
   background-color: color-mix(in oklch, var(--primary) 10%, var(--bg));
@@ -757,7 +757,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
     permission-review-flow 4.8s linear 180ms infinite,
     permission-review-breathe 3.4s ease-in-out 180ms infinite;
 }
-.permission-trigger.permission-review:hover:not(:disabled) {
+:is(.permission-trigger.permission-review, .review-flow-action):hover:not(:disabled) {
   background-color: color-mix(in oklch, var(--primary) 16%, var(--bg));
   background-image: var(--review-flow); background-size: 300% 100%; background-repeat: no-repeat;
 }
@@ -780,8 +780,9 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
   50% { color: color-mix(in oklch, var(--primary) 70%, var(--ink)); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .permission-trigger.permission-review, .permission-trigger.permission-review > svg, .permission-trigger.permission-review > span { animation: none; }
-  .permission-trigger.permission-review, .permission-trigger.permission-review:hover:not(:disabled) { background-image: none; }
+  :is(.permission-trigger.permission-review, .review-flow-action:not(:disabled)), .permission-trigger.permission-review > svg, .permission-trigger.permission-review > span { animation: none; }
+  :is(.permission-trigger.permission-review, .review-flow-action:not(:disabled)),
+  :is(.permission-trigger.permission-review, .review-flow-action):hover:not(:disabled) { background-image: none; }
 }
 .permission-menu { position: absolute; z-index: 6; bottom: calc(100% + 12px); left: 0; width: min(310px, calc(100vw - 48px)); padding: 5px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); box-shadow: var(--shadow); animation: model-effort-in .18s ease-out; }
 .permission-menu button { width: 100%; justify-content: flex-start; text-align: left; gap: 10px; min-width: 0; padding: 8px 9px; border: 0; background: transparent; }

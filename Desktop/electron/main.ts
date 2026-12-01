@@ -12,7 +12,8 @@ import { mkdir, readFile, writeFile, rename, realpath, stat } from 'node:fs/prom
 import { freemem, homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
-import { SessionImports, importedProjectDirectory } from './session-import';
+import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
+import { hasLocalSkills } from '../src/skill-migration';
 import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
@@ -150,6 +151,7 @@ import { assertReadingBudget } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
 import { migrateWorkspaceIdentity, relocatedWorkspace, relocateWorkspace, removeWorkspace, moveSessionToWorkspace } from './workspace-management';
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
+import { changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
 import { SessionAttachmentExports } from './session-attachment-exports';
@@ -1407,6 +1409,7 @@ const admin = new RpcProcess(event => {
   }
 });
 let preferenceWrites: Promise<void> = Promise.resolve();
+let sessionLabelWrites: Promise<unknown> = Promise.resolve();
 function savePreferences() {
   const contents = JSON.stringify(preferences, null, 2);
   const write = preferenceWrites.catch(() => {}).then(async () => {
@@ -2114,6 +2117,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'importStart':
     case 'importJobs':
     case 'importCancel':
+    case 'importChooseSource':
     case 'importChooseDirectory': {
       if (quitting || quitPending) throw new Error('Application is closing');
       if (method === 'importScan') return sessionImports.scan(args[0]);
@@ -2121,7 +2125,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (method === 'importStart') return sessionImports.start(args[0], args[1]);
       if (method === 'importJobs') return sessionImports.jobs();
       if (method === 'importCancel') return sessionImports.cancel(text(args[0], 80));
-      const selected = await dialog.showOpenDialog(window, { properties: ['openDirectory'] });
+      const file = method === 'importChooseSource' && args[0] === 'file';
+      const selected = await dialog.showOpenDialog(window, { properties: [file ? 'openFile' : 'openDirectory'],
+        ...(file ? { filters: [{ name: 'Session exports', extensions: ['jsonl', 'json', 'zip', 'sqlite', 'db'] }] } : {}) });
       return selected.canceled ? null : selected.filePaths[0] ?? null;
     }
     case 'cronOpenHost': {
@@ -3207,11 +3213,33 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       }
       return null;
     }
+    case 'changeSessionLabel': {
+      const [id, action] = args;
+      const write = sessionLabelWrites.catch(() => {}).then(async () => {
+        if (transition || deletingArchived || quitting || quitPending || updateInstalling || typeof id !== 'string' ||
+          isChildSession(id) || preferences.archivedSessionIds?.includes(id) ||
+          !(sessionCatalog.some(session => session.id === id) || [...runtimes.workers.values()].some(worker => worker.state?.sessionId === id)))
+          throw new Error('session-label:unavailable');
+        const previous = preferences.sessionLabels;
+        const change = changeSessionLabel(previous ?? EMPTY_SESSION_LABELS, id, action, randomUUID);
+        preferences.sessionLabels = change.state;
+        try { await savePreferences(); }
+        catch (error) {
+          if (preferences.sessionLabels === change.state) preferences.sessionLabels = previous;
+          throw error;
+        }
+        emit({ type: 'desktop_preferences', preferences });
+        return change.id;
+      });
+      sessionLabelWrites = write;
+      return write;
+    }
     case 'deleteArchivedSessions': {
       if (transition || settingsMutation || deletingArchived) throw new Error('Session operation in progress');
       deletingArchived = true;
       const locked: NonNullable<typeof runtimes.active>[] = [];
       try {
+        await sessionLabelWrites.catch(() => {});
         const targets = archivedDeletionTargets(args[0], await listSessions(), preferences.archivedSessionIds ?? []);
         const assertTargetsIdle = () => {
           for (const target of targets) {
@@ -3252,6 +3280,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             taskbarBadge?.clear(target.id);
             preferences.archivedSessionIds = preferences.archivedSessionIds?.filter(id => id !== target.id);
             preferences.sessionOrder = preferences.sessionOrder?.filter(id => id !== target.id);
+            preferences.sessionLabels = forgetSessionLabels(preferences.sessionLabels, target.id);
             await savePreferences();
           }
         } finally { transition = false; }
@@ -3284,6 +3313,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error(preferences.language === 'zh' ? '会话已在窗口中打开，请先切换到其他会话' : 'The conversation was opened in a window; select a different one first');
       transition = true;
       try {
+        await sessionLabelWrites.catch(() => {});
         if (worker) {
           await runtimes.assertIdle(worker, { stopHost: true, allowStoppingBackgroundCommands: true });
           await runtimes.remove(worker);
@@ -3292,6 +3322,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         browser?.discard(composerKey({ sessionId: target.id }));
         await workflowBindings.remove(target.id);
         await usageEstimates.remove(target.id);
+        sessionCatalog = sessionCatalog.filter(session => session.id !== target.id);
+        const labels = forgetSessionLabels(preferences.sessionLabels, target.id);
+        if (labels !== preferences.sessionLabels) {
+          preferences.sessionLabels = labels;
+          await savePreferences();
+        }
         return true;
       } finally { transition = false; }
     }
@@ -3986,6 +4022,25 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         emit({ type: 'desktop_plugin_catalog_changed' });
       }
     }
+    case 'skillMigrationScan': {
+      if (quitting || quitPending) throw new Error('Application is closing');
+      if (args[0] !== undefined) {
+        if (!hasLocalSkills(args[0])) throw new Error('Invalid Skills source');
+        return capabilityService.scanSkillMigration(localSkillRoots(args[0]));
+      }
+      const selection = await dialog.showOpenDialog(window, { properties: ['openDirectory'],
+        title: preferences.language === 'zh' ? '选择 Skills 来源目录' : 'Choose a Skills source directory' });
+      if (selection.canceled || !selection.filePaths[0]) return null;
+      return capabilityService.scanSkillMigration(selection.filePaths[0]);
+    }
+    case 'skillMigrationPreview': return capabilityService.previewSkillMigration(args[0]);
+    case 'skillMigrationFile': return capabilityService.fileSkillMigration(args[0], args[1], args[2]);
+    case 'skillMigrationApply': {
+      await guardIdle({ stopHost: false });
+      const result = await capabilityService.applySkillMigration(args[0]);
+      if (result.some(item => item.status === 'imported')) emit({ type: 'desktop_plugin_catalog_changed' });
+      return result;
+    }
     case 'capabilityImportSkill': {
       await guardIdle({ stopHost: false });
       const selected = await dialog.showOpenDialog(window, { properties: ['openDirectory'],
@@ -4353,6 +4408,7 @@ else app.whenReady().then(async () => {
   startupCheckpoint('preferences');
   crashLog.setPhase('vault loaded');
   try { preferences = { ...preferences, ...JSON.parse(await readFile(preferencesFile, 'utf8')) }; } catch {}
+  preferences.sessionLabels = normalizeSessionLabels(preferences.sessionLabels);
   startupCheckpoint('network');
   preferences.autoGenerateSessionTitles = preferences.autoGenerateSessionTitles !== false;
   preferences.sessionTitleModel = titleModelIdentity(preferences.sessionTitleModel) ?? null;
@@ -4576,6 +4632,11 @@ else app.whenReady().then(async () => {
     const execute = () => diagnoseCapabilityMutation(method, args[0], async markCapabilityPhase => {
       if (method === 'quitRespond' || method === 'windowControl' || method === 'appBuildInfo'
         || method === 'listFeedbackTurns' || method === 'previewFeedback' || method === 'saveFeedback') return handle(method, args, surface);
+      if (method === 'changeSessionLabel') {
+        // This only writes Desktop metadata; do not implicitly apply provider settings.
+        if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
+        return handle(method, args, surface);
+      }
       if (method === 'navigateSession') {
         // Remote recovery prepares under the workspace lock without selecting a local view.
         await startup;
@@ -4596,8 +4657,9 @@ else app.whenReady().then(async () => {
       }
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
-      const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
+      const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
       const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen',
+        'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
         'pluginReloadStart', 'pluginReloadPreview', 'pluginReloadApply', 'pluginReloadState', 'pluginReloadCancel',
         'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',

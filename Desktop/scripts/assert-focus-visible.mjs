@@ -1,5 +1,17 @@
 import assert from 'node:assert/strict';
 
+export function outlineWidthsAtScale() {
+  // Chromium snaps outline widths to physical pixels at fractional scales.
+  const probe = document.createElement('span');
+  probe.style.outline = '1px solid';
+  document.body.append(probe);
+  const normal = getComputedStyle(probe).outlineWidth;
+  probe.style.outlineWidth = '2px';
+  const forced = getComputedStyle(probe).outlineWidth;
+  probe.remove();
+  return { normal, forced };
+}
+
 // Test the complete outline, including its offset, against every clipping
 // ancestor and the viewport. Border-box-only checks miss rounded focus rings.
 export async function assertFocusVisible(page, field, label, { focus = true, checkTreatment = false } = {}) {

@@ -1,4 +1,4 @@
-# Offline Session Migration
+# Offline Migration
 
 Windows and macOS 0.6.0 Settings > Session migration import local Codex and Claude Code history.
 This adapts Step-Code PR #291 at source commit
@@ -7,19 +7,68 @@ runtime. macOS 0.6.0 includes the same reviewed import service and setup UI.
 Earlier Windows-only verification records below remain historical evidence; see
 [Mac candidate verification](releases/v0.6.0-macos-preparation.zh-CN.md).
 
+## Migration Center
+
+Settings > Migration center starts with the source directory. Choose a source,
+check Sessions, Skills, or both, then scan. Neither group is checked initially.
+Result tabs show one list at a time; selections can be submitted in a shared
+confirmation. Unchecking a type excludes it from both scan and import without
+clearing its review. Reopening the same source keeps the scan and selection.
+
+| Source | Accepted input |
+| --- | --- |
+| Codex | Local home, a sessions subtree, or a selected rollout JSONL file |
+| Claude Code | Local `projects`, a projects subtree, or a selected session JSONL file |
+| Desktop for Step Code | An external, previous profile or a native v3 conversation JSONL |
+| Step Code | `~/.stepcode/agent/sessions` (or an absolute CLI agent/session override), a selected directory, or a native v3 JSONL export |
+| OpenCode | Local `$XDG_DATA_HOME/opencode/opencode.db` (default `~/.local/share/opencode/opencode.db`), a compatible snapshot, or CLI `opencode export` JSON (1.18.4 format) |
+| DSH | `$DSH_HOME/sessions` (default `~/.dsh/sessions`), another directory with root JSONL v0 or v4 (plaintext or zstd), or a Web export ZIP; child sessions and ZIP media are excluded |
+| ZCode | Local `~/.zcode/cli/db/db.sqlite` or a closed CLI snapshot with the session-store migration marker; not a Desktop database or a live WAL |
+
+Windows can read an already accessible WSL share such as
+`\\wsl.localhost\Ubuntu-24.04\…` through the directory or file chooser. WSL is not
+a provider, dependency, or startup action. The UI never maps Linux paths to a
+Windows project implicitly. New adapters always require explicit target mapping.
+ZCode is queried on a private temporary copy. OpenCode uses an immutable,
+read-only connection with file-identity and journal checks before and after
+each read; it does not copy the database or read a live WAL. Discovery lists
+metadata, and preview/import read only the selected conversation. If there
+are pending writes, close the source app or use a standalone snapshot.
+The standalone Windows and WSL Step Code CLI use the same supported JSONL
+format but separate homes by default. DFSC uses its own profile, not either
+CLI's session directory.
+An independent source is required; the active Desktop session directory is not
+an archive. New adapters preserve the supported active transcript, not branch
+trees, workspace state, settings, permission grants or subprocesses. Sources not
+listed here have not been accepted by this migration flow.
+
+Skills discovery uses known local user directories for the selected harness.
+It does not scan entire profiles, project trees, or automatically follow
+redirected folders. Under Source options, opt to choose a Skills directory
+when scanning exported Skills or other locations. Setting a session location
+does not opt into Skills. A regular single-folder import remains in Settings > Skills.
+Review the document and supporting files before applying a batch of up to 50.
+Text files have a read-only preview; binary content is listed by size. Nested
+Skills, redirected files, credential filenames and paths outside the review
+scope are not copied. Changed snapshots are rejected. An existing name is
+skipped or renamed explicitly, never overwritten. The Off setting is persisted
+before the copied skill becomes discoverable. MCP, global instructions and
+subagent definitions are not migrated by this tab.
+
 ## Workflow
 
 - Scanning is explicit, not a startup action. Sources default to `CODEX_HOME`
   or `~/.codex`, and `CLAUDE_CONFIG_DIR/projects` or `~/.claude/projects`.
   Override the source directories when needed. Codex archives and child sessions
   are excluded by default.
-- Results use 20-session pages with a separately scrolling list. Search and
-  source filters cover all scanned candidates and return to the first page.
+- Results use 20-session pages that scroll with the settings pane. Search covers
+  the chosen source's candidates and returns to the first page.
   Reviewed selections survive pagination and filtering; the action bar above
   the list counts off-page selections and can clear them. A new scan clears
-  selections and reviewed snapshots. Pagination does not reduce discovery work.
+  selections and reviewed snapshots for the scanned type only. Pagination does
+  not reduce discovery work.
 - Candidates can be selected directly, by page or across all filtered matches,
-  up to 100 per batch. Clicking a row toggles selection; the separate eye-and-text
+  up to 100 per batch. Clicking a row toggles selection; the separate eye
   Preview button opens details without changing selection.
   Previewing is optional; import prepares missing snapshots
   sequentially before publishing any copies, with progress and cancellation.
@@ -96,14 +145,32 @@ Verification commands:
 
 ```powershell
 corepack pnpm typecheck
-node --import tsx --test tests/session-import.test.ts
+node --import tsx --test tests/session-import.test.ts tests/migration-sources.test.ts
 corepack pnpm build
 node scripts/verify-session-import.mjs
+node scripts/verify-migration-center.mjs
 ```
 
-The native verifier uses synthetic histories, an isolated profile and a local
-fake provider. Real Codex/Claude histories, paid model execution and installer
-upgrade are separate acceptance, never implied by these tests.
+The native verifiers use format fixtures, isolated profiles and a local fake
+provider. To also exercise the file and directory pickers against WSL, set
+`DFSC_MIGRATION_WSL_SHARE` to a writable temporary directory on an already
+running distro, for example `\\wsl.localhost\Ubuntu-24.04\tmp`. The verifier
+creates and removes its own fixture directory there. These tests do not imply
+acceptance of personal histories, paid model execution or installer upgrades.
+
+### Migration Center Acceptance (2026-11-30)
+
+- Windows source Electron exercised the legacy Codex and Claude Code flows,
+  plus all five new sources. The new-source suite ran on local storage and a
+  real Ubuntu 24.04 WSL share, checking explicit mapping, unchanged source bytes
+  and duplicate imports that leave existing copies untouched.
+- The Step Code CLI parser accepted a JSONL from the pinned runtime's exporter.
+  The OpenCode parser accepted a JSON exported by CLI 1.18.4 from a synthetic
+  two-message session in an isolated profile. DSH and ZCode were exercised with
+  format fixtures in Electron, not by running those clients.
+- The Skills suite exercised batch selection, document and attachment preview,
+  same-name rename without replacement, rejection of changed files, and Off
+  state after relaunch. There was no macOS or installer acceptance in this run.
 
 ## Local Verification (2026-10-22)
 

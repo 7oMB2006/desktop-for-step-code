@@ -1,6 +1,7 @@
 import type { GitHubBridge } from './github-contract';
 import type { WorkflowState } from './workflow-state';
 import type { SessionImportBridge } from './session-import';
+import type { SkillMigrationBridge } from './skill-migration';
 import type { BtwBridge } from './btw';
 import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
@@ -46,6 +47,7 @@ export interface Preferences { autoGenerateSessionTitles?: boolean; sessionTitle
 export interface Preferences extends Partial<import('./panel-preferences').PanelPreferences> {}
 export interface NotificationPreferences { approvalNotifications: boolean; completionNotifications: boolean; completionSound: boolean }
 export interface Preferences extends Partial<NotificationPreferences> {}
+export interface Preferences { sessionLabels?: import('./session-labels').SessionLabelState }
 export interface Content { type: string; text?: string; thinking?: string; id?: string; name?: string; arguments?: unknown; data?: string; mimeType?: string }
 export type ComposerAttachment = { kind: 'image'; name: string; content: Content } | { kind: 'file'; id: string; name: string; size: number };
 export interface PendingMessage { id: string; message: string; attachmentCount: number; version: number; sending?: boolean; steered?: boolean }
@@ -156,7 +158,7 @@ export interface PluginWindowSnapshot {
     material?: import('./theme-material').ThemeMaterial;
   };
 }
-export interface DesktopBridge extends SessionImportBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge, GitHubBridge {
+export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge, GitHubBridge {
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginWindowState(): Promise<PluginWindowSnapshot>;
   pluginWindowConfigure(): Promise<void>;
@@ -281,6 +283,7 @@ export interface DesktopBridge extends SessionImportBridge, BtwBridge, Backgroun
   cancelSessionSearch(id: string): Promise<void>;
   switchSession(id: string): Promise<Snapshot>;
   renameSession(id: string, name: string): Promise<void>;
+  changeSessionLabel(id: string, action: import('./session-labels').SessionLabelAction): Promise<string>;
   navigateSession(id: string, selectionRevision?: number): Promise<Snapshot | null>;
   sessionReading(id: string): Promise<SessionReading | null>;
   sessionReading(id: string, selectionRevision: number): Promise<SessionReadingResult>;

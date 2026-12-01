@@ -4,7 +4,7 @@
     "commits": []
   },
   "patches": {
-    "step-code-desktop.patch": "0cef676e6fdd3ca40dcb62b766c0768dfe046e91",
+    "step-code-desktop.patch": "43ba655de70a5f7aeaf63acec5a420868270de77",
     "step-code-desktop-subagent-session-privacy.patch": "af8845c60d3f04fd5fd194b022d2205e5593d11c",
     "step-code-desktop-gemini-api.patch": "a10fcb0e8ea12de1cdc350b0866748de7225f398",
     "step-code-desktop-web-search.patch": "1394659364742280c5d55f9458cbab25c7955c2d",
@@ -136,8 +136,8 @@
     "packages/coding-agent/src/core/model-config.ts": "0c26f05362ed47c2cb7f6bbb4fff3303cab99942",
     "packages/coding-agent/src/core/process-registry.ts": "93ece4ac531a60ba0f6b9f9595f22e8af261d5d4",
     "packages/coding-agent/src/core/session-import/parsers.ts": "806835c29d1fe9583170019bf0d4d432bec83235",
-    "packages/coding-agent/src/core/session-import/service.ts": "9ce143eb8dae8ced14f717d55d0ff68cec647ad0",
-    "packages/coding-agent/src/core/session-import/types.ts": "7b8c7f68a9c3e02fcc2aa73aac4e847486c79ffa",
+    "packages/coding-agent/src/core/session-import/service.ts": "f8f3ff6c5a263e19af894f5680cf44b913f47f7f",
+    "packages/coding-agent/src/core/session-import/types.ts": "e13e8bbccd45e34e7f350ef2f7ba1cd2c9e9ac3e",
     "packages/coding-agent/src/core/session-manager.ts": "239ecacd177ebfa6f35c4354815baac47469f6cc",
     "packages/coding-agent/src/core/tools/bash.ts": "7d4216d85563ed9ed543314dbd52b568439d1256",
     "packages/coding-agent/src/core/usage-totals.ts": "4385d8ad5913e7935ee01ec0034660d8a2696cd9",

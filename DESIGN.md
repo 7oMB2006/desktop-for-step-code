@@ -500,6 +500,11 @@ the user explicitly opens a result. Escape dismisses search and restores trigger
 focus, except during IME composition. The composite field retains the shared
 four-sided focus outline outside its animated inner clip.
 
+The original sidebar search disclosure also contains an AppMenu label selector.
+The selected label and metadata terms must both match; either may be used alone.
+Closing search clears both. No label-based groups appear in the default tree.
+The separate chat-history search keeps its existing search scope.
+
 The sidebar's secondary chat-history search opens a dedicated main view using
 the upstream local index. Its entry unfolds below the anchored search field,
 displacing the conversation list by exactly its disclosure height; closing
@@ -651,6 +656,27 @@ Settings use one centered, fixed-size secondary window: 1060 by 740 pixels, boun
 
 Adding a provider opens an in-place picker beside the saved providers. Brand tiles use local marks and collapse to one column as the available content width narrows. A brand with multiple connections stays in place and unfolds full-width connection rows beneath its tile row. Show the credential source and distinguish pay-as-you-go access from subscriptions. Height, opacity and the shared chevron use the same 240ms cubic transition, with an instant reduced-motion fallback. Choosing a preset opens an unsaved draft in the existing provider form, with an empty key and unchanged model selection. Creating a custom provider remains available in the picker. Returning restores the relevant brand or the Add provider button; unsaved edits still require explicit discard.
 
+Migration Center keeps the Settings rail and opens with the source picker.
+Sources reuse the provider tiles and single-column breakpoint. A source opens
+its scan and review in the same pane under a breadcrumb; returning restores
+focus to its tile. Reopening that source restores its review and selection.
+Sessions and Skills are independently opted in, with neither preselected.
+Scan reads only the checked types. Their location overrides stay separate in
+an inline disclosure. When both have results, text tabs switch between lists
+without losing reviews. The settings pane scrolls the candidates; the result
+tabs and primary import action stay together and dock flush beneath the settings
+header, with an opaque background and no list content visible above them.
+Missing defaults and pending database writes have distinct recovery guidance.
+Previous Desktop archives still require explicit file or directory selection. Source
+paths and destination projects are distinct. Foreign paths never prefill target
+projects. The batch journal remains accessible from the source directory.
+One confirmation shows selected session destinations and reviewed Skills
+together. Review `SKILL.md` and supporting files as source text. Resolve
+conflicts by renaming or skipping and report outcomes independently. Published
+Skills start Off. Day-to-day single-folder import remains in Skills settings.
+While a selected Skill still needs review, the next-review action reuses the
+approval background sweep, with stable text and a static reduced-motion highlight.
+
 Web search is a separate Settings category. The configured service rail stays in place while the settings pane switches between priority, the two-column preset picker, and a connection draft. Reuse provider marks, switches, chevrons and cubic transitions. Saving a connection does not enable it unless selected. Step Plan is first by default; an explicit order is retained. The fallback switch discloses that a query can reach the next enabled service. The transcript's existing tool details show the actual attempt path, not the configured order.
 The priority list follows the shared [Drag And Drop](#drag-and-drop) pattern.
 
@@ -760,6 +786,20 @@ The delayed sidebar loading ring stays fixed at 12px and cannot inherit title-sp
 The home screen and all user-facing new-session controls open a proposed session, not a runtime or sidebar entry. Global New resumes the latest nonempty unsent proposal with its original project; without one, it inherits the viewed session's registered project or independent status. Project-level New selects that project. The central searchable project picker offers remembered projects, a native directory chooser for a new project and an independent-session option. Choosing a directory remembers the project without creating a conversation; canceling the chooser leaves the proposal unchanged. Leaving the proposal for existing history keeps its text, quotes and attachments in the desktop process without creating history or an independent folder. Proposal drafts survive navigation and renderer reload, not app exit. The first nonempty send creates the worker and then submits the captured message once; failed delivery restores the input. Independent folders under Electron userData `workspaces/independent/` are allocated only at that point and are not project entries. Model and permission selection before sending live in the proposal, using safe model metadata from the Desktop-owned management process. The headline types from left to right with a solid block cursor; its full-width placeholder prevents layout movement, and reduced motion displays the entire text immediately. Restoring history preserves its category. The File menu opens the active session folder; the composer does not duplicate this action.
 
 Session navigation remains available during execution. Viewing a different session does not stop or replace a running worker. Seven-pixel sidebar status dots sit in the empty gutter beneath each group icon, outside the session selection background. Titles use the original nine-pixel padding, without a second empty status slot inside the row. Running uses the transcript's rose pulse; blue means a successful background reply is unread, not merely that history completed. Opening the session clears its unread dot, and completion in the currently viewed session is already read. Unread flags belong to session IDs and survive worker recycling within the app lifetime; they are not inferred from restored history or persisted across app relaunch. Interruption/failure or approval waiting uses static yellow with distinct accessible labels. The dots have no hover tooltip. Reduced-motion disables the pulse. Successful foreground or background task completion plays the supplied camera-dial WAV once; manual stop, failure, crash and history restoration are silent. Resident-session navigation returns the main process's live worker cache immediately and refreshes full history, models, statistics and the catalog after the initial paint. Cold sessions still need worker startup. The composer, stop action, permissions and model controls belong to the viewed session; drafts, quotes, attachments and reading position survive navigation and idle-worker recycling. Background approval never opens over another conversation. A foreground approval can be deferred with Review later and reopened from an inline notice without cancelling it. Shared account/MCP changes remain guarded across all running sessions, and quitting confirms stopping every background task. Same-directory concurrent sends proceed directly without a generic confirmation.
+
+Tagged sessions show one label icon in the existing activity gutter, without
+changing title position or row width. The manual Red, Yellow and Green statuses
+are mutually exclusive and take precedence over the first ordinary label in
+that slot. The runtime dot moves to the icon's top-right corner and retains its
+existing color, pulse and accessible meaning. Untagged rows keep the original dot.
+The row's accessible description includes all assigned labels.
+
+The session context menu places five recently applied labels above the existing
+commands. The final chevron opens all labels to its right, with a viewport-safe
+fallback. The same panel hosts custom label creation with four pages of icons.
+Opening the panel, changing its view, and applying or removing a label use
+cubic motion with a reduced-motion path. Labels are local Desktop preferences
+keyed by session ID; renaming, moving and archiving do not remove them.
 
 Session workers append shared-workspace collaboration guidance through the runtime's existing system-prompt option. This preserves product and project instructions and does not alter visible user prompts. Agents are instructed to inspect Git state, re-read before narrow edits, preserve others' changes, stage only their task's paths or hunks, and ask about specific ambiguous overlaps rather than treating concurrent activity as a blocker. This is behavioral guidance, not file locking, an ownership registry, worktree isolation or automatic shared access to other conversations. Existing tool permission approvals remain unchanged.
 

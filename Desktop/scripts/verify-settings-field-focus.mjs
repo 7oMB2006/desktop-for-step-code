@@ -3,7 +3,7 @@ import { cp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
-import { assertFocusVisible } from './assert-focus-visible.mjs';
+import { assertFocusVisible, outlineWidthsAtScale } from './assert-focus-visible.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
 
@@ -46,11 +46,12 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
     const measure = field => field.evaluate(element => {
       const style = getComputedStyle(element), probe = document.createElement('span');
       const box = element.getBoundingClientRect();
-      probe.style.color = 'var(--form-focus-color)';
+      const stellarInstructions = element.matches(':root[data-theme-material=stellar] .instructions-editor textarea');
+      probe.style.color = stellarInstructions ? 'var(--primary)' : 'var(--form-focus-color)';
       element.parentElement.append(probe);
       const expectedColor = getComputedStyle(probe).color;
       probe.remove();
-      return { width: style.outlineWidth, offset: style.outlineOffset, color: style.outlineColor,
+      return { width: style.outlineWidth, stellarInstructions, offset: style.outlineOffset, color: style.outlineColor,
         expectedColor, border: style.borderColor, shadow: style.boxShadow, widthPx: box.width, heightPx: box.height,
         property: style.transitionProperty, duration: style.transitionDuration, curve: style.transitionTimingFunction };
     });
@@ -58,6 +59,7 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
       await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 840), width);
       await page.waitForFunction(width => innerWidth === width, width);
       const key = `${theme.replace(':', '-')}-${width}`;
+      const outline = await page.evaluate(outlineWidthsAtScale);
       const check = async (field, name, pointer = true) => {
         await field.scrollIntoViewIfNeeded();
         const before = await measure(field);
@@ -65,7 +67,8 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
         else { await page.keyboard.press('Tab'); await field.focus(); }
         await assertFocusVisible(page, field, `${key}/${name}`, { focus: false });
         const after = await measure(field);
-        assert.equal(after.width, '1px', `${key}/${name}: shared ring width`);
+        assert.equal(after.width, after.stellarInstructions ? outline.forced : outline.normal,
+          `${key}/${name}: expected ring width at native scale`);
         assert.equal(after.offset, '2px', `${key}/${name}: shared ring offset`);
         assert.equal(after.color, after.expectedColor, `${key}/${name}: softened theme color`);
         for (const property of ['border', 'shadow', 'widthPx', 'heightPx'])
@@ -93,10 +96,11 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
       await tab('外观').click();
       await check(dialog.getByRole('spinbutton', { name: '代码字号', exact: true }), 'code-size');
       await check(dialog.getByRole('combobox', { name: '代码字体', exact: true }), 'font-select', false);
-      await tab('会话迁移').click();
-      const sources = dialog.getByRole('button', { name: '来源目录', exact: true });
-      if (await sources.getAttribute('aria-expanded') !== 'true') await sources.click();
-      const codex = dialog.getByLabel('Codex', { exact: true });
+      await tab('迁移中心').click();
+      await dialog.locator('button[data-import-source="codex"]').click();
+      await dialog.getByRole('checkbox', { name: '会话', exact: true }).check();
+      await dialog.getByRole('button', { name: '来源选项', exact: true }).click();
+      const codex = dialog.getByRole('textbox', { name: '会话来源位置', exact: true });
       await check(codex, 'migration-source');
 
       await page.emulateMedia({ reducedMotion: 'no-preference' });
@@ -108,7 +112,8 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
       assert.equal((await measure(codex)).duration, '0.18s', `${key}: fade out`);
       await page.emulateMedia({ reducedMotion: 'reduce', forcedColors: 'active' });
       await codex.focus();
-      assert.equal((await measure(codex)).width, '2px', `${key}: forced colors remain visible`);
+      const forced = await measure(codex);
+      assert.equal(forced.width, outline.forced, `${key}: forced colors retain a 2px ring`);
       await page.emulateMedia({ reducedMotion: 'reduce', forcedColors: 'none' });
     }
   } finally {

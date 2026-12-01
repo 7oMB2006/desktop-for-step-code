@@ -215,6 +215,7 @@ async function modules(fs) {
     'node:fs/promises': { ...fs.api,
       link() { assert.fail('Unexpected hard link in plugin snapshot fixture'); },
       rmdir() { assert.fail('Unexpected rmdir in plugin snapshot fixture'); },
+      unlink() { assert.fail('Unexpected unlink in plugin snapshot fixture'); },
     },
     'node:path': path, 'node:url': url, 'node:util': { isDeepStrictEqual },
     'node:child_process': { execFile() { throw new Error('No Git subprocess in this virtual fixture'); } },

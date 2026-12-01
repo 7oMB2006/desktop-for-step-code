@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -17,7 +17,8 @@ const owner = 'main-window:first-generation', prefix = '/repos/octo/test', check
 const issue = { kind: 'issue-create', title: 'One issue', body: 'Use guarded operations' } as const;
 
 async function fixture(t: TestContext) {
-  const root = await mkdtemp(join(tmpdir(), 'dfsc-github-workspace-'));
+  // Match the native bootstrap's canonical userData path, including macOS /var aliases.
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-github-workspace-')), { encoding: 'utf8' });
   t.after(() => rm(root, { recursive: true, force: true }));
   const key = randomBytes(32), runtime = join(root, 'runtime');
   await mkdir(runtime);

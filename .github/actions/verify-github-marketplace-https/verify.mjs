@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GITHUB_MARKETPLACE_SHA = 'b128bd115b57f79aa5878e8b4fbcfb17414422c6';
+export const GITHUB_MARKETPLACE_SHA = '69da98c729425a36ec37a9ceeac61f7ffc507c78';
 export const GITHUB_MARKETPLACE_ORIGIN = 'https://github.com/7oMB2006/dfsc-community-plugins.git';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const launchEnvironmentKeys = /^(?:path|pathext|systemroot|windir|comspec|tmp|tmpdir|temp|lang|lc_all)$/iu;

@@ -46,11 +46,12 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
     const measure = field => field.evaluate(element => {
       const style = getComputedStyle(element), probe = document.createElement('span');
       const box = element.getBoundingClientRect();
-      probe.style.color = 'var(--form-focus-color)';
+      const stellarInstructions = element.matches(':root[data-theme-material=stellar] .instructions-editor textarea');
+      probe.style.color = stellarInstructions ? 'var(--primary)' : 'var(--form-focus-color)';
       element.parentElement.append(probe);
       const expectedColor = getComputedStyle(probe).color;
       probe.remove();
-      return { width: style.outlineWidth, offset: style.outlineOffset, color: style.outlineColor,
+      return { width: style.outlineWidth, stellarInstructions, offset: style.outlineOffset, color: style.outlineColor,
         expectedColor, border: style.borderColor, shadow: style.boxShadow, widthPx: box.width, heightPx: box.height,
         property: style.transitionProperty, duration: style.transitionDuration, curve: style.transitionTimingFunction };
     });
@@ -66,7 +67,8 @@ for (const [theme, widths] of [['light', [1440]], ['dark', [640]], ['plugin:stel
         else { await page.keyboard.press('Tab'); await field.focus(); }
         await assertFocusVisible(page, field, `${key}/${name}`, { focus: false });
         const after = await measure(field);
-        assert.equal(after.width, outline.normal, `${key}/${name}: shared 1px ring width at native scale`);
+        assert.equal(after.width, after.stellarInstructions ? outline.forced : outline.normal,
+          `${key}/${name}: expected ring width at native scale`);
         assert.equal(after.offset, '2px', `${key}/${name}: shared ring offset`);
         assert.equal(after.color, after.expectedColor, `${key}/${name}: softened theme color`);
         for (const property of ['border', 'shadow', 'widthPx', 'heightPx'])

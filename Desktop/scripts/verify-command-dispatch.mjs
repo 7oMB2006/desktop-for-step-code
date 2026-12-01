@@ -111,6 +111,8 @@ try {
   }), true, 'Workflow drawer fits the real conversation surface');
   await mkdir('test-results/workflow-catalog', { recursive: true });
   await page.screenshot({ path: 'test-results/workflow-catalog/electron.png' });
+  assert.equal(await input.evaluate(element => element === document.activeElement), true,
+    'The composer retains focus after clicking Send');
   await page.keyboard.press('Escape');
   await page.getByRole('region', { name: '工作流', exact: true }).waitFor({ state: 'hidden' });
   await send('/clm');

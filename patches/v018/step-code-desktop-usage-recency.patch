@@ -1,0 +1,128 @@
+diff --git a/packages/coding-agent/src/step/usage/activity-engine.ts b/packages/coding-agent/src/step/usage/activity-engine.ts
+index bb14c5a..7da4600 100644
+--- a/packages/coding-agent/src/step/usage/activity-engine.ts
++++ b/packages/coding-agent/src/step/usage/activity-engine.ts
+@@ -33,6 +33,7 @@ export interface ActivityScanOptions {
+ const MAX_ENTRIES = 25000,
+ 	MAX_FILES = 10000,
+ 	MAX_LINE = 16 * 1024 * 1024;
++const RECORD_LIMIT = "Record inventory budget exceeded";
+ 
+ async function inventory(
+ 	roots: string[],
+@@ -186,7 +187,11 @@ async function readLines(
+ 	}
+ }
+ 
+-async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Promise<Map<string, FileIndex>> {
++async function readCache(
++	options: ActivityScanOptions,
++	signal?: AbortSignal,
++	includeEntries = true,
++): Promise<Map<string, FileIndex>> {
+ 	const files = new Map<string, FileIndex>(),
+ 		limited = new Set<string>(),
+ 		chunks = new Map<string, number>();
+@@ -234,8 +239,9 @@ async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Pr
+ 				)
+ 					throw new Error("cache chunk");
+ 				chunks.set(d.path, d.chunk + 1);
+-				if (old) old.entries.push(...(d.entries as Row[]));
+-				else {
++				if (old) {
++					if (includeEntries) old.entries.push(...(d.entries as Row[]));
++				} else {
+ 					if (
+ 						d.chunk !== 0 ||
+ 						typeof d.digest !== "string" ||
+@@ -252,7 +258,7 @@ async function readCache(options: ActivityScanOptions, signal?: AbortSignal): Pr
+ 						parsedBytes: d.parsedBytes,
+ 						digest: d.digest,
+ 						header: d.header as Row,
+-						entries: d.entries as Row[],
++						entries: includeEntries ? (d.entries as Row[]) : [],
+ 						limited: d.limited,
+ 					});
+ 				}
+@@ -306,7 +312,7 @@ async function commitCache(
+ 			retries: { retries: 4, factor: 1, minTimeout: 50, maxTimeout: 50 },
+ 		});
+ 		signal?.throwIfAborted();
+-		const latest = await readCache(options, signal),
++		const latest = await readCache(options, signal, false),
+ 			current = await inventory(options.roots, signal);
+ 		for (const [path, live] of current) {
+ 			const candidate = files.get(path),
+@@ -316,7 +322,10 @@ async function commitCache(
+ 				!sameSource(candidate, live) ||
+ 				live.size < candidate.size ||
+ 				(live.size === candidate.size && live.mtime !== candidate.mtime) ||
+-				(previous && sameSource(previous, candidate) && previous.parsedBytes > candidate.parsedBytes)
++				(previous &&
++					sameSource(previous, candidate) &&
++					(previous.size > candidate.size ||
++						(previous.parsedBytes > candidate.parsedBytes && !candidate.limited.includes(RECORD_LIMIT))))
+ 			)
+ 				return false;
+ 			if (candidate.digest && (await prefixDigest(live, candidate.parsedBytes)) !== candidate.digest) return false;
+@@ -611,13 +620,33 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 		let entries = 0,
+ 			changed = files.size !== cached.size;
+ 		if (files.limited) limited.add("File inventory budget exceeded");
+-		for (const file of files.values()) {
++		// Directory order can exhaust the budget on old sessions before reaching active ones.
++		const recentFirst = [...files.values()].sort((a, b) => {
++			const left = BigInt(a.mtime),
++				right = BigInt(b.mtime);
++			return left === right ? a.path.localeCompare(b.path) : left > right ? -1 : 1;
++		});
++		for (const file of recentFirst) {
+ 			signal?.throwIfAborted();
+-			const old = cached.get(file.path);
++			let old = cached.get(file.path);
++			cached.delete(file.path);
++			const remaining = MAX_ENTRIES - entries;
++			if (remaining === 0) {
++				file.limited.push(RECORD_LIMIT);
++				limited.add(RECORD_LIMIT);
++				if (old?.digest || !old?.limited.includes(RECORD_LIMIT) || old.size !== file.size || old.mtime !== file.mtime)
++					changed = true;
++				continue;
++			}
++			// A budget-truncated cache has dropped records, not just an unread tail.
++			const sameBudgetSnapshot =
++				old?.entries.length === remaining && old.size === file.size && old.mtime === file.mtime;
+ 			let reusable =
+ 				old &&
+ 				!!old.digest &&
+ 				sameSource(old, file) &&
++				old.entries.length <= remaining &&
++				(!old.limited.includes(RECORD_LIMIT) || sameBudgetSnapshot) &&
+ 				file.size >= old.size &&
+ 				(file.size > old.size || file.mtime === old.mtime);
+ 			if (reusable && old && file.size > old.size) {
+@@ -634,14 +663,9 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 				file.parsedBytes = old.parsedBytes;
+ 				file.digest = old.digest;
+ 				file.limited = old.limited.filter((reason) => reason !== "Incomplete trailing records");
+-			}
++			} else old = undefined;
+ 			const fileLimited = new Set(file.limited);
+ 			entries += file.entries.length;
+-			if (entries >= MAX_ENTRIES) {
+-				file.limited.push("Record inventory budget exceeded");
+-				for (const reason of file.limited) limited.add(reason);
+-				continue;
+-			}
+ 			if (reusable && old && old.size === file.size && old.mtime === file.mtime && old.parsedBytes === old.size) {
+ 				for (const reason of file.limited) limited.add(reason);
+ 				continue;
+@@ -668,7 +692,7 @@ export async function scanActivity(options: ActivityScanOptions, signal?: AbortS
+ 							if (entries < MAX_ENTRIES) {
+ 								file.entries.push(row);
+ 								entries++;
+-							} else fileLimited.add("Record inventory budget exceeded");
++							} else fileLimited.add(RECORD_LIMIT);
+ 						}
+ 					},
+ 					fileLimited,

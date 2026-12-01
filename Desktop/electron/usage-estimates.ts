@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Message, RuntimeEvent } from '../src/contracts';
 import type { UsageOverview } from '../src/usage-overview';
@@ -187,9 +187,7 @@ export class UsageEstimates {
     }
     return { ...result, days: [...days.values()], estimates: { recorded, unknown, limited } };
   }
-  async remove(id: string) {
-    await this.flush();
+  evict(id: string) {
     this.sessions.delete(id);
-    await rm(join(this.root, this.filename(id)), { force: true });
   }
 }

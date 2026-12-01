@@ -245,7 +245,8 @@ function deleteSessionFixture() {
   let entered!: () => void, confirm!: () => void;
   const dialogEntered = new Promise<void>(resolve => { entered = resolve; });
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
-  const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[] };
+  const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[],
+    usagePrepared: false, usageEvicted: [] as string[] };
   const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', javascript(`
     let settingsMutation = false, transition = false;
     const deletingArchived = false, preferences = { language: 'en', sessionLabels }, miniView = {}, window = {};
@@ -260,15 +261,25 @@ function deleteSessionFixture() {
     const cronWakeLaunches = new Set();
     const ${cronGuard.getText(file)};
     const dialog = { async showMessageBox() { state.dialogs++; entered(); await confirmation; return { response: 1 }; } };
-    const shell = { async trashItem() { if (!transition) throw new Error('missing transition lock'); state.trashed++; } };
+    let usageError = false;
+    const prepareUsageHistory = async () => {
+      if (usageError) throw new Error('Usage migration failed');
+      state.usagePrepared = true;
+    };
+    const shell = { async trashItem() {
+      if (!transition) throw new Error('missing transition lock');
+      if (!state.usagePrepared) throw new Error('usage history must be prepared before deletion');
+      state.trashed++;
+    } };
     const composerKey = owner => 'session:' + owner.sessionId;
     const browser = { discard(owner) {
       if (!state.trashed) throw new Error('browser owner discarded before session deletion');
       state.discardedBrowserOwners.push(owner);
     } };
-    const workflowBindings = { async remove() {} }, usageEstimates = { async remove() {} };
+    const workflowBindings = { async remove() {} }, usageEstimates = { evict(id) { state.usageEvicted.push(id); } };
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
       reserveCronOwner: () => cronWakeLaunches.add('saved'),
+      failUsage: () => { usageError = true; },
       savedLabels: () => savedLabels,
       invoke: async () => { const args = ['saved']; ${clause.statements.map(node => node.getText(file)).join('\n')} } };
   `));
@@ -300,15 +311,30 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.equal(await pending, true);
   assert.equal(ready.state.removes, 1);
   assert.equal(ready.state.trashed, 1);
+  assert.deepEqual(ready.state.usageEvicted, ['saved']);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
   assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
+});
+
+test('actual deletion preserves the conversation when usage history cannot be prepared', async () => {
+  const f = deleteSessionFixture();
+  f.failUsage();
+  const pending = f.invoke();
+  await f.dialogEntered;
+  f.confirm();
+  await assert.rejects(pending, /Usage migration failed/);
+  assert.equal(f.state.removes, 0);
+  assert.equal(f.state.trashed, 0);
+  assert.deepEqual(f.state.usageEvicted, []);
+  assert.equal(f.savedLabels(), undefined);
 });
 
 test('actual deletion checks a Cron wake reservation before and after asking for confirmation', async () => {
   const initial = deleteSessionFixture();
   initial.reserveCronOwner();
   await assert.rejects(initial.invoke(), /preparing a scheduled task/);
-  assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] });
+  assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [],
+    usagePrepared: false, usageEvicted: [] });
 
   const during = deleteSessionFixture();
   const pending = during.invoke();
@@ -316,7 +342,8 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   during.reserveCronOwner();
   during.confirm();
   await assert.rejects(pending, /preparing a scheduled task/);
-  assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [] });
+  assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [],
+    usagePrepared: false, usageEvicted: [] });
 });
 
 test('actual snapshot does not query a transport while an update owns its mutation', async () => {

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanDesktopUsage } from './usage-overview.mjs';
+import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.mjs';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { reconcileStepPageServers, prepareStepPageServers } from './steppage-config.mjs';
@@ -26,6 +27,16 @@ const sessionSearch = createDesktopSessionSearch(upstream, { storageRoot: proces
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 let login;
 let stepModelCache;
+let usageMigration;
+const usageRoot = process.env.STEPCODE_DESKTOP_USAGE_ROOT;
+const prepareUsage = () => {
+  if (!usageRoot || !sessions) return;
+  usageMigration ??= migrateUsage(usageRoot, sessions).catch(error => {
+    usageMigration = undefined;
+    throw error;
+  });
+  return usageMigration;
+};
 const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name, item]) => [name, {
   command: item.command, args: item.args, cwd: item.cwd, url: item.url, enabled: item.enabled !== false,
   configuredSecrets: [...Object.keys(item.env ?? {}), ...Object.keys(item.http_headers ?? {})],
@@ -53,8 +64,17 @@ async function dispatch(message) {
       }));
       return null;
     }
+    case 'prepare_usage': {
+      await prepareUsage();
+      return null;
+    }
     case 'usage_overview': {
       if (!sessions || !agentDir) throw new Error('Desktop usage requires an isolated profile');
+      if (usageRoot) {
+        await prepareUsage();
+        const recovered = await recoverUsage(usageRoot);
+        return readUsage(usageRoot, new Date(), recovered);
+      }
       return scanDesktopUsage(upstream, sessions, join(agentDir, 'desktop-usage-cache'));
     }
     case 'cron_saved': {

@@ -7,6 +7,9 @@
 .model-picker-search input::-webkit-search-cancel-button { display: none; }
 .model-picker-search .icon-button { width: 22px; height: 22px; min-height: 22px; padding: 3px; flex-shrink: 0; }
 .model-picker-list { padding: 4px; scroll-padding-block: 33px 4px; overscroll-behavior: contain; }
+.model-picker-availability { display: grid; justify-items: start; gap: 4px; padding: 4px 7px 8px; margin-bottom: 4px; border-bottom: 1px solid var(--border); color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
+.model-picker-availability > button { width: auto; min-height: 28px; justify-content: flex-start; gap: 5px; }
+.model-picker-availability > [role=alert] { color: var(--danger); }
 .model-picker-section { padding: 5px 7px 3px; font-size: 11px; font-weight: 500; color: var(--muted); }
 .model-picker-provider-heading {
   position: sticky; top: 0; z-index: 1; background: var(--model-list-surface);

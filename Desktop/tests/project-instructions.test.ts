@@ -165,6 +165,7 @@ async function submissionFixture(cwd: string) {
     assertExecutionReady: SessionRuntimes.prototype.assertExecutionReady,
     submitPrompt: SessionRuntimes.prototype.submitPrompt,
   };
+  Object.setPrototypeOf(runtimes, SessionRuntimes.prototype);
   const controls = new LaunchControls(runtimes as unknown as SessionRuntimes);
   const pendingMessages = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)));
   const handle = runInNewContext(javascript + '\nhandle', {
@@ -184,6 +185,16 @@ async function submissionFixture(cwd: string) {
     edit: (id: string, message: string) => handle('command', ['queue_edit', { id, version: 0, message }, worker.id]),
     send: (message: string) => handle('command', ['prompt', { message }, worker.id]) };
 }
+
+test('actual IPC does not dispatch or queue a prompt while the saved model is unavailable', () => fixture(async cwd => {
+  const f = await submissionFixture(cwd);
+  f.worker.modelUnavailable = { model: { provider: 'fixture', id: 'removed', name: 'Removed model' }, reason: 'not-listed' };
+  f.worker.busy = true;
+  await assert.rejects(f.send('ordinary task'), /select an available model first/);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.worker.queued, undefined);
+  assert.equal(f.worker.submissions, 0);
+}));
 
 for (const reason of ['wait for tools', 'submission was not accepted']) {
   test(`actual IPC restores one-shot launch choices after definite startup rejection: ${reason}`, () => fixture(async cwd => {

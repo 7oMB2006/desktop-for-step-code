@@ -37,6 +37,7 @@ try {
   await writeFile(join(sessions, 'session.jsonl'), `${rows.map(row => JSON.stringify(row)).join('\n')}\n`);
   const probe = `
     import assert from 'node:assert/strict';
+    import { mkdir, unlink, utimes, writeFile } from 'node:fs/promises';
     import { pathToFileURL } from 'node:url';
     import { join } from 'node:path';
     const root = process.cwd();
@@ -51,6 +52,47 @@ try {
     const pending = scan(controller.signal);
     controller.abort();
     await assert.rejects(pending, /cancelled/);
+    if (${baseline.patchIds?.includes('desktop-usage-recency') ?? false}) {
+      const { scanDesktopUsage } = await import(${JSON.stringify(new URL('../electron/usage-overview.mjs', import.meta.url).href)});
+      const sessions = join(root, 'saturated-sessions');
+      const cacheDir = join(root, 'saturated-cache');
+      await mkdir(sessions);
+      const older = new Date(Date.now() - 2 * 86400000);
+      const recent = new Date();
+      const writeSession = async (name, time, count, model, input) => {
+        const path = join(sessions, name + '.jsonl');
+        const timestamp = time.toISOString();
+        const rows = [{ type: 'session', id: name, cwd: root, timestamp }];
+        for (let i = 0; i < count; i++) {
+          rows.push({ type: 'message', id: 'usage-' + i, timestamp, message: {
+            role: 'assistant', provider: 'step', model, usage: { input, output: 0, cacheRead: 0, cacheWrite: 0 },
+          } });
+        }
+        await writeFile(path, rows.map(row => JSON.stringify(row)).join('\\n') + '\\n');
+        await utimes(path, time, time);
+        return path;
+      };
+      await writeSession('00-archive', older, 25000, 'step-3.5-flash', 1);
+      const scanBudget = stage => scanDesktopUsage({ scanUsageOverview }, sessions, cacheDir)
+        .catch(error => { throw new Error('Record budget scan failed: ' + stage, { cause: error }); });
+      const before = await scanBudget('full archive');
+      assert.equal(before.days.at(-3).official, 25000);
+      const added = await writeSession('99-recent', recent, 2, 'step-5', 123);
+      for (let i = 0; i < 2; i++) {
+        const overview = await scanBudget(i === 0 ? 'new session' : 'warm cache');
+        const today = overview.days.at(-1);
+        assert.equal(today.official, 246);
+        assert.equal(today.samples.find(sample => sample.model === 'step-5')?.total, 246);
+        assert.equal(overview.days.at(-3).official, 24998);
+        assert.ok(overview.limited.includes('Record inventory budget exceeded'));
+        assert.ok(!overview.limited.includes('detail-unavailable'));
+      }
+      await unlink(added);
+      const recovered = await scanBudget('archive recovery');
+      assert.equal(recovered.days.at(-3).official, 25000);
+      assert.equal(recovered.days.at(-1).official, 0);
+      assert.ok(!recovered.limited.includes('Record inventory budget exceeded'));
+    }
     const index = await openSessionIndex({ agentDir: join(root, 'index-profile'),
       roots: [{ path: join(root, 'sessions'), kind: 'default' }], backfill: false });
     try {
@@ -60,12 +102,12 @@ try {
       for await (const batch of index.search({ text: 'isolated index marker', limit: 10 })) hits.push(...batch.hits);
       assert.ok(hits.some(hit => hit.sessionId === 'isolated-usage'));
     } finally { await index.close(); }
-    console.log('Standalone workers passed: usage totals/cache/cancellation and SQLite session index search.');
+    console.log('Standalone workers passed: usage totals/cache/cancellation, recent usage under budget pressure, and SQLite session index search.');
   `;
   const probePath = join(root, 'probe.mjs');
   await writeFile(probePath, probe);
   const result = spawnSync(join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'), [probePath], {
-    cwd: root, encoding: 'utf8', timeout: 30000, windowsHide: true,
+    cwd: root, encoding: 'utf8', timeout: 60000, windowsHide: true,
   });
   assert.equal(result.error, undefined);
   assert.equal(result.status, 0, result.stderr || result.stdout);

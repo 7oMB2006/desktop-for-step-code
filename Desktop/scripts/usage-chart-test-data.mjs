@@ -4,7 +4,7 @@ import { join } from 'node:path';
 export async function seedUsageCharts(profile) {
   const sessions = join(profile, 'step-runtime', 'sessions');
   await mkdir(sessions, { recursive: true });
-  const now = new Date(); now.setHours(18, 0, 0, 0);
+  const now = new Date();
   const timestamp = now.toISOString();
   const entries = [
     { type: 'session', version: 3, id: 'chart-fixture', cwd: profile, timestamp },
@@ -17,4 +17,5 @@ export async function seedUsageCharts(profile) {
     })),
   ];
   await writeFile(join(sessions, 'chart-fixture.jsonl'), entries.map(row => JSON.stringify(row)).join('\n') + '\n');
+  return now.getHours();
 }

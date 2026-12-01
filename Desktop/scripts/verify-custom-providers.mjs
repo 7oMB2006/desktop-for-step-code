@@ -421,6 +421,15 @@ try {
   }, state.runtimeId);
   assert.equal(invalidLevel, true, 'undeclared thinking level is rejected');
   assert.equal((await snapshot()).state.thinkingLevel, 'ultra', 'draft keeps Ultra before its first message');
+  await page.locator('.conversation').evaluate(transcript => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 16;
+    const pixels = Uint8Array.from(atob(canvas.toDataURL('image/png').split(',')[1]), char => char.charCodeAt(0));
+    const transfer = new DataTransfer();
+    for (let i = 1; i <= 10; i++) transfer.items.add(new File([pixels], `batch-${i}.png`, { type: 'image/png' }));
+    transcript.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+  });
+  await page.waitForFunction(() => document.querySelectorAll('.composer .attachment-card.image').length === 10);
   await page.getByRole('textbox', { name: '消息', exact: true }).fill('Test custom provider');
   // Native fill can finish before the editor transaction and controlled draft agree.
   await page.waitForFunction(text => {
@@ -434,6 +443,10 @@ try {
   assert.equal(requests.at(-1).path, '/v1/chat/completions');
   assert.equal(requests.at(-1).keyMatches, true);
   assert.equal(requests.at(-1).body.model, 'fixture-custom');
+  const firstMultimodal = requests.find(r => r.body.messages?.some(m => m.role === 'user' && textOfMessage(m) === 'Test custom provider'));
+  const wireImages = firstMultimodal?.body.messages.find(m => m.role === 'user' && textOfMessage(m) === 'Test custom provider')
+    ?.content.filter(part => part.type === 'image_url');
+  assert.equal(wireImages?.length, 10, 'all ten images reach the provider through real Desktop and Step Code RPC');
   assert.equal(state.state.thinkingLevel, 'ultra', 'draft promotion preserves the selected effort');
   assert.equal(requests.at(-1).body.reasoning_effort, 'ultra');
   assert.ok(state.messages.some(m => m.role === 'toolResult' && m.toolCallId === 'provider-task-list' && !m.isError), 'real tool call completes through the custom provider');
@@ -559,8 +572,9 @@ try {
   await page.getByText('已保存', { exact: true }).waitFor();
   assert.equal((await snapshot()).models.some(m => m.provider === provider.id), false);
   const disabled = await snapshot();
-  assert.equal(disabled.status, 'disconnected', 'disabled selection cannot run on an alternative model');
-  assert.equal(disabled.state.model.provider, provider.id, 'history keeps the explicitly selected model');
+  assert.equal(disabled.status, 'connected', 'disabled selection keeps the conversation open');
+  assert.equal(disabled.state.model, undefined, 'the runtime default is not presented as selected');
+  assert.equal(disabled.state.modelAvailabilityIssue.model.provider, provider.id);
   assert.equal(requests.length, requestsBeforeDisable, 'disabling a provider sends no generation request');
   await page.getByRole('switch', { name: '启用供应商' }).click();
   await page.getByRole('button', { name: '保存', exact: true }).click();
@@ -733,6 +747,9 @@ try {
   await page.locator('.provider-error').waitFor();
   assert.equal(await page.getByText('已保存', { exact: true }).count(), 0, 'failed save must not be reported as saved');
   await page.getByRole('button', { name: '移除模型 2', exact: true }).click();
+  const beforeRemoval = await snapshot();
+  const recoverySessionId = beforeRemoval.state.sessionId;
+  const beforeRecoveryRequests = requests.length;
   await page.getByRole('button', { name: '移除供应商', exact: true }).click();
   await page.getByRole('button', { name: '移除', exact: true }).click();
   await page.getByRole('button', { name: '移除供应商', exact: true }).waitFor({ state: 'hidden' });
@@ -740,7 +757,50 @@ try {
     'the provider removal to persist');
   assert.equal((await snapshot()).models.some(m => m.provider === provider.id), false);
   assert.deepEqual(errors, []);
-  console.log('Custom provider UI, three wire protocols, secure persistence, running save/add/remove, queue drain and deferred application, relaunch, disable, rejected save and removal passed. Local HTTP fixtures only.');
+  await page.evaluate(({ provider, key }) => window.desktop.saveProvider({ ...provider, id: '', name: 'Recovery fixture' }, key),
+    { provider: configured, key: expectedKey });
+  await waitFor(s => !s.providerSettingsPending && s.models.some(model => model.providerName === 'Recovery fixture'));
+  await closeDesktopFixtureAndWait(app); app = undefined;
+  await launch();
+  const recoveryRow = () => page.locator(`.session-row[data-reorder-id="${recoverySessionId}"] > button:first-child`);
+  await recoveryRow().click();
+  const recovery = await waitFor(s => s.state?.sessionId === recoverySessionId && s.state.modelAvailabilityIssue);
+  assert.equal(recovery.state.modelAvailabilityIssue.model.provider, provider.id);
+  assert.equal(recovery.state.model, undefined);
+  assert.equal(recovery.messages.length, beforeRemoval.messages.length);
+  const recoveryDraft = page.getByRole('textbox', { name: '消息', exact: true });
+  await recoveryDraft.fill('Draft survives model recovery');
+  const send = page.locator('.composer-action-button');
+  assert.equal(await send.isDisabled(), true);
+  await recoveryDraft.press('Enter');
+  assert.equal(await recoveryDraft.textContent(), 'Draft survives model recovery');
+  await assert.rejects(page.evaluate(id => window.desktop.command('prompt', { message: 'Do not send' }, id), recovery.runtimeId),
+    /select an available model/);
+  assert.equal(requests.length, beforeRecoveryRequests);
+  await page.getByRole('button', { name: '模型不可用', exact: true }).click();
+  const picker = page.getByRole('dialog', { name: '模型与思考强度', exact: true });
+  await picker.getByText('当前供应商配置中没有这个模型。', { exact: true }).waitFor();
+  await picker.getByRole('button', { name: '供应商设置', exact: true }).waitFor();
+  await picker.locator('.model-picker-availability').getByText(recovery.state.modelAvailabilityIssue.model.id, { exact: true }).waitFor();
+  await settleLayout(picker);
+  await page.screenshot({ path: 'test-results/model-unavailable-recovery.png' });
+  const replacement = recovery.models.find(model => model.providerName === 'Recovery fixture' && model.id === 'fixture-custom');
+  await picker.getByRole('button', { name: /^Fixture Custom.*Recovery fixture/ }).click();
+  await waitFor(s => s.state?.model?.provider === replacement.provider && !s.state.modelAvailabilityIssue);
+  await send.waitFor();
+  await page.waitForFunction(() => !document.querySelector('.composer-action-button')?.disabled);
+  assert.equal(await recoveryDraft.textContent(), 'Draft survives model recovery');
+  assert.equal(requests.length, beforeRecoveryRequests, 'choosing a replacement does not send the draft');
+  await submitSessionFixture(page, () => recoveryDraft.press('Enter'));
+  await waitFor(s => !s.state?.isStreaming && s.messages.some(message => textOfMessage(message) === 'Draft survives model recovery'));
+  assert.ok(requests.length > beforeRecoveryRequests, 'the recovered conversation reaches the selected provider');
+  await closeDesktopFixtureAndWait(app); app = undefined;
+  await launch();
+  await recoveryRow().click();
+  const reopened = await waitFor(s => s.state?.sessionId === recoverySessionId && s.status === 'connected');
+  assert.equal(reopened.state.modelAvailabilityIssue, undefined);
+  assert.equal(reopened.state.model.provider, replacement.provider);
+  console.log('Custom providers and recovery after removing a saved model passed. Local HTTP fixtures only.');
 } catch (error) {
   if (page && !page.isClosed()) {
     await page.screenshot({ path: 'test-results/custom-providers-failure.png' }).catch(() => {});

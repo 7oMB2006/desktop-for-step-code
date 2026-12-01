@@ -1,8 +1,9 @@
 import { basename, win32 } from 'node:path';
 
-export const MAX_ATTACHMENTS = 10;
-export const MAX_IMAGES = 5;
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export { MAX_ATTACHMENTS, MAX_ATTACHMENTS as MAX_IMAGES } from '../src/attachment-limits';
+export { MAX_IMAGE_BYTES } from '../src/attachment-limits';
+import { MAX_IMAGE_BYTES } from '../src/attachment-limits';
+export const MAX_REMOTE_IMAGES = 5;
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp'] as const;
 

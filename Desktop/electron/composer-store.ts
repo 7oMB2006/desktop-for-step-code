@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { imageBatchTooLarge, MAX_ATTACHMENTS } from '../src/attachment-limits';
 import { fencedSelection, MAX_ANNOTATION_LENGTH, MAX_PROMPT_LENGTH, MAX_QUOTES, MAX_QUOTE_LENGTH, restoreQuotes } from '../src/chat-quotes';
 import { isMermaidFailure, parseMermaidSyntaxDetail } from '../src/mermaid-diagnostics';
 import { composerKey, emptyComposer, type ComposerOwner, type ComposerReceipt, type ComposerSnapshot, type ComposerUpdate, type ComposerValue, type ComposerWrite } from '../src/window-conversation';
@@ -16,7 +17,7 @@ export function parseComposerOwner(value: unknown): ComposerOwner {
 function parseValue(input: ComposerValue): ComposerValue {
   if (!input || typeof input.text !== 'string' || input.text.length > MAX_PROMPT_LENGTH
     || !Array.isArray(input.quotes) || input.quotes.length > MAX_QUOTES
-    || !Array.isArray(input.attachments) || input.attachments.length > 10)
+    || !Array.isArray(input.attachments) || input.attachments.length > MAX_ATTACHMENTS)
     throw new Error('Invalid composer value');
   const quotes = input.quotes.map(quote => {
     if (!quote || typeof quote.id !== 'string' || quote.id.length > 100
@@ -60,7 +61,8 @@ function parseValue(input: ComposerValue): ComposerValue {
       type: 'image', mimeType: attachment.content.mimeType, data: attachment.content.data,
     } };
   });
-  if (attachments.filter(item => item.kind === 'image').length > 5) throw new Error('Too many composer images');
+  if (imageBatchTooLarge(attachments.flatMap(item => item.kind === 'image' ? [item.content] : [])))
+    throw new Error('Total image size exceeds 20 MiB');
   return { text: input.text, quotes, attachments };
 }
 

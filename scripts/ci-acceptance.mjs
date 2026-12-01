@@ -126,6 +126,7 @@ export const acceptanceGroups = {
     'verify-summary-runtime.mjs',
     'verify-task-progress-electron.mjs',
     'verify-usage-worker.mjs',
+    'verify-usage-ledger.mjs',
     'verify-usage-overview-runtime.mjs',
     'verify-background-subagents.mjs',
     'verify-background-agent-controls.mjs',

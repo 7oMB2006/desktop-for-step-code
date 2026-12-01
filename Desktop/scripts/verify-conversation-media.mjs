@@ -493,13 +493,21 @@ try {
   const owner = { sessionId };
   const readDraft = async () => (await page.evaluate(owner => window.desktop.composerRead(owner), owner)).value;
   const fileName = 'fixture.png';
-  const seeded = await page.evaluate(async ({ owner, data, fileName }) => {
-    const { revision } = await window.desktop.composerRead(owner);
-    return window.desktop.composerWrite({ owner, revision, value: { attachments: [{
-      kind: 'image', name: fileName, content: { type: 'image', data, mimeType: 'image/png' },
-    }] } });
-  }, { owner, data: raster.split(',')[1], fileName });
-  assert.equal(seeded.accepted, true);
+  const batch = await page.evaluateHandle(({ raster, fileName }) => {
+    const image = Uint8Array.from(atob(raster.split(',')[1]), char => char.charCodeAt(0));
+    const transfer = new DataTransfer();
+    for (let i = 0; i < 10; i++)
+      transfer.items.add(new File([image], i ? `fixture-${i + 1}.png` : fileName, { type: 'image/png' }));
+    return transfer;
+  }, { raster, fileName });
+  const transcriptDrop = page.locator('.conversation');
+  await transcriptDrop.dispatchEvent('dragenter', { dataTransfer: batch });
+  await page.locator('.composer-file-drop').waitFor();
+  await transcriptDrop.dispatchEvent('dragover', { dataTransfer: batch });
+  await transcriptDrop.dispatchEvent('drop', { dataTransfer: batch });
+  await page.locator('.composer-file-drop').waitFor({ state: 'detached' });
+  await page.waitForFunction(() => document.querySelectorAll('.composer .attachment-card.image').length === 10);
+  await batch.dispose();
   await page.getByRole('button', { name: `Preview ${fileName}` }).waitFor();
   await input.fill(draftText);
   await wideBlock.getByRole('button', { name: 'View source' }).click();
@@ -523,6 +531,8 @@ try {
   const stored = await readDraft();
   assert.equal(stored.text, draftText);
   assert.equal(stored.attachments[0].name, fileName);
+  assert.equal(stored.attachments.at(-1).name, 'fixture-10.png');
+  assert.equal(stored.attachments.length, 10);
   assert.deepEqual(stored.quotes.map(q => [q.role, q.text, q.diagramIndex, q.diagramFailure, q.diagramSyntax]), [
     ['assistant', wideDiagram, 0, undefined, undefined],
     ['assistant', invalidSource, 1, 'syntax', { line: 4, hint: 'quote-node-label' }],
@@ -559,8 +569,8 @@ try {
   const fenced = ['```mermaid', ...invalidSource.split('\n'), '```'].map(line => `> ${line}`).join('\n');
   assert.ok(prompts[0].message.includes(`${fenced}\nMermaid render failure: syntax\nMermaid source line: 4\nMermaid repair hint: ${diagnosticHint}`));
   assert.ok(prompts[0].message.endsWith(`Current user message:\n${draftText}`));
-  assert.equal(prompts[0].images.length, 1, 'only the user attachment is sent as an image');
-  assert.equal(prompts[0].images[0].mimeType, 'image/png');
+  assert.equal(prompts[0].images.length, 10, 'only the ten dropped user attachments are sent as images');
+  assert.ok(prompts[0].images.every(image => image.mimeType === 'image/png'));
   await emit([{ type: 'message_start', message: { role: 'user', timestamp: Date.now(),
     content: [{ type: 'text', text: prompts[0].message }] } }]);
   const sentQuote = page.locator('.sent-quote').filter({ hasText: diagnosticHint });

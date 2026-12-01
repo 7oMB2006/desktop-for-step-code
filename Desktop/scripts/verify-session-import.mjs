@@ -84,10 +84,16 @@ try {
     await page.getByRole('button', { name: '迁移中心', exact: true }).click();
     await page.locator('.migration-catalog').waitFor();
   };
+  const openSourceOptions = async () => {
+    await page.getByRole('button', { name: '来源选项', exact: true }).click();
+    await page.locator('.import-sources-details.is-expanded').evaluate(async element => {
+      await Promise.all(element.getAnimations().map(animation => animation.finished));
+    });
+  };
   const chooseSource = async (source, path) => {
     await page.locator(`[data-import-source="${source}"]`).click();
     await page.getByRole('checkbox', { name: '会话', exact: true }).check();
-    await page.getByRole('button', { name: '来源选项', exact: true }).click();
+    await openSourceOptions();
     await page.getByRole('textbox', { name: '会话来源位置', exact: true }).fill(path);
   };
   const scan = () => page.getByRole('button', { name: '扫描所选', exact: true }).click();
@@ -105,12 +111,12 @@ try {
   assert.equal(await page.locator('.migration-review-action').evaluate(element =>
     Boolean(element.compareDocumentPosition(document.querySelector('.import-candidates')) & Node.DOCUMENT_POSITION_FOLLOWING)), true,
   'import action stays before the list');
-  await page.getByRole('button', { name: '来源选项', exact: true }).click();
+  await openSourceOptions();
   await page.getByRole('checkbox', { name: '包含 Codex 归档会话', exact: true }).check();
   await scan();
   await page.waitForFunction(() => document.querySelectorAll('.import-candidate').length === 2);
   assert.equal(await page.locator('.import-candidate').filter({ hasText: 'Child sample' }).count(), 0);
-  await page.getByRole('button', { name: '来源选项', exact: true }).click();
+  await openSourceOptions();
   await page.getByRole('checkbox', { name: '包含 Codex 归档会话', exact: true }).uncheck();
   await scan();
   await page.waitForFunction(() => document.querySelectorAll('.import-candidate').length === 1);
@@ -189,9 +195,10 @@ try {
   await page.getByRole('button', { name: '返回来源目录', exact: true }).click();
   await chooseSource('claude-code', claudeRoot);
   await scan();
-  await page.locator('.import-candidate-preview').click();
+  const claudeCandidate = page.locator('.import-candidate').filter({ hasText: claudeWorkspace });
+  await claudeCandidate.getByRole('button', { name: /^预览 / }).click();
   await page.waitForFunction(() => document.querySelector('.import-preview pre')?.textContent.includes('Claude historical answer'));
-  await page.locator('.import-candidate input[type=checkbox]').check();
+  await claudeCandidate.getByRole('checkbox').check();
   await page.getByRole('button', { name: '导入所选会话' }).click();
   await confirmation.getByRole('button', { name: '确认导入', exact: true }).click();
   const grouped = await waitForSessionFixtureSnapshot(page, value => value.sessions.some(session => session.workspacePath === claudeWorkspace),

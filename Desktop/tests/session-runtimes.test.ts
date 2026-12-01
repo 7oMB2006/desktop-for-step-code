@@ -10,6 +10,7 @@ import { MessageRevision } from '../src/message-revision';
 import { applyToolResult } from '../src/message-events';
 import { quitReasons } from '../electron/quit-review';
 import type { RuntimeStartup } from '../src/runtime-startup';
+import { restoreSelectedModel } from '../electron/model-preference';
 
 class Transport implements WorkerTransport {
   stopped = false;
@@ -1364,7 +1365,7 @@ test('configuration refresh suspends a missing selected model instead of applyin
   } finally { await pool.stopAll(); }
 });
 
-test('provider saves can suspend an unavailable model and restore only that identity when enabled again', async () => {
+test('provider saves keep an unavailable conversation open and restore only that identity when enabled again', async () => {
   const transports: Transport[] = [];
   const step = { provider: 'step', id: 'step-5', name: 'Step 5' };
   const sol = { provider: 'fixture', id: 'sol', name: 'Sol' };
@@ -1391,20 +1392,20 @@ test('provider saves can suspend an unavailable model and restore only that iden
     const worker = await pool.open('node', 'step', 'workspace', {});
     enabled = false;
     await pool.refresh(worker, 'node', 'step', {}, { allowUnavailableModel: true });
-    assert.equal(worker.modelUnavailable, true);
-    assert.equal(worker.status, 'disconnected');
-    assert.equal(worker.state?.model?.id, step.id);
-    assert.equal(transports[1].stopped, true);
+    assert.deepEqual(worker.modelUnavailable, { model: step, reason: 'not-listed' });
+    assert.equal(worker.status, 'connected');
+    await assert.rejects(pool.submitPrompt(worker, { message: 'Do not send' }), /select an available model/);
+    assert.equal(transports[1].stopped, false);
     assert.equal(transports[1].calls.includes('set_model'), false);
     enabled = true;
     await pool.refresh(worker, 'node', 'step', {}, { allowUnavailableModel: true });
-    assert.equal(worker.modelUnavailable, false);
+    assert.equal(worker.modelUnavailable, undefined);
     assert.equal(worker.status, 'connected');
     assert.equal(worker.state?.model?.id, step.id);
     assert.equal(worker.state?.sessionId, 'same-session');
     broken = true;
     await assert.rejects(pool.refresh(worker, 'node', 'step', {}, { allowUnavailableModel: true }), /Transport failed/);
-    assert.equal(worker.modelUnavailable, false, 'unrelated failures are not treated as a disabled model');
+    assert.equal(worker.modelUnavailable, undefined, 'unrelated failures are not treated as a disabled model');
   } finally { await pool.stopAll(); }
 });
 
@@ -1421,10 +1422,64 @@ test('model initialization verifies saved sessions before activation and does no
   } });
   try {
     const original = await pool.open('node', 'step', 'workspace', {});
-    await assert.rejects(pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl'), /Saved model unavailable/);
+    await assert.rejects(pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true), /Saved model unavailable/);
     assert.equal(pool.active, original);
     assert.equal(transports[1].stopped, true);
     assert.deepEqual(initializing, [false, true]);
+  } finally { await pool.stopAll(); }
+});
+
+test('saved chats with a missing model require a confirmed explicit replacement even when it matches the provisional default', async () => {
+  const missing = { provider: 'deleted', id: 'alpha-c', name: 'Alpha C' };
+  const replacement = { provider: 'local', id: 'replacement', name: 'Replacement' };
+  let saved = missing;
+  let fail = true;
+  let attaches = 0;
+  const transports: Transport[] = [];
+  const pool = new SessionRuntimes(() => {}, receive => {
+    const transport = new Transport(receive, 'saved');
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      await request(type, args);
+      if (type === 'get_state') return { sessionId: 'saved', isStreaming: false, model: replacement };
+      if (type === 'get_available_models') return { models: [replacement] };
+      if (type === 'set_model') {
+        if (fail) throw new Error('Credential rejected');
+        assert.deepEqual(args, { provider: replacement.provider, modelId: replacement.id });
+        saved = replacement;
+      }
+      if (type === 'get_entries') return { entries: [], leafId: null };
+      return {};
+    };
+    transports.push(transport);
+    return transport;
+  }, {
+    initializeModel: worker => restoreSelectedModel(worker, saved),
+    pluginsReady: async () => { attaches++; },
+  });
+  try {
+    await assert.rejects(pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl'), /deleted\/alpha-c/);
+    const worker = await pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true);
+    assert.equal(worker.status, 'connected');
+    assert.deepEqual(worker.modelUnavailable, { model: missing, reason: 'not-listed' });
+    assert.equal(attaches, 0);
+    await assert.rejects(worker.rpc.request('prompt', { message: 'legacy direct call' }), /select an available model/);
+    await assert.rejects(worker.rpc.request('compact'), /select an available model/);
+    await assert.rejects(pool.recoverModel(worker, replacement), /Credential rejected/);
+    await assert.rejects(pool.submitPrompt(worker, { message: 'still blocked' }), /select an available model/);
+    assert.equal(transports[1].calls.includes('prompt'), false);
+    assert.equal(saved, missing);
+    fail = false;
+    await pool.recoverModel(worker, replacement);
+    assert.equal(worker.modelUnavailable, undefined);
+    assert.equal(attaches, 1);
+    assert.equal(saved, replacement);
+    await pool.submitPrompt(worker, { message: 'ready' });
+    assert.equal(transports[1].calls.filter(type => type === 'prompt').length, 1);
+    await pool.remove(worker);
+    const reopened = await pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true);
+    assert.equal(reopened.modelUnavailable, undefined);
+    assert.equal(reopened.state?.model?.id, replacement.id);
   } finally { await pool.stopAll(); }
 });
 

@@ -59,6 +59,11 @@ export interface Message { role: string; content: string | Content[]; customType
 export interface Message { incomplete?: 'no_visible_output' | 'missing_tool_call' }
 export interface RuntimeState { desktopCompletionReview?: 1; isStreaming: boolean; isCompacting?: boolean; sessionId?: string; sessionName?: string; sessionFile?: string; model?: Model; thinkingLevel?: string; messageCount?: number; pendingMessageCount?: number }
 export interface RuntimeState { desktopStartup?: import('./runtime-startup').RuntimeStartup }
+export interface ModelAvailabilityIssue {
+  model: Pick<Model, 'provider' | 'id' | 'name'>;
+  reason: 'not-listed' | 'not-confirmed';
+}
+export interface RuntimeState { modelAvailabilityIssue?: ModelAvailabilityIssue | null }
 export interface ModelSelection { model: Model; thinkingLevel?: string }
 export type DraftModelUpdate = { draftId: string; state: Pick<RuntimeState, 'model' | 'thinkingLevel'> };
 export interface ModelChange { id: string; userTimestamp: number; from: Pick<Model, 'id' | 'provider' | 'name'>; to: Pick<Model, 'id' | 'provider' | 'name'> }

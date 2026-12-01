@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { ChevronLeft, SlidersHorizontal, Type, Image, AudioLines, Video, File, LoaderCircle, CircleHelp } from 'lucide-react';
-import type { Model } from './contracts';
+import { ChevronLeft, SlidersHorizontal, Type, Image, AudioLines, Video, File, LoaderCircle, CircleHelp, CircleAlert } from 'lucide-react';
+import type { Model, ModelAvailabilityIssue } from './contracts';
 import { ProviderBrand } from './ProviderBrand';
 import { ModelPickerList } from './ModelPickerList';
 import type { ModelIdentity } from './model-favorites';
@@ -81,6 +81,7 @@ interface Props {
   language: 'zh' | 'en';
   disabled: boolean;
   pending?: boolean;
+  availabilityIssue?: ModelAvailabilityIssue | null;
   onModel: (model: Model) => Promise<unknown>;
   onEffort: (level: string) => Promise<unknown>;
   onConfigure?: () => void;
@@ -98,11 +99,14 @@ export function ModelEffortPlaceholder({ language, failed }: { language: 'zh' | 
   </div>;
 }
 
-export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, level, levels, language, disabled, pending, onModel, onEffort, onConfigure }: Props) {
+export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, level, levels, language, disabled, pending, availabilityIssue, onModel, onEffort, onConfigure }: Props) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'effort' | 'models' | 'parameters'>('effort');
   const [previewIndex, setPreviewIndex] = useState(0);
   const [pressure, setPressure] = useState(0);
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryFailed, setRecoveryFailed] = useState(false);
+  const recoveryInFlight = useRef(false);
   const root = useRef<HTMLDivElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -112,6 +116,7 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
   const wheel = useRef({ distance: 0, lastEvent: 0, lastStep: 0 });
   const submitted = useRef<string | undefined>(undefined);
   const zh = language === 'zh';
+  const unavailableLabel = zh ? '模型不可用' : 'Model unavailable';
   const modelName = model?.name || model?.id || (zh ? '选择模型' : 'Select model');
   const parameters = models.find(m => m.id === model?.id && m.provider === model?.provider) ?? model;
   const modalities: Record<string, { icon: typeof Type; label: string }> = {
@@ -243,14 +248,35 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
     setView('effort');
     requestAnimationFrame(() => popover.current?.querySelector<HTMLButtonElement>('.model-effort-heading')?.focus({ preventScroll: true }));
   };
+  const closeRecovery = () => { setOpen(false); setView('effort'); trigger.current?.focus(); };
   const chooseModel = async (next: Model) => {
+    if (availabilityIssue) {
+      if (recoveryInFlight.current) return;
+      recoveryInFlight.current = true;
+      setRecovering(true);
+      setRecoveryFailed(false);
+      try { await onModel(next); closeRecovery(); }
+      catch { setRecoveryFailed(true); }
+      finally { recoveryInFlight.current = false; setRecovering(false); }
+      return;
+    }
     if (next.provider !== model?.provider || next.id !== model.id) await onModel(next);
     returnToEffort();
   };
+  const recoveryNotice = availabilityIssue && <div className="model-picker-availability">
+    <strong title={availabilityIssue.model.provider}>{availabilityIssue.model.id}</strong>
+    <div>{availabilityIssue.reason === 'not-listed'
+      ? zh ? '当前供应商配置中没有这个模型。' : 'This model is not available with the current provider settings.'
+      : zh ? '运行时未能确认这个模型。' : 'The runtime could not confirm this model.'}</div>
+    {recovering && <div role="status">{zh ? '正在确认新模型…' : 'Confirming the new model…'}</div>}
+    {recoveryFailed && <div role="alert">{zh ? '切换未完成。请重试、选择其他模型，或检查供应商配置。' : 'The switch did not complete. Try again, choose another model, or check provider settings.'}</div>}
+    {onConfigure && <button type="button" onClick={() => { setOpen(false); onConfigure(); }}><SlidersHorizontal size={13}/>{zh ? '供应商设置' : 'Provider settings'}</button>}
+  </div>;
   return <div className="model-effort" ref={root}>
-    <button ref={trigger} type="button" className="model-effort-trigger" aria-label={zh ? '模型与思考强度' : 'Model and thinking level'} aria-expanded={open} aria-haspopup="dialog" disabled={disabled} onClick={() => { setOpen(value => !value); setView('effort'); }}>
-      <span className="model-effort-name">{modelName}</span>
-      {(level || model?.thinkingServiceDefault) && <span className={`model-effort-level${level === 'ultra' && !model?.thinkingServiceDefault ? ' model-effort-ultra-text' : ''}`}>{model?.thinkingServiceDefault ? zh ? '服务默认' : 'Service default' : effortLabel(level!, language)}</span>}
+    <button ref={trigger} type="button" className="model-effort-trigger" aria-label={availabilityIssue ? unavailableLabel : zh ? '模型与思考强度' : 'Model and thinking level'} aria-expanded={open} aria-haspopup="dialog" disabled={disabled} onClick={() => { setOpen(value => !value); setView(availabilityIssue ? 'models' : 'effort'); }}>
+      {availabilityIssue && <CircleAlert size={13} aria-hidden="true"/>}
+      <span className="model-effort-name">{availabilityIssue ? unavailableLabel : modelName}</span>
+      {!availabilityIssue && (level || model?.thinkingServiceDefault) && <span className={`model-effort-level${level === 'ultra' && !model?.thinkingServiceDefault ? ' model-effort-ultra-text' : ''}`}>{model?.thinkingServiceDefault ? zh ? '服务默认' : 'Service default' : effortLabel(level!, language)}</span>}
     </button>
     {open && <div ref={popover} className={`model-effort-popover ${view}-view`} style={{ '--effort-color': effortColor } as CSSProperties} role="dialog" aria-label={zh ? '模型与思考强度' : 'Model and thinking level'}>
       <div className="model-effort-flip">
@@ -314,7 +340,8 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
       </div>
       <div className="model-effort-panel model-effort-models-panel" inert={view !== 'models'} aria-hidden={view !== 'models'}>
         <ModelPickerList key={view === 'models' ? 'open' : 'closed'} models={models} favoriteModels={favoriteModels}
-          selected={model} language={language} onSelect={chooseModel} onFavorite={onFavorite} onBack={returnToEffort}/>
+          selected={availabilityIssue ? undefined : model} language={language} onSelect={chooseModel} onFavorite={onFavorite}
+          notice={recoveryNotice} selecting={recovering} onBack={availabilityIssue ? closeRecovery : returnToEffort}/>
       </div>
     </div>}
   </div>;

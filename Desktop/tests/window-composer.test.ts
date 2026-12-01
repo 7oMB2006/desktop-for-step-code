@@ -45,6 +45,24 @@ test('draft promotion preserves input and an in-flight restoration receipt', () 
   assert.deepEqual(store.read({ draftId: 'd' }).owner, { sessionId: 'one' });
   assert.equal(store.restore(sent.receipt).value.text, 'first');
 });
+test('composer persists ten images, enforces shared slots and bounds the image batch', () => {
+  const store = new ComposerStore(() => {});
+  const image = (i: number, data = 'AA==') => ({ kind: 'image' as const, name: `${i}.png`,
+    content: { type: 'image', mimeType: 'image/png', data } });
+  const attachments = Array.from({ length: 10 }, (_, i) => image(i));
+  assert.equal(store.write({ owner, revision: 0, value: { attachments } }).accepted, true);
+  assert.equal(store.read(owner).value.attachments.length, 10);
+  assert.throws(() => store.write({ owner, revision: 1, value: {
+    attachments: [...attachments, { kind: 'file', name: 'notes.txt', id: 'f', size: 1 }],
+  } }), /Invalid composer value/);
+  const fullImage = Buffer.alloc(10 * 1024 * 1024).toString('base64');
+  assert.equal(store.write({ owner, revision: 1, value: {
+    attachments: [image(1, fullImage), image(2, fullImage)],
+  } }).accepted, true);
+  assert.throws(() => store.write({ owner, revision: 2, value: {
+    attachments: [image(1, fullImage), image(2, fullImage), image(3)],
+  } }), /Total image size/);
+});
 test('diagram references retain their source and validate diagnostics at the composer boundary', () => {
   const store = new ComposerStore(() => {});
   const text = 'flowchart TD\nA[Call submit(text)]';

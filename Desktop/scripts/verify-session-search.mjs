@@ -195,6 +195,29 @@ try {
   await setTag(resume, true);
   await more.press('ArrowRight');
   await allLabels.waitFor();
+  const labelScroll = allLabels.getByRole('scrollbar', { name: '滚动标签列表' });
+  const labelList = allLabels.locator('.session-label-list');
+  await settleLayout(allLabels);
+  assert.equal(await labelScroll.getAttribute('aria-controls'), await labelList.getAttribute('id'));
+  assert.equal(await labelList.evaluate(list => getComputedStyle(list).scrollbarWidth), 'none');
+  await labelList.hover();
+  await page.mouse.wheel(0, 80);
+  await page.waitForFunction(() => document.querySelector('.session-label-list')?.scrollTop > 0);
+  await labelScroll.press('Home');
+  assert.equal(await labelList.evaluate(list => list.scrollTop), 0);
+  await labelScroll.press('End');
+  assert.equal(await labelList.evaluate(list => list.scrollTop), await labelList.evaluate(list => list.scrollHeight - list.clientHeight));
+  assert.equal(await labelScroll.evaluate(track => track === document.activeElement), true);
+  await labelScroll.press('Home');
+  await labelScroll.and(page.locator('[aria-valuenow="0"]')).waitFor();
+  const trackBox = await labelScroll.boundingBox();
+  const thumbBox = await labelScroll.locator('.conversation-scroll-thumb').boundingBox();
+  await page.mouse.move(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(thumbBox.x + thumbBox.width / 2, trackBox.y + trackBox.height - thumbBox.height / 2, { steps: 6 });
+  await page.mouse.up();
+  assert.ok(await labelList.evaluate(list => list.scrollTop > 0));
+  await labelScroll.press('Home');
   await setTag(allLabels.getByRole('button', { name: '红', exact: true }), true);
   await setTag(allLabels.getByRole('button', { name: '黄', exact: true }), true);
   await alpha.locator('.session-label-gutter', { hasText: '🟡' }).waitFor();
@@ -253,6 +276,8 @@ try {
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();
+    await settleLayout(allLabels);
+    await allLabels.screenshot({ path: `test-results/session-label-scroll-${theme}-${width}.png` });
     await allLabels.getByRole('button', { name: '新建标签…', exact: true }).click();
     await settleLayout(allLabels);
     assert.equal(await allLabels.evaluate(element => {

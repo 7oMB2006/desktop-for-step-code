@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { LoaderCircle, Mic, Settings, Square, X } from 'lucide-react';
+import { composerInput } from './composer-input';
 import type { SpeechBridge, SpeechSettings } from './speech';
 import { pcmWav } from './speech-audio';
 import { captureSpeech, type SpeechCapture } from './speech-capture';
@@ -189,9 +190,15 @@ export function SpeechInput({ bridge, language, disabled, statusTarget, onText, 
   return <div className="speech-input">
     <button ref={trigger} type="button" className={`icon-button${active ? ' speech-active' : ''}`} aria-label={label}
       data-tooltip={label} aria-pressed={active} disabled={disabled}
-      onClick={() => {
-        if (phase === 'recording') { const operation = current.current; if (operation) void stop(operation); }
-        else if (active) cancel(); else void start();
+      onClick={event => {
+        if (phase === 'recording') {
+          const operation = current.current;
+          if (!operation || operation.stopping) return;
+          const composer = event.currentTarget.closest('.composer');
+          const editor = composer && composerInput(composer);
+          if (editor && !editor.disabled) editor.focus({ preventScroll: true });
+          void stop(operation);
+        } else if (active) cancel(); else void start();
       }}>
       {phase === 'recording' ? <Square size={15}/> : active ? <LoaderCircle size={17} className="speech-spinner"/> : <Mic size={17}/>}
     </button>

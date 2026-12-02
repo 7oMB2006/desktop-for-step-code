@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
@@ -8,12 +9,14 @@ import { ComposerStore } from '../electron/composer-store';
 import { modelPreference, preferredModel } from '../electron/model-preference';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
 import type { SessionRuntime } from '../electron/session-runtimes';
+import { TaskWorkspaces } from '../electron/task-workspaces';
 import type { Model, Preferences, Snapshot } from '../src/contracts';
 import { draftLaunchChanges, emptyLaunch } from '../src/launch-state';
 
 type Surface = 'main' | 'mini';
 const projectA = 'C:/mini-chat-fixture/project-A';
 const projectB = 'C:/mini-chat-fixture/project-B';
+const fixtureProfile = join(tmpdir(), 'dfsc-mini-chat-fixture-profile');
 
 function deferred() {
   let resolve!: () => void;
@@ -27,7 +30,7 @@ async function fixture() {
     ts.ScriptTarget.Latest, true);
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
-    'selectedDraft', 'draftHasContent', 'selectDraft', 'selectedRuntime', 'selectRuntime'];
+    'selectedDraft', 'draftHasContent', 'selectDraft', 'selectedRuntime', 'selectRuntime', 'isTaskWorktreePath'];
   const declarations = names.map(name => {
     const declaration = source.statements.find(node =>
       ts.isFunctionDeclaration(node) && node.name?.text === name
@@ -114,6 +117,7 @@ async function fixture() {
     projectProviders: async () => {}, authData: {}, dataRoot: 'fixture-data',
     text: (value: string) => value, pathKey: (value: string) => value.toLowerCase(),
     workspaceDirectory: async (value: string) => value,
+    taskWorkspaces: new TaskWorkspaces(fixtureProfile),
     cronWakeLaunches: { hasWorkspace: (workspace: string) => wakingWorkspaces.has(workspace) },
     samePath: async (a: string, b: string) => a === b,
     admin: { stop: async () => {}, start: () => {}, request: async (method: string, args: { cwd: string }) => {
@@ -176,6 +180,15 @@ test('global New restores the parked draft in its original project', async () =>
   assert.equal(resumed.draftId, f.draft.id);
   assert.equal(resumed.preferences.workspace, projectA);
   assert.equal(f.composers.read({ draftId: resumed.draftId! }).value.text, 'Unsent text');
+});
+
+test('ordinary draft creation refuses to connect directly to a managed task worktree', async () => {
+  const f = await fixture();
+  f.draft.workspace = join(fixtureProfile, 'task-worktrees', 'existing-task');
+  await assert.rejects(f.api.handle('createDraftSession', [f.draft.id], 'main'), /Open this worktree from its original task/);
+  assert.equal(f.api.selectedDraft('main'), f.draft);
+  assert.equal(f.runtimes.workers.size, 0);
+  assert.equal(f.createdDrafts.size, 0);
 });
 
 for (const surface of ['main', 'mini'] as const) test(`read-only ${surface} target rejects execution and old-runtime controls in the main process`, async () => {

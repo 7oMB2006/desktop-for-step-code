@@ -142,11 +142,16 @@ test('native adapter restricts the whole run, persists only /init and restores t
 async function submissionFixture(cwd: string) {
   const source = ts.createSourceFile('main.ts', await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
-  const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'handle')!;
-  const javascript = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const declarations = ['handle', 'declarativeHookWorkspace'].map(name => {
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    assert.ok(declaration, `Missing main-process function: ${name}`);
+    return declaration.getText(source);
+  });
+  const javascript = ts.transpileModule(declarations.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const sent: string[] = [];
   const sentPayloads: Record<string, unknown>[] = [];
   const externalWorkers = new Set<SessionRuntime>();
+  const hookWorkspace = new WeakMap<SessionRuntime, Promise<string | undefined>>();
   let hold: (() => Promise<unknown>) | undefined;
   const worker = { id: 'worker', cwd, status: 'connected', state: { sessionId: 'session' },
     busy: false, submissions: 0, operations: 0, mutating: false, pendingUI: new Map(),
@@ -175,10 +180,12 @@ async function submissionFixture(cwd: string) {
     isProjectTrustInput: () => false, preferences: { language: 'zh' }, pendingMessages, emptyLaunch, reviewPayload, reserveReview,
     sessionTitles: { accepted() {} },
     launchControls: controls,
-    hookWorkspace: new WeakMap(), externallyOwned, externalTasks: { retains: externallyOwned },
+    hookWorkspace, hookWorkspaceSuspended: new WeakSet(), taskHookWorkspaces: { required: () => false },
+    externallyOwned, externalTasks: { retains: externallyOwned },
     externalSessionCommandAllowed,
   });
-  return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, externalWorkers, hold: (read: typeof hold) => { hold = read; },
+  return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, externalWorkers, hookWorkspace,
+    hold: (read: typeof hold) => { hold = read; },
     edit: (id: string, message: string) => handle('command', ['queue_edit', { id, version: 0, message }, worker.id]),
     send: (message: string) => handle('command', ['prompt', { message }, worker.id]) };
 }
@@ -220,16 +227,24 @@ test('actual IPC consumes accepted launch choices but never restores an unconfir
   assert.equal(f.worker.failed, true);
 }));
 
-test('actual IPC init preserves a preselected completion review for the next ordinary task', () => fixture(async cwd => {
+test('actual IPC init stays out of Hook runs and preserves completion review for the next ordinary task', () => fixture(async cwd => {
   const f = await submissionFixture(cwd);
   f.worker.launch = { ...emptyLaunch(), reviewArmed: true };
   f.worker.state!.desktopCompletionReview = 1;
+  f.hookWorkspace.set(f.worker, Promise.resolve('registered-project'));
+  const submitPrompt = f.runtimes.submitPrompt.bind(f.runtimes);
+  const hookLocal: (boolean | undefined)[] = [];
+  f.runtimes.submitPrompt = (...args) => {
+    hookLocal.push(args[6]);
+    return submitPrompt(...args);
+  };
   await f.send('/init');
   assert.equal(f.worker.launch.reviewArmed, true);
   assert.equal(f.sentPayloads[0].completionReview, undefined);
   assert.match(String(f.sentPayloads[0].message), /Mode: create/);
   await f.send('ordinary task');
   assert.equal(f.sentPayloads[1].completionReview, true);
+  assert.deepEqual(hookLocal, [false, true], 'Only the ordinary local prompt belongs to a declarative Hook run');
   assert.equal(f.worker.launch.reviewArmed, false);
   assert.equal(f.worker.submissions, 0);
   assert.equal(f.worker.operations, 0);

@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rename, rm, rmdir } from 'node:fs/promises';
+import { readFile, rename } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
 const run = promisify(execFile);
 
@@ -20,7 +21,6 @@ export async function buildWindowsHookJob(output, source = fileURLToPath(new URL
     await rename(candidate, output);
     return createHash('sha256').update(bytes).digest('hex');
   } finally {
-    await rm(candidate, { force: true });
-    await rmdir(buildDir);
+    await removeTestProfile(buildDir);
   }
 }

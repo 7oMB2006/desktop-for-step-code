@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { access, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, appendFile, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -27,8 +27,8 @@ const root = join(profile, 'step-runtime');
 const market = join(profile, 'update-market');
 const id = 'dfsc-config-example', service = `${id}__notes`;
 const name = 'DFSC Configuration Example', secret = 'isolated-update-private-key';
-const node = join(executablePath ? join(dirname(executablePath), 'resources') : executionRoot,
-  'runtime/node', process.platform === 'win32' ? 'node.exe' : 'node');
+const runtimeRoot = join(executablePath ? join(dirname(executablePath), 'resources') : executionRoot, 'runtime');
+const node = join(runtimeRoot, 'node', process.platform === 'win32' ? 'node.exe' : 'node');
 await access(node);
 await cp(resolve(desktop, '../examples/plugins/config-starter'), market, { recursive: true, errorOnExist: true });
 const packageRoot = join(market, 'plugins', id);
@@ -49,7 +49,7 @@ const schemaFor = version => {
     fields.find(field => field.id === 'mode').options.push({ value: 'detailed', label: 'Detailed' });
     fields.push({ id: 'suffix', label: 'Optional suffix', type: 'text' });
   }
-  if (['0.3.0', '0.4.0'].includes(version))
+  if (['0.3.0', '0.4.0', '0.6.0'].includes(version))
     fields.push({ id: 'audience', label: 'Optional audience', type: 'text' });
   if (version === '0.4.0') {
     fields[0].default = 'Changed default: ';
@@ -82,11 +82,19 @@ await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   language: 'en', theme: 'light', workspaces: [], autoCheckUpdates: false,
 }));
 const providerRequests = [];
+let acceptLoopback, loopbackFailure;
 const transport = createServer(async (request, response) => {
+  const accept = acceptLoopback;
+  if (accept && request.method === 'POST' && request.url === '/v1/chat/completions') {
+    try {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      if (accept(JSON.parse(Buffer.concat(chunks).toString('utf8')), response)) return;
+    } catch (error) { loopbackFailure = error; }
+  } else request.resume();
   providerRequests.push({ method: request.method, path: request.url });
-  for await (const _chunk of request) {}
-  response.writeHead(503, { 'content-type': 'application/json' });
-  response.end(JSON.stringify({ error: { message: 'No provider request is permitted in update acceptance.' } }));
+  if (!response.headersSent) response.writeHead(503, { 'content-type': 'application/json' });
+  response.end(JSON.stringify({ error: { message: 'Unexpected request to the isolated update fixture.' } }));
 });
 await new Promise(done => transport.listen(0, '127.0.0.1', done));
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
@@ -100,7 +108,7 @@ for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|
 
 const checks = [], errors = [], screenshots = [];
 const operations = [], historyTransitions = [], removals = [];
-let app, page, ownerPid, runtimeTransition, phase = 'launch', complete = false;
+let app, page, ownerPid, runtimeTransition, windowsOwnership, phase = 'launch', complete = false;
 const mark = value => { phase = value; console.log(`Plugin update acceptance: ${value}`); };
 const ipc = (method, input) => page.evaluate(({ method, input }) =>
   input === undefined ? window.desktop[method]() : window.desktop[method](input), { method, input });
@@ -112,6 +120,11 @@ const plugin = async () => {
   assert.ok(installed?.package?.ref, 'The receipt-backed installed package is projected');
   return installed;
 };
+const installAvailable = async () => {
+  const available = (await catalog()).available.find(plugin => plugin.name === id);
+  assert.ok(available?.package?.ref);
+  await mutate({ action: 'plugin-install', name: id, marketplace: available.marketplace, ref: available.package.ref });
+};
 const updateInput = async () => {
   const installed = await plugin();
   assert.equal(installed.update?.status, 'available');
@@ -121,6 +134,7 @@ const updateInput = async () => {
 const until = async (read, accept, label) => {
   const deadline = Date.now() + 60000;
   do {
+    if (loopbackFailure) throw loopbackFailure;
     assert.deepEqual(providerRequests, [], 'Session and MCP discovery must not call a provider');
     const value = await read();
     if (accept(value)) return value;
@@ -129,11 +143,17 @@ const until = async (read, accept, label) => {
   throw new Error(label);
 };
 const currentConfiguration = async () => ipc('pluginConfiguration', { ref: (await plugin()).package.ref });
-const assertConfiguration = async version => {
+const defaultValues = { prefix: '', uppercase: false, limit: 160, mode: 'brief' };
+const saveConfiguration = async values => {
+  const current = await currentConfiguration();
+  await ipc('pluginSaveConfiguration', { ref: current.ref, revision: current.revision, values,
+    secrets: { key: { action: 'replace', value: secret } } });
+};
+const assertConfiguration = async (version, values = defaultValues) => {
   const installed = await plugin(), configuration = await currentConfiguration();
   assert.equal(installed.version, version);
   assert.equal(configuration.configured, true);
-  assert.deepEqual(configuration.values, { prefix: '', uppercase: false, limit: 160, mode: 'brief' });
+  assert.deepEqual(configuration.values, values);
   assert.equal(configuration.hasSecret.key, true);
   assert.doesNotMatch(JSON.stringify([installed, configuration]), new RegExp(secret));
   const receipts = JSON.parse(await readFile(join(root, 'desktop-plugins/installations.json'), 'utf8'));
@@ -210,15 +230,276 @@ const historyEntries = async fixture => (await readFile(join(root, 'sessions', `
     return { type: entry.type, id: entry.id, parentId: entry.parentId, customType: entry.customType,
       thinkingLevel: entry.thinkingLevel, role: entry.message?.role };
   });
+
+const observeWindowsUpdate = () => app.evaluate((_, runtime) => {
+  const childProcess = process.getBuiltinModule('node:child_process');
+  const { createInterface } = process.getBuiltinModule('node:readline');
+  const { existsSync } = process.getBuiltinModule('node:fs');
+  const { join } = process.getBuiltinModule('node:path');
+  const admin = join(runtime, 'capability-admin.mjs'), jobScript = join(runtime, 'windows-runtime-job.ps1');
+  const observer = globalThis.fixturePluginUpdate = { jobs: {}, verified: [], writes: [], errors: [] };
+  const { spawn, execFile } = childProcess;
+  const alive = pid => {
+    try { process.kill(pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  };
+  // Observe the real OS verification and the actual request sent to the package writer.
+  childProcess.execFile = function (file, args, options, callback) {
+    if (!Array.isArray(args) || typeof callback !== 'function' || args.at(-3) !== jobScript || args.at(-2) !== '-Verify')
+      return execFile.apply(this, arguments);
+    return execFile.call(this, file, args, options, function (error, ...rest) {
+      if (!error) observer.verified.push(args.at(-1));
+      return callback.call(this, error, ...rest);
+    });
+  };
+  childProcess.spawn = function (file, args, options) {
+    const child = spawn.apply(this, arguments);
+    if (args?.[0] === admin && observer.expectation) {
+      const write = child.stdin.write;
+      child.stdin.write = function (data, ...rest) {
+        try {
+          const { type, input } = JSON.parse(data.toString());
+          const expected = observer.expectation;
+          if (type === 'mutate' && input?.action === 'plugin-update' && input.id === expected.id) {
+            observer.writes.push({
+              verifiedJobs: [...observer.verified], installedManifestPresent: existsSync(expected.manifest),
+              ownerAlive: expected.ownerPids.map(alive), unrelatedAlive: expected.unrelatedPids.map(alive),
+            });
+          }
+        } catch (error) { observer.errors.push(error.code ?? error.name); }
+        return write.call(this, data, ...rest);
+      };
+    }
+    const specIndex = args?.indexOf('-Spec'), runtimeId = options?.env?.DFSC_RUNTIME_ID;
+    if (!(specIndex >= 0) || !runtimeId) return child;
+    const { job } = JSON.parse(Buffer.from(args[specIndex + 1], 'base64').toString('utf8'));
+    createInterface({ input: child.stdout }).on('line', line => {
+      if (!line.startsWith('{"type":"dfsc_runtime_job",')) return;
+      const ack = JSON.parse(line);
+      if (ack.job === job) (observer.jobs[runtimeId] ??= []).push({ job, nodePid: ack.pid, supervisorPid: child.pid });
+    });
+    return child;
+  };
+}, runtimeRoot);
+
+const windowsMcpChildren = nodePid => {
+  assert.ok(Number.isSafeInteger(nodePid) && nodePid > 0);
+  const command = `
+    Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${nodePid}' |
+      Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -match 'fixture-plugin-reload-mcp[.]mjs|server[\\\\/]stdio[.]mjs' } |
+      ForEach-Object {
+        $role = if ($_.CommandLine -match 'fixture-plugin-reload-mcp[.]mjs') { 'control' } else { 'target' }
+        [pscustomobject]@{ role = $role; pid = $_.ProcessId }
+      } | ConvertTo-Json -Compress`;
+  const rows = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command],
+    { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
+  return rows ? [].concat(JSON.parse(rows)).sort((a, b) => a.role.localeCompare(b.role)) : [];
+};
+
+async function verifyWindowsUpdateOwnership() {
+  const local = windowsOwnership = { loopbackRequests: [] };
+  const owner = historyFixtures[0], unrelated = historyFixtures[1];
+  const control = 'fixture_control';
+  mark('stage independent MCP and open unrelated B before installing the target');
+  await closeDesktopFixtureAndWait(app);
+  app = undefined;
+  const controlArgs = [join(desktop, 'scripts/fixture-plugin-reload-mcp.mjs'), 'control',
+    join(profile, 'asymmetric-mcp.jsonl'), join(profile, 'unused-release'), join(profile, 'unused-fail')];
+  await appendFile(join(root, 'config.toml'), `\n[mcp_servers.${control}]\ncommand = ${JSON.stringify(node)}\nargs = ${JSON.stringify(controlArgs)}\n`);
+  await publish('0.5.0');
+  await launch();
+  assert.ok(!(await snapshot()).runtimeId, 'The fixture must observe both workers from their first launch');
+  await observeWindowsUpdate();
+  const observe = () => app.evaluate(() => globalThis.fixturePluginUpdate);
+  const jobFor = async (runtimeId, count = 1) => (await until(observe, value => value.jobs[runtimeId]?.length === count,
+    `Missing Job launch ${count} for the fixture runtime`)).jobs[runtimeId].at(-1);
+  const open = async fixture => {
+    await page.locator(`[data-reorder-id="${fixture.id}"] > button`).first().click();
+    const current = await until(snapshot, value => value.status === 'connected' && value.state?.sessionId === fixture.id,
+      `The fixture runtime ${fixture.id} did not connect`);
+    assert.ok(JSON.stringify(current.messages).includes(fixture.text), 'The original session history is readable');
+    await page.getByText(fixture.text, { exact: true }).first().waitFor();
+    return current.runtimeId;
+  };
+  const summary = (runtimeId, server) => until(() => ipc('summary', runtimeId), value => value.mcp?.some(item =>
+    item.name === server && item.status === 'connected'), `MCP ${server} did not connect`);
+
+  const runtimeB = await open(unrelated);
+  assert.ok(!(await summary(runtimeB, control)).mcp.some(item => item.name === service));
+  const jobB = await jobFor(runtimeB);
+  const childrenB = windowsMcpChildren(jobB.nodePid);
+  assert.deepEqual(childrenB.map(item => item.role), ['control']);
+  assert.deepEqual((await mutate({ action: 'plugin-check-updates' })).failures ?? [], []);
+  await installAvailable();
+  const savedValues = { ...defaultValues, prefix: 'Preserved config: ', uppercase: true };
+  await saveConfiguration(savedValues);
+  await mutate({ action: 'mcp-toggle', name: service, enabled: true });
+  const installed = await assertConfiguration('0.5.0', savedValues);
+  const runtimeA = await open(owner);
+  await summary(runtimeA, service);
+  await summary(runtimeA, control);
+  assert.equal(await open(unrelated), runtimeB);
+  assert.deepEqual((await observe()).jobs[runtimeB], [jobB], 'Installing the target did not replace B');
+  assert.ok(!(await summary(runtimeB, control)).mcp.some(item => item.name === service), 'B has no target service');
+  const jobA = await jobFor(runtimeA);
+  const childrenA = windowsMcpChildren(jobA.nodePid);
+  assert.deepEqual(childrenA.map(item => item.role), ['control', 'target']);
+  const originalIdentities = identities(await snapshot());
+  assert.equal(originalIdentities.length, 2);
+  const pidSet = ({ nodePid, supervisorPid }, children) => [nodePid, supervisorPid, ...children.map(item => item.pid)];
+  const ownerPids = pidSet(jobA, childrenA), unrelatedPids = pidSet(jobB, childrenB);
+  assert.ok([...ownerPids, ...unrelatedPids].every(exists));
+  const manifest = join(root, 'plugins', installed.folder, 'step.plugin.json');
+  const diskState = () => Promise.all([manifest, join(root, 'desktop-plugins/installations.json'),
+    join(root, 'desktop-plugins/bindings', `${installed.folder}.json`)].map(path => readFile(path)));
+  const originalDisk = await diskState(), originalHistory = await historyEntries(owner);
+  local.before = { jobA, jobB, ownerPids, unrelatedPids };
+  await app.evaluate((_, expected) => { globalThis.fixturePluginUpdate.expectation = expected; },
+    { id, manifest, ownerPids, unrelatedPids });
+  await publish('0.6.0');
+  assert.deepEqual((await mutate({ action: 'plugin-check-updates' })).failures ?? [], []);
+  const currentOwners = report => report.sessions.map(({ runtimeId, sessionId, status }) => ({ runtimeId, sessionId, status }));
+  const expectedOwner = [{ runtimeId: runtimeA, sessionId: owner.id, status: 'idle' }];
+  const idlePreview = await ipc('pluginUpdatePreflight', await updateInput());
+  assert.equal(idlePreview.readiness, 'needs-release');
+  assert.deepEqual(currentOwners(idlePreview), expectedOwner);
+
+  const busyPrompt = 'Keep unrelated session B busy in the local fixture.';
+  const probePrompt = 'Use the updated local note formatter.';
+  const busyText = 'Unrelated fixture turn has finished.', probeText = 'Updated local configuration was consumed.';
+  const toolName = `${service}__format_note`;
+  const messageText = message => typeof message?.content === 'string' ? message.content
+    : message?.content?.map(part => part.text ?? '').join('') ?? '';
+  const frame = (delta, finish_reason = null) => `data: ${JSON.stringify({
+    id: 'update-ownership-fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+    choices: [{ index: 0, delta, finish_reason }],
+  })}\n\n`;
+  const finish = (response, data) => response.end(`${data}data: [DONE]\n\n`);
+  const startStream = response => response.writeHead(200, { 'content-type': 'text/event-stream' });
+  const send = async text => {
+    const composer = page.locator('.composer-input');
+    await composer.fill(text);
+    await composer.press('Enter');
+  };
+  const readTurn = () => {
+    if (loopbackFailure) throw loopbackFailure;
+    assert.equal(providerRequests.length, 0, 'Unexpected provider request during the ownership fixture');
+    return snapshot();
+  };
+  let finishBusyTurn;
+  acceptLoopback = (payload, response) => {
+    const { messages, tools } = payload;
+    const prompt = messageText(messages?.findLast(message => message.role === 'user'));
+    const callNames = tools?.map(tool => tool.function.name) ?? [];
+    if (local.loopbackRequests.length === 0 && prompt === busyPrompt) {
+      assert.ok(callNames.includes(`${control}__format_note`) && !callNames.includes(toolName));
+      local.loopbackRequests.push('unrelated-turn');
+      startStream(response);
+      response.write(frame({ role: 'assistant', content: 'Unrelated fixture turn still running. ' }));
+      finishBusyTurn = () => finish(response, frame({ content: busyText }) + frame({}, 'stop'));
+      return true;
+    }
+    if (local.loopbackRequests.length === 1 && prompt === probePrompt) {
+      assert.ok(callNames.includes(toolName), 'Restored A must expose the actual target plugin tool');
+      local.loopbackRequests.push('updated-tool-request');
+      startStream(response);
+      finish(response, frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'verify-owned-config', type: 'function',
+        function: { name: toolName, arguments: '{"text":"Mixed notes"}' } }] }) + frame({}, 'tool_calls'));
+      return true;
+    }
+    if (local.loopbackRequests.length === 2 && prompt === probePrompt && messages?.at(-1)?.role === 'tool') {
+      assert.equal(messageText(messages.at(-1)), 'Preserved config: MIXED NOTES', 'The updated MCP actually consumed the saved configuration');
+      local.loopbackRequests.push('updated-tool-result');
+      startStream(response);
+      finish(response, frame({ role: 'assistant', content: probeText }) + frame({}, 'stop'));
+      return true;
+    }
+    return false;
+  };
+  try {
+    mark('unrelated B holds a real turn and blocks a package update without releasing either Job');
+    await send(busyPrompt);
+    await until(readTurn, value => finishBusyTurn && value.runtimeId === runtimeB && value.state?.isStreaming,
+      'B did not hold a real active turn');
+    const blocked = local.busyPreview = await ipc('pluginUpdatePreflight', await updateInput());
+    assert.equal(blocked.readiness, 'blocked');
+    assert.ok(blocked.blockers.includes('session-busy'));
+    assert.ok(blocked.sessions.some(item => item.runtimeId === runtimeB && item.sessionId === unrelated.id
+      && item.status === 'busy' && item.reason === 'shared-runtime-busy'));
+    await assert.rejects(ipc('pluginUpdateApply', { token: blocked.token, release: true }), /capability:operation-denied/);
+    const refused = local.refusedIdlePreview = await ipc('pluginUpdateApply', { token: idlePreview.token, release: true });
+    assert.equal(refused.installation, 'unchanged');
+    assert.equal(refused.error, 'capability:session-busy', 'Old consent cannot skip the new unrelated busy turn');
+    assert.deepEqual(await diskState(), originalDisk, 'A denied update leaves package, receipt and settings binding byte-identical');
+    assert.equal((await plugin()).version, '0.5.0');
+    assert.ok([...ownerPids, ...unrelatedPids].every(exists));
+    assert.deepEqual((await observe()).writes, []);
+    assert.equal((await snapshot()).runtimeId, runtimeB);
+    checks.push('a real busy unrelated session denies current and prior update consent without changing package bytes or either Job');
+    finishBusyTurn();
+    finishBusyTurn = undefined;
+    await until(readTurn, value => value.runtimeId === runtimeB && !value.state?.isStreaming
+      && JSON.stringify(value.messages).includes(busyText), 'B did not finish its original turn');
+
+    mark('apply A-only update after proven Job release and verify original B and restored A');
+    const preview = local.idlePreview = await ipc('pluginUpdatePreflight', await updateInput());
+    assert.equal(preview.readiness, 'needs-release');
+    assert.deepEqual(currentOwners(preview), expectedOwner);
+    const applied = local.applied = await ipc('pluginUpdateApply', { token: preview.token, release: true });
+    operations.push(applied);
+    assert.equal(applied.id, preview.token);
+    assert.equal(applied.installation, 'committed', JSON.stringify(applied));
+    assert.equal(applied.phase, 'done', JSON.stringify(applied));
+    assert.deepEqual(currentOwners(applied), expectedOwner);
+    assert.equal(applied.sessions[0].restoration, 'restored');
+    const observed = await observe();
+    local.beforeWrite = observed.writes;
+    assert.deepEqual(observed.errors, []);
+    assert.deepEqual(observed.writes, [{ verifiedJobs: [jobA.job], installedManifestPresent: true,
+      ownerAlive: ownerPids.map(() => false), unrelatedAlive: unrelatedPids.map(() => true) }]);
+    const restored = await snapshot();
+    assert.equal(restored.runtimeId, runtimeB);
+    assert.equal(restored.state?.sessionId, unrelated.id);
+    assert.ok(JSON.stringify(restored.messages).includes(busyText));
+    assert.deepEqual(identities(restored), originalIdentities);
+    assert.ok(unrelatedPids.every(exists) && ownerPids.every(pid => !exists(pid)));
+    assert.deepEqual(windowsMcpChildren(jobB.nodePid), childrenB);
+    assert.deepEqual(observed.jobs[runtimeB], [jobB]);
+    assert.ok(!(await summary(runtimeB, control)).mcp.some(item => item.name === service));
+    await summary(runtimeA, service);
+    const newJob = await jobFor(runtimeA, 2);
+    local.after = { jobA: newJob, jobB };
+    assert.notEqual(newJob.job, jobA.job);
+    assert.notEqual(newJob.nodePid, jobA.nodePid);
+    assert.ok(exists(newJob.nodePid) && exists(newJob.supervisorPid));
+    const updated = await assertConfiguration('0.6.0', savedValues);
+    assert.equal(updated.instance, installed.instance);
+    assert.notEqual(updated.revision, installed.revision);
+    assert.equal(await open(owner), runtimeA);
+    const restoredHistory = await historyEntries(owner);
+    for (const item of originalHistory) assert.ok(restoredHistory.some(row => JSON.stringify(row) === JSON.stringify(item)));
+    await send(probePrompt);
+    await until(readTurn, () => local.loopbackRequests.includes('updated-tool-request'),
+      'The restored A runtime did not request its updated tool');
+    await page.getByRole('button', { name: 'Approve this call', exact: true }).click();
+    await until(readTurn, value => !value.state?.isStreaming && JSON.stringify(value.messages).includes(probeText),
+      'The restored A runtime did not complete its real configured MCP call');
+    assert.deepEqual(local.loopbackRequests, ['unrelated-turn', 'updated-tool-request', 'updated-tool-result']);
+    assert.equal(await open(unrelated), runtimeB);
+    assert.deepEqual((await observe()).jobs, { [runtimeB]: [jobB], [runtimeA]: [jobA, newJob] });
+    checks.push('only A releases its entire Windows Job before the writer, then restores history and consumes migrated configuration; B keeps its original Job and MCP');
+  } finally {
+    finishBusyTurn?.();
+    acceptLoopback = undefined;
+  }
+}
+
 try {
   await launch();
   assert.ok(!(await snapshot()).runtimeId, 'The isolated profile starts without a session runtime');
 
   mark('install legacy package and introduce first configuration through the real update button');
   assert.deepEqual((await mutate({ action: 'marketplace-add', source: pathToFileURL(market).href })).warnings, []);
-  const available = (await catalog()).available.find(plugin => plugin.name === id);
-  assert.ok(available?.package?.ref);
-  await mutate({ action: 'plugin-install', name: id, marketplace: available.marketplace, ref: available.package.ref });
+  await installAvailable();
   assert.equal((await plugin()).package.configurationAvailable, false);
   await mutate({ action: 'mcp-toggle', name: service, enabled: false });
   const oldReceipts = await readFile(join(root, 'desktop-plugins/installations.json'));
@@ -265,10 +546,7 @@ try {
   checks.push('first configuration upgrade uses the real update button, preserves instance, source, disabled service and legacy data, and requires explicit setup');
 
   mark('configure through the real preload');
-  const initial = await currentConfiguration();
-  await ipc('pluginSaveConfiguration', { ref: initial.ref, revision: initial.revision,
-    values: { prefix: '', uppercase: false, limit: 160, mode: 'brief' },
-    secrets: { key: { action: 'replace', value: secret } } });
+  await saveConfiguration(defaultValues);
   await mutate({ action: 'mcp-toggle', name: service, enabled: false });
   const baseline = await assertConfiguration('0.1.0');
   assert.equal(await mcpEnabled(), false);
@@ -512,9 +790,7 @@ try {
   checks.push('real uninstall deletes the receipt-backed plugin, terminates both old worker PIDs, restores original session identities and histories, and removes its MCP without replaying consent');
 
   mark('no-owner uninstall commits without restarting unrelated runtimes');
-  const reinstall = (await catalog()).available.find(plugin => plugin.name === id);
-  assert.ok(reinstall?.package?.ref);
-  await mutate({ action: 'plugin-install', name: id, marketplace: reinstall.marketplace, ref: reinstall.package.ref });
+  await installAvailable();
   await page.reload();
   await page.getByRole('button', { name: 'Plugin marketplace', exact: true }).click();
   await page.getByRole('button', { name: `Uninstall ${name}`, exact: true }).click();
@@ -530,14 +806,15 @@ try {
   assert.deepEqual(pids(), afterRemovalPids);
   assert.ok(!(await catalog()).plugins.some(plugin => plugin.id === id));
   checks.push('confirmed no-owner uninstall commits with no release, leaving both unrelated live runtimes untouched');
+  await uninstall.getByRole('button', { name: 'Close', exact: true }).click();
+  if (process.platform === 'win32') await verifyWindowsUpdateOwnership();
+  else await installAvailable();
 
   mark('an explicitly seeded interrupted journal survives restart without replaying removal');
-  await uninstall.getByRole('button', { name: 'Close', exact: true }).click();
-  const candidate = (await catalog()).available.find(plugin => plugin.name === id);
-  await mutate({ action: 'plugin-install', name: id, marketplace: candidate.marketplace, ref: candidate.package.ref });
+  const interruptedVersion = (await plugin()).version;
   await closeDesktopFixtureAndWait(app);
   app = undefined;
-  const interrupted = { id: 'offline-interrupted-removal-fixture', pluginId: id, version: '0.4.0',
+  const interrupted = { id: 'offline-interrupted-removal-fixture', pluginId: id, version: interruptedVersion,
     phase: 'applying', installation: 'unchanged', sessions: [], warnings: [] };
   await writeFile(join(root, 'desktop-plugins/removal-operation.json'), JSON.stringify({ version: 1, operation: interrupted }));
   const retainedReceipt = await readFile(join(root, 'desktop-plugins/installations.json'));
@@ -549,7 +826,7 @@ try {
   assert.equal(await recoveredDialog.getByRole('button', { name: 'Release sessions and uninstall', exact: true }).count(), 0);
   assert.equal(await recoveredDialog.getByRole('button', { name: 'Uninstall plugin', exact: true }).count(), 0);
   assert.equal(await recoveredDialog.getByRole('button', { name: 'Check again', exact: true }).count(), 0);
-  assert.equal((await plugin()).version, '0.4.0');
+  assert.equal((await plugin()).version, interruptedVersion);
   assert.deepEqual(await readFile(join(root, 'desktop-plugins/installations.json')), retainedReceipt);
   const recovered = await ipc('pluginRemovalOperation', { pluginId: id });
   removals.push(recovered);
@@ -560,6 +837,7 @@ try {
   await shot('uninstall-interrupted-after-restart.png', 'Uninstall plugin');
   checks.push('an explicitly seeded interrupted removal record becomes unknown after restart; the real renderer offers review without reusing consent or deleting the installed fixture');
 
+  if (loopbackFailure) throw loopbackFailure;
   assert.deepEqual(providerRequests, []);
   assert.deepEqual(errors, []);
   complete = true;
@@ -568,15 +846,18 @@ try {
   throw error;
 } finally {
   if (app) await closeDesktopFixtureAndWait(app);
+  transport.closeAllConnections();
   await new Promise(done => transport.close(done));
   await writeFile(join(output, 'acceptance.json'), JSON.stringify({
     complete, phase, entry: executablePath ?? entry ?? executionRoot, executionRoot, profile,
     realMainAndPreload: true, realRenderer: true, realRuntime: true,
-    providerRequests: providerRequests.length, checks, screenshots, pageErrors: errors,
-    operations, removals, runtimeTransition, historyTransitions,
+    providerRequests: providerRequests.length + (windowsOwnership?.loopbackRequests.length ?? 0),
+    unexpectedProviderRequests: providerRequests.length, checks, screenshots, pageErrors: errors,
+    operations, removals, runtimeTransition, windowsOwnership, historyTransitions,
     historyFixtures: historyFixtures.map(({ id, name }) => ({ id, name, kind: 'explicit-offline-jsonl-acceptance-fixture' })),
     scope: 'Isolated local Git marketplace and offline model fixture. No personal profile, real provider, public market or installer lifecycle acceptance.',
   }, null, 2) + '\n');
 }
-console.log(`Production Electron plugin update/removal acceptance passed: ${checks.length} checks; zero provider requests.`);
+console.log(`Production Electron plugin update/removal acceptance passed: ${checks.length} checks; `
+  + `${windowsOwnership?.loopbackRequests.length ?? 0} expected loopback requests and zero unexpected provider requests.`);
 console.log(output);

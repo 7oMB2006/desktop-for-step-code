@@ -1,5 +1,4 @@
-import type { RuntimeUpdateLease, RuntimeUpdateTarget, SessionRuntimes, WorkerTransport } from './session-runtimes';
-import { runtimeUpdateTarget } from './session-runtimes';
+import { runtimeBinding, type RuntimeBinding, type RuntimeUpdateLease, type SessionRuntimes, type WorkerTransport } from './session-runtimes';
 
 export type PluginHolding = 'clear' | 'held' | 'starting' | 'cleanup-unconfirmed' | 'unknown';
 const uncertainReloads = new WeakMap<WorkerTransport, Set<string>>();
@@ -10,9 +9,9 @@ export function markPluginReloadUnconfirmed(rpc: WorkerTransport, id: string) {
   uncertainReloads.set(rpc, ids);
 }
 
-export async function inspectPluginHolding(pool: SessionRuntimes, target: RuntimeUpdateTarget, id: string): Promise<PluginHolding> {
+export async function inspectPluginHolding(pool: SessionRuntimes, target: RuntimeBinding, id: string): Promise<PluginHolding> {
   const { worker, rpc } = target;
-  const connected = () => pool.isUpdateTargetCurrent(target) && worker.status === 'connected';
+  const connected = () => pool.isBindingCurrent(target) && worker.status === 'connected';
   if (!connected() || !target.sessionId || !target.epoch) return 'unknown';
   if (uncertainReloads.get(rpc)?.has(id)) return 'cleanup-unconfirmed';
   const read = async () => {
@@ -44,11 +43,11 @@ export async function assertPluginUnused(id: string, pool: SessionRuntimes, leas
     if (!pool.isReleasedForUpdate(lease)) throw new Error('capability:release-unconfirmed');
     return lease.worker;
   }));
-  const targets = [...pool.workers.values()].map(runtimeUpdateTarget);
+  const targets = [...pool.workers.values()].map(runtimeBinding);
   const holds = await Promise.all(targets.map(target =>
     released.has(target.worker) ? 'clear' : inspectPluginHolding(pool, target, id)));
   if (pool.hasUnreleasedTransports) throw new Error('capability:runtime-cleanup-unconfirmed');
-  if (targets.length !== pool.workers.size || targets.some(target => !pool.isUpdateTargetCurrent(target))
+  if (targets.length !== pool.workers.size || targets.some(target => !pool.isBindingCurrent(target))
     || leases.some(lease => !pool.isReleasedForUpdate(lease))) throw new Error('capability:runtime-changed');
   if (holds.includes('unknown')) throw new Error('capability:runtime-ownership-unknown');
   if (holds.includes('starting')) throw new Error('capability:runtime-plugin-starting');

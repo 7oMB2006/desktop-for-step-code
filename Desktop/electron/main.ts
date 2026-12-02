@@ -14,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
-import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type SessionRuntime } from './session-runtimes';
+import { SessionRuntimes, firstUserText, runtimeBinding, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -1378,6 +1378,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
   }, async (worker, raw, signal) => {
     const owner = browserOwner(undefined, worker);
     const run = localPreviewRuns.get(worker);
+    const binding = runtimeBinding(worker);
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
         persistent: Boolean(run?.handoff?.persistentWorker) };
@@ -1385,7 +1386,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       if (!browser || quitting || quitPending || !owner || !run || localPreviewRuns.get(worker) !== run
         || !worker.runActive || worker.stopping || worker.mutating || worker.remoteAttached || worker.cronGated
         || hasScheduledCron(worker.cron)
-        || runtimes.workers.get(worker.id) !== worker || browserOwner(undefined, worker) !== owner || signal?.aborted)
+        || !runtimes.isBindingCurrent(binding) || worker.status !== 'connected' || browserOwner(undefined, worker) !== owner || signal?.aborted)
         throw new Error('Built-in Playwright requires an active local Desktop conversation');
       return browser;
     };
@@ -1410,7 +1411,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       scope.signedIn = tabs.profiles.usesAgentProfile(scope.site);
     }
     const owned = scope.kind === 'local' && run && !run.stoppedByUser && worker.permissionPreset === 'full-access'
-      && await worker.rpc.ownsPreviewListener?.(Number(new URL(target.url).port || 80), run.startedAt, signal,
+      && await binding.rpc.ownsPreviewListener?.(Number(new URL(target.url).port || 80), run.startedAt, signal,
         process.platform === 'darwin' ? join(app.isPackaged ? process.resourcesPath : __dirname, 'macos-runtime/preview-listener') : undefined);
     requireLocalRun();
     const zh = preferences.language === 'zh';
@@ -1431,12 +1432,15 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
             : `This turn may browse ${scope.site} in an isolated built-in tab without using your sign-ins, uploading files or taking foreground focus. You can stop it at any time.`), signal);
       if (!approved) throw new Error('Browser site was not approved');
     }
-    const preview = await requireLocalRun().startPlaywright(owner, worker.id, target, signal, () => {
-      requireLocalRun();
+    const requireStart = () => {
+      if (requireLocalRun() !== tabs) throw new Error('Desktop browser was replaced');
+    };
+    requireStart();
+    const preview = await tabs.startPlaywright(owner, worker.id, target, signal, () => {
       if (!run || scope.kind === 'public' || run.playwrightRevealed) return false;
       run.playwrightRevealed = true;
       return true;
-    }, () => {
+    }, requireStart, () => {
       if (run) run.stoppedByUser = true;
     });
     if (scope.kind === 'public' && run) {
@@ -1446,7 +1450,10 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     }
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
-  { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) });
+  { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
+  () => {
+    if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
+  });
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -2700,10 +2707,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'clm': {
       const worker = runtimes.require(text(args[0], 80));
-      const sessionId = worker.state?.sessionId;
+      const binding = runtimeBinding(worker);
+      const { sessionId, rpc } = binding;
       if (!sessionId || transition || worker.mutating) throw new Error('Session is not ready');
-      const result = await worker.rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      const result = await rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
+      if (!runtimes.isBindingCurrent(binding) || worker.status !== 'connected' || transition || worker.mutating)
+        throw new Error('Session changed');
       return clmSnapshot(result, sessionId);
     }
     case 'clmAction': {
@@ -2742,25 +2751,25 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const runtimeId = text(args[0], 80);
       const sessionId = text(args[1], 300);
       const worker = runtimes.require(runtimeId);
-      const rpc = worker.rpc;
+      const binding = runtimeBinding(worker);
       const isCurrent = () => runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
-        && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
-        && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+        && runtimes.isBindingCurrent(binding) && worker.status === 'connected' && binding.sessionId === sessionId;
       if (!isCurrent()) throw new Error('Session changed');
-      const { messages } = await rpc.request('get_messages');
+      const { messages } = await binding.rpc.request('get_messages');
       if (!isCurrent()) throw new Error('Session changed');
       if (!Array.isArray(messages)) throw new Error('Invalid runtime context');
       return messages;
     }
     case 'summary': {
       const worker = runtimes.require(text(args[0], 80));
-      const sessionId = worker.state?.sessionId;
+      const binding = runtimeBinding(worker);
+      const { sessionId, rpc } = binding;
       if (!sessionId) throw new Error('Session is not ready');
-      const result = await worker.rpc.request('get_desktop_summary');
+      const result = await rpc.request('get_desktop_summary');
       let build = {};
       try { build = statusBuild(JSON.parse(await readFile(join(runtimeRoot, 'manifest.json'), 'utf8'))); }
       catch { /* Source and older runtimes may not have a build manifest. */ }
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      if (!runtimes.isBindingCurrent(binding) || worker.status !== 'connected') throw new Error('Session changed');
       const summary = sessionSummary(result, sessionId);
       summary.status = { ...summary.status, ...build };
       return summary;
@@ -2951,28 +2960,30 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (transition) throw new Error('Workspace operation in progress');
       const worker = runtimes.active;
       if (!worker) return snapshot();
-      const task = worker.state?.sessionId ? await verifyTaskSession(worker.state.sessionId, worker.cwd, true) : undefined;
-      if (transition || runtimes.active !== worker) throw new Error('Workspace operation in progress');
+      const binding = runtimeBinding(worker);
+      const task = binding.sessionId ? await verifyTaskSession(binding.sessionId, worker.cwd, true) : undefined;
+      if (transition || settingsMutation || quitting || quitPending || updateInstalling
+        || runtimes.active !== worker || !runtimes.isBindingCurrent(binding)) throw new Error('Workspace operation in progress');
       if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
       if (worker.mutating || worker.operations || worker.stopping) throw new Error('Session operation in progress');
       if (worker.remoteAttached) {
-        const target = runtimeUpdateTarget(worker);
         transition = true;
         let handoff: ReturnType<RemoteManager['pauseForMaintenance']> | undefined;
         let restored = false, remoteRestored = false;
         try {
           await runtimes.assertIdle(worker, { stopHost: true, previewRemotePause: true, verifyState: true });
           runtimes.assertUpdateRestorable(worker);
-          if (!runtimes.isUpdateTargetCurrent(target) || externallyOwned(worker)) throw new Error('Session operation in progress');
+          if (!runtimes.isBindingCurrent(binding) || externallyOwned(worker)) throw new Error('Session operation in progress');
           handoff = remote.pauseForMaintenance(worker);
           await handoff.ready;
+          if (!runtimes.isBindingCurrent(binding) || externallyOwned(worker)) throw new Error('Session operation in progress');
           await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
-            ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+            ...authEnvironment(), ...(binding.sessionId && preferences.workspaceSessionRedirects?.[binding.sessionId] ? movedSessionEnvironment() : {}),
           });
           restored = true;
         } finally {
           try {
-            if (handoff) remoteRestored = await handoff.finish(restored || runtimes.isUpdateTargetCurrent(target) ? worker : undefined);
+            if (handoff) remoteRestored = await handoff.finish(restored || runtimes.isBindingCurrent(binding) ? worker : undefined);
           } finally { transition = false; }
         }
         return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
@@ -2981,7 +2992,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const sessionFile = state?.sessionFile && existsSync(state.sessionFile) ? state.sessionFile : undefined;
       if (!sessionFile && isTaskWorktreePath(cwd)) throw new Error('Send a message to save this task before restarting');
       transition = true;
-      try { await runtimes.assertIdle(worker, { stopHost: true }); await runtimes.remove(worker); }
+      try {
+        await runtimes.assertIdle(worker, { stopHost: true });
+        if (!runtimes.isBindingCurrent(binding) || externallyOwned(worker)) throw new Error('Session operation in progress');
+        await runtimes.remove(worker);
+      }
       finally { transition = false; }
       return connect(cwd, sessionFile, false,
         Boolean(state?.sessionId && preferences.workspaceSessionRedirects?.[state.sessionId]), surface, task ? state?.sessionId : undefined);

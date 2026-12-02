@@ -17,7 +17,12 @@ class Transport implements WorkerTransport {
   env: NodeJS.ProcessEnv = {};
   args: string[] = [];
   constructor(private id: string) {}
-  start(_node: string, _entry: string, _cwd: string, env: NodeJS.ProcessEnv, args: string[] = []) { this.env = env; this.args = args; }
+  start(_node: string, _entry: string, _cwd: string, env: NodeJS.ProcessEnv, args: string[] = []) {
+    this.env = env;
+    this.args = args;
+    const resumeAt = args.indexOf('--session-id');
+    if (resumeAt >= 0) this.id = args[resumeAt + 1];
+  }
   async request(type: string, args?: Record<string, unknown>) {
     this.calls.push({ type, args });
     if (type === 'get_state') return { sessionId: this.id, isStreaming: false };
@@ -31,7 +36,7 @@ class Transport implements WorkerTransport {
 }
 async function fixture(beforePrompt?: (worker: import('../electron/session-runtimes').SessionRuntime, message: string) => Promise<void>,
   remote?: ConstructorParameters<typeof SessionCollaboration>[4], attachments?: SessionAttachmentExports,
-  openPreview?: ConstructorParameters<typeof SessionCollaboration>[6]) {
+  openPreview?: ConstructorParameters<typeof SessionCollaboration>[6], assertSendAvailable?: () => void) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const pool: SessionRuntimes = new SessionRuntimes(event => events.push(event), () => {
@@ -41,7 +46,8 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   }, { beforePrompt, launch: worker => broker.attach(worker), dispose: worker => broker.detach(worker) });
   const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message));
   const broker: SessionCollaboration = new SessionCollaboration(pool, 'extension.mjs', () => 'zh',
-    (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview);
+    (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview,
+    undefined, undefined, assertSendAvailable);
   await broker.start();
   const a = await pool.open('node', 'step', 'workspace-a', {});
   const b = await pool.open('node', 'step', 'workspace-b', {});
@@ -301,6 +307,73 @@ test('pending approval cannot deliver after target removal or source cancellatio
     } finally { await f.close(); }
   }
 });
+
+test('pending approval cannot deliver or queue after the target runtime restarts', async () => {
+  for (const busy of [false, true]) {
+    const f = await fixture();
+    try {
+      const { id, rpc } = f.b;
+      const sessionId = f.b.state!.sessionId!;
+      const pending = f.broker.dispatch(f.a, { action: 'send', sessionId, message: 'one message' });
+      await f.pool.refresh(f.b, 'node', 'step', {});
+      assert.equal(f.pool.require(id), f.b);
+      assert.equal(f.b.state?.sessionId, sessionId);
+      assert.notEqual(f.b.rpc, rpc);
+      f.b.busy = busy;
+      f.approve(true);
+      await assert.rejects(pending, /Target session changed/);
+      assert.equal(f.queue.list(f.b).length, 0);
+      assert.ok(!f.transports.some(transport => transport.calls.some(call => call.type === 'prompt')));
+    } finally { await f.close(); }
+  }
+});
+
+test('an approved direct send starts a turn on the original idle target', async () => {
+  const f = await fixture();
+  try {
+    const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'one message' });
+    f.approve(true);
+    assert.deepEqual(await pending, {
+      delivered: true, sessionId: 'session-1', delivery: 'started', note: 'Delivery acknowledgement, not task completion',
+    });
+    const prompts = f.transports[1].calls.filter(call => call.type === 'prompt');
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].args?.streamingBehavior, 'followUp');
+    assert.match(String(prompts[0].args?.message), /one message/);
+    assert.equal(f.queue.list(f.b).length, 0);
+  } finally { await f.close(); }
+});
+
+test('an approved direct send is canceled if the source disconnects during prompt preparation', async () => {
+  const controller = new AbortController();
+  const f = await fixture(async () => { controller.abort(); });
+  try {
+    const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'one message' }, controller.signal);
+    f.approve(true);
+    await assert.rejects(pending, /Source session connection expired/);
+    assert.ok(!f.transports[1].calls.some(call => call.type === 'prompt'));
+    assert.equal(f.b.submissions, 0);
+    assert.equal(f.b.operations, 0);
+  } finally { await f.close(); }
+});
+
+for (const boundary of ['before approval', 'during approval', 'during prompt preparation'] as const) {
+  test(`peer send cannot cross a shared mutation starting ${boundary}`, async () => {
+    let mutating = boundary === 'before approval';
+    const f = await fixture(boundary === 'during prompt preparation' ? async () => { mutating = true; } : undefined,
+      undefined, undefined, undefined, () => { if (mutating) throw new Error('Shared settings operation in progress'); });
+    try {
+      f.b.busy = boundary !== 'during prompt preparation';
+      const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'one message' });
+      const rejected = assert.rejects(pending, /Shared settings operation in progress/);
+      if (boundary === 'during approval') mutating = true;
+      if (f.a.pendingUI.size) f.approve(true);
+      await rejected;
+      assert.ok(!f.transports[1].calls.some(call => call.type === 'prompt'));
+      assert.equal(f.queue.list(f.b).length, 0);
+    } finally { await f.close(); }
+  });
+}
 
 test('loopback endpoint rejects browser origins and expired or invalid per-worker tokens', async () => {
   const f = await fixture();

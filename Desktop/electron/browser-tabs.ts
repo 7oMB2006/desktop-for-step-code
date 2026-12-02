@@ -16,7 +16,7 @@ type Tab = { view: WebContentsView; info: BrowserTab; owner: string; navigation:
   automationScope?: AutomationScope; initialLoad?: Promise<void>; playwright?: PlaywrightPreview; onPlaywrightUserStop?: () => void;
   document: number; attached?: boolean };
 type TabOptions = { local?: { path: string; origin: string }; activate?: boolean; previewOrigin?: string;
-  automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile };
+  automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile; beforeInitialNavigation?: () => void };
 type Conversation = { activeId?: string };
 export type BrowserHandoff = { id: string; document: number; origin: string; mode: BrowserHandoffMode;
   persistentWorker?: string; worker?: string };
@@ -148,16 +148,31 @@ export class BrowserTabs {
       load: tab.info.error ? 'failed' : tab.info.loading ? 'loading' : 'loaded' } as const;
   }
   async startPlaywright(owner: string, worker: string, { url, scope }: { url: string; scope: AutomationScope }, signal: AbortSignal | undefined,
-    takeReveal: () => boolean, onUserStop?: () => void) {
-    if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
+    takeReveal: () => boolean, assertCurrent: () => void, onUserStop?: () => void) {
+    const assertCanStart = () => {
+      assertCurrent();
+      if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
+    };
+    assertCanStart();
     const signedIn = scope.kind === 'public' && scope.signedIn;
     const publicProxy = scope.kind === 'public' && !signedIn ? await (this.publicProxy ??= new PublicBrowserProxy()).start() : undefined;
-    if (signal?.aborted || this.disposed || this.automation.has(worker)) throw new Error('Preview cannot start');
-    let tab = scope.kind === 'local' ? [...this.tabs.values()].find(value => value.owner === owner
+    assertCanStart();
+    const existing = scope.kind === 'local' ? [...this.tabs.values()].find(value => value.owner === owner
       && value.automationScope?.kind === 'local' && value.automationScope.origin === scope.origin
       && value.info.url === url && !value.info.error && !value.playwright) : undefined;
-    tab ??= this.createTab(owner, url, { automationScope: scope, activate: false, publicProxy, profile: signedIn ? 'agent' : undefined });
-    return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop);
+    const tab: Tab = existing ?? this.createTab(owner, url, { automationScope: scope, activate: false,
+      publicProxy, profile: signedIn ? 'agent' : undefined,
+      beforeInitialNavigation: () => {
+        assertCurrent();
+        // The deferred network setup runs after connectPlaywright has reserved the tab.
+        if (signal?.aborted || this.automation.get(worker) !== tab) throw new Error('Playwright preview permission ended');
+      } });
+    try {
+      return await this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop, assertCurrent);
+    } catch (error) {
+      if (!existing && !tab.navigation && this.tabs.get(tab.info.id) === tab) this.closeTab(tab);
+      throw error;
+    }
   }
   private handoffOrigin(tab: Tab) {
     if (tab.view.webContents.isDestroyed() || tab.info.localFile || tab.info.loading || tab.info.error || tab.playwright) return;
@@ -214,7 +229,7 @@ export class BrowserTabs {
     return this.connectPlaywright(tab, worker, { kind: 'attached', origin: grant.origin }, signal, () => false, onUserStop);
   }
   private async connectPlaywright(target: Tab, worker: string, scope: AutomationScope, signal: AbortSignal | undefined,
-    takeReveal: () => boolean, onUserStop?: () => void) {
+    takeReveal: () => boolean, onUserStop?: () => void, assertCurrent?: () => void) {
     const contents = target.view.webContents;
     const lease = new PlaywrightPreview(contents, scope, () => {
       if (target.playwright !== lease) return;
@@ -242,9 +257,12 @@ export class BrowserTabs {
     signal?.addEventListener('abort', abort, { once: true });
     try {
       await target.initialLoad;
+      if (target.playwright !== lease) throw new Error('Playwright preview permission ended');
       if (target.info.error || signal?.aborted) throw new Error('Browser page did not load');
+      assertCurrent?.();
       await lease.start(this.playwrightViewport(target));
       if (target.playwright !== lease || signal?.aborted) throw new Error('Playwright preview permission ended');
+      assertCurrent?.();
       target.info.testing = true;
       const reveal = takeReveal();
       if (reveal) {
@@ -375,7 +393,7 @@ export class BrowserTabs {
     return this.snapshot();
   }
   private createTab(owner: string, address = 'about:blank',
-    { local, activate = true, previewOrigin, automationScope, publicProxy, profile }: TabOptions = {}): Tab {
+    { local, activate = true, previewOrigin, automationScope, publicProxy, profile, beforeInitialNavigation }: TabOptions = {}): Tab {
     if (this.disposed || this.window.isDestroyed()) throw new Error('Browser is closed');
     if (!owner) throw new Error('No browser conversation is active');
     if (this.tabs.size >= MAX_BROWSER_TABS) throw new Error('Browser tab limit reached');
@@ -529,18 +547,19 @@ export class BrowserTabs {
       if (items.length) Menu.buildFromTemplate(items).popup({ window: this.window });
     });
     this.changed();
+    const loadWhenReady = () => {
+      if (url === 'about:blank' || this.tabs.get(id) !== tab || contents.isDestroyed()) return;
+      beforeInitialNavigation?.();
+      return this.load(tab, url);
+    };
     if (profile === 'agent') {
       contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-      tab.initialLoad = this.prepareAgentNetwork().then(() => {
-        if (url !== 'about:blank' && this.tabs.get(id) === tab && !contents.isDestroyed()) return this.load(tab, url);
-      }).catch(() => { tab.info.error = 'Browser profile was unavailable'; update(); });
+      tab.initialLoad = this.prepareAgentNetwork().then(loadWhenReady, () => { tab.info.error = 'Browser profile was unavailable'; update(); });
     } else if (publicProxy) {
       contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
       tab.initialLoad = contents.session.setProxy({
         mode: 'fixed_servers', proxyRules: publicProxy, proxyBypassRules: '<-loopback>',
-      }).then(() => {
-        if (this.tabs.get(id) === tab && !contents.isDestroyed()) return this.load(tab, url);
-      });
+      }).then(loadWhenReady);
     } else if (url !== 'about:blank') tab.initialLoad = this.load(tab, url);
     else if (activate && this.bounds) { this.window.webContents.focus(); this.emit({ type: 'address', context: this.context }); }
     this.render();
@@ -648,14 +667,17 @@ export class BrowserTabs {
   close(id: string): BrowserSnapshot {
     const tab = this.require(id);
     tab.onPlaywrightUserStop?.();
-    if (this.activeTab() === tab) {
+    this.closeTab(tab);
+    return this.snapshot();
+  }
+  private closeTab(tab: Tab) {
+    if (this.conversations.get(tab.owner)?.activeId === tab.info.id) {
       const siblings = [...this.tabs.values()].filter(item => item.owner === tab.owner);
       const index = siblings.indexOf(tab);
-      this.conversations.set(this.owner, { activeId: (siblings[index + 1] ?? siblings[index - 1])?.info.id });
+      this.conversations.set(tab.owner, { activeId: (siblings[index + 1] ?? siblings[index - 1])?.info.id });
     }
     this.destroy(tab);
     this.render(); this.changed();
-    return this.snapshot();
   }
   private destroy(tab: Tab) {
     this.cancelHandoff(tab);

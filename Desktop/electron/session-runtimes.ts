@@ -38,21 +38,19 @@ export interface WorkerTransport {
   stopForUpdate?(): Promise<void>;
   hasNoJobPayload?(): Promise<boolean>;
 }
-export interface RuntimeUpdateTarget {
+export interface RuntimeBinding {
   readonly worker: SessionRuntime;
   readonly rpc: WorkerTransport;
   readonly sessionId: string | undefined;
   readonly epoch: string | undefined;
 }
-export function runtimeUpdateTarget(worker: SessionRuntime): RuntimeUpdateTarget {
+export function runtimeBinding(worker: SessionRuntime): RuntimeBinding {
   return { worker, rpc: worker.rpc, sessionId: worker.state?.sessionId, epoch: worker.startup?.startupEpoch };
 }
-export function sameRuntimeUpdateTarget(left: RuntimeUpdateTarget, right: RuntimeUpdateTarget) {
+export function sameRuntimeBinding(left: RuntimeBinding, right: RuntimeBinding) {
   return left.worker === right.worker && left.rpc === right.rpc && left.sessionId === right.sessionId && left.epoch === right.epoch;
 }
-export interface RuntimeUpdateLease {
-  readonly worker: SessionRuntime;
-  readonly rpc: WorkerTransport;
+export interface RuntimeUpdateLease extends RuntimeBinding {
   readonly sessionId: string;
   readonly sessionFile?: string;
   readonly state: RuntimeState;
@@ -211,8 +209,8 @@ export class SessionRuntimes {
     this.drainingTransports.set(transport, stop);
     return stop;
   }
-  isUpdateTargetCurrent(target: RuntimeUpdateTarget) {
-    return this.workers.get(target.worker.id) === target.worker && sameRuntimeUpdateTarget(runtimeUpdateTarget(target.worker), target);
+  isBindingCurrent(binding: RuntimeBinding) {
+    return this.workers.get(binding.worker.id) === binding.worker && sameRuntimeBinding(runtimeBinding(binding.worker), binding);
   }
   get running() { return [...this.workers.values()].some(worker => this.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive || worker.queued
     || worker.status === 'connected' && (worker.launch?.goal?.status === 'active' || hasScheduledCron(worker.cron))); }
@@ -1168,9 +1166,8 @@ export class SessionRuntimes {
     await this.hooks.pluginsReady?.(worker);
   }
   isReleasedForUpdate(lease: RuntimeUpdateLease) {
-    const { worker, rpc, sessionId } = lease;
-    return this.updateLeases.has(lease) && this.workers.get(worker.id) === worker && worker.rpc === rpc
-      && worker.state?.sessionId === sessionId && worker.status === 'disconnected' && worker.mutating;
+    const { worker } = lease;
+    return this.updateLeases.has(lease) && this.isBindingCurrent(lease) && worker.status === 'disconnected' && worker.mutating;
   }
   assertUpdateRestorable(worker: SessionRuntime) {
     const file = worker.state?.sessionFile;
@@ -1189,33 +1186,35 @@ export class SessionRuntimes {
       if (!this.isReleasedForUpdate(lease)) throw new Error('capability:release-unconfirmed');
       return lease.worker;
     }));
-    const owners = workers.map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId }));
+    const owners = workers.map(runtimeBinding);
     for (const worker of workers) {
       if (released.has(worker)) continue;
       if (worker.operations || worker.mutating || worker.stopping) throw new RuntimeIdleError('Session operation in progress');
       await this.assertIdle(worker, { stopHost: false, allowRemote: true, resources: true, verifyState: true });
     }
     if (this.hasUnreleasedTransports) throw new Error('capability:runtime-cleanup-unconfirmed');
-    if (workers.length !== this.workers.size || owners.some(({ worker, rpc, sessionId }) =>
-      this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
-      || !released.has(worker) && (worker.status !== 'connected' || worker.operations || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
-        || worker.btwActive || hasBackgroundWork(worker) || worker.launch?.goal?.status === 'active'
-        || cronBlocksResourceWrite(worker.cron, { resources: true })))
+    if (workers.length !== this.workers.size || owners.some(binding => {
+      const { worker } = binding;
+      return !this.isBindingCurrent(binding)
+        || !released.has(worker) && (worker.status !== 'connected' || worker.operations || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
+          || worker.btwActive || hasBackgroundWork(worker) || worker.launch?.goal?.status === 'active'
+          || cronBlocksResourceWrite(worker.cron, { resources: true }));
+    })
       || leases.some(lease => !this.isReleasedForUpdate(lease))) throw new RuntimeIdleError('Session operation in progress');
   }
-  async releaseForUpdate(targets: readonly RuntimeUpdateTarget[], released: RuntimeUpdateLease[], beforeStop?: (target: RuntimeUpdateTarget) => Promise<void>) {
+  async releaseForUpdate(targets: readonly RuntimeBinding[], released: RuntimeUpdateLease[], beforeStop?: (target: RuntimeBinding) => Promise<void>) {
     for (const target of targets) {
       await this.assertUpdateIdle(released);
       const { worker } = target;
-      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       if (beforeStop) await beforeStop(target);
-      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       await this.assertIdle(worker, { stopHost: true, resources: true, verifyState: true });
-      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       if (worker.remoteAttached || worker.status !== 'connected' || !worker.state?.sessionId || !worker.rpc.stopForUpdate
         || worker.operations || worker.mutating || worker.stopping) throw new Error('capability:release-unconfirmed');
       this.assertUpdateRestorable(worker);
-      const lease: RuntimeUpdateLease = { worker, rpc: worker.rpc, sessionId: worker.state.sessionId,
+      const lease: RuntimeUpdateLease = { ...target, sessionId: worker.state.sessionId,
         sessionFile: worker.state.sessionFile && existsSync(worker.state.sessionFile) ? worker.state.sessionFile : undefined,
         state: worker.state, model: worker.modelUnavailable?.model ?? worker.state.model,
         thinkingLevel: worker.modelUnavailable ? undefined : worker.state.thinkingLevel,
@@ -1227,10 +1226,14 @@ export class SessionRuntimes {
       this.hooks.dispose?.(worker);
       try {
         await this.stopTracked(lease.rpc, () => lease.rpc.stopForUpdate!());
+        if (!this.isBindingCurrent(lease) || worker.status !== 'disconnected' || !worker.mutating)
+          throw new Error('capability:runtime-changed');
         this.updateLeases.add(lease);
         released.push(lease);
       } catch (error) {
-        worker.mutating = false; worker.failed = true;
+        if (this.isBindingCurrent(lease) && worker.status === 'disconnected') {
+          worker.mutating = false; worker.failed = true;
+        }
         throw error;
       } finally { this.publish(); }
     }

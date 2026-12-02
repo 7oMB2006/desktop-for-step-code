@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { SessionRuntimes, taskOutcome, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
+import { SessionRuntimes, taskOutcome, type DesktopHookRuntimeEvent, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
 import { WORKSPACE_POLICY, DESKTOP_SYSTEM_POLICY, DESKTOP_CRON_POLICY, desktopSystemPolicy } from '../electron/workspace-policy';
 import type { RuntimeEvent } from '../src/contracts';
 import { QUESTION_TITLE } from '../src/questionnaire';
@@ -41,6 +41,125 @@ function fixture(hooks: ConstructorParameters<typeof SessionRuntimes>[2] = {}) {
   const open = (cwd = `workspace-${transports.length}`) => pool.open('node', 'step', cwd, {});
   return { pool, transports, events, open };
 }
+
+function hookUser(transport: Transport, text: string, timestamp = 100) {
+  transport.receive({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text }], timestamp } });
+}
+
+function hookFinish(transport: Transport) {
+  transport.receive({ type: 'message_end', message: { role: 'assistant', content: 'private reply', stopReason: 'stop' } });
+  transport.receive({ type: 'agent_end' });
+  transport.receive({ type: 'agent_settled' });
+}
+
+test('Hooks correlate accepted local input and sanitize tool phases while backgrounded', async () => {
+  const signals: DesktopHookRuntimeEvent[] = [];
+  let epoch = 14;
+  const { pool, transports, events, open } = fixture({
+    desktopHookEpoch: () => epoch, desktopHookEvent: (_worker, event) => signals.push(event),
+  });
+  try {
+    const owner = await open('same-workspace');
+    const peer = await open('another-workspace');
+    const [transport, peerTransport] = transports;
+    const request = transport.request.bind(transport);
+    let accept!: () => void;
+    let observed!: () => void;
+    const dispatched = new Promise<void>(resolve => { observed = resolve; });
+    transport.request = (type, args) => type === 'prompt' ? new Promise(resolve => {
+      accept = () => resolve({});
+      observed();
+    }) : request(type, args);
+    const sent = pool.submitPrompt(owner, { message: 'secret user input' }, true, 600000, undefined, undefined, true);
+    await dispatched;
+    transport.receive({ type: 'agent_start' });
+    hookUser(transport, 'secret user input');
+    transport.receive({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'secret call ID', args: { command: 'secret command' } });
+    epoch = 15;
+    transport.receive({ type: 'tool_execution_update', toolName: 'bash', toolCallId: 'secret call ID', partialResult: { content: 'secret partial' } });
+    assert.equal(signals.length, 0);
+    epoch = 16;
+    accept();
+    await sent;
+    const runId = signals[0].runId;
+    assert.equal(pool.active, peer);
+    assert.ok(pool.ownsDesktopHookRun(owner, runId));
+    assert.equal(pool.ownsDesktopHookRun(owner, runId, true), false);
+    peerTransport.receive({ type: 'agent_start' });
+    hookUser(peerTransport, 'secret user input');
+    hookFinish(peerTransport);
+    transport.receive({ type: 'desktop_task_completed', desktopHookRunId: 'forged notice' });
+    transport.receive({ type: 'tool_execution_end', toolName: 'bash', toolCallId: 'secret call ID',
+      desktopHookRunId: 'forged marker', isError: true, notExecuted: { kind: 'blocked', reason: 'secret reason' },
+      result: { content: 'secret result' } });
+    hookFinish(transport);
+    transport.receive({ type: 'agent_end' });
+    await pool.read(owner);
+    assert.deepEqual(signals.map(event => event.type), ['run.started', 'tool.phase', 'tool.phase', 'tool.phase', 'task.completed']);
+    const phases = signals.filter(event => event.type === 'tool.phase');
+    assert.deepEqual(phases.map(event => [event.phase, event.category, event.outcome]), [
+      ['announced', 'command', undefined], ['updated', 'command', undefined], ['ended', 'command', 'not_executed'],
+    ]);
+    assert.equal(new Set(phases.map(event => event.callId)).size, 1);
+    assert.ok(signals.every(event => event.runId === runId && event.sessionId === owner.state?.sessionId));
+    assert.deepEqual(signals.map(event => event.epoch), [14, 14, 15, 16, 16]);
+    assert.doesNotMatch(JSON.stringify(signals), /secret|private|forged/);
+    assert.ok(events.some(event => event.type === 'desktop_task_completed' && event.desktopHookRunId === runId));
+    assert.ok(events.every(event => event.desktopHookRunId === undefined || event.desktopHookRunId === runId));
+    assert.ok(pool.ownsDesktopHookRun(owner, runId, true));
+    transport.receive({ type: 'agent_start' });
+    assert.equal(pool.ownsDesktopHookRun(owner, runId), false);
+  } finally { await pool.stopAll(); }
+});
+
+test('Hooks exclude non-local, disconnected, transformed and scheduled inputs', async () => {
+  const signals: DesktopHookRuntimeEvent[] = [];
+  const { pool, transports, open } = fixture({ desktopHookEpoch: () => 4,
+    desktopHookEvent: (_worker, event) => signals.push(event) });
+  try {
+    for (const origin of ['remote', 'cron', 'transformed', 'replacement'] as const) {
+      const worker = await open(origin);
+      const transport = transports.at(-1)!;
+      if (origin === 'cron') worker.cron = { version: 1, status: 'unavailable', jobs: [] };
+      await pool.submitPrompt(worker, { message: 'local input' }, true, 600000, undefined, undefined, origin !== 'remote');
+      if (origin === 'replacement') await pool.suspend([worker]);
+      transport.receive({ type: 'agent_start' });
+      hookUser(transport, origin === 'transformed' ? 'different source' : 'local input');
+      hookFinish(transport);
+    }
+    assert.deepEqual(signals, []);
+  } finally { await pool.stopAll(); }
+});
+
+test('Hooks keep native recovery in one run and stop attributing progress after a mixed input', async () => {
+  const signals: DesktopHookRuntimeEvent[] = [];
+  const { pool, transports, open } = fixture({ desktopHookEpoch: () => 4,
+    desktopHookEvent: (_worker, event) => signals.push(event) });
+  try {
+    const worker = await open();
+    const [transport] = transports;
+    const send = () => pool.submitPrompt(worker, { message: 'local input' }, true, 600000, undefined, undefined, true);
+    await send();
+    transport.receive({ type: 'agent_start' });
+    hookUser(transport, 'local input');
+    transport.receive({ type: 'message_end', message: { role: 'assistant', content: '', stopReason: 'length', incomplete: 'length' } });
+    transport.receive({ type: 'agent_end', willRetry: false });
+    transport.receive({ type: 'agent_start' });
+    hookFinish(transport);
+    await Promise.resolve();
+    assert.deepEqual(signals.map(event => event.type), ['run.started', 'task.completed']);
+    assert.equal(signals[0].runId, signals[1].runId);
+    await send();
+    transport.receive({ type: 'agent_start' });
+    hookUser(transport, 'local input', 200);
+    await Promise.resolve();
+    hookUser(transport, 'local input', 201);
+    hookFinish(transport);
+    await Promise.resolve();
+    assert.deepEqual(signals.slice(2).map(event => event.type), ['run.started', 'run.closed']);
+    assert.equal(signals[2].runId, signals[3].runId);
+  } finally { await pool.stopAll(); }
+});
 
 test('a snapshot rejected after its runtime is retired does not fail the current view', async () => {
   const { pool, open, transports } = fixture();

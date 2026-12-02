@@ -35,6 +35,7 @@ export const acceptanceGroups = {
     'verify-plugin-input-mcp.mjs',
     'verify-desktop-tray.mjs',
     'verify-notifications.mjs',
+    'verify-hooks-electron.mjs',
     'verify-notice-toast.mjs',
     'verify-composer-menu.mjs',
     'verify-command-dispatch.mjs',

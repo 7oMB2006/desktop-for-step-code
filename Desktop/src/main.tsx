@@ -10,7 +10,7 @@ import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, MessageCircleQuestion, Plug } from 'lucide-react';
+import { BarChart3, MessageCircleQuestion, Plug, Zap } from 'lucide-react';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -134,6 +134,7 @@ import { SpeechInput } from './SpeechInput';
 import { SpeechSettings } from './SpeechSettings';
 import { appendSpeechText } from './speech-segments';
 import { NotificationSettings } from './NotificationSettings';
+import { HooksSettings } from './HooksSettings';
 import { SessionTitleSetting } from './SessionTitleSetting';
 import { GlobalInstructionsSettings, useGlobalInstructionsEditor } from './GlobalInstructionsSettings';
 import { InterfaceSettings } from './InterfaceSettings';
@@ -1712,6 +1713,7 @@ function App() {
     ['web-search', WorldSearchIcon, '联网搜索', 'Web search'],
     ...(!isMini ? [['browser', Globe, '内置浏览器', 'Built-in browser'] as const] : []),
     ['plugins', Plug, '插件', 'Plugins'], ['mcp', McpIcon, 'MCP', 'MCP'], ['skills', BookOpen, 'Skills', 'Skills'],
+    ...(!isMini ? [['hooks', Zap, 'Hooks', 'Hooks'] as const] : []),
     ['subagents', Bot, '子代理', 'Subagents'],
     ['instructions', FileText, '全局指令', 'Global instructions'], ['general', SunMoon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Pencil, '外观', 'Appearance'],
@@ -3376,6 +3378,7 @@ function App() {
       <div key={tab} ref={settingsContent} hidden={searchingSettings} className={`settings-content${tab === 'skills' ? ' is-skills' : tab === 'subagents' ? ' is-subagents' : ''}`}
         onFocusCapture={revealFocusedTextField}>
       {tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
+        : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
         : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={openBrowserProfile}/>
         : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>

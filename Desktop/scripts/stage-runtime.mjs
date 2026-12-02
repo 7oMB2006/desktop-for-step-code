@@ -138,6 +138,8 @@ await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'))
 await cp('electron/capability-failure.mjs', join(runtime, 'capability-failure.mjs'));
 await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.mjs'));
 await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
+await cp('electron/plugin-hooks.mjs', join(runtime, 'plugin-hooks.mjs'));
+await cp('electron/hooks-schema.mjs', join(runtime, 'hooks-schema.mjs'));
 await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
 await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
 await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));

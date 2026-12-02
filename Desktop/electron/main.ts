@@ -14,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
-import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type SessionRuntime } from './session-runtimes';
+import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type DesktopHookRuntimeEvent, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -47,6 +47,8 @@ import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, withPluginHostAccount } from './plugin-host-account';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
 import { isProjectTrustInput, trustProject } from './project-trust';
+import { HookProjects } from './hook-projects';
+import { HooksService } from './hooks-service';
 import { CronManagement, cronJobs, cronScheduling, type CronRuntimeJob, type SavedCronJobs } from './cron-management';
 import { hasScheduledCron, pendingCronJob } from './cron-state';
 import { CronBindings } from './cron-bindings';
@@ -362,6 +364,11 @@ const globalInstructions = new GlobalInstructionsStore(join(dataRoot, 'agent'));
 const outdatedInstructions = new WeakSet<SessionRuntime>();
 const independentRoot = join(app.getPath('userData'), 'workspaces', 'independent');
 const pathKey = (path: string) => normalizedWorkspaceKey(resolve(path), process.platform);
+const hookProjects = new HookProjects({
+  registered: () => preferences.workspaces,
+  name: path => preferences.workspaceNames?.[pathKey(path)],
+  trusted: async cwd => await admin.request('project_trust_state', { cwd }, 1500) === true,
+});
 function browserOwner(draft: typeof sessionDraft, worker?: SessionRuntime) {
   return composerKey(draft ? { draftId: draft.id } : worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined);
 }
@@ -418,6 +425,8 @@ async function refreshThemePacks() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
+  beforeHookPluginChange: id => hooks.invalidatePlugin(id),
+  afterHookPluginChange: () => { void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
     if (instance) pluginHosts.invalidateInstance(instance);
     else { pluginHosts.invalidate(); pluginConfirmations.invalidate(); }
@@ -621,6 +630,8 @@ const miniMethods = new Set([
   'updateState', 'summary', 'workflows', 'themeScene', 'themePoster', 'themeImage',
   'customBackgroundState', 'customBackgroundImage',
 ]);
+const hookMethods = new Set(['hookSettings', 'hookSaveUser', 'hookPreviewProject', 'hookImportProject', 'hookSetEnabled',
+  'hookPluginSettings', 'hookSetPluginEnabled', 'hookProgress']);
 function requireComposerOwner(input: unknown): ComposerOwner {
   const owner = composers.owner(parseComposerOwner(input));
   if ('draftId' in owner) {
@@ -657,9 +668,38 @@ const sessionTitles = new SessionTitles({
   fetch: providerFetch,
   diagnostic: details => { void crashLog.record('session-title', new Error('Automatic session title failed'), details); },
 });
+const hookWorkspace = new WeakMap<SessionRuntime, Promise<string | undefined>>();
+const hookRun = new WeakMap<SessionRuntime, { runId: string; sessionId: string; project: Promise<string | undefined> }>();
+function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent) {
+  if (event.type === 'run.started') {
+    const project = hookWorkspace.get(worker);
+    if (project) hookRun.set(worker, { runId: event.runId, sessionId: event.sessionId, project });
+    return;
+  }
+  const target = hookRun.get(worker);
+  if (!target || target.runId !== event.runId) return;
+  if (event.type === 'run.closed') {
+    void target.project.then(ref => { if (ref) hooks.clearRun(ref, target.sessionId, target.runId); });
+    return;
+  }
+  const epoch = event.epoch;
+  const current = () => !quitting && !quitPending && !updateInstalling && hooks.epoch === epoch
+    && hookRun.get(worker) === target && runtimes.ownsDesktopHookRun(worker, target.runId, event.type === 'task.completed');
+  void target.project.then(ref => {
+    if (!ref || !current()) return;
+    if (event.type === 'task.completed') hooks.publish(ref, target.sessionId, target.runId, { type: event.type }, current);
+    if (event.type === 'tool.phase') hooks.publish(ref, target.sessionId, target.runId, {
+      type: 'tool.progress', callId: event.callId, category: event.category, phase: event.phase, outcome: event.outcome,
+    }, current);
+  }).catch(() => {});
+}
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   if (event.type === 'desktop_runtimes') browser?.sync();
   notifications.handle(event);
+  if (event.desktopHookRunId) {
+    const { desktopHookRunId: _runId, ...publicEvent } = event;
+    event = publicEvent;
+  }
   if (taskbarBadge) {
     if (event.type === 'desktop_task_completed' && event.sessionId) taskbarBadge.complete(event.sessionId);
     else if (event.type === 'agent_start') {
@@ -715,6 +755,9 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   if (consumed) pendingMessages.publish(queueWorker!);
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
 }, undefined, {
+  desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
+  desktopHookEpoch: () => hooks.epoch,
+  desktopHookEvent: runtimeHookEvent,
   backgroundAvailable: () => runtimeManifest.patches?.includes('desktop-subagent-redaction') === true,
   backgroundCommandsAvailable: () => runtimeManifest.patches?.includes('desktop-background-command-state') === true,
   retain: worker => worker.cronGated || worker.id === miniView.runtimeId || openingSessions.has(worker.state?.sessionId ?? '')
@@ -767,6 +810,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     await restoreSelectedModel(worker, expected, preferences.language);
   },
   launch: worker => {
+    if (preferences.workspaces.length) hookWorkspace.set(worker, hookProjects.workspace(worker.cwd).catch(() => undefined));
     if (preparingExternal) externalPreparing.add(worker);
     usageEstimates.attach(worker);
     const launch = collaboration.attach(worker);
@@ -780,6 +824,10 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
         '--extension', join(runtimeRoot, 'desktop-web-search.mjs')] };
   },
   dispose: worker => {
+    const target = hookRun.get(worker);
+    hookRun.delete(worker);
+    hookWorkspace.delete(worker);
+    if (target) void target.project.then(ref => { if (ref) hooks.clearRun(ref, target.sessionId, target.runId); });
     localPreviewRuns.delete(worker);
     browser?.stopPlaywright(worker.id);
     sessionTitles.cancel(worker);
@@ -834,6 +882,27 @@ const notifications = new DesktopNotifications({
     else send();
   },
 });
+const hooks = new HooksService({
+  root: app.getPath('userData'),
+  projects: () => hookProjects.list(),
+  projectTrusted: ref => hookProjects.trusted(ref),
+  plugins: instances => capabilityService.hookInstallations(instances),
+  notify: ({ sessionId, runId, isCurrent }) => {
+    const owner = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === sessionId
+      && runtimes.ownsDesktopHookRun(worker, runId, true));
+    return owner && isCurrent() ? notifications.hookCompletion(owner.id, sessionId, runId) : 'suppressed';
+  },
+});
+async function hookPluginRef(input: unknown) {
+  const ref = text(input, 80);
+  let installed = capabilityService.hookPluginRef(ref);
+  if (!installed) {
+    await hooks.refreshPlugins();
+    installed = capabilityService.hookPluginRef(ref);
+  }
+  if (!installed) throw new Error('hooks:stale-plugin');
+  return installed;
+}
 const bvrBridge = new BvrBridge(dataRoot, runtimes, () => appliedAuthData,
   () => settingsMutation || providerSettingsPending || providerApplyFailed || quitting || quitPending,
   () => preferences.language, (input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
@@ -2711,6 +2780,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const previous = preferences;
       transition = true;
       try {
+        const hookProject = await hookProjects.workspace(path);
+        if (hookProject) await hooks.forgetProject(hookProject);
         preferences = next;
         try { await savePreferences(); } catch (error) { preferences = previous; throw error; }
         if (startupWorkspaceIssue && pathKey(startupWorkspaceIssue) === pathKey(path)) startupWorkspaceIssue = undefined;
@@ -2749,6 +2820,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           pathKey(preferences.workspace) === pathKey(path);
         await assertRelocationIdle();
         const previous = preferences;
+        const hookProject = await hookProjects.workspace(path);
+        if (hookProject) await hooks.forgetProject(hookProject);
         preferences = next;
         try { await savePreferences(); } catch (error) { preferences = previous; throw error; }
         for (const worker of peers()) await runtimes.remove(worker);
@@ -3478,7 +3551,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
               && !(payload.message as string).trimStart().startsWith('/'))
               localPreviewRuns.set(worker, { startedAt: Date.now(), playwrightRevealed: false,
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
-            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent)
+            const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
+              && !promptLaunch?.ultracode && !externallyOwned(worker) && hookWorkspace.has(worker);
+            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, undefined, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;
             if (type === 'prompt') { restoreReview = undefined; runtimes.publishLaunch(worker); }
@@ -3718,6 +3793,27 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
       const catalog = await capabilityService.catalog();
       return catalog;
+    }
+    case 'hookSettings': return hooks.settings();
+    case 'hookSaveUser': return hooks.saveUser(args[0]);
+    case 'hookSetEnabled': return hooks.setEnabled(args[0]);
+    case 'hookPreviewProject': {
+      const project = text(args[0], 64);
+      return hooks.previewProject(project, await hookProjects.proposal(project));
+    }
+    case 'hookImportProject': {
+      const project = text(args[0], 64), revision = text(args[1], 64);
+      return hooks.importProject(project, await hookProjects.proposal(project), revision);
+    }
+    case 'hookPluginSettings': return hooks.pluginSettings(await hookPluginRef(args[0]));
+    case 'hookSetPluginEnabled': {
+      const input = args[0];
+      return hooks.setPluginEnabled({ ref: await hookPluginRef(input?.ref),
+        projectRef: input?.projectRef, ruleId: input?.ruleId, revision: input?.revision, enabled: input?.enabled });
+    }
+    case 'hookProgress': {
+      if (args[1] !== 'progress') throw new Error('hooks:invalid-view');
+      return hooks.progress(await hookPluginRef(args[0]), args[1], text(args[2], 64));
     }
     case 'capabilitySkillDetail':
     case 'capabilitySkillFile': {
@@ -4171,7 +4267,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
 app.on('will-quit', () => {
   // Schedule a relaunch only after the existing shutdown flow has succeeded.
   if (restartAfterStartupQuit) { restartAfterStartupQuit = false; app.relaunch(); }
-  notifications.dispose(); startupWindow?.destroy(); tray?.dispose(); tray = undefined; localPages.dispose(); updates.dispose(); installer.dispose();
+  notifications.dispose(); startupWindow?.destroy(); tray?.dispose(); tray = undefined;
+  localPages.dispose(); updates.dispose(); installer.dispose();
 });
 app.on('before-quit', event => {
   speech.cancel();
@@ -4227,6 +4324,7 @@ app.on('before-quit', event => {
       await workflowBindings.flush();
       await browser?.finishPlaywright();
       browser?.dispose();
+      await hooks.dispose();
       quitting = true;
       app.quit();
     } catch (error) {
@@ -4499,6 +4597,13 @@ else app.whenReady().then(async () => {
       if (method === 'changeSessionLabel') {
         // This only writes Desktop metadata; do not implicitly apply provider settings.
         if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
+        return handle(method, args, surface);
+      }
+      if (hookMethods.has(method)) {
+        if (surface !== 'main' || quitting || quitPending || updateInstalling || rendererGenerations.get(senderId) !== generation)
+          throw new Error('hooks:unavailable');
+        if (transition && ['hookSaveUser', 'hookImportProject', 'hookSetEnabled', 'hookSetPluginEnabled'].includes(method))
+          throw new Error('hooks:unavailable');
         return handle(method, args, surface);
       }
       if (method === 'navigateSession') {

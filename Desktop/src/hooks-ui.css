@@ -1,0 +1,27 @@
+.hooks-panel { display: grid; gap: 24px; width: min(100%, 760px); min-width: 0; }
+.hooks-panel > section { display: grid; gap: 12px; min-width: 0; scroll-margin: 10px; }
+.hooks-panel h2, .hooks-panel h3, .hooks-panel p { margin: 0; }
+.hooks-panel h3 { font-size: 15px; font-weight: 600; }
+.hooks-panel p, .hooks-panel small { color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
+.hooks-panel .hooks-error { color: var(--danger); }
+.hooks-panel input, .hooks-panel select, .hooks-panel .appearance-select { max-width: 100%; min-width: 0; }
+.hooks-panel label { display: grid; gap: 7px; min-width: 0; margin: 0; }
+.hooks-panel :is(input, select, button, summary) { scroll-margin: 8px; }
+.hooks-panel button { white-space: normal; text-align: start; }
+.hooks-section-heading, .hooks-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.hooks-section-heading { justify-content: space-between; min-height: 30px; }
+.hooks-form {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 14px;
+  padding: 14px; border: 1px solid var(--border); border-radius: 10px;
+}
+.hooks-form > .hooks-actions { grid-column: 1 / -1; }
+.hooks-rows { list-style: none; display: grid; gap: 0; margin: 0; padding: 0 4px; min-width: 0; }
+.hooks-rows li { padding: 10px 0; border-bottom: 1px solid var(--border); min-width: 0; }
+.hooks-rows li:last-child { border-bottom: 0; }
+.hooks-rule-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; }
+.hooks-rule-row > div:first-child { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.hooks-rule-row strong { font-weight: 600; }
+.hooks-receipt-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.hooks-project-control { width: min(100%, 380px); padding: 4px; margin-inline: -4px !important; }
+.hooks-preview { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.hooks-progress-panel { width: min(100%, 760px); margin-inline: auto; padding: 4px 8px; }

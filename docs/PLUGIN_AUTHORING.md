@@ -37,6 +37,7 @@ DFSC 核心保持稳定，负责会话与运行时、权限和私密数据边界
 | 可安装资源 | 插件自己的仓库 | `step.plugin.json`、技能、提示命令、MCP 声明和许可证 |
 | 标准说明 | 插件自己的仓库 | 可选 `dfsc.plugin.json`、包内 Markdown、PNG/JPEG/WebP、教程与署名 |
 | 插件工作区 | 插件自己的仓库声明，宿主绘制 | 可选 `desktop`、包内 Markdown 页面与受限图标，需包含此功能的新宿主构建 |
+| Hooks | 纯声明市场包，宿主执行 | 可选 `dfsc.hooks.json`，用户按项目启用，宿主状态卡只接收脱敏工具状态。见 [Hooks v1](HOOKS.md) |
 | 只读连接 | 宿主固定协议适配，插件声明 | 可选 `desktop.connection` / `agent-bridge-v1`，需用户主动选择本机 profile |
 | 基础配置 | 插件自己的仓库 | 可选 `dfsc.settings.json` 与 `json-file-v1` 原生 stdio 消费者 |
 | 特殊宿主适配 | DFSC 宿主 | BVR 账户桥、StepPage 准备等，不是可自报的通用能力 |

@@ -10,6 +10,7 @@ import { defaultRuntimeBaseline } from '../scripts/runtime-baseline.mjs';
 
 const copiedHelpers = ['admin.mjs', 'windows-runtime-job.ps1', 'capability-admin.mjs', 'capability-failure.mjs',
   'marketplace-refresh.mjs', 'capability-settings.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs',
+  'plugin-hooks.mjs', 'hooks-schema.mjs',
   'theme-composition.mjs', 'plugin-update.mjs', 'plugin-schema-update.mjs', 'plugin-configuration.mjs',
   'session-import.mjs', 'session-history.mjs', 'session-search.mjs', 'steppage-config.mjs', 'usage-overview.mjs',
   'usage-ledger.cjs', 'usage-ledger-overview.mjs',

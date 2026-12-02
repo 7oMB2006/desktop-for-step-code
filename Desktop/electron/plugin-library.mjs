@@ -7,6 +7,7 @@ import semver from 'semver';
 import { parsePluginConfirmations } from './plugin-confirmation-contract.mjs';
 import { digest, object, optionalFile, packageFingerprint, packagePath, plainFile, PluginFileError, readReceipts, scanInstalled } from './plugin-files.mjs';
 import { verifyPackage } from './plugin-read-scope.mjs';
+import { readPluginHooks } from './plugin-hooks.mjs';
 
 const backgroundPluginId = 'custom-background';
 const backgroundProvider = 'custom-background-v1';
@@ -317,7 +318,15 @@ export class PluginLibrary {
             }
           }
         }
-        return { ...publicPlugin, package: { ...metadata, warnings, ref: reference.ref, provenance: descriptor.provenance,
+        let hooks = {};
+        if (descriptor.provenance === 'recorded') {
+          try {
+            if (await readPluginHooks(root, descriptor.id)) hooks = { hooksAvailable: true, hooksProgressAvailable: true };
+          } catch (error) {
+            hooks = { hooksIssue: error.code === 'unsupported-hooks' ? 'unsupported' : 'invalid' };
+          }
+        }
+        return { ...publicPlugin, package: { ...metadata, ...hooks, warnings, ref: reference.ref, provenance: descriptor.provenance,
           configurationAvailable: descriptor.kind === 'installed' && descriptor.provenance === 'recorded'
             && await fileExists(root, 'dfsc.settings.json'),
           hostSettingsAvailable: descriptor.kind === 'installed' && descriptor.provenance === 'recorded'

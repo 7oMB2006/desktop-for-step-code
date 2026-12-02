@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "hooksApiVersion": 1,
+  "actions": [{ "id": "progress-board", "kind": "status-card", "view": "progress" }],
+  "rules": [
+    {
+      "id": "command-progress",
+      "on": "tool.progress",
+      "match": { "category": "command" },
+      "action": { "id": "plugin:dfsc-progress-board/progress-board", "params": {} }
+    }
+  ]
+}

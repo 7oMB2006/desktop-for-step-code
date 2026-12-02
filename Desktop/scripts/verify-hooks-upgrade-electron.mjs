@@ -97,7 +97,7 @@ const transport = createServer(async (request, response) => {
   }
 });
 await new Promise(done => transport.listen(0, '127.0.0.1', done));
-let app, page, phase = 'launch', complete = false;
+let app, page, phase = 'launch', complete = false, trustAcknowledged;
 const mark = name => { phase = name; console.log(`Hooks upgrade acceptance: ${name}`); };
 const ipc = (method, ...args) => page.evaluate(({ method, args }) => window.desktop[method](...args), { method, args });
 const button = name => page.getByRole('button', { name, exact: true });
@@ -161,9 +161,20 @@ try {
   mark('install, grant and observe the first package');
   await submit('/trust');
   const trust = page.getByRole('dialog', { name: 'Trust this project?', exact: true });
-  await trust.getByRole('button', { name: 'Trust project and save', exact: true }).click();
-  const trusted = await until(async () => (await ipc('hookSettings')).projects.find(item => item.label === 'upgrade-project'),
-    item => item?.trusted, 'native project trust');
+  const confirm = trust.getByRole('button', { name: 'Trust project and save', exact: true }).and(page.locator('button:enabled'));
+  await confirm.waitFor();
+  const approval = (await ipc('snapshot')).requests.find(item => item.projectTrust?.cwd === project);
+  assert.ok(approval && approval.runtimeId === initial.runtimeId, 'The drawer must represent the native project trust request');
+  // Activate the real control without targeting coordinates on the moving drawer.
+  trustAcknowledged = false;
+  await confirm.press('Enter');
+  const trusted = await until(async () => {
+    const snapshot = await ipc('snapshot');
+    assert.equal(snapshot.runtimeId, initial.runtimeId, 'Saving project trust must not replace the host');
+    trustAcknowledged = !snapshot.requests.some(item => item.id === approval.id);
+    if (trustAcknowledged) return (await ipc('hookSettings')).projects.find(item => item.label === 'upgrade-project');
+  }, item => item?.trusted, 'the project trust response and saved decision');
+  assert.deepEqual(JSON.parse(await readFile(join(runtime, 'agent/trust.json'), 'utf8')), { [project]: true });
   const projectRef = trusted.ref;
   assert.deepEqual((await mutate({ action: 'marketplace-add', source: pathToFileURL(market).href })).warnings, []);
   const candidate = (await catalog()).available.find(item => item.name === pluginId);
@@ -237,7 +248,7 @@ try {
 } catch (error) {
   await page?.screenshot({ path: join(output, 'failure.png'), timeout: 1500 }).catch(() => {});
   await writeFile(join(output, 'failure.json'), JSON.stringify({ phase, checks, versions, requests, modelErrors,
-    pageErrors, error: String(error) }, null, 2));
+    pageErrors, trustAcknowledged, error: String(error) }, null, 2));
   throw error;
 } finally {
   transport.closeAllConnections();

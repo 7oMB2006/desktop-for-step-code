@@ -26,16 +26,21 @@ const originalFiles = [shared, 'staged.txt', 'untracked.txt'];
 const content = async (cwd, path) => readFile(join(cwd, path), 'utf8');
 const privateKeyring = process.platform === 'linux' ? process.env.DFSC_TASK_FIXTURE_DBUS : undefined;
 const desktopKeys = /^(?:PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|TMP|TEMP|TMPDIR|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|LANG|LC_ALL)$/iu;
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => desktopKeys.test(key)));
-Object.assign(env, { HOME: profile, USERPROFILE: profile, XDG_CACHE_HOME: join(profile, 'cache'),
+const windowsKeys = /^(?:SystemDrive|ProgramFiles(?:\(x86\))?|ProgramW6432|PROCESSOR_ARCHITECTURE|PROCESSOR_ARCHITEW6432)$/iu;
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  desktopKeys.test(key) || process.platform === 'win32' && windowsKeys.test(key)));
+Object.assign(env, { HOME: profile, XDG_CACHE_HOME: join(profile, 'cache'),
   DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' });
 if (process.platform === 'win32') {
-  // Keep PowerShell's module cache out of the Git worktree and the real profile.
-  Object.assign(env, { APPDATA: join(profile, 'AppData', 'Roaming'), LOCALAPPDATA: join(profile, 'AppData', 'Local') });
-  await Promise.all([env.APPDATA, env.LOCALAPPDATA].map(path => mkdir(path, { recursive: true })));
-}
+  // Match the native process fixture: isolate caches without moving Windows' system profile.
+  for (const key of Object.keys(env)) if (/^(?:TMP|TEMP|TMPDIR)$/iu.test(key)) delete env[key];
+  const temporary = join(profile, 'temp');
+  Object.assign(env, { APPDATA: join(profile, 'AppData', 'Roaming'), LOCALAPPDATA: join(profile, 'AppData', 'Local'),
+    TEMP: temporary, TMP: temporary, TMPDIR: temporary });
+  await Promise.all([env.APPDATA, env.LOCALAPPDATA, temporary].map(path => mkdir(path, { recursive: true })));
+} else env.USERPROFILE = profile;
 if (privateKeyring) Object.assign(env, { DBUS_SESSION_BUS_ADDRESS: privateKeyring, XDG_CURRENT_DESKTOP: 'GNOME' });
-const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
+const gitEnv = { ...env, USERPROFILE: profile, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
   GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0' };
 const gitBytes = (cwd, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args],
   { cwd, env: gitEnv, windowsHide: true, timeout: 10000 });

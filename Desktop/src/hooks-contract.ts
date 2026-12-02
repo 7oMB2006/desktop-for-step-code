@@ -1,3 +1,5 @@
+import type { HookRuntimeDeclaration } from './hook-runtime-contract';
+
 export const hookCategories = ['read', 'write', 'edit', 'command', 'search', 'other'] as const;
 export const hookPhases = ['announced', 'updated', 'ended'] as const;
 export const hookOutcomes = ['not_executed', 'reported_error', 'returned', 'unknown'] as const;
@@ -19,6 +21,7 @@ export interface HookFile {
   hooksApiVersion: 1;
   actions?: { id: string; kind: 'status-card'; view: HookView }[];
   rules: HookRule[];
+  runtime?: HookRuntimeDeclaration;
 }
 
 export type HookEventType = HookRule['on'];
@@ -33,6 +36,7 @@ export interface HookInstallation {
   fingerprint: string;
   name?: string;
   file: HookFile;
+  modules?: Map<string, Uint8Array>;
 }
 
 export interface HookRuleView {

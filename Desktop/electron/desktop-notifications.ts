@@ -13,6 +13,7 @@ export interface NativeNotice {
 interface Entry {
   notice: NativeNotice; kind: Kind; sessionId: string; runtimeId: string; requestId?: string;
   hookOnly?: boolean;
+  hookActivity?: boolean;
 }
 
 export class DesktopNotifications {
@@ -60,6 +61,15 @@ export class DesktopNotifications {
     return result;
   }
 
+  hookActivity(runtimeId: string, sessionId: string, eventId: string): HookNotificationOutcome {
+    const worker = this.options.workers().get(runtimeId);
+    if (!worker || worker.status !== 'connected' || worker.state?.sessionId !== sessionId) return 'suppressed';
+    if (this.completionAttempts.has(eventId)) return 'deduplicated';
+    const result = this.show('completion', runtimeId, sessionId, undefined, true, true);
+    this.recordCompletion(eventId, result);
+    return result;
+  }
+
   private recordCompletion(runId: string, result: Exclude<HookNotificationOutcome, 'deduplicated'>) {
     this.completionAttempts.set(runId, result);
     while (this.completionAttempts.size > 256) this.completionAttempts.delete(this.completionAttempts.keys().next().value!);
@@ -78,7 +88,7 @@ export class DesktopNotifications {
         : [...workers.values()].find(worker => worker.state?.sessionId === entry.sessionId);
       if (this.options.foreground(entry.sessionId) ||
         (entry.kind === 'approval' ? !preferences.approvalNotifications || worker?.state?.sessionId !== entry.sessionId || !worker.pendingUI.has(entry.requestId!)
-          : (!entry.hookOnly && !preferences.completionNotifications) || worker?.runActive)) this.dismiss(key);
+          : (!entry.hookOnly && !preferences.completionNotifications) || worker?.runActive && !entry.hookActivity)) this.dismiss(key);
     }
   }
 
@@ -89,7 +99,7 @@ export class DesktopNotifications {
   }
 
   private show(kind: Kind, runtimeId: string, sessionId: string, requestId?: string,
-    hookOnly = false): Exclude<HookNotificationOutcome, 'deduplicated'> {
+    hookOnly = false, hookActivity = false): Exclude<HookNotificationOutcome, 'deduplicated'> {
     const preferences = this.options.preferences();
     const enabled = notificationPreferences(preferences);
     if (!(kind === 'approval' ? enabled.approvalNotifications : hookOnly || enabled.completionNotifications) ||
@@ -103,12 +113,13 @@ export class DesktopNotifications {
         title: kind === 'approval' ? (zh ? '需要审批' : 'Approval requested')
           : hookOnly ? (zh ? '任务提醒' : 'Task notification') : (zh ? '任务已完成' : 'Task completed'),
         body: kind === 'approval' ? (zh ? '有一项操作正在等待你的确认。' : 'An operation is waiting for your confirmation.')
+          : hookActivity ? (zh ? '\u9879\u76ee Hook \u8bf7\u6c42\u4e86\u4e00\u6761\u684c\u9762\u63d0\u9192\u3002' : 'A project Hook requested a desktop notification.')
           : hookOnly ? (zh ? '本轮已满足桌面提醒条件。' : 'This run met the conditions for a desktop notification.')
           : (zh ? '本轮任务已完成。' : 'This task has finished.'),
         silent: true,
       });
       if (!notice) return 'unsupported';
-      const entry: Entry = { notice, kind, sessionId, runtimeId, requestId, hookOnly };
+      const entry: Entry = { notice, kind, sessionId, runtimeId, requestId, hookOnly, hookActivity };
       this.entries.set(key, entry);
       const forget = () => { if (this.entries.get(key) === entry) this.entries.delete(key); };
       notice.once('click', () => {

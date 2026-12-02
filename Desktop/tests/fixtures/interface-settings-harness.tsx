@@ -9,7 +9,7 @@ import '../../src/style.css';
 import '../../src/layout.css';
 import '../../src/appearance.css';
 import '../../src/settings-dialog.css';
-import { normalizeInterfaceSettings, selectInterfacePreset, type InterfacePreferences } from '../../src/interface-presets';
+import { normalizeInterfaceSettings, type InterfacePreferences } from '../../src/interface-presets';
 
 const params = new URLSearchParams(location.search);
 const language = params.get('lang') === 'en' ? 'en' : 'zh';
@@ -18,7 +18,7 @@ function Harness() {
   const [appearance, setAppearance] = useState<Appearance>(defaultAppearance);
   const [preferences, setPreferences] = useState<InterfacePreferences>(() => {
     try { return normalizeInterfaceSettings(JSON.parse(localStorage.getItem('interface-fixture') ?? 'null')); }
-    catch { return selectInterfacePreset('standard'); }
+    catch { return normalizeInterfaceSettings(undefined); }
   });
   const [tab, setTab] = useState<'complexity' | 'appearance'>('complexity');
   return <div className="modal-backdrop settings-backdrop"><section className="settings-dialog" role="dialog" aria-label={language === 'zh' ? '设置' : 'Settings'}>

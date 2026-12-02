@@ -22,7 +22,7 @@ async function fixture(hostAvailable = false, starter = 'config-starter') {
   await mkdir(runtime);
   for (const name of ['step', 'node']) await symlink(join(cached, name), join(runtime, name), process.platform === 'win32' ? 'junction' : 'dir');
   for (const name of ['capability-admin.mjs', 'capability-failure.mjs', 'marketplace-refresh.mjs', 'capability-settings.mjs',
-    'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs',
+    'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs',
     'theme-composition.mjs', 'plugin-update.mjs', 'plugin-configuration.mjs', 'plugin-schema-update.mjs', 'windows-runtime-job.ps1'])
     await copyFile(resolve('electron', name), join(runtime, name));
   const service = new CapabilityService({ root, runtime, node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),

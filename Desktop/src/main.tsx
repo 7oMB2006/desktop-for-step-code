@@ -69,6 +69,7 @@ import { ArchivedSessions } from './ArchivedSessions';
 import { ConversationScrollThumb } from './ConversationScrollThumb';
 import { followAfterScroll, scrollKeyIntent, type ScrollIntent } from './conversation-scroll';
 import { afterConversationLayout, followConversationTail, observeConversationLayout, releaseConversationLayout } from './conversation-layout';
+import { cancelProcessCollapse } from './ProcessCollapseButton';
 import { updateRunMetrics, type RunMetrics } from './performance';
 import { ConversationMessages, PendingUserMessages } from './ConversationMessages';
 import { prepareHistoryMarkdown } from './markdown-preparation';
@@ -730,6 +731,7 @@ function App() {
   const touchY = useRef<number | undefined>(undefined);
   const followLayoutFrame = useRef(0);
   const handleScrollIntent = useCallback((intent: ScrollIntent) => {
+    cancelProcessCollapse(scroll.current);
     cancelAnimationFrame(followLayoutFrame.current);
     followLayoutFrame.current = 0;
     releaseConversationLayout(scroll.current);
@@ -746,6 +748,7 @@ function App() {
     }
   }, []);
   const returnToBottom = () => {
+    cancelProcessCollapse(scroll.current);
     cancelAnimationFrame(followLayoutFrame.current);
     followLayoutFrame.current = 0;
     const viewport = scroll.current;
@@ -781,10 +784,21 @@ function App() {
   const view = useRef({ runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments });
   view.current = { runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments };
   useLayoutEffect(() => { quoteScopeRef.current = quoteScope; }, [quoteScope]);
+  const prepareProcessCollapse = useCallback(() => {
+    const viewport = scroll.current;
+    if (viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) {
+      scrollIntent.current = 'backward';
+      follow.current = false;
+    }
+    releaseConversationLayout(viewport);
+    readingRestore.current = undefined;
+    followedLayout.current = undefined;
+  }, []);
   const followLayout = useCallback(() => {
     cancelAnimationFrame(followLayoutFrame.current);
     followLayoutFrame.current = 0;
     const viewport = scroll.current;
+    if (viewport?.hasAttribute('data-process-collapse-scroll')) return;
     if (viewport && navigationPending.current) {
       const pending = navigationPending.current;
       if (pending.reading && previewPosition.current) restoreReadingPosition(viewport, pending.reading.messages, previewPosition.current);
@@ -2851,11 +2865,13 @@ function App() {
             const distance = height - top - clientHeight;
             const previousTail = followedLayout.current;
             const pending = navigationPending.current;
+            const collapsing = viewport.hasAttribute('data-process-collapse-scroll');
             if (pending) {
-              follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
+              if (!collapsing) follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
               if (pending.reading) previewPosition.current = captureReadingPosition(scroll.current, pending.reading.messages, follow.current);
               return;
             }
+            if (collapsing) return;
             if (readingRestore.current?.expectedTop !== undefined &&
               Math.abs(top - readingRestore.current.expectedTop) > 2) readingRestore.current = undefined;
             if (!readingRestore.current) {
@@ -2878,7 +2894,7 @@ function App() {
               preparedMarkdown={preparedMarkdown?.sessionId === navigationTarget.session.id ? preparedMarkdown.trees : undefined}
               language={data.preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
               openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError}
-              onLayoutChange={scheduleFollowLayout} arrivingUser={null} onOpenSubagent={() => setError(t('请等待会话打开', 'Wait for the conversation to open'))}/>
+              onLayoutChange={scheduleFollowLayout} onProcessCollapse={prepareProcessCollapse} arrivingUser={null} onOpenSubagent={() => setError(t('请等待会话打开', 'Wait for the conversation to open'))}/>
             </QuestionContext.Provider>
           </div> : navigationTarget.readingUnavailable
             ? <div className="session-reading-unavailable">{t('未能读取历史', 'Could not read history')}</div>
@@ -2894,6 +2910,7 @@ function App() {
             onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div className="messages" ref={transcript}>
             <QuestionContext.Provider value={questionContext}>
               <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
+                onProcessCollapse={prepareProcessCollapse}
                 preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
                 mediaSessionId={connected ? data.state?.sessionId : undefined}
                 onQuoteDiagram={canQuoteDiagram ? anchor => {

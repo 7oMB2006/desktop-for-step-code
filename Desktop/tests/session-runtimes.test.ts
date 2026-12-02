@@ -131,6 +131,57 @@ test('Hooks exclude non-local, disconnected, transformed and scheduled inputs', 
   } finally { await pool.stopAll(); }
 });
 
+test('Goal slash commands check the Goal origin before dispatch without changing the transport origin', async () => {
+  const admitted: string[] = [];
+  const sent: Record<string, unknown>[] = [];
+  const grant = 'local-goal-episode';
+  let permitGoal = false;
+  const { pool, transports, open } = fixture({
+    desktopHookPacket: () => false,
+    desktopHookLocalGoalApproval: () => grant,
+    desktopHookBeforeSubmit: async (_worker, origin) => {
+      admitted.push(origin);
+      if (origin === 'goal' && !permitGoal) throw new Error('hooks:unsupported');
+    },
+  });
+  try {
+    const worker = await open();
+    const [transport] = transports;
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'prompt') sent.push(args!);
+      return request(type, args);
+    };
+    const submit = (message: string, source: 'local' | 'queue' | 'remote' = 'local', interactive = false) =>
+      pool.submitPrompt(worker, { message, desktopHookGoalApproval: 'untrusted-input' },
+        interactive, undefined, undefined, () => { assert.ok(permitGoal, 'Do not dispatch a denied command'); }, false, source);
+    for (const [message, source] of [
+      ['/goal start Objective', 'local'], ['/goal Objective', 'queue'], ['/goal  RESUME', 'local'],
+      ['/goal off and running', 'queue'],
+    ] as const) {
+      await assert.rejects(submit(message, source), /hooks:unsupported/);
+      assert.deepEqual(admitted.splice(0), [source, 'goal']);
+    }
+    assert.equal(sent.length, 0);
+    for (const message of ['/goal', '/goal pause', '/goal clear', '/goal off', '/goal budget none']) {
+      await pool.submitPrompt(worker, { message });
+      assert.deepEqual(admitted.splice(0), []);
+    }
+    await pool.submitPrompt(worker, { message: '/goals Objective' });
+    assert.deepEqual(admitted.splice(0), ['local']);
+    permitGoal = true;
+    for (const [source, interactive, expected] of [
+      ['queue', true, undefined], ['remote', true, undefined], ['local', false, undefined], ['local', true, grant],
+    ] as const) {
+      await submit('/goal resume', source, interactive);
+      assert.deepEqual(admitted.splice(0), [source, 'goal']);
+      assert.equal(sent.at(-1)?.desktopHookOrigin, source);
+      assert.equal(sent.at(-1)?.desktopHookUnattended, undefined);
+      assert.equal(sent.at(-1)?.desktopHookGoalApproval, expected);
+    }
+  } finally { await pool.stopAll(); }
+});
+
 test('Hooks keep native recovery in one run and stop attributing progress after a mixed input', async () => {
   const signals: DesktopHookRuntimeEvent[] = [];
   const { pool, transports, open } = fixture({ desktopHookEpoch: () => 4,

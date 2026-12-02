@@ -1,5 +1,5 @@
 param([string]$Spec, [string]$Verify, [string]$PreviewJob, [int]$PreviewPort, [long]$PreviewStartedAt,
-  [string]$CheckNoPayload, [int]$RootPid)
+  [string]$CheckNoPayload, [int]$RootPid, [switch]$ReadRecipeSpec)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -156,7 +156,19 @@ public static class DfscRuntimeJob {
       return pids.Length > 0;
     } finally { CloseHandle(job); }
   }
+  public static string ReadRecipeSpec() {
+    var value = new StringBuilder();
+    for (int character; (character = Console.In.Read()) != '\n';) {
+      if (character < 0x20 || character > 0x7e || value.Length >= 256 * 1024)
+        throw new InvalidOperationException("Invalid recipe launch spec");
+      value.Append((char)character);
+    }
+    return value.ToString();
+  }
   public static int Run(string name, string executable, string[] args, string cwd) {
+    var command = new StringBuilder(Quote(executable));
+    foreach (string arg in args) command.Append(" ").Append(Quote(arg));
+    if (command.Length + 1 > 32767) throw new InvalidOperationException("Runtime command line exceeds Windows limit");
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
     ProcessInfo process = new ProcessInfo();
@@ -175,8 +187,6 @@ public static class DfscRuntimeJob {
       jobList = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobList, job);
       Require(UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x2000D), jobList, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero));
       startup.Attributes = attributes;
-      var command = new StringBuilder(Quote(executable));
-      foreach (string arg in args) command.Append(" ").Append(Quote(arg));
       // Atomic job assignment also covers cancellation during process creation.
       Require(CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080004, IntPtr.Zero, cwd, ref startup, out process));
       Console.Out.WriteLine("{\"type\":\"dfsc_runtime_job\",\"job\":\"" + name.Replace("\\", "\\\\") + "\",\"pid\":" + process.Pid + "}");
@@ -215,6 +225,16 @@ try {
     if ($Verify -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }
     if ([DfscRuntimeJob]::Released($Verify)) { exit 0 }
     exit 1
+  }
+  if ($ReadRecipeSpec) {
+    if ($Spec) { exit 2 }
+    $launch = [DfscRuntimeJob]::ReadRecipeSpec() | ConvertFrom-Json
+    if ($launch.job -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }
+    $unicode = [Text.UnicodeEncoding]::new($false, $false, $true)
+    $executable = $unicode.GetString([Convert]::FromBase64String($launch.node))
+    $cwd = $unicode.GetString([Convert]::FromBase64String($launch.cwd))
+    $arguments = @(foreach ($argument in $launch.args) { $unicode.GetString([Convert]::FromBase64String($argument)) })
+    exit [DfscRuntimeJob]::Run($launch.job, $executable, [string[]]$arguments, $cwd)
   }
   $launch = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Spec)) | ConvertFrom-Json
   if ($launch.job -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }

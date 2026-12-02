@@ -76,8 +76,9 @@ assert.deepEqual(runtimeManifest.patchedSourceHashes, patchedSources);
 assert.equal(hash(await readFile(join(desktop, 'runtime/node/node.exe'))), runtimeManifest.nodeSha256);
 const helpers = {};
 for (const name of new Set([...(await readdir(sharedRuntime)), 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs',
-  'theme-composition.mjs', 'marketplace-refresh.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs'])) {
-  if (!name.endsWith('.mjs')) continue;
+  'theme-composition.mjs', 'marketplace-refresh.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs',
+  'windows-runtime-job.ps1'])) {
+  if (!name.endsWith('.mjs') && name !== 'windows-runtime-job.ps1') continue;
   const bytes = await readFile(join(source, 'Desktop/electron', name));
   await writeFile(join(desktop, 'runtime', name), bytes);
   helpers[name] = hash(bytes);

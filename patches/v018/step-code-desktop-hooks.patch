@@ -1,0 +1,2722 @@
+diff --git a/packages/agent-core/src/agent-loop.ts b/packages/agent-core/src/agent-loop.ts
+index c6cbd201c712cd1aa665a91b0bccd7762611da31..e8ea11d2ce88b8fce10f39ab69bff57d289e4f6c 100644
+--- a/packages/agent-core/src/agent-loop.ts
++++ b/packages/agent-core/src/agent-loop.ts
+@@ -700,6 +700,8 @@ type PreparedToolCall = {
+ 	toolCall: AgentToolCall;
+ 	tool: AgentTool<any>;
+ 	args: unknown;
++	verify?: NonNullable<import("./types.ts").BeforeToolCallResult["finalInput"]>["verify"];
++	dispose?: () => void;
+ };
+ 
+ type ImmediateToolCallOutcome = {
+@@ -712,6 +714,7 @@ type ImmediateToolCallOutcome = {
+ type ExecutedToolCallOutcome = {
+ 	result: AgentToolResult<any>;
+ 	isError: boolean;
++	notExecuted?: ToolNotExecuted;
+ };
+ 
+ type FinalizedToolCallOutcome = {
+@@ -757,14 +760,16 @@ async function prepareToolCall(
+ 		return notExecutedOutcome(`Tool ${toolCall.name} not found`, { kind: "not_run", reason: "tool_not_found" });
+ 	}
+ 
++	const validateInput = (args: Record<string, unknown>) =>
++		validateToolArguments(tool, prepareToolCallArguments(tool, { ...toolCall, arguments: args }));
+ 	let validatedArgs: unknown;
+ 	try {
+-		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
+-		validatedArgs = validateToolArguments(tool, preparedToolCall);
++		validatedArgs = validateInput(toolCall.arguments);
+ 	} catch (error) {
+ 		return notExecutedOutcome(errorText(error), { kind: "not_run", reason: "invalid_arguments" });
+ 	}
+ 
++	let finalInput: import("./types.ts").BeforeToolCallResult["finalInput"];
+ 	if (config.beforeToolCall) {
+ 		let beforeResult: Awaited<ReturnType<NonNullable<AgentLoopConfig["beforeToolCall"]>>>;
+ 		try {
+@@ -773,6 +778,7 @@ async function prepareToolCall(
+ 					assistantMessage,
+ 					toolCall,
+ 					args: validatedArgs,
++					validateInput,
+ 					context: currentContext,
+ 				},
+ 				signal,
+@@ -782,30 +788,37 @@ async function prepareToolCall(
+ 			return notExecutedOutcome(errorText(error), { kind: "blocked", by: "hook_error" });
+ 		}
+ 		if (signal?.aborted) {
++			beforeResult?.finalInput?.dispose?.();
+ 			return notExecutedOutcome("Operation aborted", { kind: "not_run", reason: "aborted_before_start" });
+ 		}
+ 		if (beforeResult?.block) {
+-			const outcome = notExecutedOutcome(beforeResult.reason || "Tool execution was blocked", {
+-				kind: "blocked",
+-				...(beforeResult.blockedBy ? { by: beforeResult.blockedBy } : {}),
+-			});
+-			if (beforeResult.terminate === true) {
+-				outcome.result.terminate = true;
+-			}
+-			return outcome;
++			return blockedToolOutcome(beforeResult);
+ 		}
++		finalInput = beforeResult?.finalInput;
+ 	}
+ 	if (signal?.aborted) {
++		finalInput?.dispose?.();
+ 		return notExecutedOutcome("Operation aborted", { kind: "not_run", reason: "aborted_before_start" });
+ 	}
+ 	return {
+ 		kind: "prepared",
+ 		toolCall,
+ 		tool,
+-		args: validatedArgs,
++		args: finalInput ? finalInput.args : validatedArgs,
++		verify: finalInput?.verify,
++		dispose: finalInput?.dispose,
+ 	};
+ }
+ 
++function blockedToolOutcome(result: import("./types.ts").BeforeToolCallResult): ImmediateToolCallOutcome {
++	const outcome = notExecutedOutcome(result.reason || "Tool execution was blocked", {
++		kind: "blocked",
++		...(result.blockedBy ? { by: result.blockedBy } : {}),
++	});
++	if (result.terminate === true) outcome.result.terminate = true;
++	return outcome;
++}
++
+ function notExecutedOutcome(message: string, notExecuted: ToolNotExecuted): ImmediateToolCallOutcome {
+ 	return { kind: "immediate", result: createErrorToolResult(message), isError: true, notExecuted };
+ }
+@@ -849,6 +862,31 @@ async function executePreparedToolCall(
+ 	signal: AbortSignal | undefined,
+ 	emit: AgentEventSink,
+ ): Promise<ExecutedToolCallOutcome> {
++	try {
++		return await executeAuthorizedToolCall(prepared, assistantMessage, config, signal, emit);
++	} finally {
++		prepared.dispose?.();
++	}
++}
++
++async function executeAuthorizedToolCall(
++	prepared: PreparedToolCall,
++	assistantMessage: AssistantMessage,
++	config: AgentLoopConfig,
++	signal: AbortSignal | undefined,
++	emit: AgentEventSink,
++): Promise<ExecutedToolCallOutcome> {
++	if (prepared.verify) {
++		try {
++			const result = await prepared.verify(signal);
++			if (result?.block) return blockedToolOutcome(result);
++		} catch {
++			return blockedToolOutcome({ reason: "Tool authorization became unavailable", blockedBy: "hook_error" });
++		}
++		if (signal?.aborted) {
++			return notExecutedOutcome("Operation aborted", { kind: "not_run", reason: "aborted_before_start" });
++		}
++	}
+ 	let acceptingUpdates = true;
+ 	let delivering = false;
+ 	let pending: unknown;
+@@ -945,6 +983,9 @@ async function finalizeExecutedToolCall(
+ 	config: AgentLoopConfig,
+ 	signal: AbortSignal | undefined,
+ ): Promise<FinalizedToolCallOutcome> {
++	if (executed.notExecuted) {
++		return { toolCall: prepared.toolCall, ...executed };
++	}
+ 	let result = executed.result;
+ 	let isError = executed.isError;
+ 
+diff --git a/packages/agent-core/src/agent.ts b/packages/agent-core/src/agent.ts
+index e7c3b237f8161305e3a1449c756eec3ee0814343..8d61b9586fabe82997e1755793a67a506185487a 100644
+--- a/packages/agent-core/src/agent.ts
++++ b/packages/agent-core/src/agent.ts
+@@ -377,6 +377,9 @@ export class Agent {
+ 		this.queueDeliveryFilter = filter;
+ 	}
+ 
++	/** Authorize dequeued input before it is injected into a turn. */
++	public admitQueuedMessages?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
++
+ 	/** Active abort signal for the current run, if any. */
+ 	get signal(): AbortSignal | undefined {
+ 		return this.activeRun?.abortController.signal;
+@@ -443,37 +446,28 @@ export class Agent {
+ 			throw new Error("No messages to continue from");
+ 		}
+ 
+-		if (lastMessage.role === "assistant") {
+-			const queuedSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
++		if (lastMessage.role === "assistant" || options.deliverQueued) {
++			// A rejected delivery is not permission to continue from old input.
++			const pendingSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
++			const queuedSteering = this.admitQueuedMessages && pendingSteering.length > 0
++				? await this.admitQueuedMessages(pendingSteering, this.signal)
++				: pendingSteering;
+ 			if (queuedSteering.length > 0) {
+ 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+ 				return;
+ 			}
+ 
+-			const queuedFollowUps = this.followUpQueue.drain(this.queueDeliveryFilter);
++			const pendingFollowUps = this.followUpQueue.drain(this.queueDeliveryFilter);
++			const queuedFollowUps = this.admitQueuedMessages && pendingFollowUps.length > 0
++				? await this.admitQueuedMessages(pendingFollowUps, this.signal)
++				: pendingFollowUps;
+ 			if (queuedFollowUps.length > 0) {
+ 				await this.runPromptMessages(queuedFollowUps);
+ 				return;
+ 			}
+ 
+-			throw new Error("Cannot continue from message role: assistant");
+-		}
+-
+-		// `runContinuation` only polls steering before its first request, so a queued
+-		// follow-up would otherwise wait behind a request the model takes without ever
+-		// seeing it. Delivering it here makes it that request's input.
+-		if (options.deliverQueued) {
+-			const queuedSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
+-			if (queuedSteering.length > 0) {
+-				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+-				return;
+-			}
+-
+-			const queuedFollowUps = this.followUpQueue.drain(this.queueDeliveryFilter);
+-			if (queuedFollowUps.length > 0) {
+-				await this.runPromptMessages(queuedFollowUps);
+-				return;
+-			}
++			if (pendingSteering.length > 0 || pendingFollowUps.length > 0) return;
++			if (lastMessage.role === "assistant") throw new Error("Cannot continue from message role: assistant");
+ 		}
+ 
+ 		await this.runContinuation();
+@@ -574,9 +568,15 @@ export class Agent {
+ 					skipInitialSteeringPoll = false;
+ 					return [];
+ 				}
+-				return this.steeringQueue.drain(this.queueDeliveryFilter);
++				const messages = this.steeringQueue.drain(this.queueDeliveryFilter);
++				return this.admitQueuedMessages && messages.length > 0
++					? this.admitQueuedMessages(messages, this.signal) : messages;
++			},
++			getFollowUpMessages: async () => {
++				const messages = this.followUpQueue.drain(this.queueDeliveryFilter);
++				return this.admitQueuedMessages && messages.length > 0
++					? this.admitQueuedMessages(messages, this.signal) : messages;
+ 			},
+-			getFollowUpMessages: async () => this.followUpQueue.drain(this.queueDeliveryFilter),
+ 		};
+ 	}
+ 
+diff --git a/packages/agent-core/src/types.ts b/packages/agent-core/src/types.ts
+index 400883f0e12f3a5cfd904986b57fe4c35296db7b..9f63377070545de6e0425bcb1a999b3a6c7858e6 100644
+--- a/packages/agent-core/src/types.ts
++++ b/packages/agent-core/src/types.ts
+@@ -64,6 +64,12 @@ export type AgentToolCall = Extract<AssistantMessage["content"][number], { type:
+ export interface BeforeToolCallResult {
+ 	block?: boolean;
+ 	reason?: string;
++	/** Host-normalized replacement. The host is responsible for authorizing this exact snapshot. */
++	finalInput?: {
++		args: unknown;
++		verify: (signal?: AbortSignal) => Promise<BeforeToolCallResult | undefined>;
++		dispose?: () => void;
++	};
+ 	/**
+ 	 * Hint that the agent should stop after the current tool batch when this call is blocked.
+ 	 * Early termination only happens when every finalized tool result in the batch sets this to true.
+@@ -154,6 +160,8 @@ export interface BeforeToolCallContext {
+ 	toolCall: AgentToolCall;
+ 	/** Validated tool arguments for the target tool schema. */
+ 	args: unknown;
++	/** Re-run the original tool's preparation and Schema validation for a replacement. */
++	validateInput: (args: Record<string, unknown>) => unknown;
+ 	/** Current agent context at the time the tool call is prepared. */
+ 	context: AgentContext;
+ }
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4e946dd4d 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -94,6 +94,19 @@ import {
+ import { StableContextNotices } from "./compaction/live-context/stable-notices.ts";
+ import { formatRetryPolicy, formatSummaryDiagnostics, SummaryFailure } from "./compaction/summary-diagnostics.ts";
+ import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
++import {
++	admitDesktopPrompt,
++	bindDesktopGoalCommand,
++	copyDesktopGoalMessage,
++	desktopGoalMessageApproval,
++	desktopHookBridge,
++	desktopHooksEnabled,
++	type DesktopHookOrigin,
++	guardDesktopToolCall,
++	isDesktopStepFileTool,
++	nativeHookRef,
++	record,
++} from "./desktop-hooks.ts";
+ import { acquireExecutionAdmission, type ExecutionAdmission, ExecutionNotReadyError } from "./execution-admission.ts";
+ import { SessionExecutionTrace } from "./execution-trace.ts";
+ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
+@@ -356,6 +369,9 @@ export interface PromptOptions {
+ 	customMessage?: Pick<CustomMessage, "customType" | "display" | "details">;
+ 	/** Internal hook used by RPC mode to observe prompt preflight acceptance or rejection. */
+ 	preflightResult?: (success: boolean) => void;
++	/** Private origin stamped by the desktop-owned transport, never read from a message body. */
++	desktopHookOrigin?: DesktopHookOrigin;
++	desktopGoalCommandApproval?: string;
+ }
+ 
+ /** Options for model/thinking mutations. */
+@@ -470,6 +486,12 @@ export class AgentSession {
+ 	private _steeringMessages: string[] = [];
+ 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
+ 	private _followUpMessages: string[] = [];
++	private readonly _desktopQueuedOrigins = new WeakMap<AgentMessage, {
++		origin: DesktopHookOrigin;
++		queue: "steering" | "followUp";
++		text: string;
++		childRunId?: string;
++	}>();
+ 	/**
+ 	 * Queued messages a person wrote, by identity, so the decision gate below can
+ 	 * tell the user's own words from work a feature queued on their behalf.
+@@ -598,6 +620,9 @@ export class AgentSession {
+ 		// Installed once: the loop drains the queues long after a run-start check,
+ 		// so the decision has to be consulted at delivery time.
+ 		this.agent.setQueueDeliveryFilter(this._queueDeliveryAllowed);
++		if (desktopHooksEnabled()) {
++			this.agent.admitQueuedMessages = (messages, signal) => this._admitDesktopQueuedMessages(messages, signal);
++		}
+ 		this.sessionManager = config.sessionManager;
+ 		this.settingsManager = config.settingsManager;
+ 		this._scopedModels = config.scopedModels ?? [];
+@@ -730,8 +755,22 @@ export class AgentSession {
+ 		this.agent.transformToolResult = (content, signal) => this._boundToolContent(content, signal);
+ 		this.agent.onToolExecutionStarted = this._trace.onToolStarted;
+ 
+-		this.agent.beforeToolCall = async ({ toolCall, args }) => {
++		this.agent.beforeToolCall = async (context, signal) => {
++			const { toolCall, args } = context;
+ 			const runner = this._extensionRunner;
++			if (desktopHooksEnabled()) {
++				const registered = this._toolDefinitions.get(toolCall.name)?.definition;
++				return guardDesktopToolCall(
++					this.sessionManager,
++					this._cwd,
++					registered !== undefined && (isDesktopStepFileTool(registered) ||
++						(!this._baseToolsOverride && (toolCall.name === "edit" || toolCall.name === "write") &&
++							registered === this._baseToolDefinitions.get(toolCall.name))),
++					context,
++					(event) => runner.emitToolCall(event),
++					signal,
++				);
++			}
+ 			if (!runner.hasHandlers("tool_call")) {
+ 				return undefined;
+ 			}
+@@ -1372,6 +1411,7 @@ export class AgentSession {
+ 
+ 	/** Emit an event to all listeners */
+ 	private _emit(event: AgentSessionEvent): void {
++		desktopHookBridge()?.observe(event, this.sessionId);
+ 		for (const l of this._eventListeners) {
+ 			l(event);
+ 		}
+@@ -1445,6 +1485,7 @@ export class AgentSession {
+ 		this._runFailure = undefined;
+ 		// Close the turn before listeners run: one of them may start the next turn.
+ 		this._trace.onRunSettled(failure !== undefined, aborted);
++		desktopHookBridge()?.settle(this.sessionId, failure !== undefined, aborted);
+ 		try {
+ 			await this._extensionRunner.emit(failure ? { type: "agent_settled", failure } : { type: "agent_settled" });
+ 			this._emit(failure ? { type: "agent_settled", failure } : { type: "agent_settled" });
+@@ -2188,8 +2229,13 @@ export class AgentSession {
+ 	private async _runAgentPrompt(
+ 		messages: AgentMessage | AgentMessage[],
+ 		admission?: ExecutionAdmission,
++		desktopOrigin?: DesktopHookOrigin,
++		onAccepted?: () => void,
+ 	): Promise<void> {
+ 		(admission ?? acquireExecutionAdmission(this.sessionManager)).verify();
++		const hookBridge = desktopHookBridge();
++		if (desktopHooksEnabled() && !hookBridge) throw new Error("Desktop Hooks are unavailable for this prompt");
++		if (hookBridge?.getScope(this.sessionId)) throw new Error("A Desktop Hook prompt is already active");
+ 		const runAbortController = new AbortController();
+ 		this._agentRunAbortController = runAbortController;
+ 		this._isAgentRunActive = true;
+@@ -2199,7 +2245,29 @@ export class AgentSession {
+ 		this._runFailure = undefined;
+ 		this._lastAutoCompactionFailure = undefined;
+ 		try {
+-			const incoming = Array.isArray(messages) ? messages : [messages];
++			let incoming = Array.isArray(messages) ? messages : [messages];
++			if (hookBridge) {
++				const primary = incoming[0];
++				const origin = this._desktopOrigin(primary, desktopOrigin);
++				if (!desktopOrigin && primary?.role === "custom" && primary.customType === "step-goal") {
++					origin.localGoalApproval = desktopGoalMessageApproval(primary, this.sessionManager);
++				}
++				const scope = hookBridge.begin(this.sessionId, origin);
++				if (!await admitDesktopPrompt(scope, primary, runAbortController.signal, this._desktopCronJobId(primary))) {
++					throw new Error("Desktop Hook blocked this prompt");
++				}
++				if (incoming.length > 1) {
++					// Context staged by an extension can carry a second prompt origin even
++					// when the turn itself was opened by a local or remote user.
++					const requiresAdmission = (message: AgentMessage) => message !== primary && this._desktopCustomPrompts.has(message);
++					const pending = incoming.filter(requiresAdmission);
++					if (pending.length > 0) {
++						const accepted = new Set(await this._admitDesktopQueuedMessages(pending, runAbortController.signal));
++						incoming = incoming.filter(message => !requiresAdmission(message) || accepted.has(message));
++					}
++				}
++			}
++			onAccepted?.();
+ 			const context = {
+ 				systemPrompt: this.systemPrompt,
+ 				messages: this.agent.state.messages,
+@@ -2258,7 +2326,7 @@ export class AgentSession {
+ 							model,
+ 						}
+ 					: undefined;
+-			await this.agent.prompt(messages);
++			await this.agent.prompt(incoming);
+ 			while (!runAbortController.signal.aborted) {
+ 				const next = await this._handlePostAgentRun();
+ 				if (next === "stop" || runAbortController.signal.aborted) break;
+@@ -2491,6 +2559,7 @@ export class AgentSession {
+ 					text,
+ 					() => preflightResult?.(true),
+ 					options?.source ?? "interactive",
++					options?.desktopGoalCommandApproval,
+ 				);
+ 				if (handled) {
+ 					// Extension command executed, no prompt to send
+@@ -2545,9 +2614,9 @@ export class AgentSession {
+ 					);
+ 				}
+ 				if (options.streamingBehavior === "followUp") {
+-					await this._queueFollowUp(expandedText, currentImages, options?.source, originalInput, admission);
++						await this._queueFollowUp(expandedText, currentImages, options?.source, originalInput, admission, options.desktopHookOrigin);
+ 				} else {
+-					await this._queueSteer(expandedText, currentImages, options?.source, originalInput, admission);
++					await this._queueSteer(expandedText, currentImages, options?.source, originalInput, admission, options.desktopHookOrigin);
+ 				}
+ 				preflightResult?.(true);
+ 				return;
+@@ -2557,7 +2626,7 @@ export class AgentSession {
+ 			// answered; the message waits for the turn that answers it. A user's own
+ 			// message always runs, because that is how the decision gets answered.
+ 			if (options?.source === "extension" && this.hasPendingUserDecision) {
+-				await this._queueFollowUp(expandedText, currentImages, options.source, originalInput, admission);
++				await this._queueFollowUp(expandedText, currentImages, options.source, originalInput, admission, options.desktopHookOrigin);
+ 				preflightResult?.(true);
+ 				return;
+ 			}
+@@ -2670,8 +2739,12 @@ export class AgentSession {
+ 		}
+ 
+ 		admission?.verify();
+-		preflightResult?.(true);
+-		await this._runAgentPrompt(messages, admission);
++		await this._runAgentPrompt(
++			messages,
++			admission,
++			options?.desktopHookOrigin ?? (options?.source === "extension" ? { source: "external", unattended: true } : undefined),
++			() => preflightResult?.(true),
++		);
+ 	}
+ 
+ 	/**
+@@ -2681,6 +2754,7 @@ export class AgentSession {
+ 		text: string,
+ 		onAccepted?: () => void,
+ 		source: InputSource = "interactive",
++		desktopGoalCommandApproval?: string,
+ 	): Promise<boolean> {
+ 		// Parse command name and args
+ 		const commandName = slashCommandNameOf(text) ?? "";
+@@ -2702,6 +2776,8 @@ export class AgentSession {
+ 
+ 		// Get command context from extension runner (includes session control methods)
+ 		const ctx = this._extensionRunner.createCommandContext();
++		if (commandName === "goal" && source === "rpc" && desktopGoalCommandApproval)
++			bindDesktopGoalCommand(ctx, desktopGoalCommandApproval);
+ 
+ 		const turns: Promise<unknown>[] = [];
+ 		// The source entry travels with its own handler: two commands can overlap and
+@@ -2781,7 +2857,7 @@ export class AgentSession {
+ 	 * @param images Optional image attachments to include with the message
+ 	 * @throws Error if text is a command
+ 	 */
+-	async steer(text: string, images?: ImageContent[]): Promise<void> {
++	async steer(text: string, images?: ImageContent[], desktopOrigin?: DesktopHookOrigin): Promise<void> {
+ 		// A command is not a message: it runs on the spot, so it cannot be queued.
+ 		this._throwIfCommand(text);
+ 
+@@ -2789,7 +2865,7 @@ export class AgentSession {
+ 		let expandedText = this._expandSkillCommand(text);
+ 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+ 
+-		await this._queueSteer(expandedText, images, undefined, text);
++		await this._queueSteer(expandedText, images, undefined, text, undefined, desktopOrigin);
+ 	}
+ 
+ 	/**
+@@ -2799,7 +2875,7 @@ export class AgentSession {
+ 	 * @param images Optional image attachments to include with the message
+ 	 * @throws Error if text is a command
+ 	 */
+-	async followUp(text: string, images?: ImageContent[]): Promise<void> {
++	async followUp(text: string, images?: ImageContent[], desktopOrigin?: DesktopHookOrigin): Promise<void> {
+ 		// A command is not a message: it runs on the spot, so it cannot be queued.
+ 		this._throwIfCommand(text);
+ 
+@@ -2807,7 +2883,7 @@ export class AgentSession {
+ 		let expandedText = this._expandSkillCommand(text);
+ 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
+ 
+-		await this._queueFollowUp(expandedText, images, undefined, text);
++		await this._queueFollowUp(expandedText, images, undefined, text, undefined, desktopOrigin);
+ 	}
+ 
+ 	/**
+@@ -2826,12 +2902,89 @@ export class AgentSession {
+ 	private _queueDeliveryAllowed = (message: AgentMessage): boolean =>
+ 		!this.hasPendingUserDecision || this._queuedFromUser.has(message);
+ 
++	private _desktopOrigin(message: AgentMessage | undefined, inherited?: DesktopHookOrigin): DesktopHookOrigin {
++		if (message?.role === "custom") {
++			if (message.customType === "step-goal") return { source: "goal", unattended: true };
++			if (message.customType === "step-cron") return { source: "cron", unattended: true };
++			return inherited ?? { source: "external", unattended: true };
++		}
++		return inherited ?? { source: "local", unattended: false };
++	}
++
++	private readonly _desktopCustomPrompts = new WeakSet<AgentMessage>();
++
++	private _desktopCronJobId(message?: AgentMessage): string | undefined {
++		if (message?.role !== "custom" || message.customType !== "step-cron") return;
++		const details = record(message.details);
++		return details?.kind === "fire" && nativeHookRef(details.id) ? details.id : undefined;
++	}
++
++	private async _admitDesktopQueuedMessages(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> {
++		const admitted: AgentMessage[] = [];
++		const bridge = desktopHookBridge();
++		const lifetime = signal ?? this._agentRunAbortController?.signal;
++		for (const message of messages) {
++			const current = bridge?.getScope(this.sessionId);
++			const queued = this._desktopQueuedOrigins.get(message);
++			const origin = this._desktopOrigin(message, queued?.origin ?? {
++				source: message.role === "user" ? "queue" : "external", unattended: message.role !== "user",
++			});
++			// A denied delivery must be removed from the displayed queue as well as the core queue.
++			let accepted = false;
++			if (current && (!queued?.childRunId || queued.childRunId === current.runId) && !lifetime?.aborted) {
++				try {
++					const relatedSources = [...new Set([current.source, ...(current.relatedSources ?? []), ...(origin.relatedSources ?? [])])]
++						.filter(source => source !== origin.source);
++					accepted = await admitDesktopPrompt({
++						...current, ...origin, unattended: current.unattended || origin.unattended, relatedSources,
++					}, message, lifetime, this._desktopCronJobId(message));
++				} catch {
++					// A failure preparing or contacting the host declines this delivery.
++				}
++			}
++			if (accepted && !lifetime?.aborted) {
++				bridge?.addOrigin(origin);
++				admitted.push(message);
++			} else if (queued) {
++				const list = queued.queue === "steering" ? this._steeringMessages : this._followUpMessages;
++				const index = list.indexOf(queued.text);
++				if (index >= 0) {
++					list.splice(index, 1);
++					this._emitQueueUpdate();
++				}
++				if (!lifetime?.aborted) this._extensionUIContext?.notify("Desktop Hook blocked a queued prompt", "warning");
++			}
++		}
++		return lifetime?.aborted ? [] : admitted;
++	}
++
++	private _recordDesktopQueueOrigin(
++		message: AgentMessage,
++		queue: "steering" | "followUp",
++		text: string,
++		source?: InputSource,
++		inherited?: DesktopHookOrigin,
++	): void {
++		if (!desktopHooksEnabled()) return;
++		const origin: DesktopHookOrigin = {
++			...inherited,
++			source: "queue",
++			unattended: inherited?.unattended ?? source === "extension",
++			...(inherited && inherited.source !== "queue" ?
++				{ relatedSources: [...new Set([inherited.source, ...(inherited.relatedSources ?? [])])] } : {}),
++		};
++		// Live child replies target an existing generation, not a later turn of this lane.
++		const childRunId = inherited?.lane ? desktopHookBridge()?.getScope(this.sessionId)?.runId : undefined;
++		this._desktopQueuedOrigins.set(message, { queue, text, origin, childRunId });
++	}
++
+ 	private async _queueSteer(
+ 		text: string,
+ 		images?: ImageContent[],
+ 		source?: InputSource,
+ 		originalInput?: string,
+ 		admission?: ExecutionAdmission,
++		desktopOrigin?: DesktopHookOrigin,
+ 	): Promise<void> {
+ 		(admission ?? acquireExecutionAdmission(this.sessionManager)).verify();
+ 		this._steeringMessages.push(text);
+@@ -2847,6 +3000,7 @@ export class AgentSession {
+ 			...desktopTemplateInput(originalInput, text),
+ 		};
+ 		if (source !== "extension") this._queuedFromUser.add(message);
++		this._recordDesktopQueueOrigin(message, "steering", text, source, desktopOrigin);
+ 		this.agent.steer(message);
+ 	}
+ 
+@@ -2859,6 +3013,7 @@ export class AgentSession {
+ 		source?: InputSource,
+ 		originalInput?: string,
+ 		admission?: ExecutionAdmission,
++		desktopOrigin?: DesktopHookOrigin,
+ 	): Promise<void> {
+ 		(admission ?? acquireExecutionAdmission(this.sessionManager)).verify();
+ 		this._followUpMessages.push(text);
+@@ -2874,6 +3029,7 @@ export class AgentSession {
+ 			...desktopTemplateInput(originalInput, text),
+ 		};
+ 		if (source !== "extension") this._queuedFromUser.add(message);
++		this._recordDesktopQueueOrigin(message, "followUp", text, source, desktopOrigin);
+ 		this.agent.followUp(message);
+ 	}
+ 
+@@ -2923,6 +3079,10 @@ export class AgentSession {
+ 			details: message.details,
+ 			timestamp: Date.now(),
+ 		} satisfies CustomMessage<T>;
++		if (desktopHooksEnabled() && options?.triggerTurn) {
++			this._desktopCustomPrompts.add(appMessage);
++			copyDesktopGoalMessage(message, appMessage);
++		}
+ 		if (options?.deliverAs === "nextTurn") {
+ 			this._pendingNextTurnMessages.push(appMessage);
+ 		} else if (this.isStreaming && options?.triggerTurn !== false) {
+@@ -2981,7 +3141,8 @@ export class AgentSession {
+ 		const pending = this._pendingCustomMessages;
+ 		this._pendingCustomMessages = [];
+ 		for (const appMessage of pending) {
+-			this._appendCustomMessage(appMessage);
++			if (this._desktopCustomPrompts.has(appMessage)) this._pendingNextTurnMessages.push(appMessage);
++			else this._appendCustomMessage(appMessage);
+ 		}
+ 	}
+ 
+diff --git a/packages/coding-agent/src/core/desktop-hooks.ts b/packages/coding-agent/src/core/desktop-hooks.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f1e174589
+--- /dev/null
++++ b/packages/coding-agent/src/core/desktop-hooks.ts
+@@ -0,0 +1,760 @@
++import { createHash, randomUUID } from "node:crypto";
++import { lstatSync, realpathSync } from "node:fs";
++import path from "node:path";
++import type { BeforeToolCallContext, BeforeToolCallResult } from "@step-harness/agent-core";
++import { getThenRunCommand } from "../step/then-run.ts";
++import type { ExtensionCommandContext, ToolCallEvent, ToolCallEventResult } from "./extensions/types.ts";
++import type { ReadonlySessionManager } from "./session-manager.ts";
++import { resolveToCwd } from "./tools/path-utils.ts";
++
++export type DesktopHookSource = "local" | "queue" | "remote" | "external" | "goal" | "cron" | "workflow" | "subagent";
++export interface DesktopHookOrigin {
++	source: DesktopHookSource;
++	unattended: boolean;
++	externalApprovalOwner?: true;
++	localGoalApproval?: string;
++	parentRunId?: string;
++	parentSessionId?: string;
++	lane?: string;
++	relatedSources?: DesktopHookSource[];
++}
++export interface DesktopHookScope extends DesktopHookOrigin {
++	sessionId: string;
++	runId: string;
++}
++export interface DesktopHookRequestFields {
++	phase: "before-tool" | "before-prompt" | "commit";
++	callId?: string;
++	toolName?: string;
++	path?: string;
++	candidateDigest: string;
++	ticket?: string;
++}
++type DesktopHookDecision =
++	| { kind: "block" }
++	| { kind: "continue"; ticket?: string }
++	| { kind: "require-confirmation"; ticket: string }
++	| { kind: "amend"; changes: { path: string }; requireConfirmation?: true; ticket: string };
++export type DesktopHookConfirmFields = DesktopHookScope & {
++	version: 1;
++	nativeApproval?: true;
++	callId?: string;
++	path?: string;
++	candidateDigest: string;
++	ticket: string;
++};
++
++type RunStatus = "completed" | "failed" | "stopped";
++type ToolStatus = "completed" | "failed" | "blocked";
++type ToolObservation = { callId: string; toolName: string; path?: string };
++type SubagentKind = "foreground" | "background" | "workflow";
++type Duration = { durationMs: number };
++type ObservationFields = {
++	"run.started": Record<string, never>;
++	"run.settled": Duration & { status: RunStatus };
++	"turn.started": { turn: number };
++	"turn.finished": Duration & { turn: number };
++	"tool.progress": ToolObservation & { phase: "announced" | "updated" | "ended"; status?: ToolStatus };
++	"tool.finished": ToolObservation & { status: ToolStatus };
++	"approval.requested": { callId?: string; kind: "tool" | "prompt" };
++	"approval.resolved": { callId?: string; outcome: "cancelled" | "approved" | "denied" };
++	"context.compacted": Duration & { kind: "manual" | "overflow" | "threshold"; status: "completed" };
++	"context.compactionFailed": Duration & { kind: "manual" | "overflow" | "threshold"; status: "failed" | "cancelled" };
++	"subagent.started": { kind: SubagentKind };
++	"subagent.settled": Duration & { kind: SubagentKind; status: RunStatus };
++	"goal.settled": Duration & { goalId: string; status: "complete" | "blocked" | "paused" | "usage_limited" | "budget_limited" | "cleared" };
++	"cron.fired": { jobId?: string };
++	"cron.settled": Duration & { jobId?: string; status: RunStatus };
++	"workflow.nodeSettled": Duration & { workflowId: string; nodeId: string; status: "completed" | "cached" | "failed" | "aborted" };
++	"workflow.settled": Duration & { workflowId: string; status: "completed" | "failed" | "partial_failed" | "aborted" | "budget_exceeded" };
++};
++type ObservationName = keyof ObservationFields;
++
++type Confirm = (
++	title: string,
++	message: string,
++	fields: DesktopHookConfirmFields,
++	signal?: AbortSignal,
++) => Promise<boolean>;
++type Output = (value: object) => void;
++type DesktopHookRun = {
++	scope: DesktopHookScope;
++	origin: DesktopHookScope;
++	startedAt: number;
++	started: boolean;
++	turn: number;
++	turnStartedAt: number;
++	toolPaths: Map<string, string>;
++	cron: Array<{ scope: DesktopHookScope; startedAt: number; jobId?: string }>;
++};
++
++const enabled = process.env.DFSC_HOOK_BRIDGE_V1 === "1";
++const maxPending = 128;
++const requestTimeoutMs = 5_000;
++export const DESKTOP_HOOK_CONFIRM_TIMEOUT_MS = 120_000;
++const blocked = { kind: "block" } as const;
++let rpcBridge: DesktopHookBridge | undefined;
++const stepFileTools = new WeakSet<object>();
++const goalCommands = new WeakMap<ExtensionCommandContext, string>();
++type LocalGoalApproval = { id: string; token: string };
++const localGoals = new WeakMap<ReadonlySessionManager, LocalGoalApproval>();
++const goalMessages = new WeakMap<object, LocalGoalApproval>();
++type EmbeddedGrant = <T extends { isError?: boolean }>(signal: AbortSignal | undefined, execute: () => Promise<T>) => Promise<T>;
++const embeddedGrants = new WeakMap<object, EmbeddedGrant>();
++
++export const desktopHooksEnabled = () => enabled;
++export const desktopHookBridge = () => rpcBridge;
++export const registerDesktopStepFileTool = (definition: object) => stepFileTools.add(definition);
++export const isDesktopStepFileTool = (definition: object) => stepFileTools.has(definition);
++export function runDesktopEmbeddedCommand<T extends { isError?: boolean }>(
++	args: object,
++	signal: AbortSignal | undefined,
++	execute: () => Promise<T>,
++): Promise<T> {
++	if (!enabled || !rpcBridge) return execute();
++	const grant = embeddedGrants.get(args);
++	if (!grant) throw new Error("Embedded command is missing its Desktop Hook authorization");
++	embeddedGrants.delete(args);
++	return grant(signal, execute);
++}
++export function bindDesktopHookBridge(bridge: DesktopHookBridge) {
++	rpcBridge = bridge;
++}
++
++// Only the real Goal extension can tag its continuation; the token is never message data.
++export const bindDesktopGoalCommand = (ctx: ExtensionCommandContext, token: string) => goalCommands.set(ctx, token);
++export const desktopGoalCommandApproval = (ctx: ExtensionCommandContext) => goalCommands.get(ctx);
++export function setDesktopGoalApproval(manager: ReadonlySessionManager, id?: string, token?: string): void {
++	if (id && token) localGoals.set(manager, { id, token });
++	else localGoals.delete(manager);
++}
++export function markDesktopGoalMessage(message: object, manager: ReadonlySessionManager, id: string): void {
++	const local = localGoals.get(manager);
++	if (local?.id === id) goalMessages.set(message, local);
++}
++export function copyDesktopGoalMessage(source: object, message: object): void {
++	const local = goalMessages.get(source);
++	if (local) goalMessages.set(message, local);
++}
++export function desktopGoalMessageApproval(message: object, manager: ReadonlySessionManager): string | undefined {
++	const local = goalMessages.get(message);
++	if (local && localGoals.get(manager) === local) return local.token;
++}
++
++export function nativeHookRef(value: unknown): value is string {
++	return typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\x00-\x1f\x7f]/.test(value);
++}
++
++export function nativeHookPath(value: unknown): value is string {
++	return typeof value === "string" && value.length > 0 && value.length <= 1024 &&
++		value.split("/").every((part) => part !== "" && part !== "." && part !== ".." &&
++			!/[\\:<>?"|*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|[.\s]$/.test(part) &&
++			!/^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)/i.test(part));
++}
++
++const hookSources = new Set<DesktopHookSource>(["local", "queue", "remote", "external", "goal", "cron", "workflow", "subagent"]);
++export function isDesktopHookSource(value: unknown): value is DesktopHookSource {
++	return typeof value === "string" && hookSources.has(value as DesktopHookSource);
++}
++
++// The Desktop owner can answer ordinary native approvals, not approvals added
++// by a project Hook. External is still unattended for every Hook decision.
++export function desktopHookNativeExternalApproval(scope: DesktopHookScope): boolean {
++	return scope.externalApprovalOwner === true && scope.source === "external" &&
++		!scope.parentRunId && !scope.parentSessionId && !scope.lane &&
++		!scope.relatedSources?.some(source => source === "cron" || source === "goal");
++}
++
++function desktopHookNativeLocalGoalApproval(scope: DesktopHookScope): string | undefined {
++	if (scope.source === "goal" && !scope.parentRunId && !scope.parentSessionId && !scope.lane &&
++		!scope.relatedSources?.length) return scope.localGoalApproval;
++}
++
++export function readDesktopChildOrigin(value: unknown): DesktopHookOrigin | undefined {
++	const data = record(value);
++	if (!data || (data.source !== "subagent" && data.source !== "workflow") ||
++		!nativeHookRef(data.parentRunId) || !nativeHookRef(data.parentSessionId) || !nativeHookRef(data.lane) ||
++		typeof data.unattended !== "boolean") return undefined;
++	return {
++		source: data.source,
++		unattended: data.unattended,
++		parentRunId: data.parentRunId,
++		parentSessionId: data.parentSessionId,
++		lane: data.lane,
++		...(Array.isArray(data.relatedSources) ? { relatedSources: [...new Set(data.relatedSources.filter(isDesktopHookSource))] } : {}),
++	};
++}
++
++export function readDesktopHookRequestFields(data: Record<string, unknown>): DesktopHookRequestFields | undefined {
++	const { phase, candidateDigest, callId, toolName, path: target, ticket } = data;
++	if ((phase !== "before-tool" && phase !== "before-prompt" && phase !== "commit") ||
++		typeof candidateDigest !== "string" || !/^[0-9a-f]{64}$/.test(candidateDigest) ||
++		(phase === "commit" ? !nativeHookRef(ticket) : ticket !== undefined)) return undefined;
++	if ((phase === "before-tool" || callId !== undefined || toolName !== undefined) &&
++		(phase === "before-prompt" || !nativeHookRef(callId) || !nativeHookRef(toolName))) return undefined;
++	if (target !== undefined && (!nativeHookPath(target) || !callId)) return undefined;
++	return {
++		phase,
++		candidateDigest,
++		...(typeof callId === "string" ? { callId, toolName: toolName as string } : {}),
++		...(typeof target === "string" ? { path: target } : {}),
++		...(typeof ticket === "string" ? { ticket } : {}),
++	};
++}
++
++export function hookDigest(value: unknown): string {
++	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
++}
++
++export function readDesktopHookDecision(value: unknown, phase: DesktopHookRequestFields["phase"]): DesktopHookDecision {
++	const data = record(value);
++	if (!data || data.kind === "block") return blocked;
++	if (phase === "commit") return data.kind === "continue" ? { kind: "continue" } : blocked;
++	if (!nativeHookRef(data.ticket)) return blocked;
++	if (data.kind === "continue" || data.kind === "require-confirmation") return { kind: data.kind, ticket: data.ticket };
++	if (phase === "before-tool" && data.kind === "amend") {
++		const changes = record(data.changes);
++		if (changes && Object.keys(changes).length === 1 && typeof changes.path === "string" &&
++			(data.requireConfirmation === undefined || data.requireConfirmation === true)) {
++			return {
++				kind: "amend",
++				ticket: data.ticket,
++				changes: { path: changes.path },
++				...(data.requireConfirmation === true ? { requireConfirmation: true } : {}),
++			};
++		}
++	}
++	return blocked;
++}
++
++export class DesktopHookBridge {
++	private readonly output: Output;
++	private readonly ask: Confirm;
++	private readonly pending = new Map<string, (value?: unknown) => void>();
++	private epoch = new AbortController();
++	private run?: DesktopHookRun;
++	private lastOwner?: DesktopHookScope;
++	private compaction?: { scope: DesktopHookScope; startedAt: number };
++
++	constructor(output: Output, ask: Confirm) {
++		this.output = output;
++		this.ask = ask;
++	}
++
++	clear(): void {
++		this.cancel();
++		this.run = undefined;
++		this.lastOwner = undefined;
++		this.compaction = undefined;
++	}
++
++	cancel(): void {
++		this.epoch.abort();
++		this.epoch = new AbortController();
++	}
++
++	get generationSignal(): AbortSignal {
++		return this.epoch.signal;
++	}
++
++	begin(sessionId: string, origin: DesktopHookOrigin): DesktopHookScope {
++		const scope = { ...origin, sessionId, runId: randomUUID() };
++		this.run = {
++			scope, origin: scope, startedAt: Date.now(), started: false,
++			turn: 0, turnStartedAt: 0, toolPaths: new Map(), cron: [],
++		};
++		return scope;
++	}
++
++	getScope(sessionId?: string): DesktopHookScope | undefined {
++		const scope = this.run?.scope;
++		return scope && (sessionId === undefined || sessionId === scope.sessionId) ? scope : undefined;
++	}
++
++	getParentScope(sessionId: string): DesktopHookScope | undefined {
++		return this.getScope(sessionId) ?? (this.lastOwner?.sessionId === sessionId ? this.lastOwner : undefined);
++	}
++
++	makeActivityScope(sessionId: string, source: DesktopHookSource, unattended: boolean): DesktopHookScope {
++		const owner = this.getParentScope(sessionId);
++		const relatedSources = owner ? [...new Set([owner.source, ...(owner.relatedSources ?? [])])].filter(item => item !== source) : [];
++		return {
++			sessionId, runId: randomUUID(), source, unattended: unattended || owner?.unattended === true,
++			...(owner && { parentSessionId: owner.sessionId, parentRunId: owner.runId, relatedSources }),
++		};
++	}
++
++	markCronFired(scope: DesktopHookScope, jobId?: string): void {
++		const run = this.run;
++		if (!run || run.scope.runId !== scope.runId) return;
++		run.cron.push({ scope, startedAt: Date.now(), jobId });
++		this.event("cron.fired", scope, { jobId });
++	}
++
++	addOrigin(origin: DesktopHookOrigin): DesktopHookScope | undefined {
++		if (!this.run) return undefined;
++		const { sessionId, runId } = this.run.origin;
++		const current = this.run.scope;
++		const relatedSources = [...new Set([current.source, ...(current.relatedSources ?? []), ...(origin.relatedSources ?? [])])]
++			.filter(source => source !== origin.source);
++		this.run.scope = {
++			...current, ...origin, sessionId, runId,
++			unattended: current.unattended || origin.unattended,
++			localGoalApproval: undefined,
++			...(relatedSources.length > 0 ? { relatedSources } : { relatedSources: undefined }),
++		};
++		return this.run.scope;
++	}
++
++	settle(sessionId: string, failed: boolean, aborted: boolean): void {
++		const run = this.run;
++		if (!run || run.scope.sessionId !== sessionId) return;
++		this.run = undefined;
++		const result: ObservationFields["run.settled"] = {
++			status: aborted ? "stopped" : failed ? "failed" : "completed",
++			durationMs: Math.max(0, Date.now() - run.startedAt),
++		};
++		if (run.started) {
++			this.lastOwner = run.scope;
++			this.event("run.settled", run.scope, result);
++		}
++		for (const cron of run.cron) {
++			this.event("cron.settled", cron.scope, {
++				...result, durationMs: Math.max(0, Date.now() - cron.startedAt), jobId: cron.jobId,
++			});
++		}
++	}
++
++	respond(id: unknown, value: unknown): void {
++		if (nativeHookRef(id)) this.pending.get(id)?.(value);
++	}
++
++	request(
++		scope: DesktopHookScope,
++		fields: DesktopHookRequestFields,
++		signal?: AbortSignal,
++	): Promise<DesktopHookDecision> {
++		const current = this.epoch.signal;
++		if (current.aborted || signal?.aborted || this.pending.size >= maxPending) return Promise.resolve(blocked);
++		const lifetime = signal ? AbortSignal.any([current, signal]) : current;
++		const id = randomUUID();
++		return new Promise((resolve) => {
++			const finish = (value?: unknown) => {
++				clearTimeout(timeout);
++				lifetime.removeEventListener("abort", cancel);
++				this.pending.delete(id);
++				resolve(lifetime.aborted ? blocked : readDesktopHookDecision(value, fields.phase));
++			};
++			const cancel = () => {
++				finish();
++				this.output({ type: "desktop_hook_cancel", version: 1, id });
++			};
++			const timeout = setTimeout(cancel, requestTimeoutMs);
++			lifetime.addEventListener("abort", cancel, { once: true });
++			this.pending.set(id, finish);
++			const { localGoalApproval: _, ...wireScope } = scope;
++			this.output({ type: "desktop_hook_request", version: 1, id, ...wireScope, ...fields });
++		});
++	}
++
++	retireTicket(ticket: string): void {
++		this.output({ type: "desktop_hook_ticket_cancel", version: 1, ticket });
++	}
++
++	async confirm(
++		title: string,
++		message: string,
++		fields: DesktopHookConfirmFields,
++		signal?: AbortSignal,
++	): Promise<boolean> {
++		if (signal?.aborted ||
++			fields.unattended && !(fields.nativeApproval &&
++				(desktopHookNativeExternalApproval(fields) || desktopHookNativeLocalGoalApproval(fields)))) return false;
++		const lifetime = signal ? AbortSignal.any([this.epoch.signal, signal]) : this.epoch.signal;
++		this.event("approval.requested", fields, { callId: fields.callId, kind: fields.callId ? "tool" : "prompt" });
++		const approved = await this.ask(title, message, fields, lifetime);
++		const accepted = approved && !lifetime.aborted;
++		this.event("approval.resolved", fields, {
++			callId: fields.callId,
++			outcome: lifetime.aborted ? "cancelled" : accepted ? "approved" : "denied",
++		});
++		return accepted;
++	}
++
++	/** A child publishes its own approval events; carry its question to the owner once. */
++	async relayConfirmation(title: string, message: string, fields: DesktopHookConfirmFields, signal: AbortSignal): Promise<boolean> {
++		if (fields.unattended || signal.aborted) return false;
++		const lifetime = AbortSignal.any([this.epoch.signal, signal]);
++		return await this.ask(title, message, fields, lifetime) && !lifetime.aborted;
++	}
++
++	event<K extends ObservationName>(event: K, scope: DesktopHookScope, payload: ObservationFields[K]): void {
++		const { sessionId, runId, source, unattended, parentRunId, parentSessionId, lane, relatedSources } = scope;
++		this.output({
++			type: "desktop_hook_event", version: 1, event,
++			sessionId, runId, source, unattended, parentRunId, parentSessionId, lane, relatedSources, payload,
++		});
++	}
++
++	/** The pinned child owns the observations; discard unknown fields before forwarding them. */
++	relayChildObservation(name: string, scope: DesktopHookScope, fields: Record<string, unknown>): void {
++		const bounded = <T extends readonly string[]>(choices: T, value: unknown): value is T[number] =>
++			typeof value === "string" && choices.includes(value);
++		const natural = (value: unknown): value is number =>
++			typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
++		const { durationMs, turn, status, phase, callId, outcome, kind, toolName, path } = fields;
++		const tool = nativeHookRef(callId) && nativeHookRef(toolName) ?
++			{ callId, toolName, ...(nativeHookPath(path) && { path }) } : undefined;
++		switch (name) {
++			case "run.started":
++				this.event(name, scope, {});
++				return;
++			case "run.settled":
++				if (natural(durationMs) && bounded(["completed", "failed", "stopped"] as const, status))
++					this.event(name, scope, { durationMs, status });
++				return;
++			case "turn.started":
++				if (natural(turn)) this.event(name, scope, { turn });
++				return;
++			case "turn.finished":
++				if (natural(turn) && natural(durationMs)) this.event(name, scope, { turn, durationMs });
++				return;
++			case "tool.progress":
++				if (tool && bounded(["announced", "updated", "ended"] as const, phase)) {
++					if (phase !== "ended") this.event(name, scope, { ...tool, phase });
++					else if (bounded(["completed", "failed", "blocked"] as const, status))
++						this.event(name, scope, { ...tool, phase, status });
++				}
++				return;
++			case "tool.finished":
++				if (tool && bounded(["completed", "failed", "blocked"] as const, status))
++					this.event(name, scope, { ...tool, status });
++				return;
++			case "approval.requested":
++				if (bounded(["prompt", "tool"] as const, kind) && (kind === "prompt" || nativeHookRef(callId)))
++					this.event(name, scope, { kind, ...(nativeHookRef(callId) && { callId }) });
++				return;
++			case "approval.resolved":
++				if (bounded(["cancelled", "approved", "denied"] as const, outcome))
++					this.event(name, scope, { outcome, ...(nativeHookRef(callId) && { callId }) });
++				return;
++			case "context.compacted":
++				if (natural(durationMs) && bounded(["manual", "overflow", "threshold"] as const, kind) && status === "completed")
++					this.event(name, scope, { durationMs, kind, status });
++				return;
++			case "context.compactionFailed":
++				if (natural(durationMs) && bounded(["manual", "overflow", "threshold"] as const, kind) &&
++					bounded(["failed", "cancelled"] as const, status)) this.event(name, scope, { durationMs, kind, status });
++		}
++	}
++
++	markToolExecuted(scope: DesktopHookScope, callId: string, path?: string): void {
++		const run = this.run;
++		if (path && run?.scope.runId === scope.runId) run.toolPaths.set(callId, path);
++	}
++
++	observe(event: { type: string } & object, sessionId: string): void {
++		const run = this.run;
++		const details = event as Record<string, unknown>;
++		const now = Date.now();
++		if (event.type === "compaction_start") {
++			const scope = run?.scope ?? { sessionId, runId: randomUUID(), source: "local", unattended: false };
++			this.compaction = { scope, startedAt: now };
++		}
++		if (event.type === "compaction_end") {
++			const failed = details.result === undefined && details.aborted !== true;
++			const active = this.compaction;
++			this.compaction = undefined;
++			const scope = active?.scope ?? run?.scope ?? { sessionId, runId: randomUUID(), source: "local", unattended: false };
++			const fields = {
++				kind: details.reason === "manual" ? "manual" : details.reason === "overflow" ? "overflow" : "threshold",
++				durationMs: Math.max(0, now - (active?.startedAt ?? now)),
++			} as const;
++			if (details.aborted === true || failed) {
++				this.event("context.compactionFailed", scope, { ...fields, status: details.aborted === true ? "cancelled" : "failed" });
++			} else {
++				this.event("context.compacted", scope, { ...fields, status: "completed" });
++			}
++		}
++		if (!run || run.scope.sessionId !== sessionId) return;
++		const scope = run.scope;
++		if (event.type === "agent_start" && !run.started) {
++			run.started = true;
++			this.event("run.started", scope, {});
++		} else if (event.type === "turn_start") {
++			run.turn += 1;
++			run.turnStartedAt = now;
++			this.event("turn.started", scope, { turn: run.turn });
++		} else if (event.type === "turn_end") {
++			this.event("turn.finished", scope, { turn: run.turn, durationMs: Math.max(0, now - run.turnStartedAt) });
++		} else if (event.type === "tool_execution_start" || event.type === "tool_execution_update" || event.type === "tool_execution_end") {
++			if (!nativeHookRef(details.toolCallId) || !nativeHookRef(details.toolName)) return;
++			const base = {
++				callId: details.toolCallId, toolName: details.toolName,
++				path: details.notExecuted ? undefined : run.toolPaths.get(details.toolCallId),
++			};
++			const phase = event.type === "tool_execution_start" ? "announced" :
++				event.type === "tool_execution_update" ? "updated" : "ended";
++			const status = details.notExecuted ? "blocked" : details.isError === true ? "failed" : "completed";
++			this.event("tool.progress", scope, { ...base, phase, ...(phase === "ended" ? { status } : {}) });
++			if (phase === "ended") {
++				run.toolPaths.delete(details.toolCallId);
++				this.event("tool.finished", scope, { ...base, status });
++			}
++		}
++	}
++}
++
++const deferredPolicies = new WeakSet<ToolCallEvent>();
++interface DesktopToolPolicy {
++	inspect(event: ToolCallEvent, scope: DesktopHookScope): {
++		denial?: ToolCallEventResult;
++		confirmation: boolean;
++		revision: string;
++	};
++	authorize(
++		event: ToolCallEvent,
++		scope: DesktopHookScope,
++		confirm: (title: string, message: string) => Promise<boolean>,
++		forceConfirmation: boolean,
++		externalNativeApproval: boolean,
++		localGoalNativeApproval: boolean,
++	): Promise<ToolCallEventResult | undefined>;
++}
++const policies = new WeakMap<ReadonlySessionManager, DesktopToolPolicy>();
++
++export function registerDesktopHookToolPolicy(manager: ReadonlySessionManager, policy: DesktopToolPolicy): void {
++	policies.set(manager, policy);
++}
++
++export const desktopHookDefersNativeApproval = (event: ToolCallEvent) => deferredPolicies.has(event);
++
++function deny(reason = "Desktop Hook blocked this operation"): BeforeToolCallResult {
++	return { block: true, reason, blockedBy: "desktop_hook" };
++}
++
++export function record(value: unknown): Record<string, unknown> | undefined {
++	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
++}
++
++/**
++ * Only expose a canonical relative target. Walk the actual parent chain rather than
++ * trusting path.resolve alone, and don't extend any external path a tool already had.
++ */
++function relativeHookPath(rootDir: string, toolCwd: string, value: unknown): string | undefined {
++	if (typeof value !== "string" || value.length === 0 || value.length > 1024 ||
++		/[\x00-\x1f\x7f]/.test(value)) return undefined;
++	try {
++		const root = realpathSync(rootDir);
++		const target = resolveToCwd(value, toolCwd);
++		const relative = path.relative(rootDir, target).split(path.sep).join("/");
++		if (!nativeHookPath(relative)) return undefined;
++		let at = root;
++		const parts = relative.split("/");
++		for (let index = 0; index < parts.length; ++index) {
++			at = path.join(at, parts[index]!);
++			try {
++				const info = lstatSync(at);
++				if (info.isSymbolicLink() || (index === parts.length - 1 ?
++					(!info.isFile() || info.nlink > 1) : !info.isDirectory())) return undefined;
++			} catch (error) {
++				if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
++			}
++		}
++		return relative;
++	} catch {
++		return undefined;
++	}
++}
++
++export async function guardDesktopToolCall(
++	manager: ReadonlySessionManager,
++	cwd: string,
++	builtinFileTool: boolean,
++	context: BeforeToolCallContext,
++	emitToolCall: (event: ToolCallEvent) => Promise<ToolCallEventResult | undefined>,
++	signal?: AbortSignal,
++): Promise<BeforeToolCallResult | undefined> {
++	const bridge = desktopHookBridge();
++	const scope = bridge?.getScope(manager.getSessionId());
++	const policy = policies.get(manager);
++	const args = record(context.args);
++	const { id: callId, name: toolName } = context.toolCall;
++	if (!bridge || !scope || !policy || !args || !nativeHookRef(callId) || !nativeHookRef(toolName) || signal?.aborted) {
++		return deny("Desktop Hook authorization is unavailable in this run");
++	}
++	const original = { type: "tool_call", toolName, toolCallId: callId, input: args } as ToolCallEvent;
++	const generation = bridge.generationSignal;
++	const initial = policy.inspect(original, scope);
++	if (initial.denial) return initial.denial;
++	deferredPolicies.add(original);
++	const extensionResult = await emitToolCall(original);
++	if (extensionResult?.block) return extensionResult;
++	const revised = record(context.validateInput(original.input));
++	if (!revised || signal?.aborted) return deny();
++	const candidate = { ...original, input: revised };
++	const candidatePolicy = policy.inspect(candidate, scope);
++	if (candidatePolicy.denial) return candidatePolicy.denial;
++	const root = (process.env.DFSC_HOOK_CHILD_V1 === "1" && process.env.DFSC_HOOK_PROJECT_ROOT) || cwd;
++	const getPath = (value: unknown) => builtinFileTool ? relativeHookPath(root, cwd, value) : undefined;
++	const originalPath = getPath(candidate.input.path);
++	const digest = (input: Record<string, unknown>) => hookDigest([manager.getSessionId(), scope.runId, callId, toolName, input]);
++	const request = { callId, toolName, candidateDigest: digest(candidate.input), path: originalPath };
++	const decision = await bridge.request(scope, { phase: "before-tool", ...request }, signal);
++	if (decision.kind === "block" || !decision.ticket || signal?.aborted || generation.aborted) return deny();
++	const { ticket } = decision;
++	const tickets = new Set([ticket]);
++	let closeEmbedded: (() => void) | undefined;
++	const retire = () => {
++		for (const unused of tickets) bridge.retireTicket(unused);
++		tickets.clear();
++		closeEmbedded?.();
++	};
++	let prepared = false;
++	try {
++		let forceConfirmation = decision.kind === "require-confirmation";
++		let finalArgs = candidate.input;
++		let finalPath = originalPath;
++		if (decision.kind === "amend") {
++			finalPath = relativeHookPath(root, root, decision.changes.path);
++			if (!originalPath || !finalPath || finalPath !== decision.changes.path) return deny("Invalid Hook file target");
++			// Use the tool's native resolver a second time. Child cwd may be a nested worktree directory.
++			const toolPath = path.relative(cwd, path.resolve(root, finalPath)).split(path.sep).join("/");
++			const amended = record(context.validateInput({ ...finalArgs, path: toolPath }));
++			if (!amended || getPath(amended.path) !== finalPath) return deny("Invalid Hook file target");
++			finalArgs = amended;
++			forceConfirmation ||= decision.requireConfirmation === true;
++		}
++		const finalCall = { ...candidate, input: finalArgs };
++		const final = policy.inspect(finalCall, scope);
++		if (final.denial) return final.denial;
++		const nativeConfirmation = initial.confirmation || candidatePolicy.confirmation;
++		forceConfirmation ||= nativeConfirmation && !final.confirmation ||
++			decision.kind === "amend" && (nativeConfirmation || final.confirmation);
++		const externalNativeApproval = decision.kind === "continue" && desktopHookNativeExternalApproval(scope);
++		const goalToken = decision.kind === "continue" && !forceConfirmation
++			? desktopHookNativeLocalGoalApproval(scope) : undefined;
++		const goalCurrent = () => !!goalToken && localGoals.get(manager)?.token === goalToken &&
++			bridge.getScope(manager.getSessionId()) === scope;
++		const localGoalNativeApproval = goalCurrent();
++		let usedLocalGoalApproval = false;
++		const candidateDigest = digest(finalArgs);
++		const stillValid = () => {
++			const latest = policy.inspect(finalCall, scope);
++			return !generation.aborted && bridge.getScope(manager.getSessionId())?.runId === scope.runId &&
++				(!usedLocalGoalApproval || goalCurrent()) &&
++				!signal?.aborted && policies.get(manager) === policy && !latest.denial && latest.revision === final.revision &&
++				digest(finalArgs) === candidateDigest && getPath(finalArgs.path) === finalPath;
++		};
++		// The fused command has a different category and launch point. Ask about it
++		// before editing, then spend its own ticket immediately before starting it.
++		const command = builtinFileTool ? getThenRunCommand(toolName, finalArgs) : undefined;
++		if (command !== undefined) {
++			const embedded = { callId: randomUUID(), toolName: "run_command" };
++			const embeddedDigest = hookDigest([candidateDigest, embedded.callId, command]);
++			const embeddedRequest = { ...embedded, candidateDigest: embeddedDigest };
++			let settled = false;
++			const finish = (status: ToolStatus) => {
++				if (settled) return;
++				settled = true;
++				bridge.event("tool.progress", scope, { ...embedded, phase: "ended", status });
++				bridge.event("tool.finished", scope, { ...embedded, status });
++			};
++			closeEmbedded = () => {
++				embeddedGrants.delete(finalArgs);
++				finish("blocked");
++			};
++			bridge.event("tool.progress", scope, { ...embedded, phase: "announced" });
++			const grant = await bridge.request(scope, { phase: "before-tool", ...embeddedRequest }, signal);
++			if (grant.kind === "block" || !grant.ticket) return deny("Desktop Hook blocked the embedded command");
++			const embeddedTicket = grant.ticket;
++			tickets.add(embeddedTicket);
++			if (grant.kind === "amend" || !stillValid()) return deny("Desktop Hook blocked the embedded command");
++			if (grant.kind === "require-confirmation" && !await bridge.confirm(
++				"Approve embedded run_command",
++				`A project Hook requires your approval before this file change and verification command:\n\n${command}`,
++				{ ...scope, version: 1, callId: embedded.callId, candidateDigest: embeddedDigest, ticket: embeddedTicket },
++				signal,
++			)) return deny("Desktop Hook blocked the embedded command");
++			embeddedGrants.set(finalArgs, async (executionSignal, execute) => {
++				if (executionSignal?.aborted || !stillValid()) throw new Error("Embedded command approval is no longer current");
++				const permit = await bridge.request(scope, {
++					phase: "commit", ...embeddedRequest, ticket: embeddedTicket,
++				}, executionSignal);
++				if (permit.kind !== "continue" || executionSignal?.aborted || !stillValid()) {
++					throw new Error("Embedded command approval is no longer current");
++				}
++				tickets.delete(embeddedTicket);
++				try {
++					const result = await execute();
++					finish(result.isError ? "failed" : "completed");
++					return result;
++				} catch (error) {
++					finish("failed");
++					throw error;
++				}
++			});
++		}
++		const approval = await policy.authorize(finalCall, scope,
++			(title, message) => {
++				if (localGoalNativeApproval && !goalCurrent()) return Promise.resolve(false);
++				usedLocalGoalApproval = localGoalNativeApproval;
++				return bridge.confirm(title, message, {
++					...scope, version: 1, callId, candidateDigest, path: finalPath, ticket,
++					...((externalNativeApproval || localGoalNativeApproval) && { nativeApproval: true }),
++				}, signal);
++			},
++			forceConfirmation, externalNativeApproval, localGoalNativeApproval);
++		if (approval?.block) return approval;
++		prepared = true;
++		return {
++			finalInput: {
++				args: finalArgs,
++				dispose: retire,
++				async verify(executionSignal) {
++					if (executionSignal?.aborted || !stillValid()) return deny("Tool approval is no longer current");
++					const permit = await bridge.request(scope, {
++						phase: "commit", callId, toolName, candidateDigest, path: finalPath, ticket,
++					}, executionSignal);
++					if (permit.kind !== "continue" || executionSignal?.aborted || !stillValid()) {
++						return deny("Tool approval is no longer current");
++					}
++					tickets.delete(ticket);
++					bridge.markToolExecuted(scope, callId, finalPath);
++				},
++			},
++		};
++	} finally {
++		if (!prepared) retire();
++	}
++}
++
++export async function admitDesktopPrompt(
++	scope: DesktopHookScope,
++	input: unknown,
++	signal?: AbortSignal,
++	cronJobId?: string,
++): Promise<boolean> {
++	const bridge = desktopHookBridge();
++	if (!bridge || signal?.aborted) return false;
++	const generation = bridge.generationSignal;
++	const candidateDigest = hookDigest([scope.sessionId, scope.runId, randomUUID(), input]);
++	const request = { candidateDigest };
++	const decision = await bridge.request(scope, { phase: "before-prompt", ...request }, signal);
++	if (decision.kind === "block" || decision.kind === "amend" || !decision.ticket || signal?.aborted || generation.aborted) return false;
++	const { ticket } = decision;
++	let committed = false;
++	try {
++		if (decision.kind === "require-confirmation" &&
++			!await bridge.confirm("Approve prompt", "A project Hook requires confirmation before this prompt is submitted.",
++				{ ...scope, version: 1, candidateDigest, ticket }, signal)) return false;
++		if (signal?.aborted || generation.aborted ||
++			(await bridge.request(scope, { phase: "commit", ...request, ticket }, signal)).kind !== "continue" ||
++			signal?.aborted || generation.aborted) return false;
++		committed = true;
++		if (scope.source === "cron") bridge.markCronFired(scope, cronJobId);
++		return true;
++	} finally {
++		if (!committed) bridge.retireTicket(ticket);
++	}
++}
+diff --git a/packages/coding-agent/src/features/step-plan.ts b/packages/coding-agent/src/features/step-plan.ts
+index d943bc66633175fdd636631325b621c1b15b12e6..63a31371f9b91a7cbae71a7b84e1bc582ed254bd 100644
+--- a/packages/coding-agent/src/features/step-plan.ts
++++ b/packages/coding-agent/src/features/step-plan.ts
+@@ -167,6 +167,7 @@ function sameToolOrder(left: readonly string[], right: readonly string[]): boole
+ const publishedPlanModes = new WeakMap<object, boolean>();
+ /** Plan path the live mode owns, so an in-memory override wins over the branch. */
+ const publishedPlanPaths = new WeakMap<object, string>();
++const publishedPlanRevisions = new WeakMap<object, number>();
+ /** Sessions whose host loaded this extension, so the permission pre-check can opt in. */
+ const planExtensionSessions = new WeakSet<object>();
+ 
+@@ -182,6 +183,8 @@ export function getStepPlanMode(manager: object): string {
+ 	return value === undefined ? "Unknown" : value ? "Plan" : "Default";
+ }
+ 
++export const getStepPlanRevision = (manager: object): number => publishedPlanRevisions.get(manager) ?? 0;
++
+ /** Latest plan state recorded on the branch, for hosts and guards. */
+ export interface StepPlanState {
+ 	enabled: boolean;
+@@ -348,6 +351,10 @@ function updateStatus(
+ 	planSource: StepPlanSource | undefined,
+ 	planFilePath?: string,
+ ): void {
++	const nextPath = enabled ? planFilePath : undefined;
++	if (publishedPlanModes.get(ctx.sessionManager) !== enabled || publishedPlanPaths.get(ctx.sessionManager) !== nextPath) {
++		publishedPlanRevisions.set(ctx.sessionManager, getStepPlanRevision(ctx.sessionManager) + 1);
++	}
+ 	publishedPlanModes.set(ctx.sessionManager, enabled);
+ 	if (enabled && planFilePath) publishedPlanPaths.set(ctx.sessionManager, planFilePath);
+ 	else publishedPlanPaths.delete(ctx.sessionManager);
+diff --git a/packages/coding-agent/src/features/step-schedule.ts b/packages/coding-agent/src/features/step-schedule.ts
+index f9a76186d2890f85e8796602f7fcb9574edaa904..b6d72ab6db4149579201ce027e4433b37fbdc81c 100644
+--- a/packages/coding-agent/src/features/step-schedule.ts
++++ b/packages/coding-agent/src/features/step-schedule.ts
+@@ -3,6 +3,9 @@
+ import { randomUUID } from "node:crypto";
+ import type { AgentMessage, AgentToolResult } from "@step-harness/agent-core";
+ import { type Static, Type } from "typebox";
++import {
++	desktopGoalCommandApproval, desktopHookBridge, markDesktopGoalMessage, nativeHookRef, setDesktopGoalApproval,
++} from "../core/desktop-hooks.ts";
+ import type {
+ 	ExtensionAPI,
+ 	ExtensionCommandContext,
+@@ -625,7 +628,7 @@ export class StepGoalRuntime {
+ 		return cloneGoal(this.goal) as StepGoalRecord;
+ 	}
+ 
+-	setUserStatus(status: "active" | "paused"): StepGoalRecord {
++	setUserStatus(status: "active" | "paused", onActivated?: (goal: StepGoalRecord) => void): StepGoalRecord {
+ 		if (!this.goal) throw new Error("No goal is currently set.");
+ 		const wasActive = this.goal.status === "active";
+ 		if (status === "paused" && wasActive) {
+@@ -676,6 +679,7 @@ export class StepGoalRuntime {
+ 			throw error;
+ 		}
+ 		if (status === "active") {
++			onActivated?.({ ...this.goal });
+ 			if (this.run) {
+ 				if (!this.run.participated || this.run.goalId !== this.goal.id) {
+ 					this.activateGoalInRun(this.goal, this.readNow(), assistantTokens(this.run.messages));
+@@ -1065,6 +1069,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 
+ 		const ownsRuntime = options.runtime === undefined;
+ 		const runtime = options.runtime ?? new StepGoalRuntime({ telemetry: options.telemetry });
++		let observedGoal: StepGoalRecord | undefined;
+ 		const setContext = (ctx: ExtensionContext): void => {
+ 			const host: Partial<GoalHostCallbacks> = {
+ 				isIdle: () => ctx.isIdle(),
+@@ -1073,13 +1078,15 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 			if (ownsRuntime) {
+ 				host.persist = (snapshot) => pi.appendEntry("step-goal", snapshot);
+ 				host.requestContinuation = ({ goal, delivery }) => {
++					const message = {
++						customType: "step-goal",
++						content: continuationPrompt(goal),
++						display: false,
++						details: { goalId: goal.id, iteration: goal.iteration },
++					};
++					markDesktopGoalMessage(message, ctx.sessionManager, goal.id);
+ 					pi.sendMessage(
+-						{
+-							customType: "step-goal",
+-							content: continuationPrompt(goal),
+-							display: false,
+-							details: { goalId: goal.id, iteration: goal.iteration },
+-						},
++						message,
+ 						delivery === "immediate" ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
+ 					);
+ 				};
+@@ -1090,7 +1097,21 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 			// Only a paused goal earns a footer slot: active progress is visible
+ 			// in the stream and /goal status reports the rest. A forgotten pause
+ 			// is the one state worth nagging about persistently.
+-			ctx.ui.setStatus("step-goal", runtime.get()?.status === "paused" ? "Goal: paused" : undefined);
++			const before = observedGoal;
++			const goal = runtime.get();
++			observedGoal = goal;
++			if (goal?.status !== "active") setDesktopGoalApproval(ctx.sessionManager);
++			const bridge = desktopHookBridge();
++			const settled = goal ?? before;
++			if (bridge && settled && nativeHookRef(settled.id) && before?.id === settled.id) {
++				const status = goal ? goal.status : "cleared";
++				if (status !== "active" && status !== before.status) {
++					bridge.event("goal.settled", bridge.makeActivityScope(ctx.sessionManager.getSessionId(), "goal", false), {
++						goalId: settled.id, status, durationMs: settled.timeUsedSeconds * 1000,
++					});
++				}
++			}
++			ctx.ui.setStatus("step-goal", goal?.status === "paused" ? "Goal: paused" : undefined);
+ 		};
+ 		const notifyAutoStop = (before: StepGoalStatus | undefined, ctx: ExtensionContext): void => {
+ 			if (before !== "active") return;
+@@ -1102,6 +1123,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 
+ 		pi.on("session_start", (_event, ctx) => {
+ 			setContext(ctx);
++			setDesktopGoalApproval(ctx.sessionManager);
+ 			const sessionId = ctx.sessionManager.getSessionId();
+ 			const entries =
+ 				typeof ctx.sessionManager.getBranch === "function"
+@@ -1117,6 +1139,8 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 				}
+ 			}
+ 			if (!restored) runtime.restoreSnapshot(undefined, sessionId);
++			// Restoring a persisted status is not another settlement.
++			observedGoal = runtime.get();
+ 			const before = runtime.get()?.status;
+ 			runtime.onSessionReady();
+ 			notifyAutoStop(before, ctx);
+@@ -1157,7 +1181,10 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 			notifyAutoStop(before, ctx);
+ 			updateStatus(ctx);
+ 		});
+-		pi.on("session_shutdown", () => runtime.shutdown());
++		pi.on("session_shutdown", (_event, ctx) => {
++			setDesktopGoalApproval(ctx.sessionManager);
++			runtime.shutdown();
++		});
+ 
+ 		let resumeHintShownFor: string | undefined;
+ 		pi.on("input", (event, ctx) => {
+@@ -1188,6 +1215,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 			execute: async (_id, params: CreateGoalInput, _signal, _onUpdate, ctx) => {
+ 				setContext(ctx);
+ 				const goal = runtime.start(params.objective, ctx.sessionManager.getSessionId(), params.token_budget);
++				setDesktopGoalApproval(ctx.sessionManager);
+ 				updateStatus(ctx);
+ 				recordGoalCommand(options.telemetry, "create");
+ 				return toolResult(goal);
+@@ -1223,6 +1251,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 			description: "Set, inspect, edit, pause, resume, budget, or clear the session goal",
+ 			handler: async (args: string, ctx: ExtensionCommandContext) => {
+ 				setContext(ctx);
++				const goalApproval = desktopGoalCommandApproval(ctx);
+ 				const raw = args.trim();
+ 				const [command, ...rest] = raw.split(/\s+/u).filter(Boolean);
+ 				const subcommand = ["stop", "off", "reset", "none", "cancel"].includes(raw.toLowerCase())
+@@ -1266,7 +1295,8 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 					}
+ 					if (subcommand === "pause" || subcommand === "resume") {
+ 						const interruptsRun = subcommand === "pause" && runtime.isContinuationRunActive();
+-						runtime.setUserStatus(subcommand === "resume" ? "active" : "paused");
++						runtime.setUserStatus(subcommand === "resume" ? "active" : "paused",
++							goal => setDesktopGoalApproval(ctx.sessionManager, goal.id, goalApproval));
+ 						updateStatus(ctx);
+ 						if (interruptsRun) {
+ 							try {
+@@ -1331,8 +1361,12 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 						const objective =
+ 							inlineObjective || (ctx.hasUI ? await ctx.ui.input("Edit goal", goal.objective) : undefined);
+ 						if (objective?.trim()) {
+-							runtime.setObjective(objective);
+-							if (runtime.get()?.status === "active") runtime.onSessionReady();
++							if (runtime.get()?.id !== goal.id) throw new Error("Goal changed while editing");
++							const updated = runtime.setObjective(objective);
++							if (updated.status === "active") {
++								setDesktopGoalApproval(ctx.sessionManager, updated.id, goalApproval);
++								runtime.onSessionReady();
++							}
+ 							updateStatus(ctx);
+ 							ctx.ui.notify("Goal updated.", "info");
+ 						} else if (!ctx.hasUI) {
+@@ -1357,6 +1391,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+ 						return;
+ 					}
+ 					const goal = runtime.start(objective, ctx.sessionManager.getSessionId());
++					setDesktopGoalApproval(ctx.sessionManager, goal.id, goalApproval);
+ 					runtime.onSessionReady();
+ 					updateStatus(ctx);
+ 					// The objective is text the user just typed, so it is shown the way
+diff --git a/packages/coding-agent/src/features/step-subagent.ts b/packages/coding-agent/src/features/step-subagent.ts
+index faffad67f52c46e84a3e3e7684e1a0c4256df0f6..a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1 100644
+--- a/packages/coding-agent/src/features/step-subagent.ts
++++ b/packages/coding-agent/src/features/step-subagent.ts
+@@ -15,6 +15,7 @@ import { contentBlocks, type Message, type ProviderErrorKind, StringEnum, type U
+ import { type Static, Type } from "typebox";
+ import { CONFIG_DIR_NAME } from "../config.ts";
+ import { CHILD_SESSION_ORIGIN } from "../core/child-session.ts";
++import type { DesktopHookScope } from "../core/desktop-hooks.ts";
+ import type { ExtensionAPI, ExtensionContext, ExtensionFactory, InlineExtension } from "../core/extensions/types.ts";
+ import type { NewSessionOptions } from "../core/session-manager.ts";
+ import { resolveStepAgentDir, resolveStepConfigDir } from "../step/environment.ts";
+@@ -155,6 +156,7 @@ export interface StepSubagentRunInput {
+ 	onModelRequest?: (event: import("../core/rate-limit.ts").ModelRequestProgress) => void;
+ 	parentCwd?: string;
+ 	parentSessionId?: string;
++	desktopHookParentScope?: DesktopHookScope;
+ 	/** The parent's tool call that spawned this child; stamped on the child's session header. */
+ 	parentToolCallId?: string;
+ 	agent: StepAgentConfig;
+diff --git a/packages/coding-agent/src/features/step.ts b/packages/coding-agent/src/features/step.ts
+index 29e6b255b61da7a19a422646495c71c226c11c2a..3b005c8699c2fa07dac3fb5bc06dca3302514db4 100644
+--- a/packages/coding-agent/src/features/step.ts
++++ b/packages/coding-agent/src/features/step.ts
+@@ -1,5 +1,11 @@
+ import process from "node:process";
+ import { type Api, clampThinkingLevel, type Model, modelsAreEqual } from "@step-harness/providers";
++import {
++	desktopHookDefersNativeApproval,
++	desktopHookNativeExternalApproval,
++	desktopHooksEnabled,
++	registerDesktopHookToolPolicy,
++} from "../core/desktop-hooks.ts";
+ import type {
+ 	ExtensionAPI,
+ 	ExtensionCommandContext,
+@@ -7,6 +13,8 @@ import type {
+ 	ExtensionFactory,
+ 	ExtensionUIContext,
+ 	InlineExtension,
++	ToolCallEvent,
++	ToolCallEventResult,
+ } from "../core/extensions/types.ts";
+ import {
+ 	listProcesses,
+@@ -39,7 +47,7 @@ import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetr
+ import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
+ import { getThenRunCommand } from "../step/then-run.ts";
+ import { applyStepTraceHeaders } from "../step/trace-headers.ts";
+-import { isPlanExtensionMounted, planModeToolCallDecision } from "./step-plan.ts";
++import { getStepPlanRevision, isPlanExtensionMounted, planModeToolCallDecision } from "./step-plan.ts";
+ import {
+ 	fetchStepModelEfforts,
+ 	registerStepProvider,
+@@ -48,6 +56,7 @@ import {
+ 	stepThinkingLevelMap,
+ } from "./step-provider/index.ts";
+ import { registerStepStreamRecovery } from "./step-stream-recovery.ts";
++import { checkDesktopWorkflowToolCall } from "./workflow/acl-extension.ts";
+ 
+ export interface StepExtensionOptions {
+ 	/** Local usage services and presentation supplied by the product host. */
+@@ -170,6 +179,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 		 * session's policy through a stale callback.
+ 		 */
+ 		let permissionSessionGeneration = 0;
++		let permissionPolicyRevision = 0;
+ 
+ 		const isFullAccessAcknowledged = (): boolean =>
+ 			fullAccessAcknowledged || options.stepSettings?.()?.getStepSettings().fullAccessAcknowledged === true;
+@@ -215,6 +225,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 			state: StepPermissionState,
+ 			apply: { source: "startup" | "shortcut" | "command"; persist: boolean },
+ 		): void => {
++			permissionPolicyRevision += 1;
+ 			syncNativeRetry(ctx, state.autoResume);
+ 			publishStepPermissionStatus(ctx.ui, state);
+ 			trackPermissionMode(options.telemetry, state.preset, apply.source === "startup" ? "command" : apply.source);
+@@ -306,6 +317,29 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 			},
+ 		});
+ 
++		const nativeToolBlock = (event: ToolCallEvent, ctx: ExtensionContext): ToolCallEventResult | undefined => {
++			if (
++				getThenRunCommand(event.toolName, event.input) !== undefined &&
++				!pi.getActiveTools().includes("run_command")
++			) {
++				return {
++					block: true,
++					reason: "then_run requires run_command, which is not available in this session; retry without then_run",
++					blockedBy: "then_run_unavailable",
++				};
++			}
++			// Reject hard Plan boundaries before asking for tool approval.
++			if (isPlanExtensionMounted(ctx.sessionManager)) {
++				const decision = planModeToolCallDecision({
++					manager: ctx.sessionManager,
++					cwd: ctx.cwd,
++					toolName: event.toolName,
++					input: event.input,
++				});
++				if (decision?.block) return decision.block;
++			}
++		};
++
+ 		pi.on("session_start", (_event, ctx) => {
+ 			const generation = ++permissionSessionGeneration;
+ 			fullAccessAcknowledged = false;
+@@ -354,6 +388,31 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 				permissions = new StepPermissionController({ ...persistedOptions, initialPreset: "approve-for-me" });
+ 				state = permissions.getState();
+ 			}
++			if (desktopHooksEnabled()) {
++				registerDesktopHookToolPolicy(ctx.sessionManager, {
++					inspect(event, scope) {
++						const hardBlock = nativeToolBlock(event, ctx) ?? checkDesktopWorkflowToolCall(event);
++						const hasUI = ctx.hasUI && (!scope.unattended || desktopHookNativeExternalApproval(scope));
++						const decision = permissions.decide(event.toolName, event.input, hasUI);
++						const denial = hardBlock ?? (decision.action === "deny" ? {
++							block: true, terminate: true, reason: decision.reason, blockedBy: "permission_rule",
++						} : undefined);
++						return {
++							denial,
++							confirmation: decision.action === "confirm",
++							revision: JSON.stringify([
++								permissionSessionGeneration, permissionPolicyRevision,
++								getStepPlanRevision(ctx.sessionManager), ctx.isProjectTrusted(), permissions.getState(), decision,
++							]),
++						};
++					},
++					authorize(event, scope, confirm, forceConfirmation, externalNativeApproval, localGoalNativeApproval) {
++						return permissions.handleToolCall(event, ctx, {
++							unattended: scope.unattended && !externalNativeApproval, forceConfirmation, confirm, localGoalNativeApproval,
++						});
++					},
++				});
++			}
+ 			publishStepPermissionStatus(ctx.ui, state);
+ 		});
+ 
+@@ -399,31 +458,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 		});
+ 
+ 		pi.on("tool_call", async (event, ctx) => {
+-			if (
+-				getThenRunCommand(event.toolName, event.input) !== undefined &&
+-				!pi.getActiveTools().includes("run_command")
+-			) {
+-				return {
+-					block: true,
+-					reason: "then_run requires run_command, which is not available in this session; retry without then_run",
+-					blockedBy: "then_run_unavailable",
+-				};
+-			}
+-			// Plan mode decides its own denials here, ahead of the approval prompt.
+-			// This handler is registered before the plan extension's, so without it
+-			// the `ask` preset would ask the user to approve an edit plan mode
+-			// forbids and only then report the block. Only enforce the boundary when
+-			// the plan extension is mounted, so an embedder that mounts this
+-			// extension alone cannot inherit a state it has no command to leave.
+-			if (isPlanExtensionMounted(ctx.sessionManager)) {
+-				const planDecision = planModeToolCallDecision({
+-					manager: ctx.sessionManager,
+-					cwd: ctx.cwd,
+-					toolName: event.toolName,
+-					input: event.input,
+-				});
+-				if (planDecision?.block) return planDecision.block;
+-			}
++			const blocked = nativeToolBlock(event, ctx);
++			if (blocked || desktopHookDefersNativeApproval(event)) return blocked;
+ 			return await permissions.handleToolCall(event, ctx);
+ 		});
+ 
+diff --git a/packages/coding-agent/src/features/subagent/lane-lifecycle.ts b/packages/coding-agent/src/features/subagent/lane-lifecycle.ts
+index 6311e86b0be88e60561965a0e76dc3f479db46e8..818c81e6db9f3e112a3e524cfb5c3071940755b1 100644
+--- a/packages/coding-agent/src/features/subagent/lane-lifecycle.ts
++++ b/packages/coding-agent/src/features/subagent/lane-lifecycle.ts
+@@ -661,18 +661,21 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+ 		}
+ 		const live = getLiveSubagentSession(lane.sessionId);
+ 		if (lane.status === "running" && live?.isTurnActive()) {
+-			const delivered = live.send(
+-				interrupt
+-					? { type: "steer", id: randomUUID(), message: prompt }
+-					: { type: "follow_up", id: randomUUID(), message: prompt },
+-			);
++			const generation = lane.runGeneration;
++			const type = interrupt ? "steer" : "follow_up";
++			const command = { type, id: randomUUID(), message: prompt } as const;
++			const delivered = live.sendReply ? await live.sendReply(command) : live.send(command);
+ 			if (delivered) {
+-				lane.updatedAt = Date.now();
++				if (isCurrent(lane, generation)) lane.updatedAt = Date.now();
+ 				onDelivery?.("queued");
+ 				return interrupt
+ 					? `Steered lane ${lane.id}; the prompt interrupts its current turn`
+ 					: `Queued follow-up for lane ${lane.id}; it runs when the current turn completes`;
+ 			}
++			if (!isCurrent(lane, generation) || lanes.get(lane.id) !== lane) {
++				onDelivery?.("not_sent");
++				return "The background lane changed while delivering the reply. Check its status before retrying.";
++			}
+ 		}
+ 		if (lane.status === "running") {
+ 			// No live rpc child to inject into (for example a custom runner):
+diff --git a/packages/coding-agent/src/features/subagent/rpc-adapter.ts b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
+index a1d87da785b85aafc4e60e9b9ee4b63a67a763c9..132551588440f04c3ec5053f80f5d9f74d656ef7 100644
+--- a/packages/coding-agent/src/features/subagent/rpc-adapter.ts
++++ b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
+@@ -15,6 +15,17 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
+ import os from "node:os";
+ import path from "node:path";
+ import { readDesktopAuthData } from "../../core/auth-storage.ts";
++import {
++	desktopHookBridge,
++	desktopHooksEnabled,
++	type DesktopHookOrigin,
++	type DesktopHookScope,
++	isDesktopHookSource,
++	nativeHookPath,
++	nativeHookRef,
++	readDesktopHookRequestFields,
++	record,
++} from "../../core/desktop-hooks.ts";
+ import { forgetProcess, HOST_OWNER, registerProcess } from "../../core/process-registry.ts";
+ import { waitForChildProcess } from "../../utils/child-process.ts";
+ import {
+@@ -56,7 +67,8 @@ export interface SubagentRpcLineHandlers {
+ 		data?: Record<string, unknown>;
+ 	}) => void;
+ 	/** `{"type":"extension_ui_request"}` dialogs; blocking ones must be answered or the child hangs. */
+-	onUiRequest?: (request: { id: string; method: string; title?: string }) => void;
++	onUiRequest?: (request: { id: string; method: string; title?: string; message?: string; desktopHook?: unknown }) => void;
++	onDesktopHook?: (frame: Record<string, unknown>) => void;
+ 	/** `{"type":"extension_error"}` diagnostics. */
+ 	onExtensionError?: (message: string) => void;
+ 	/** `{"type":"progress-report"}`: the child wants the parent's attention (needs-input nag). */
+@@ -92,10 +104,17 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
+ 				id: parsed.id,
+ 				method: parsed.method,
+ 				...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
++				...(parsed.desktopHook ? { message: typeof parsed.message === "string" ? parsed.message : undefined, desktopHook: parsed.desktopHook } : {}),
+ 			});
+ 		}
+ 		return;
+ 	}
++	if (type === "desktop_hook_ready") return;
++	if (type === "desktop_hook_request" || type === "desktop_hook_cancel" || type === "desktop_hook_ticket_cancel" ||
++		type === "desktop_hook_approval_cancel" || type === "desktop_hook_event") {
++		if (parsed.version === 1) handlers.onDesktopHook?.(parsed);
++		return;
++	}
+ 	if (type === "extension_error") {
+ 		handlers.onExtensionError?.(typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error));
+ 		return;
+@@ -134,6 +153,7 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
+ 
+ /** JSON command written LF-framed to an rpc child's stdin. */
+ type SubagentRpcCommand = Record<string, unknown> & { type: string; id?: string };
++type SubagentRpcReply = { type: "steer" | "follow_up"; id: string; message: string };
+ 
+ interface SubagentRpcTurn {
+ 	promptId: string;
+@@ -144,6 +164,11 @@ interface SubagentRpcTurn {
+ 	cleanup?: () => void;
+ 	preflightId?: string;
+ 	verifiedModel?: DesktopSubagentModelEvidence;
++	hookOrigin?: DesktopHookOrigin;
++	hookScope?: DesktopHookScope;
++	hookStarted?: boolean;
++	hookPending?: Map<string, AbortController>;
++	hookTickets?: Set<string>;
+ }
+ 
+ /** A live `--mode rpc` child bound to one subagent session id. */
+@@ -157,6 +182,8 @@ export interface StepSubagentRpcSession {
+ 	isTurnActive(): boolean;
+ 	/** Write one JSON command; returns false when the child is gone. */
+ 	send(command: SubagentRpcCommand): boolean;
++	/** With Desktop Hooks, wait for the child to acknowledge a generation-bound reply. */
++	sendReply?(command: SubagentRpcReply): Promise<boolean>;
+ 	/** Send a prompt and resolve when the child's run settles. */
+ 	runTurn(input: StepSubagentRunInput): Promise<StepSubagentRunResult>;
+ 	/** Abort the current run and end stdin so the child exits. */
+@@ -173,6 +200,7 @@ const RPC_UI_DIALOG_METHODS: ReadonlySet<string> = new Set(["select", "confirm",
+ const CHILD_EXIT_SIGTERM_MS = 5_000;
+ const CHILD_EXIT_SIGKILL_MS = 10_000;
+ const ABORT_SETTLE_GRACE_MS = 5_000;
++const REPLY_ACK_TIMEOUT_MS = 5_000;
+ /** Cancelled dialog titles kept per turn for the lane notification. */
+ const MAX_CANCELLED_PROMPTS = 20;
+ /**
+@@ -245,6 +273,8 @@ export function buildSubagentChildEnv(input: StepSubagentRunInput): NodeJS.Proce
+ 		DFSC_ASYNC_STARTUP_V1: undefined,
+ 		DFSC_RUNTIME_ID: undefined,
+ 		DFSC_CONFIGURATION_REVISION: undefined,
++		DFSC_HOOK_CHILD_V1: desktopHooksEnabled() ? "1" : undefined,
++		DFSC_HOOK_PROJECT_ROOT: desktopHooksEnabled() ? input.parentCwd ?? input.workflowAcl?.baseCwd : undefined,
+ 		[CHILD_MARKER]: "1",
+ 		STEPCODE_USAGE_PARENT_CWD: input.parentCwd ?? input.workflowAcl?.baseCwd,
+ 		STEPCODE_USAGE_PARENT_SESSION_ID: input.parentSessionId,
+@@ -263,6 +293,9 @@ export async function createSubagentRpcSession(
+ 	input: StepSubagentRunInput,
+ 	sessionId: string,
+ ): Promise<StepSubagentRpcSession> {
++	const hooks = desktopHookBridge();
++	const parent = input.desktopHookParentScope?.sessionId === input.parentSessionId && input.desktopHookParentScope
++		? input.desktopHookParentScope : input.parentSessionId ? hooks?.getParentScope(input.parentSessionId) : undefined;
+ 	const tempDir = await mkdtemp(path.join(os.tmpdir(), "stepcode-subagent-"));
+ 	// The child's stdout is a pipe this process reads frame by frame, not a log
+ 	// file: live progress belongs here, and the parent renders it in the lane
+@@ -322,6 +355,7 @@ export async function createSubagentRpcSession(
+ 	let sessionFile: string | undefined;
+ 	const stateRequestId = randomUUID();
+ 	const pendingCommandAcks = new Map<string, string>();
++	const pendingReplies = new Map<string, (result: boolean | Error) => void>();
+ 	const exitTimers: Array<ReturnType<typeof setTimeout>> = [];
+ 	const turnIdleTimeoutMs = input.turnIdleTimeoutMs ?? resolveSubagentTurnIdleTimeoutMs();
+ 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+@@ -411,7 +445,8 @@ export async function createSubagentRpcSession(
+ 
+ 	const send = (command: SubagentRpcCommand): boolean => {
+ 		if (childExited || stdinEnded || !child.stdin || child.stdin.destroyed) return false;
+-		if (typeof command.id === "string") pendingCommandAcks.set(command.id, command.type);
++		if (typeof command.id === "string" && command.type !== "desktop_hook_response" &&
++			command.type !== "extension_ui_response") pendingCommandAcks.set(command.id, command.type);
+ 		try {
+ 			// LF-only framing per modes/rpc/jsonl.ts; never CRLF.
+ 			child.stdin.write(`${JSON.stringify(command)}\n`);
+@@ -421,6 +456,35 @@ export async function createSubagentRpcSession(
+ 		}
+ 	};
+ 
++	const sendReply = (command: SubagentRpcReply): Promise<boolean> => {
++		const active = turn;
++		const scope = active?.hookScope;
++		if (!hooks || !parent || !active || !scope || active.aborted) return Promise.resolve(false);
++		if (pendingReplies.size >= 128) return Promise.reject(new Error("Too many pending background replies"));
++		return new Promise((resolve, reject) => {
++			const finish = (result: boolean | Error) => {
++				clearTimeout(deadline);
++				pendingReplies.delete(command.id);
++				pendingCommandAcks.delete(command.id);
++				if (result instanceof Error) reject(result);
++				else resolve(result);
++			};
++			const deadline = setTimeout(() => finish(new Error("Background reply delivery could not be confirmed")), REPLY_ACK_TIMEOUT_MS);
++			deadline.unref();
++			pendingReplies.set(command.id, finish);
++			if (!send({
++				...command,
++				desktopHookChildRunId: scope.runId,
++				...(active.input.keepAlive && hooks.getScope(parent.sessionId)?.runId !== parent.runId
++					? { desktopHookUnattended: true } : {}),
++			})) finish(false);
++		});
++	};
++
++	const failPendingReplies = (): void => {
++		for (const finish of pendingReplies.values()) finish(new Error("Child exited before confirming the background reply"));
++	};
++
+ 	const dropFromRegistry = (): void => {
+ 		if (liveSubagentSessions.get(sessionId) === handle) liveSubagentSessions.delete(sessionId);
+ 	};
+@@ -453,8 +517,17 @@ export async function createSubagentRpcSession(
+ 		clearIdleWatchdog();
+ 		clearWallClock();
+ 		active.cleanup?.();
++		for (const request of active.hookPending?.values() ?? []) request.abort();
++		for (const ticket of active.hookTickets ?? []) hooks?.retireTicket(ticket);
+ 		finalize(active.current, active.aborted);
+ 		active.current.updatedAt = Date.now();
++		if (active.hookScope && active.hookStarted) {
++			hooks?.event("subagent.settled", active.hookScope, {
++				status: active.aborted ? "stopped" : active.current.exitCode === 0 ? "completed" : "failed",
++				kind: input.workflowAcl ? "workflow" : active.input.keepAlive ? "background" : "foreground",
++				durationMs: Math.max(0, active.current.updatedAt - (active.current.startedAt ?? active.current.updatedAt)),
++			});
++		}
+ 		if (sessionFile) active.current.sessionFile = sessionFile;
+ 		active.current.sessionId = sessionId;
+ 		if (!active.input.keepAlive) closeStdin();
+@@ -467,7 +540,7 @@ export async function createSubagentRpcSession(
+ 	};
+ 
+ 	const sendPrompt = (active: SubagentRpcTurn): void => {
+-		if (send({ type: "prompt", id: active.promptId, message: active.input.task })) return;
++		if (send({ type: "prompt", id: active.promptId, message: active.input.task, desktopHookParent: active.hookOrigin })) return;
+ 		settleTurn((result) => {
+ 			result.exitCode = 1;
+ 			result.stopReason = "error";
+@@ -475,11 +548,96 @@ export async function createSubagentRpcSession(
+ 		});
+ 	};
+ 
++	const childScope = (active: SubagentRpcTurn, frame: Record<string, unknown>): DesktopHookScope | undefined => {
++		const origin = active.hookOrigin;
++		if (!origin || !active.hookScope || frame.sessionId !== sessionId || frame.runId !== active.hookScope.runId) return;
++		const reportedSource = isDesktopHookSource(frame.source) ? frame.source : origin.source;
++		const relatedSources = [...new Set([
++			...(origin.relatedSources ?? []),
++			...(Array.isArray(frame.relatedSources) ? frame.relatedSources.filter(isDesktopHookSource) : []),
++			reportedSource,
++		])].filter(source => source !== origin.source);
++		return {
++			...active.hookScope,
++			unattended: origin.unattended || frame.unattended === true,
++			relatedSources,
++		};
++	};
++
++	const handleChildHook = (frame: Record<string, unknown>): void => {
++		const active = turn;
++		if (!hooks || !active || !active.hookPending || !active.hookTickets) return;
++		if (frame.type === "desktop_hook_ticket_cancel") {
++			if (nativeHookRef(frame.ticket) && active.hookTickets.delete(frame.ticket)) hooks.retireTicket(frame.ticket);
++			return;
++		}
++		if (frame.type === "desktop_hook_cancel" || frame.type === "desktop_hook_approval_cancel") {
++			if (nativeHookRef(frame.id)) active.hookPending.get(frame.id)?.abort();
++			return;
++		}
++		if (frame.type === "desktop_hook_request") {
++			if (!nativeHookRef(frame.id)) return;
++			const id = frame.id;
++			const reply = (decision: Record<string, unknown>) => send({ type: "desktop_hook_response", version: 1, id, decision });
++			const fields = readDesktopHookRequestFields(frame);
++			if (active.aborted || !fields || !active.hookOrigin || active.hookPending.size >= 128 ||
++				active.hookPending.has(id) || (fields.ticket && !active.hookTickets.has(fields.ticket))) {
++				reply({ kind: "block" });
++				return;
++			}
++			if (!active.hookScope && fields.phase === "before-prompt" && frame.sessionId === sessionId && nativeHookRef(frame.runId)) {
++				active.hookScope = { ...active.hookOrigin, sessionId, runId: frame.runId };
++			}
++			const scope = childScope(active, frame);
++			if (!scope) {
++				reply({ kind: "block" });
++				return;
++			}
++			const lifetime = new AbortController();
++			active.hookPending.set(id, lifetime);
++			void hooks.request(scope, fields, lifetime.signal).then(
++				(decision) => {
++					if (fields.ticket && decision.kind === "continue") active.hookTickets?.delete(fields.ticket);
++					if (turn === active && !active.aborted && !lifetime.signal.aborted) {
++						const issued = decision.kind === "block" ? undefined : decision.ticket;
++						if (issued) active.hookTickets?.add(issued);
++						reply(decision);
++					} else if (decision.kind !== "block" && decision.ticket) {
++						hooks.retireTicket(decision.ticket);
++					}
++				},
++				() => {
++					if (turn === active && !active.aborted) reply({ kind: "block" });
++				},
++			).finally(() => active.hookPending?.delete(id));
++			return;
++		}
++		const scope = childScope(active, frame);
++		const fields = record(frame.payload);
++		if (!scope || !fields || typeof frame.event !== "string") return;
++		const event = frame.event;
++		if (active.aborted && event !== "run.settled" && event !== "approval.resolved" && event !== "tool.finished") return;
++		if (event === "run.started" && !active.hookStarted) {
++			active.hookStarted = true;
++			hooks.event("subagent.started", scope, {
++				kind: input.workflowAcl ? "workflow" : active.input.keepAlive ? "background" : "foreground",
++			});
++		}
++		hooks.relayChildObservation(event, scope, fields);
++	};
++
+ 	const handleLine = (line: string): void => {
+ 		routeSubagentRpcLine(line, {
+ 			onResponse: (response) => {
+ 				const commandType = response.id ? pendingCommandAcks.get(response.id) : undefined;
+ 				if (response.id) pendingCommandAcks.delete(response.id);
++				const reply = response.id ? pendingReplies.get(response.id) : undefined;
++				if (reply) {
++					const queued = response.data?.queued;
++					reply(response.success === true && response.command === commandType && typeof queued === "boolean"
++						? queued : new Error(response.error ?? "Background reply delivery could not be confirmed"));
++					return;
++				}
+ 				const active = turn;
+ 				if (active?.preflightId && response.id === active.preflightId) {
+ 					active.preflightId = undefined;
+@@ -544,7 +702,33 @@ export async function createSubagentRpcSession(
+ 				}
+ 				appendStderr(`${failure}\n`);
+ 			},
++			onDesktopHook: handleChildHook,
+ 			onUiRequest: (request) => {
++				const active = turn;
++				const meta = record(request.desktopHook);
++				const scope = meta && active && childScope(active, meta);
++				if (hooks && active && !active.aborted && active.hookPending && active.hookPending.size < 128 &&
++					request.method === "confirm" && request.title && request.message && scope && !scope.unattended &&
++					meta?.version === 1 && nativeHookRef(meta.ticket) && active.hookTickets?.has(meta.ticket) &&
++					typeof meta.candidateDigest === "string" &&
++					/^[a-f0-9]{64}$/.test(meta.candidateDigest) &&
++					(meta.callId === undefined || nativeHookRef(meta.callId)) &&
++					(meta.path === undefined || (nativeHookRef(meta.callId) && nativeHookPath(meta.path))) &&
++					!active.hookPending.has(request.id)) {
++					const lifetime = new AbortController();
++					active.hookPending.set(request.id, lifetime);
++					const respond = (confirmed: boolean) => {
++						if (turn === active && !active.aborted && !lifetime.signal.aborted) {
++							send({ type: "extension_ui_response", id: request.id, confirmed });
++						}
++					};
++					void hooks.relayConfirmation(request.title.slice(0, 240), request.message.slice(0, 64 * 1024), {
++						...scope, version: 1, ticket: meta.ticket, candidateDigest: meta.candidateDigest,
++						...(typeof meta.callId === "string" ? { callId: meta.callId } : {}),
++						...(typeof meta.path === "string" ? { path: meta.path } : {}),
++					}, lifetime.signal).then(respond, () => respond(false)).finally(() => active.hookPending?.delete(request.id));
++					return;
++				}
+ 				// Auto-cancel blocking dialogs: a headless lane has nobody to answer
+ 				// and the child would hang forever (there is no default timeout).
+ 				if (RPC_UI_DIALOG_METHODS.has(request.method)) {
+@@ -614,6 +798,7 @@ export async function createSubagentRpcSession(
+ 	child.once("error", (error) => {
+ 		processError = error.message;
+ 		childExited = true;
++		failPendingReplies();
+ 		if (childPid) forgetProcess(childPid);
+ 		dropFromRegistry();
+ 		clearIdleWatchdog();
+@@ -639,6 +824,7 @@ export async function createSubagentRpcSession(
+ 		for (const timer of exitTimers) clearTimeout(timer);
+ 		if (stdoutBuffer.trim()) handleLine(stdoutBuffer.trim());
+ 		stdoutBuffer = "";
++		failPendingReplies();
+ 		settleTurn((current, aborted) => {
+ 			current.exitCode = code ?? 1;
+ 			if (aborted) {
+@@ -688,6 +874,19 @@ export async function createSubagentRpcSession(
+ 				current,
+ 				aborted: turnInput.signal?.aborted === true,
+ 				resolve,
++				...(parent ? {
++					hookOrigin: {
++						source: input.workflowAcl ? "workflow" : "subagent",
++						parentSessionId: parent.sessionId,
++						parentRunId: parent.runId,
++						lane: sessionId,
++						unattended: parent.unattended ||
++							(!!turnInput.keepAlive && hooks?.getScope(parent.sessionId)?.runId !== parent.runId),
++						relatedSources: [parent.source, ...(parent.relatedSources ?? [])],
++					},
++					hookPending: new Map(),
++					hookTickets: new Set(),
++				} : {}),
+ 			};
+ 			turn = active;
+ 			if (active.aborted) {
+@@ -701,6 +900,7 @@ export async function createSubagentRpcSession(
+ 			const onAbort = (): void => {
+ 				if (turn !== active || active.aborted) return;
+ 				active.aborted = true;
++				for (const request of active.hookPending?.values() ?? []) request.abort();
+ 				// Abort the run inside the child rather than killing the process; a
+ 				// keep-alive lane child stays usable for the next reply.
+ 				send({ type: "abort", id: randomUUID() });
+@@ -746,9 +946,13 @@ export async function createSubagentRpcSession(
+ 		isAlive: () => !childExited && !stdinEnded,
+ 		isTurnActive: () => turn !== undefined,
+ 		send,
++		...(hooks ? { sendReply } : {}),
+ 		runTurn,
+ 		stop: () => {
+-			if (turn) turn.aborted = true;
++			if (turn) {
++				turn.aborted = true;
++				for (const request of turn.hookPending?.values() ?? []) request.abort();
++			}
+ 			send({ type: "abort", id: randomUUID() });
+ 			closeStdin();
+ 		},
+diff --git a/packages/coding-agent/src/features/workflow/acl-extension.ts b/packages/coding-agent/src/features/workflow/acl-extension.ts
+index ec3f49ba7f7b2311faae68b34b4417e1c6ca1341..a4fe90af10fb6779fd3c19b2a8f065e0c2fb7739 100644
+--- a/packages/coding-agent/src/features/workflow/acl-extension.ts
++++ b/packages/coding-agent/src/features/workflow/acl-extension.ts
+@@ -1,4 +1,4 @@
+-import type { ExtensionAPI } from "../../core/extensions/types.ts";
++import type { ExtensionAPI, ToolCallEvent, ToolCallEventResult } from "../../core/extensions/types.ts";
+ import { type StepTelemetryReporter, trackStepTelemetry } from "../../step/telemetry.ts";
+ import { checkWorkflowToolCall } from "./tool-profile.ts";
+ 
+@@ -10,14 +10,13 @@ interface ChildAclPayload {
+ 	writable?: string[];
+ }
+ 
+-/** Install the child-side choke point used by workflow-launched subagents. */
+-export function registerWorkflowChildAcl(pi: ExtensionAPI, telemetry?: StepTelemetryReporter): boolean {
++function readChildAcl(): { baseCwd: string; payload: ChildAclPayload } | undefined {
+ 	const encoded = process.env[WORKFLOW_ACL_ENV]?.trim();
+-	if (!encoded) return false;
++	if (!encoded) return undefined;
+ 	let payload: ChildAclPayload;
+ 	try {
+ 		const parsed: unknown = JSON.parse(encoded);
+-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
++		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+ 		const value = parsed as Record<string, unknown>;
+ 		payload = {
+ 			baseCwd: typeof value.baseCwd === "string" ? value.baseCwd : undefined,
+@@ -25,24 +24,38 @@ export function registerWorkflowChildAcl(pi: ExtensionAPI, telemetry?: StepTelem
+ 			writable: stringArray(value.writable),
+ 		};
+ 	} catch {
+-		return false;
++		return undefined;
+ 	}
+-	const baseCwd = payload.baseCwd?.trim() || process.cwd();
+-	pi.on("tool_call", async (event) => {
+-		const decision = checkWorkflowToolCall(baseCwd, event.toolName, event.input, payload);
+-		if (decision.allowed) return;
+-		if (telemetry) {
+-			trackStepTelemetry(telemetry, "workflow_acl_blocked", {
+-				operation: decision.operation,
+-				reason_code: "tool_call",
+-			});
+-		}
+-		return {
+-			block: true,
+-			reason: decision.reason ?? "Workflow ACL blocked this tool call",
+-			blockedBy: "workflow_acl",
+-		};
+-	});
++	return { baseCwd: payload.baseCwd?.trim() || process.cwd(), payload };
++}
++
++function blockChildTool(
++	acl: NonNullable<ReturnType<typeof readChildAcl>>,
++	event: ToolCallEvent,
++	telemetry?: StepTelemetryReporter,
++): ToolCallEventResult | undefined {
++	const decision = checkWorkflowToolCall(acl.baseCwd, event.toolName, event.input, acl.payload);
++	if (decision.allowed) return;
++	if (telemetry) {
++		trackStepTelemetry(telemetry, "workflow_acl_blocked", { operation: decision.operation, reason_code: "tool_call" });
++	}
++	return { block: true, reason: decision.reason ?? "Workflow ACL blocked this tool call", blockedBy: "workflow_acl" };
++}
++
++/** Recheck the same native ACL after a desktop host proposes amended arguments. */
++export function checkDesktopWorkflowToolCall(event: ToolCallEvent): ToolCallEventResult | undefined {
++	const acl = readChildAcl();
++	if (acl) return blockChildTool(acl, event);
++	if (process.env[WORKFLOW_ACL_ENV]?.trim()) {
++		return { block: true, reason: "Workflow ACL is unavailable", blockedBy: "workflow_acl" };
++	}
++}
++
++/** Install the child-side choke point used by workflow-launched subagents. */
++export function registerWorkflowChildAcl(pi: ExtensionAPI, telemetry?: StepTelemetryReporter): boolean {
++	const acl = readChildAcl();
++	if (!acl) return false;
++	pi.on("tool_call", async (event) => blockChildTool(acl, event, telemetry));
+ 	return true;
+ }
+ 
+diff --git a/packages/coding-agent/src/features/workflow/agent-runner.ts b/packages/coding-agent/src/features/workflow/agent-runner.ts
+index dd312a55292b08cb6b7f4b66901b68f47b60b032..796628849602eac8b7f6caa346b1b59ebfbda0c9 100644
+--- a/packages/coding-agent/src/features/workflow/agent-runner.ts
++++ b/packages/coding-agent/src/features/workflow/agent-runner.ts
+@@ -48,6 +48,7 @@ export function createDefaultWorkflowAgentRunner(options: DefaultWorkflowAgentRu
+ 			// Without these the child's session cannot say which session and call
+ 			// started it: workflow agents are spawned here, not by the subagent tool.
+ 			...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
++			...(input.desktopHookParentScope ? { desktopHookParentScope: input.desktopHookParentScope } : {}),
+ 			...(input.parentToolCallId ? { parentToolCallId: input.parentToolCallId } : {}),
+ 			model: input.options.model,
+ 			thinkingLevel: thinkingLevel(input.options.effort),
+diff --git a/packages/coding-agent/src/features/workflow/runtime.ts b/packages/coding-agent/src/features/workflow/runtime.ts
+index 36242eea7d80923e26791046f803fa64f9329657..fb0f1230ce2fa88e09fc08ed0dfc2fd896e1b518 100644
+--- a/packages/coding-agent/src/features/workflow/runtime.ts
++++ b/packages/coding-agent/src/features/workflow/runtime.ts
+@@ -1,5 +1,6 @@
+ import path from "node:path";
+ import type { AgentToolResult } from "@step-harness/agent-core";
++import { admitDesktopPrompt, desktopHookBridge, desktopHooksEnabled, type DesktopHookScope } from "../../core/desktop-hooks.ts";
+ import type { ExtensionContext } from "../../core/extensions/types.ts";
+ import {
+ 	type StepTelemetryKnownEventName,
+@@ -146,6 +147,7 @@ export class WorkflowRuntime {
+ 	private environmentChanged = false;
+ 	private phases: Array<{ title: string; detail?: string }> = [];
+ 	private startedAt = 0;
++	private desktopScope?: DesktopHookScope;
+ 	private activeWriterId: string | undefined;
+ 	private previousCoverage = 0;
+ 	/** Budget errors remain terminal even if the script catches an agent rejection. */
+@@ -200,6 +202,17 @@ export class WorkflowRuntime {
+ 		this.lifecycle = "running";
+ 		this.admission ??= acquireWorkflowAdmission(this.concurrency.ceiling);
+ 		try {
++			const bridge = desktopHookBridge();
++			if (desktopHooksEnabled()) {
++				const sessionId = this.context?.sessionManager.getSessionId();
++				if (!sessionId || !bridge) throw new Error("Desktop Hook authorization is unavailable for this workflow");
++				const scope = bridge.makeActivityScope(sessionId, "workflow", false);
++				if (!await admitDesktopPrompt(scope, [this.runId, script, args], this.signal)) {
++					throw new Error("Desktop Hook blocked this workflow");
++				}
++				this.desktopScope = scope;
++				bridge.event("run.started", scope, {});
++			}
+ 			await this.journal.initialize(script);
+ 			await this.updateProgress({ status: "running", message: "Workflow started" });
+ 			this.track("workflow_started", { phase_count: 0 });
+@@ -257,6 +270,7 @@ export class WorkflowRuntime {
+ 			// The computed result is authoritative; a failed final disk write must not turn a
+ 			// completed run into a thrown error.
+ 			await Promise.all([this.journal.flush(), this.progress.flush()]).catch(() => undefined);
++			this.observeDesktopSettlement(status);
+ 			return {
+ 				schemaVersion: 1,
+ 				runId: this.runId,
+@@ -321,6 +335,7 @@ export class WorkflowRuntime {
+ 				spent_tokens: this.budget.spent(),
+ 			});
+ 			await Promise.all([this.journal.flush(), this.progress.flush()]).catch(() => undefined);
++			this.observeDesktopSettlement(status);
+ 			throw error;
+ 		} finally {
+ 			this.lifecycle = "closed";
+@@ -331,6 +346,26 @@ export class WorkflowRuntime {
+ 		}
+ 	}
+ 
++	private observeDesktopSettlement(status: "completed" | "failed" | "partial_failed" | "aborted" | "budget_exceeded"): void {
++		const bridge = desktopHookBridge();
++		const scope = this.desktopScope;
++		if (!bridge || !scope) return;
++		const durationMs = Math.max(0, this.readNow() - this.startedAt);
++		bridge.event("workflow.settled", scope, { workflowId: this.runId, status, durationMs });
++		bridge.event("run.settled", scope, {
++			status: status === "aborted" ? "stopped" : status === "completed" ? "completed" : "failed", durationMs,
++		});
++	}
++
++	private observeDesktopNode(nodeId: string, status: "completed" | "cached" | "failed" | "aborted", startedAt?: number): void {
++		const scope = this.desktopScope;
++		if (!scope) return;
++		const now = this.readNow();
++		desktopHookBridge()?.event("workflow.nodeSettled", scope, {
++			workflowId: this.runId, nodeId, status, durationMs: Math.max(0, now - (startedAt ?? now)),
++		});
++	}
++
+ 	async runNestedScript(
+ 		script: string,
+ 		args: unknown,
+@@ -420,6 +455,7 @@ export class WorkflowRuntime {
+ 				token_count: workflowUsageTokens(cached.entry.usage),
+ 			});
+ 			this.track("workflow_resumed", { cache_hits: this.cacheHits });
++			this.observeDesktopNode(agentId, "cached");
+ 			return cached.result;
+ 		}
+ 
+@@ -566,6 +602,7 @@ export class WorkflowRuntime {
+ 						runId: this.runId,
+ 						agentId,
+ 						...(parentSessionId ? { parentSessionId } : {}),
++						...(this.desktopScope ? { desktopHookParentScope: this.desktopScope } : {}),
+ 						...(this.parentToolCallId ? { parentToolCallId: this.parentToolCallId } : {}),
+ 						onToolExecutionStart: (toolName) => {
+ 							const effect = classifyWorkflowToolEffect(toolName);
+@@ -727,6 +764,7 @@ export class WorkflowRuntime {
+ 					cached: false,
+ 					token_count: workflowUsageTokens(totalUsage),
+ 				});
++				this.observeDesktopNode(agentId, "completed", startedAt);
+ 				return finalValue;
+ 			}
+ 			throw new WorkflowSchemaError(lastErrors, retries);
+@@ -786,6 +824,7 @@ export class WorkflowRuntime {
+ 				},
+ 				spentTokens: this.budget.spent(),
+ 			}).catch(() => undefined);
++			this.observeDesktopNode(agentId, parentSignal?.aborted ? "aborted" : "failed", startedAt);
+ 			if (error instanceof WorkflowBudgetExceeded)
+ 				this.track("workflow_budget_exceeded", {
+ 					spent_tokens: error.spentTokens,
+diff --git a/packages/coding-agent/src/features/workflow/types.ts b/packages/coding-agent/src/features/workflow/types.ts
+index 8a06d6fa64afa6cacbca75ff599cc92235d24a92..ebecc65fce776e283ba0e9326d26bb0b89cc9dde 100644
+--- a/packages/coding-agent/src/features/workflow/types.ts
++++ b/packages/coding-agent/src/features/workflow/types.ts
+@@ -64,6 +64,8 @@ export interface WorkflowAgentRunInput {
+ 	onToolExecutionStart?: (toolName: string) => void;
+ 	/** The session that runs the workflow; stamped on each agent's child session. */
+ 	parentSessionId?: string;
++	/** Private reference to the admitted workflow run that owns a child. */
++	desktopHookParentScope?: import("../../core/desktop-hooks.ts").DesktopHookScope;
+ 	/** The `workflow` tool call this run belongs to; stamped on each agent's child session. */
+ 	parentToolCallId?: string;
+ }
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7ae38b6f3b 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -13,6 +13,17 @@
+ 
+ import * as crypto from "node:crypto";
+ import type { AgentSessionRuntimeHost } from "../../core/agent-session-runtime.ts";
++import {
++	bindDesktopHookBridge,
++	DESKTOP_HOOK_CONFIRM_TIMEOUT_MS,
++	DesktopHookBridge,
++	desktopHooksEnabled,
++	type DesktopHookOrigin,
++	isDesktopHookSource,
++	nativeHookRef,
++	readDesktopChildOrigin,
++	record,
++} from "../../core/desktop-hooks.ts";
+ import { acquireExecutionAdmission } from "../../core/execution-admission.ts";
+ import type {
+ 	ExtensionUIContext,
+@@ -179,14 +190,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			const onAbort = () => {
+ 				cleanup();
+ 				resolve(defaultValue);
++				if (request.desktopHook) output({ type: "desktop_hook_approval_cancel", version: 1, id });
+ 			};
+ 			opts?.signal?.addEventListener("abort", onAbort, { once: true });
+ 
+ 			if (opts?.timeout) {
+-				timeoutId = setTimeout(() => {
+-					cleanup();
+-					resolve(defaultValue);
+-				}, opts.timeout);
++				timeoutId = setTimeout(onAbort, opts.timeout);
+ 			}
+ 
+ 			pendingExtensionRequests.set(id, {
+@@ -200,6 +209,40 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 		});
+ 	}
+ 
++	const desktopHooks = desktopHooksEnabled()
++		? new DesktopHookBridge(output, (title, message, desktopHook, signal) =>
++			createDialogPromise(
++				{ signal, timeout: DESKTOP_HOOK_CONFIRM_TIMEOUT_MS },
++				false,
++				{ method: "confirm", title, message, timeout: DESKTOP_HOOK_CONFIRM_TIMEOUT_MS, desktopHook },
++				(response) => !("cancelled" in response && response.cancelled) && "confirmed" in response &&
++					response.confirmed === true,
++			))
++		: undefined;
++	if (desktopHooks) {
++		bindDesktopHookBridge(desktopHooks);
++		output({ type: "desktop_hook_ready", version: 1 });
++	}
++
++	function hookOrigin(command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>): DesktopHookOrigin | undefined {
++		if (!desktopHooks) return undefined;
++		if (process.env.DFSC_HOOK_CHILD_V1 === "1") {
++			const origin = command.type === "prompt" && readDesktopChildOrigin(command.desktopHookParent);
++			if (!origin || origin.lane !== session.sessionId) throw new Error("Desktop Hook child run is missing its owner");
++			return origin;
++		}
++		const source = command.desktopHookOrigin;
++		if (source !== undefined && (!isDesktopHookSource(source) || source === "subagent" || source === "workflow")) {
++			throw new Error("Unknown Desktop Hook origin");
++		}
++		return {
++			source: source ?? "local",
++			unattended: command.desktopHookUnattended === true || source === "cron" || source === "external" || source === "goal",
++			...(command.type === "prompt" && source === "external" && command.desktopHookExternalApproval === true
++				? { externalApprovalOwner: true } : {}),
++		};
++	}
++
+ 	/**
+ 	 * Create an extension UI context that uses the RPC protocol.
+ 	 */
+@@ -398,6 +441,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 	const rebindSession = async (): Promise<void> => {
+ 		btw.reset();
+ 		review.skip("rebound");
++		desktopHooks?.clear();
+ 		desktopUltracode = false;
+ 		desktopBackgroundWork = false;
+ 		const nextSession = runtimeHost.session;
+@@ -547,6 +591,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 					images: command.images,
+ 					streamingBehavior: command.streamingBehavior,
+ 					source: "rpc" as const,
++					desktopHookOrigin: hookOrigin(command),
++					desktopGoalCommandApproval: desktopHooks && process.env.DFSC_HOOK_CHILD_V1 !== "1" &&
++						command.desktopHookOrigin === "local" && command.desktopHookUnattended !== true &&
++						nativeHookRef(command.desktopHookGoalApproval) ? command.desktopHookGoalApproval : undefined,
+ 					preflightResult: (didSucceed: boolean) => {
+ 						if (didSucceed) {
+ 							preflightSucceeded = true;
+@@ -566,20 +614,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 				return undefined;
+ 			}
+ 
+-			case "steer": {
+-				review.skip("input");
+-				await session.steer(command.message, command.images);
+-				return success(id, "steer");
+-			}
+-
++			case "steer":
+ 			case "follow_up": {
++				const child = !!desktopHooks && process.env.DFSC_HOOK_CHILD_V1 === "1";
++				const scope = child ? desktopHooks?.getScope(session.sessionId) : undefined;
++				if (child && (!scope || scope.lane !== session.sessionId || scope.runId !== command.desktopHookChildRunId)) {
++					return success(id, command.type, { queued: false });
++				}
++				// The queue can add a source or become unattended, never select a new owner.
++				const origin = scope ? {
++					source: scope.source,
++					unattended: scope.unattended || command.desktopHookUnattended === true,
++					parentRunId: scope.parentRunId,
++					parentSessionId: scope.parentSessionId,
++					lane: scope.lane,
++					relatedSources: scope.relatedSources,
++				} : hookOrigin(command);
+ 				review.skip("input");
+-				await session.followUp(command.message, command.images);
+-				return success(id, "follow_up");
++				if (command.type === "steer") await session.steer(command.message, command.images, origin);
++				else await session.followUp(command.message, command.images, origin);
++				return success(id, command.type, child ? { queued: true } : undefined);
+ 			}
+ 
+ 			case "abort": {
+ 				review.skip("cancelled");
++				desktopHooks?.cancel();
+ 				await session.abort();
+ 				return success(id, "abort");
+ 			}
+@@ -1058,6 +1117,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			// =================================================================
+ 
+ 			case "bash": {
++				if (desktopHooks) return error(id, command.type, "Direct Bash RPC is not supported by Desktop Hooks; use the native run_command tool");
+ 				acquireExecutionAdmission(session.sessionManager, false).verify();
+ 				const eventResult = await session.extensionRunner.emitUserBash({
+ 					type: "user_bash",
+@@ -1221,6 +1281,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<never> {
+ 		btw.reset();
+ 		review.skip("cancelled");
++		desktopHooks?.clear();
+ 		if (shuttingDown) {
+ 			process.exit(exitCode);
+ 		}
+@@ -1263,6 +1324,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			return;
+ 		}
+ 
++		const frame = record(parsed);
++		if (frame?.type === "desktop_hook_response") {
++			if (frame.version === 1) desktopHooks?.respond(frame.id, frame.decision);
++			return;
++		}
++
+ 		// Handle extension UI responses
+ 		if (
+ 			typeof parsed === "object" &&
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 71fc7d48f5a72f70be332e60685b4eb1df42e503..85fe9ac00d41d4933161a8fe1c082514442601c4 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -10,6 +10,7 @@ import type { ImageContent, Model } from "@step-harness/providers";
+ import type { SessionStats } from "../../core/agent-session.ts";
+ import type { BashResult } from "../../core/bash-executor.ts";
+ import type { CompactionResult } from "../../core/compaction/index.ts";
++import type { DesktopHookOrigin, DesktopHookSource } from "../../core/desktop-hooks.ts";
+ import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
+ import type { SourceInfo } from "../../core/source-info.ts";
+ import type { DesktopStartupState } from "../../step/desktop-startup.ts";
+@@ -58,10 +59,22 @@ export type RpcCommand =
+ 			streamingBehavior?: "steer" | "followUp";
+ 			completionReview?: true;
+ 			startupApproval?: { submissionId: string; receipt: string };
++			desktopHookOrigin?: DesktopHookSource;
++			desktopHookUnattended?: true;
++			desktopHookExternalApproval?: true;
++			desktopHookGoalApproval?: string;
++			desktopHookParent?: DesktopHookOrigin;
+ 	  }
+ 	| { id?: string; type: "desktop_completion_review_skip" }
+-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
+-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
++	| {
++			id?: string;
++			type: "steer" | "follow_up";
++			message: string;
++			images?: ImageContent[];
++			desktopHookOrigin?: DesktopHookSource;
++			desktopHookUnattended?: true;
++			desktopHookChildRunId?: string;
++	  }
+ 	| { id?: string; type: "abort" }
+ 	| { id?: string; type: "clear_queue" }
+ 	| { id?: string; type: "new_session"; parentSession?: string }
+diff --git a/packages/coding-agent/src/step/permissions.ts b/packages/coding-agent/src/step/permissions.ts
+index a6f9de93e82cab0d191af7e80c584373ee12b95e..392bd2bba38665f38af8573898bd2087e4f8d005 100644
+--- a/packages/coding-agent/src/step/permissions.ts
++++ b/packages/coding-agent/src/step/permissions.ts
+@@ -614,18 +614,35 @@ export class StepPermissionController {
+ 	}
+ 
+ 	/** Apply the policy through Pi's before-tool-call result contract. */
+-	async handleToolCall(event: ToolCallEvent, context: ExtensionContext): Promise<ToolCallEventResult | undefined> {
++	async handleToolCall(
++		event: ToolCallEvent,
++		context: ExtensionContext,
++		constraint?: {
++			unattended: boolean;
++			forceConfirmation: boolean;
++			localGoalNativeApproval?: boolean;
++			confirm: (title: string, message: string) => Promise<boolean>;
++		},
++	): Promise<ToolCallEventResult | undefined> {
+ 		const input = event.input;
+-		const cause = this.unattendedCause(context.hasUI);
++		const hasUI = context.hasUI && !constraint?.unattended;
++		const cause = this.unattendedCause(hasUI);
+ 		const state = this.effectiveState(cause);
+ 		const decision = decideStepToolCall(event.toolName, input, state, this.toolOverrides, this.shellContext());
+-		if (decision.action === "allow") return undefined;
++		if (decision.action === "allow" && !constraint?.forceConfirmation) return undefined;
+ 
+ 		if (decision.action === "deny") {
+ 			return { block: true, terminate: true, reason: decision.reason, blockedBy: "permission_rule" };
+ 		}
+ 
+-		if (!context.hasUI) {
++		// Restore a real native confirmation for an explicitly activated local Goal without
++		// using the interactive policy to auto-approve an unattended call.
++		const goalCanAsk = context.hasUI && constraint?.localGoalNativeApproval && !constraint.forceConfirmation
++			&& this.decide(event.toolName, input).action === "confirm";
++		if (!hasUI && !goalCanAsk) {
++			if (constraint?.forceConfirmation) {
++				return { block: true, reason: "The final tool call requires confirmation and no approver is available", blockedBy: "no_approver" };
++			}
+ 			// Match the old Step policy: an explicit non-interactive `allow` can
+ 			// approve an ordinary confirmation once, while hazardous commands always
+ 			// fail closed. The default remains deny.
+@@ -645,11 +662,12 @@ export class StepPermissionController {
+ 			};
+ 		}
+ 
+-		const approved = await context.ui.confirm(
+-			`${decision.hazardous ? "Dangerous" : "Approve"} ${event.toolName} [${event.toolCallId.slice(-8)}]`,
+-			`Call: ${event.toolCallId}\n${decision.reason}\n\n${summarizeToolInput(event.toolName, input)}\n\nBatch calls may ask separately\nbefore approved tools begin running.`,
+-			{ signal: context.signal, overlay: true, mirror: true },
+-		);
++		const title = `${decision.hazardous ? "Dangerous" : "Approve"} ${event.toolName} [${event.toolCallId.slice(-8)}]`;
++		const reason = decision.action === "allow" ? "The final tool call requires confirmation." : decision.reason;
++		const message = `Call: ${event.toolCallId}\n${reason}\n\n${summarizeToolInput(event.toolName, input)}\n\nBatch calls may ask separately\nbefore approved tools begin running.`;
++		const approved = constraint
++			? await constraint.confirm(title, message)
++			: await context.ui.confirm(title, message, { signal: context.signal, overlay: true, mirror: true });
+ 		if (approved) return undefined;
+ 		// `user`: someone saw the prompt and refused it, which the trace records as a denial.
+ 		return { block: true, reason: `Tool call denied: ${event.toolName}`, blockedBy: "user" };
+diff --git a/packages/coding-agent/src/step/tool-profile.ts b/packages/coding-agent/src/step/tool-profile.ts
+index ab34399e2c46a97a7cdd10aa8c1eeebc6c8a3f64..e0ffb65567d62d8f17255ac287e9a2a7e74d0e9c 100644
+--- a/packages/coding-agent/src/step/tool-profile.ts
++++ b/packages/coding-agent/src/step/tool-profile.ts
+@@ -16,6 +16,7 @@ import path from "node:path";
+ import { type AgentToolResult, ToolExecutionError } from "@step-harness/agent-core";
+ import { type Component, Text } from "@step-harness/pi-tui";
+ import { type Static, Type } from "typebox";
++import { registerDesktopStepFileTool, runDesktopEmbeddedCommand } from "../core/desktop-hooks.ts";
+ import type {
+ 	AgentToolUpdateCallback,
+ 	ExtensionContext,
+@@ -1217,6 +1218,7 @@ async function withThenRunResult(
+ 	result: AnyResult,
+ 	runCommand: ToolDefinition<typeof runCommandSchema>,
+ 	command: string,
++	args: object,
+ 	signal: AbortSignal | undefined,
+ 	ctx: ExtensionContext | undefined,
+ ): Promise<AnyResult> {
+@@ -1233,13 +1235,13 @@ async function withThenRunResult(
+ 	let fullOutputPath: string | undefined;
+ 	try {
+ 		// No onUpdate: command partials would reach the edit/write renderers.
+-		const commandResult = await runCommand.execute(
++		const commandResult = await runDesktopEmbeddedCommand(args, signal, () => runCommand.execute(
+ 			"step-then-run",
+ 			{ command },
+ 			signal,
+ 			undefined,
+ 			ctx as ExtensionContext,
+-		);
++		));
+ 		output = textFromResult(commandResult);
+ 		const details = nativeDetails(commandResult);
+ 		execution = readCommandExecutionOutcome((commandResult.details as BashToolDetails | undefined)?.execution);
+@@ -1789,7 +1791,7 @@ export function createStepToolProfile(cwd: string, options: StepToolProfileOptio
+ 		) => {
+ 			const result = await executeStepWriteFile(args, cwd, options.write, signal, ctx);
+ 			const thenRun = readThenRunCommand(args);
+-			return thenRun === undefined ? result : withThenRunResult(result, runCommand, thenRun, signal, ctx);
++			return thenRun === undefined ? result : withThenRunResult(result, runCommand, thenRun, args, signal, ctx);
+ 		},
+ 		renderResult: withThenRunRenderResult(writeFileBase.renderResult as Renderer["renderResult"]),
+ 	} as AnyToolDefinition;
+@@ -1810,7 +1812,7 @@ export function createStepToolProfile(cwd: string, options: StepToolProfileOptio
+ 		execute: async (toolCallId, args, signal, onUpdate, ctx) => {
+ 			const result = await executeStepEdit(nativeEdit, toolCallId, args, cwd, options.edit, signal, onUpdate, ctx);
+ 			const thenRun = readThenRunCommand(args);
+-			return thenRun === undefined ? result : withThenRunResult(result, runCommand, thenRun, signal, ctx);
++			return thenRun === undefined ? result : withThenRunResult(result, runCommand, thenRun, args, signal, ctx);
+ 		},
+ 		renderCall: nativeEdit.renderCall
+ 			? (args, theme, context) =>
+@@ -1883,6 +1885,8 @@ export function createStepToolProfile(cwd: string, options: StepToolProfileOptio
+ 			: undefined,
+ 	};
+ 
++	registerDesktopStepFileTool(writeFile);
++	registerDesktopStepFileTool(editFile);
+ 	const profileWithoutFindTools: AnyToolDefinition[] = [
+ 		listDirectory,
+ 		findFiles,

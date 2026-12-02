@@ -439,7 +439,7 @@ export class HooksService {
     }
   }
 
-  /** Revoke durable grants before moving or removing a registered project. */
+  /** Revoke durable grants for a retired registration. */
   async forgetProject(projectRef: string) {
     if (!reference(projectRef)) return;
     this.invalidProjects.add(projectRef);

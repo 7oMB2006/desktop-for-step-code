@@ -22,6 +22,7 @@ import { blockRevealBatches, createMarkdownBlockReader, remarkPreparedBlock, sam
 import type { MarkdownBlock } from './markdown-blocks';
 import { ThinkingDisclosure } from './ThinkingDisclosure';
 import { ProcessRowLabel } from './ProcessRowLabel';
+import { ProcessCollapseButton } from './ProcessCollapseButton';
 import { DisclosureChevron } from './DisclosureChevron';
 import { isWebSearchProvider, webSearchOutcomes, webSearchProviders, type WebSearchOutcome } from './web-search';
 import { SubagentStatusIcon } from './SubagentStatusIcon';
@@ -77,6 +78,7 @@ type Props = {
   edit: (message: Message, text: string) => Promise<void>; onError: (message: string) => void;
   branch: (message: Message) => void;
   onLayoutChange?: () => void;
+  onProcessCollapse?: () => void;
   onOpenSubagent: (task: SubagentDisplayTask) => void;
   onOpenWorkflow?: (id: string) => void;
   arrivingUser?: Message | null;
@@ -84,7 +86,7 @@ type Props = {
   completedStatus?: { responseIndex: number; content: ReactNode };
   searchTarget?: SearchTextTarget;
 };
-type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'> & { disclosureReset?: string };
+type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'onProcessCollapse' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'> & { disclosureReset?: string };
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
 const MarkdownPreparation = createContext<PreparedMarkdown | undefined>(undefined);
@@ -440,7 +442,10 @@ function ToolGroup({ items, active, stateKey, ...props }: { items: ToolItem[]; a
     </button>
     <div id={id} className={`tool-group-disclosure${expanded ? ' is-expanded' : ''}`} aria-hidden={!expanded} inert={!expanded}
       onTransitionEnd={event => { if (event.target === event.currentTarget) props.onLayoutChange?.(); }}>
-      <div>{items.map(item => <Tool key={item.key} item={item} active={active} {...props}/>)}</div>
+      <div>{items.map(item => <Tool key={item.key} item={item} active={active} {...props}/>)}
+        <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
+          onStart={props.onProcessCollapse} onFinish={props.onLayoutChange}/>
+      </div>
     </div>
   </section>;
 }
@@ -471,7 +476,10 @@ function ProcessGroup({ group, stateKey, children, ...props }: { group: ProcessG
     </button>
     <div id={id} className={`tool-group-disclosure${open ? ' is-expanded' : ''}`} aria-hidden={!open} inert={!open}
       onTransitionEnd={event => { if (event.target === event.currentTarget) props.onLayoutChange?.(); }}>
-      <div ref={body}>{children(single ? setExpanded : undefined)}</div>
+      <div ref={body}>{children(single ? setExpanded : undefined)}
+        {group.items.length > 1 && <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
+          onStart={props.onProcessCollapse} onFinish={props.onLayoutChange}/>}
+      </div>
     </div>
   </section>;
 }
@@ -780,7 +788,7 @@ export function ConversationMessages(props: Props) {
     onQuoteDiagram: (anchor: HTMLElement) => handlers.current.onQuoteDiagram?.(anchor),
   }), []);
   const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError,
-    onLayoutChange: props.onLayoutChange, interfaceSettings, disclosureReset,
+    onLayoutChange: props.onLayoutChange, onProcessCollapse: props.onProcessCollapse, interfaceSettings, disclosureReset,
     awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined };
   const latestUser = [...props.messages].reverse().find(isUserMessage);
   const lastEntry = entries.at(-1);

@@ -321,7 +321,13 @@ export class PluginLibrary {
         let hooks = {};
         if (descriptor.provenance === 'recorded') {
           try {
-            if (await readPluginHooks(root, descriptor.id)) hooks = { hooksAvailable: true, hooksProgressAvailable: true };
+            const contribution = await readPluginHooks(root, descriptor.id);
+            if (contribution) hooks = {
+              hooksAvailable: !!contribution.file.actions?.length, hooksProgressAvailable: !!contribution.file.actions?.length,
+              hooksRuntimeAvailable: !!contribution.file.runtime,
+              hooksRuntimePanelAvailable: contribution.file.runtime?.handlers.some(handler =>
+                handler.actions.some(action => action.kind === 'panel.publish')) ?? false,
+            };
           } catch (error) {
             hooks = { hooksIssue: error.code === 'unsupported-hooks' ? 'unsupported' : 'invalid' };
           }

@@ -14,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
-import { SessionRuntimes, firstUserText, runtimeUpdateTarget, type DesktopHookRuntimeEvent, type SessionRuntime } from './session-runtimes';
+import { SessionRuntimes, firstUserText, hookToolCategory, runtimeUpdateTarget, type DesktopHookRuntimeEvent, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -47,8 +47,15 @@ import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, withPluginHostAccount } from './plugin-host-account';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
 import { isProjectTrustInput, trustProject } from './project-trust';
-import { HookProjects } from './hook-projects';
+import { HookProjects, nextHookWorkspaceGenerations, restoreHookWorkspaceGenerations,
+  type HookWorkspaceGenerationChange, type HookWorkspaceGenerations } from './hook-projects';
 import { HooksService } from './hooks-service';
+import { DesktopHookBridge } from './desktop-hook-bridge';
+import { HookRuntimeService } from './hook-runtime-service';
+import { HookRunners } from './hook-runner';
+import { hookFail, hookHash, inspectHookExecutable, parseHookResourceDraft, type HookResource } from './hook-runtime-actions';
+import type { RuntimeScopeRow } from './hook-runtime-store';
+import { hookObject } from './hook-runtime-schema.mjs';
 import { CronManagement, cronJobs, cronScheduling, type CronRuntimeJob, type SavedCronJobs } from './cron-management';
 import { hasScheduledCron, pendingCronJob } from './cron-state';
 import { CronBindings } from './cron-bindings';
@@ -188,6 +195,7 @@ const localPages = new LocalPagePreview();
 const localFileGrants = new Map<string, string>();
 const fileAssociationScript = () => join(app.isPackaged ? join(process.resourcesPath, 'file-opening') : join(__dirname, 'file-opening'), process.platform === 'darwin' ? 'file-applications-macos' : 'file-associations.ps1');
 let preferences: Preferences = { theme: 'system', language: 'zh', workspaces: [], autoGenerateSessionTitles: true };
+let hookWorkspaceGenerations: HookWorkspaceGenerations = new Map();
 // Provider requests share Chromium's selected proxy/PAC policy.
 const providerFetch = (url: string, options: RequestInit) => net.fetch(url, options);
 const modelCatalog = new ModelCatalog(providerFetch);
@@ -354,6 +362,7 @@ async function importSelectedAttachments(paths: string[]) {
 }
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
 const runtimeManifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
+const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const subagentRoleStore = new SubagentRoleStore(join(dataRoot, 'desktop-subagent-models.json'));
 const pluginConnections = new PluginConnections(dataRoot);
@@ -366,6 +375,7 @@ const independentRoot = join(app.getPath('userData'), 'workspaces', 'independent
 const pathKey = (path: string) => normalizedWorkspaceKey(resolve(path), process.platform);
 const hookProjects = new HookProjects({
   registered: () => preferences.workspaces,
+  generation: path => hookWorkspaceGenerations.get(normalizedWorkspaceKey(path, process.platform)),
   name: path => preferences.workspaceNames?.[pathKey(path)],
   trusted: async cwd => await admin.request('project_trust_state', { cwd }, 1500) === true,
 });
@@ -425,8 +435,8 @@ async function refreshThemePacks() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
-  beforeHookPluginChange: id => hooks.invalidatePlugin(id),
-  afterHookPluginChange: () => { void hooks.refreshPlugins().catch(() => {}); },
+  beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
+  afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
     if (instance) pluginHosts.invalidateInstance(instance);
     else { pluginHosts.invalidate(); pluginConfirmations.invalidate(); }
@@ -491,16 +501,19 @@ async function changeCustomBackground(change: () => Promise<unknown>) {
 const sessionImports = new SessionImports(nodePath, join(runtimeRoot, 'session-import.mjs'), dataRoot,
   () => emit({ type: 'desktop_sessions_changed' }), async sessionIds => {
     const independent = pathKey(await realpath(independentRoot).catch(() => independentRoot));
+    const candidates = new Set<string>();
     for (const sessionId of sessionIds) {
       const directory = await importedProjectDirectory(dataRoot, sessionId);
       const canonical = await realpath(directory).catch(() => undefined);
       if (!canonical || !(await stat(canonical).catch(() => undefined))?.isDirectory()) continue;
       if (pathKey(canonical) === independent || pathKey(canonical).startsWith(`${independent}/`)) continue;
-      const existing = await sessionWorkspacePath(canonical);
-      if (!existing && !preferences.workspaces.some(path => pathKey(path) === pathKey(canonical)))
-        preferences.workspaces = [...preferences.workspaces, canonical];
+      candidates.add(canonical);
     }
-    await savePreferences();
+    await editWorkspaceMembership(async () => {
+      const added: string[] = [];
+      for (const canonical of candidates) if (!await sessionWorkspacePath(canonical)) added.push(canonical);
+      await withHookWorkspaceChange(added, publish => saveWorkspaceList([...preferences.workspaces, ...added], publish));
+    });
   });
 const stepPage = new StepPagePreparer(dataRoot, nodePath, (url, options) => net.fetch(url, options));
 const terminals = new TerminalSessions(nodePath,
@@ -631,7 +644,10 @@ const miniMethods = new Set([
   'customBackgroundState', 'customBackgroundImage',
 ]);
 const hookMethods = new Set(['hookSettings', 'hookSaveUser', 'hookPreviewProject', 'hookImportProject', 'hookSetEnabled',
-  'hookPluginSettings', 'hookSetPluginEnabled', 'hookProgress']);
+  'hookPluginSettings', 'hookSetPluginEnabled', 'hookProgress', 'hookRuntimeSettings', 'hookRuntimePluginSettings', 'hookRuntimePanel',
+  'hookRuntimeAuthorize', 'hookRuntimeDisable', 'hookLocalChoose', 'hookLocalAuthorize', 'hookRuntimeAddResource', 'hookRuntimeRemoveResource']);
+const hookWrites = new Set(['hookSaveUser', 'hookImportProject', 'hookSetEnabled', 'hookSetPluginEnabled', 'hookRuntimeAuthorize',
+  'hookRuntimeDisable', 'hookLocalChoose', 'hookLocalAuthorize', 'hookRuntimeAddResource', 'hookRuntimeRemoveResource']);
 function requireComposerOwner(input: unknown): ComposerOwner {
   const owner = composers.owner(parseComposerOwner(input));
   if ('draftId' in owner) {
@@ -670,6 +686,16 @@ const sessionTitles = new SessionTitles({
 });
 const hookWorkspace = new WeakMap<SessionRuntime, Promise<string | undefined>>();
 const hookRun = new WeakMap<SessionRuntime, { runId: string; sessionId: string; project: Promise<string | undefined> }>();
+const hookWorkspaceSuspended = new WeakSet<SessionRuntime>();
+function refreshDeclarativeHookWorkspace(worker: SessionRuntime) {
+  if (preferences.workspaces.length && !hookWorkspaceSuspended.has(worker))
+    hookWorkspace.set(worker, hookProjects.workspace(worker.cwd).catch(() => undefined));
+  else hookWorkspace.delete(worker);
+}
+function openRuntimeHooks(worker: SessionRuntime) {
+  desktopHookBridge.sessionOpened(worker, worker.cronGated ? 'cron'
+    : externallyOwned(worker) ? 'external' : worker.remoteAttached ? 'remote' : 'local');
+}
 function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent) {
   if (event.type === 'run.started') {
     const project = hookWorkspace.get(worker);
@@ -758,6 +784,11 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
   desktopHookEvent: runtimeHookEvent,
+  desktopHookPacket: (worker, transport, event) => desktopHookBridge.receive(worker, transport, event),
+  desktopHookOpened: openRuntimeHooks,
+  desktopHookBeforeSubmit: (worker, origin) => desktopHookBridge.ensureAdmission(worker, origin),
+  desktopHookExternalApproval: worker => externalTasks.retains(worker),
+  desktopHookLocalGoalApproval: (worker, transport) => desktopHookBridge.issueLocalGoalApproval(worker, transport),
   backgroundAvailable: () => runtimeManifest.patches?.includes('desktop-subagent-redaction') === true,
   backgroundCommandsAvailable: () => runtimeManifest.patches?.includes('desktop-background-command-state') === true,
   retain: worker => worker.cronGated || worker.id === miniView.runtimeId || openingSessions.has(worker.state?.sessionId ?? '')
@@ -810,13 +841,14 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     await restoreSelectedModel(worker, expected, preferences.language);
   },
   launch: worker => {
-    if (preferences.workspaces.length) hookWorkspace.set(worker, hookProjects.workspace(worker.cwd).catch(() => undefined));
+    refreshDeclarativeHookWorkspace(worker);
     if (preparingExternal) externalPreparing.add(worker);
     usageEstimates.attach(worker);
     const launch = collaboration.attach(worker);
     return { ...launch, env: { ...launch.env,
       DFSC_WEB_SEARCH_ROUTING: '1',
       DESKTOP_WEB_SEARCH_READY: webSearchReady() ? '1' : '0',
+      DFSC_HOOK_BRIDGE_V1: hookExecutionAvailable ? '1' : '0',
       ...(runtimeManifest.patches?.includes('desktop-async-startup') ? { DFSC_ASYNC_STARTUP_V1: '1' } : {}),
       ...(runtimeManifest.patches?.includes('desktop-plugin-host-launch') ? { DFSC_RUNTIME_HOST_V1: '1' } : {}) },
       args: [...launch.args, '--extension', join(runtimeRoot, 'project-instructions.mjs'),
@@ -824,6 +856,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
         '--extension', join(runtimeRoot, 'desktop-web-search.mjs')] };
   },
   dispose: worker => {
+    desktopHookBridge.cancel(worker, true);
     const target = hookRun.get(worker);
     hookRun.delete(worker);
     hookWorkspace.delete(worker);
@@ -893,6 +926,33 @@ const hooks = new HooksService({
     return owner && isCurrent() ? notifications.hookCompletion(owner.id, sessionId, runId) : 'suppressed';
   },
 });
+const hookRunners = new HookRunners(nodePath, join(app.getPath('userData'), 'desktop-plugins', 'hook-execution'),
+  { interpreterSha256: hookExecutionAvailable ? runtimeManifest.nodeSha256 : undefined });
+const hookRuntime = new HookRuntimeService({
+  root: app.getPath('userData'), supported: hookExecutionAvailable, runners: hookRunners,
+  projects: () => hookProjects.list(), projectRoot: ref => hookProjects.authorizedRoot(ref),
+  plugins: instances => capabilityService.hookInstallations(instances),
+  notify: (owner, eventId) => {
+    const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === owner.rawSessionId);
+    return worker && owner.current() ? notifications.hookActivity(worker.id, owner.rawSessionId, eventId) : 'suppressed';
+  },
+});
+const desktopHookBridge = new DesktopHookBridge({
+  service: hookRuntime,
+  current: (worker, transport) => !quitting && !quitPending && !updateInstalling
+    && worker.status === 'connected' && worker.rpc === transport && runtimes.workers.get(worker.id) === worker,
+  ownership: worker => externallyOwned(worker) ? 'external' : worker.remoteAttached ? 'remote' : 'local',
+  externalApprovalOwner: worker => externalTasks.retains(worker),
+  workspace: worker => hookProjects.workspace(worker.cwd),
+  registered: worker => preferences.workspaces.some(path => pathKey(path) === pathKey(worker.cwd)),
+  interactive: worker => {
+    const visible = (view?: BrowserWindow) => Boolean(view && !view.isDestroyed() && view.isVisible() && !view.isMinimized());
+    return !externallyOwned(worker) && ((!sessionDraft && runtimes.active === worker && visible(window))
+      || (!miniView.draft && miniView.worker === worker && visible(miniChat?.window)));
+  },
+  approve: (worker, request, signal) => runtimes.confirm(worker, request.title, request.message, signal, undefined, request),
+  category: hookToolCategory,
+});
 async function hookPluginRef(input: unknown) {
   const ref = text(input, 80);
   let installed = capabilityService.hookPluginRef(ref);
@@ -902,6 +962,70 @@ async function hookPluginRef(input: unknown) {
   }
   if (!installed) throw new Error('hooks:stale-plugin');
   return installed;
+}
+
+function hookAdminDialog(current: () => boolean) {
+  const active = () => {
+    if (!current() || !window || window.isDestroyed() || quitting || quitPending || updateInstalling || transition) hookFail('unavailable');
+  };
+  const zh = preferences.language === 'zh';
+  return {
+    active,
+    pick: async (kind: 'script' | 'executable') => {
+      active();
+      const value = await dialog.showOpenDialog(window, {
+        title: kind === 'script' ? (zh ? '选择可信本地 Hook 脚本' : 'Choose a trusted local Hook script')
+          : (zh ? '选择配方可执行文件' : 'Choose the recipe executable'),
+        properties: ['openFile'],
+        ...(kind === 'script' ? { filters: [{ name: 'CommonJS', extensions: ['cjs'] }] }
+          : process.platform === 'win32' ? { filters: [{ name: 'Executable', extensions: ['exe'] }] } : {}),
+      });
+      active();
+      return value.canceled ? undefined : value.filePaths[0];
+    },
+    confirm: async (message: string, detail: string) => {
+      active();
+      const answer = await dialog.showMessageBox(window, { type: 'warning', title: zh ? 'Desktop Hooks 授权' : 'Desktop Hooks authorization',
+        message, detail, buttons: zh ? ['取消', '确认'] : ['Cancel', 'Confirm'], defaultId: 0, cancelId: 0, noLink: true });
+      active();
+      if (answer.response !== 1) hookFail('cancelled');
+    },
+    zh,
+  };
+}
+
+async function hookProjectLabel(ref: string) {
+  const project = (await hookProjects.list()).find(item => item.ref === ref && item.trusted);
+  if (!project) hookFail('untrusted-project');
+  return project.label;
+}
+
+function hookGrantConfirmation(current: () => boolean) {
+  const ui = hookAdminDialog(current);
+  return async (row: RuntimeScopeRow, protection: boolean, resources: HookResource[], weakening: boolean) => {
+    const { zh } = ui, { scope, target } = row;
+    const project = await hookProjectLabel(row.projectRef);
+    const lines = [
+      `${zh ? '项目' : 'Project'}: ${JSON.stringify(project)}`,
+      `${zh ? '处理器' : 'Handler'}: ${JSON.stringify(row.name)} / ${scope.id}`,
+      `${zh ? '事件与入口' : 'Event and origins'}: ${scope.on} / ${scope.origins.join(', ')}`,
+      `${zh ? '匹配、可读字段及可改字段' : 'Match, visible fields and editable fields'}: ${JSON.stringify([scope.match, scope.fields, scope.amend])}`,
+      `${zh ? '允许请求的动作' : 'Actions it may request'}: ${JSON.stringify(scope.actions)}`,
+      ...resources.map(resource => resource.kind === 'http.postProfile'
+        ? `${resource.name}: ${resource.url} ${JSON.stringify(resource.fields)}`
+        : `${resource.name}: ${JSON.stringify([resource.executable, ...resource.args])}`),
+      protection ? (zh ? '强制保护：处理器失效时，匹配的操作仍会被阻止。' : 'Required protection: matching operations stay blocked if the handler becomes unavailable.') : '',
+      weakening ? (zh ? '确认后会关闭此范围原来的强制保护。' : 'This confirmation removes the existing required protection for this scope.') : '',
+    ];
+    if (target.source === 'local') {
+      const { script } = target;
+      lines.push(zh ? '不是系统沙箱。代码以当前用户运行，可以访问此用户能访问的文件和网络。'
+        : 'This is not an OS sandbox. The script runs as your user and can access files and networks available to that user.',
+      `Script: ${JSON.stringify(script.path)}`, `SHA-256: ${script.sha256}`,
+      `Node: ${JSON.stringify(script.interpreter.path)}\nSHA-256: ${script.interpreter.identity}`, `Arguments: ${JSON.stringify(script.args)}`);
+    } else lines.push(`Package SHA-256: ${target.fingerprint}`);
+    await ui.confirm(zh ? '允许此处理器在该项目运行？' : 'Authorize this handler for this project?', lines.filter(Boolean).join('\n'));
+  };
 }
 const bvrBridge = new BvrBridge(dataRoot, runtimes, () => appliedAuthData,
   () => settingsMutation || providerSettingsPending || providerApplyFailed || quitting || quitPending,
@@ -997,7 +1121,7 @@ const pendingMessages = new PendingMessages(worker => {
   (worker, id, event) => {
     remote.queueEvent(worker, id, event);
     externalTasks.queueEvent(worker, id, event);
-  }, (worker, payload, valid, dispatched) => runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched));
+  }, (worker, payload, valid, dispatched, source) => runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched, false, source));
 const remote: RemoteManager = new RemoteManager({
   language: () => preferences.language,
   sessions: remoteSessions,
@@ -1032,7 +1156,7 @@ const remote: RemoteManager = new RemoteManager({
     validate();
     await runtimes.assertExecutionReady(worker);
     validate();
-    const id = pendingMessages.enqueue(worker, message, { message, ...(images?.length ? { images } : {}) });
+    const id = pendingMessages.enqueue(worker, message, { message, ...(images?.length ? { images } : {}) }, [], 'remote');
     accepted(id);
     pendingMessages.resumed(worker);
     void pendingMessages.drain(worker);
@@ -1043,6 +1167,7 @@ const remote: RemoteManager = new RemoteManager({
   sendImage: (channel, bindingId, sessionId, worker, path, valid, signal) =>
     sendRemoteImage(channel, bindingId, sessionId, worker.cwd, path, valid, signal),
   stop: async worker => { await handle('command', ['abort', {}, worker.id]); },
+  ownershipChanged: worker => desktopHookBridge.cancel(worker),
   respond: (worker, answer) => {
     if (externalTasks.retains(worker)) throw new Error('Review external task approvals locally');
     if (quitting || quitPending || updateInstalling || settingsMutation) throw new Error('Desktop is unavailable');
@@ -1109,7 +1234,7 @@ const externalTasks: ExternalConnectorTasks = new ExternalConnectorTasks({
     validate();
     await runtimes.assertExecutionReady(worker);
     validate();
-    const id = pendingMessages.enqueue(worker, message, { message });
+    const id = pendingMessages.enqueue(worker, message, { message }, [], 'external');
     accepted(id);
     pendingMessages.resumed(worker);
     void pendingMessages.drain(worker);
@@ -1279,6 +1404,7 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
       || createHash('sha256').update(JSON.stringify(appliedAuthData)).digest('hex') !== plan.configurationRef))
       throw new Error('Automatic Cron recovery is no longer available');
     assertRecoveryQueues(runtimes.workers.values(), plan.sessionId);
+    await desktopHookBridge.ensureAdmission(worker, 'cron');
     // The resume helper removes explicit rejections; uncertain delivery must retain the host.
     activated = true;
     await resumeCronHost(rpc, () => runtimes.remove(worker), plan.owner?.before ?? plan.automaticBefore,
@@ -1485,15 +1611,89 @@ const admin = new RpcProcess(event => {
   }
 });
 let preferenceWrites: Promise<void> = Promise.resolve();
+let workspaceMembershipWrites: Promise<unknown> = Promise.resolve();
 let sessionLabelWrites: Promise<unknown> = Promise.resolve();
-function savePreferences() {
-  const contents = JSON.stringify(preferences, null, 2);
-  const write = preferenceWrites.catch(() => {}).then(async () => {
-    const tmp = `${preferencesFile}.tmp`;
-    await writeFile(tmp, contents); await rename(tmp, preferencesFile);
-  });
+function queuePreferenceWrite(commit: () => Promise<void>) {
+  const write = preferenceWrites.catch(() => {}).then(commit);
   preferenceWrites = write;
   return write;
+}
+async function persistPreferences(next: Preferences, generations: HookWorkspaceGenerations) {
+  const contents = JSON.stringify({ ...next, hookWorkspaceGenerations: Object.fromEntries(generations) }, null, 2);
+  const tmp = `${preferencesFile}.tmp`;
+  await writeFile(tmp, contents);
+  await rename(tmp, preferencesFile);
+}
+function savePreferences() {
+  return queuePreferenceWrite(() => persistPreferences(preferences, hookWorkspaceGenerations));
+}
+function editWorkspaceMembership<T>(edit: () => Promise<T>): Promise<T> {
+  const pending = workspaceMembershipWrites.catch(() => {}).then(edit);
+  workspaceMembershipWrites = pending;
+  return pending;
+}
+type PublishHookWorkspace = (commit: () => void) => Promise<void>;
+function saveWorkspacePreferences(update: (preferences: Preferences) => Preferences, change?: HookWorkspaceGenerationChange,
+  publish?: PublishHookWorkspace) {
+  return queuePreferenceWrite(async () => {
+    const next = update(preferences);
+    const generations = nextHookWorkspaceGenerations(hookWorkspaceGenerations, next.workspaces, change);
+    await persistPreferences(next, generations);
+    // Retain UI preference edits that arrived while the file was writing.
+    const commit = () => { preferences = update(preferences); hookWorkspaceGenerations = generations; };
+    if (publish) await publish(commit);
+    else commit();
+  });
+}
+const saveWorkspaceList = (workspaces: Preferences['workspaces'], publish: PublishHookWorkspace) =>
+  saveWorkspacePreferences(current => ({ ...current, workspaces }), undefined, publish);
+async function withHookWorkspaceChange<T>(paths: readonly string[], change: (publish: PublishHookWorkspace) => Promise<T>): Promise<T> {
+  if (!paths.length) return change(async commit => { commit(); });
+  const peers = new Set<SessionRuntime>();
+  const checked = new Set<SessionRuntime>();
+  const suspendPeers = async (commit?: () => void) => {
+    let candidates = [...runtimes.workers.values()].filter(worker => !checked.has(worker));
+    while (candidates.length) {
+      await Promise.all(candidates.map(async worker => {
+        checked.add(worker);
+        if (!(await Promise.all(paths.map(path => samePath(worker.cwd, path)))).some(Boolean)
+          || runtimes.workers.get(worker.id) !== worker) return;
+        peers.add(worker);
+        hookWorkspaceSuspended.add(worker);
+        desktopHookBridge.suspendWorkspace(worker);
+        refreshDeclarativeHookWorkspace(worker);
+        const target = hookRun.get(worker);
+        hookRun.delete(worker);
+        if (target) void target.project.then(ref => { if (ref) hooks.clearRun(ref, target.sessionId, target.runId); });
+      }));
+      candidates = [...runtimes.workers.values()].filter(worker => !checked.has(worker));
+    }
+    // Cover workers opened during the write, including background imports
+    // that do not take the global navigation lock.
+    commit?.();
+  };
+  await suspendPeers();
+  try { return await change(suspendPeers); }
+  finally {
+    for (const worker of peers) {
+      hookWorkspaceSuspended.delete(worker);
+      desktopHookBridge.resumeWorkspace(worker);
+      if (runtimes.workers.get(worker.id) !== worker) continue;
+      refreshDeclarativeHookWorkspace(worker);
+      openRuntimeHooks(worker);
+    }
+  }
+}
+async function retireHookWorkspace(path: string, update: (preferences: Preferences) => Preferences, destination?: string) {
+  update(preferences); // Validate before cancelling any resident work.
+  await withHookWorkspaceChange(destination === undefined ? [path] : [path, destination], async publish => {
+    const projectRef = await hookProjects.workspace(path);
+    await saveWorkspacePreferences(update, { relocate: destination }, publish);
+    if (!projectRef) return;
+    const result = await Promise.allSettled([hooks.forgetProject(projectRef), hookRuntime.forgetProject(projectRef)]);
+    if (result.some(item => item.status === 'rejected'))
+      await crashLog.record('hook-project-revocation', new Error('Could not purge retired Hook settings')).catch(() => {});
+  });
 }
 async function saveLiveSessionName(worker: SessionRuntime, name: string, source: 'manual' | 'automatic' = 'manual') {
   const rpc = worker.rpc, sessionId = worker.state?.sessionId;
@@ -1910,18 +2110,22 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
       { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath, undefined, true);
     selectRuntime(surface, worker);
     if (surface === 'main') preferences.workspace = canonical;
-    if (rememberProject && !pathKey(canonical).startsWith(`${pathKey(independentRoot)}/`)) {
+    if (rememberProject && !pathKey(canonical).startsWith(`${pathKey(independentRoot)}/`)) await editWorkspaceMembership(async () => {
       const previous = await Promise.all(preferences.workspaces.map(async path => ({ path, same: await samePath(path, canonical) })));
       const existingIndex = previous.findIndex(entry => entry.same);
-      preferences.workspaces = existingIndex >= 0
-        ? previous.filter((entry, index) => !entry.same || index === existingIndex).map(entry => entry.same ? canonical : entry.path)
-        : [canonical, ...preferences.workspaces];
-      if (preferences.pinnedWorkspaces) {
-        const aliases = new Set(previous.filter(entry => entry.same).map(entry => pathKey(entry.path)));
-        preferences.pinnedWorkspaces = [...new Set(preferences.pinnedWorkspaces.map(path => aliases.has(pathKey(path)) ? pathKey(canonical) : pathKey(path)))];
+      if (existingIndex < 0) {
+        await withHookWorkspaceChange([canonical], publish => saveWorkspaceList([canonical, ...preferences.workspaces], publish));
+        return;
       }
-    }
-    await savePreferences();
+      const aliases = new Set(previous.filter(entry => entry.same).map(entry => pathKey(entry.path)));
+      const workspaces = previous.filter((entry, index) => !entry.same || index === existingIndex)
+        .map(entry => entry.same ? canonical : entry.path);
+      await saveWorkspacePreferences(current => ({
+        ...current, workspaces, pinnedWorkspaces: current.pinnedWorkspaces &&
+          [...new Set(current.pinnedWorkspaces.map(path => aliases.has(pathKey(path)) ? pathKey(canonical) : pathKey(path)))],
+      }), { alias: { from: previous[existingIndex].path, to: canonical } });
+    });
+    else await savePreferences();
     crashLog.setPhase('rpc started');
     status = 'connected';
     await runtimes.recycle();
@@ -1978,7 +2182,8 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
 }
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
-async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker) {
+async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
+  hookAdminCurrent = () => true) {
   const originWindow = () => surface === 'mini' ? miniChat!.window! : window;
   const readingOwner = () => {
     const id = originWindow().webContents.id;
@@ -2426,9 +2631,16 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (transition || deletingArchived) throw new Error('Workspace operation in progress');
       const canonical = await realpath(result.filePaths[0]);
       if (!(await stat(canonical)).isDirectory()) throw new Error('Workspace is not a directory');
-      const existing = (await Promise.all(preferences.workspaces.map(async path => await samePath(path, canonical) ? path : undefined))).find(Boolean);
-      if (!existing) { preferences.workspaces = [...preferences.workspaces, canonical]; await savePreferences(); }
-      return beginSession(existing ?? canonical, surface);
+      const selected = await editWorkspaceMembership(async () => {
+        if (transition || deletingArchived) throw new Error('Workspace operation in progress');
+        transition = true;
+        try {
+          const existing = await sessionWorkspacePath(canonical);
+          if (!existing) await withHookWorkspaceChange([canonical], publish => saveWorkspaceList([...preferences.workspaces, canonical], publish));
+          return existing ?? canonical;
+        } finally { transition = false; }
+      });
+      return beginSession(selected, surface);
     }
     case 'sessionStartup': {
       const runtimeId = text(args[0], 80), sessionId = text(args[1], 300);
@@ -2773,17 +2985,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return null;
     }
     case 'removeWorkspace': {
-      if (transition || deletingArchived || sessionNavigation.busy) throw new Error('Workspace operation in progress');
+      if (transition || deletingArchived || sessionNavigation.busy || miniNavigation.busy) throw new Error('Workspace operation in progress');
       const path = text(args[0], 2048);
       if (cronWakeLaunches.hasWorkspace(path)) throw new Error('This project is preparing a scheduled task; try again shortly');
-      const next = removeWorkspace(preferences, path);
-      const previous = preferences;
       transition = true;
       try {
-        const hookProject = await hookProjects.workspace(path);
-        if (hookProject) await hooks.forgetProject(hookProject);
-        preferences = next;
-        try { await savePreferences(); } catch (error) { preferences = previous; throw error; }
+        await editWorkspaceMembership(() => retireHookWorkspace(path, current => removeWorkspace(current, path)));
         if (startupWorkspaceIssue && pathKey(startupWorkspaceIssue) === pathKey(path)) startupWorkspaceIssue = undefined;
         startupError = undefined;
       } finally { transition = false; }
@@ -2791,7 +2998,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return snapshot();
     }
     case 'relocateWorkspace': {
-      if (transition || deletingArchived || sessionNavigation.busy) throw new Error('Workspace operation in progress');
+      if (transition || deletingArchived || sessionNavigation.busy || miniNavigation.busy) throw new Error('Workspace operation in progress');
       const path = text(args[0], 2048);
       if (cronWakeLaunches.hasWorkspace(path)) throw new Error('This project is preparing a scheduled task; try again shortly');
       if (miniView.worker && pathKey(miniView.worker.cwd) === pathKey(path) && miniView.runtimeId !== runtimes.activeId
@@ -2812,18 +3019,15 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const result = await dialog.showOpenDialog(window, { properties: ['openDirectory'] });
         if (result.canceled) return null;
         const destination = await workspaceDirectory(result.filePaths[0]);
-        const next = relocateWorkspace(preferences, path, destination, await listSessions());
+        const sessions = await listSessions();
         const active = peers().find(worker => worker.id === runtimes.activeId);
         const activeFile = active?.state?.sessionFile;
         const draftSelected = sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path);
         const recoverStartup = !sessionDraft && !runtimes.active && preferences.workspace &&
           pathKey(preferences.workspace) === pathKey(path);
         await assertRelocationIdle();
-        const previous = preferences;
-        const hookProject = await hookProjects.workspace(path);
-        if (hookProject) await hooks.forgetProject(hookProject);
-        preferences = next;
-        try { await savePreferences(); } catch (error) { preferences = previous; throw error; }
+        await editWorkspaceMembership(() => retireHookWorkspace(path,
+          current => relocateWorkspace(current, path, destination, sessions), destination));
         for (const worker of peers()) await runtimes.remove(worker);
         if (sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path)) sessionDraft.workspace = destination;
         startupError = undefined;
@@ -3523,6 +3727,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (type === 'compact') await runtimes.assertIdle(worker);
         if (type === 'abort') {
           worker.stopping = true; worker.interrupted = true; pendingMessages.pause(worker);
+          desktopHookBridge.interrupt(worker);
           localPreviewRuns.delete(worker);
           browser?.stopPlaywright(worker.id);
         }
@@ -3532,6 +3737,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           let response;
           if (type === 'prompt' && promptLaunch?.goalArmed && !projectRules) {
             await runtimes.assertExecutionReady(worker);
+            await desktopHookBridge.ensureAdmission(worker, 'goal');
             restoreLaunch = launchControls.consume(worker);
             await runtimes.preparePrompt(worker, payload.message as string);
             if (!preparationCurrent()) throw new Error('STARTUP_NOT_READY: submission context changed');
@@ -3814,6 +4020,65 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'hookProgress': {
       if (args[1] !== 'progress') throw new Error('hooks:invalid-view');
       return hooks.progress(await hookPluginRef(args[0]), args[1], text(args[2], 64));
+    }
+    case 'hookRuntimeSettings': return hookRuntime.settings();
+    case 'hookRuntimePluginSettings': return hookRuntime.pluginSettings(await hookPluginRef(args[0]));
+    case 'hookRuntimePanel': return hookRuntime.panel(await hookPluginRef(args[0]), text(args[1], 64));
+    case 'hookRuntimeAuthorize': {
+      const input = args[0];
+      if (!hookObject(input)) hookFail('invalid-input');
+      return hookRuntime.authorizePlugin(input, await hookPluginRef(input.ref), hookGrantConfirmation(hookAdminCurrent));
+    }
+    case 'hookRuntimeDisable': {
+      const [key, revision] = args, ui = hookAdminDialog(hookAdminCurrent);
+      ui.active();
+      const row = (await hookRuntime.settings()).grants.find(item => item.key === key && item.revision === revision);
+      if (!row) hookFail('stale');
+      if (row.protection) {
+        const project = await hookProjectLabel(row.projectRef);
+        await ui.confirm(ui.zh ? '关闭此项目的强制保护？' : 'Disable required protection for this project?',
+          `${JSON.stringify(project)}\n${JSON.stringify(row.name)} / ${row.scope.id}\n${row.scope.on}`);
+      }
+      ui.active();
+      return hookRuntime.disable(key, revision);
+    }
+    case 'hookLocalChoose': {
+      if (!hookExecutionAvailable) hookFail('unavailable');
+      const path = await hookAdminDialog(hookAdminCurrent).pick('script');
+      return path ? hookRuntime.chooseLocal(path, args[0]) : null;
+    }
+    case 'hookLocalAuthorize': return hookRuntime.authorizeLocal(args[0], hookGrantConfirmation(hookAdminCurrent));
+    case 'hookRuntimeAddResource': {
+      if (!hookExecutionAvailable) hookFail('unavailable');
+      const draft = parseHookResourceDraft(args[0]), ui = hookAdminDialog(hookAdminCurrent), epoch = hookRuntime.epoch;
+      const project = await hookProjectLabel(draft.projectRef);
+      const root = await hookProjects.authorizedRoot(draft.projectRef);
+      if (!root) hookFail('untrusted-project');
+      const identity = { id: randomUUID(), revision: randomUUID() };
+      let resource: HookResource;
+      if (draft.kind === 'command.runRecipe') {
+        const path = await ui.pick('executable');
+        if (!path) hookFail('cancelled');
+        const receipt = await inspectHookExecutable(path, AbortSignal.timeout(4_000)).catch(() => hookFail('invalid-executable'));
+        try { hookRunners.validateRecipe(receipt.executable, draft.args, root); }
+        catch { hookFail('invalid-arguments'); }
+        resource = { ...draft, ...identity, ...receipt };
+        await ui.confirm(ui.zh ? '保存此固定命令配方？' : 'Save this fixed command recipe?',
+          [ui.zh ? '命令以本机用户运行，可能运行此项目的代码；它不在系统沙箱内。'
+            : 'The command runs as your user and may execute project code. It is not an OS sandbox.',
+          `${JSON.stringify(project)}\n${JSON.stringify(root)}`, JSON.stringify([resource.executable, ...resource.args]),
+          `SHA-256: ${receipt.sha256}`].join('\n\n'));
+      } else {
+        resource = { ...draft, ...identity };
+        await ui.confirm(ui.zh ? '保存此固定 HTTP 接收地址？' : 'Save this fixed HTTP destination?',
+          `${JSON.stringify(project)}\nPOST ${resource.url}\n${JSON.stringify(resource.fields)}\n\n${ui.zh
+            ? '只发送已批准的结构化字段；不跟随重定向。' : 'Only approved structured fields are sent. Redirects are not followed.'}`);
+      }
+      return hookRuntime.addResource(resource, epoch);
+    }
+    case 'hookRuntimeRemoveResource': {
+      hookAdminDialog(hookAdminCurrent).active();
+      return hookRuntime.removeResource(args[0], args[1]);
     }
     case 'capabilitySkillDetail':
     case 'capabilitySkillFile': {
@@ -4324,7 +4589,7 @@ app.on('before-quit', event => {
       await workflowBindings.flush();
       await browser?.finishPlaywright();
       browser?.dispose();
-      await hooks.dispose();
+      await Promise.all([hooks.dispose(), hookRuntime.dispose()]);
       quitting = true;
       app.quit();
     } catch (error) {
@@ -4386,7 +4651,12 @@ else app.whenReady().then(async () => {
   await projectProviders(dataRoot, authData);
   startupCheckpoint('preferences');
   crashLog.setPhase('vault loaded');
-  try { preferences = { ...preferences, ...JSON.parse(await readFile(preferencesFile, 'utf8')) }; } catch {}
+  try {
+    const { hookWorkspaceGenerations: storedGenerations, ...stored } = JSON.parse(await readFile(preferencesFile, 'utf8'));
+    const next = { ...preferences, ...stored };
+    hookWorkspaceGenerations = restoreHookWorkspaceGenerations(storedGenerations, next.workspaces);
+    preferences = next;
+  } catch {}
   preferences.sessionLabels = normalizeSessionLabels(preferences.sessionLabels);
   startupCheckpoint('network');
   preferences.autoGenerateSessionTitles = preferences.autoGenerateSessionTitles !== false;
@@ -4600,11 +4870,13 @@ else app.whenReady().then(async () => {
         return handle(method, args, surface);
       }
       if (hookMethods.has(method)) {
-        if (surface !== 'main' || quitting || quitPending || updateInstalling || rendererGenerations.get(senderId) !== generation)
+        const current = () => !event.sender.isDestroyed() && event.sender === window.webContents
+          && rendererGenerations.get(senderId) === generation;
+        if (surface !== 'main' || quitting || quitPending || updateInstalling || !current())
           throw new Error('hooks:unavailable');
-        if (transition && ['hookSaveUser', 'hookImportProject', 'hookSetEnabled', 'hookSetPluginEnabled'].includes(method))
+        if (transition && hookWrites.has(method))
           throw new Error('hooks:unavailable');
-        return handle(method, args, surface);
+        return handle(method, args, surface, undefined, current);
       }
       if (method === 'navigateSession') {
         // Remote recovery prepares under the workspace lock without selecting a local view.
@@ -4731,5 +5003,5 @@ else app.whenReady().then(async () => {
   await crashLog.record('startup-failure', error, (error as { details?: Record<string, unknown> }).details ?? {});
   if (startupWindow?.active) { startupWindow.fail('INIT_FAILED'); return; }
   if (!backgroundAcceptance) dialog.showErrorBox('Desktop for Step Code', String(error));
-  quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close()])).finally(() => app.quit());
+  quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
 });

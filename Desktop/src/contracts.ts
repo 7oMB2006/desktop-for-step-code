@@ -12,6 +12,7 @@ import type { WebSearchBridge } from './web-search';
 import type { PluginRemovalBridge, PluginUpdateBridge } from './plugin-update';
 import type { PluginReloadBridge } from './plugin-reload';
 import type { HooksBridge } from './hooks-contract';
+import type { HookRuntimeBridge } from './hook-runtime-contract';
 export interface Snapshot { windowPresentation?: WindowPresentation; windowPresentationRevision?: number }
 export interface Message { desktopWorkflow?: WorkflowState; desktopToolPending?: boolean }
 export interface Message { desktopImported?: boolean }
@@ -68,7 +69,7 @@ export interface RuntimeState { modelAvailabilityIssue?: ModelAvailabilityIssue 
 export interface ModelSelection { model: Model; thinkingLevel?: string }
 export type DraftModelUpdate = { draftId: string; state: Pick<RuntimeState, 'model' | 'thinkingLevel'> };
 export interface ModelChange { id: string; userTimestamp: number; from: Pick<Model, 'id' | 'provider' | 'name'>; to: Pick<Model, 'id' | 'provider' | 'name'> }
-export interface UIRequest { type: 'extension_ui_request'; id: string; runtimeId?: string; method: string; title?: string; message?: string; messageStyle?: 'preformatted'; notifyType?: 'info' | 'warning' | 'error'; options?: string[]; placeholder?: string; prefill?: string; timeout?: number; text?: string; projectTrust?: { cwd: string } }
+export interface UIRequest { type: 'extension_ui_request'; id: string; runtimeId?: string; method: string; title?: string; message?: string; messageStyle?: 'preformatted'; notifyType?: 'info' | 'warning' | 'error'; options?: string[]; placeholder?: string; prefill?: string; timeout?: number; text?: string; projectTrust?: { cwd: string }; desktopLocalOnly?: true }
 export type RuntimeEvent = { type: string; [key: string]: any };
 export interface Preferences { interfaceSettings?: import('./interface-presets').InterfacePreferences; appearance?: import('./appearance').Appearance; theme: import('./theme').ThemePreference; accentColor?: string | null; language: 'zh' | 'en'; workspaces: string[]; workspace?: string; workspaceNames?: Record<string, string>; workspaceSessionRedirects?: Record<string, string>; archivedSessionIds?: string[]; sessionSort?: 'manual' | 'updated'; sessionOrder?: string[]; pinnedWorkspaces?: string[]; collapsedWorkspaces?: string[]; fileOpeningApps?: Record<string, string>; filePreviewWidth?: 'standard' | 'wide'; updateChannel?: UpdateChannel; autoCheckUpdates?: boolean }
 export type BackgroundLaneSummary = { id: string; status: 'running' | 'settling' };
@@ -100,7 +101,7 @@ export interface DesktopBridge {
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
   testNetwork(url: string): Promise<NetworkProbe>;
 }
-export interface DesktopBridge extends HooksBridge {}
+export interface DesktopBridge extends HooksBridge, HookRuntimeBridge {}
 export interface ProviderThinkingControl { source: 'upstream' | 'official' | 'catalog' | 'manual'; levels: string[]; mapping?: Record<string, string>; adaptive?: boolean; defaultLevel?: string }
 export interface CatalogMetadata { provider: import('./provider-catalog').CatalogProvider; modelId: string; retrievedAt: string; stale: boolean; thinkingMapping?: Record<string, string> }
 export interface ProviderModel { id: string; name: string; reasoning: boolean; vision: boolean; contextWindow: number; maxTokens: number; thinkingLevels?: string[]; thinkingControl?: ProviderThinkingControl; declaredThinkingLevels?: string[]; declaredThinkingSource?: 'upstream' | 'official' | 'catalog'; declaredInput?: string[]; declaredOutput?: string[]; capabilitySources?: CapabilitySources; officialDocumentation?: { url: string; verifiedAt: string }; catalogMetadata?: CatalogMetadata; metadataSource?: 'upstream' | 'manual' }

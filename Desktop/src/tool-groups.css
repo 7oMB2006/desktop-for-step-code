@@ -15,6 +15,15 @@
 .tool-group-disclosure { display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition: grid-template-rows .24s cubic-bezier(.215,.61,.355,1), opacity .2s ease, visibility .24s; }
 .tool-group-disclosure.is-expanded { grid-template-rows: 1fr; opacity: 1; visibility: visible; }
 .tool-group-disclosure > div { min-height: 0; overflow: hidden; padding-left: 18px; }
+[data-process-collapse-scroll] { overflow-anchor: none; }
+.tool-group-footer { padding: 5px 4px 4px; }
+.tool-group-collapse { gap: 5px; justify-content: flex-start; min-height: 32px; padding: 3px 8px; max-width: 100%;
+  border-color: color-mix(in oklab, var(--primary) 34%, var(--border)); border-radius: 5px;
+  background: color-mix(in oklab, var(--primary) 13%, var(--bg)); color: var(--ink); font-size: 12px; font-weight: 550; }
+.tool-group-collapse:hover:not(:disabled) { background: color-mix(in oklab, var(--primary) 21%, var(--bg)); }
+.tool-group-collapse:active:not(:disabled) { background: color-mix(in oklab, var(--primary) 27%, var(--bg)); }
+.tool-group-collapse > svg { color: color-mix(in oklab, var(--primary) 79%, var(--ink)); transform: rotate(180deg); }
+.tool-group-collapse > span { min-width: 0; overflow-wrap: anywhere; }
 .compact-process > .tool-group-trigger { width: 100%; flex-wrap: nowrap; }
 .compact-process > .tool-group-trigger > .process-tool-label { flex-shrink: 0; max-width: calc(100% - 48px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-group-trigger[hidden] { display: none; }
@@ -36,4 +45,4 @@
 .large-message-text { min-width: 0; }
 .large-message-controls { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .large-message-text > pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; }
-@media (prefers-reduced-motion: reduce) { .tool-group-disclosure, .tool-group-chevron, .thinking-chevron, .turn-process-slot { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .tool-group-disclosure, .tool-group-chevron, .thinking-chevron, .turn-process-slot, .tool-group-collapse { transition: none; } }

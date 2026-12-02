@@ -27,13 +27,14 @@ for (const name of await readdir(runtime, { withFileTypes: true })) {
   }
 }
 for (const name of ['plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs', 'theme-composition.mjs', 'marketplace-refresh.mjs', 'runtime-compile-cache.mjs',
-  'plugin-schema-update.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'windows-runtime-job.ps1'])
+  'plugin-schema-update.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs', 'windows-runtime-job.ps1'])
   await copyFile(resolve('electron', name), join(output, 'runtime', name));
 await mkdir(join(output, 'build'));
 for (const name of ['icon.ico', 'icon.png', 'tray.png'])
   await copyFile(resolve('build', name), join(output, 'build', name));
 const define = { DESKTOP_USAGE_OVERVIEW_PREVIEW: 'false' };
-await build({ entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/tray-preload.ts', 'electron/startup-preload.ts', 'electron/keyless-fetch.ts'],
+await build({ entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/tray-preload.ts', 'electron/startup-preload.ts',
+  'electron/keyless-fetch.ts', 'electron/hook-runner-worker.ts', 'electron/hook-local-worker.ts'],
   outdir: output, outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], define });
 await viteBuild({ base: './', define, build: { outDir: join(output, 'renderer'), emptyOutDir: false,
   rolldownOptions: { input: ['index.html', 'tray-menu.html', 'startup-logo.html'] } } });

@@ -5,8 +5,10 @@ import { DisclosureSelect } from './DisclosureSelect';
 import { hookCategories, hookPhases, type HookCategory, type HookPhase, type HookProjectPreview, type HookRule, type HookRuleView } from './hooks-contract';
 import { HookProjectPicker, HookRunHistory, hookCategoryLabel, hookErrorLabel, hookEventLabel, hookMatchLabel, hookPhaseLabel, hookSourceLabel,
   useHookMutation, useHookSnapshot, type HookLanguage } from './HookControls';
+import { canConfigureHookRuntime, RuntimeHooksSettings, type GlobalHookRuntimeBridge } from './RuntimeHooksSettings';
 
-type Bridge = Pick<DesktopBridge, 'hookSettings' | 'hookSaveUser' | 'hookPreviewProject' | 'hookImportProject' | 'hookSetEnabled'>;
+type Bridge = Pick<DesktopBridge, 'hookSettings' | 'hookSaveUser' | 'hookPreviewProject' | 'hookImportProject' | 'hookSetEnabled'>
+  & Partial<GlobalHookRuntimeBridge>;
 
 type Draft = {
   id: string;
@@ -77,6 +79,7 @@ export function HooksSettings({ bridge, language }: { bridge: Bridge; language: 
     reload();
   });
   return <div className="hooks-panel">
+    {canConfigureHookRuntime(bridge) && <RuntimeHooksSettings bridge={bridge} language={language}/>}
     <section>
       <div className="hooks-section-heading">
         <h3 data-settings-anchor="hook-rules">{t('Hook 规则', 'Hook rules')}</h3>

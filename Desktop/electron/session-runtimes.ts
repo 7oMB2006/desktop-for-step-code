@@ -26,6 +26,7 @@ import { taskOutcome } from './task-outcome';
 export { taskOutcome } from './task-outcome';
 import { completionReview, reviewActive } from '../src/completion-review';
 import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runtime-startup';
+import type { HookOrigin } from '../src/hook-runtime-contract';
 
 export interface WorkerTransport {
   readonly pid?: number;
@@ -33,6 +34,7 @@ export interface WorkerTransport {
   start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args?: string[]): void;
   request(type: string, args?: Record<string, unknown>, timeout?: number): Promise<any>;
   respond(value: Record<string, unknown>): void;
+  hookDecision?(id: string, decision: object): void;
   stop(): Promise<void>;
   stopForUpdate?(): Promise<void>;
   hasNoJobPayload?(): Promise<boolean>;
@@ -65,7 +67,7 @@ const hookToolPhases = new Map<string, HookToolPhase>([
   ['tool_execution_start', 'announced'], ['tool_execution_update', 'updated'], ['tool_execution_end', 'ended'],
 ]);
 const hookOriginMaxWait = 60_000;
-function hookToolCategory(name: unknown): HookToolCategory {
+export function hookToolCategory(name: unknown): HookToolCategory {
   if (typeof name !== 'string' || name.length > 128) return 'other';
   const { kind } = toolPresentation(name, undefined, true, 'en');
   if (kind === 'folder') return 'read';
@@ -73,6 +75,17 @@ function hookToolCategory(name: unknown): HookToolCategory {
   return ['read', 'write', 'edit', 'command', 'search'].includes(kind) ? kind as HookToolCategory : 'other';
 }
 function hookDigest(value: string) { return createHash('sha256').update(value).digest('hex'); }
+function goalCommandExecution(message: unknown): 'run' | 'edit' | 'manage' | undefined {
+  if (typeof message !== 'string' || message !== '/goal' && !message.startsWith('/goal ')) return;
+  const args = message.slice('/goal'.length).trim().toLowerCase();
+  if (!args || ['stop', 'off', 'reset', 'none', 'cancel'].includes(args)) return 'manage';
+  const [action, argument] = args.split(/\s+/u, 2);
+  if (['status', 'pause', 'clear', 'budget'].includes(action) || action === 'start' && !argument) return 'manage';
+  return action === 'edit' ? 'edit' : 'run';
+}
+export function goalEditMayRun(status?: string) {
+  return status === 'active' || status === 'complete' || status === 'budget_limited';
+}
 export interface RuntimeUpdateTarget {
   readonly worker: SessionRuntime;
   readonly rpc: WorkerTransport;
@@ -232,6 +245,11 @@ export class SessionRuntimes {
       desktopHookEpoch?: (worker: SessionRuntime) => number | undefined;
       desktopHookAllowed?: (worker: SessionRuntime) => boolean;
       desktopHookEvent?: (worker: SessionRuntime, event: DesktopHookRuntimeEvent) => void;
+      desktopHookPacket?: (worker: SessionRuntime, transport: WorkerTransport, event: RuntimeEvent) => boolean;
+      desktopHookOpened?: (worker: SessionRuntime) => void;
+      desktopHookBeforeSubmit?: (worker: SessionRuntime, origin: HookOrigin) => Promise<void>;
+      desktopHookExternalApproval?: (worker: SessionRuntime) => boolean;
+      desktopHookLocalGoalApproval?: (worker: SessionRuntime, rpc: WorkerTransport) => string | undefined;
       idleLimit?: () => number; backgroundAvailable?: () => boolean; backgroundCommandsAvailable?: () => boolean;
       retain?: (worker: SessionRuntime) => boolean;
       beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void> } = {},
@@ -308,14 +326,27 @@ export class SessionRuntimes {
     if (startup && startupBlocked(startup))
       throw new Error('STARTUP_NOT_READY: wait for tools or reconnect this runtime');
   }
-  async submitPrompt(worker: SessionRuntime, payload: Record<string, unknown>, _interactive = false, timeout = 600000,
-    valid: () => boolean = () => true, dispatched: () => void = () => {}, desktopHookLocal = false) {
+  async assertDesktopHookAdmission(worker: SessionRuntime, source: HookOrigin) {
+    await this.hooks.desktopHookBeforeSubmit?.(worker, source);
+  }
+  localGoalApproval(worker: SessionRuntime, rpc = worker.rpc) {
+    return this.hooks.desktopHookLocalGoalApproval?.(worker, rpc);
+  }
+  async submitPrompt(worker: SessionRuntime, payload: Record<string, unknown>, interactive = false, timeout = 600000,
+    valid: () => boolean = () => true, dispatched: () => void = () => {}, desktopHookLocal = false,
+    source: HookOrigin = 'local') {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const state = await this.readStartup(worker);
     this.assertModelAvailable(worker);
     if (worker.status !== 'connected' || rpc !== worker.rpc || sessionId !== worker.state?.sessionId
       || this.workers.get(worker.id) !== worker) throw new Error('Session runtime is not connected');
     if (state && startupBlocked(state)) throw new Error('STARTUP_NOT_READY: wait for tools or reconnect this runtime');
+    // A slash command can start a native Goal continuation without an input run.
+    const goalAction = this.hooks.desktopHookBeforeSubmit && source !== 'goal' && goalCommandExecution(payload.message);
+    if (goalAction !== 'manage') await this.assertDesktopHookAdmission(worker, source);
+    if (goalAction === 'edit') await this.readLaunch(worker);
+    const startsGoal = goalAction === 'run' || goalAction === 'edit' && goalEditMayRun(worker.launch?.goal?.status);
+    if (startsGoal) await this.assertDesktopHookAdmission(worker, 'goal');
     if (!valid() || worker.status !== 'connected' || rpc !== worker.rpc
       || sessionId !== worker.state?.sessionId || this.workers.get(worker.id) !== worker
       || state && (worker.startup?.startupEpoch !== state.startupEpoch
@@ -330,10 +361,16 @@ export class SessionRuntimes {
       && !worker.busy && !worker.runActive && !worker.queued && !worker.state?.pendingMessageCount
       && this.hookWorkerAllowed(worker)
       ? this.hookOrigin(worker, rpc, sessionId, payload.message) : undefined;
-    if (!origin) return rpc.request('prompt', payload, timeout);
+    const request = this.hooks.desktopHookPacket ? { ...payload, desktopHookOrigin: source,
+      desktopHookUnattended: source === 'cron' || source === 'goal' || source === 'external' ? true : undefined,
+      desktopHookExternalApproval: source === 'external' && this.hooks.desktopHookExternalApproval?.(worker) ? true : undefined,
+      desktopHookGoalApproval: interactive && source === 'local' && startsGoal ? this.localGoalApproval(worker, rpc) : undefined,
+      desktopHookParent: undefined,
+    } : payload;
+    if (!origin) return rpc.request('prompt', request, timeout);
     this.hookSubmissions.set(worker, origin);
     try {
-      const result = await rpc.request('prompt', payload, timeout);
+      const result = await rpc.request('prompt', request, timeout);
       origin.acceptedAt = performance.now();
       const run = this.hookRuns.get(worker);
       if (run?.submission === origin) this.flushHookSignals(worker, run);
@@ -618,6 +655,8 @@ export class SessionRuntimes {
     let recoveryPending = false;
     const transport = this.create(event => {
       if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected') return;
+      if (this.hooks.desktopHookPacket?.(worker, transport, event) || event.type.startsWith('desktop_hook_')
+        || event.type === 'extension_ui_request' && Object.hasOwn(event, 'desktopHook')) return;
       if (event.type === 'desktop_task_completed') return;
       if ('desktopHookRunId' in event) {
         const { desktopHookRunId: _desktopHookRunId, ...nativeEvent } = event;
@@ -898,6 +937,7 @@ export class SessionRuntimes {
       worker.state = await request('get_state');
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
+      this.hooks.desktopHookOpened?.(worker);
       const snapshotAt = performance.now();
       progress('model');
       // Recovery is already explicitly confirmed with its own model, and refresh
@@ -1260,8 +1300,8 @@ export class SessionRuntimes {
     this.publish();
     try {
       await this.preparePrompt(worker, message);
-      await worker.rpc.request('prompt', { message: await projectInstructionsMessage(worker.cwd, message, images.length),
-        ...(images.length ? { images } : {}) }, 600000);
+      await this.submitPrompt(worker, { message: await projectInstructionsMessage(worker.cwd, message, images.length),
+        ...(images.length ? { images } : {}) }, true);
     } catch (error) {
       const current = await worker.rpc.request('get_entries');
       // A rejected submission may not append anything. Restore the saved leaf
@@ -1511,9 +1551,11 @@ export class SessionRuntimes {
     clearTimeout(worker.uiTimers.get(id));
     worker.uiTimers.delete(id); worker.pendingUI.delete(id);
   }
-  confirm(worker: SessionRuntime, title: string, message: string, signal?: AbortSignal, projectTrust?: UIRequest['projectTrust']): Promise<boolean> {
+  confirm(worker: SessionRuntime, title: string, message: string, signal?: AbortSignal, projectTrust?: UIRequest['projectTrust'],
+    native?: { id: string; localOnly: boolean; preformatted: boolean }): Promise<boolean> {
     if (signal?.aborted || this.workers.get(worker.id) !== worker) return Promise.resolve(false);
-    const id = randomUUID();
+    const id = native?.id ?? randomUUID();
+    if (worker.pendingUI.has(id)) return Promise.resolve(false);
     return new Promise(resolve => {
       const cancel = () => {
         this.clearRequest(worker, id);
@@ -1521,8 +1563,9 @@ export class SessionRuntimes {
         this.publish();
       };
       this.confirmations.set(id, { worker, resolve: approved => { signal?.removeEventListener('abort', cancel); resolve(approved); } });
-      const request: UIRequest = { type: 'extension_ui_request', method: 'confirm', id, runtimeId: worker.id, title, message, messageStyle: 'preformatted', timeout: 120000,
-        ...(projectTrust ? { projectTrust } : {}) };
+      const request: UIRequest = { type: 'extension_ui_request', method: 'confirm', id, runtimeId: worker.id, title, message, timeout: 120000,
+        ...((!native || native.preformatted) && { messageStyle: 'preformatted' }),
+        ...(projectTrust ? { projectTrust } : {}), ...(native?.localOnly && { desktopLocalOnly: true }) };
       worker.pendingUI.set(id, request);
       worker.uiTimers.set(id, setTimeout(cancel, 120000).unref());
       signal?.addEventListener('abort', cancel, { once: true });

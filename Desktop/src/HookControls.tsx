@@ -37,6 +37,23 @@ const receiptLabels: Record<HookReceipt['status'], Text> = {
   deduplicated: ['已去重', 'Duplicate skipped'],
   expired: ['事件已过期', 'Event expired'],
 };
+const runtimeErrorLabels: Record<string, Text> = {
+  'runner:invalid-module': ['此插件的 WASM 模块不符合 Hooks 运行协议。请联系作者。', 'The plugin WASM module does not match the Hooks runtime protocol. Contact its author.'],
+  'runner:invalid-script': ['无法读取此脚本。请选择不超过 128 KiB、且不是链接的本机 UTF-8 .cjs 文件。',
+    'Could not read this script. Select a local UTF-8 .cjs file (up to 128 KiB, not a link).'],
+  'runner:stale-script': ['脚本或解释器已变更。请重新选择并审核脚本。', 'The script or interpreter has changed. Select and review the script again.'],
+  'runner:unavailable': ['无法启动 Hook 运行器。请检查客户端安装。', 'The Hook runner could not start. Check the client installation.'],
+  'runner:busy': ['Hook 运行器正忙。请稍等后重试。', 'The Hook runner is busy. Wait a moment and try again.'],
+  'runner:timed-out': ['Hook 校验超时。请稍后重新审核。', 'Hook validation timed out. Try reviewing it again.'],
+  'invalid-arguments': ['固定参数无效，或命令行超出长度限制。请检查并缩短参数。',
+    'The fixed arguments are invalid, or the command line is too long. Review and shorten the arguments.'],
+  'invalid-executable': ['无法使用选定的可执行文件。请检查程序或重新选择。', 'The selected executable cannot be used. Check it or choose another.'],
+  'invalid-resource': ['动作资源无效。请检查项目、名称和配置。', 'Invalid action resource. Check the project, name and settings.'],
+  'invalid-store': ['无法读取或校验 Hook 配置。请保留现有配置以便排查。', 'Hook settings could not be read or verified. Keep the existing settings for diagnosis.'],
+  'store-limit': ['已达到 Hook 配置上限。请先移除不再使用的脚本、授权或动作资源。',
+    'The Hook configuration limit was reached. Remove unused scripts, grants or action resources first.'],
+  unavailable: ['当前无法完成 Hook 设置。请返回主窗口后重试。', 'Hook settings are unavailable right now. Return to the main window and try again.'],
+};
 
 export const hookEventLabel = (id: HookRule['on'], language: HookLanguage) => localize(eventLabels, id, language);
 export const hookCategoryLabel = (id: HookCategory, language: HookLanguage) => localize(categoryLabels, id, language);
@@ -55,7 +72,14 @@ export function hookMatchLabel(rule: HookRule, language: HookLanguage) {
 export function hookErrorLabel(error: unknown, language: HookLanguage) {
   const message = String(error);
   const zh = language === 'zh';
+  const code = /\bhooks:((?:runner:)?[a-z-]+)\b/u.exec(message)?.[1];
+  const runtimeError = code && Object.hasOwn(runtimeErrorLabels, code) ? runtimeErrorLabels[code] : undefined;
+  if (runtimeError) return runtimeError[zh ? 0 : 1];
   if (message.includes('hooks:unsupported-version')) return zh ? '此 Hook 定义需要其他 API 版本。' : 'This Hook definition requires a different API version.';
+  if (message.includes('hooks:invalid-runtime-definition')) return zh ? '处理器定义无效。请检查事件、字段与动作。' : 'Invalid handler definition. Check the event, fields and actions.';
+  if (message.includes('hooks:invalid-endpoint')) return zh ? '无法使用此 HTTP 目的地。' : 'This HTTP endpoint cannot be used.';
+  if (message.includes('hooks:invalid-bindings'))
+    return zh ? '动作绑定已失效。请重新选择此项目的资源。' : 'The action bindings are no longer valid. Select project resources again.';
   if (message.includes('hooks:invalid-definition')) return zh ? 'Hook 定义无效。请检查规则和动作。' : 'The Hook definition is invalid. Review the rule and action.';
   if (message.includes('hooks:project-file-unavailable')) return zh ? '无法读取项目中的 .dfsc/hooks.json。' : 'Could not read .dfsc/hooks.json in this project.';
   if (/hooks:(?:stale|changed)/u.test(message)) return zh ? 'Hook 定义已变更。请重新查看后重试。' : 'The Hook definition changed. Review it and try again.';
@@ -85,7 +109,8 @@ export function useHookSnapshot<T>(read: (() => Promise<T>) | undefined, interva
     void refresh();
     return () => { live = false; window.clearTimeout(timer); };
   }, [read, revision, interval]);
-  return { ...(snapshot?.read === read ? snapshot : undefined), reload: () => setRevision(value => value + 1) };
+  return { ...(snapshot?.read === read ? snapshot : undefined), reload: () => setRevision(value => value + 1),
+    replace: (value: T) => setSnapshot({ read, value }) };
 }
 
 export function useHookMutation(language: HookLanguage) {
@@ -94,12 +119,20 @@ export function useHookMutation(language: HookLanguage) {
   const [error, setError] = useState('');
   const perform = async (action: () => Promise<void>) => {
     if (busy.current) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     busy.current = true;
     setPending(true);
     setError('');
     try { await action(); }
-    catch (error) { setError(hookErrorLabel(error, language)); }
-    finally { busy.current = false; setPending(false); }
+    catch (error) { if (!String(error).includes('hooks:cancelled')) setError(hookErrorLabel(error, language)); }
+    finally {
+      busy.current = false;
+      setPending(false);
+      if (previous && previous !== document.body) requestAnimationFrame(() => {
+        if (document.activeElement === document.body && previous.isConnected && !previous.matches(':disabled')
+          && !previous.closest('[hidden], [inert]')) previous.focus({ preventScroll: true });
+      });
+    }
   };
   return { pending, error, perform, clearError: () => setError('') };
 }

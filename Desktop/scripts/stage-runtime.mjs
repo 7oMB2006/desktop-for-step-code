@@ -85,10 +85,14 @@ else {
 }
 
 const source = join(upstream, 'packages/coding-agent');
-// Source hashes alone do not prove that dist/bundle contains those sources.
-// Recompile the agent before bundling; the bundle helper only rebuilds the CLI.
+// Source hashes do not prove the bundle contains those sources. Rebuild patched
+// loop code first; the CLI's bundle helper does not rebuild these packages.
 const npmEntry = resolve(dirname(process.execPath), process.platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
 await readFile(npmEntry);
+if (integrationManifest.patchIds?.includes('desktop-hooks-bridge')) {
+  execFileSync(process.execPath, [npmEntry, '--prefix', join(upstream, 'packages/agent-core'), 'run', 'build'],
+    { cwd: upstream, stdio: 'inherit' });
+}
 execFileSync(process.execPath, [npmEntry, '--prefix', source, 'run', 'build'], { cwd: upstream, stdio: 'inherit' });
 for (const worker of ['activity-worker.js', 'session-index-worker.js', 'image-resize-worker.js']) {
   // Worker URLs are relative to their owning bundle chunk, not always the root.
@@ -140,6 +144,7 @@ await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.
 await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
 await cp('electron/plugin-hooks.mjs', join(runtime, 'plugin-hooks.mjs'));
 await cp('electron/hooks-schema.mjs', join(runtime, 'hooks-schema.mjs'));
+await cp('electron/hook-runtime-schema.mjs', join(runtime, 'hook-runtime-schema.mjs'));
 await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
 await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
 await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));

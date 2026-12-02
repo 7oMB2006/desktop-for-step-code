@@ -206,6 +206,7 @@ async function modules(fs) {
     release: join(repository, 'Desktop/electron/plugin-release.mjs'),
     pluginHooks: join(repository, 'Desktop/electron/plugin-hooks.mjs'),
     hooksSchema: join(repository, 'Desktop/electron/hooks-schema.mjs'),
+    hookRuntimeSchema: join(repository, 'Desktop/electron/hook-runtime-schema.mjs'),
     composition: join(repository, 'Desktop/electron/theme-composition.mjs'),
     update: join(repository, 'Desktop/electron/plugin-update.mjs'),
     configuration: join(repository, 'Desktop/electron/plugin-configuration.mjs'),
@@ -250,6 +251,7 @@ async function modules(fs) {
       if (specifier === './plugin-release.mjs') return load('release');
       if (specifier === './plugin-hooks.mjs') return load('pluginHooks');
       if (specifier === './hooks-schema.mjs') return load('hooksSchema');
+      if (specifier === './hook-runtime-schema.mjs') return load('hookRuntimeSchema');
       if (specifier === './theme-composition.mjs') return load('composition');
       if (specifier === './plugin-update.mjs') return load('update');
       if (specifier === './plugin-configuration.mjs') return load('configuration');

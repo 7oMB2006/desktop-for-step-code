@@ -35,6 +35,7 @@ export const acceptanceGroups = {
     'verify-plugin-input-mcp.mjs',
     'verify-desktop-tray.mjs',
     'verify-notifications.mjs',
+    'verify-hooks-runtime-ui.mjs',
     'verify-hooks-electron.mjs',
     'verify-notice-toast.mjs',
     'verify-composer-menu.mjs',
@@ -105,6 +106,9 @@ export const acceptanceGroups = {
   runtime: [
     'verify-electron.mjs',
     'verify-profile-lifecycle.mjs',
+    'verify-hooks-runtime-boundaries.mjs',
+    'verify-hooks-runtime-electron.mjs',
+    'verify-hooks-upgrade-electron.mjs',
     'verify-plugin-update-electron.mjs',
     'verify-plugin-reload-electron.mjs',
     'verify-cron-v018-upgrade.mjs',

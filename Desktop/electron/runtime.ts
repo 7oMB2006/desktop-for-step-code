@@ -202,6 +202,10 @@ export class RpcProcess {
     if (this.disconnected || !this.child?.stdin.writable) throw new Error('Runtime is not connected');
     this.child.stdin.write(JSON.stringify({ ...value, type: 'extension_ui_response' }) + '\n');
   }
+  hookDecision(id: string, decision: object) {
+    if (this.disconnected || !this.child?.stdin.writable) throw new Error('Runtime is not connected');
+    this.child.stdin.write(JSON.stringify({ type: 'desktop_hook_response', version: 1, id, decision }) + '\n');
+  }
   private fail(error: Error) {
     for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(error); }
     this.pending.clear();

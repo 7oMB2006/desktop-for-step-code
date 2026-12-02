@@ -23,6 +23,7 @@ import { PluginUpdateDialog, pluginUpdateChangeText, type PluginUpdatePanel } fr
 import type { PluginRemovalBridge, PluginUpdateBridge, PluginUpdateOperation, PluginUpdatePreflight } from './plugin-update';
 import { PluginReloadControl } from './PluginReloadControl';
 import { canConfigurePluginHooks, PluginHooksSettings, type PluginHooksSettingsBridge } from './PluginHooks';
+import { canConfigurePluginRuntime, PluginRuntimeHooks, type PluginRuntimeSettingsBridge } from './PluginRuntimeHooks';
 import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import type { PluginReloadBridge } from './plugin-reload';
 import './capability-settings.css';
@@ -37,7 +38,8 @@ function isCommunityMarketplace(market: CapabilityCatalog['marketplaces'][number
 
 export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<import('./contracts').DesktopBridge,
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
-  | 'pluginHostSettings' | 'pluginSaveHostSettings'> & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge>;
+  | 'pluginHostSettings' | 'pluginSaveHostSettings'>
+  & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function PluginCategoryTags({ pkg, language, compact = false }: { pkg?: PluginPackage; language: string; compact?: boolean }) {
@@ -718,7 +720,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .filter(market => market !== communityMarketplace && `${market.name} ${market.origin ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
       .map(market => ({ market, community: false }))];
   const hooksPackage = entry?.installed?.package;
-  const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksIssue);
+  const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksRuntimeAvailable || hooksPackage?.hooksIssue);
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
     ...(showHooksTab ? [['hooks', 'Hooks']] : []),
@@ -911,13 +913,19 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             {!!entry.installed?.warnings.length && <ul className="cap-notes">{entry.installed.warnings.map((value, index) => <li key={index}>{value}</li>)}</ul>}
           </div>
           {showHooksTab && <div id={`${id}-hooks-panel`} role="tabpanel" aria-labelledby={`${id}-detail-hooks`} hidden={detailTab !== 'hooks'}>
-            {active && detailTab === 'hooks' && (hooksPackage?.hooksAvailable && canConfigurePluginHooks(bridge)
-              ? <PluginHooksSettings key={hooksPackage.ref} bridge={bridge} packageRef={hooksPackage.ref}
-                language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
-              : <p className="pc-body-copy" role="status">{hooksPackage?.hooksIssue === 'unsupported'
+            {active && detailTab === 'hooks' && hooksPackage && <div className="hooks-config-stack">
+              {hooksPackage.hooksIssue && <p className="pc-body-copy" role="status">{hooksPackage.hooksIssue === 'unsupported'
                 ? t('此插件声明的 Hooks API 版本不受支持。', 'This plugin declares an unsupported Hooks API version.')
-                : hooksPackage?.hooksIssue === 'invalid' ? t('此插件的 Hook 声明无效。', 'This plugin’s Hook declaration is invalid.')
-                  : t('当前视图无法配置插件 Hooks。', 'Plugin Hooks cannot be configured from this view.')}</p>)}
+                : t('此插件的 Hook 声明无效。', 'This plugin’s Hook declaration is invalid.')}</p>}
+              {hooksPackage.hooksRuntimeAvailable && (canConfigurePluginRuntime(bridge)
+                ? <PluginRuntimeHooks key={hooksPackage.ref} bridge={bridge} packageRef={hooksPackage.ref}
+                  language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
+                : <p className="pc-body-copy" role="status">{t('当前视图无法配置处理器。', 'Event handlers cannot be configured from this view.')}</p>)}
+              {hooksPackage.hooksAvailable && (canConfigurePluginHooks(bridge)
+                ? <PluginHooksSettings key={`${hooksPackage.ref}/legacy`} bridge={bridge} packageRef={hooksPackage.ref}
+                  language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
+                : <p className="pc-body-copy" role="status">{t('当前视图无法配置声明式规则。', 'Declarative rules cannot be configured from this view.')}</p>)}
+            </div>}
           </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>

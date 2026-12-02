@@ -41,6 +41,8 @@ export interface PluginPackage {
   hostSettingsAvailable?: boolean;
   hooksAvailable?: boolean;
   hooksProgressAvailable?: boolean;
+  hooksRuntimeAvailable?: boolean;
+  hooksRuntimePanelAvailable?: boolean;
   hooksIssue?: 'unsupported' | 'invalid';
   dataOnlyTheme?: boolean;
   locales?: Partial<Record<'zh' | 'en', PluginLocale>>;

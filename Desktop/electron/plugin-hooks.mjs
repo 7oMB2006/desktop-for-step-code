@@ -14,7 +14,7 @@ const documentation = /\.(?:md|png|jpe?g|webp)$/iu;
 const license = /^(?:LICENSE|NOTICE)(?:\.txt)?$/iu;
 const invalid = () => { throw new PluginFileError('invalid-hooks'); };
 
-async function validateInventory(root) {
+async function validateInventory(root, modules) {
   const directories = [''];
   const visited = new Set();
   let bytes = 0;
@@ -27,10 +27,12 @@ async function validateInventory(root) {
         || entry.name.endsWith('.') || entry.isSymbolicLink()) invalid();
       visited.add(key);
       if (entry.isDirectory()) {
-        if (!path && !['docs', 'assets'].includes(relative)) invalid();
+        if ((!path && !['docs', 'assets'].includes(relative) && !(relative === 'hooks' && modules.size))
+          || path === 'hooks') invalid();
         directories.push(relative);
       } else {
-        if (!entry.isFile() || !(documentation.test(relative) || (!path && (rootFiles.has(relative) || license.test(relative)))))
+        if (!entry.isFile() || !(modules.has(relative) || path !== 'hooks' && documentation.test(relative)
+          || !path && (rootFiles.has(relative) || license.test(relative))))
           invalid();
         const info = await lstat(join(root, relative));
         bytes += info.size;
@@ -65,8 +67,15 @@ export async function readPluginHooks(root, expectedId) {
       if (!object(metadata) || metadata.schemaVersion !== 1 || metadata.desktop?.connection !== undefined
         || metadata.confirmations !== undefined) invalid();
     }
-    await validateInventory(root);
-    return { id: manifest.id, name: manifest.name.trim(), file: parseHookFile(value, manifest.id) };
+    const file = parseHookFile(value, manifest.id);
+    const modules = new Map();
+    for (const handler of file.runtime?.handlers ?? []) {
+      const bytes = await plainFile(root, handler.module, 256 * 1024);
+      if (bytes.length < 8 || bytes.readUInt32LE(0) !== 0x6d736100 || bytes.readUInt32LE(4) !== 1) invalid();
+      modules.set(handler.module, bytes);
+    }
+    await validateInventory(root, modules);
+    return { id: manifest.id, name: manifest.name.trim(), file, modules };
   } catch (error) {
     if (error.message === 'hooks:unsupported-version') throw new PluginFileError('unsupported-hooks');
     return invalid();
@@ -103,7 +112,7 @@ export async function readInstalledPluginHooks(root, instances) {
       const declaration = await readPluginHooks(directory, receipt.id);
       if (!declaration || await packageFingerprint(directory) !== receipt.fingerprint) continue;
       result.push({ ref: receipt.instance, id: receipt.id, instance: receipt.instance,
-        fingerprint: receipt.fingerprint, name: declaration.name, file: declaration.file });
+        fingerprint: receipt.fingerprint, name: declaration.name, file: declaration.file, modules: declaration.modules });
     } catch { /* An invalid contribution does not block unrelated plugins or chat. */ }
   }
   if (await pending() || !isDeepStrictEqual(await readReceipts(profile), receipts)

@@ -1,3 +1,5 @@
+import { parseHookRuntimeDeclaration } from './hook-runtime-schema.mjs';
+
 const localId = /^[a-z][a-z0-9_-]{0,63}$/u;
 const pluginId = /^[a-z][a-z0-9_-]{0,127}$/u;
 const reserved = new Set(['constructor', 'prototype', '__proto__']);
@@ -47,19 +49,21 @@ export function parseHookRule(value) {
 }
 
 export function parseHookFile(value, owner) {
-  exact(value, ['schemaVersion', 'hooksApiVersion', 'rules'], owner === undefined ? [] : ['actions']);
+  exact(value, ['schemaVersion', 'hooksApiVersion', 'rules'], owner === undefined ? [] : ['actions', 'runtime']);
   if (value.schemaVersion !== 1 || value.hooksApiVersion !== 1) throw new Error('hooks:unsupported-version');
   if (!Array.isArray(value.rules) || value.rules.length > 32) invalid();
   const rules = Array.from(value.rules, parseHookRule);
   if (new Set(rules.map(rule => rule.id)).size !== rules.length) invalid();
   if (owner === undefined) return { schemaVersion: 1, hooksApiVersion: 1, rules };
-  if (!id(owner, pluginId) || !Array.isArray(value.actions) || !value.actions.length || value.actions.length > 16) invalid();
-  const actions = Array.from(value.actions, action => {
+  const runtime = value.runtime === undefined ? undefined : parseHookRuntimeDeclaration(value.runtime);
+  const options = value.actions === undefined && runtime ? [] : value.actions;
+  if (!id(owner, pluginId) || !Array.isArray(options) || !options.length && !runtime || options.length > 16) invalid();
+  const actions = Array.from(options, action => {
     exact(action, ['id', 'kind', 'view']);
     if (!id(action.id) || action.kind !== 'status-card' || action.view !== 'progress') invalid();
     return { id: action.id, kind: 'status-card', view: 'progress' };
   });
   const names = new Set(actions.map(action => `plugin:${owner}/${action.id}`));
   if (names.size !== actions.length || rules.some(rule => !names.has(rule.action.id))) invalid();
-  return { schemaVersion: 1, hooksApiVersion: 1, actions, rules };
+  return { schemaVersion: 1, hooksApiVersion: 1, ...(value.actions !== undefined && { actions }), rules, ...(runtime && { runtime }) };
 }

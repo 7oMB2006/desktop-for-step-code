@@ -55,8 +55,8 @@ function load(key) {
     }, { context, identifier: key });
   } else {
     assert.ok(['capability-settings.mjs', 'capability-failure.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs',
-      'plugin-release.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'theme-composition.mjs', 'plugin-update.mjs',
-      'plugin-configuration.mjs', 'plugin-schema-update.mjs'].includes(key));
+      'plugin-release.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs', 'theme-composition.mjs',
+      'plugin-update.mjs', 'plugin-configuration.mjs', 'plugin-schema-update.mjs'].includes(key), 'Unexpected VM module: ' + key);
     module = new SourceTextModule(readFileSync(join(repository, 'Desktop/electron', key), 'utf8'),
       { context, identifier: key });
   }

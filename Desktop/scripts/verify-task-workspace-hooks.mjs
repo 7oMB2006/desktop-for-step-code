@@ -290,11 +290,14 @@ try {
   await until(() => historyCount(guardId, 'blocked'), n => n === 1, 'the root protection decision');
   await until(() => panelRows(openedId), rows => rows.length === 1, 'one original project session open');
   await page.locator('.new-chat').click();
-  await waitForSessionFixtureSnapshot(page, value => value.draftId && value.preferences.workspace === project,
+  const draft = await waitForSessionFixtureSnapshot(page, value => value.draftId && value.preferences.workspace === project,
     'a new draft under the registered project');
   const checkbox = page.getByRole('checkbox', { name: 'Isolated worktree', exact: true });
-  await checkbox.check();
-  await waitForSessionFixtureSnapshot(page, value => value.draftTaskWorkspace === true, 'the chosen isolated worktree');
+  await checkbox.and(page.locator('input:enabled:not(:checked)')).waitFor();
+  await checkbox.click();
+  await waitForSessionFixtureSnapshot(page, value => value.draftId === draft.draftId && value.draftTaskWorkspace === true,
+    'the chosen isolated worktree');
+  await checkbox.and(page.locator('input:enabled:checked')).waitFor();
   assert.equal((await panelRows(openedId)).length, 1, 'choosing isolation does not open a runtime');
   const result = await turn('task-protected', true);
   const task = result.taskWorkspace;

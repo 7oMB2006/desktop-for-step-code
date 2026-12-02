@@ -196,12 +196,13 @@ try {
     const picker = page.getByRole('dialog', { name: '选择项目', exact: true });
     await picker.getByRole('button', { name, exact: true }).click();
   };
+  const trustRequired = () => page.getByRole('alert').filter({ hasText: '请先通过 /trust 信任此项目，再创建独立工作区。' });
 
   phase = 'rejecting a registered untrusted project';
   await pickProject('Untrusted fixture project');
   await state(page, value => value.draftId && value.preferences.workspace === untrusted, 'untrusted project draft');
   await checkbox(page).click();
-  await page.getByRole('alert').filter({ hasText: /信任|trust/i }).waitFor();
+  await trustRequired().waitFor();
   assert.equal(await checkbox(page).isChecked(), false);
   const rejected = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(rejected.runtimeId, undefined);
@@ -219,7 +220,7 @@ try {
   const composer = page.getByRole('textbox', { name: '消息', exact: true });
   await composer.fill('TASK-WORKTREE-REVOKED');
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await page.getByRole('alert').filter({ hasText: /信任|trust/i }).waitFor();
+  await trustRequired().waitFor();
   const revoked = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(revoked.draftId, readyToRevoke.draftId);
   assert.equal(revoked.runtimeId, undefined);
@@ -267,7 +268,9 @@ try {
       const trees = git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u)
         .filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
       assert.equal(trees.length, 2, 'the failure retains the original and exactly one new worktree');
-      retainedWorktree = await realpath(trees.find(path => path !== project));
+      const canonicalTrees = await Promise.all(trees.map(path => realpath(path)));
+      retainedWorktree = canonicalTrees.find(path => path !== project);
+      assert.ok(retainedWorktree, 'the retained worktree is distinct from the original');
       const retained = relative(taskRoot, retainedWorktree);
       assert.ok(retained && retained !== '..' && !isAbsolute(retained) && !retained.includes(sep));
       assert.ok((await retainedNotice.textContent()).includes(retainedWorktree), 'the error shows the retained task directory');

@@ -423,6 +423,17 @@ async function verifyTaskSession(id: string, cwd: string, requireProject = false
   await taskWorkspaces.verify(record);
   return record;
 }
+function validateRuntimeWorkspace(cwd: string, sessionPath: string | undefined, sessionId: string | undefined, candidate?: TaskWorkspace) {
+  if (!candidate && !isTaskWorktreePath(cwd)) return;
+  // Only a locally prepared draft can start a worktree without a durable owner.
+  if (candidate) {
+    if (sessionPath || sessionId || pathKey(candidate.path) !== pathKey(cwd))
+      throw new Error('Task worktree does not match this draft');
+    return taskWorkspaces.verify(candidate);
+  }
+  if (!sessionId) throw new Error('Open this worktree from its original task');
+  return verifyTaskSession(sessionId, cwd).then(() => {});
+}
 async function taskRepositoryGit(worker: SessionRuntime) {
   const task = worker.state?.sessionId ? await verifyTaskSession(worker.state.sessionId, worker.cwd) : undefined;
   return task ? taskWorkspaces.diffGit(task) : undefined;
@@ -787,7 +798,8 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   pluginsReady: worker => pluginHosts.attach(worker),
   pluginsReset: worker => pluginHosts.invalidate(worker),
   language: () => preferences.language,
-  canReuseEmpty: worker => !outdatedInstructions.has(worker)
+  validateWorkspace: validateRuntimeWorkspace,
+  canReuseEmpty: worker => !isTaskWorktreePath(worker.cwd) && !outdatedInstructions.has(worker)
     && (!worker.state?.sessionId || !composers.hasInput({ sessionId: worker.state.sessionId })),
   // Keep at most two extra idle children when Windows has ample free memory.
   // This is a retention budget, never permission to speculatively start agents.
@@ -1160,7 +1172,10 @@ const inspectCronRecovery = async (key: string, sessionId: string, wakeWorkspace
   if (!wakeWorkspace && (!task?.durable || !sessionOwnedCron && task.runtimeId)) throw new Error('Select an offline durable task');
   if (sessionOwnedCron && task && (task.scheduling || task.association?.source !== 'native' || task.association.sessionId !== sessionId))
     throw new Error('Select a task owned by this conversation with a future schedule');
-  const workspace = await workspaceDirectory(wakeWorkspace ?? task!.workspace);
+  const requestedWorkspace = wakeWorkspace ?? task!.workspace;
+  if (isTaskWorktreePath(requestedWorkspace)) throw new Error('Open this worktree from its original task');
+  const workspace = await workspaceDirectory(requestedWorkspace);
+  if (isTaskWorktreePath(workspace)) throw new Error('Open this worktree from its original task');
   const resident = sessionOwnedCron ? cronOwnerResident(sessionId) : undefined;
   if (resident && (wakeWorkspace || resident.status !== 'connected' || resident.stopping || resident.mutating || task?.runtimeId !== resident.id))
     throw new Error('This conversation already has a host; refresh its state');
@@ -1170,7 +1185,7 @@ const inspectCronRecovery = async (key: string, sessionId: string, wakeWorkspace
   }
   const targets = (await listSessions()).filter(session => session.id === sessionId);
   const [target] = targets;
-  if (!target?.path || sessionOwnedCron && targets.length !== 1 || preferences.archivedSessionIds?.includes(sessionId)
+  if (!target?.path || isTaskWorktreePath(target.cwd) || sessionOwnedCron && targets.length !== 1 || preferences.archivedSessionIds?.includes(sessionId)
     || !(await samePath(target.cwd, workspace)))
     throw new Error('Select an available conversation in this project');
   const sessionPath = await managedSessionFile(join(dataRoot, 'sessions'), target.path);
@@ -1713,6 +1728,12 @@ async function performProviderSettings() {
   if (!canApplyProviders()) return;
   await capabilityService.recover();
   const workers = [...runtimes.workers.values()];
+  for (const worker of workers) {
+    if (worker.status !== 'connected' && !worker.modelUnavailable) continue;
+    const validation = validateRuntimeWorkspace(worker.cwd, worker.state?.sessionFile, worker.state?.sessionId);
+    if (validation) await validation;
+  }
+  if (!canApplyProviders()) return;
   const drafts = new Map<string, { surface: Surface; draft: NonNullable<typeof sessionDraft> }>();
   for (const surface of ['main', 'mini'] as const) {
     const draft = selectedDraft(surface);
@@ -1826,10 +1847,9 @@ async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file
   await authorizedTaskProject(task.project);
   // Pass the recorded path directly. Resolving a replacement link after the
   // identity check would turn a rejected directory into a new valid cwd.
-  await taskWorkspaces.verify(task);
   signal?.throwIfAborted();
   const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), task.path,
-    authEnvironment(), history?.file, undefined, true);
+    authEnvironment(), history?.file, undefined, true, history ? { sessionId: history.id, signal } : { candidate: task, signal });
   try {
     if (!worker.state?.sessionId || history && worker.state.sessionId !== history.id || pathKey(worker.cwd) !== pathKey(task.path))
       throw new Error('Task session or working directory changed during startup');

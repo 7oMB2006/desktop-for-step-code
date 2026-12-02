@@ -14,8 +14,9 @@ import { executeWithLog } from './ci-macos.mjs';
 const files = readdirSync(new URL('../Desktop/scripts/', import.meta.url)).filter(file => /^verify-.*\.mjs$/.test(file));
 test('macOS inherits shared feature coverage with only explicit native exclusions', () => {
   validateMacosInventory(files);
-  assert.deepEqual(Object.keys(macosExclusions), ['verify-windows-commands.mjs', 'verify-plugin-update-electron.mjs']);
+  assert.deepEqual(Object.keys(macosExclusions), ['verify-windows-commands.mjs', 'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs']);
   assert.match(macosExclusions['verify-plugin-update-electron.mjs'], /Windows Job Object/);
+  assert.match(macosExclusions['verify-task-workspaces.mjs'], /packaged macOS app/);
   const scripts = macosGroupScripts('all');
   const expected = Object.values(acceptanceGroups).flat().filter(script => !(script in macosExclusions));
   assert.deepEqual([...scripts].sort(), [...expected, 'verify-macos-updater.mjs', 'verify-turn-undo.mjs'].sort());
@@ -24,6 +25,7 @@ test('macOS inherits shared feature coverage with only explicit native exclusion
     assert.deepEqual(macosGroupScripts(name).slice(0, original.length), original);
   }
   assert.ok(!scripts.includes('verify-plugin-update-electron.mjs'));
+  assert.ok(!scripts.includes('verify-task-workspaces.mjs'));
   for (const script of Object.values(acceptanceGroups).flat()) {
     assert.ok(scripts.includes(script) || script in macosExclusions, script);
   }

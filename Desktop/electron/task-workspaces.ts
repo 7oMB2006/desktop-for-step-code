@@ -100,6 +100,14 @@ async function directoryIdentity(path: string) {
   return `${info.dev}:${info.ino}`;
 }
 
+async function assertCanonicalGitWriteDirectories(common: string) {
+  // Worktree creation writes the new branch and its registration before returning.
+  for (const name of ['worktrees', 'refs', 'refs/heads', 'logs', 'logs/refs', 'logs/refs/heads', 'reftable']) {
+    const path = join(common, name);
+    if (await existingPath(path)) await directoryIdentity(path);
+  }
+}
+
 async function regularFile(path: string, maxBytes: number) {
   const before = await lstat(path);
   if (!before.isFile() || before.size > maxBytes) throw new Error('Invalid task workspace metadata');
@@ -215,6 +223,7 @@ export class TaskWorkspaces {
     const common = join(project, '.git');
     const projectGitIdentity = await directoryIdentity(common);
     if (await existingPath(join(common, 'commondir'))) throw new Error('Select a repository with its own local .git directory');
+    await assertCanonicalGitWriteDirectories(common);
     const root = (await this.root(true, project))!;
     const git = await this.controls(root);
     await assertLocalConfig(git, root, common);

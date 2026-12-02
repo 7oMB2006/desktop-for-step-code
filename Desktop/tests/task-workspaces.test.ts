@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -212,6 +212,34 @@ test('redirected Git info and alternate object stores cannot escape the project'
   await assert.rejects(service.verify(task), /inside the selected project/);
   await assert.rejects(service.create(project), /inside the selected project/);
   assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+});
+
+test('redirected Git write directories are rejected before creating a task', async t => {
+  for (const name of ['worktrees', 'refs', 'refs/heads', 'logs', 'logs/refs', 'logs/refs/heads', 'reftable']) {
+    await t.test(name, async t => {
+      const { git, profile, project, root, service } = await fixture(t);
+      const common = join(project, '.git');
+      const directory = join(common, name);
+      const outside = join(root, 'outside Git metadata');
+      const original = join(root, 'retained Git directory');
+      const refs = () => git(project, 'for-each-ref', '--format=%(refname)', 'refs/heads');
+      const registrations = () => git(project, 'worktree', 'list', '--porcelain');
+      await mkdir(directory, { recursive: true });
+      await mkdir(outside);
+      const before = { refs: refs(), registrations: registrations() };
+      await rename(directory, original);
+      await symlink(outside, directory, 'junction');
+      try {
+        await assert.rejects(service.create(project), /canonical local directories/);
+        assert.deepEqual(await readdir(outside), []);
+        assert.deepEqual(await readdir(profile), []);
+      } finally {
+        await rename(directory, join(root, 'retained redirect'));
+        await rename(original, directory);
+      }
+      assert.deepEqual({ refs: refs(), registrations: registrations() }, before);
+    });
+  }
 });
 
 test('the protected checkout does not run repository hooks or filters', async t => {

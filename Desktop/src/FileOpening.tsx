@@ -9,6 +9,7 @@ export const FileOpeningContext = createContext<{
   openFile: (target?: FileTarget, destination?: string, toggle?: boolean) => Promise<void>;
   openWeb: (url: string) => Promise<void>;
   onError: (message: string) => void;
+  remote?: true;
 }>({
   openFile: async () => { throw new Error('File opening is unavailable'); },
   openWeb: async () => { throw new Error('Browser opening is unavailable'); },

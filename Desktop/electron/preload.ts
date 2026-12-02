@@ -32,7 +32,27 @@ new MutationObserver(() => {
 }).observe(document, { attributes: true, attributeFilter: ['data-theme'], subtree: true });
 
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
+const invokeSsh = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop-ssh', method, ...args);
 const bridge: DesktopBridge = {
+  ssh: {
+    hosts: () => invokeSsh('hosts'),
+    chooseIdentity: () => invokeSsh('chooseIdentity'),
+    inspectHost: input => invokeSsh('inspectHost', input),
+    saveHost: (probeId, fingerprint, replaceId) => invokeSsh('saveHost', probeId, fingerprint, replaceId),
+    removeHost: id => invokeSsh('removeHost', id),
+    connect: id => invokeSsh('connect', id),
+    disconnect: id => invokeSsh('disconnect', id),
+    onDisconnected: receive => {
+      const listener = (_event: Electron.IpcRendererEvent, id: string) => receive(id);
+      ipcRenderer.on('desktop-ssh:disconnected', listener);
+      return () => { ipcRenderer.off('desktop-ssh:disconnected', listener); };
+    },
+    call: (id, op, args) => invokeSsh('call', id, op, args),
+    forwards: id => invokeSsh('forwards', id),
+    forward: (id, port) => invokeSsh('forward', id, port),
+    unforward: (id, forwardId) => invokeSsh('unforward', id, forwardId),
+    openPreview: (id, forwardId) => invokeSsh('openPreview', id, forwardId),
+  },
   networkSettings: () => invoke('networkSettings'),
   saveNetwork: config => invoke('saveNetwork', config),
   testNetwork: url => invoke('testNetwork', url),

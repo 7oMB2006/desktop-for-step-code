@@ -13,10 +13,12 @@ import './file-preview-panel.css';
 
 const FilePreviewPdf = lazy(() => import('./FilePreviewPdf'));
 
-export function FilePreviewPanel({ file, open, replaced, overlay, expanded, language, width, onWidthChange, onClose, onToggleExpanded, onError }: {
+export function FilePreviewPanel({ file, open, replaced, overlay, expanded, language, width, onWidthChange, onClose, onToggleExpanded, onError,
+  remote }: {
   file?: FilePreviewData; open: boolean; replaced: boolean; overlay: boolean; expanded: boolean; language: 'zh' | 'en';
   width: 'standard' | 'wide'; onWidthChange: (value: 'standard' | 'wide') => void;
   onClose: () => void; onToggleExpanded: () => void; onError: (error: string) => void;
+  remote?: { browse(): void; refresh(file: FilePreviewData): Promise<void> };
 }) {
   const [present, setPresent] = useState(open);
   const [source, setSource] = useState(false);
@@ -51,21 +53,23 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
     if (value !== 'fullscreen') onWidthChange(value);
     if ((value === 'fullscreen') !== expanded) onToggleExpanded();
   };
+  const browse = () => remote ? remote.browse() : void run(() => openFile());
+  const openLabel = remote ? t('打开远端文件', 'Open remote file') : t('打开文件', 'Open file');
   const refresh = file && <button className="icon-button" {...label('刷新文件', 'Refresh file')} disabled={busy}
-    onClick={() => void run(() => openFile({ grantId: file.id }, 'preview', false))}><RefreshCw size={15}/></button>;
+    onClick={() => void run(() => remote ? remote.refresh(file) : openFile({ grantId: file.id }, 'preview', false))}><RefreshCw size={15}/></button>;
   const ModeIcon = file?.mode === 'image' ? ImageIcon : file?.mode === 'table' ? Table2 : FileText;
   return <div className={`file-preview-track${open ? ' is-open' : ''}${!open && present ? ' is-closing' : ''}${width === 'wide' ? ' is-wide' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}`}>
-    <aside id="file-panel" className={`file-preview-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
+    <aside id={remote ? 'ssh-file-panel' : 'file-panel'} className={`file-preview-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
       style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={t('文件预览', 'File preview')} aria-hidden={!open} inert={!open}>
       <header className="right-panel-header"><h2>{t('文件预览', 'File preview')}</h2>
-        <button className="icon-button" {...label('打开文件', 'Open file')} disabled={busy} onClick={() => void run(() => openFile())}><FolderOpen size={16}/></button>
+        <button className="icon-button" aria-label={openLabel} data-tooltip={openLabel} disabled={busy} onClick={browse}><FolderOpen size={16}/></button>
         <RightPanelWidthControl panel="file" language={language} value={expanded ? 'fullscreen' : width} onChange={chooseWidth} onError={onError}/>
         <RightPanelExpandButton expanded={expanded} language={language} onToggle={onToggleExpanded}/>
         <button className="icon-button" {...label('关闭文件预览', 'Close file preview')} onClick={onClose}><X size={16}/></button>
       </header>
       {file ? <>
         <div className="file-preview-identity"><ModeIcon size={17}/><div><strong title={file.name}>{file.name}</strong><span title={file.path}>{file.path}</span></div>
-          <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/></div>
+          {!remote && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}</div>
         {file.mode === 'pdf' ? (present && !replaced && <Suspense fallback={<div className="file-preview-document-state" role="status">{t('正在读取 PDF…', 'Loading PDF\u2026')}</div>}>
           <FilePreviewPdf key={file.id} bytes={file.bytes} language={language} refresh={refresh}/>
         </Suspense>) : <>
@@ -100,7 +104,7 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
         </>}
         <footer className="file-preview-footer"><span>{(file.size / 1024).toFixed(1)} KB{lineCount !== undefined && !showImage && !showTable ? ` · ${lineCount} ${t('行', 'lines')}` : ''}</span><span>{t('只读', 'Read only')}</span></footer>
       </> : <div className="file-preview-empty"><FileText size={32} strokeWidth={1.2}/>
-        <button disabled={busy} onClick={() => void run(() => openFile())}><FolderOpen size={16}/>{t('打开文件', 'Open file')}</button></div>}
+        <button disabled={busy} onClick={browse}><FolderOpen size={16}/>{openLabel}</button></div>}
     </aside>
   </div>;
 }

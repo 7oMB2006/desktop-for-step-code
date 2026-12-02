@@ -7,23 +7,33 @@ import { build } from 'esbuild';
 import { assertStagingNodeVersion } from './staging-node-version.mjs';
 import { buildRemoteAdapter } from './build-remote-adapter.mjs';
 import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
+import { stageSshHelpers } from './stage-ssh-helpers.mjs';
 
-const upstream = resolve(process.argv[2] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
-const runtime = resolve(process.argv[3] ?? 'runtime');
-if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
+const args = process.argv.slice(2);
+const sshHost = args[0] === '--ssh-host';
+if (sshHost) {
+  args.shift();
+  if (args.length !== 2) throw new Error('Usage: pnpm stage:ssh-host <patched Step Code source> <new output directory>');
+  if (!(process.platform === 'linux' && process.arch === 'x64' || process.platform === 'darwin' && process.arch === 'arm64'))
+    throw new Error('Stage the SSH host natively on Linux x64 or macOS ARM64');
+  if (process.versions.node.split('.')[0] !== '24') throw new Error('SSH host staging requires native Node.js 24.x');
+} else if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
+const upstream = resolve(args[0] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
+const runtime = resolve(args[1] ?? 'runtime');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
 const { name: baseline, manifest: integrationManifest } = await readRuntimeBaseline();
 const platformManifest = integrationManifest.platforms?.[process.platform];
 const PINNED_COMMIT = integrationManifest.commit;
 const patchFile = `patches/${baseline}/step-code-desktop.patch`;
 const isolatedBaseline = baseline !== defaultRuntimeBaseline;
+if (sshHost && isolatedBaseline) throw new Error('The SSH host requires the default pinned runtime baseline');
 if (isolatedBaseline) {
   const localRuntime = resolve('runtime');
   const beneath = (root, path) => {
     const suffix = relative(root, path);
     return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`);
   };
-  if (!process.argv[3] || beneath(localRuntime, runtime)) {
+  if (!args[1] || beneath(localRuntime, runtime)) {
     throw new Error('Pass a new, explicit runtime output directory for a non-default baseline');
   }
   const actualLocalRuntime = await realpath(localRuntime).catch(error => {
@@ -62,7 +72,7 @@ for (const [name, relative, expected] of patchedFiles) {
   }
   patchedSourceHashes[name] = hash;
 }
-if (isolatedBaseline) await mkdir(runtime);
+if (sshHost || isolatedBaseline) await mkdir(runtime);
 else {
   const existing = await lstat(runtime).catch(error => {
     if (error.code !== 'ENOENT') throw error;
@@ -114,7 +124,8 @@ if (!alreadyStaged) await cp(process.execPath, stagedNode);
 if (!matchingLicense) {
   // The Node distribution ships its own license, which is the exact copy for the
   // bundled binary; the version-tagged remote file is the fallback for a bare node.
-  const licenseText = await readFile(join(dirname(process.execPath), 'LICENSE'), 'utf8').catch(() => undefined)
+  const licenseFile = sshHost ? '../LICENSE' : 'LICENSE';
+  const licenseText = await readFile(join(dirname(process.execPath), licenseFile), 'utf8').catch(() => undefined)
     ?? await (async () => {
       const licenseResponse = await fetch(`https://raw.githubusercontent.com/nodejs/node/${process.version}/LICENSE`);
       if (!licenseResponse.ok) throw new Error('Unable to obtain the matching Node distribution license');
@@ -125,47 +136,53 @@ if (!matchingLicense) {
 // A bundle rebuild can rename chunks or remove obsolete exports. Copying over the
 // old dist would retain those files in the packaged runtime. All source guards and
 // the upstream build above have succeeded before replacing this generated tree.
-await rm(join(runtime, 'step/dist'), { recursive: true, force: true });
+if (!sshHost) await rm(join(runtime, 'step/dist'), { recursive: true, force: true });
 await cp(join(source, 'dist'), join(runtime, 'step/dist'), { recursive: true });
 for (const name of ['package.json', 'README.md']) await cp(join(source, name), join(runtime, 'step', name));
 for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) await cp(join(upstream, name), join(runtime, name));
-await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
-await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
-await cp('electron/windows-runtime-job.ps1', join(runtime, 'windows-runtime-job.ps1'));
-await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
-  bundle: true, platform: 'node', format: 'esm', target: 'node24' });
-await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
-await cp('electron/capability-failure.mjs', join(runtime, 'capability-failure.mjs'));
-await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.mjs'));
-await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
-await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
-await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
-await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));
-await cp('electron/theme-composition.mjs', join(runtime, 'theme-composition.mjs'));
-await cp('electron/plugin-update.mjs', join(runtime, 'plugin-update.mjs'));
-await cp('electron/plugin-schema-update.mjs', join(runtime, 'plugin-schema-update.mjs'));
-await cp('electron/plugin-configuration.mjs', join(runtime, 'plugin-configuration.mjs'));
-await cp('electron/session-import.mjs', join(runtime, 'session-import.mjs'));
-await build({ entryPoints: ['electron/session-import-sources.mjs'], outfile: join(runtime, 'session-import-sources.mjs'),
-  bundle: true, platform: 'node', format: 'esm',
-  banner: { js: "import { createRequire as desktopCreateRequire } from 'node:module'; const require = desktopCreateRequire(import.meta.url);" } });
-await cp('electron/session-history.mjs', join(runtime, 'session-history.mjs'));
-await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join(runtime, 'session-reading-worker.mjs'),
-  bundle: true, platform: 'node', format: 'esm', target: 'node24', external: ['./session-history.mjs'] });
-await cp('electron/session-search.mjs', join(runtime, 'session-search.mjs'));
-await cp('electron/steppage-config.mjs', join(runtime, 'steppage-config.mjs'));
-await cp('electron/usage-overview.mjs', join(runtime, 'usage-overview.mjs'));
-await cp('electron/usage-ledger.cjs', join(runtime, 'usage-ledger.cjs'));
-await cp('electron/usage-ledger-overview.mjs', join(runtime, 'usage-ledger-overview.mjs'));
-await cp('electron/desktop-sessions.mjs', join(runtime, 'desktop-sessions.mjs'));
-await cp('electron/desktop-remote.mjs', join(runtime, 'desktop-remote.mjs'));
-await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));
-await cp('electron/native-step-search.mjs', join(runtime, 'native-step-search.mjs'));
-await cp('electron/runtime-compile-cache.mjs', join(runtime, 'runtime-compile-cache.mjs'));
-await build({ entryPoints: ['electron/project-instructions-extension.ts'], outfile: join(runtime, 'project-instructions.mjs'),
-  bundle: true, platform: 'node', format: 'esm', target: 'node24' });
 await cp('../LICENSE', join(runtime, 'DESKTOP-LICENSE'));
-await buildRemoteAdapter(upstream, runtime, integrationManifest);
+if (sshHost) await stageSshHelpers(runtime, stagedNode);
+else await stageDesktopHelpers();
+
+async function stageDesktopHelpers() {
+  await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
+  await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
+  await cp('electron/windows-runtime-job.ps1', join(runtime, 'windows-runtime-job.ps1'));
+  await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24' });
+  await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
+  await cp('electron/capability-failure.mjs', join(runtime, 'capability-failure.mjs'));
+  await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.mjs'));
+  await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
+  await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
+  await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
+  await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));
+  await cp('electron/theme-composition.mjs', join(runtime, 'theme-composition.mjs'));
+  await cp('electron/plugin-update.mjs', join(runtime, 'plugin-update.mjs'));
+  await cp('electron/plugin-schema-update.mjs', join(runtime, 'plugin-schema-update.mjs'));
+  await cp('electron/plugin-configuration.mjs', join(runtime, 'plugin-configuration.mjs'));
+  await cp('electron/session-import.mjs', join(runtime, 'session-import.mjs'));
+  await build({ entryPoints: ['electron/session-import-sources.mjs'], outfile: join(runtime, 'session-import-sources.mjs'),
+    bundle: true, platform: 'node', format: 'esm',
+    banner: { js: "import { createRequire as desktopCreateRequire } from 'node:module'; const require = desktopCreateRequire(import.meta.url);" } });
+  await cp('electron/session-history.mjs', join(runtime, 'session-history.mjs'));
+  await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join(runtime, 'session-reading-worker.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', external: ['./session-history.mjs'] });
+  await cp('electron/session-search.mjs', join(runtime, 'session-search.mjs'));
+  await cp('electron/steppage-config.mjs', join(runtime, 'steppage-config.mjs'));
+  await cp('electron/usage-overview.mjs', join(runtime, 'usage-overview.mjs'));
+  await cp('electron/usage-ledger.cjs', join(runtime, 'usage-ledger.cjs'));
+  await cp('electron/usage-ledger-overview.mjs', join(runtime, 'usage-ledger-overview.mjs'));
+  await cp('electron/desktop-sessions.mjs', join(runtime, 'desktop-sessions.mjs'));
+  await cp('electron/desktop-remote.mjs', join(runtime, 'desktop-remote.mjs'));
+  await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));
+  await cp('electron/native-step-search.mjs', join(runtime, 'native-step-search.mjs'));
+  await cp('electron/runtime-compile-cache.mjs', join(runtime, 'runtime-compile-cache.mjs'));
+  await build({ entryPoints: ['electron/project-instructions-extension.ts'], outfile: join(runtime, 'project-instructions.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24' });
+  await buildRemoteAdapter(upstream, runtime, integrationManifest);
+}
+
 const require = createRequire(join(source, 'package.json'));
 async function resolvePackageDirectory(name) {
   let directory = dirname(require.resolve(name));
@@ -190,5 +207,6 @@ const patchIds = integrationManifest.patchIds ?? ['windows-build', 'desktop-auth
 if (baseline === 'v017') patchIds.push('desktop-gemini-api', 'desktop-web-search');
 await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ commit, upstreamCommits: (integrationManifest.upstream?.commits ?? []).map(entry => entry.sha),
   platform: process.platform, arch: process.arch, node: process.version, nodeSha256, entry: 'step/dist/bundle/step.js',
+  ...(sshHost ? { layout: 'dfsc-ssh-host-v1' } : {}),
   patches: [...patchIds, ...(platformManifest?.patchIds ?? [])], patchedSourceHashes }, null, 2));
-console.log(`Staged Step Code ${commit} with ${process.version}`);
+console.log(`Staged ${sshHost ? 'DFSC SSH host, Step Code' : 'Step Code'} ${commit} with ${process.version}`);

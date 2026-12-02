@@ -317,7 +317,7 @@ function rendererHandoffFixture() {
   const pending = { current: { sequence: 7, session: { id: 'session-b' }, reading: { messages: [] } } as object | null };
   const switching = { current: false }, preview = { current: { follow: false, top: 180 } as object | undefined };
   const saved = { current: new Map([['session-b', { draft: 'Unsent B', quotes: [], attachments: [] }]]) };
-  const state = { snapshot: {} as object, target: { sessionId: 'session-b', failed: true } as object | null,
+  const state = { snapshot: {} as object, target: { sessionId: 'session-b', failed: true } as object | null, sshOpen: true,
     installed: [] as object[], cancelled: [] as number[], aborted: 0, loading: false, remembered: 0, restored: 0, sendsCancelled: 0 };
   const create = new Function('navigationPending', 'switching', 'previewPosition', 'composerBySession', 'state', javascript(`
     const isMini = false, pendingPresentationRestores = { current: 0 }, viewId = { current: 'runtime-a' };
@@ -329,6 +329,7 @@ function rendererHandoffFixture() {
     const setLoading = value => { state.loading = value; };
     const cancelFirstSend = () => { state.sendsCancelled++; };
     const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {};
+    const setSshOpen = value => { state.sshOpen = value; };
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = () => { state.remembered++; };
     const installSnapshot = value => { state.installed.push(value); return true; };
@@ -360,6 +361,7 @@ for (const draft of [false, true]) {
     assert.equal(f.state.aborted, 1);
     assert.deepEqual(f.state.installed, [snapshot]);
     assert.equal(f.state.sendsCancelled, 1);
+    assert.equal(f.state.sshOpen, false, 'A local view handoff returns to the local conversation');
     assert.equal(f.state.restored, 1);
     assert.equal(f.state.remembered, 0, 'The B reading viewport must not overwrite the previous A view memory');
     assert.equal(f.saved.current.get('session-b')?.draft, 'Unsent B');
@@ -373,6 +375,7 @@ test('an ordinary refresh cannot abandon a failed reading or release its pending
   assert.notEqual(f.pending.current, null);
   assert.notEqual(f.state.target, null);
   assert.equal(f.state.installed.length, 0);
+  assert.equal(f.state.sshOpen, true);
   assert.equal(f.state.cancelled.length, 0);
   assert.equal(f.state.aborted, 0);
 });

@@ -7,10 +7,11 @@ import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-vie
 import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
 import { revealFocusedTextField } from './form-focus';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
+import { SshWorkspace } from './SshWorkspace';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, MessageCircleQuestion, Plug } from 'lucide-react';
+import { BarChart3, MessageCircleQuestion, Plug, Server } from 'lucide-react';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -399,6 +400,9 @@ function App() {
   const [settingsClosing, setSettingsClosing] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
+  const [sshOpen, setSshOpen] = useState(false);
+  const [sshVisited, setSshVisited] = useState(false);
+  const sshEntry = useRef<HTMLButtonElement>(null);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginsVisited, setPluginsVisited] = useState(false);
@@ -831,28 +835,28 @@ function App() {
   useLayoutEffect(followLayout, [navigationTarget, followLayout]);
   const sidebarVisible = compactSidebar ? compactSidebarOpen : sidebar;
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
-    && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
+    && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || usageOpen || remoteOpen || sshOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
     (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
-  const terminalOpen = !isMini && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
+  const terminalOpen = !isMini && !desktopSideOpen && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
     ? bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
   useEffect(() => {
     if (workflowCatalogRequest && (workflowCatalogRequest.runtimeId !== data.runtimeId
       || workflowCatalogRequest.sessionId !== data.state?.sessionId || navigationTarget || settingsOpen
-      || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || inspectorExpanded || removeProject || requests.length)) {
+      || usageOpen || remoteOpen || sshOpen || scheduledOpen || pluginsOpen || fulltextOpen || inspectorExpanded || removeProject || requests.length)) {
       setWorkflowCatalogRequest(null);
     }
   }, [workflowCatalogRequest, data.runtimeId, data.state?.sessionId, navigationTarget, settingsOpen,
-    usageOpen, remoteOpen, scheduledOpen, pluginsOpen, fulltextOpen, inspectorExpanded, removeProject, requests.length]);
+    usageOpen, remoteOpen, sshOpen, scheduledOpen, pluginsOpen, fulltextOpen, inspectorExpanded, removeProject, requests.length]);
   useEffect(() => {
-    if (bottomTerminalExpanded) return;
+    if (bottomTerminalExpanded || sshOpen) return;
     if (!usageOpen && expandedRightPanel && (expandedRightPanel !== visibleRightPanel || details)) setExpandedRightPanel(null);
-  }, [expandedRightPanel, visibleRightPanel, details, usageOpen, bottomTerminalExpanded]);
+  }, [expandedRightPanel, visibleRightPanel, details, usageOpen, bottomTerminalExpanded, sshOpen]);
   useLayoutEffect(() => {
     const app = appLayout.current;
     if (!app) return;
@@ -1160,6 +1164,7 @@ function App() {
     if (succeeded) void run(refresh);
   };
   const navigateSession = async (session: Session, cronRuntimeId?: string) => {
+    setSshOpen(false);
     setRemoteOpen(false);
     setPluginsOpen(false);
     setFulltextOpen(false);
@@ -1301,6 +1306,7 @@ function App() {
         if (event.restorePresentation) pendingPresentationRestores.current++;
         if (!isMini && event.restorePresentation) {
           finishSettingsClose();
+          setSshOpen(false);
           setRemoteOpen(false); setUsageOpen(false); setScheduledOpen(false);
           setPluginsOpen(false); setFulltextOpen(false); setDetails(''); setExpandedRightPanel(null);
         }
@@ -1608,12 +1614,12 @@ function App() {
   }, [contextMenu]);
   useEffect(() => {
     if (quitReview.request) return;
-    if (!settingsOpen && !mcpEdit && !(requests.length && approvalOpen && !questionnaire(requests[0]) && !planReview(requests[0]) && requests[0]?.title !== 'Desktop Plan refinements' && !permissionApprovalPresentation(requests[0], data.messages, data.preferences.language, data.runtimeId)) && !renaming) return;
+    if (!settingsOpen && !mcpEdit && !(!sshOpen && requests.length && approvalOpen && !questionnaire(requests[0]) && !planReview(requests[0]) && requests[0]?.title !== 'Desktop Plan refinements' && !permissionApprovalPresentation(requests[0], data.messages, data.preferences.language, data.runtimeId)) && !renaming) return;
     const previous = document.activeElement as HTMLElement | null;
     const dialog = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1);
     const controls = () => [...(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]') ?? [])];
-    const risk = renaming ? undefined : fullAccessRiskPresentation(requests[0], data.preferences.language);
-    const plan = renaming ? undefined : planReview(requests[0]);
+    const risk = renaming || sshOpen ? undefined : fullAccessRiskPresentation(requests[0], data.preferences.language);
+    const plan = renaming || sshOpen ? undefined : planReview(requests[0]);
     (plan ? dialog?.querySelector<HTMLElement>('button') : risk ? controls().at(-1) : controls()[0])?.focus();
     const handler = (e: KeyboardEvent) => {
       if (risk && e.key === 'Escape') {
@@ -1632,7 +1638,7 @@ function App() {
     };
     document.addEventListener('keydown', handler);
     return () => { document.removeEventListener('keydown', handler); previous?.focus(); };
-  }, [settingsOpen, Boolean(mcpEdit), requests[0]?.id, approvalOpen, renaming, quitReview.request?.id]);
+  }, [settingsOpen, Boolean(mcpEdit), requests[0]?.id, approvalOpen, renaming, quitReview.request?.id, sshOpen]);
   const respond = async (value: Record<string, unknown>) => {
     if (navigationPending.current) return;
     const r = requests[0]; if (!r) return;
@@ -1680,6 +1686,7 @@ function App() {
   };
   const openUsage = () => {
     if (isMini) { void run(() => handoff('usage')); return; }
+    setSshOpen(false);
     setRemoteOpen(false);
     setFulltextOpen(false);
     finishSettingsClose();
@@ -1691,17 +1698,34 @@ function App() {
   const openScheduled = () => {
     if (isMini) { void run(() => handoff('cron')); return; }
     if (!bridge) return;
+    setSshOpen(false);
     setRemoteOpen(false);
     setFulltextOpen(false); setUsageOpen(false); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
     setScheduledOpen(true); setCompactSidebarOpen(false);
   };
   const openRemote = (pluginSessionId?: string) => {
+    setSshOpen(false);
     finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemotePluginSession(pluginSessionId); setRemoteOpen(true);
+  };
+  const openSsh = () => {
+    if (!bridge?.ssh || isMini) return;
+    finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setPluginsOpen(false); setRemoteOpen(false); setCompactSidebarOpen(false); setContextMenu(null);
+    setSshVisited(true); setSshOpen(true);
+  };
+  const closeSsh = () => {
+    setSshOpen(false);
+    requestAnimationFrame(() => {
+      const target = sshEntry.current;
+      if (target?.getClientRects().length && !target.closest('[inert]')) target.focus();
+      else document.querySelector<HTMLButtonElement>('.window-sidebar-toggle')?.focus();
+    });
   };
   const openPlugins = (target?: CapabilityTarget) => {
     if (isMini) { void run(() => handoff('plugins', target)); return; }
     if (!bridge) return;
+    setSshOpen(false);
     finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     setDesktopMainId(undefined); setDesktopSideId(undefined);
@@ -1744,6 +1768,7 @@ function App() {
         `[data-plugin-workspace="${CSS.escape(entry.id)}"] [role="tab"][aria-selected="true"]`)?.focus({ preventScroll: true }));
       return;
     }
+    setSshOpen(false);
     setDesktopVisited(ids => new Set([...ids, entry.id]));
     setPluginsVisited(true);
     finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
@@ -2317,6 +2342,7 @@ function App() {
   };
   const toggleWorkspace = (key: string) => { void run(() => setWorkspaceExpanded(key)); };
   const createInWorkspace = async (path: string) => {
+    setSshOpen(false);
     setRemoteOpen(false);
     setPluginsOpen(false);
     setUsageOpen(false);
@@ -2325,6 +2351,7 @@ function App() {
     await applySnapshot(() => bridge!.beginSession(path));
   };
   const newSession = () => {
+    setSshOpen(false);
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
     const project = data.taskWorkspace?.project;
     const workspace = project ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(project))
@@ -2343,7 +2370,7 @@ function App() {
     ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
       onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
     : undefined;
-  const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
+  const openProject = () => { setSshOpen(false); setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
     if (loading) return;
     setLoading(true);
@@ -2358,6 +2385,7 @@ function App() {
   const confirmRemoveProject = (path: string) => { setError(''); setRemoveProject(path); };
   const toggleSidebar = () => compactSidebar ? setCompactSidebarOpen(open => !open) : setSidebar(open => !open);
   const toggleTerminal = () => {
+    if (sshOpen) return;
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); setFulltextOpen(false);
     setDetails('');
     if (terminalDock === 'bottom') {
@@ -2366,6 +2394,7 @@ function App() {
     } else setRightPanel(!details && visibleRightPanel === 'terminal' ? null : 'terminal');
   };
   const openSearch = (text = '', anchor?: HTMLButtonElement) => {
+    setSshOpen(false);
     fulltextAnchor.current = anchor ?? document.querySelector<HTMLButtonElement>('.window-sidebar-toggle');
     setFulltextRequest(previous => ({ id: (previous?.id ?? 0) + 1, text }));
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
@@ -2377,7 +2406,7 @@ function App() {
       const action = appShortcut(event, bridge?.platform);
       if (!action || !bridge || event.target instanceof Element && event.target.closest('.xterm, .user-message-editor, .session-label-context, [role="dialog"], [role="menu"]')
         || feedbackTarget || settingsOpen || preview || renaming || removeProject || imageMenu || windowMenuOpen
-        || requests.length && approvalOpen || speechConsentOpen || projectPickerOpen) return;
+        || !sshOpen && requests.length && approvalOpen || speechConsentOpen || projectPickerOpen) return;
       if (isMini && !['new-session', 'settings'].includes(action)) return;
       if (loading && action !== 'sidebar') return;
       event.preventDefault();
@@ -2393,7 +2422,7 @@ function App() {
     return () => window.removeEventListener('keydown', handler, true);
   });
   const feedbackAvailable = Boolean(bridge && data.runtimeId && data.state?.sessionId && !data.draftId
-    && !navigationTarget && !loading && !usageOpen && !pluginsOpen && !scheduledOpen && !remoteOpen && !fulltextOpen);
+    && !navigationTarget && !loading && !usageOpen && !pluginsOpen && !scheduledOpen && !remoteOpen && !sshOpen && !fulltextOpen);
   const feedbackOpen = Boolean(feedbackAvailable && feedbackTarget
     && feedbackTarget.runtimeId === data.runtimeId && feedbackTarget.sessionId === data.state?.sessionId);
   useEffect(() => { if (!feedbackOpen) setFeedbackTarget(null); }, [feedbackOpen]);
@@ -2401,21 +2430,22 @@ function App() {
   const menus: WindowMenu[] = [
     { id: 'file', label: t('文件', 'File'), items: [
       { label: t('新建会话', 'New session'), shortcut: keyLabel('new-session'), disabled: !bridge || loading, action: () => void newSession() },
-      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => { setRemoteOpen(false); setPluginsOpen(false); setScheduledOpen(false); void applySnapshot(() => bridge!.beginSession()); } },
+      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => { setSshOpen(false); setRemoteOpen(false); setPluginsOpen(false); setScheduledOpen(false); void applySnapshot(() => bridge!.beginSession()); } },
       { label: t('打开项目…', 'Open project...'), shortcut: keyLabel('open-project'), disabled: !bridge || loading, action: () => void openProject() },
-      { label: t('打开会话文件夹', 'Open session folder'), disabled: !bridge || !data.runtimeId || loading || Boolean(navigationTarget), action: () => void run(() => bridge!.openSessionFolder()) },
+      { label: t('SSH 工作区…', 'SSH workspace...'), disabled: !bridge?.ssh, action: openSsh },
+      { label: t('打开会话文件夹', 'Open session folder'), disabled: sshOpen || !bridge || !data.runtimeId || loading || Boolean(navigationTarget), action: () => void run(() => bridge!.openSessionFolder()) },
       { label: t('退出应用', 'Quit application'), disabled: !bridge, action: () => void run(() => bridge!.windowControl('quit')) },
     ] },
     { id: 'edit', label: t('编辑', 'Edit'), items: [
-      { label: t('重命名会话', 'Rename session'), disabled: !connected || loading || !data.state?.sessionId || Boolean(navigationTarget), action: () => beginRename('session', data.state!.sessionId!) },
-      { label: t('停止生成', 'Stop response'), disabled: !busy || stopping || Boolean(navigationTarget), action: () => void stop() },
+      { label: t('重命名会话', 'Rename session'), disabled: sshOpen || !connected || loading || !data.state?.sessionId || Boolean(navigationTarget), action: () => beginRename('session', data.state!.sessionId!) },
+      { label: t('停止生成', 'Stop response'), disabled: sshOpen || !busy || stopping || Boolean(navigationTarget), action: () => void stop() },
     ] },
     { id: 'view', label: t('视图', 'View'), items: [
       { label: sidebarVisible ? t('隐藏侧栏', 'Hide sidebar') : t('显示侧栏', 'Show sidebar'), shortcut: keyLabel('sidebar'), action: toggleSidebar },
       { label: t('全文搜索', 'Full-text search'), shortcut: keyLabel('search'), action: openSearch },
-      { label: t('终端', 'Terminal'), shortcut: keyLabel('terminal'), action: toggleTerminal },
-      { label: t('会话统计', 'Session statistics'), disabled: !data.runtimeId || Boolean(navigationTarget), action: () => void run(async () => setDetails(JSON.stringify(await bridge!.command('get_session_stats', undefined, viewId.current), null, 2))) },
-      { label: t('重启运行时', 'Restart runtime'), disabled: !data.runtimeId || busy || loading || Boolean(navigationTarget),
+      { label: t('终端', 'Terminal'), shortcut: keyLabel('terminal'), disabled: sshOpen, action: toggleTerminal },
+      { label: t('会话统计', 'Session statistics'), disabled: sshOpen || !data.runtimeId || Boolean(navigationTarget), action: () => void run(async () => setDetails(JSON.stringify(await bridge!.command('get_session_stats', undefined, viewId.current), null, 2))) },
+      { label: t('重启运行时', 'Restart runtime'), disabled: sshOpen || !data.runtimeId || busy || loading || Boolean(navigationTarget),
         action: () => void applySnapshot(async () => {
           try { return await bridge!.restart(); } catch (error) {
             if (/capability:(?:runtime-history-unavailable|remote-maintenance-unavailable)\b/u.test(String(error)))
@@ -2591,13 +2621,13 @@ function App() {
       onMinimize={() => void run(() => bridge!.windowControl('minimize'))}
       onClose={() => { saveWindowPresentation(); void run(() => bridge!.windowControl('close')); }}>{null}</MiniChatFrame>
       : <WindowBar language={data.preferences.language} sidebarVisible={sidebarVisible} toggleSidebar={toggleSidebar} menus={menus}
-        sessionTitle={activeTitle} sessionId={navigationTarget ? undefined : current?.id}
-        automaticTitle={navigationTarget ? undefined : current?.automaticTitle} onMenuOpenChange={setWindowMenuOpen} inert={settingsOpen || Boolean(removeProject)}
+        sessionTitle={sshOpen ? t('SSH 工作区', 'SSH workspace') : activeTitle} sessionId={navigationTarget || sshOpen ? undefined : current?.id}
+        automaticTitle={navigationTarget || sshOpen ? undefined : current?.automaticTitle} onMenuOpenChange={setWindowMenuOpen} inert={settingsOpen || Boolean(removeProject)}
         pluginActions={<PluginActionGroup entries={pluginEntries} language={data.preferences.language}
           activeId={pluginsOpen ? desktopMainId : desktopSideOpen ? desktopSideId : undefined}
           bridge={bridge ?? undefined} disabled={settingsOpen || Boolean(removeProject)}
           onOpen={openPluginDesktop} onMenuOpenChange={setPluginMenuOpen}/>}
-        miniChat={{ open: miniState.open, disabled: loading || Boolean(navigationTarget), onOpen: () => void run(async () => {
+        miniChat={{ open: miniState.open, disabled: sshOpen || loading || Boolean(navigationTarget), onOpen: () => void run(async () => {
           if (navigationPending.current || switching.current) return;
           await composer.client.flush(); saveWindowPresentation();
           setMiniState(await bridge!.miniChatOpen());
@@ -2676,7 +2706,7 @@ function App() {
           <GitBranch size={15}/>{t('分支', 'Branch')}
         </button>
     </SessionLabelContext>}
-    {error && (settingsOpen || removeProject || mcpEdit || requests.length > 0) && <div className="modal-error" role="alert"><AlertCircle size={16}/><span>{reviewErrorText(error, zh)}</span><IconButton title="Dismiss" onClick={() => setError('')}><X size={16}/></IconButton></div>}
+    {error && (settingsOpen || removeProject || mcpEdit || !sshOpen && requests.length > 0) && <div className="modal-error" role="alert"><AlertCircle size={16}/><span>{reviewErrorText(error, zh)}</span><IconButton title="Dismiss" onClick={() => setError('')}><X size={16}/></IconButton></div>}
     {!isMini && compactSidebar && <button type="button" className="sidebar-backdrop" aria-label={t('关闭侧栏', 'Close sidebar')} aria-hidden={!compactSidebarOpen} inert={!compactSidebarOpen} onClick={() => setCompactSidebarOpen(false)}/>}
     {!isMini && <aside className="sidebar" inert={settingsOpen || Boolean(removeProject) || !sidebarVisible}>
       <div className="sidebar-identity"><img src="./StepCode.svg" width="26" height="26" alt=""/><span className="sidebar-wordmark"><img className="wordmark-light" src="./wordmark-light.png" alt="Desktop for Step Code"/><img className="wordmark-dark" src="./wordmark-dark.png" alt="Desktop for Step Code"/></span>
@@ -2695,7 +2725,7 @@ function App() {
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
-        selected={scheduledOpen || pluginsOpen || remoteOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
+        selected={scheduledOpen || pluginsOpen || remoteOpen || sshOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
@@ -2709,7 +2739,10 @@ function App() {
           target={navigationTarget ? sessionTitle(navigationTarget.session, t('会话', 'Conversation')) : ''}
           language={data.preferences.language} hidden={settingsOpen || Boolean(removeProject) || !sidebarVisible}
           disabled={!bridge} open={remoteOpen} onClick={() => remoteOpen ? setRemoteOpen(false) : openRemote()}/>
-      </div><div className="connection remote-footer-status"><span><i className={connected ? 'online' : ''}/>{connected ? t('Step Code 已连接', 'Step Code connected') : loading ? t('连接中', 'Connecting') : t('未连接', 'Disconnected')}</span>
+        {bridge?.ssh && <button ref={sshEntry} type="button" className="icon-button remote-entry" data-testid="ssh-workspace-entry"
+          aria-label={t('SSH 工作区', 'SSH workspace')} data-tooltip={t('SSH 工作区', 'SSH workspace')}
+          aria-controls={sshVisited ? 'ssh-workspace' : undefined} aria-pressed={sshOpen} onClick={sshOpen ? closeSsh : openSsh}><Server size={17}/></button>}
+      </div><div className="connection remote-footer-status"><span><i className={connected ? 'online' : ''}/>{sshOpen ? t('本机 · ', 'Local: ') : ''}{connected ? t('Step Code 已连接', 'Step Code connected') : loading ? t('连接中', 'Connecting') : t('未连接', 'Disconnected')}</span>
         <small>{appUpdate?.currentVersion ? `v${appUpdate.currentVersion}` : ''}</small></div></div>
     </aside>}
     {sessionDrag && <div className="session-drag-preview" aria-hidden="true" style={{ left: sessionDrag.x + 12, top: sessionDrag.y + 10 }}>{sessionDrag.title}</div>}
@@ -2785,7 +2818,7 @@ function App() {
         onBack={() => { setRemoteOpen(false); if (remotePluginSession) setPluginsOpen(true); }}/>
     </main>}
     <ConversationDisclosureMemory.Provider value={navigationTarget ? undefined : disclosures}>
-    <main hidden={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen} inert={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen || settingsOpen || Boolean(removeProject)}
+    <main hidden={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen || sshOpen} inert={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen || sshOpen || settingsOpen || Boolean(removeProject)}
       onPointerDownCapture={() => { readingRestore.current = undefined; }}
       onWheelCapture={() => { readingRestore.current = undefined; }}
       onKeyDownCapture={() => { readingRestore.current = undefined; }}>
@@ -2809,7 +2842,7 @@ function App() {
           setError(''); setWorkspaceAttemptIssue(null);
           if (unavailableWorkspace === data.startupWorkspaceIssue) setDismissedStartupIssue(data.startupWorkspaceIssue);
         }}/>}
-      <ConversationSearchLocation active={!navigationTarget && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
+      <ConversationSearchLocation active={!navigationTarget && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
         location={searchLocation} requestId={searchLocateRequest} sessionId={data.state?.sessionId}
         messages={data.messages} root={transcript} language={data.preferences.language}
         onLocate={locateSearchMessage} onRetry={() => setSearchLocateRequest(value => value + 1)}
@@ -3074,12 +3107,12 @@ function App() {
           </div>
         </div></ComposerMenu>{!isMini && interfaceSettings.performanceVisible && <PerformanceBar run={runMetrics} stats={data.stats} connected={connected} language={data.preferences.language} now={clock}/>}
         </div>
-        <PermissionApproval key={data.runtimeId ?? 'empty'} requestId={requests[0]?.id} presentation={permissionApproval} open={Boolean(permissionApproval && approvalOpen && !navigationTarget)}
+        <PermissionApproval key={data.runtimeId ?? 'empty'} requestId={requests[0]?.id} presentation={permissionApproval} open={Boolean(permissionApproval && approvalOpen && !navigationTarget && !sshOpen)}
           language={data.preferences.language} onLater={() => setApprovalOpen(false)} onRespond={respond}/>
         <PlanReview key={`plan-${data.runtimeId ?? 'empty'}`} plan={reviewPlan} feedback={Boolean(planFeedback)} requestId={requests[0]?.id}
-          open={Boolean((reviewPlan || planFeedback) && approvalOpen && !navigationTarget)} zh={data.preferences.language === 'zh'} onLater={() => setApprovalOpen(false)} onRespond={respond}/>
+          open={Boolean((reviewPlan || planFeedback) && approvalOpen && !navigationTarget && !sshOpen)} zh={data.preferences.language === 'zh'} onLater={() => setApprovalOpen(false)} onRespond={respond}/>
         <QuestionReview key={`question-${data.runtimeId ?? 'empty'}`} question={reviewQuestion} requestId={reviewQuestion ? requests[0]?.id : undefined}
-          open={Boolean(reviewQuestion && approvalOpen && !navigationTarget)} zh={data.preferences.language === 'zh'}
+          open={Boolean(reviewQuestion && approvalOpen && !navigationTarget && !sshOpen)} zh={data.preferences.language === 'zh'}
           drafts={questionDrafts.current} onLater={() => setApprovalOpen(false)} onRespond={respondQuestion}/>
       </div>
       {!isMini && <ConversationScrollThumb scrollRef={scroll} language={data.preferences.language}
@@ -3087,13 +3120,19 @@ function App() {
       <div ref={terminalBottomHost} className="terminal-bottom-slot"/>
       </div>
     </main></ConversationDisclosureMemory.Provider>
+    {sshVisited && bridge?.ssh && !isMini && <main hidden={!sshOpen} inert={!sshOpen || settingsOpen || Boolean(removeProject)}>
+      {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('本机会话有待确认的操作', 'A local conversation is awaiting approval')}</span>
+        <button onClick={() => { closeSsh(); setApprovalOpen(true); }}>{t('返回本机会话', 'Return to local conversation')}</button></div>}
+      <SshWorkspace bridge={bridge.ssh} active={sshOpen && !settingsOpen && !removeProject} language={data.preferences.language}
+        interfaceSettings={interfaceSettings} onBack={closeSsh}/>
+    </main>}
     <QuoteAnnotations root={transcript} scope={quoteScope} language={data.preferences.language}
       remove={id => setQuotes(value => value.filter(item => item.id !== id))}
       focusedId={focusedQuoteId}
-      quotes={navigationTarget || settingsOpen || preview || requests.length || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen ? [] : quotes}
+      quotes={navigationTarget || settingsOpen || preview || requests.length || scheduledOpen || usageOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen ? [] : quotes}
       annotate={(id, annotation) => setQuotes(value => value.map(item => item.id === id ? { ...item, annotation } : item))}/>
     <SelectionToolbar root={transcript} scope={quoteScope} language={data.preferences.language}
-      enabled={!scheduledOpen && !usageOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && connected && !loading && !settingsOpen && !preview && !requests.length && !renaming}
+      enabled={!scheduledOpen && !usageOpen && !remoteOpen && !sshOpen && !pluginsOpen && !fulltextOpen && connected && !loading && !settingsOpen && !preview && !requests.length && !renaming}
       btwDisabled={!data.state?.sessionId || Boolean(data.state?.isCompacting) || Boolean(navigationTarget)}
       onBtw={quote => {
         if (navigationPending.current || !connected || !data.runtimeId || !data.state?.sessionId || data.state.isCompacting || firstSend.current) return false;
@@ -3125,7 +3164,7 @@ function App() {
         handleScrollIntent('backward');
         setQuotes(value => [...value, quote]); return true;
       }}/>
-    {details && !usageOpen && !remoteOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
+    {details && !usageOpen && !remoteOpen && !sshOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
     {!isMini && <><ConversationNavigationPanel open={visibleRightPanel === 'turns' && !details} replaced={inspectionOpen || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       overlay={!summarySpace} turns={turns} scrollRef={scroll} language={data.preferences.language} onClose={closeRightPanel}
       onSelect={index => { handleScrollIntent('backward'); scrollToTurn(scroll.current, index); if (window.innerWidth <= 900) closeRightPanel(); }}/>
@@ -3254,7 +3293,7 @@ function App() {
         <PluginWorkspace entry={entry} bridge={bridge} language={data.preferences.language} active={desktopSideOpen && desktopSideId === entry.id}
           onClose={closePluginSide} onConfigure={() => configurePluginDesktop(entry)}/>
       </aside>)}
-    <nav hidden={scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen} ref={rightRail} className="right-tool-rail" style={usageOpen || remoteOpen || pluginsOpen || fulltextOpen ? { display: 'none' } : undefined} aria-label={t('右侧工具', 'Right tools')} inert={usageOpen || remoteOpen || pluginsOpen || fulltextOpen || Boolean(navigationTarget) || Boolean(removeProject)}
+    <nav hidden={scheduledOpen || usageOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen} ref={rightRail} className="right-tool-rail" style={usageOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen ? { display: 'none' } : undefined} aria-label={t('右侧工具', 'Right tools')} inert={usageOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen || Boolean(navigationTarget) || Boolean(removeProject)}
       onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
       <IconButton title={t('摘要', 'Summary')} data-tooltip-side="left" aria-controls="summary-board" aria-pressed={!details && visibleRightPanel === 'summary'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'summary' ? null : 'summary'); }}><Layers3 size={18}/></IconButton>
       <IconButton title={t('上下文', 'Context')} data-tooltip-side="left" aria-controls="context-panel" aria-pressed={!details && visibleRightPanel === 'context'} onClick={() => {
@@ -3506,7 +3545,7 @@ function App() {
         </div>
       </form>
     </div>}
-    {!renaming && requests[0] && approvalOpen && !permissionApproval && !reviewPlan && !planFeedback && !reviewQuestion && <div className="modal-backdrop higher"><section className="small-dialog" role="dialog" aria-modal="true" aria-label={accessRisk?.title ?? requests[0].title ?? 'Approval'}><h2>{accessRisk?.title ?? requests[0].title}</h2>{accessRisk ? <p className="full-access-risk-message"><ShieldAlert size={20}/>{accessRisk.message}</p> : requests[0].message && <p className={requests[0].messageStyle === 'preformatted' || requests[0].message.includes('\n') ? 'request-message' : undefined}>{requests[0].messageStyle === 'preformatted' ? requests[0].message : requests[0].message.split('\n').filter(line => !/^Call: \S+$/.test(line)).join('\n')}</p>}{requests[0].method === 'select' ? requests[0].options?.map((o, index) => <button className="option" key={o} onClick={() => void respond({ value: o })}>{accessRisk?.labels[index] ?? o}</button>) : requests[0].method !== 'confirm' ? <textarea autoFocus placeholder={requests[0].placeholder} value={answer} onChange={e => setAnswer(e.target.value)}/> : null}<div className="button-row">{!accessRisk && <button onClick={() => setApprovalOpen(false)}>{t('稍后处理', 'Review later')}</button>}{!accessRisk && <button onClick={() => void respond({ cancelled: true })}>{t('取消', 'Cancel')}</button>}{requests[0].method !== 'select' && <button className="primary" onClick={() => void respond(requests[0].method === 'confirm' ? { confirmed: true } : { value: answer })}>{t('确认', 'Confirm')}</button>}</div></section></div>}
+    {!sshOpen && !renaming && requests[0] && approvalOpen && !permissionApproval && !reviewPlan && !planFeedback && !reviewQuestion && <div className="modal-backdrop higher"><section className="small-dialog" role="dialog" aria-modal="true" aria-label={accessRisk?.title ?? requests[0].title ?? 'Approval'}><h2>{accessRisk?.title ?? requests[0].title}</h2>{accessRisk ? <p className="full-access-risk-message"><ShieldAlert size={20}/>{accessRisk.message}</p> : requests[0].message && <p className={requests[0].messageStyle === 'preformatted' || requests[0].message.includes('\n') ? 'request-message' : undefined}>{requests[0].messageStyle === 'preformatted' ? requests[0].message : requests[0].message.split('\n').filter(line => !/^Call: \S+$/.test(line)).join('\n')}</p>}{requests[0].method === 'select' ? requests[0].options?.map((o, index) => <button className="option" key={o} onClick={() => void respond({ value: o })}>{accessRisk?.labels[index] ?? o}</button>) : requests[0].method !== 'confirm' ? <textarea autoFocus placeholder={requests[0].placeholder} value={answer} onChange={e => setAnswer(e.target.value)}/> : null}<div className="button-row">{!accessRisk && <button onClick={() => setApprovalOpen(false)}>{t('稍后处理', 'Review later')}</button>}{!accessRisk && <button onClick={() => void respond({ cancelled: true })}>{t('取消', 'Cancel')}</button>}{requests[0].method !== 'select' && <button className="primary" onClick={() => void respond(requests[0].method === 'confirm' ? { confirmed: true } : { value: answer })}>{t('确认', 'Confirm')}</button>}</div></section></div>}
   </div></FileOpeningContext.Provider></SessionReferenceTitles.Provider></CommandCatalog.Provider></CommandContextUsage.Provider>;
 }
 class RenderBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {

@@ -35,7 +35,7 @@ function harness() {
     const currentPresentation = () => ({ position: state.position, disclosures: [] });
     const isMini = false;
     const finishSettingsClose = () => {};
-    const setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {};
+    const setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {}, setSshOpen = () => {};
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = persist => { if (persist) throw new Error('Cannot persist the old view'); };
     const installSnapshot = () => true;

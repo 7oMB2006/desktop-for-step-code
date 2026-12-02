@@ -10,8 +10,12 @@ process.on('message', (message: any) => {
   try {
     if (message.type === 'start' && !pty) {
       const initialize = "if (Get-Module -ListAvailable PSReadLine) { Import-Module PSReadLine; Set-PSReadLineOption -HistorySaveStyle SaveNothing; if ((Get-Command Set-PSReadLineOption).Parameters.ContainsKey('PredictionSource')) { Set-PSReadLineOption -PredictionSource None } }";
-      pty = spawn(message.shell, process.platform === 'win32' ? ['-NoLogo', '-NoProfile', '-NoExit', '-Command', initialize] : ['-l'], {
-        name: 'xterm-256color', cwd: message.cwd, env: process.env,
+      const args = process.platform === 'win32' ? ['-NoLogo', '-NoProfile', '-NoExit', '-Command', initialize]
+        : !message.isolated ? ['-l']
+        : process.platform === 'darwin' ? ['-f', '-i']
+        : message.shell === '/bin/bash' ? ['--noprofile', '--norc', '-i'] : ['-i'];
+      pty = spawn(message.shell, args, {
+        name: 'xterm-256color', cwd: message.cwd, env: message.isolated ? { ...process.env, HISTFILE: '/dev/null' } : process.env,
         cols: message.cols, rows: message.rows, useConpty: true,
       });
       send({ type: 'ready' });

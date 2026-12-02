@@ -83,7 +83,7 @@ const settings = () => ipc('hookRuntimeSettings');
 const panel = () => ipc('hookRuntimePanel', pluginRef, projectRef);
 const panelRows = async id => (await panel()).filter(row => row.handlerId === id);
 const progress = async () => (await ipc('hookProgress', pluginRef, 'progress', projectRef)).rows;
-const native = input => app.evaluate(input => {
+const native = input => app.evaluate((_electron, input) => {
   globalThis.taskHookFixture.picker.push(...(input?.picker ?? []));
   globalThis.taskHookFixture.confirm.push(...(input?.confirm ?? []));
   return globalThis.taskHookFixture;

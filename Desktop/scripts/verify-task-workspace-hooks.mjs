@@ -12,7 +12,7 @@ import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { submitColdSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
-const desktop = fileURLToPath(new URL('../', import.meta.url));
+const desktop = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const exe = process.env.DESKTOP_VERIFY_EXE && resolve(process.env.DESKTOP_VERIFY_EXE);
 const mode = exe ? 'packaged' : 'source';
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? join(desktop, `test-results/task-workspace-hooks-${mode}`));

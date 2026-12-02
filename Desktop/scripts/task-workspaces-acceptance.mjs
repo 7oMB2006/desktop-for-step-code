@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstat, mkdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -18,6 +18,7 @@ const runtime = join(profile, 'step-runtime');
 const taskRoot = join(profile, 'task-worktrees');
 const failWorker = join(profile, 'fail-next-task-worker');
 const workerLaunches = join(profile, 'task-worker-launches.jsonl');
+const startupTrace = join(profile, 'task-startup-trace.jsonl');
 const shared = 'shared.txt';
 const originalShared = 'original dirty worktree\n';
 const concurrentSourceEdit = 'original worktree edited while both tasks run\n';
@@ -79,18 +80,94 @@ await writeFile(workerPreload, `
   const cwd = process.cwd();
   const fail = existsSync(${JSON.stringify(failWorker)})
     && relative(realpathSync.native(${JSON.stringify(taskRoot)}), dirname(realpathSync.native(cwd))) === '';
-  appendFileSync(${JSON.stringify(workerLaunches)}, JSON.stringify({ cwd, fail }) + '\\n');
-  if (fail) process.exit(64);
+  appendFileSync(${JSON.stringify(workerLaunches)}, JSON.stringify({ cwd, fail, pid: process.pid }) + '\\n');
+  if (fail) {
+    process.once('exit', code => appendFileSync(${JSON.stringify(startupTrace)}, JSON.stringify({
+      role: 'worker', event: 'exit', at: Date.now(), pid: process.pid, code,
+    }) + '\\n'));
+    process.exit(64);
+  }
 `);
-const observedWorkerLaunches = async () => {
-  const log = await readFile(workerLaunches, 'utf8').catch(error => {
+const readRecords = async path => {
+  const log = await readFile(path, 'utf8').catch(error => {
     if (error.code === 'ENOENT') return '';
     throw error;
   });
   return log.trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line));
 };
+const observedWorkerLaunches = () => readRecords(workerLaunches);
 const registeredWorktrees = () => git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u)
   .filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+
+function installTaskStartupTrace({ ipcMain }, { startupTrace, jobScript, workerPreload }) {
+  const { appendFileSync } = require('node:fs');
+  const { basename, relative } = require('node:path');
+  const { ChildProcess } = require('node:child_process');
+  const record = data => {
+    try { appendFileSync(startupTrace, JSON.stringify({ at: Date.now(), ...data }) + '\n'); }
+    catch {}
+  };
+  if (process.platform === 'win32') {
+    const subjects = new WeakMap();
+    const supervisors = new Map();
+    const jobs = new Set();
+    // execFile uses its own spawn binding; observe the child lifecycle without consuming its pipes.
+    const emit = ChildProcess.prototype.emit;
+    ChildProcess.prototype.emit = function(event, ...values) {
+      try {
+        if (event === 'spawn') {
+          const args = this.spawnargs ?? [];
+          const file = args.indexOf('-File'), spec = args.indexOf('-Spec'), verify = args.indexOf('-Verify');
+          if (file >= 0 && typeof args[file + 1] === 'string' && relative(jobScript, args[file + 1]) === '') {
+            if (spec >= 0) {
+              const launch = JSON.parse(Buffer.from(args[spec + 1], 'base64').toString('utf8'));
+              if (launch.args?.[0] === '--require' && launch.args[1] === workerPreload) {
+                subjects.set(this, 'supervisor');
+                supervisors.set(this.pid, launch.job);
+                jobs.add(launch.job);
+              }
+            } else if (verify >= 0 && jobs.has(args[verify + 1])) subjects.set(this, 'verify');
+          } else if (args[0] && basename(args[0]).toLowerCase() === 'taskkill.exe'
+            && args[1] === '/PID' && supervisors.has(Number(args[2]))) subjects.set(this, 'terminate');
+        }
+        const role = subjects.get(this);
+        if (role && ['spawn', 'exit', 'close', 'error'].includes(event)) {
+          const [code, signal] = values;
+          record({ role, event, pid: this.pid, code: event === 'error' ? code?.code : code, signal });
+          if (role === 'supervisor' && event === 'exit') supervisors.delete(this.pid);
+        }
+      } catch {}
+      return emit.call(this, event, ...values);
+    };
+  }
+  const handle = ipcMain.handle;
+  ipcMain.handle = function(channel, handler) {
+    if (channel !== 'desktop') return handle.call(this, channel, handler);
+    return handle.call(this, channel, (event, method, ...args) => {
+      if (method !== 'createDraftSession') return handler(event, method, ...args);
+      record({ role: 'draft-ipc', event: 'begin' });
+      return handler(event, method, ...args).then(value => {
+        record({ role: 'draft-ipc', event: 'resolve' });
+        return value;
+      }, error => {
+        record({ role: 'draft-ipc', event: 'reject' });
+        throw error;
+      });
+    });
+  };
+}
+
+async function printStartupTrace(stage) {
+  const directory = join(profile, 'logs');
+  const files = await readdir(directory).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const crashes = await Promise.all(files.filter(file => /^crash-.*\.log$/u.test(file)).sort().slice(-8).map(async file =>
+    (await readFile(join(directory, file), 'utf8')).split(/\r?\n/u)
+      .filter(line => /^(?:kind|phase|exitCode|signal):/u.test(line)).join(', ')));
+  console.error(`Task startup trace (${stage}):`, JSON.stringify({ events: await readRecords(startupTrace), crashes }));
+}
 const entry = join(profile, 'task-electron-fixture.cjs');
 await writeFile(entry, `
   const electron = require('electron');
@@ -101,6 +178,9 @@ await writeFile(entry, `
     else electron.safeStorage.setUsePlainTextEncryption(true);
   }
   (${installRuntimeFixturePreload.toString()})(electron, { preload: ${JSON.stringify(workerPreload)}, admin: false });
+  (${installTaskStartupTrace.toString()})(electron, ${JSON.stringify({
+    startupTrace, jobScript: resolve('runtime/windows-runtime-job.ps1'), workerPreload,
+  })});
   require(${JSON.stringify(resolve('dist/main.cjs'))});
 `);
 
@@ -463,6 +543,7 @@ try {
   acceptanceFailed = true;
   console.error(`Task worktree acceptance failed during ${phase}.`, { fixtureErrors, rendererErrors, modelRequests }, error);
   try {
+    await printStartupTrace('assertion failure');
     console.error('Task worktree fixture diagnostics:', {
       worktrees: registeredWorktrees(), workerLaunches: await observedWorkerLaunches(),
       alerts: page && !page.isClosed() ? await page.getByRole('alert').allTextContents() : [],
@@ -481,6 +562,7 @@ try {
     console.error('The failed Electron fixture could not be closed.', error);
   }
   finally {
+    if (acceptanceFailed) await printStartupTrace('after shutdown').catch(error => console.warn('Task startup trace unavailable.', error));
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }

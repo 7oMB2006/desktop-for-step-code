@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -242,7 +242,14 @@ test('a replaced Git marker cannot redirect an existing task to a different repo
   const unrelated = join(root, 'unrelated project');
   await mkdir(unrelated);
   git(unrelated, 'init', '--initial-branch=main');
-  await writeFile(join(task.path, '.git'), `gitdir: ${join(unrelated, '.git')}\n`);
+  // Git for Windows hides the marker, so opening it with 'w' fails with EPERM.
+  const marker = await open(join(task.path, '.git'), 'r+');
+  try {
+    await marker.truncate(0);
+    await marker.writeFile(`gitdir: ${join(unrelated, '.git')}\n`);
+  } finally {
+    await marker.close();
+  }
   await assert.rejects(service.diffGit(task), /registration changed/);
   await assert.rejects(service.bind('unexpected', task, task.path), /registration changed/);
   assert.deepEqual(await service.find('original'), task);

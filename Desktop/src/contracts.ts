@@ -78,6 +78,8 @@ export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
 export interface Snapshot { providerApplyFailed?: boolean }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
+export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
+export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
 export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
@@ -263,10 +265,12 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   contextMessages(runtimeId: string, sessionId: string): Promise<Message[]>;
   beginSession(workspace?: string, resume?: boolean): Promise<Snapshot>;
   chooseSessionProject(): Promise<Snapshot | null>;
+  setDraftTaskWorkspace(draftId: string, isolated: boolean): Promise<Snapshot>;
   createDraftSession(draftId: string): Promise<Snapshot>;
   sessionStartup(runtimeId: string, sessionId: string): Promise<RuntimeState['desktopStartup']>;
   newIndependentSession(): Promise<Snapshot>;
   openSessionFolder(): Promise<void>;
+  openTaskWorkspaceFolder(sessionId: string): Promise<void>;
   openWorkspaceFolder(path: string): Promise<void>;
   chooseWorkspace(): Promise<Snapshot | null>;
   workspace(path: string): Promise<Snapshot>;

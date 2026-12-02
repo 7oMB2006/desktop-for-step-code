@@ -13,6 +13,8 @@ const MAX_TEXT = 180_000;
 const empty = (state: RepositoryDiff['state']): RepositoryDiff =>
   ({ state, bases: [], files: [], added: 0, removed: 0, truncated: false });
 
+export type RepositoryDiffGit = (cwd: string, args: string[], maxBuffer?: number) => Promise<string>;
+
 async function git(cwd: string, args: string[], maxBuffer = 2 * 1024 * 1024) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^GIT_/i.test(key)) delete env[key];
@@ -21,7 +23,7 @@ async function git(cwd: string, args: string[], maxBuffer = 2 * 1024 * 1024) {
     '-c', 'core.pager=cat', ...args], { cwd, env, encoding: 'utf8', windowsHide: true, timeout: 10000, maxBuffer });
   return stdout;
 }
-const optional = async (cwd: string, args: string[]) => {
+const optional = async (git: RepositoryDiffGit, cwd: string, args: string[]) => {
   try { return (await git(cwd, args)).trim(); } catch { return undefined; }
 };
 const diffFlags = ['--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all'];
@@ -78,28 +80,28 @@ async function untrackedText(root: string, path: string) {
   } finally { await handle.close(); }
 }
 
-export async function repositoryDiff(cwd: string, selected?: string): Promise<RepositoryDiff> {
+export async function repositoryDiff(cwd: string, selected?: string, run: RepositoryDiffGit = git): Promise<RepositoryDiff> {
   let root: string;
   try {
-    if ((await git(cwd, ['rev-parse', '--is-inside-work-tree'])).trim() !== 'true') return empty('not-git');
-    root = await realpath((await git(cwd, ['rev-parse', '--show-toplevel'])).trim());
+    if ((await run(cwd, ['rev-parse', '--is-inside-work-tree'])).trim() !== 'true') return empty('not-git');
+    root = await realpath((await run(cwd, ['rev-parse', '--show-toplevel'])).trim());
   } catch (error) {
     return empty((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'not-git');
   }
-  const head = await optional(root, ['rev-parse', '--verify', 'HEAD']);
+  const head = await optional(run, root, ['rev-parse', '--verify', 'HEAD']);
   if (!head) return { ...empty('unborn'), root };
-  const branch = await optional(root, ['symbolic-ref', '--quiet', '--short', 'HEAD']) ?? head.slice(0, 8);
-  const refs = (await git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/remotes/'])).trim().split('\n')
+  const branch = await optional(run, root, ['symbolic-ref', '--quiet', '--short', 'HEAD']) ?? head.slice(0, 8);
+  const refs = (await run(root, ['for-each-ref', '--format=%(refname)', 'refs/heads/', 'refs/remotes/'])).trim().split('\n')
     .filter(ref => ref && !ref.endsWith('/HEAD')).map(ref => ref.replace(/^refs\/(?:heads|remotes)\//, ''));
   const bases = [...new Set([...refs, 'HEAD'])];
-  const defaultBase = await optional(root, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+  const defaultBase = await optional(run, root, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
   const base = selected ?? [defaultBase, 'origin/main', 'main', 'origin/master', 'master', 'HEAD']
     .find(ref => ref && bases.includes(ref))!;
   if (!bases.includes(base) || base.length > 512 || base.startsWith('-')) throw new Error('Invalid comparison base');
-  const revision = await optional(root, ['merge-base', 'HEAD', base]);
+  const revision = await optional(run, root, ['merge-base', 'HEAD', base]);
   if (!revision || !/^[0-9a-f]{40,64}$/.test(revision)) throw new Error('Comparison branches have no common ancestor');
-  const stats = parseNumstat(await git(root, ['diff', ...diffFlags, '--numstat', '-z', revision, '--']));
-  const names = (await git(root, ['diff', ...diffFlags, '--name-status', '-z', revision, '--'])).split('\0');
+  const stats = parseNumstat(await run(root, ['diff', ...diffFlags, '--numstat', '-z', revision, '--']));
+  const names = (await run(root, ['diff', ...diffFlags, '--name-status', '-z', revision, '--'])).split('\0');
   const files: RepositoryFile[] = [];
   for (let index = 0; index < names.length - 1; index += 2) {
     const status = names[index]; const path = names[index + 1];
@@ -107,7 +109,7 @@ export async function repositoryDiff(cwd: string, selected?: string): Promise<Re
     files.push({ path, status: status === 'T' ? 'M' : status as 'M' | 'A' | 'D', ...stats.get(path)! });
   }
   const known = new Set(files.map(file => file.path));
-  const untracked = (await git(root, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+  const untracked = (await run(root, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
   const truncated = files.length + untracked.filter(path => !known.has(path)).length > MAX_FILES;
   const displayed = files.slice(0, MAX_FILES);
   for (const path of untracked) {
@@ -132,8 +134,8 @@ export async function repositoryDiff(cwd: string, selected?: string): Promise<Re
     removed: displayed.reduce((sum, file) => sum + file.removed, 0), truncated };
 }
 
-export async function repositoryFileDiff(cwd: string, base: string, path: string): Promise<RepositoryFileDiff> {
-  const state = await repositoryDiff(cwd, base);
+export async function repositoryFileDiff(cwd: string, base: string, path: string, run: RepositoryDiffGit = git): Promise<RepositoryFileDiff> {
+  const state = await repositoryDiff(cwd, base, run);
   const file = state.files.find(file => file.path === path);
   if (state.state !== 'ready' || !state.root || !state.revision || !file) throw new Error('Changed file not found; refresh the comparison');
   const result: RepositoryFileDiff = { path, added: file.added, removed: file.removed, rows: [] };
@@ -149,7 +151,7 @@ export async function repositoryFileDiff(cwd: string, base: string, path: string
       // Refuse worktree links before asking Git for content. Missing paths are
       // expected for deletions, whose removed text comes from the Git object.
       if (file.status !== 'D') await regularPath(state.root, path);
-      patch = await git(state.root, ['diff', ...diffFlags, '--unified=3', state.revision, '--', path], MAX_TEXT);
+      patch = await run(state.root, ['diff', ...diffFlags, '--unified=3', state.revision, '--', path], MAX_TEXT);
     }
   } catch (error) {
     return { ...result, reason: (error as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'too-large' : 'unsupported' };

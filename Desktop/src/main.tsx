@@ -123,6 +123,7 @@ import './plugin-surfaces.css';
 import { capabilityCommand, type CapabilityTarget } from './capability-command';
 import { MigrationSettings } from './MigrationSettings';
 import { NewSession } from './NewSession';
+import { TaskWorkspaceDetails } from './TaskWorkspaceDetails';
 import { FirstRun } from './FirstRun';
 import { useAppUpdates } from './AppUpdates';
 import { AboutSettings } from './AboutSettings';
@@ -2323,7 +2324,25 @@ function App() {
     await run(() => setWorkspaceExpanded(workspaceKey(path), true));
     await applySnapshot(() => bridge!.beginSession(path));
   };
-  const newSession = () => { setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); return applySnapshot(() => bridge!.beginSession(data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace, true)); };
+  const newSession = () => {
+    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    const project = data.taskWorkspace?.project;
+    const workspace = project ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(project))
+      : data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace;
+    return applySnapshot(() => bridge!.beginSession(workspace, true));
+  };
+  const openRepositoryChanges = () => {
+    if (navigationPending.current || data.runtimeId !== latestData.current.runtimeId) return;
+    setRepositoryRequest(value => ({ runtimeId: data.runtimeId, sequence: (value?.sequence ?? 0) + 1 }));
+    setDetails('');
+    setRightPanel('review');
+  };
+  const taskWorkspaceSessionId = data.state?.sessionId;
+  const taskWorkspaceDraftId = data.draftId;
+  const taskWorkspaceOption = bridge && !isMini && taskWorkspaceDraftId && data.draftTaskWorkspace !== undefined
+    ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
+      onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
+    : undefined;
   const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
     if (loading) return;
@@ -2808,6 +2827,11 @@ function App() {
         onDetails={() => { setNotice(null); setTab('mcp'); void openSettings(); }}/>
       {!!requests.length && !approvalOpen && !reviewPlan && !planFeedback && !reviewQuestion && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('此会话有待确认的操作', 'This session is awaiting approval')}</span><button onClick={() => setApprovalOpen(true)}>{t('查看', 'Review')}</button></div>}
       {!bridge && <div className="error-banner">{t('请从 Electron 桌面窗口打开此应用。', 'Open this application in the Electron desktop window.')}</div>}
+      {bridge && !isMini && !navigationTarget && taskWorkspaceSessionId && data.taskWorkspace && <TaskWorkspaceDetails
+        key={taskWorkspaceSessionId} workspace={data.taskWorkspace} language={data.preferences.language}
+        disabled={loading || !data.runtimeId}
+        onOpenFolder={() => void run(() => bridge.openTaskWorkspaceFolder(taskWorkspaceSessionId))}
+        onOpenChanges={openRepositoryChanges}/>}
       {navigationTarget && <div className="session-reading-status" role="status">
         {navigationTarget.failed ? t('运行时未连接 · 模型未就绪', 'Runtime disconnected · Model unavailable')
           : t('运行时连接中 · 正在恢复模型', 'Connecting runtime · Restoring model')}
@@ -2886,8 +2910,9 @@ function App() {
               ? <StellarEmblem motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
             renderGreeting={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
               ? text => <StellarLettering text={text} motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
-            workspace={data.independent ? undefined : data.preferences.workspace} workspaces={data.preferences.workspaces}
+            workspace={data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)} workspaces={data.preferences.workspaces}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
+            taskWorkspace={taskWorkspaceOption}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
             onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div className="messages" ref={transcript}>
             <QuestionContext.Provider value={questionContext}>
@@ -3207,7 +3232,7 @@ function App() {
               const next = await bridge!.restart();
               setSelectedSubagent(null); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); installSnapshot(next);
             }}
-            language={data.preferences.language} onOpenChanges={() => { setRepositoryRequest(value => ({ runtimeId: data.runtimeId, sequence: (value?.sequence ?? 0) + 1 })); setDetails(''); setRightPanel('review'); }}/>
+            language={data.preferences.language} onOpenChanges={openRepositoryChanges}/>
         </aside>
       </div>}
       {visibleRightPanel === 'context' && !details && <div className={`summary-region context-region right-inspector-surface${inspectorExpanded ? ' is-expanded' : ''}`}>

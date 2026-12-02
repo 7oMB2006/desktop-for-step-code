@@ -50,6 +50,7 @@ interface RestoreOptions {
 
 class UpdateTransport implements WorkerTransport {
   calls: { type: string; args?: Record<string, unknown> }[] = [];
+  startedIn: string[] = [];
   stopCalls = 0;
   updateStopCalls = 0;
   state: RuntimeState;
@@ -86,7 +87,7 @@ class UpdateTransport implements WorkerTransport {
     }
   }
 
-  start() {}
+  start(_node: string, _entry: string, cwd: string) { this.startedIn.push(cwd); }
   respond() {}
   async stop() { this.stopCalls++; }
   async stopForUpdate() { this.updateStopCalls++; }
@@ -161,6 +162,12 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
         statusKey: 'step-permission', statusText: 'Mode: Ask' });
       return worker;
     },
+    refresh(worker: SessionRuntime) {
+      const session = sessions.get(worker.state!.sessionId!);
+      assert.ok(session);
+      next = { session, restoring: true };
+      return pool.refresh(worker, 'node', 'step', {});
+    },
     restore(lease: RuntimeUpdateLease, options: RestoreOptions = {}) {
       const session = sessions.get(lease.sessionId);
       assert.ok(session);
@@ -177,6 +184,76 @@ async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   assert.equal(pool.isReleasedForUpdate(leases[0]), true);
   return leases[0];
 }
+
+for (const operation of ['provider refresh', 'plugin restore'] as const) {
+  test(`${operation} does not start a replacement after workspace validation rejects`, async t => {
+    const targets: [string, string | undefined, string | undefined][] = [];
+    const error = new Error('The task workspace no longer matches the saved session');
+    let reject = false;
+    const f = await fixture(t, { validateWorkspace: (cwd, sessionFile, sessionId) => {
+      targets.push([cwd, sessionFile, sessionId]);
+      if (reject) return Promise.reject(error);
+    } });
+    const worker = await f.open('task-session');
+    const { cwd, state } = worker;
+    assert.ok(state?.sessionFile);
+    const { sessionFile, sessionId } = state;
+    const originalFile = await readFile(sessionFile, 'utf8');
+    assert.deepEqual(targets, [[cwd, sessionFile, undefined]]);
+
+    reject = true;
+    const replacing = operation === 'provider refresh'
+      ? f.refresh(worker) : f.restore(await release(f.pool, worker));
+    await assert.rejects(replacing, error);
+
+    assert.deepEqual(targets, [[cwd, sessionFile, undefined], [cwd, sessionFile, sessionId]]);
+    assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), [cwd]);
+    assert.equal(worker.status, 'disconnected');
+    assert.equal(worker.cwd, cwd);
+    assert.equal(worker.state?.sessionId, sessionId);
+    assert.equal(worker.state?.sessionFile, sessionFile);
+    assert.equal(await readFile(sessionFile, 'utf8'), originalFile);
+  });
+}
+
+test('ordinary persisted sessions open, refresh and restore on the original workspace', async t => {
+  const targets: [string, string | undefined, string | undefined][] = [];
+  const f = await fixture(t, { validateWorkspace: (cwd, sessionFile, sessionId) => {
+    targets.push([cwd, sessionFile, sessionId]);
+    return undefined;
+  } });
+  const worker = await f.open('ordinary-session');
+  const { cwd, state } = worker;
+  const { sessionFile, sessionId } = state!;
+
+  await f.refresh(worker);
+  await f.restore(await release(f.pool, worker));
+
+  assert.deepEqual(targets, [[cwd, sessionFile, undefined], [cwd, sessionFile, sessionId], [cwd, sessionFile, sessionId]]);
+  assert.deepEqual(f.transports.map(transport => transport.startedIn), [[cwd], [cwd], [cwd]]);
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.cwd, cwd);
+  assert.equal(worker.state?.sessionId, sessionId);
+  assert.equal(worker.state?.sessionFile, sessionFile);
+});
+
+test('stopping during asynchronous workspace validation prevents the initial process from starting', { timeout: 10000 }, async t => {
+  const validating = deferred<void>();
+  const proceed = deferred<void>();
+  const f = await fixture(t, { validateWorkspace: () => {
+    validating.resolve();
+    return proceed.promise;
+  } });
+  const opening = f.open();
+  try {
+    await Promise.race([validating.promise, opening.then(() => assert.fail('Process started before workspace validation'))]);
+    await f.pool.stopAll();
+  } finally { proceed.resolve(); }
+
+  await assert.rejects(opening, /Session runtime stopped during startup/);
+  assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), []);
+  assert.equal(f.pool.workers.size, 0);
+});
 
 test('a removed runtime remains a resource-write blocker until its transport exits', async t => {
   const f = await fixture(t);

@@ -26,6 +26,7 @@ import { taskOutcome } from './task-outcome';
 export { taskOutcome } from './task-outcome';
 import { completionReview, reviewActive } from '../src/completion-review';
 import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runtime-startup';
+import type { TaskWorkspace } from './task-workspaces';
 
 export interface WorkerTransport {
   readonly pid?: number;
@@ -134,6 +135,8 @@ interface RuntimeIdleOptions {
   allowWaitingCron?: boolean;
   verifyState?: boolean;
 }
+type TaskWorkspaceStart = ({ candidate: TaskWorkspace; sessionId?: never } | { sessionId: string; candidate?: never })
+  & { signal?: AbortSignal };
 export class RuntimeIdleError extends Error {}
 class BackgroundCommandStateError extends RuntimeIdleError {}
 function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
@@ -183,6 +186,7 @@ export class SessionRuntimes {
       new RpcProcess(receive, 256 * 1024 * 1024, true),
     private hooks: { launch?: (worker: SessionRuntime) => { env: Record<string, string>; args: string[] }; dispose?: (worker: SessionRuntime) => void;
       canReuseEmpty?: (worker: SessionRuntime) => boolean;
+      validateWorkspace?: (cwd: string, sessionPath: string | undefined, sessionId: string | undefined, candidate?: TaskWorkspace) => Promise<void> | undefined;
       event?: (worker: SessionRuntime, event: RuntimeEvent) => RuntimeEvent;
       messages?: (worker: SessionRuntime, messages: Message[]) => Promise<Message[]>;
       initializeModel?: (worker: SessionRuntime, restoring: boolean) => Promise<void>;
@@ -403,14 +407,16 @@ export class SessionRuntimes {
     try { return await opening; }
     finally { if (this.openingEmpty.get(key) === opening) this.openingEmpty.delete(key); }
   }
-  prepare(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation, recoverModel = false) {
-    return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel);
+  prepare(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
+    recoverModel = false, task?: TaskWorkspaceStart) {
+    return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task);
   }
   private assertStartupOwner(worker: SessionRuntime, transport: WorkerTransport) {
     if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected')
       throw new Error('Session runtime stopped during startup');
   }
-  private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation, activate = true, existing?: SessionRuntime, recoverModel = false) {
+  private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
+    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart) {
     const worker: SessionRuntime = existing ?? {
       id: randomUUID(), cwd, rpc: undefined!, status: 'connecting', busy: false,
       submissions: 0, operations: 0, mutating: false, messages: [], models: [], pendingUI: new Map(), uiTimers: new Map(), fullAccessCancellationRevision: 0, failed: false, interrupted: false, runActive: false, revision: 0, touched: Date.now(), createdAt: Date.now(),
@@ -650,6 +656,12 @@ export class SessionRuntimes {
     };
     progress('launch');
     try {
+      const validation = this.hooks.validateWorkspace?.(cwd, sessionPath, task?.sessionId ?? existing?.state?.sessionId, task?.candidate);
+      if (validation) {
+        await validation;
+        this.assertStartupOwner(worker, transport);
+      }
+      task?.signal?.throwIfAborted();
       const launch = this.hooks.launch?.(worker);
       const request = async (type: string, args?: Record<string, unknown>, timeout?: number) => {
         this.assertStartupOwner(worker, transport);

@@ -93,6 +93,11 @@ async function dispatch(message) {
       if (warnings.length) throw new Error('Cron storage is unavailable');
       return { trusted: true, jobs };
     }
+    case 'project_is_trusted': {
+      if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim())
+        throw new Error('Desktop project trust requires an isolated profile and folder');
+      return new upstream.ProjectTrustStore(agentDir).get(message.cwd) === true;
+    }
     case 'trust_project': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim())
         throw new Error('Desktop project trust requires an isolated profile and folder');

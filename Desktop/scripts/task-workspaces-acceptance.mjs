@@ -74,11 +74,23 @@ await writeFile(join(profile, 'preferences.json'), JSON.stringify({
 }));
 const workerPreload = join(profile, 'task-worker-fixture.cjs');
 await writeFile(workerPreload, `
-  const { appendFileSync, existsSync } = require('node:fs');
-  const { dirname } = require('node:path');
-  appendFileSync(${JSON.stringify(workerLaunches)}, JSON.stringify(process.cwd()) + '\\n');
-  if (dirname(process.cwd()) === ${JSON.stringify(taskRoot)} && existsSync(${JSON.stringify(failWorker)})) process.exit(64);
+  const { appendFileSync, existsSync, realpathSync } = require('node:fs');
+  const { dirname, relative } = require('node:path');
+  const cwd = process.cwd();
+  const fail = existsSync(${JSON.stringify(failWorker)})
+    && relative(realpathSync.native(${JSON.stringify(taskRoot)}), dirname(realpathSync.native(cwd))) === '';
+  appendFileSync(${JSON.stringify(workerLaunches)}, JSON.stringify({ cwd, fail }) + '\\n');
+  if (fail) process.exit(64);
 `);
+const observedWorkerLaunches = async () => {
+  const log = await readFile(workerLaunches, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  });
+  return log.trimEnd().split('\n').filter(Boolean).map(line => JSON.parse(line));
+};
+const registeredWorktrees = () => git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u)
+  .filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
 const entry = join(profile, 'task-electron-fixture.cjs');
 await writeFile(entry, `
   const electron = require('electron');
@@ -154,6 +166,7 @@ const checkbox = page => page.getByRole('checkbox', { name: '独立工作区', e
 const sessionRow = (page, id) => page.locator(`.session-row[data-reorder-id=${JSON.stringify(id)}]`);
 let app;
 let appProcess;
+let page;
 let credentialBackend;
 let acceptanceFailed = false;
 let phase = 'starting local provider';
@@ -190,7 +203,7 @@ try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     return page;
   };
-  let page = await launch();
+  page = await launch();
   const pickProject = async name => {
     await page.locator('.new-session-project-trigger').click();
     const picker = page.getByRole('dialog', { name: '选择项目', exact: true });
@@ -255,9 +268,13 @@ try {
     if (!index) {
       phase = 'failing just after the first worktree is created';
       await writeFile(failWorker, '');
+      const requestsBeforeFailure = modelRequests;
       await send();
       const retainedNotice = page.getByRole('alert').filter({ hasText: '工作区已保留，可在当前草稿重试' });
-      await retainedNotice.waitFor();
+      await wait(async () => {
+        assert.equal(modelRequests, requestsBeforeFailure, 'the fault-injected startup must not reach the model');
+        return retainedNotice.isVisible();
+      }, 'the retained-worktree retry notice');
       const failed = await page.evaluate(() => window.desktop.snapshot());
       assert.equal(failed.draftId, chosen.draftId);
       assert.equal(failed.runtimeId, undefined);
@@ -265,14 +282,16 @@ try {
       assert.deepEqual(failed.sessions, []);
       assert.equal(lane.opening, undefined, 'the failed runtime did not call the model');
       assert.equal(await composer.evaluate(element => element.value), lane.prompt);
-      const trees = git(project, 'worktree', 'list', '--porcelain').split(/\r?\n/u)
-        .filter(line => line.startsWith('worktree ')).map(line => line.slice('worktree '.length));
+      const trees = registeredWorktrees();
       assert.equal(trees.length, 2, 'the failure retains the original and exactly one new worktree');
       const canonicalTrees = await Promise.all(trees.map(path => realpath(path)));
       retainedWorktree = canonicalTrees.find(path => path !== project);
       assert.ok(retainedWorktree, 'the retained worktree is distinct from the original');
       const retained = relative(taskRoot, retainedWorktree);
       assert.ok(retained && retained !== '..' && !isAbsolute(retained) && !retained.includes(sep));
+      const injected = (await observedWorkerLaunches()).filter(launch => launch.fail);
+      assert.equal(injected.length, 1, 'the actual task worker must have hit the injected startup failure once');
+      assert.equal(relative(retainedWorktree, await realpath(injected[0].cwd)), '', 'injected worker owns the retained worktree');
       assert.ok((await retainedNotice.textContent()).includes(retainedWorktree), 'the error shows the retained task directory');
       await assertCommittedFiles(retainedWorktree);
       assert.deepEqual(await sourceState(), before);
@@ -351,7 +370,7 @@ try {
     const path = alpha.workspace.path;
     const saved = join(profile, 'alpha-worktree-before-replacement');
     const launchesBefore = await readFile(workerLaunches, 'utf8');
-    const launchedDirectories = launchesBefore.trimEnd().split('\n').map(line => JSON.parse(line));
+    const launchedDirectories = (await observedWorkerLaunches()).map(launch => launch.cwd);
     assert.ok(lanes.every(lane => launchedDirectories.includes(lane.workspace.path)), 'recording observes the actual task workers');
     const requestsBefore = modelRequests;
     await rename(path, saved);
@@ -433,7 +452,7 @@ try {
     electron: true, platform: process.platform, arch: process.arch, model: 'loopback fixture', credentialBackend,
     runtimeCommit: runtimeManifest.commit, concurrentlyRunning: true, sourcePreserved: true,
     committedBaselineVerified: true, simultaneousSourceEditPreserved: true,
-    failedStartupRetryReusedWorktree: true, retainedWorktreeErrorShowsPath: true,
+    failedStartupInjected: true, failedStartupRetryReusedWorktree: true, retainedWorktreeErrorShowsPath: true,
     untrustedRejected: true, revokedTrustRejected: true, restoredTaskWorktrees: true, actualFolderReveal: true, taskDiffsVerified: true,
     replacedWorktreeRejected, directoryTextVisibleBesideReview: true, screenshotCaptured,
     tasks: lanes.map(lane => ({ label: lane.label, id: lane.sessionId, ...lane.workspace })),
@@ -442,7 +461,17 @@ try {
   if (replacedWorktreeRejected) console.log('Cold sidebar reopen rejected the replaced worktree before spawning a worker or calling the model.');
 } catch (error) {
   acceptanceFailed = true;
-  console.error(`Task worktree acceptance failed during ${phase}.`, { fixtureErrors, rendererErrors }, error);
+  console.error(`Task worktree acceptance failed during ${phase}.`, { fixtureErrors, rendererErrors, modelRequests }, error);
+  try {
+    console.error('Task worktree fixture diagnostics:', {
+      worktrees: registeredWorktrees(), workerLaunches: await observedWorkerLaunches(),
+      alerts: page && !page.isClosed() ? await page.getByRole('alert').allTextContents() : [],
+    });
+    if (page && !page.isClosed()) {
+      await mkdir('test-results', { recursive: true });
+      await page.screenshot({ path: 'test-results/task-workspaces-failure.png', animations: 'disabled', timeout: 5000 });
+    }
+  } catch (diagnosticsError) { console.warn('Task worktree fixture diagnostics incomplete.', diagnosticsError); }
   throw error;
 } finally {
   try {

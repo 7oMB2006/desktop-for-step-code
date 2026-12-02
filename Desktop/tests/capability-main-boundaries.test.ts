@@ -110,11 +110,24 @@ const ipcCall = find(node => ts.isCallExpression(node) && node.expression.getTex
   && node.arguments[0]?.getText(file) === "'desktop'") as ts.CallExpression;
 const ipcSource = ipcCall.arguments[1].getText(file);
 const miniMethods = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'miniMethods') as ts.VariableDeclaration;
+const hookMethods = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'hookMethods') as ts.VariableDeclaration;
+
+const hookArguments: Record<string, unknown[]> = {
+  hookSettings: [],
+  hookSaveUser: [{ projectRef: 'project-ref', rule: { id: 'notify' } }],
+  hookPreviewProject: ['project-ref'],
+  hookImportProject: ['project-ref', 'revision'],
+  hookSetEnabled: [{ key: 'rule-key', revision: 'revision', enabled: true }],
+  hookPluginSettings: ['package-ref'],
+  hookSetPluginEnabled: [{ ref: 'package-ref', projectRef: 'project-ref', ruleId: 'progress', revision: 'revision', enabled: false }],
+  hookProgress: ['package-ref', 'progress', 'project-ref'],
+};
 
 function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' | 'mini',
   mark?: (phase: string) => void) => unknown = method => method) {
   const webContents = { id: 1, mainFrame: {} }, miniContents = { id: 2, mainFrame: {} };
-  const state = { applications: 0, submissions: 0, resumes: 0, generation: 1, reloadOnApply: false, miniBusy: false };
+  const state = { applications: 0, submissions: 0, resumes: 0, generation: 1, reloadOnApply: false,
+    reloadBeforeDispatch: false, miniBusy: false };
   const create = new Function('window', 'miniContents', 'state', 'applyProviderSettings', 'handle', 'capabilityFailureDetails', javascript(`
     let settingsMutation = false;
     const providerApplication = undefined, providerSettingsPending = true, undoBusy = false, transition = false;
@@ -125,12 +138,16 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
     const miniChat = { owns: event => event.sender === miniContents && event.senderFrame === miniContents.mainFrame };
     const pluginWindows = undefined;
     const miniMethods = ${miniMethods.initializer!.getText(file)};
+    const hookMethods = ${hookMethods.initializer!.getText(file)};
     const rendererGenerations = { get: () => state.generation };
     const miniNavigation = { get busy() { return state.miniBusy; } };
     const runtimes = { workers: new Map() }, selectedRuntime = () => undefined, text = value => value;
     const composers = { submit: async (_receipt, _owner, execute) => { state.submissions++; return execute(); } };
     const canApplyProviders = () => true;
-    const diagnoseCapabilityMutation = async (_method, _input, action) => action(() => {});
+    const diagnoseCapabilityMutation = async (_method, _input, action) => {
+      if (state.reloadBeforeDispatch) state.generation++;
+      return action(() => {});
+    };
     const crashLog = { record: async () => {} };
     return ${ipcSource};
   `));
@@ -161,6 +178,30 @@ test('actual main passive capability reads never trigger pending provider applic
   assert.equal(f.state.applications, 0);
   await f.read('beginSession');
   assert.equal(f.state.applications, 1);
+});
+
+test('Hook preload forwards only to trusted main IPC and rejects a reloaded renderer before dispatch', async () => {
+  const preload = ts.createSourceFile('preload.ts', readFileSync(new URL('../electron/preload.ts', import.meta.url), 'utf8'),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const bridge = preload.statements.flatMap(node => ts.isVariableStatement(node) ? [...node.declarationList.declarations] : [])
+    .find(node => node.name.getText(preload) === 'bridge');
+  assert.ok(bridge?.initializer && ts.isObjectLiteralExpression(bridge.initializer));
+  const properties = bridge.initializer.properties.filter(node => node.name && Object.hasOwn(hookArguments, node.name.getText(preload)));
+  assert.equal(properties.length, Object.keys(hookArguments).length);
+  const create = new Function('invoke', javascript(`return { ${properties.map(node => node.getText(preload)).join(',\n')} };`));
+  const calls: unknown[] = [];
+  const f = ipcFixture((method, args, surface) => { calls.push([method, args, surface]); return method; });
+  const api = create(f.read);
+  for (const [method, args] of Object.entries(hookArguments)) {
+    assert.equal(await api[method](...args), method);
+    await assert.rejects(f.miniRead(method, ...args), /Return to the main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+  }
+  f.state.reloadBeforeDispatch = true;
+  await assert.rejects(api.hookSetEnabled(...hookArguments.hookSetEnabled), /hooks:unavailable/);
+  assert.deepEqual(calls, Object.entries(hookArguments).map(([method, args]) => [method, args, 'main']));
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
 });
 
 test('skill read IPC stays passive and inaccessible to MiniChat and untrusted frames', async () => {
@@ -558,6 +599,8 @@ test('actual plugin-window IPC is scoped, revalidates stale refs and never dispa
     'themeScene', 'themePoster', 'themeImage', 'customBackgroundState', 'customBackgroundImage',
     'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove'])
     await assert.rejects(read(method), /capability:invalid-input/);
+  for (const [method, args] of Object.entries(hookArguments))
+    await assert.rejects(read(method, ...args), /capability:invalid-input/);
   await assert.rejects(read('pluginDocument', { ref: 'foreign', path: 'start.md' }), /capability:invalid-input/);
   await assert.rejects(invoke({ sender, senderFrame: {} }, 'pluginWindowState'), /Untrusted sender/);
   await read('pluginWindowConfigure');
@@ -658,7 +701,7 @@ for (const exitConfirmed of [true, false]) {
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
-      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0, externalFlushes: 0 };
+      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0, externalFlushes: 0, hooksDisposals: 0 };
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop, network = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
@@ -667,6 +710,7 @@ for (const exitConfirmed of [true, false]) {
       const btwUsageLedger = stop;
       const externalConnectors = { async shutdown() { state.externalShutdowns++; } };
       const externalTasks = { async flush() { state.externalFlushes++; } };
+      const hooks = { async dispose() { state.hooksDisposals++; } };
       const quitReasons = () => ({}), needsQuitReview = () => false, showMainWindow = () => {};
       const preferences = { language: 'zh' }, quitReview = { reset() {} };
       const crashLog = { async record(kind, error, details) { state.diagnostics.push({ kind, stage: details.stage }); } };
@@ -688,6 +732,7 @@ for (const exitConfirmed of [true, false]) {
     if (!exitConfirmed) assert.match(f.state.messages[0], /退出未完成/);
     assert.equal(f.state.externalShutdowns, 1);
     assert.equal(f.state.externalFlushes, exitConfirmed ? 1 : 0);
+    assert.equal(f.state.hooksDisposals, exitConfirmed ? 1 : 0);
     assert.equal(f.quitting(), exitConfirmed);
     assert.equal(f.pending(), exitConfirmed);
     assert.equal(service.available, false);
@@ -718,6 +763,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
         if (failExternalShutdown) throw new Error('External shutdown failed');
       } };
       const externalTasks = { async flush() { events.push('external-flushed'); } };
+      const hooks = { async dispose() { await Promise.resolve(); events.push('hooks-disposed'); } };
       const quitReasons = () => ({}), needsQuitReview = () => false, showMainWindow = () => {};
       const preferences = { language: 'zh' }, quitReview = { reset() {} };
       const startupWindow = { fail(code) { events.push('startup-failed:' + code); } };
@@ -738,7 +784,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     assert.deepEqual(events, failExternalShutdown
       ? ['write-finished', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
         'quit-failure:external-connectors', 'error']
-      : ['write-finished', 'external-stopped', 'service-stopped', 'network-stopped', 'external-flushed', 'btw-usage-flushed', 'quit']);
+      : ['write-finished', 'external-stopped', 'service-stopped', 'network-stopped', 'external-flushed', 'btw-usage-flushed', 'hooks-disposed', 'quit']);
     assert.equal(f.pending(), !failExternalShutdown);
     assert.equal(f.quitting(), !failExternalShutdown);
     assert.equal(f.restarting(), !failExternalShutdown, 'Failed shutdown never schedules a startup relaunch');

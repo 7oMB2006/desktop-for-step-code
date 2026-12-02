@@ -156,18 +156,15 @@ async function submissionFixture(cwd: string) {
       return {};
     } },
   } as unknown as SessionRuntime;
-  const runtimes = {
-    activeId: worker.id, workers: new Map([[worker.id, worker]]), require: () => worker,
-    publish() {}, publishLaunch() {}, preparePrompt: async () => {},
-    isBusy: SessionRuntimes.prototype.isBusy,
-    assertIdle: SessionRuntimes.prototype.assertIdle,
-    readStartup: SessionRuntimes.prototype.readStartup,
-    assertExecutionReady: SessionRuntimes.prototype.assertExecutionReady,
-    submitPrompt: SessionRuntimes.prototype.submitPrompt,
-  };
-  Object.setPrototypeOf(runtimes, SessionRuntimes.prototype);
-  const controls = new LaunchControls(runtimes as unknown as SessionRuntimes);
+  const runtimes = new SessionRuntimes(() => {});
+  runtimes.workers.set(worker.id, worker);
+  runtimes.activeId = worker.id;
+  runtimes.publish = () => {};
+  runtimes.publishLaunch = () => {};
+  runtimes.preparePrompt = async () => {};
+  const controls = new LaunchControls(runtimes);
   const pendingMessages = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)));
+  const externallyOwned = (value: SessionRuntime) => externalWorkers.has(value);
   const handle = runInNewContext(javascript + '\nhandle', {
     Error,
     readingSelections: new Map(),
@@ -178,7 +175,7 @@ async function submissionFixture(cwd: string) {
     isProjectTrustInput: () => false, preferences: { language: 'zh' }, pendingMessages, emptyLaunch, reviewPayload, reserveReview,
     sessionTitles: { accepted() {} },
     launchControls: controls,
-    externalTasks: { retains: (value: SessionRuntime) => externalWorkers.has(value) },
+    hookWorkspace: new WeakMap(), externallyOwned, externalTasks: { retains: externallyOwned },
     externalSessionCommandAllowed,
   });
   return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, externalWorkers, hold: (read: typeof hold) => { hold = read; },

@@ -29,6 +29,11 @@ const desktopKeys = /^(?:PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|TMP|TEMP|TMPDIR|
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => desktopKeys.test(key)));
 Object.assign(env, { HOME: profile, USERPROFILE: profile, XDG_CACHE_HOME: join(profile, 'cache'),
   DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' });
+if (process.platform === 'win32') {
+  // Keep PowerShell's module cache out of the Git worktree and the real profile.
+  Object.assign(env, { APPDATA: join(profile, 'AppData', 'Roaming'), LOCALAPPDATA: join(profile, 'AppData', 'Local') });
+  await Promise.all([env.APPDATA, env.LOCALAPPDATA].map(path => mkdir(path, { recursive: true })));
+}
 if (privateKeyring) Object.assign(env, { DBUS_SESSION_BUS_ADDRESS: privateKeyring, XDG_CURRENT_DESKTOP: 'GNOME' });
 const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
   GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0' };
@@ -82,9 +87,11 @@ await writeFile(workerPreload, `
     && relative(realpathSync.native(${JSON.stringify(taskRoot)}), dirname(realpathSync.native(cwd))) === '';
   appendFileSync(${JSON.stringify(workerLaunches)}, JSON.stringify({ cwd, fail, pid: process.pid }) + '\\n');
   if (fail) {
-    process.once('exit', code => appendFileSync(${JSON.stringify(startupTrace)}, JSON.stringify({
-      role: 'worker', event: 'exit', at: Date.now(), pid: process.pid, code,
-    }) + '\\n'));
+    process.once('exit', code => {
+      try { appendFileSync(${JSON.stringify(startupTrace)}, JSON.stringify({
+        role: 'worker', event: 'exit', at: Date.now(), pid: process.pid, code,
+      }) + '\\n'); } catch {}
+    });
     process.exit(64);
   }
 `);
@@ -115,15 +122,15 @@ function installTaskStartupTrace({ ipcMain }, { startupTrace, jobScript, workerP
     const emit = ChildProcess.prototype.emit;
     ChildProcess.prototype.emit = function(event, ...values) {
       try {
-        if (event === 'spawn') {
+        if (event === 'spawn' || event === 'error' && !subjects.has(this)) {
           const args = this.spawnargs ?? [];
           const file = args.indexOf('-File'), spec = args.indexOf('-Spec'), verify = args.indexOf('-Verify');
           if (file >= 0 && typeof args[file + 1] === 'string' && relative(jobScript, args[file + 1]) === '') {
             if (spec >= 0) {
               const launch = JSON.parse(Buffer.from(args[spec + 1], 'base64').toString('utf8'));
-              if (launch.args?.[0] === '--require' && launch.args[1] === workerPreload) {
+              if (Array.isArray(launch.args) && launch.args[0] === '--require' && launch.args[1] === workerPreload) {
                 subjects.set(this, 'supervisor');
-                supervisors.set(this.pid, launch.job);
+                if (this.pid) supervisors.set(this.pid, launch.job);
                 jobs.add(launch.job);
               }
             } else if (verify >= 0 && jobs.has(args[verify + 1])) subjects.set(this, 'verify');
@@ -243,6 +250,9 @@ const wait = async (condition, label) => {
 };
 const state = (page, predicate, label) => waitForSessionFixtureSnapshot(page, predicate, label);
 const checkbox = page => page.getByRole('checkbox', { name: '独立工作区', exact: true });
+// A host snapshot can reflect the selection before its IPC response is painted.
+const worktreeChoice = (page, checked) => checkbox(page)
+  .and(page.locator(`input:enabled${checked ? ':checked' : ':not(:checked)'}`)).waitFor({ timeout: 30000 });
 const sessionRow = (page, id) => page.locator(`.session-row[data-reorder-id=${JSON.stringify(id)}]`);
 let app;
 let appProcess;
@@ -294,9 +304,10 @@ try {
   phase = 'rejecting a registered untrusted project';
   await pickProject('Untrusted fixture project');
   await state(page, value => value.draftId && value.preferences.workspace === untrusted, 'untrusted project draft');
+  await worktreeChoice(page, false);
   await checkbox(page).click();
   await trustRequired().waitFor();
-  assert.equal(await checkbox(page).isChecked(), false);
+  await worktreeChoice(page, false);
   const rejected = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(rejected.runtimeId, undefined);
   assert.equal(rejected.taskWorkspace, undefined);
@@ -307,8 +318,10 @@ try {
 
   phase = 'rejecting trust revoked after draft selection';
   await state(page, value => value.draftId && value.preferences.workspace === project, 'trusted project draft');
+  await worktreeChoice(page, false);
   await checkbox(page).click();
   const readyToRevoke = await state(page, value => value.draftTaskWorkspace === true, 'isolated worktree choice before revocation');
+  await worktreeChoice(page, true);
   await writeFile(trustFile, '{}');
   const composer = page.getByRole('textbox', { name: '消息', exact: true });
   await composer.fill('TASK-WORKTREE-REVOKED');
@@ -325,6 +338,7 @@ try {
   await writeFile(trustFile, JSON.stringify({ [project]: true }));
   await checkbox(page).click();
   await state(page, value => value.draftTaskWorkspace === false, 'resetting worktree choice for a normal launch');
+  await worktreeChoice(page, false);
   await composer.fill('');
 
   phase = 'opening two isolated tasks from the project composer';
@@ -334,11 +348,11 @@ try {
     const draft = await state(page, value => value.draftId && value.preferences.workspace === project, 'normal project draft');
     assert.equal(draft.permissionPreset, 'approve-for-me');
     assert.equal(draft.draftTaskWorkspace, false, 'each new task defaults to its shared project');
-    assert.equal(await checkbox(page).isChecked(), false);
+    await worktreeChoice(page, false);
     const treesBeforeChoice = git(project, 'worktree', 'list', '--porcelain');
     await checkbox(page).click();
-    const chosen = await state(page, value => value.draftTaskWorkspace === true, 'selected isolated worktree');
-    assert.equal(await checkbox(page).isChecked(), true);
+    const chosen = await state(page, value => value.draftId === draft.draftId && value.draftTaskWorkspace === true, 'selected isolated worktree');
+    await worktreeChoice(page, true);
     assert.match(await checkbox(page).evaluate(input =>
       document.getElementById(input.getAttribute('aria-describedby'))?.textContent ?? ''), /未提交的改动不会带入/u);
     assert.equal(chosen.runtimeId, undefined, 'the worktree choice alone launches no runtime');

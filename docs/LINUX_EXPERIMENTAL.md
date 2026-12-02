@@ -7,9 +7,10 @@ v018 runtime as Windows and macOS, pinned to upstream
 
 ## Requirements and launch
 
-The development build uses Debian 13 x86_64 and glibc 2.41. A graphical session,
-Bash, a working Chromium sandbox and an unlocked Secret Service or KWallet
-keyring are required. Distro and glibc compatibility require separate checks.
+The development build uses Debian 13 x86_64 and glibc 2.41. A graphical session
+and a working Chromium sandbox are required. The integrated terminal normally
+uses Bash without loading personal startup files or writing shell history.
+Distro and glibc compatibility require separate checks.
 
 ```sh
 sha256sum DFSC-1.0.5-experimental-linux-x86_64.tar.gz
@@ -23,23 +24,25 @@ and node-pty 1.1.0 built for bundled Node. Linux private background-directory
 identity also checks creation time to reject a replaced directory even when its
 inode is immediately reused. No system Node installation is needed
 to launch. This is an unsigned, portable experimental archive.
-Linux automatic update operations are explicitly unavailable so Windows assets
-cannot be offered as Linux updates. External application discovery, desktop
-integration, distribution packaging and real account login remain outside acceptance.
+Closing the main Linux window goes through the app's quit flow. Linux offers
+the system default for opening files and manual release discovery for updates.
+Installer downloads and in-app installs remain unavailable on Linux.
+
+An empty Linux profile can open before a keyring has been configured. Use
+**Check secure storage** in the sign-in UI to check Secret Service or KWallet.
+The app checks again before starting sign-in and requires a secure backend to
+store credentials. Existing credentials require access to the keyring at startup.
 
 ## Rebuild
 
 Use Node 24.22.3 x64 and the repository-pinned pnpm 9.15.9. Have a C/C++ compiler,
 make, Python 3 and native library prerequisites for upstream dependencies.
-Build entirely in a fresh writable checkout. Preserve lockfiles and TLS checks.
+Build in a fresh writable checkout of the integrated Linux branch. Preserve
+lockfiles and TLS checks.
 The cloud build used its existing HTTPS proxy with `NODE_USE_ENV_PROXY=1` and
 `ELECTRON_GET_USE_PROXY=1`; these are environment-specific and not app settings.
 
 ```sh
-git clone https://github.com/7oMB2006/desktop-for-step-code.git dfsc-linux
-cd dfsc-linux
-git switch -c experimental/linux-x64 c1844945d14c3d6c413bdaf6a0d903fbfa70b0dd
-git am /path/to/linux-x64-main.mbox
 node scripts/ci-step-code.mjs
 (cd Step-Code && corepack pnpm install --frozen-lockfile && corepack pnpm build:offline)
 cd Desktop
@@ -80,4 +83,8 @@ Linux renderer `NoNewPrivs=1`/`Seccomp=2`.
 password store, confirms startup refuses credential access, leaves the
 synthetic migration source untouched, and writes no encrypted credential file.
 Unit tests additionally cover an encryption-available `basic_text` backend,
-unknown/absent backends, all allowed keyrings and Windows/macOS policy.
+unknown/absent backends, allowed keyrings, the empty-profile exception, and
+Windows/macOS policy. Targeted Linux process tests exercise PTY session cleanup
+separately from the packaged GUI checks. The historical Linux workflow from #106
+used an older runtime and package entry point. This branch keeps current main's
+workflow and the executable Linux checks can be run locally.

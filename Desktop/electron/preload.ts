@@ -213,6 +213,7 @@ const bridge: DesktopBridge = {
   cloneSession: id => invoke('cloneSession', id),
   retryMessage: (entryId, message, runtimeId) => invoke('retryMessage', entryId, message, runtimeId),
   deleteSession: id => invoke('deleteSession', id), restart: () => invoke('restart'), settings: () => invoke('settings'),
+  credentialStorage: () => invoke('credentialStorage'),
   compactionSettings: () => invoke('compactionSettings'),
   subagentRoleSettings: () => invoke('subagentRoleSettings'),
   subagentDefinitions: () => invoke('subagentDefinitions'),

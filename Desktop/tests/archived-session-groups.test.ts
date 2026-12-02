@@ -26,3 +26,20 @@ for (const platform of ['darwin', 'linux', 'win32']) {
     }
   });
 }
+
+test('Linux archive root project has a filter choice separate from all projects', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { desktop: { platform: 'linux' } } });
+  try {
+    const html = renderToStaticMarkup(React.createElement(ArchivedSessions, {
+      sessions: [{ id: 'root', path: '', cwd: '/', name: 'Archive', firstMessage: '', modified: '2026-10-17T00:00:00Z', messageCount: 1 }],
+      preferences: { language: 'en', theme: 'light', workspaces: ['/'], workspaceNames: { '/': 'Root project' } },
+      runtimes: [], onOpen: () => {}, onRestore: async () => {}, onDelete: async () => {},
+    }));
+    assert.match(html, /<option value="" selected="">All projects<\/option>/);
+    assert.match(html, /<option value="\/">Root project<\/option>/);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'window', previous);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+});

@@ -3,7 +3,161 @@ import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { descendantListenersOwned, previewListenerPids } from './preview-listener';
+import { readFile, readdir } from 'node:fs/promises';
+import { normalizedWorkspaceKey } from '../src/workspace-key';
+
+export function runtimeNodePath(root: string, platform: NodeJS.Platform = process.platform): string {
+  return join(root, 'node', platform === 'win32' ? 'node.exe' : 'node');
+}
+
+export function runtimePathKey(path: string, platform: NodeJS.Platform = process.platform): string {
+  return normalizedWorkspaceKey(path, platform);
+}
+
+type LinuxProcess = { pid: number; parent: number; session: number; started: string; state: string };
+export type LinuxProcessSession = { leader: number; started: string };
+async function linuxProcess(pid: number): Promise<LinuxProcess | undefined> {
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+    // comm is parenthesized and may itself contain spaces or parentheses.
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    return { pid, parent: Number(fields[1]), session: Number(fields[3]), state: fields[0], started: fields[19] };
+  } catch (error: any) { if (error.code === 'ENOENT' || error.code === 'ESRCH') return undefined; throw error; }
+}
+
+/** Stop only this owned Linux process and its descendants, including PTY jobs
+ * in separate process groups. PID start times prevent signalling reused PIDs. */
+export async function terminateLinuxProcessTree(pid: number, timeout = 1500, expectedStart?: string): Promise<boolean> {
+  return terminateLinuxProcesses(await linuxProcessTree(pid, expectedStart), timeout);
+}
+
+async function linuxProcessTree(pid: number, expectedStart?: string, expectedParent?: number): Promise<LinuxProcess[]> {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) throw new Error('Invalid child process');
+  const root = await linuxProcess(pid);
+  if (!root || (expectedStart !== undefined && root.started !== expectedStart)
+    || (expectedParent !== undefined && root.parent !== expectedParent)) return [];
+  const snapshot = await linuxProcesses();
+  if ((await linuxProcess(pid))?.started !== root.started) return [];
+  const byParent = new Map<number, LinuxProcess[]>();
+  for (const entry of snapshot) {
+    const children = byParent.get(entry.parent);
+    if (children) children.push(entry);
+    else byParent.set(entry.parent, [entry]);
+  }
+  const processes: LinuxProcess[] = [];
+  const visited = new Set<number>();
+  const collect = (entry: LinuxProcess) => {
+    if (visited.has(entry.pid)) return;
+    visited.add(entry.pid);
+    for (const child of byParent.get(entry.pid) ?? []) collect(child);
+    processes.push(entry); // Signal descendants before the parent can exit/reparent them.
+  };
+  collect(root);
+  return processes;
+}
+
+type LinuxChildCleanup = { targets: LinuxProcess[]; pending?: Promise<boolean> };
+const linuxChildCleanups = new WeakMap<ChildProcess, LinuxChildCleanup>();
+
+export function hasPendingLinuxChildCleanup(child: ChildProcess): boolean {
+  return linuxChildCleanups.has(child);
+}
+
+/** Preserve the owned snapshot across a failed stop, even if the root exited. */
+export function terminateLinuxChildTree(child: ChildProcess): Promise<boolean> {
+  let cleanup = linuxChildCleanups.get(child);
+  if (!cleanup) {
+    cleanup = { targets: [] };
+    linuxChildCleanups.set(child, cleanup);
+  }
+  const state = cleanup;
+  return state.pending ??= (async () => {
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      const root = state.targets.find(entry => entry.pid === child.pid);
+      const current = await linuxProcessTree(child.pid, root?.started, process.pid);
+      const all = new Map<string, LinuxProcess>();
+      for (const entry of [...current, ...state.targets]) all.set(`${entry.pid}:${entry.started}`, entry);
+      state.targets = [...all.values()];
+    }
+    const stopped = await terminateLinuxProcesses(state.targets, 1500);
+    if (stopped) linuxChildCleanups.delete(child);
+    return stopped;
+  })().finally(() => { state.pending = undefined; });
+}
+
+async function linuxProcesses(): Promise<LinuxProcess[]> {
+  // /proc/<pid>/task/<tid>/children is optional on some Linux kernels. The
+  // process table's parent IDs also cover children created by non-main threads.
+  return (await Promise.all((await readdir('/proc')).filter(name => /^\d+$/.test(name))
+    .map(name => linuxProcess(Number(name)).catch((error: NodeJS.ErrnoException) => {
+      // hidepid can expose directory names but deny another user's stat file.
+      // The owned root is read separately and must remain accessible.
+      if (error.code === 'EACCES' || error.code === 'EPERM') return undefined;
+      throw error;
+    })))).filter((entry): entry is LinuxProcess => Boolean(entry));
+}
+
+async function terminateLinuxProcesses(processes: LinuxProcess[], timeout: number): Promise<boolean> {
+  const live = async (entry: LinuxProcess) => {
+    const current = await linuxProcess(entry.pid);
+    return current?.started === entry.started && current.state !== 'Z' && current.state !== 'X';
+  };
+  const signal = async (signal: NodeJS.Signals) => {
+    for (const entry of processes) {
+      if (!(await live(entry))) continue;
+      try { process.kill(entry.pid, signal); }
+      catch (error: any) { if (error.code !== 'ESRCH') throw error; }
+    }
+  };
+  const wait = async (milliseconds: number) => {
+    const deadline = Date.now() + milliseconds;
+    do {
+      if (!(await Promise.all(processes.map(live))).some(Boolean)) return true;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    } while (Date.now() < deadline);
+    return false;
+  };
+  await signal('SIGTERM');
+  if (await wait(timeout)) return true;
+  await signal('SIGKILL');
+  return wait(1000);
+}
+
+/** Capture only a PTY-owned session leader while it is alive, before accepting input. */
+export async function captureLinuxProcessSession(pid: number): Promise<LinuxProcessSession> {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) throw new Error('Invalid terminal session');
+  let leader = await linuxProcess(pid);
+  const started = leader?.started;
+  const deadline = Date.now() + 1000;
+  while (leader && leader.parent === process.pid && leader.started === started) {
+    if (leader.session === pid) return { leader: pid, started: leader.started };
+    // forkpty can return in the parent before the child has completed setsid.
+    if (Date.now() >= deadline) break;
+    await delay(10);
+    leader = await linuxProcess(pid);
+  }
+  throw new Error('Could not identify the terminal session');
+}
+
+/** Jobs can be reparented to init after the PTY shell exits. Its session ID
+ * persists until the last member exits. Enumerate and signal individual owned
+ * session members; never signal a whole process group or another session.
+ * Jobs already reparented AND moved into another session are outside this fallback. */
+export async function terminateLinuxProcessSession(session: LinuxProcessSession, timeout = 1500): Promise<boolean> {
+  if (!Number.isSafeInteger(session.leader) || session.leader <= 1 || session.leader === process.pid || !/^\d+$/.test(session.started)) {
+    throw new Error('Invalid terminal session');
+  }
+  const leader = await linuxProcess(session.leader);
+  if (leader && leader.started !== session.started) return true; // The original session has ended and its PID was reused.
+  const members = (await linuxProcesses()).filter(entry => entry.session === session.leader && entry.pid !== process.pid
+    && BigInt(entry.started) >= BigInt(session.started));
+  const currentLeader = await linuxProcess(session.leader);
+  if (currentLeader && currentLeader.started !== session.started) return true;
+  return terminateLinuxProcesses(members, timeout);
+}
 
 export class JsonLines {
   private decoder = new StringDecoder('utf8');
@@ -110,7 +264,8 @@ export class RpcProcess {
   get hasPendingRequests() { return this.pending.size > 0; }
   constructor(private event: (value: any) => void, private maxRecordChars?: number, private containTree = false) {}
   start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args: string[] = []) {
-    if (this.child || this.stopping || this.terminationHelper || this.managementStopError) throw new Error('Runtime already started or still stopping');
+    if (this.child || this.stopping || this.terminationHelper || this.managementStopError
+      || this.exitedChild && hasPendingLinuxChildCleanup(this.exitedChild)) throw new Error('Runtime already started or still stopping');
     this.disconnected = false;
     this.exitedChild = undefined;
     this.stderr = '';
@@ -247,7 +402,8 @@ export class RpcProcess {
     // A deadline rejects the caller, but kill() alone cannot confirm helper exit.
     // Retain ownership even if the target has exited, until explicit OS evidence.
     if (this.terminationHelper) throw new Error('Runtime process-tree termination failed: helper is still running');
-    const child = this.child;
+    const retainedLinuxChild = this.exitedChild && hasPendingLinuxChildCleanup(this.exitedChild) ? this.exitedChild : undefined;
+    const child = this.child ?? (!management ? retainedLinuxChild : undefined);
     if (!child) {
       if (!management && this.job && this.exitedChild) {
         await this.verifyJob(this.job);
@@ -351,6 +507,12 @@ export class RpcProcess {
         }, 2000);
         child.once('exit', exited);
       });
+    } else if (process.platform === 'linux' && child.pid) {
+      if (!(await terminateLinuxChildTree(child))) throw new Error('Runtime process-tree termination failed');
+      // /proc can show a zombie before Node delivers this child's exit event.
+      if (child.exitCode === null && child.signalCode === null) {
+        await once(child, 'exit', { signal: AbortSignal.timeout(2000) });
+      }
     } else {
       if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
       await new Promise<void>((done, reject) => {

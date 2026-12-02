@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuthVault } from '../electron/auth-vault';
+import { AuthVault, CredentialStorageUnavailableError } from '../electron/auth-vault';
 import { PLUGIN_HOST_ACCOUNT_FIELD, withPluginHostAccount } from '../electron/plugin-host-account';
 
 // Plain node has no Electron safeStorage backend; a deterministic byte-wise
@@ -95,4 +95,75 @@ test('a whitespace-only plaintext file counts as an empty store', async () => {
   const data = await vault(root).load();
   assert.deepEqual(data, credentials);
   await assert.rejects(readFile(join(root, 'auth.json')), { code: 'ENOENT' }, 'the blank plaintext is removed');
+});
+
+const blockedLinuxStorage = {
+  ...safeStorageMock,
+  isEncryptionAvailable: () => true,
+  getSelectedStorageBackend: () => 'basic_text' as const,
+  encryptString: () => { throw new Error('Must not use plaintext fallback'); },
+  decryptString: () => { throw new Error('Must not use plaintext fallback'); },
+};
+
+test('Linux startup permits an explicitly empty vault without accessing the backend or touching the files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auth-vault-linux-empty-'));
+  try {
+    const vault = new AuthVault(root, {
+      ...blockedLinuxStorage,
+      isEncryptionAvailable: () => { throw new Error('Startup must not query the keyring'); },
+    }, 'linux');
+    assert.deepEqual(await vault.load({ allowEmptyWithoutKeyring: true }), {});
+    await writeFile(join(root, 'auth.json'), '  {}\n');
+    await writeFile(join(root, 'legacy-auth.json'), '{}');
+    assert.deepEqual(await vault.load({ allowEmptyWithoutKeyring: true }), {});
+    assert.deepEqual((await readdir(root)).sort(), ['auth.json', 'legacy-auth.json']);
+    assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), '  {}\n');
+    await assert.rejects(vault.load(), /Startup must not query the keyring/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('Linux startup exception cannot hide saved, malformed or ambiguous credential entries', async () => {
+  const fixtures = [
+    { name: 'auth.dpapi', content: '' },
+    { name: 'auth.json', content: JSON.stringify(credentials) },
+    { name: 'auth.json', content: JSON.stringify({ [PLUGIN_HOST_ACCOUNT_FIELD]: 'unexpected-private-state' }) },
+    { name: 'auth.json', content: '{broken' },
+    { name: 'auth.json', content: ' '.repeat(65537) },
+    { name: 'legacy-auth.json', content: JSON.stringify(credentials) },
+  ];
+  for (const { name, content } of fixtures) {
+    const root = await mkdtemp(join(tmpdir(), 'auth-vault-linux-ambiguous-'));
+    try {
+      await writeFile(join(root, name), content);
+      const vault = new AuthVault(root, blockedLinuxStorage, 'linux');
+      await assert.rejects(vault.load({ allowEmptyWithoutKeyring: true }), CredentialStorageUnavailableError);
+      assert.equal(await readFile(join(root, name), 'utf8'), content);
+      await assert.rejects(vault.save(credentials), CredentialStorageUnavailableError);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }
+});
+
+test('Linux startup exception rejects linked credentials without following the link', { skip: process.platform === 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auth-vault-linux-link-'));
+  try {
+    const target = join(root, 'target');
+    await writeFile(target, '{}');
+    await symlink(target, join(root, 'auth.json'));
+    const vault = new AuthVault(root, blockedLinuxStorage, 'linux');
+    await assert.rejects(vault.load({ allowEmptyWithoutKeyring: true }), CredentialStorageUnavailableError);
+    assert.equal(await readFile(target, 'utf8'), '{}');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('Linux can explicitly remove the last credential while locked but cannot rewrite the vault', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auth-vault-linux-clear-'));
+  try {
+    await new AuthVault(root, safeStorageMock, 'linux').save(credentials);
+    const locked = new AuthVault(root, blockedLinuxStorage, 'linux');
+    await assert.rejects(locked.save(credentials), CredentialStorageUnavailableError);
+    await assert.rejects(locked.load({ allowEmptyWithoutKeyring: true }), CredentialStorageUnavailableError);
+    await locked.save({});
+    assert.deepEqual(await readdir(root), []);
+    assert.deepEqual(await locked.load({ allowEmptyWithoutKeyring: true }), {});
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

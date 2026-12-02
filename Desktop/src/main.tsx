@@ -107,6 +107,8 @@ import { ComposerContextBar, ComposerPreparationStatus } from './ComposerContext
 import { ReviewPanel } from './ReviewPanel';
 import { SummaryBoard } from './SummaryBoard';
 import { AccountSettings, ProviderIcon, StepPlatformIcon } from './AccountSettings';
+import { useCredentialStorageCheck } from './CredentialStorageNotice';
+import { isCredentialStorageUnavailable } from './credential-storage';
 import { ProviderSettings } from './ProviderSettings';
 import { WebSearchSettings } from './WebSearchSettings';
 import { NetworkSettings } from './NetworkSettings';
@@ -720,6 +722,7 @@ function App() {
   const [loginProfile, setLoginProfile] = useState('step_plan');
   const [key, setKey] = useState('');
   const [loggingIn, setLoggingIn] = useState(false);
+  const credentialStorage = useCredentialStorageCheck(bridge);
   const [mcpEdit, setMcpEdit] = useState<{ name: string; original?: string; config: McpServer; args: string; secrets: string } | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -1009,6 +1012,10 @@ function App() {
       setSettings(await bridge!.settings());
       await applySnapshot(() => bridge!.snapshot());
     } catch (error) {
+      if (bridge?.platform === 'linux' && isCredentialStorageUnavailable(error, data.preferences.language)) {
+        credentialStorage.markUnavailable();
+        throw error;
+      }
       const detail = accountRemoteError(error);
       if (!detail) throw error;
       setAccountRemoteFeedback(detail);
@@ -3425,6 +3432,7 @@ function App() {
         onSave={async (provider, key) => { installSnapshot(await bridge!.saveProvider(provider, key)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}
         onDelete={async id => { installSnapshot(await bridge!.deleteProvider(id)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}/>
       : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={setKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount(true)} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount(false)}
+        platform={bridge?.platform} storageState={credentialStorage.state} onCheckStorage={() => void credentialStorage.check()}
         remoteFeedback={accountRemoteFeedback} onOpenRemote={() => openRemote()}
         allowance={<><AccountAllowancePanel bridge={bridge!} account={settings.account} language={data.preferences.language} active={!settingsClosing}/>
           <EstimateRules key={`${settings.account.profile}:${settings.account.userId ?? ''}`} bridge={bridge!} account={settings.account}

@@ -5,7 +5,14 @@ import type { FileDestination } from '../src/contracts';
 
 const macApplications = new Map<string, string>();
 const cache = new Map<string, Promise<FileDestination[]>>();
+
+export function assertFileAssociationSupport(platform: string = process.platform) {
+  if (platform !== 'win32' && platform !== 'darwin') throw new Error('Choosing a specific application is unavailable on this platform');
+}
+
 export function associationRequest(script: string, request: object, timeout = 15000): Promise<unknown> {
+  try { assertFileAssociationSupport(); }
+  catch (error) { return Promise.reject(error); }
   const env: NodeJS.ProcessEnv = {};
   for (const name of ['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'])
     for (const key of Object.keys(process.env)) if (key.toLowerCase() === name.toLowerCase()) env[key] = process.env[key];

@@ -260,3 +260,25 @@ test('update preferences validate IPC input without accepting coercions', () => 
   for (const value of ['yes', 1, null, {}]) assert.throws(() => updatePreferences({ autoCheckUpdates: value }));
   for (const value of ['nightly', true, null, {}]) assert.throws(() => updatePreferences({ updateChannel: value }));
 });
+
+test('Linux can discover releases using the public catalog without offering any installer', async () => {
+  const updates = new AppUpdates('1.0.0', async url => {
+    assert.equal(url, UPDATE_MANIFEST_URL);
+    return response([release('1.0.1')]);
+  }, () => {}, Date.now, 15_000, 'linux');
+  const result = await updates.check();
+  assert.equal(result.status, 'available');
+  assert.equal(result.release?.version, '1.0.1');
+  assert.equal(result.release?.installer, undefined);
+  assert.equal(updates.openTarget('release'), `${RELEASES_URL}/tag/v1.0.1`);
+  assert.throws(() => updates.openTarget('download'), /No verified update download/);
+});
+
+test('Linux falls back to the general release notes without suggesting a Mac-only release', async () => {
+  const updates = new AppUpdates('1.0.0', async url => url === UPDATE_MANIFEST_URL ? new Response(null, { status: 404 })
+    : new Response(feed(['v9.0.0-macos.1', 'v1.0.1'])), () => {}, Date.now, 15_000, 'linux');
+  const result = await updates.check();
+  assert.equal(result.source, 'release-feed');
+  assert.equal(result.release?.version, '1.0.1');
+  assert.throws(() => updates.openTarget('download'), /No verified update download/);
+});

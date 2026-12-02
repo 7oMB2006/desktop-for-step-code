@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, rename, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -26,21 +27,18 @@ const originalFiles = [shared, 'staged.txt', 'untracked.txt'];
 const content = async (cwd, path) => readFile(join(cwd, path), 'utf8');
 const privateKeyring = process.platform === 'linux' ? process.env.DFSC_TASK_FIXTURE_DBUS : undefined;
 const desktopKeys = /^(?:PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|TMP|TEMP|TMPDIR|DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_RUNTIME_DIR|LANG|LC_ALL)$/iu;
-const windowsKeys = /^(?:SystemDrive|ProgramFiles(?:\(x86\))?|ProgramW6432|PROCESSOR_ARCHITECTURE|PROCESSOR_ARCHITEW6432)$/iu;
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  desktopKeys.test(key) || process.platform === 'win32' && windowsKeys.test(key)));
-Object.assign(env, { HOME: profile, XDG_CACHE_HOME: join(profile, 'cache'),
-  DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' });
-if (process.platform === 'win32') {
-  // Match the native process fixture: isolate caches without moving Windows' system profile.
-  for (const key of Object.keys(env)) if (/^(?:TMP|TEMP|TMPDIR)$/iu.test(key)) delete env[key];
-  const temporary = join(profile, 'temp');
-  Object.assign(env, { APPDATA: join(profile, 'AppData', 'Roaming'), LOCALAPPDATA: join(profile, 'AppData', 'Local'),
-    TEMP: temporary, TMP: temporary, TMPDIR: temporary });
-  await Promise.all([env.APPDATA, env.LOCALAPPDATA, temporary].map(path => mkdir(path, { recursive: true })));
-} else env.USERPROFILE = profile;
+const minimalEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => desktopKeys.test(key)));
+// Match the other native Windows fixtures: keep the host shell environment
+// while explicitly isolating application storage, Git, and the model provider.
+const env = process.platform === 'win32'
+  ? Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/^(?:DESKTOP_|DFSC_|STEP|PI_|AI_AGENT|ELECTRON_|NODE_|GIT_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/iu.test(key)
+    && !/(?:API_KEY|TOKEN|SECRET|PASSWORD|COOKIE|PRIVATE_KEY)$/iu.test(key)))
+  : { ...minimalEnv, HOME: profile, USERPROFILE: profile, XDG_CACHE_HOME: join(profile, 'cache') };
+Object.assign(env, { DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' });
+if (process.platform === 'win32') env.DESKTOP_STEPPAGE_BUNDLE = join(profile, 'no-personal-steppage.mjs');
 if (privateKeyring) Object.assign(env, { DBUS_SESSION_BUS_ADDRESS: privateKeyring, XDG_CURRENT_DESKTOP: 'GNOME' });
-const gitEnv = { ...env, USERPROFILE: profile, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
+const gitEnv = { ...minimalEnv, HOME: profile, USERPROFILE: profile, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'gitconfig'),
   GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '', GIT_OPTIONAL_LOCKS: '0' };
 const gitBytes = (cwd, ...args) => execFileSync('git', ['-c', 'core.fsmonitor=false', ...args],
   { cwd, env: gitEnv, windowsHide: true, timeout: 10000 });
@@ -137,6 +135,11 @@ function installTaskStartupTrace({ ipcMain }, { startupTrace, jobScript, workerP
                 subjects.set(this, 'supervisor');
                 if (this.pid) supervisors.set(this.pid, launch.job);
                 jobs.add(launch.job);
+                this.stdout?.once('data', chunk => {
+                  if (chunk.subarray(0, 512).includes('"dfsc_runtime_job"')) {
+                    record({ role: 'supervisor', event: 'worker-assigned', pid: this.pid });
+                  }
+                });
               }
             } else if (verify >= 0 && jobs.has(args[verify + 1])) subjects.set(this, 'verify');
           } else if (args[0] && basename(args[0]).toLowerCase() === 'taskkill.exe'
@@ -179,6 +182,25 @@ async function printStartupTrace(stage) {
     (await readFile(join(directory, file), 'utf8')).split(/\r?\n/u)
       .filter(line => /^(?:kind|phase|exitCode|signal):/u.test(line)).join(', ')));
   console.error(`Task startup trace (${stage}):`, JSON.stringify({ events: await readRecords(startupTrace), crashes }));
+}
+async function printWindowsHelperProbes() {
+  if (process.platform !== 'win32') return;
+  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  for (const [label, args] of [
+    ['bootstrap', ['-Command', 'exit 0']],
+    ['job-query', ['-File', resolve('runtime/windows-runtime-job.ps1'), '-Verify', `Local\\DFSC-${randomUUID()}`]],
+  ]) {
+    const startedAt = Date.now();
+    await new Promise(done => {
+      execFile(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args],
+        { env, windowsHide: true, timeout: 35000 }, error => {
+          console.error('Task fixture PowerShell probe:', {
+            label, elapsedMs: Date.now() - startedAt, code: error?.code ?? null, signal: error?.signal ?? null,
+          });
+          done();
+        });
+    });
+  }
 }
 const entry = join(profile, 'task-electron-fixture.cjs');
 await writeFile(entry, `
@@ -581,7 +603,10 @@ try {
     console.error('The failed Electron fixture could not be closed.', error);
   }
   finally {
-    if (acceptanceFailed) await printStartupTrace('after shutdown').catch(error => console.warn('Task startup trace unavailable.', error));
+    if (acceptanceFailed) {
+      await printStartupTrace('after shutdown').catch(error => console.warn('Task startup trace unavailable.', error));
+      await printWindowsHelperProbes();
+    }
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }

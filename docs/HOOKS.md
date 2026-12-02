@@ -215,7 +215,11 @@ process.stdin.on('end', () => {
 
 只有同步处理器能由用户选为「强制保护」。匹配时，不可用、超时、无可验证执行点或失效的强制保护会拒绝操作，不会假装放行；普通增强在不可用时不会提供额外保护，原 Step 权限仍生效。安装实例、内容指纹、处理器范围与项目绑定；更新、卸载或脚本变化使代码不可用时，旧强制保护继续覆盖原有范围。重新授权同范围的有效版本，或在「设置 → Hooks → 事件处理器与保护」明确关闭该项。若更新改变了命中范围，检查并单独关闭不再需要的旧保护。
 
-停用、撤权或移除项目会取消未完成的处理及待投递动作；撤权收回对应的面板和内存状态。移除项目只取消该项目的运行时 Hook 和待用执行许可，不清除其他项目的运行时面板。已打开的会话不会终止，后续可作为独立会话继续使用。重新登记需要重新授权，即使是离线后恢复的同一目录；旧运行也不会继承新登记的授权。显式停止运行会取消未完成的处理、待投递动作及未使用的执行许可。若随后收到同一已知运行的权威终态，仍可交给已授权的社区 WASM，仅更新内存状态或插件面板。停止后的终态不会启动可信本地脚本、命令配方、HTTP 请求、通知或报告写入。不会补发历史事件，也不会撤回已完成的副作用。
+Desktop 创建的任务工作树，在会话与工作树的持久绑定验证通过后，继承登记项目的规则、处理器授权和强制保护；工作树不是新的授权项目。`tool.projectPath` 和 `write`／`edit` 改参以该任务实际工作树为边界；`command.runRecipe` 仍只在授权时的登记项目根目录运行。普通 Git 工作树不会因共享 Git 元数据自动取得授权。
+
+停用、撤权或移除项目会取消未完成的处理及待投递动作；撤权收回对应的面板和内存状态。移除项目只取消该项目的运行时 Hook 和待用执行许可，不清除其他项目的运行时面板。已打开的普通会话可作为独立会话继续使用。Desktop 管理的任务工作树不会退成无保护的独立会话：原项目移除、持久绑定缺失或身份不匹配时，不受理新的提交。重新登记需要重新授权，即使是离线后恢复的同一目录；旧运行也不会继承新登记的授权。
+
+显式停止运行会取消未完成的处理、待投递动作及未使用的执行许可。若随后收到同一已知运行的权威终态，仍可交给已授权的社区 WASM，仅更新内存状态或插件面板。停止后的终态不会启动可信本地脚本、命令配方、HTTP 请求、通知或报告写入。不会补发历史事件，也不会撤回已完成的副作用。
 
 运行时活动保存事件、来源、项目引用、处理器/动作、状态及耗时，不记录原始调用参数或脚本输出，最多保留七天、400 条。和旧声明式规则一样，这些配置和记录位于隔离档案的 `desktop-plugins/hooks/` 内。
 
@@ -231,11 +235,12 @@ node scripts/verify-hooks-electron.mjs
 node scripts/verify-hooks-runtime-boundaries.mjs
 node scripts/verify-hooks-runtime-electron.mjs
 node scripts/verify-hooks-upgrade-electron.mjs
+node scripts/verify-task-workspace-hooks.mjs
 node scripts/verify-launch-modes.mjs
 node scripts/verify-interface-preferences.mjs
 ```
 
-原生边界探针直接调用固定 Step Code 的 RPC，使用本地模拟模型，不安装插件。三个 Electron 验收脚本在一次性档案和隔离的 Git 市场内，验证兼容的声明式路径、独立包的观察/自动化/同步干预、可信脚本、工作区登记与移除，以及兼容包替换后的重授权。`node scripts/verify-hooks-runtime-ui.mjs` 另用 Chromium 夹具检查设置和授权界面，不代替安装验收。Windows 需安装 Git for Windows，其中的 Bash 用于验证真实 Step `run_command` 进度。原生探针与 Electron 脚本默认各自输出至 `Desktop/test-results/`；若指定 `DESKTOP_VERIFY_OUTPUT` 和 `DESKTOP_TEST_SCRATCH`，每次运行用不同路径。
+原生边界探针直接调用固定 Step Code 的 RPC，使用本地模拟模型，不安装插件。Electron 验收脚本在一次性档案和隔离的 Git 市场内，验证兼容的声明式路径、独立包的观察/自动化/同步干预、可信脚本、任务工作树继承及撤权，以及兼容包替换后的重授权。`node scripts/verify-hooks-runtime-ui.mjs` 另用 Chromium 夹具检查设置和授权界面，不代替安装验收。Windows 需安装 Git for Windows，其中的 Bash 用于验证真实 Step `run_command` 进度。原生探针与 Electron 脚本默认各自输出至 `Desktop/test-results/`；若指定 `DESKTOP_VERIFY_OUTPUT` 和 `DESKTOP_TEST_SCRATCH`，每次运行用不同路径。
 
 Windows 解包候选用相同入口复验，不运行安装器。将 `$candidateDirectory` 设为本机配置的构建输出根目录下尚未创建的绝对路径。
 
@@ -246,6 +251,7 @@ node scripts/verify-hooks-electron.mjs
 node scripts/verify-hooks-runtime-boundaries.mjs
 node scripts/verify-hooks-runtime-electron.mjs
 node scripts/verify-hooks-upgrade-electron.mjs
+node scripts/verify-task-workspace-hooks.mjs
 node scripts/verify-launch-modes.mjs
 node scripts/verify-interface-preferences.mjs
 Remove-Item Env:DESKTOP_VERIFY_EXE

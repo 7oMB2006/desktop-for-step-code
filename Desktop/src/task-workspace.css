@@ -1,0 +1,12 @@
+.task-worktree { flex-shrink: 0; width: min(420px, calc(100% - 28px)); margin: 4px auto 0 max(14px, calc((100% - var(--conversation-width)) / 2)); font-size: 12px; }
+.task-worktree > summary { display: flex; align-items: center; gap: 7px; width: fit-content; max-width: 100%; list-style: none; padding: 6px 8px; border-radius: 6px; cursor: pointer; color: var(--muted); }
+.task-worktree > summary::-webkit-details-marker { display: none; }
+.task-worktree > summary:hover, .task-worktree[open] > summary { background: var(--surface); color: var(--ink); }
+.task-worktree > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.task-worktree[open] > summary > svg:last-child { rotate: 180deg; }
+.task-worktree-content { max-height: min(180px, 32vh); overflow: auto; padding: 9px; scroll-padding: 5px; border: 1px solid var(--border); border-radius: 8px; margin-top: 4px; }
+.task-worktree-content dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; margin: 0; }
+.task-worktree-content dt { color: var(--muted); }
+.task-worktree-content dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+.task-worktree-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.task-worktree-actions button { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }

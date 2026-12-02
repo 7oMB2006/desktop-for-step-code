@@ -56,6 +56,8 @@ import { HookRunners } from './hook-runner';
 import { hookFail, hookHash, inspectHookExecutable, parseHookResourceDraft, type HookResource } from './hook-runtime-actions';
 import type { RuntimeScopeRow } from './hook-runtime-store';
 import { hookObject } from './hook-runtime-schema.mjs';
+import { TaskWorkspaces, type TaskWorkspace } from './task-workspaces';
+import { TaskHookWorkspaces } from './task-hook-workspaces';
 import { CronManagement, cronJobs, cronScheduling, type CronRuntimeJob, type SavedCronJobs } from './cron-management';
 import { hasScheduledCron, pendingCronJob } from './cron-state';
 import { CronBindings } from './cron-bindings';
@@ -266,7 +268,8 @@ let externalReady: Promise<void> = Promise.resolve();
 let startupError: string | undefined;
 let startupWorkspaceIssue: string | undefined;
 let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Model[]; thinkingLevel?: string;
-  permissionPreset?: PermissionPreset; launch?: LaunchState; modelChanged?: boolean; permissionChanged?: boolean; thinkingChanged?: boolean } | undefined = { id: randomUUID() };
+  permissionPreset?: PermissionPreset; launch?: LaunchState; modelChanged?: boolean; permissionChanged?: boolean; thinkingChanged?: boolean;
+  isolatedTask?: boolean; taskCandidate?: TaskWorkspace } | undefined = { id: randomUUID() };
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
 const miniView: { draft?: typeof sessionDraft; runtimeId?: string; worker?: SessionRuntime } = {};
@@ -372,6 +375,9 @@ let externalBootError = false;
 const globalInstructions = new GlobalInstructionsStore(join(dataRoot, 'agent'));
 const outdatedInstructions = new WeakSet<SessionRuntime>();
 const independentRoot = join(app.getPath('userData'), 'workspaces', 'independent');
+const taskWorkspaces = new TaskWorkspaces(app.getPath('userData'));
+const taskHookWorkspaces = new TaskHookWorkspaces(taskWorkspaces);
+const isTaskWorktreePath = (path: string) => taskWorkspaces.ownsPath(path);
 const pathKey = (path: string) => normalizedWorkspaceKey(resolve(path), process.platform);
 const hookProjects = new HookProjects({
   registered: () => preferences.workspaces,
@@ -412,6 +418,43 @@ async function sessionWorkspacePath(path: string): Promise<string | undefined> {
   } catch {}
   const matches = await Promise.all(preferences.workspaces.map(async workspace => ({ workspace, same: await samePath(workspace, path) })));
   return matches.find(match => match.same)?.workspace;
+}
+async function authorizedTaskProject(project: string) {
+  if (!preferences.workspaces.some(path => pathKey(path) === pathKey(project))) throw new Error('Unknown workspace');
+  const canonical = await workspaceDirectory(project);
+  if (pathKey(canonical) !== pathKey(project)) throw new Error('Project folder changed; reopen the registered project');
+  if (await admin.request('project_is_trusted', { cwd: canonical }) !== true)
+    throw new Error(preferences.language === 'zh' ? '请先通过 /trust 信任此项目，再创建独立工作区。'
+      : 'Trust this project with /trust before creating an isolated worktree.');
+  return canonical;
+}
+async function verifyTaskSession(id: string, cwd: string, requireProject = false) {
+  const record = await taskWorkspaces.find(id).catch(error => {
+    if (isTaskWorktreePath(cwd)) throw error;
+    return undefined;
+  });
+  if (!record) {
+    if (isTaskWorktreePath(cwd)) throw new Error('No task is bound to this worktree');
+    return undefined;
+  }
+  if (pathKey(record.path) !== pathKey(cwd)) throw new Error('Task worktree does not match this session');
+  if (requireProject) await authorizedTaskProject(record.project);
+  await taskWorkspaces.verify(record);
+  return record;
+}
+function validateRuntimeWorkspace(cwd: string, sessionPath: string | undefined, sessionId: string | undefined, candidate?: TaskWorkspace) {
+  // Only a locally prepared draft can start a worktree without a durable owner.
+  if (candidate) {
+    if (sessionPath || sessionId || pathKey(candidate.path) !== pathKey(cwd))
+      throw new Error('Task worktree does not match this draft');
+    return taskWorkspaces.verify(candidate).then(() => candidate);
+  }
+  if (sessionId) return verifyTaskSession(sessionId, cwd);
+  if (isTaskWorktreePath(cwd)) throw new Error('Open this worktree from its original task');
+}
+async function taskRepositoryGit(worker: SessionRuntime) {
+  const task = worker.state?.sessionId ? await verifyTaskSession(worker.state.sessionId, worker.cwd) : undefined;
+  return task ? taskWorkspaces.diffGit(task) : undefined;
 }
 const preferencesFile = join(app.getPath('userData'), 'preferences.json');
 const firstRun = new FirstRun(app.getPath('userData'));
@@ -506,6 +549,7 @@ const sessionImports = new SessionImports(nodePath, join(runtimeRoot, 'session-i
       const directory = await importedProjectDirectory(dataRoot, sessionId);
       const canonical = await realpath(directory).catch(() => undefined);
       if (!canonical || !(await stat(canonical).catch(() => undefined))?.isDirectory()) continue;
+      if (isTaskWorktreePath(canonical)) continue;
       if (pathKey(canonical) === independent || pathKey(canonical).startsWith(`${independent}/`)) continue;
       candidates.add(canonical);
     }
@@ -687,18 +731,40 @@ const sessionTitles = new SessionTitles({
 const hookWorkspace = new WeakMap<SessionRuntime, Promise<string | undefined>>();
 const hookRun = new WeakMap<SessionRuntime, { runId: string; sessionId: string; project: Promise<string | undefined> }>();
 const hookWorkspaceSuspended = new WeakSet<SessionRuntime>();
+const hookProjectRegistered = (cwd: string) => preferences.workspaces.some(path => pathKey(path) === pathKey(cwd));
+function runtimeHookRegistered(worker: SessionRuntime) {
+  if (!taskHookWorkspaces.required(worker)) return hookProjectRegistered(worker.cwd);
+  const binding = taskHookWorkspaces.current(worker);
+  return !!binding && hookProjectRegistered(binding.workspace.project);
+}
+async function runtimeHookWorkspace(worker: SessionRuntime) {
+  if (!taskHookWorkspaces.required(worker)) return hookProjects.workspace(worker.cwd);
+  const binding = await taskHookWorkspaces.verify(worker);
+  const parent = binding.workspace.project;
+  if (!hookProjectRegistered(parent)) return;
+  const ref = await hookProjects.workspace(parent);
+  if (ref && await hookProjects.trusted(ref)
+    && taskHookWorkspaces.current(worker) === binding && hookProjectRegistered(parent)) return ref;
+}
+function declarativeHookWorkspace(worker: SessionRuntime) {
+  return !hookWorkspaceSuspended.has(worker)
+    && (taskHookWorkspaces.required(worker) ? runtimeHookRegistered(worker) : hookWorkspace.has(worker));
+}
 function refreshDeclarativeHookWorkspace(worker: SessionRuntime) {
-  if (preferences.workspaces.length && !hookWorkspaceSuspended.has(worker))
+  if (!taskHookWorkspaces.required(worker) && preferences.workspaces.length && !hookWorkspaceSuspended.has(worker))
     hookWorkspace.set(worker, hookProjects.workspace(worker.cwd).catch(() => undefined));
   else hookWorkspace.delete(worker);
 }
 function openRuntimeHooks(worker: SessionRuntime) {
+  if (taskHookWorkspaces.required(worker) && !runtimeHookRegistered(worker)) return;
   desktopHookBridge.sessionOpened(worker, worker.cronGated ? 'cron'
     : externallyOwned(worker) ? 'external' : worker.remoteAttached ? 'remote' : 'local');
 }
 function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent) {
   if (event.type === 'run.started') {
-    const project = hookWorkspace.get(worker);
+    const project = taskHookWorkspaces.required(worker)
+      ? (declarativeHookWorkspace(worker) ? runtimeHookWorkspace(worker).catch(() => undefined) : undefined)
+      : hookWorkspace.get(worker);
     if (project) hookRun.set(worker, { runId: event.runId, sessionId: event.sessionId, project });
     return;
   }
@@ -829,7 +895,9 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   pluginsReady: worker => pluginHosts.attach(worker),
   pluginsReset: worker => pluginHosts.invalidate(worker),
   language: () => preferences.language,
-  canReuseEmpty: worker => !outdatedInstructions.has(worker)
+  validateWorkspace: validateRuntimeWorkspace,
+  taskWorkspaceRestored: (worker, task, pending) => taskHookWorkspaces.stage(worker, task, pending),
+  canReuseEmpty: worker => !isTaskWorktreePath(worker.cwd) && !outdatedInstructions.has(worker)
     && (!worker.state?.sessionId || !composers.hasInput({ sessionId: worker.state.sessionId })),
   // Keep at most two extra idle children when Windows has ample free memory.
   // This is a retention budget, never permission to speculatively start agents.
@@ -941,11 +1009,13 @@ const hookRuntime = new HookRuntimeService({
 const desktopHookBridge = new DesktopHookBridge({
   service: hookRuntime,
   current: (worker, transport) => !quitting && !quitPending && !updateInstalling
-    && worker.status === 'connected' && worker.rpc === transport && runtimes.workers.get(worker.id) === worker,
+    && worker.status === 'connected' && worker.rpc === transport && runtimes.workers.get(worker.id) === worker
+    && (!taskHookWorkspaces.required(worker) || !!taskHookWorkspaces.current(worker)),
   ownership: worker => externallyOwned(worker) ? 'external' : worker.remoteAttached ? 'remote' : 'local',
   externalApprovalOwner: worker => externalTasks.retains(worker),
-  workspace: worker => hookProjects.workspace(worker.cwd),
-  registered: worker => preferences.workspaces.some(path => pathKey(path) === pathKey(worker.cwd)),
+  workspace: runtimeHookWorkspace,
+  registered: runtimeHookRegistered,
+  requiredWorkspace: worker => taskHookWorkspaces.required(worker),
   interactive: worker => {
     const visible = (view?: BrowserWindow) => Boolean(view && !view.isDestroyed() && view.isVisible() && !view.isMinimized());
     return !externallyOwned(worker) && ((!sessionDraft && runtimes.active === worker && visible(window))
@@ -1139,6 +1209,7 @@ const remote: RemoteManager = new RemoteManager({
   createSession: workspace => prepareRemoteSession(undefined, workspace, 'feishu-session'),
   worker: (runtimeId, sessionId) => {
     const worker = runtimes.require(runtimeId);
+    if (isTaskWorktreePath(worker.cwd)) throw new Error('Task worktrees are available in the local Desktop window');
     if (externallyOwned(worker)) throw new Error('This session belongs to an external task');
     if (worker.state?.sessionId !== sessionId) throw new Error('Remote session identity changed');
     return worker;
@@ -1322,7 +1393,10 @@ const inspectCronRecovery = async (key: string, sessionId: string, wakeWorkspace
   if (!wakeWorkspace && (!task?.durable || !sessionOwnedCron && task.runtimeId)) throw new Error('Select an offline durable task');
   if (sessionOwnedCron && task && (task.scheduling || task.association?.source !== 'native' || task.association.sessionId !== sessionId))
     throw new Error('Select a task owned by this conversation with a future schedule');
-  const workspace = await workspaceDirectory(wakeWorkspace ?? task!.workspace);
+  const requestedWorkspace = wakeWorkspace ?? task!.workspace;
+  if (isTaskWorktreePath(requestedWorkspace)) throw new Error('Open this worktree from its original task');
+  const workspace = await workspaceDirectory(requestedWorkspace);
+  if (isTaskWorktreePath(workspace)) throw new Error('Open this worktree from its original task');
   const resident = sessionOwnedCron ? cronOwnerResident(sessionId) : undefined;
   if (resident && (wakeWorkspace || resident.status !== 'connected' || resident.stopping || resident.mutating || task?.runtimeId !== resident.id))
     throw new Error('This conversation already has a host; refresh its state');
@@ -1332,7 +1406,7 @@ const inspectCronRecovery = async (key: string, sessionId: string, wakeWorkspace
   }
   const targets = (await listSessions()).filter(session => session.id === sessionId);
   const [target] = targets;
-  if (!target?.path || sessionOwnedCron && targets.length !== 1 || preferences.archivedSessionIds?.includes(sessionId)
+  if (!target?.path || isTaskWorktreePath(target.cwd) || sessionOwnedCron && targets.length !== 1 || preferences.archivedSessionIds?.includes(sessionId)
     || !(await samePath(target.cwd, workspace)))
     throw new Error('Select an available conversation in this project');
   const sessionPath = await managedSessionFile(join(dataRoot, 'sessions'), target.path);
@@ -1651,14 +1725,17 @@ const saveWorkspaceList = (workspaces: Preferences['workspaces'], publish: Publi
 async function withHookWorkspaceChange<T>(paths: readonly string[], change: (publish: PublishHookWorkspace) => Promise<T>): Promise<T> {
   if (!paths.length) return change(async commit => { commit(); });
   const peers = new Set<SessionRuntime>();
-  const checked = new Set<SessionRuntime>();
+  const checked = new Map<SessionRuntime, string>();
+  const authorityPath = (worker: SessionRuntime) => taskHookWorkspaces.parent(worker) ?? worker.cwd;
   const suspendPeers = async (commit?: () => void) => {
-    let candidates = [...runtimes.workers.values()].filter(worker => !checked.has(worker));
+    const unchecked = () => [...runtimes.workers.values()].filter(worker => checked.get(worker) !== authorityPath(worker));
+    let candidates = unchecked();
     while (candidates.length) {
       await Promise.all(candidates.map(async worker => {
-        checked.add(worker);
-        if (!(await Promise.all(paths.map(path => samePath(worker.cwd, path)))).some(Boolean)
-          || runtimes.workers.get(worker.id) !== worker) return;
+        const authority = authorityPath(worker);
+        checked.set(worker, authority);
+        if (!(await Promise.all(paths.map(path => samePath(authority, path)))).some(Boolean)
+          || runtimes.workers.get(worker.id) !== worker || authorityPath(worker) !== authority || peers.has(worker)) return;
         peers.add(worker);
         hookWorkspaceSuspended.add(worker);
         desktopHookBridge.suspendWorkspace(worker);
@@ -1667,7 +1744,7 @@ async function withHookWorkspaceChange<T>(paths: readonly string[], change: (pub
         hookRun.delete(worker);
         if (target) void target.project.then(ref => { if (ref) hooks.clearRun(ref, target.sessionId, target.runId); });
       }));
-      candidates = [...runtimes.workers.values()].filter(worker => !checked.has(worker));
+      candidates = unchecked();
     }
     // Cover workers opened during the write, including background imports
     // that do not take the global navigation lock.
@@ -1755,21 +1832,28 @@ let sessionCatalog: Session[] = [];
 // so they are kept out of the Desktop session list. The files stay on disk.
 async function listSessions(): Promise<Session[]> {
   const upstream: Session[] = await admin.request('sessions');
+  const taskBindings = await taskWorkspaces.associations().catch(() => undefined);
+  const visible = (id: string, cwd: string) => {
+    const workspace = taskBindings?.get(id);
+    return !isChildSession(id) && (workspace ? pathKey(workspace.path) === pathKey(cwd) : !isTaskWorktreePath(cwd));
+  };
   const sessions: Session[] = upstream
-    .filter(session => !isChildSession(String(session.id ?? '')))
+    .filter(session => visible(String(session.id ?? ''), session.cwd))
     .map(session => ({ ...session, firstMessage: projectInstructionsInput(session.firstMessage) ?? session.firstMessage }));
   // Empty upstream sessions are persisted lazily, but must remain navigable.
   for (const worker of runtimes.workers.values()) {
     const id = worker.state?.sessionId;
-    if (id && !isChildSession(id) && !sessions.some(session => session.id === id)) sessions.unshift({
+    if (id && visible(id, worker.cwd) && !sessions.some(session => session.id === id)) sessions.unshift({
       id, path: worker.state?.sessionFile ?? '', cwd: worker.cwd,
       name: worker.state?.sessionName, firstMessage: firstUserText(worker.messages), created: new Date(worker.createdAt ?? worker.touched).toISOString(),
       modified: new Date(worker.touched).toISOString(), messageCount: worker.messages.length,
     });
   }
   sessionCatalog = await Promise.all(sessions.map(async s => {
-    const cwd = relocatedWorkspace(s.cwd, preferences, s.id);
-    const workspacePath = await sessionWorkspacePath(cwd);
+    const task = taskBindings?.get(s.id);
+    const cwd = task || isTaskWorktreePath(s.cwd) ? s.cwd : relocatedWorkspace(s.cwd, preferences, s.id);
+    const workspacePath = task && pathKey(task.path) === pathKey(cwd)
+      ? preferences.workspaces.find(path => pathKey(path) === pathKey(task.project)) : await sessionWorkspacePath(cwd);
     return { ...s, cwd, workspacePath, independent: !workspacePath };
   }));
   return sessionCatalog;
@@ -1780,6 +1864,7 @@ function cachedSessions(): Session[] {
     const id = worker.state?.sessionId;
     if (!id || isChildSession(id)) continue;
     const previous = sessions.get(id);
+    if (!previous && isTaskWorktreePath(worker.cwd)) continue;
     sessions.set(id, {
       ...previous, id, path: worker.state?.sessionFile ?? previous?.path ?? '', cwd: worker.cwd,
       firstMessage: firstUserText(worker.messages) || previous?.firstMessage || '',
@@ -1793,7 +1878,8 @@ function cachedSessions(): Session[] {
   return [...sessions.values()];
 }
 function remoteSessions() {
-  return cachedSessions().filter(session => !isChildSession(session.id) && !preferences.archivedSessionIds?.includes(session.id))
+  return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
+    && !preferences.archivedSessionIds?.includes(session.id))
     .map(session => {
       const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === session.id && worker.status === 'connected' && !worker.cronGated);
       const workspace = worker?.cwd ?? session.cwd;
@@ -1803,7 +1889,7 @@ function remoteSessions() {
 }
 function remoteProjects() {
   const sessions = remoteSessions();
-  return [...new Set([...preferences.workspaces, ...sessions.map(session => session.workspace)])].map(workspace => ({
+  return [...new Set([...preferences.workspaces.filter(path => !isTaskWorktreePath(path)), ...sessions.map(session => session.workspace)])].map(workspace => ({
     workspace, name: preferences.workspaceNames?.[pathKey(workspace)]
       || sessions.find(session => session.workspace === workspace)?.workspaceName || basename(workspace),
   }));
@@ -1867,6 +1953,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
   if (refresh && worker?.status === 'connected' && !worker.mutating) await runtimes.read(worker);
   const sessions = refresh ? await listSessions() : cachedSessions();
   const runtimeSummaries = runtimes.summaries();
+  const task = worker?.state?.sessionId ? await taskWorkspaces.find(worker.state.sessionId, worker.cwd).catch(() => undefined) : undefined;
   const automaticTitles = new Map(runtimeSummaries.flatMap(runtime => runtime.automaticTitle
     ? [[runtime.sessionId, runtime.automaticTitle] as const] : []));
   return {
@@ -1878,6 +1965,8 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     browserOwner: surface === 'main' ? browserOwner(draft, worker) : undefined,
     startupWorkspaceIssue: surface === 'main' && !draft && !worker ? startupWorkspaceIssue : undefined,
     preferences: { ...preferences, workspace: draft ? draft.workspace : worker?.cwd ?? preferences.workspace }, themePacks: themePacks.packs,
+    draftTaskWorkspace: surface === 'main' && draft?.workspace ? Boolean(draft.isolatedTask) : undefined,
+    taskWorkspace: surface === 'main' && task ? { project: task.project, path: task.path, branch: task.branch } : undefined,
     customBackground: backgroundState, providerSettingsPending, providerApplyFailed,
     status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
     state: draft ? { isStreaming: false, ...draftModelState(draft) }
@@ -1894,7 +1983,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     requests: worker ? [...worker.pendingUI.values()] : [],
     sessions: automaticTitles.size ? sessions.map(session => session.name && automaticTitles.get(session.id) === session.name
       ? { ...session, automaticTitle: session.name } : session) : sessions,
-    independent: draft ? !draft.workspace : !worker || !(await sessionWorkspacePath(worker.cwd)),
+    independent: draft ? !draft.workspace : !worker || !(task ? await sessionWorkspacePath(task.project) : await sessionWorkspacePath(worker.cwd)),
   };
 }
 async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean; previewRemotePause?: boolean } = {}) {
@@ -1938,6 +2027,12 @@ async function performProviderSettings() {
   if (!canApplyProviders()) return;
   await capabilityService.recover();
   const workers = [...runtimes.workers.values()];
+  for (const worker of workers) {
+    if (worker.status !== 'connected' && !worker.modelUnavailable) continue;
+    const validation = validateRuntimeWorkspace(worker.cwd, worker.state?.sessionFile, worker.state?.sessionId);
+    if (validation) await validation;
+  }
+  if (!canApplyProviders()) return;
   const drafts = new Map<string, { surface: Surface; draft: NonNullable<typeof sessionDraft> }>();
   for (const surface of ['main', 'mini'] as const) {
     const draft = selectedDraft(surface);
@@ -1997,7 +2092,7 @@ function commitSessionNavigation(worker: SessionRuntime, value: Snapshot, surfac
     if (readingSelections.get(owner)?.sessionId === worker.state?.sessionId) readingSelections.delete(owner);
   }
   if (surface === 'main') {
-    preferences.workspace = worker.cwd;
+    preferences.workspace = value.taskWorkspace?.project ?? worker.cwd;
     void savePreferences().catch(() => emit({ type: 'desktop_error', message: 'Could not save the selected workspace' }));
   }
   return { ...value, windowPresentation: presentations[surface].get(composerKey({ sessionId: worker.state!.sessionId! })),
@@ -2046,6 +2141,24 @@ async function navigationSnapshot(worker: SessionRuntime) {
   try { return { worker, value: await snapshot(worker, false, true) }; }
   finally { worker.operations--; }
 }
+async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file: string }, signal?: AbortSignal) {
+  await capabilityService.recover();
+  await authorizedTaskProject(task.project);
+  // Pass the recorded path directly. Resolving a replacement link after the
+  // identity check would turn a rejected directory into a new valid cwd.
+  signal?.throwIfAborted();
+  const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), task.path,
+    authEnvironment(), history?.file, undefined, true, history ? { sessionId: history.id, workspace: task, signal } : { candidate: task, signal });
+  try {
+    if (!worker.state?.sessionId || history && (worker.state.sessionId !== history.id || !taskHookWorkspaces.current(worker))
+      || pathKey(worker.cwd) !== pathKey(task.path))
+      throw new Error('Task session or working directory changed during startup');
+    return worker;
+  } catch (error) {
+    await runtimes.remove(worker).catch(error => crashLog.record('task-worktree-startup-stop', error));
+    throw error;
+  }
+}
 const openingSessions = new Map<string, Promise<SessionRuntime>>();
 async function prepareSession(id: string, signal: AbortSignal) {
   assertCronOwnerNotOpening(id);
@@ -2062,17 +2175,22 @@ async function prepareSession(id: string, signal: AbortSignal) {
     // Coalesce rapid clicks before spawning. Once started, let the worker finish:
     // session_start can restore background work which must not be force-stopped.
     await delay(60, undefined, { signal });
-    const canonical = await workspaceDirectory(target.cwd, signal);
+    const task = await verifyTaskSession(id, target.cwd, true);
+    const canonical = task?.path ?? await workspaceDirectory(target.cwd, signal);
     signal.throwIfAborted();
-    await capabilityService.recover();
+    if (!task) await capabilityService.recover();
     signal.throwIfAborted();
     assertCronOwnerNotOpening(id);
     let opening = openingSessions.get(id);
     const resident = [...runtimes.workers.values()].find(item => item.state?.sessionId === id && item.status === 'connected');
-    if (!opening && resident) return navigationSnapshot(resident);
+    if (!opening && resident) {
+      if (task) await verifyTaskSession(id, resident.cwd, true);
+      return navigationSnapshot(resident);
+    }
     if (!opening) {
-      opening = runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-        { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true)
+      opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
+        : runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
@@ -2085,7 +2203,7 @@ async function prepareSession(id: string, signal: AbortSignal) {
       await runtimes.remove(worker);
       throw new Error('Session history identity changed');
     }
-  }
+  } else await verifyTaskSession(id, worker.cwd, true);
   return navigationSnapshot(worker);
 }
 const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value }) => commitSessionNavigation(worker, value), busy => {
@@ -2094,24 +2212,29 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
   reuse: id => {
     if (cronWakeLaunches.has(id)) return;
     const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id && worker.status === 'connected');
-    return worker ? navigationSnapshot(worker) : undefined;
+    return worker ? verifyTaskSession(id, worker.cwd, true).then(() => navigationSnapshot(worker)) : undefined;
   },
   settled: recycleSessionRuntimes,
 });
 const miniNavigation = new SessionNavigation(prepareSession,
   ({ worker, value }) => commitSessionNavigation(worker, value, 'mini'), () => {}, { settled: recycleSessionRuntimes });
-async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main') {
+async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main', taskId?: string) {
   if (transition) throw new Error('Workspace operation in progress');
   transition = true;
   try {
-    const canonical = await workspaceDirectory(cwd);
+    const task = taskId ? await verifyTaskSession(taskId, cwd, true) : undefined;
+    const canonical = task?.path ?? await workspaceDirectory(cwd);
+    if ((taskId || isTaskWorktreePath(cwd) || isTaskWorktreePath(canonical)) && (!task || !sessionPath))
+      throw new Error('Open this worktree from its original task');
     status = 'connecting';
-    await capabilityService.recover();
-    const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-      { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath, undefined, true);
+    if (!task) await capabilityService.recover();
+    const worker = task && taskId && sessionPath ? await startTaskWorker(task, { id: taskId, file: sessionPath })
+      : await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath,
+        join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+        { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) }, sessionPath, undefined, true);
     selectRuntime(surface, worker);
-    if (surface === 'main') preferences.workspace = canonical;
-    if (rememberProject && !pathKey(canonical).startsWith(`${pathKey(independentRoot)}/`)) await editWorkspaceMembership(async () => {
+    if (surface === 'main') preferences.workspace = task?.project ?? canonical;
+    if (!task && rememberProject && !pathKey(canonical).startsWith(`${pathKey(independentRoot)}/`)) await editWorkspaceMembership(async () => {
       const previous = await Promise.all(preferences.workspaces.map(async path => ({ path, same: await samePath(path, canonical) })));
       const existingIndex = previous.findIndex(entry => entry.same);
       if (existingIndex < 0) {
@@ -2163,6 +2286,10 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
     const next: NonNullable<typeof sessionDraft> = { id: previous?.id ?? randomUUID(), workspace: selected, ...options,
       permissionPreset: previous?.permissionPreset ?? options.permissionPreset, permissionChanged: previous?.permissionChanged,
       launch: previous?.launch ?? emptyLaunch() };
+    if (selected && previous?.workspace && pathKey(selected) === pathKey(previous.workspace)) {
+      next.isolatedTask = previous.isolatedTask;
+      next.taskCandidate = previous.taskCandidate;
+    }
     const selectedModel = previous?.modelChanged
       ? preferredModel(options.models, modelPreference(previous.model)) : undefined;
     if (selectedModel) {
@@ -2184,7 +2311,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
-  hookAdminCurrent = () => true) {
+  { hookAdminCurrent = () => true, configuringTask }: { hookAdminCurrent?: () => boolean; configuringTask?: SessionRuntime } = {}) {
   const originWindow = () => surface === 'mini' ? miniChat!.window! : window;
   const readingOwner = () => {
     const id = originWindow().webContents.id;
@@ -2625,12 +2752,23 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return;
     }
     case 'beginSession': return beginSession(args[0] === undefined ? undefined : text(args[0], 2048), surface, args[1] === true);
+    case 'setDraftTaskWorkspace': {
+      const id = text(args[0], 80), isolated = args[1];
+      const draft = selectedDraft(surface);
+      if (surface !== 'main' || transition || deletingArchived || !draft?.workspace || draft.id !== id
+        || creatingDrafts.has(id) || typeof isolated !== 'boolean') throw new Error('This project draft is no longer active');
+      if (isolated) await authorizedTaskProject(draft.workspace);
+      if (transition || selectedDraft(surface) !== draft || creatingDrafts.has(id)) throw new Error('This project draft changed');
+      draft.isolatedTask = isolated;
+      return viewSnapshot(undefined, false);
+    }
     case 'chooseSessionProject': {
       if (transition || deletingArchived) throw new Error('Workspace operation in progress');
       const result = await dialog.showOpenDialog(originWindow(), { properties: ['openDirectory'] });
       if (result.canceled) return null;
       if (transition || deletingArchived) throw new Error('Workspace operation in progress');
       const canonical = await realpath(result.filePaths[0]);
+      if (isTaskWorktreePath(canonical)) throw new Error('Open this worktree from its original task');
       if (!(await stat(canonical)).isDirectory()) throw new Error('Workspace is not a directory');
       const selected = await editWorkspaceMembership(async () => {
         if (transition || deletingArchived) throw new Error('Workspace operation in progress');
@@ -2658,50 +2796,100 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const existing = createdDrafts.get(draftId);
       if (existing) {
         const worker = runtimes.require(existing);
+        if (worker.state?.sessionId) await verifyTaskSession(worker.state.sessionId, worker.cwd, true);
         selectRuntime(surface, worker);
         return viewSnapshot(worker);
       }
       const draft = selectedDraft(surface);
       if (!draft || draft.id !== draftId) throw new Error('This session draft is no longer active');
       if (creatingDrafts.has(draftId)) throw new Error('This draft is already being created in another window');
+      const isolated = draft.isolatedTask === true;
+      if (isolated && (surface !== 'main' || !draft.workspace || transition || deletingArchived))
+        throw new Error('Create this isolated task in the main project window');
+      if (isolated) transition = true;
       creatingDrafts.add(draftId);
       let created: Snapshot | undefined;
+      let worker: SessionRuntime | undefined;
+      let candidate: TaskWorkspace | undefined;
+      let boundTask = false;
       try {
         const modelWrite = draftModelWrites.get(draft);
         if (modelWrite) await modelWrite;
         if (selectedDraft(surface) !== draft) throw new Error('This session draft is no longer active');
         if (draft.model && !draft.models?.some(model => model.provider === draft.model!.provider && model.id === draft.model!.id))
           throw unavailableModel(draft.model, preferences.language);
-        created = await (draft.workspace ? connect(draft.workspace, undefined, true, false, surface) : newIndependentSession(surface));
-        if (draft.model && (draft.modelChanged || draft.model.provider !== created.state?.model?.provider || draft.model.id !== created.state?.model?.id))
-          await handle('command', ['set_model', { provider: draft.model.provider, modelId: draft.model.id }, created.runtimeId], surface);
-        if (draft.thinkingChanged) await handle('command', ['set_thinking_level', { level: draft.thinkingLevel }, created.runtimeId], surface);
+        if (isolated) {
+          const project = await authorizedTaskProject(draft.workspace!);
+          candidate = draft.taskCandidate ??= await taskWorkspaces.create(project);
+          if (candidate.project !== project) throw new Error('Task worktree project changed');
+        }
+        if (candidate) {
+          worker = await startTaskWorker(candidate);
+        } else {
+          created = await (draft.workspace ? connect(draft.workspace, undefined, true, false, surface) : newIndependentSession(surface));
+          worker = runtimes.require(created.runtimeId);
+        }
+        const sessionId = worker.state?.sessionId;
+        if (!sessionId) throw new Error('Could not establish the new session identity');
+        const preparedWorker = worker;
+        const configure = (command: string, value: object) =>
+          handle('command', [command, value, preparedWorker.id], surface, undefined, { configuringTask: candidate ? preparedWorker : undefined });
+        if (draft.model && (draft.modelChanged || draft.model.provider !== worker.state?.model?.provider || draft.model.id !== worker.state?.model?.id))
+          await configure('set_model', { provider: draft.model.provider, modelId: draft.model.id });
+        if (draft.thinkingChanged) await configure('set_thinking_level', { level: draft.thinkingLevel });
         // Risk acknowledgment needs the renderer to own the new runtime first.
         if (draft.permissionChanged && draft.permissionPreset !== 'full-access')
-          await handle('command', ['set_permission_preset', { preset: draft.permissionPreset }, created.runtimeId], surface);
-        for (const change of draftLaunchChanges(runtimes.require(created.runtimeId).launch, draft.launch))
-          await handle('command', ['set_launch_mode', change, created.runtimeId], surface);
-        const worker = runtimes.require(created.runtimeId);
+          await configure('set_permission_preset', { preset: draft.permissionPreset });
+        for (const change of draftLaunchChanges(worker.launch, draft.launch)) await configure('set_launch_mode', change);
+        if (candidate) {
+          const transport = worker.rpc;
+          const current = () => selectedDraft(surface) === draft && runtimes.workers.get(preparedWorker.id) === preparedWorker
+            && preparedWorker.rpc === transport && preparedWorker.state?.sessionId === sessionId && preparedWorker.status === 'connected';
+          await authorizedTaskProject(candidate.project);
+          if (!current()) throw new Error('Task session changed during startup');
+          await taskWorkspaces.bind(sessionId, candidate, worker.cwd);
+          boundTask = true;
+          if (!current()) throw new Error('Task session changed during startup');
+          await taskHookWorkspaces.activate(worker, sessionId);
+          if (!current()) throw new Error('Task session changed during startup');
+          preferences.workspace = candidate.project;
+        }
         browser?.promoteDraft(browserOwner(draft), browserOwner(undefined, worker));
         createdDrafts.set(draftId, worker.id);
         sessionTitles.register(worker);
         parkedDrafts.delete(draftId);
         while (createdDrafts.size > 128) createdDrafts.delete(createdDrafts.keys().next().value!);
-        composers.promote(draftId, worker.state!.sessionId!);
+        composers.promote(draftId, sessionId);
         if (sessionDraft === draft) selectRuntime('main', worker);
         if (miniView.draft === draft) selectRuntime('mini', worker);
+        if (boundTask) openRuntimeHooks(worker);
+        // A promoted task must be catalogued before the renderer reads its new composer owner.
+        const taskSnapshot = boundTask ? await viewSnapshot(worker) : undefined;
         emit({ type: 'desktop_draft_created', draftId, runtimeId: worker.id, sessionId: worker.state?.sessionId });
-        return await viewSnapshot(worker);
+        return taskSnapshot ?? await viewSnapshot(worker);
       } catch (error) {
-        const worker = created?.runtimeId && runtimes.workers.get(created.runtimeId);
-        if (worker && !worker.messages.length && !runtimes.isBusy(worker)) {
+        worker ??= created?.runtimeId ? runtimes.workers.get(created.runtimeId) : undefined;
+        const unpublishedTask = isolated && !createdDrafts.has(draftId);
+        if (worker && (unpublishedTask || !isolated && !worker.messages.length && !runtimes.isBusy(worker))) {
           const restoreDraft = selectedRuntime(surface) === worker.id && !selectedDraft(surface);
-          await runtimes.remove(worker);
+          if (isolated) await runtimes.remove(worker).catch(error => crashLog.record('task-worktree-startup-stop', error));
+          else await runtimes.remove(worker);
           if (restoreDraft && !selectedDraft(surface) && (!selectedRuntime(surface) || selectedRuntime(surface) === worker.id))
             selectDraft(surface, draft);
         }
+        if (candidate && unpublishedTask) {
+          if (boundTask) draft.taskCandidate = undefined; // A retry cannot claim another session's worktree.
+          const reason = error instanceof Error ? error.message : 'Could not start the task';
+          const retained = boundTask
+            ? preferences.language === 'zh' ? '工作区已保留，重试时会创建另一工作区' : 'Worktree retained. Retrying will create a different worktree'
+            : preferences.language === 'zh' ? '工作区已保留，可在当前草稿重试' : 'Worktree retained. Retry from this draft';
+          throw new Error(`${reason}\n${retained} · ${candidate.path}`, { cause: error });
+        }
         throw error;
-      } finally { creatingDrafts.delete(draftId); }
+      } finally {
+        if (isolated) transition = false;
+        creatingDrafts.delete(draftId);
+      }
     }
     case 'browserList':
       browser!.sync();
@@ -2802,7 +2990,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const options = kind === 'source'
         ? [{ value: 'turn', label: preferences.language === 'zh' ? '上一轮' : 'Last turn' },
           { value: 'branch', label: preferences.language === 'zh' ? '分支' : 'Branch' }]
-        : worker ? (await repositoryDiff(worker.cwd)).bases.map(value => ({ value, label: value })) : [];
+        : worker ? (await repositoryDiff(worker.cwd, undefined, await taskRepositoryGit(worker))).bases.map(value => ({ value, label: value })) : [];
       if (!options.length || !options.some(option => option.value === selected)) throw new Error('Invalid review selection');
       const [width, height] = window.getContentSize();
       return new Promise<string | undefined>(resolve => {
@@ -2899,12 +3087,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'repositoryDiff': {
       const worker = runtimes.require(text(args[0], 80));
+      const git = await taskRepositoryGit(worker);
       const base = args[1] === undefined ? undefined : text(args[1], 512);
-      return repositoryDiff(worker.cwd, base);
+      return repositoryDiff(worker.cwd, base ?? (git ? 'HEAD' : undefined), git);
     }
     case 'repositoryFileDiff': {
       const worker = runtimes.require(text(args[0], 80));
-      return repositoryFileDiff(worker.cwd, text(args[1], 512), text(args[2], 4096));
+      return repositoryFileDiff(worker.cwd, text(args[1], 512), text(args[2], 4096), await taskRepositoryGit(worker));
     }
     case 'turnUndo': {
       if (transition || undoBusy) throw new Error('Workspace operation in progress');
@@ -2972,10 +3161,25 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'sessions': return listSessions();
     case 'newIndependentSession': await startup; return newIndependentSession(surface);
     case 'openSessionFolder': {
+      const worker = runtimes.active;
+      if (worker?.state?.sessionId && !selectedDraft(surface) && isTaskWorktreePath(worker.cwd))
+        return handle('openTaskWorkspaceFolder', [worker.state.sessionId], surface);
       if (!preferences.workspace) throw new Error('No active working directory');
       const error = await shell.openPath(preferences.workspace);
       if (error) throw new Error(error);
       return null;
+    }
+    case 'openTaskWorkspaceFolder': {
+      const id = text(args[0], 300);
+      const worker = runtimes.require(selectedRuntime(surface));
+      const current = () => surface === 'main' && !selectedDraft(surface) && !transition
+        && selectedRuntime(surface) === worker.id && worker.state?.sessionId === id;
+      if (!current()) throw new Error('Task session changed');
+      const task = await verifyTaskSession(id, worker.cwd);
+      if (!task || !current()) throw new Error('Task worktree is unavailable');
+      const error = await shell.openPath(task.path);
+      if (error) throw new Error(error);
+      return;
     }
     case 'openWorkspaceFolder': {
       const target = text(args[0], 2048);
@@ -3030,7 +3234,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await editWorkspaceMembership(() => retireHookWorkspace(path,
           current => relocateWorkspace(current, path, destination, sessions), destination));
         for (const worker of peers()) await runtimes.remove(worker);
-        if (sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path)) sessionDraft.workspace = destination;
+        if (sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path)) {
+          sessionDraft.workspace = destination;
+          sessionDraft.isolatedTask = undefined;
+          sessionDraft.taskCandidate = undefined;
+        }
         startupError = undefined;
         if (startupWorkspaceIssue && pathKey(startupWorkspaceIssue) === pathKey(path)) startupWorkspaceIssue = undefined;
         if (draftSelected || active || recoverStartup) {
@@ -3059,6 +3267,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (transition) throw new Error('Workspace operation in progress');
       const worker = runtimes.active;
       if (!worker) return snapshot();
+      const task = worker.state?.sessionId ? await verifyTaskSession(worker.state.sessionId, worker.cwd, true) : undefined;
+      if (transition || runtimes.active !== worker) throw new Error('Workspace operation in progress');
       if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
       if (worker.mutating || worker.operations || worker.stopping) throw new Error('Session operation in progress');
       if (worker.remoteAttached) {
@@ -3084,11 +3294,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
       }
       const { cwd, state } = worker;
+      const sessionFile = state?.sessionFile && existsSync(state.sessionFile) ? state.sessionFile : undefined;
+      if (!sessionFile && isTaskWorktreePath(cwd)) throw new Error('Send a message to save this task before restarting');
       transition = true;
       try { await runtimes.assertIdle(worker, { stopHost: true }); await runtimes.remove(worker); }
       finally { transition = false; }
-      return connect(cwd, state?.sessionFile && existsSync(state.sessionFile) ? state.sessionFile : undefined, false,
-        Boolean(state?.sessionId && preferences.workspaceSessionRedirects?.[state.sessionId]));
+      return connect(cwd, sessionFile, false,
+        Boolean(state?.sessionId && preferences.workspaceSessionRedirects?.[state.sessionId]), surface, task ? state?.sessionId : undefined);
     }
     case 'moveSessionToProject': {
       if (transition || deletingArchived || sessionNavigation.busy || quitting || quitPending)
@@ -3104,6 +3316,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       let committed = false;
       let locked = false;
       try {
+        if (await taskWorkspaces.find(id)) throw new Error(preferences.language === 'zh' ? '独立任务的工作区不能移动。' : 'An isolated task keeps its original worktree.');
         if (preferences.archivedSessionIds?.includes(id)) throw new Error('Restore this conversation before moving it');
         for (const worker of sources) {
           if (externallyOwned(worker)) throw new Error('Stop the external task before moving its session');
@@ -3251,8 +3464,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       assertCronOwnerNotOpening(id);
       const resident = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id);
       if (resident) {
+        const task = await verifyTaskSession(id, resident.cwd, true);
         selectRuntime(surface, resident);
-        preferences.workspace = resident.cwd;
+        preferences.workspace = task?.project ?? resident.cwd;
         void savePreferences().catch(() => emit({ type: 'desktop_error', message: 'Could not save the selected workspace' }));
         return snapshot(resident, false);
       }
@@ -3260,7 +3474,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       assertCronOwnerNotOpening(id);
       if (!target) throw new Error('Unknown session');
       if (!target.path) throw new Error('This empty session runtime is unavailable');
-      return connect(target.cwd, target.path, false, Boolean(preferences.workspaceSessionRedirects?.[target.id]));
+      const task = await verifyTaskSession(id, target.cwd, true);
+      return connect(target.cwd, target.path, false, Boolean(preferences.workspaceSessionRedirects?.[target.id]), surface, task ? id : undefined);
     }
     case 'cloneSession': {
       if (transition || deletingArchived) throw new Error('Workspace operation in progress');
@@ -3273,6 +3488,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try {
         const target = (await listSessions()).find(session => session.id === sessionId);
         if (!target?.path || !target.messageCount) throw new Error('Only saved, nonempty sessions can be branched');
+        if (isTaskWorktreePath(target.cwd)) throw new Error('Create a new task from the project to get a separate worktree');
         source = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === sessionId);
         if (source && externallyOwned(source)) throw new Error('Stop the external task before copying its session');
         if (source) {
@@ -3313,6 +3529,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (kind !== 'clone' && kind !== 'fork') throw new Error('Unsupported branch operation');
       if (transition) throw new Error('Workspace operation in progress');
       const source = runtimes.require(text(args[2], 80));
+      if (isTaskWorktreePath(source.cwd)) throw new Error('Create a new task from the project to get a separate worktree');
       if (externalTasks.retains(source)) throw new Error('Stop the external task before branching');
       if (source.id !== selectedRuntime(surface) || source.mutating || source.operations) throw new Error('Session operation in progress');
       const entryId = text(args[1], 80);
@@ -3502,7 +3719,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const sessionDraft = selectedDraft(surface);
       // Obsolete navigation preparation still locks shared account/settings
       // changes, but cannot block commands on the latest confirmed runtime.
-      if (transition && !(sessionNavigation.busy && !sessionNavigation.selecting)) throw new Error('Workspace is changing');
+      if (transition && (!configuringTask || configuringTask.id !== args[2]) && !(sessionNavigation.busy && !sessionNavigation.selecting))
+        throw new Error('Workspace is changing');
       if (modelCommand && data.draftId !== undefined && (args[2] !== undefined || sessionDraft?.id !== data.draftId))
         throw new Error('This session draft is no longer active');
       if (sessionDraft && args[2] === undefined) {
@@ -3759,7 +3977,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
               localPreviewRuns.set(worker, { startedAt: Date.now(), playwrightRevealed: false,
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
-              && !promptLaunch?.ultracode && !externallyOwned(worker) && hookWorkspace.has(worker);
+              && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
             const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, undefined, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;
@@ -3985,7 +4203,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const draft = sessionDraft;
         await runtimes.stopAll();
         if (draft) await beginSession(draft.workspace);
-        else if (current) await connect(current.cwd, login ? current.state?.sessionFile : undefined, false);
+        else if (current) {
+          const sessionPath = login ? current.state?.sessionFile : undefined;
+          if (!sessionPath && isTaskWorktreePath(current.cwd)) await beginSession(preferences.workspace);
+          else await connect(current.cwd, sessionPath, false, false, 'main',
+            isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined);
+        }
         emit({ type: 'desktop_view_changed', surface: 'mini', restorePresentation: true });
         return { remotePaused };
       } catch (error) {
@@ -4877,7 +5100,7 @@ else app.whenReady().then(async () => {
           throw new Error('hooks:unavailable');
         if (transition && hookWrites.has(method))
           throw new Error('hooks:unavailable');
-        return handle(method, args, surface, undefined, current);
+        return handle(method, args, surface, undefined, { hookAdminCurrent: current });
       }
       if (method === 'navigateSession') {
         // Remote recovery prepares under the workspace lock without selecting a local view.

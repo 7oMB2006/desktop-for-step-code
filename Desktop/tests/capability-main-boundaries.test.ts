@@ -136,7 +136,7 @@ const hookArguments: Record<string, unknown[]> = {
 };
 
 function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' | 'mini',
-  mark?: (phase: string) => void, current?: () => boolean) => unknown = method => method) {
+  mark?: (phase: string) => void, options?: { hookAdminCurrent?: () => boolean }) => unknown = method => method) {
   const state = { applications: 0, submissions: 0, resumes: 0, generation: 1, reloadOnApply: false,
     reloadBeforeDispatch: false, miniBusy: false, destroyed: false, transition: false };
   const webContents = { id: 1, mainFrame: {}, isDestroyed: () => state.destroyed };
@@ -206,7 +206,7 @@ test('Hook preload forwards only to current main IPC and blocks writes during tr
   const create = new Function('invoke', javascript(`return { ${properties.map(node => node.getText(preload)).join(',\n')} };`));
   const calls: unknown[] = [];
   let currentRenderer: (() => boolean) | undefined;
-  const f = ipcFixture((method, args, surface, mark, current) => {
+  const f = ipcFixture((method, args, surface, mark, { hookAdminCurrent: current } = {}) => {
     assert.equal(mark, undefined);
     assert.equal(current?.(), true);
     currentRenderer = current;
@@ -253,7 +253,7 @@ function hookWorkspaceWriteFixture() {
   let signalRename!: () => void, releaseRename!: () => void, failRename!: (error: Error) => void;
   const renameStarted = new Promise<void>(resolve => { signalRename = resolve; });
   const firstRename = new Promise<void>((resolve, reject) => { releaseRename = resolve; failRename = reject; });
-  const workers = new Map([['resident', { id: 'resident', cwd: 'project' }]]);
+  const workers = new Map<string, { id: string; cwd: string; project?: string }>([['resident', { id: 'resident', cwd: 'project' }]]);
   const initial = { theme: 'light', workspaces: ['project', 'other-project'],
     hookWorkspaceGenerations: { project: null, 'other-project': null } };
   const state = { disk: initial, writes: 0, events: [] as unknown[][] };
@@ -278,6 +278,8 @@ function hookWorkspaceWriteFixture() {
     const cronWakeLaunches = { hasWorkspace: () => false }, text = value => value, pathKey = value => value;
     const preferencesFile = 'preferences.json', runtimes = { workers };
     const samePath = async (left, right) => left === right, externallyOwned = () => false;
+    const taskHookWorkspaces = { required: worker => worker.cwd.startsWith('task/'), parent: worker => worker.project };
+    const runtimeHookRegistered = worker => preferences.workspaces.includes(worker.project ?? worker.cwd);
     const hookWorkspace = new WeakMap(), hookWorkspaceSuspended = new WeakSet(), hookRun = new WeakMap();
     const hookProjects = { async workspace(path) {
       return preferences.workspaces.includes(path) ? path + '-ref' : undefined;
@@ -321,8 +323,11 @@ test('actual workspace removal preserves Hook settings and queues regular prefer
 
 test('actual workspace removal rebinds a late resident before publishing and revokes only after commit', { timeout: 5000 }, async () => {
   const f = hookWorkspaceWriteFixture();
+  const task = { id: 'late-task', cwd: 'task/working-tree', project: undefined as string | undefined };
+  f.workers.set(task.id, task);
   const removed = f.remove('project');
   await f.renameStarted;
+  task.project = 'project';
   f.workers.set('late', { id: 'late', cwd: 'project' });
   f.workers.set('unrelated', { id: 'unrelated', cwd: 'other-project' });
   const saved = f.saveTheme('dark');
@@ -335,9 +340,9 @@ test('actual workspace removal rebinds a late resident before publishing and rev
     workspaceNames: {}, hookWorkspaceGenerations: { 'other-project': null } });
   assert.deepEqual(JSON.parse(JSON.stringify(f.snapshot())), f.state.disk);
   assert.deepEqual(f.state.events, [
-    ['suspend', 'resident'], ['suspend', 'late'],
+    ['suspend', 'resident'], ['suspend', 'late-task'], ['suspend', 'late'],
     ['forget-declarative', 'project-ref', ['other-project']], ['forget-runtime', 'project-ref', ['other-project']],
-    ['resume', 'resident'], ['opened', 'resident', false], ['resume', 'late'], ['opened', 'late', false],
+    ['resume', 'resident'], ['opened', 'resident', false], ['resume', 'late-task'], ['resume', 'late'], ['opened', 'late', false],
   ]);
 });
 

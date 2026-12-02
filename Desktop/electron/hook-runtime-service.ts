@@ -42,6 +42,9 @@ async function withinProject(root: string, path: string) {
 
 export interface HookRuntimeOwner {
   projectRef: string;
+  // The checkout is private to the host; handlers get only projected relative paths.
+  taskWorktree?: string;
+  verifyTaskWorkspace?(): Promise<boolean>;
   rawSessionId: string;
   sessionRef: string;
   runRef?: string;
@@ -67,6 +70,7 @@ export interface HookPolicyTicket {
   epoch: number;
   grants: RuntimeGrant[];
   projectRef: string;
+  taskWorktree?: string;
   path?: string;
   requireConfirmation: boolean;
   signal: AbortSignal;
@@ -391,6 +395,12 @@ export class HookRuntimeService {
       && !job.signal.aborted && !this.departed.has(job.owner.projectRef);
   }
 
+  private checkTaskWorkspace(job: EventJob) {
+    if (!this.current(job)) return false;
+    if (job.owner.taskWorktree === undefined) return true;
+    return job.owner.verifyTaskWorkspace?.().then(valid => valid && this.current(job)) ?? false;
+  }
+
   get signal() { return this.lifecycle.signal; }
 
   private record(job: EventJob, status: HookDeliveryStatus, row?: RuntimeScopeRow, action?: HookRuntimeAction) {
@@ -401,7 +411,7 @@ export class HookRuntimeService {
   }
 
   private failure(error: unknown, job: EventJob): HookDeliveryStatus {
-    if (job.signal.aborted || !job.owner.current()) return 'cancelled';
+    if (job.signal.aborted || !job.owner.current() || error instanceof Error && error.message === 'hooks:cancelled') return 'cancelled';
     if (error instanceof HookRunnerError && error.code === 'timed-out') return 'expired';
     if (error instanceof HookRunnerError && ['unavailable', 'stale-script', 'busy'].includes(error.code)
       || error instanceof Error && ['hooks:stale', 'hooks:plugin-unavailable', 'hooks:untrusted-project'].includes(error.message)) return 'unavailable';
@@ -413,17 +423,17 @@ export class HookRuntimeService {
     const payload: HookRuntimePayload = base;
     const scopedPath = path ?? projectPath;
     if (grant.scope.fields.includes('tool.name') && toolName) payload.toolName = toolName;
-    if (grant.scope.fields.includes('tool.projectPath') && scopedPath && await withinProject(root, scopedPath))
+    if (grant.scope.fields.includes('tool.projectPath') && scopedPath && await withinProject(job.owner.taskWorktree ?? root, scopedPath))
       payload.projectPath = scopedPath;
     const input = { event: { ...job.event, payload }, state: sync ? {} : this.state.get(grant.key)?.value ?? {} };
     if (!this.current(job)) hookFail('cancelled');
     const target = grant.target, lane = sync ? 'sync' : 'async';
-    const output = target.source === 'plugin'
-      ? await this.pluginHandler(grant).then(bytes => {
-        if (!this.current(job)) hookFail('cancelled');
-        return this.options.runners.runCommunity(bytes, input, job.signal, lane);
-      })
-      : await this.options.runners.runLocal(target.script, input, job.signal, lane);
+    const handler = target.source === 'plugin' ? { module: await this.pluginHandler(grant) } : { script: target.script };
+    const recheck = !sync || target.source === 'local' && job.owner.taskWorktree !== undefined;
+    if (recheck ? !await this.checkTaskWorkspace(job) : !this.current(job)) hookFail('cancelled');
+    const output = handler.module
+      ? await this.options.runners.runCommunity(handler.module, input, job.signal, lane)
+      : await this.options.runners.runLocal(handler.script, input, job.signal, lane);
     try { return parseHookRuntimeOutput(output, grant.scope); }
     catch { return hookFail('invalid-output'); }
   }
@@ -435,9 +445,12 @@ export class HookRuntimeService {
     if (!config || !this.current(job)) { this.record(job, 'unavailable'); return; }
     const protections = config.protections.filter(row => matches(row, job, !supported && !payload.category));
     const grants = config.grants.filter(row => matches(row, job)).sort((a, b) => a.key < b.key ? -1 : 1);
+    const taskWorktree = owner.taskWorktree;
+    const taskProject = taskWorktree !== undefined ? await this.projectRoot(owner.projectRef).catch(() => undefined) : undefined;
+    if (taskWorktree !== undefined && (!taskProject || !this.current(job))) { this.record(job, 'unavailable'); return; }
     // A ticket can survive the evaluation request's deadline while awaiting native approval.
     const ticket: HookPolicyTicket = { epoch: job.epoch, grants: [], projectRef: owner.projectRef,
-      requireConfirmation: false, signal: job.policySignal };
+      ...(taskWorktree !== undefined && { taskWorktree }), requireConfirmation: false, signal: job.policySignal };
     if (!supported) {
       for (const row of [...protections, ...grants.filter(grant => !protections.some(item => item.key === grant.key))])
         this.record(job, 'unsupported', row);
@@ -448,7 +461,7 @@ export class HookRuntimeService {
       return;
     }
     if (!grants.length) return ticket;
-    const root = await this.projectRoot(owner.projectRef).catch(() => undefined);
+    const root = taskProject ?? await this.projectRoot(owner.projectRef).catch(() => undefined);
     if (!root || !this.current(job)) {
       for (const row of grants) this.record(job, 'unavailable', row);
       return protections.length || !this.current(job) ? undefined : ticket;
@@ -473,7 +486,7 @@ export class HookRuntimeService {
         this.record(job, 'confirmation', grant);
       } else if (decision.kind === 'amend') {
         const path = hookProjectPath(decision.changes.path);
-        if (amended || !payload.projectPath || !path || !await withinProject(root, path) || !this.current(job)) {
+        if (amended || !payload.projectPath || !path || !await withinProject(taskWorktree ?? root, path) || !this.current(job)) {
           this.record(job, 'blocked', grant); return;
         }
         amended = true;
@@ -486,12 +499,13 @@ export class HookRuntimeService {
 
   async revalidate(owner: HookRuntimeOwner, ticket: HookPolicyTicket) {
     const current = () => !this.closed && !this.store.pending && ticket.epoch === this.epoch && owner.current()
-      && !owner.signal.aborted && !ticket.signal.aborted && owner.projectRef === ticket.projectRef && !this.departed.has(owner.projectRef);
+      && !owner.signal.aborted && !ticket.signal.aborted && owner.projectRef === ticket.projectRef
+      && owner.taskWorktree === ticket.taskWorktree && !this.departed.has(owner.projectRef);
     if (!current()) return false;
     const config = await this.store.read();
-    if (!ticket.grants.length) return current();
-    const root = await this.projectRoot(owner.projectRef);
-    if (!root || ticket.path && !await withinProject(root, ticket.path)) return false;
+    if (!ticket.grants.length) return current() && (owner.taskWorktree === undefined
+      || !!await this.projectRoot(owner.projectRef) && current());
+    if (!await this.projectRoot(owner.projectRef)) return false;
     for (const grant of ticket.grants) {
       if (!current() || !config.grants.includes(grant)) return false;
       if (grant.target.source === 'plugin') {
@@ -503,7 +517,9 @@ export class HookRuntimeService {
         if (!isDeepStrictEqual(actual, script)) return false;
       }
     }
-    return current() && !!await this.projectRoot(owner.projectRef) && current();
+    if (!current()) return false;
+    const root = await this.projectRoot(owner.projectRef);
+    return !!root && current() && (!ticket.path || await withinProject(owner.taskWorktree ?? root, ticket.path)) && current();
   }
 
   observe(owner: HookRuntimeOwner, type: HookRuntimeEventType, payload: HookRuntimePayload) {
@@ -536,7 +552,7 @@ export class HookRuntimeService {
       if (performance.now() - job.queued > queueAge) { this.record(job, 'expired', grant); continue; }
       try {
         const output = await this.run(job, grant, root, false);
-        if (!this.current(job)) continue;
+        if (!await this.checkTaskWorkspace(job)) continue;
         if (output.state) this.state.set(grant.key, { projectRef: grant.projectRef, value: output.state });
         for (const requested of output.actions ?? []) this.enqueueAction(job, grant, requested);
         this.record(job, 'ran', grant);
@@ -584,7 +600,7 @@ export class HookRuntimeService {
         const script = grant.target.script;
         if (!isDeepStrictEqual(await this.options.runners.inspectLocalScript(script.path, script.args, job.signal), script)) return;
       }
-      if (!this.current(job)) { status = 'cancelled'; return; }
+      if (!await this.checkTaskWorkspace(job)) { status = 'cancelled'; return; }
       const binding = grant.bindings[action.id];
       const resource = binding && config.resources.find(item => item.id === binding.id && item.revision === binding.revision
         && item.projectRef === grant.projectRef && item.kind === action.kind);
@@ -601,16 +617,18 @@ export class HookRuntimeService {
         let entries: string[] = [];
         try { entries = await readdir(join(this.options.root, artifactDirectory)); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-        if (entries.length >= 128 && !entries.includes(file) || !this.current(job) || !await this.projectRoot(grant.projectRef) || !this.current(job)) return;
+        if (entries.length >= 128 && !entries.includes(file) || !this.current(job)
+          || !await this.projectRoot(grant.projectRef) || !await this.checkTaskWorkspace(job)) return;
         await writePrivateData(this.options.root, `${artifactDirectory}/${file}`, { v: 1, at: job.event.at,
           projectRef: grant.projectRef, handlerId: grant.scope.id, fields: params });
         status = 'emitted';
       } else if (resource?.kind === 'http.postProfile') {
-        if (!await this.projectRoot(grant.projectRef) || !this.current(job)) return;
+        if (!await this.projectRoot(grant.projectRef) || !await this.checkTaskWorkspace(job)) return;
         await hookPost(resource, params, AbortSignal.any([job.signal, AbortSignal.timeout(3_000)]), () => this.current(job));
         status = 'requested';
       } else if (resource?.kind === 'command.runRecipe') {
-        if (!await hookExecutableCurrent(resource, job.signal) || !await this.projectRoot(grant.projectRef) || !this.current(job)) return;
+        if (!await hookExecutableCurrent(resource, job.signal) || !await this.projectRoot(grant.projectRef)
+          || !await this.checkTaskWorkspace(job)) return;
         await this.options.runners.runRecipe(resource.executable, resource.args, root, job.signal);
         status = 'ran';
       }

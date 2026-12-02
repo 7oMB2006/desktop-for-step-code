@@ -217,6 +217,8 @@ const bridge: DesktopBridge = {
   removeWorkspace: path => invoke('removeWorkspace', path), relocateWorkspace: path => invoke('relocateWorkspace', path),
   moveSessionToProject: (id, destination) => invoke('moveSessionToProject', id, destination),
   beginSession: (workspace, resume) => invoke('beginSession', workspace, resume),
+  setDraftTaskWorkspace: (draftId, isolated) => invoke('setDraftTaskWorkspace', draftId, isolated),
+  openTaskWorkspaceFolder: sessionId => invoke('openTaskWorkspaceFolder', sessionId),
   chooseSessionProject: () => invoke('chooseSessionProject'),
   createDraftSession: draftId => invoke('createDraftSession', draftId),
   sessionStartup: (runtimeId, sessionId) => invoke('sessionStartup', runtimeId, sessionId),

@@ -84,6 +84,7 @@ export const acceptanceGroups = {
     'verify-clm-cancellation.mjs',
     'verify-hidden-messages.mjs',
     'verify-session-concurrency.mjs',
+    'verify-task-workspaces.mjs',
     'verify-session-navigation.mjs',
     'verify-feedback-electron.mjs',
     'verify-session-reading.mjs',
@@ -108,6 +109,7 @@ export const acceptanceGroups = {
     'verify-profile-lifecycle.mjs',
     'verify-hooks-runtime-boundaries.mjs',
     'verify-hooks-runtime-electron.mjs',
+    'verify-task-workspace-hooks.mjs',
     'verify-hooks-upgrade-electron.mjs',
     'verify-plugin-update-electron.mjs',
     'verify-plugin-reload-electron.mjs',
@@ -328,11 +330,12 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
   }
 }
 
-// macOS inherits shared coverage except explicit Windows-only native probes.
+// macOS inherits shared coverage except explicit native or source-only probes.
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
+  'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',
 };
 // Append moved fixtures after each group's existing work (notably native RPC).
 // Weights are source + packaged seconds from macOS receipts; see docs/CI.md.

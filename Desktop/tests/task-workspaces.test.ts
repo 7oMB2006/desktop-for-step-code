@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
+import { TaskWorkspaces } from '../electron/task-workspaces';
+import { TaskHookWorkspaces } from '../electron/task-hook-workspaces';
+import type { SessionRuntime } from '../electron/session-runtimes';
+import { repositoryDiff, repositoryFileDiff } from '../electron/repository-diff';
+
+const execute = promisify(execFile);
+
+async function fixture(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-task-workspaces-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, 'authorized project');
+  const profile = join(root, 'disposable profile');
+  const gitConfig = join(root, 'gitconfig');
+  await Promise.all([mkdir(project), mkdir(profile), writeFile(gitConfig, '')]);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    /^(?:path|pathext|systemroot|systemdrive|windir|comspec|tmp|tmpdir|temp)$/iu.test(key)));
+  Object.assign(env, { HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: root, GIT_CONFIG_GLOBAL: gitConfig,
+    GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' });
+  const git = (path: string, ...args: string[]) => execFileSync('git', ['-C', path, ...args], { env, encoding: 'utf8' }).trim();
+  git(project, 'init', '--initial-branch=main');
+  git(project, 'config', 'core.autocrlf', 'false');
+  await writeFile(join(project, 'shared.txt'), 'base\n');
+  await writeFile(join(project, 'index.txt'), 'base index\n');
+  git(project, 'add', '--', 'shared.txt', 'index.txt');
+  git(project, '-c', 'user.name=Desktop Fixture', '-c', 'user.email=desktop@example.invalid', 'commit', '-m', 'base');
+  return { git, env, project, profile, root, service: new TaskWorkspaces(profile) };
+}
+
+test('parallel task worktrees start at the source commit and isolate normal subprocess working directories', async t => {
+  const { git, env, project, service } = await fixture(t);
+  const head = git(project, 'rev-parse', 'HEAD');
+  const branch = git(project, 'symbolic-ref', 'HEAD');
+  await writeFile(join(project, 'shared.txt'), 'original unstaged\n');
+  await writeFile(join(project, 'index.txt'), 'original staged\n');
+  await writeFile(join(project, 'untracked.txt'), 'user-owned\n');
+  git(project, 'add', '--', 'index.txt');
+  const oldStatus = git(project, 'status', '--porcelain=v1', '-z');
+  const oldIndex = await readFile(join(project, '.git', 'index'));
+
+  const [first, second] = await Promise.all([service.create(project), service.create(project)]);
+  assert.notEqual(first.path, second.path);
+  assert.notEqual(first.branch, second.branch);
+  for (const workspace of [first, second]) {
+    assert.equal(workspace.project, project);
+    assert.equal(git(workspace.path, 'rev-parse', 'HEAD'), head);
+    assert.equal(git(workspace.path, 'symbolic-ref', 'HEAD'), `refs/heads/${workspace.branch}`);
+    assert.equal(git(workspace.path, 'status', '--porcelain=v1'), '');
+    assert.equal(await readFile(join(workspace.path, 'shared.txt'), 'utf8'), 'base\n');
+  }
+  const edit = (cwd: string, content: string) => execute(process.execPath, ['-e',
+    `const fs = require('node:fs'); fs.writeFileSync('shared.txt', process.argv[1]); process.stdout.write(process.cwd())`, content],
+  { cwd, env });
+  const processes = await Promise.all([edit(first.path, 'first task\n'), edit(second.path, 'second task\n')]);
+  assert.deepEqual(await Promise.all(processes.map(p => realpath(p.stdout))), [first.path, second.path]);
+  assert.equal(await readFile(join(first.path, 'shared.txt'), 'utf8'), 'first task\n');
+  assert.equal(await readFile(join(second.path, 'shared.txt'), 'utf8'), 'second task\n');
+  assert.equal(git(first.path, 'diff', '--name-only'), 'shared.txt');
+  assert.equal(git(second.path, 'diff', '--name-only'), 'shared.txt');
+  const runFirst = await service.diffGit(first);
+  const runSecond = await service.diffGit(second);
+  await assert.rejects(runFirst(second.path, ['rev-parse', 'HEAD']), /checkout changed/);
+  for (const [workspace, run, expected, other] of [[first, runFirst, 'first task', 'second task'],
+    [second, runSecond, 'second task', 'first task']] as const) {
+    const diff = await repositoryDiff(workspace.path, 'HEAD', run);
+    assert.deepEqual(diff.files.map(file => file.path), ['shared.txt']);
+    const file = await repositoryFileDiff(workspace.path, 'HEAD', 'shared.txt', run);
+    assert.ok(file.rows.some(row => row.text.includes(expected)));
+    assert.ok(file.rows.every(row => !row.text.includes(other) && !row.text.includes('original unstaged')));
+  }
+  assert.equal(git(project, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(project, 'symbolic-ref', 'HEAD'), branch);
+  assert.deepEqual(await readFile(join(project, '.git', 'index')), oldIndex);
+  assert.equal(git(project, 'status', '--porcelain=v1', '-z'), oldStatus);
+  assert.equal(await readFile(join(project, 'shared.txt'), 'utf8'), 'original unstaged\n');
+  assert.equal(await readFile(join(project, 'index.txt'), 'utf8'), 'original staged\n');
+  assert.equal(await readFile(join(project, 'untracked.txt'), 'utf8'), 'user-owned\n');
+});
+
+test('bindings are atomic, exclusive, durable and never redirect a mismatched session', async t => {
+  const { project, profile, service, git } = await fixture(t);
+  const [first, second] = await Promise.all([service.create(project), service.create(project)]);
+  await assert.rejects(service.bind('wrong-cwd', first, second.path), /does not match/);
+  assert.equal(await service.find('wrong-cwd'), undefined);
+  const attempts = await Promise.allSettled([
+    service.bind('session-a', first, first.path), service.bind('session-b', first, first.path),
+  ]);
+  assert.deepEqual(attempts.map(item => item.status), ['fulfilled', 'rejected']);
+  assert.match(String((attempts[1] as PromiseRejectedResult).reason), /another session/);
+  await assert.rejects(service.bind('session-a', second, second.path), /another task workspace/);
+  await service.bind('session-a', first, first.path);
+  await service.bind('session-b', second, second.path);
+
+  const reopened = new TaskWorkspaces(profile);
+  assert.deepEqual(await reopened.associations(), new Map([['session-a', first], ['session-b', second]]));
+  assert.deepEqual(await reopened.find('session-a', first.path), first);
+  assert.deepEqual(await reopened.find('session-b'), second);
+  assert.equal(await reopened.find('session-a', second.path), undefined);
+  await reopened.verifyBinding('session-a', first);
+  await assert.rejects(reopened.verifyBinding('session-a', second), /binding changed/);
+  await assert.rejects(reopened.verifyBinding('unknown-session', first), /binding changed/);
+  await reopened.verify(first);
+  await reopened.verify(second);
+  await writeFile(join(first.path, 'pending.txt'), 'keep me');
+  git(first.path, 'switch', '-c', 'manual-branch');
+  await assert.rejects(reopened.verify(first), /checkout changed/);
+  const preserved = join(profile, 'retained task');
+  await rename(first.path, preserved);
+  await mkdir(first.path);
+  assert.equal(await reopened.find('session-a', first.path), undefined);
+  await assert.rejects(reopened.verifyBinding('session-a', first), /repository changed/);
+  await assert.rejects(reopened.verify(first), /repository changed/);
+  assert.equal(await readFile(join(preserved, 'pending.txt'), 'utf8'), 'keep me');
+  assert.equal(git(project, 'rev-parse', '--verify', first.branch), git(project, 'rev-parse', 'HEAD'));
+});
+
+test('task Hooks stay closed until durable binding and verify anew after transport replacement', async t => {
+  const { profile, project, service } = await fixture(t);
+  const task = await service.create(project);
+  const worker = { cwd: task.path, rpc: {}, state: { sessionId: 'new-task' } } as SessionRuntime;
+  const hooks = new TaskHookWorkspaces(service);
+  assert.equal(hooks.required(worker), true);
+  assert.equal(hooks.parent(worker), undefined);
+  await hooks.stage(worker, task, true);
+  assert.equal(hooks.parent(worker), project);
+  await assert.rejects(hooks.verify(worker), /binding is unavailable/);
+  await assert.rejects(hooks.activate(worker, 'new-task'), /binding changed/);
+  await service.bind('new-task', task, worker.cwd);
+  await hooks.activate(worker, 'new-task');
+  const original = await hooks.verify(worker);
+
+  const transport = worker.rpc;
+  const recheck = hooks.verify(worker);
+  worker.rpc = {} as SessionRuntime['rpc'];
+  await assert.rejects(recheck, /session changed/i);
+  await assert.rejects(hooks.verify(worker), /binding is unavailable/);
+  await hooks.stage(worker, task, false);
+  assert.notEqual(await hooks.verify(worker), original);
+  worker.rpc = transport;
+  assert.equal(hooks.current(worker), undefined);
+  worker.cwd = project;
+  assert.equal(hooks.required(worker), true);
+  await assert.rejects(hooks.stage(worker, task, false), /directory changed/);
+  worker.cwd = task.path;
+  worker.state = { ...worker.state!, sessionId: 'wrong-task' };
+  await assert.rejects(hooks.stage(worker, task, false), /association changed/);
+  worker.state = { ...worker.state, sessionId: 'new-task' };
+
+  const reopened = new TaskHookWorkspaces(new TaskWorkspaces(profile));
+  await reopened.stage(worker, task, false);
+  assert.equal((await reopened.verify(worker)).workspace, task);
+  await rename(join(task.gitDirectory, 'gitdir'), join(task.gitDirectory, 'gitdir.original'));
+  await writeFile(join(task.gitDirectory, 'gitdir'), join(project, '.git'));
+  await assert.rejects(reopened.verify(worker), /registration changed/);
+});
+
+test('rejects ineligible source paths without mutating a project', async t => {
+  const { project, profile, root, service } = await fixture(t);
+  const subdirectory = join(project, 'nested directory');
+  await mkdir(subdirectory);
+  const alias = join(root, 'alias outside');
+  await symlink(project, alias, 'junction');
+  await assert.rejects(service.create(subdirectory), /\.git/u);
+  await assert.rejects(service.create(alias), /canonical local directories/);
+  const inProject = new TaskWorkspaces(project);
+  await assert.rejects(inProject.create(project), /overlaps/);
+  await assert.rejects(readFile(join(project, 'task-worktrees')), { code: 'ENOENT' });
+  const task = await service.create(project);
+  await assert.rejects(service.create(task.path), /directory is unavailable/);
+  assert.equal(await new TaskWorkspaces(profile).find('unbound-task'), undefined);
+});
+
+test('profile aliases recognize both managed paths and cannot retarget the service', async t => {
+  const { git, profile, project, root } = await fixture(t);
+  const alias = join(root, 'profile alias');
+  const other = join(root, 'different profile');
+  const canonicalRoot = join(profile, 'task-worktrees');
+  const aliasRoot = join(alias, 'task-worktrees');
+  await mkdir(other);
+  await symlink(profile, alias, 'junction');
+
+  const service = new TaskWorkspaces(alias);
+  assert.equal(service.ownsPath(canonicalRoot), true);
+  assert.equal(service.ownsPath(aliasRoot), true);
+  assert.equal(service.ownsPath(join(profile, 'task-worktrees-other')), false);
+  assert.equal(service.ownsPath(join(aliasRoot, '..', 'outside')), false);
+  const task = await service.create(project);
+  assert.equal(service.ownsPath(task.path), true);
+  assert.equal(service.ownsPath(join(aliasRoot, task.branch.slice('dfsc-task-'.length))), true);
+  assert.equal(await realpath(task.path), task.path);
+  assert.equal(git(task.path, 'symbolic-ref', '--short', 'HEAD'), task.branch);
+  await service.bind('alias-task', task, task.path);
+
+  await rename(alias, join(root, 'retained alias'));
+  await symlink(other, alias, 'junction');
+  assert.equal(service.ownsPath(task.path), true);
+  assert.equal(service.ownsPath(join(other, 'task-worktrees')), false);
+  await assert.rejects(service.find('alias-task'), /profile location changed/);
+  await assert.rejects(service.create(project), /profile location changed/);
+  assert.deepEqual(await new TaskWorkspaces(profile).find('alias-task'), task);
+  await assert.rejects(readFile(join(other, 'task-worktrees')), { code: 'ENOENT' });
+});
+
+test('task checkout and Changes ignore configured external attributes and excludes', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const attributes = join(root, 'outside attributes');
+  const excludes = join(root, 'outside excludes');
+  await writeFile(attributes, 'shared.txt eol=crlf\n');
+  await writeFile(excludes, 'hidden-by-external.txt\n');
+  git(project, 'config', 'core.attributesFile', attributes);
+  git(project, 'config', 'core.excludesFile', excludes);
+  assert.equal(git(project, 'check-attr', 'eol', '--', 'shared.txt'), 'shared.txt: eol: crlf');
+  const task = await service.create(project);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+  await writeFile(join(task.path, 'hidden-by-external.txt'), 'task output\n');
+  const diff = await repositoryDiff(task.path, 'HEAD', await service.diffGit(task));
+  assert.deepEqual(diff.files.map(file => file.path), ['hidden-by-external.txt']);
+  assert.equal(git(project, 'config', 'core.attributesFile'), attributes);
+  assert.equal(git(project, 'config', 'core.excludesFile'), excludes);
+
+  // Ordinary in-repository Git metadata still participates in checkout and diff.
+  await writeFile(join(project, '.git', 'info', 'attributes'), 'shared.txt eol=crlf\n');
+  await writeFile(join(project, '.git', 'info', 'exclude'), 'hidden-by-project.txt\n');
+  const local = await service.create(project);
+  assert.equal(await readFile(join(local.path, 'shared.txt'), 'utf8'), 'base\r\n');
+  await writeFile(join(local.path, 'hidden-by-project.txt'), 'ignored\n');
+  const localDiff = await repositoryDiff(local.path, 'HEAD', await service.diffGit(local));
+  assert.deepEqual(localDiff.files, []);
+});
+
+test('redirected Git info and alternate object stores cannot escape the project', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const common = join(project, '.git');
+  const external = join(root, 'outside Git data');
+  await mkdir(external);
+  const before = git(project, 'worktree', 'list', '--porcelain');
+  const alternates = join(common, 'objects', 'info', 'alternates');
+  await writeFile(alternates, `${external}\n`);
+  await assert.rejects(service.create(project), /inside the selected project/);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), before);
+
+  const local = join(common, 'local object store');
+  await mkdir(local);
+  await writeFile(alternates, '../local object store\n');
+  const task = await service.create(project);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+
+  const info = join(common, 'info');
+  await rename(info, join(common, 'retained-info'));
+  await symlink(external, info, 'junction');
+  await writeFile(join(external, 'attributes'), 'shared.txt eol=crlf\n');
+  await assert.rejects(service.verify(task), /inside the selected project/);
+  await assert.rejects(service.create(project), /inside the selected project/);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+});
+
+test('redirected Git write directories are rejected before creating a task', async t => {
+  for (const name of ['worktrees', 'refs', 'refs/heads', 'logs', 'logs/refs', 'logs/refs/heads', 'reftable']) {
+    await t.test(name, async t => {
+      const { git, profile, project, root, service } = await fixture(t);
+      const common = join(project, '.git');
+      const directory = join(common, name);
+      const outside = join(root, 'outside Git metadata');
+      const original = join(root, 'retained Git directory');
+      const refs = () => git(project, 'for-each-ref', '--format=%(refname)', 'refs/heads');
+      const registrations = () => git(project, 'worktree', 'list', '--porcelain');
+      await mkdir(directory, { recursive: true });
+      await mkdir(outside);
+      const before = { refs: refs(), registrations: registrations() };
+      await rename(directory, original);
+      await symlink(outside, directory, 'junction');
+      try {
+        await assert.rejects(service.create(project), /canonical local directories/);
+        assert.deepEqual(await readdir(outside), []);
+        assert.deepEqual(await readdir(profile), []);
+      } finally {
+        await rename(directory, join(root, 'retained redirect'));
+        await rename(original, directory);
+      }
+      assert.deepEqual({ refs: refs(), registrations: registrations() }, before);
+    });
+  }
+});
+
+test('the protected checkout does not run repository hooks or filters', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const hookDirectory = join(project, '.git', 'hooks');
+  const hook = join(hookDirectory, 'post-checkout');
+  const marker = join(root, 'hook-ran');
+  const literal = `'${marker.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`;
+  await writeFile(hook, `#!/bin/sh\nprintf '%s' ran > ${literal}\n`, { mode: 0o700 });
+  const task = await service.create(project);
+  assert.equal(await readFile(join(task.path, 'shared.txt'), 'utf8'), 'base\n');
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+
+  git(project, 'config', 'filter.example.smudge', 'exit 1');
+  const registrations = git(project, 'worktree', 'list', '--porcelain');
+  await assert.rejects(service.create(project), /checkout filters/);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), registrations);
+
+  git(project, 'config', 'include.path', join(root, 'unrelated synthetic config'));
+  await assert.rejects(service.create(project), /self-contained Git configuration/);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), registrations);
+});
+
+test('a replaced Git marker cannot redirect an existing task to a different repository', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const task = await service.create(project);
+  await service.bind('original', task, task.path);
+  const unrelated = join(root, 'unrelated project');
+  await mkdir(unrelated);
+  git(unrelated, 'init', '--initial-branch=main');
+  // Git for Windows hides the marker, so opening it with 'w' fails with EPERM.
+  const marker = await open(join(task.path, '.git'), 'r+');
+  try {
+    await marker.truncate(0);
+    await marker.writeFile(`gitdir: ${join(unrelated, '.git')}\n`);
+  } finally {
+    await marker.close();
+  }
+  await assert.rejects(service.diffGit(task), /registration changed/);
+  await assert.rejects(service.bind('unexpected', task, task.path), /registration changed/);
+  assert.deepEqual(await service.find('original'), task);
+  assert.equal(await service.find('unexpected'), undefined);
+});

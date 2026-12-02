@@ -47,6 +47,7 @@ interface HookRequest extends Scope {
 interface WorkspaceSnapshot {
   project?: string;
   registered: boolean;
+  taskWorktree?: string;
 }
 interface WorkspaceBinding {
   snapshot: Promise<WorkspaceSnapshot | undefined>;
@@ -99,6 +100,7 @@ interface BridgeSession {
   active: Map<string, AbortController>;
   workspace: WorkspaceBinding;
   openedOrigin?: HookOrigin;
+  taskOpened?: { project: string; checkout: string };
   localGoalApproval?: string;
 }
 interface Options {
@@ -107,6 +109,7 @@ interface Options {
   ownership(worker: SessionRuntime): string;
   workspace(worker: SessionRuntime): Promise<string | undefined>;
   registered(worker: SessionRuntime): boolean;
+  requiredWorkspace?(worker: SessionRuntime): boolean;
   interactive(worker: SessionRuntime): boolean;
   externalApprovalOwner(worker: SessionRuntime): boolean;
   approve(worker: SessionRuntime, request: {
@@ -200,12 +203,23 @@ export class DesktopHookBridge {
     return session;
   }
 
-  private async readWorkspace(worker: SessionRuntime, registered = this.options.registered(worker)): Promise<WorkspaceSnapshot | undefined> {
+  private workspaceIdentityCurrent(worker: SessionRuntime, snapshot: WorkspaceSnapshot) {
+    const required = this.options.requiredWorkspace?.(worker);
+    return this.options.registered(worker) === snapshot.registered && (required
+      ? snapshot.registered && !!snapshot.taskWorktree && worker.cwd === snapshot.taskWorktree
+      : snapshot.taskWorktree === undefined);
+  }
+
+  private async readWorkspace(worker: SessionRuntime): Promise<WorkspaceSnapshot | undefined> {
     if (this.suspendedWorkspaces.has(worker)) return;
+    const required = this.options.requiredWorkspace?.(worker), registered = this.options.registered(worker);
+    const taskWorktree = required ? worker.cwd : undefined;
+    if (required && (!registered || !taskWorktree)) return;
     try {
       const project = await this.options.workspace(worker);
+      const snapshot = { project, registered, taskWorktree };
       if (!this.suspendedWorkspaces.has(worker)
-        && this.options.registered(worker) === registered && (!registered || project)) return { project, registered };
+        && this.workspaceIdentityCurrent(worker, snapshot) && (!registered || project)) return snapshot;
     } catch { /* An unavailable registered directory is not an independent session. */ }
   }
 
@@ -213,7 +227,7 @@ export class DesktopHookBridge {
     return (detached || this.current(session)) && session.workspace === workspace.binding
       && !workspace.binding.lifetime.signal.aborted
       && !this.suspendedWorkspaces.has(session.worker)
-      && this.options.registered(session.worker) === workspace.snapshot.registered;
+      && this.workspaceIdentityCurrent(session.worker, workspace.snapshot);
   }
 
   private bindWorkspace(session: BridgeSession, snapshot: WorkspaceBinding['snapshot']) {
@@ -245,23 +259,22 @@ export class DesktopHookBridge {
 
   private async sameWorkspace(session: BridgeSession, workspace: WorkspaceLease, detached = false) {
     if (!this.workspaceCurrent(session, workspace, detached)) return false;
-    const current = await this.readWorkspace(session.worker, workspace.snapshot.registered);
+    const current = await this.readWorkspace(session.worker);
     return !!current && current.project === workspace.snapshot.project && this.workspaceCurrent(session, workspace, detached);
   }
 
   private async refreshWorkspace(session: BridgeSession, valid: () => boolean): Promise<WorkspaceLease | undefined> {
     const previous = session.workspace;
     const [known, snapshot] = await Promise.all([previous.snapshot, this.readWorkspace(session.worker)]);
-    if (!snapshot || !valid() || previous !== session.workspace
-      || this.options.registered(session.worker) !== snapshot.registered) return;
-    if (known && known.project === snapshot.project) {
+    if (!snapshot || !valid() || previous !== session.workspace || !this.workspaceIdentityCurrent(session.worker, snapshot)) return;
+    if (known && known.project === snapshot.project && known.taskWorktree === snapshot.taskWorktree) {
       if (known.registered !== snapshot.registered) previous.snapshot = Promise.resolve(snapshot);
       if (!previous.opened) this.observeOpened(session);
       return { binding: previous, snapshot };
     }
     // A normal registration/removal changes the scope on a still resident
     // worker. A replaced or unverifiable registered directory does not.
-    if (known?.project && (snapshot.project || !known.registered)) return;
+    if (known?.taskWorktree !== undefined || known?.project && (snapshot.project || !known.registered)) return;
     const binding = this.bindWorkspace(session, Promise.resolve(snapshot));
     this.observeOpened(session);
     return { binding, snapshot };
@@ -276,7 +289,7 @@ export class DesktopHookBridge {
       // Events from one runtime burst share the same identity check and keep
       // their delivery order. Policy preflight and commit always read afresh.
       if (!binding.observing) {
-        const pending = this.readWorkspace(session.worker, snapshot.registered);
+        const pending = this.readWorkspace(session.worker);
         binding.observing = pending;
         void pending.then(() => { if (binding.observing === pending) binding.observing = undefined; });
       }
@@ -292,6 +305,12 @@ export class DesktopHookBridge {
     this.withProject(session, session.workspace, workspace => {
       if (workspace.binding.opened) return;
       workspace.binding.opened = true;
+      const { project, taskWorktree } = workspace.snapshot;
+      if (taskWorktree !== undefined) {
+        // A suspended workspace can resume unchanged after a failed membership write.
+        if (session.taskOpened?.project === project && session.taskOpened?.checkout === taskWorktree) return;
+        session.taskOpened = { project: project!, checkout: taskWorktree };
+      }
       this.options.service.observe(this.owner(session, workspace, origin), 'session.opened', {});
     });
   }
@@ -350,9 +369,11 @@ export class DesktopHookBridge {
     const lifetime = detached ? new AbortController().signal : run && !observationOnly
       ? AbortSignal.any([run.lifetime.signal, session.lifetime.signal]) : session.lifetime.signal;
     const signals = [lifetime, workspace.binding.lifetime.signal, ...(signal ? [signal] : [])];
-    return { projectRef: workspace.snapshot.project!, rawSessionId: session.nativeSessionId, sessionRef: run?.sessionRef ?? session.ref,
+    const { project, taskWorktree } = workspace.snapshot;
+    return { projectRef: project!, rawSessionId: session.nativeSessionId, sessionRef: run?.sessionRef ?? session.ref,
       runRef: run?.ref, parentRunRef: run?.parentRunRef, origin, unattended: scope?.unattended ?? isUnattended(origin),
       relatedOrigins: scope?.relatedSources, signal: AbortSignal.any(signals),
+      ...(taskWorktree !== undefined && { taskWorktree, verifyTaskWorkspace: () => this.sameWorkspace(session, workspace, detached) }),
       ...(observationOnly && { observationOnly: true }),
       next: () => run ? ++run.seq : ++session.seq,
       current: () => this.workspaceCurrent(session, workspace, detached) && (!run || session.runs.get(scope!.runId) === run
@@ -461,15 +482,19 @@ export class DesktopHookBridge {
 
   async ensureAdmission(worker: SessionRuntime, origin: HookOrigin) {
     if (worker.stopping) throw new Error('hooks:unavailable');
-    if (this.ready.has(worker.rpc)) return;
+    const required = this.options.requiredWorkspace?.(worker) === true;
+    const ready = this.ready.has(worker.rpc);
+    if (ready && !required) return;
+    const unavailable = required ? 'hooks:unavailable' : 'hooks:unsupported';
     const root = worker.state?.sessionId;
     const session = root && this.lease(worker, worker.rpc, root);
-    if (!session) throw new Error('hooks:unsupported');
+    if (!session) throw new Error(unavailable);
     const epoch = this.options.service.epoch;
     const valid = () => !worker.stopping && this.current(session) && epoch === this.options.service.epoch;
     const workspace = await this.refreshWorkspace(session, valid);
-    if (!workspace || !valid() || !this.workspaceCurrent(session, workspace)) throw new Error('hooks:unsupported');
-    if (!workspace.snapshot.project) return;
+    if (!workspace || !valid() || !this.workspaceCurrent(session, workspace)
+      || required && workspace.snapshot.taskWorktree === undefined) throw new Error(unavailable);
+    if (ready || !workspace.snapshot.project) return;
     const owner = this.owner(session, workspace, origin);
     if (!await this.options.service.before(owner, 'prompt.beforeSubmit', {}, false)
       || !await this.options.service.before(owner, 'tool.beforeExecute', {}, false)
@@ -513,8 +538,8 @@ export class DesktopHookBridge {
     if (!workspace || !active() || !this.workspaceCurrent(session, workspace)) return blocked;
     const { binding, snapshot: { project } } = workspace;
     const run = this.scopeRun(session, request, request.phase === 'before-prompt');
-    // A run may finish as an independent conversation after explicit removal,
-    // but it cannot inherit another workspace's policy or publish there.
+    // An ordinary run may finish independently after explicit removal, but
+    // neither it nor a managed task can inherit another workspace's policy.
     if (!run || run.settled || project && run.workspace !== binding || request.phase === 'before-tool' && !run.started) return blocked;
     const valid = () => active() && this.workspaceCurrent(session, workspace) && !run.settled
       && session.runs.get(request.runId) === run && !run.lifetime.signal.aborted;

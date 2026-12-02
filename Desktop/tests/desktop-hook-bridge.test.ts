@@ -13,6 +13,7 @@ const nativeId = 'private-session-one';
 const callId = 'private-raw-call';
 const beforeDigest = '0'.repeat(64);
 const afterDigest = '9'.repeat(64);
+const taskPath = '/fixture/managed-task';
 const rootScope = () => ({ source: 'local', sessionId: nativeId, runId: randomUUID(), unattended: false });
 type Scope = ReturnType<typeof rootScope> & {
   parentRunId?: string; parentSessionId?: string; lane?: string; relatedSources?: string[];
@@ -37,7 +38,7 @@ function fixture() {
   const requests: { type: string; owner: HookRuntimeOwner; payload: HookRuntimePayload }[] = [];
   let controller = new AbortController(), epoch = 0, ownership = 'local', interactive = true, externalOwner = false, supported = true;
   let decision: Partial<HookPolicyTicket> | undefined = {};
-  let project: string | undefined = projectRef, registered = true;
+  let project: string | undefined = projectRef, registered = true, required = false;
   let beforeWait: Promise<void> | undefined, beforeRevalidate: (() => Promise<void>) | undefined;
   let readWorkspace: (() => Promise<string | undefined>) | undefined;
   const config = {
@@ -49,6 +50,7 @@ function fixture() {
     set supported(value: boolean) { supported = value; },
     set ownership(value: string) { ownership = value; },
     set externalOwner(value: boolean) { externalOwner = value; },
+    set requiredWorkspace(value: boolean) { required = value; },
     workspace(value: string | undefined, listed = !!value) { project = value; registered = listed; },
     revoke() { controller.abort(); controller = new AbortController(); ++epoch; },
   };
@@ -71,7 +73,7 @@ function fixture() {
   const worker = { state: { sessionId: nativeId }, rpc: transport } as SessionRuntime;
   const bridge = new DesktopHookBridge({ service, current: (w, rpc) => w.rpc === rpc,
     workspace: async () => readWorkspace ? readWorkspace() : project,
-    registered: () => registered, ownership: () => ownership, interactive: () => interactive,
+    registered: () => registered, requiredWorkspace: () => required, ownership: () => ownership, interactive: () => interactive,
     externalApprovalOwner: () => externalOwner,
     category: () => 'write', approve: (_worker, value, signal) => new Promise(resolve =>
       pending.push({ localOnly: value.localOnly, preformatted: value.preformatted, signal, resolve })) });
@@ -101,6 +103,85 @@ test('the unnegotiated native bridge cannot admit an unknown required route', as
   await assert.rejects(f.bridge.ensureAdmission(f.worker, 'workflow'), /hooks:unsupported/u);
   f.receive({ type: 'desktop_hook_ready' });
   await f.bridge.ensureAdmission(f.worker, 'workflow');
+});
+
+test('negotiated bridge admission stays cheap for ordinary sessions but fails closed for an unavailable managed task', async () => {
+  const f = fixture();
+  f.receive({ type: 'desktop_hook_ready' });
+  let reads = 0;
+  f.config.readWorkspace = async () => { ++reads; return undefined; };
+  await f.bridge.ensureAdmission(f.worker, 'local');
+  assert.equal(reads, 0, 'ordinary ready admission leaves workspace checks to the native gate');
+  f.config.requiredWorkspace = true;
+  f.worker.cwd = taskPath;
+  const admit = () => f.bridge.ensureAdmission(f.worker, 'local');
+  const probe = () => f.request(rootScope(), { phase: 'before-prompt' });
+  await assert.rejects(admit, /hooks:unavailable$/u);
+  assert.deepEqual(await probe(), { kind: 'block' });
+  assert.ok(reads > 0);
+  const missed = reads;
+  f.config.workspace(projectRef, false);
+  f.config.readWorkspace = async () => { ++reads; return projectRef; };
+  await assert.rejects(admit, /hooks:unavailable$/u);
+  assert.deepEqual(await probe(), { kind: 'block' });
+  assert.equal(reads, missed, 'an unregistered managed task cannot fall back to a matching project lookup');
+  assert.equal(f.requests.length, 0);
+  f.config.workspace(projectRef);
+  await admit();
+  await f.start();
+  assert.ok(f.requests.length > 0);
+  assert.ok(f.requests.every(row => row.owner.projectRef === projectRef && row.owner.taskWorktree === taskPath));
+});
+
+test('the same grant cannot silently replace the active task checkout or be transferred to another project', async () => {
+  const f = fixture();
+  f.config.requiredWorkspace = true;
+  f.worker.cwd = taskPath;
+  f.receive({ type: 'desktop_hook_ready' });
+  f.bridge.sessionOpened(f.worker, 'local');
+  await until(() => f.observes.length === 1);
+  const owner = f.observes[0].owner;
+  assert.equal(owner.taskWorktree, taskPath);
+  assert.equal(await owner.verifyTaskWorkspace?.(), true);
+  f.worker.cwd = `${taskPath}-replaced`;
+  assert.equal(owner.current(), false);
+  assert.equal(await owner.verifyTaskWorkspace?.(), false);
+  await assert.rejects(f.bridge.ensureAdmission(f.worker, 'local'), /hooks:unavailable$/u);
+  assert.deepEqual(await f.request(rootScope(), { phase: 'before-prompt' }), { kind: 'block' });
+  f.worker.cwd = taskPath;
+  f.config.workspace('1'.repeat(64));
+  assert.equal(await owner.verifyTaskWorkspace?.(), false);
+  await assert.rejects(f.bridge.ensureAdmission(f.worker, 'local'), /hooks:unavailable$/u);
+  assert.deepEqual(await f.request(rootScope(), { phase: 'before-prompt' }), { kind: 'block' });
+  f.config.workspace(projectRef);
+  f.bridge.cancel(f.worker, true);
+  await until(() => f.observes.at(-1)?.event === 'session.closed');
+  const closed = f.observes.at(-1)!.owner;
+  assert.equal(closed.taskWorktree, taskPath);
+  assert.equal(await closed.verifyTaskWorkspace?.(), true, 'a valid just-closed task preserves detached delivery');
+});
+
+test('resuming an unchanged managed task after rollback does not replay session.opened', async () => {
+  const f = fixture();
+  f.config.requiredWorkspace = true;
+  f.worker.cwd = taskPath;
+  f.receive({ type: 'desktop_hook_ready' });
+  f.bridge.sessionOpened(f.worker, 'local');
+  await until(() => f.observes.length === 1);
+  const owner = f.observes[0].owner;
+  f.bridge.suspendWorkspace(f.worker);
+  assert.equal(owner.signal.aborted, true);
+  f.bridge.resumeWorkspace(f.worker);
+  await f.bridge.ensureAdmission(f.worker, 'local');
+  await f.start();
+  await until(() => f.observes.some(row => row.event === 'run.started'));
+  assert.deepEqual(f.observes.map(row => row.event), ['session.opened', 'run.started']);
+
+  f.bridge.suspendWorkspace(f.worker);
+  f.config.workspace('1'.repeat(64));
+  f.bridge.resumeWorkspace(f.worker);
+  await until(() => f.observes.some(row => row.event === 'session.opened' && row.owner.projectRef !== projectRef));
+  assert.equal(f.observes.filter(row => row.event === 'session.opened').length, 2);
 });
 
 test('only a valid worker, run, call and final path may spend an amended permit, once', async () => {
@@ -173,6 +254,36 @@ test('Hook-required approval is local-only, bound to final digest, and revoked w
   f.pending[2].resolve(true);
   await delay(5);
   assert.deepEqual(await commit(current!.ticket), { kind: 'continue' });
+});
+
+test('a native approval cannot outlive its verified task checkout or parent registration', async t => {
+  for (const reason of ['changed binding', 'removed project']) await t.test(reason, async () => {
+    const f = fixture();
+    f.config.requiredWorkspace = true;
+    f.worker.cwd = taskPath;
+    f.receive({ type: 'desktop_hook_ready' });
+    const scope = await f.start();
+    const tool = { callId, toolName: 'write_file', path: 'before.txt' };
+    f.config.policy = { requireConfirmation: true };
+    const decision = await f.request(scope, { phase: 'before-tool', ...tool });
+    assert.equal(decision?.kind, 'require-confirmation');
+    const id = randomUUID(), ticket = decision?.ticket;
+    f.receive({ type: 'extension_ui_request', id, method: 'confirm', title: 'Approve write',
+      message: 'Target: before.txt',
+      desktopHook: { version: 1, ...scope, ticket, callId, path: tool.path, candidateDigest: beforeDigest } });
+    await until(() => f.pending.length === 1);
+    if (reason === 'removed project') {
+      f.bridge.suspendWorkspace(f.worker);
+      f.config.workspace(undefined, false);
+      f.bridge.resumeWorkspace(f.worker);
+      assert.equal(f.pending[0].signal.aborted, true);
+    } else f.config.readWorkspace = async () => undefined;
+    f.pending[0].resolve(true);
+    await until(() => f.nativeApprovalAnswers.length === 1);
+    assert.deepEqual(f.nativeApprovalAnswers, [{ id, cancelled: true }]);
+    assert.deepEqual(await f.request(scope, { phase: 'commit', ticket, ...tool }), { kind: 'block' });
+    await assert.rejects(f.bridge.ensureAdmission(f.worker, 'local'), /hooks:unavailable$/u);
+  });
 });
 
 test('an owned external task keeps its ordinary native approval but cannot approve Hook changes', async () => {

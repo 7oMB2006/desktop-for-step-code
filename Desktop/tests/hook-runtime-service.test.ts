@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { HookRunnerError } from '../electron/hook-runner';
+import { HookRunnerError, type TrustedHookScript } from '../electron/hook-runner';
 import { hookPost, inspectHookExecutable, parseHookResourceDraft } from '../electron/hook-runtime-actions';
 import { HookRuntimeService, hookProjectPath, type HookRuntimeOwner } from '../electron/hook-runtime-service';
 import { parseHookRecord, parseHookRuntimeDeclaration, parseHookRuntimeOutput, parseHookRuntimeScope } from '../electron/hook-runtime-schema.mjs';
@@ -40,6 +40,7 @@ async function fixture(t: TestContext) {
     reply: {} as unknown, trusted: true,
     run: undefined as undefined | ((signal: AbortSignal, input: HookRuntimeInput) => Promise<unknown>),
     recipe: undefined as undefined | ((cwd: string, signal: AbortSignal) => Promise<void>),
+    script: undefined as TrustedHookScript | undefined, localRuns: 0,
     setPlugin(handlers: HookRuntimeHandler[], fingerprint = 'c'.repeat(64)) {
       if (!handlers.length) { plugins = []; return; }
       const runtime = parseHookRuntimeDeclaration({ apiVersion: 1, abi: 'wasm-json-v1', handlers });
@@ -59,8 +60,16 @@ async function fixture(t: TestContext) {
         return config.run ? config.run(signal!, input) : config.reply;
       },
       validateCommunity: async () => {},
-      inspectLocalScript: async () => { throw new Error('not installed'); },
-      runLocal: async () => { throw new Error('not installed'); },
+      inspectLocalScript: async (path: string, args: string[]) => {
+        if (!config.script || config.script.path !== path) throw new Error('not installed');
+        assert.deepEqual(args, config.script.args);
+        return config.script;
+      },
+      runLocal: async () => {
+        if (!config.script) throw new Error('not installed');
+        ++config.localRuns;
+        return config.reply;
+      },
       runRecipe: async (_path: string, _args: string[], cwd: string, signal: AbortSignal) => {
         if (!config.recipe) throw new Error('not installed');
         return config.recipe(cwd, signal);
@@ -201,6 +210,109 @@ test('optional handlers preserve upstream permission on transport failure, but n
   for (const path of ['../escape.txt', '/absolute.txt', 'C:streams', 'one\\two.txt', 'NUL.txt', 'folder/..', 'folder /a']) {
     assert.equal(hookProjectPath(path), undefined);
   }
+});
+
+test('managed tasks inherit the parent grant but expose and amend paths only in the verified checkout', async t => {
+  const f = await fixture(t);
+  const parent = (await f.opts.projectRoot(firstProject))!, checkout = join(f.root, 'managed-task');
+  const target = 'target.txt', parentOnly = 'parent-only.txt';
+  await mkdir(join(parent, projectPath), { recursive: true });
+  await mkdir(join(parent, target));
+  await mkdir(join(checkout, parentOnly), { recursive: true });
+  await mkdir(join(checkout, 'src'));
+  await writeFile(join(checkout, projectPath), 'fixture');
+  await writeFile(join(parent, parentOnly), 'fixture');
+  f.config.setPlugin([handler(grantScope)]);
+  await f.authorize(grantScope.id, true);
+  f.config.reply = { decision: { kind: 'amend', changes: { path: target } } };
+  assert.equal(await f.service.before(f.owner(), 'tool.beforeExecute', candidate), undefined);
+  assert.deepEqual(f.inputs.at(-1)?.event.payload, { category: 'write' });
+  const task = { ...f.owner(), taskWorktree: checkout, verifyTaskWorkspace: async () => true };
+  const ticket = await f.service.before(task, 'tool.beforeExecute', candidate);
+  assert.ok(ticket);
+  assert.equal(ticket.path, target);
+  assert.deepEqual(f.inputs.at(-1)?.event.payload, { category: 'write', projectPath });
+  assert.equal(Object.hasOwn(f.inputs.at(-1)!.event, 'taskWorktree'), false);
+  assert.equal(await f.service.revalidate(task, ticket), true);
+  assert.equal(await f.service.revalidate(f.owner(), ticket), false);
+  assert.equal(await f.service.revalidate({ ...task, taskWorktree: parent }, ticket), false);
+  await mkdir(join(checkout, target));
+  assert.equal(await f.service.revalidate(task, ticket), false);
+  f.config.reply = { decision: { kind: 'amend', changes: { path: parentOnly } } };
+  assert.equal(await f.service.before(task, 'tool.beforeExecute', candidate), undefined);
+
+  const noHandler = await f.service.before(task, 'prompt.beforeSubmit', {});
+  assert.ok(noHandler);
+  f.config.trusted = false;
+  assert.equal(await f.service.before(task, 'prompt.beforeSubmit', {}), undefined);
+  assert.equal(await f.service.revalidate(task, noHandler), false);
+});
+
+test('a synchronous trusted local Hook cannot launch for a stale task checkout', async t => {
+  const f = await fixture(t);
+  const taskWorktree = join(f.root, 'managed-task');
+  await mkdir(taskWorktree);
+  const script = f.config.script = { path: join(f.root, 'fixture.cjs'), sha256: '1'.repeat(64), bytes: 1, args: [],
+    interpreter: { kind: 'node', path: process.execPath, identity: '2'.repeat(64) } };
+  const proposal = await f.service.chooseLocal(script.path, { scope: grantScope, args: [] });
+  await f.service.authorizeLocal({ ticket: proposal.ticket, projectRef: firstProject, protection: true, bindings: {} }, async () => {});
+  f.config.reply = { decision: { kind: 'continue' } };
+  let available = false, checked = 0;
+  const owner = { ...f.owner(), verifyTaskWorkspace: async () => { ++checked; return available; } };
+  const task = { ...owner, taskWorktree };
+  assert.equal(await f.service.before(task, 'tool.beforeExecute', candidate), undefined);
+  assert.equal(f.config.localRuns, 0);
+  assert.equal(checked, 1);
+  assert.ok(await f.service.before(owner, 'tool.beforeExecute', candidate), 'ordinary local Hooks need no task lookup');
+  assert.equal(checked, 1);
+  available = true;
+  assert.ok(await f.service.before(task, 'tool.beforeExecute', candidate));
+  assert.equal(checked, 2);
+  assert.equal(f.config.localRuns, 2);
+});
+
+test('delayed task Hooks recheck the checkout before handlers and effects, but recipes stay in the granted parent', async t => {
+  const f = await fixture(t);
+  const scope = parseHookRuntimeScope({ ...automation, fields: ['tool.projectPath'], actions: [
+    { id: 'board', kind: 'panel.publish', fields: ['status'] }, { id: 'recipe', kind: 'command.runRecipe', fields: [] },
+  ] });
+  const parent = (await f.opts.projectRoot(firstProject))!, checkout = join(f.root, 'managed-task');
+  await mkdir(join(parent, projectPath), { recursive: true });
+  await mkdir(join(checkout, 'src'), { recursive: true });
+  const executable = join(f.root, 'fixture-recipe.exe');
+  await writeFile(executable, 'Mocked recipe, never executed', { mode: 0o700 });
+  const resource = { id: randomUUID(), revision: randomUUID(), projectRef: firstProject, name: 'Fixture recipe',
+    kind: 'command.runRecipe' as const, args: [], ...await inspectHookExecutable(executable) };
+  f.config.setPlugin([handler(scope)]);
+  await f.service.addResource(resource, f.service.epoch);
+  await f.authorize(scope.id, false, firstProject, { recipe: resource.id });
+  const calls: string[] = [];
+  f.config.recipe = async cwd => { calls.push(cwd); };
+  f.config.reply = { actions: [{ id: 'board', params: { status: 'ready' } }, { id: 'recipe', params: {} }] };
+  let available = true;
+  const task = { ...f.owner(), taskWorktree: checkout, verifyTaskWorkspace: async () => available };
+  f.service.observe(task, 'tool.finished', candidate);
+  await until(() => calls.length === 1);
+  assert.deepEqual(calls, [parent]);
+  assert.deepEqual(f.inputs[0].event.payload, { category: 'write', projectPath });
+  assert.equal((await f.service.panel(instance, firstProject)).length, 1);
+
+  let invalidateAtDispatch = false;
+  f.config.run = async () => { invalidateAtDispatch = true; return f.config.reply; };
+  const projectRoot = f.opts.projectRoot;
+  f.opts.projectRoot = async ref => {
+    if (invalidateAtDispatch) { invalidateAtDispatch = false; available = false; }
+    return projectRoot(ref);
+  };
+  f.service.observe(task, 'tool.finished', candidate);
+  await until(async () => (await f.service.settings()).history.filter(row => row.actionId && row.status === 'cancelled').length === 2);
+  assert.equal(f.inputs.length, 2, 'the observation completed before the checkout went stale');
+  assert.deepEqual(calls, [parent]);
+  assert.equal((await f.service.panel(instance, firstProject)).length, 1);
+
+  f.service.observe(task, 'tool.finished', candidate);
+  await until(async () => (await f.service.settings()).history.some(row => !row.actionId && row.status === 'cancelled'));
+  assert.equal(f.inputs.length, 2, 'stale task jobs do not start another handler');
 });
 
 test('async state and panel are grant-and-project scoped; reports are structured and stopped work is not replayed', async t => {

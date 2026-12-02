@@ -1,17 +1,35 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { after, before, test, type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { HookRunners, parseTrustedHookScript } from '../electron/hook-runner';
+import { buildWindowsHookJob } from '../scripts/build-windows-hook-job.mjs';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 import { hookFixtureWasm } from './fixtures/hook-runner-wasm.mjs';
 
 const runtimeNode = resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node');
 const node = await realpath(existsSync(runtimeNode) ? runtimeNode : process.execPath);
-const job = resolve('electron/windows-runtime-job.ps1');
+let job = resolve('runtime/windows-hook-job.exe');
+let jobFixture: string | undefined;
+let jobSha256: string | undefined;
+before(async () => {
+  if (process.platform !== 'win32') return;
+  if (existsSync(job)) {
+    jobSha256 = createHash('sha256').update(await readFile(job)).digest('hex');
+    assert.equal(JSON.parse(await readFile('runtime/manifest.json', 'utf8')).windowsHookJobSha256, jobSha256);
+  }
+  else {
+    jobFixture = await mkdtemp(join(process.env.DESKTOP_TEST_SCRATCH ?? tmpdir(), 'dfsc-hook-job-build-'));
+    job = join(jobFixture, 'windows-hook-job.exe');
+    jobSha256 = await buildWindowsHookJob(job);
+  }
+});
+after(async () => { if (jobFixture) await removeTestProfile(jobFixture); });
+
 const builds = new Map<string, Promise<Uint8Array>>();
 function compile(base: string) {
   let compiled = builds.get(base);
@@ -22,7 +40,7 @@ function compile(base: string) {
   }
   return compiled;
 }
-async function create(t: TestContext, interpreterSha256?: string) {
+async function create(t: TestContext, interpreterSha256?: string, jobMode: 'staged' | 'missing' | 'undeclared' | 'copy' = 'staged') {
   const profile = await realpath(await mkdtemp(join(process.env.DESKTOP_TEST_SCRATCH ?? tmpdir(), 'dfsc-hook-runner-')));
   const workerPath = join(profile, 'worker.cjs');
   const localWorkerPath = join(profile, 'local-worker.cjs');
@@ -30,9 +48,13 @@ async function create(t: TestContext, interpreterSha256?: string) {
     compile('hook-runner-worker').then(bytes => writeFile(workerPath, bytes)),
     compile('hook-local-worker').then(bytes => writeFile(localWorkerPath, bytes)),
   ]);
-  const runners = new HookRunners(node, join(profile, 'work'), { workerPath, localWorkerPath, windowsJobPath: job, interpreterSha256 });
+  const windowsHookJobPath = jobMode === 'missing' || jobMode === 'copy' ? join(profile, 'windows-hook-job.exe') : job;
+  if (jobMode === 'copy') await copyFile(job, windowsHookJobPath);
+  const options = { workerPath, localWorkerPath, interpreterSha256, windowsHookJobPath,
+    windowsHookJobSha256: jobMode === 'undeclared' ? undefined : jobSha256 };
+  const runners = new HookRunners(node, join(profile, 'work'), options);
   t.after(async () => { await runners.dispose(); await removeTestProfile(profile); });
-  return { runners, profile };
+  return { runners, profile, windowsHookJobPath };
 }
 const cases = { matching: { type: 'tool.finished' }, expected: { kind: 'block' } };
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -95,16 +117,22 @@ test('trusted local execution authenticates script and interpreter, strips envir
   t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
   await writeFile(path, "let text = ''; process.stdin.on('data', chunk => text += chunk).on('end', () => {"
     + "process.stdout.write(JSON.stringify({ body: JSON.parse(text), args: process.argv.slice(2), inherited: !!process.env.DFSC_TEST_HOOK_MARKER })); });");
-  const receipt = parseTrustedHookScript(JSON.parse(JSON.stringify(await runners.inspectLocalScript(path, ['two words', '--fixed']))));
+  const args = ['two words', '--fixed', '', String.raw`quoted \"text" and trailing` + '\\\\',
+    '\u8def\u5f84\u{1f642}'.repeat(64), ...Array(11).fill('x'.repeat(256))];
+  const receipt = parseTrustedHookScript(JSON.parse(JSON.stringify(await runners.inspectLocalScript(path, args))));
   assert.equal(receipt.interpreter.kind, 'node');
   assert.equal(receipt.bytes, (await lstat(path)).size);
-  assert.deepEqual(await runners.runLocal(receipt, cases.matching), { body: cases.matching, args: ['two words', '--fixed'], inherited: false });
+  const input = { ...cases.matching, text: '\u8def\u5f84\u{1f642}'.repeat(256) };
+  assert.deepEqual(await runners.runLocal(receipt, input), { body: input, args, inherited: false });
   await assert.rejects(runners.runLocal({ ...receipt, interpreter: { ...receipt.interpreter, identity: '0'.repeat(64) } }, {}), { code: 'stale-script' });
   await writeFile(path, "process.stdout.write('{\"changed\": true}')");
   await assert.rejects(runners.runLocal(receipt, {}), { code: 'stale-script' });
   const fresh = await runners.inspectLocalScript(path);
   assert.deepEqual(await runners.runLocal(fresh, {}), { changed: true });
   await assert.rejects(runners.inspectLocalScript(path, ['bad\0value']), { code: 'invalid-input' });
+  await assert.rejects(runners.inspectLocalScript(path, ['\ud800']), { code: 'invalid-input' });
+  await assert.rejects(runners.inspectLocalScript(path, Array(1)), { code: 'invalid-input' });
+  await assert.rejects(runners.inspectLocalScript(path, [...args, 'too many']), { code: 'invalid-input' });
 });
 
 test('a changed staged binary hash and aliases do not become local script approvals', async t => {
@@ -148,26 +176,58 @@ test('rejects recipes beyond their approved argv or Windows quoted command limit
   }
 });
 
+const windowsOnly = { skip: process.platform !== 'win32' };
+for (const mode of ['missing', 'undeclared', 'copy'] as const) {
+  test(`Windows native hooks refuse the ${mode === 'copy' ? 'changed' : mode} launcher without disabling managed hooks`, windowsOnly, async t => {
+    const trusted = await create(t);
+    const { runners, profile, windowsHookJobPath } = await create(t, undefined, mode);
+    const path = join(profile, 'local.cjs');
+    const marker = join(profile, 'uncontained.txt');
+    await writeFile(path, "require('node:fs').writeFileSync(process.argv[2], 'unexpected'); process.stdout.write('null');");
+    const receipt = await trusted.runners.inspectLocalScript(path, [marker]);
+    if (mode === 'copy') {
+      assert.deepEqual(await runners.inspectLocalScript(path, [marker]), receipt);
+      await writeFile(windowsHookJobPath, Buffer.concat([await readFile(windowsHookJobPath), Buffer.of(1)]));
+    }
+    await assert.rejects(runners.inspectLocalScript(path), { code: 'unavailable' });
+    await assert.rejects(runners.runLocal(receipt, {}), { code: 'unavailable' });
+    await assert.rejects(runners.runRecipe(node, ['-e', "require('node:fs').writeFileSync('uncontained.txt', 'unexpected')"], profile),
+      { code: 'unavailable' });
+    assert.equal(existsSync(marker), false);
+    assert.deepEqual(await runners.runCommunity(hookFixtureWasm(cases.expected), cases.matching), cases.expected);
+  });
+}
+
 test('cancelled local script cannot leave its cooperating child process running', async t => {
   const { runners, profile } = await create(t);
   const path = join(profile, 'local.cjs');
   const pids = join(profile, 'pids.txt');
   await writeFile(path, "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 99999)'],"
     + " { stdio: 'ignore', windowsHide: true });"
-    + " require('node:fs').writeFileSync(process.argv[2], JSON.stringify([process.pid, child.pid])); setInterval(() => {}, 99999);");
+    + " const fs = require('node:fs'), ready = process.argv[2];"
+    + " fs.writeFileSync(ready + '.part', JSON.stringify([process.pid, child.pid])); fs.renameSync(ready + '.part', ready);"
+    + " setInterval(() => {}, 99999);");
   const receipt = await runners.inspectLocalScript(path, [pids]);
   const ctrl = new AbortController();
-  const run = assert.rejects(runners.runLocal(receipt, {}, ctrl.signal), { code: 'aborted' });
+  const run = runners.runLocal(receipt, {}, ctrl.signal);
+  const settled = run.then(
+    () => new Error('Local script completed before publishing its process IDs'),
+    cause => new Error('Local script failed before publishing its process IDs', { cause }),
+  );
   t.after(() => ctrl.abort());
-  const until = Date.now() + 2600;
-  while (!existsSync(pids) && Date.now() < until) await delay(25);
   let children: number[];
   try {
-    children = JSON.parse(await readFile(pids, 'utf8'));
+    for (;;) {
+      try { children = JSON.parse(await readFile(pids, 'utf8')); break; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      const early = await Promise.race([settled, delay(25)]);
+      if (early) throw early;
+    }
+    assert.equal(children.length, 2);
+    assert.ok(children.every(pid => Number.isSafeInteger(pid) && pid > 0));
+    for (const pid of children) process.kill(pid, 0);
   } finally { ctrl.abort(); }
-  assert.equal(children.length, 2);
-  assert.ok(children.every(pid => Number.isSafeInteger(pid) && pid > 0));
-  await run;
+  await assert.rejects(run, { code: 'aborted' });
   await runners.dispose();
   for (const pid of children) {
     const expires = Date.now() + 1500;

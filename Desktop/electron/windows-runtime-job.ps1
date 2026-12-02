@@ -1,9 +1,10 @@
 param([string]$Spec, [string]$Verify, [string]$PreviewJob, [int]$PreviewPort, [long]$PreviewStartedAt,
-  [string]$CheckNoPayload, [int]$RootPid, [switch]$ReadRecipeSpec)
+  [string]$CheckNoPayload, [int]$RootPid, [string]$BuildHookJob)
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
+$source = @'
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -156,15 +157,6 @@ public static class DfscRuntimeJob {
       return pids.Length > 0;
     } finally { CloseHandle(job); }
   }
-  public static string ReadRecipeSpec() {
-    var value = new StringBuilder();
-    for (int character; (character = Console.In.Read()) != '\n';) {
-      if (character < 0x20 || character > 0x7e || value.Length >= 256 * 1024)
-        throw new InvalidOperationException("Invalid recipe launch spec");
-      value.Append((char)character);
-    }
-    return value.ToString();
-  }
   public static int Run(string name, string executable, string[] args, string cwd) {
     var command = new StringBuilder(Quote(executable));
     foreach (string arg in args) command.Append(" ").Append(Quote(arg));
@@ -208,7 +200,54 @@ public static class DfscRuntimeJob {
     }
   }
 }
+public static class DfscHookJob {
+  static readonly Encoding StrictUtf16 = new UnicodeEncoding(false, false, true);
+  static byte[] ReadExact(BinaryReader reader, int size) {
+    byte[] data = reader.ReadBytes(size);
+    if (data.Length != size) throw new EndOfStreamException();
+    return data;
+  }
+  static string ReadText(BinaryReader reader) {
+    string value = StrictUtf16.GetString(ReadExact(reader, reader.ReadUInt16() * 2));
+    if (value.IndexOf('\0') >= 0) throw new InvalidDataException();
+    return value;
+  }
+  public static int Main() {
+    try {
+      byte[] data;
+      // Read exactly one launch frame. The child's payload starts at the next byte
+      // on this same inherited handle; a buffering text reader would consume it.
+      using (var pipe = new BinaryReader(Console.OpenStandardInput(0), Encoding.UTF8, true)) {
+        int size = pipe.ReadInt32();
+        if (size < 3 || size > 140 * 1024) throw new InvalidDataException();
+        data = ReadExact(pipe, size);
+      }
+      using (var reader = new BinaryReader(new MemoryStream(data, false))) {
+        if (reader.ReadByte() != 1) throw new InvalidDataException();
+        int count = reader.ReadUInt16();
+        if (count > 24) throw new InvalidDataException();
+        string job = ReadText(reader), executable = ReadText(reader), cwd = ReadText(reader);
+        const string prefix = @"Local\DFSC-";
+        Guid guid;
+        if (!job.StartsWith(prefix, StringComparison.Ordinal) || job.Length != prefix.Length + 36
+          || !Guid.TryParseExact(job.Substring(prefix.Length), "D", out guid)) throw new InvalidDataException();
+        var args = new string[count];
+        for (int i = 0; i < count; i++) args[i] = ReadText(reader);
+        if (reader.BaseStream.Position != reader.BaseStream.Length) throw new InvalidDataException();
+        return DfscRuntimeJob.Run(job, executable, args, cwd);
+      }
+    } catch {
+      Console.Error.WriteLine("Desktop hook job failed.");
+      return 1;
+    }
+  }
+}
 '@
+if ($BuildHookJob) {
+  Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly $BuildHookJob
+  exit 0
+}
+Add-Type -TypeDefinition $source
 try {
   if ($CheckNoPayload) {
     if ($CheckNoPayload -notmatch '^Local\\DFSC-[a-f0-9-]{36}$' -or $RootPid -lt 1) { exit 2 }
@@ -225,16 +264,6 @@ try {
     if ($Verify -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }
     if ([DfscRuntimeJob]::Released($Verify)) { exit 0 }
     exit 1
-  }
-  if ($ReadRecipeSpec) {
-    if ($Spec) { exit 2 }
-    $launch = [DfscRuntimeJob]::ReadRecipeSpec() | ConvertFrom-Json
-    if ($launch.job -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }
-    $unicode = [Text.UnicodeEncoding]::new($false, $false, $true)
-    $executable = $unicode.GetString([Convert]::FromBase64String($launch.node))
-    $cwd = $unicode.GetString([Convert]::FromBase64String($launch.cwd))
-    $arguments = @(foreach ($argument in $launch.args) { $unicode.GetString([Convert]::FromBase64String($argument)) })
-    exit [DfscRuntimeJob]::Run($launch.job, $executable, [string[]]$arguments, $cwd)
   }
   $launch = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Spec)) | ConvertFrom-Json
   if ($launch.job -notmatch '^Local\\DFSC-[a-f0-9-]{36}$') { exit 2 }

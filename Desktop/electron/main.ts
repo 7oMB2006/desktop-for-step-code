@@ -927,7 +927,8 @@ const hooks = new HooksService({
   },
 });
 const hookRunners = new HookRunners(nodePath, join(app.getPath('userData'), 'desktop-plugins', 'hook-execution'),
-  { interpreterSha256: hookExecutionAvailable ? runtimeManifest.nodeSha256 : undefined });
+  { interpreterSha256: hookExecutionAvailable ? runtimeManifest.nodeSha256 : undefined,
+    windowsHookJobSha256: runtimeManifest.windowsHookJobSha256 });
 const hookRuntime = new HookRuntimeService({
   root: app.getPath('userData'), supported: hookExecutionAvailable, runners: hookRunners,
   projects: () => hookProjects.list(), projectRoot: ref => hookProjects.authorizedRoot(ref),

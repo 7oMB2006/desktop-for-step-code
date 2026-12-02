@@ -1,18 +1,21 @@
 import { lstat, mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import { hookArgv, HookInterpreter, hookPathEqual, parseTrustedHookScript, readTrustedHookSource, type TrustedHookScript } from './hook-local-runner';
+import { hookArgv, HookExecutableIdentity, hookPathEqual, parseTrustedHookScript, readTrustedHookSource, type TrustedHookScript } from './hook-local-runner';
 import {
   HookRunnerError, hookInputBytes, hookManagedDeadlineMs, hookMemoryPages, hookModuleBytes, hookTableEntries,
 } from './hook-runner-abi';
 import { launchHookChild, windowsRecipeFits } from './hook-runner-process';
-import { hookArgs } from './hook-runtime-actions';
+import { hookArgs, hookHash } from './hook-runtime-actions';
 
 export { HookRunnerError, type HookRunnerFailure, managedHookAbi } from './hook-runner-abi';
 export { parseTrustedHookScript, type TrustedHookScript } from './hook-local-runner';
 
 type Lane = 'sync' | 'async' | 'recipe';
 type Active = { controller: AbortController; done: Promise<void> };
-interface Options { workerPath?: string; localWorkerPath?: string; windowsJobPath?: string; interpreterSha256?: string }
+interface Options {
+  workerPath?: string; localWorkerPath?: string; interpreterSha256?: string;
+  windowsHookJobPath?: string; windowsHookJobSha256?: string;
+}
 const limits: Record<Lane, number> = { sync: 2, async: 2, recipe: 2 };
 const localDeadlineMs = 4_000;
 const recipeDeadlineMs = 60_000;
@@ -44,18 +47,21 @@ function packet(module: Uint8Array, input: Buffer | undefined) {
 /** Managed WASM and deliberately trusted local code share quotas, not capabilities. */
 export class HookRunners {
   private readonly active = new Map<Active, Lane>();
-  private readonly interpreter: HookInterpreter;
+  private readonly interpreter: HookExecutableIdentity;
   private readonly workerPath: string;
   private readonly localWorkerPath: string;
-  private readonly jobPath: string;
+  private readonly windowsHookJob?: HookExecutableIdentity;
   private source?: string;
   private localSource?: string;
   private disposed = false;
   constructor(node: string, private readonly scratch: string, options: Options = {}) {
-    this.interpreter = new HookInterpreter(node, options.interpreterSha256);
+    this.interpreter = new HookExecutableIdentity(node, options.interpreterSha256);
     this.workerPath = options.workerPath ?? join(__dirname, 'hook-runner-worker.cjs');
     this.localWorkerPath = options.localWorkerPath ?? join(__dirname, 'hook-local-worker.cjs');
-    this.jobPath = options.windowsJobPath ?? join(dirname(dirname(node)), 'windows-runtime-job.ps1');
+    if (process.platform === 'win32' && hookHash(options.windowsHookJobSha256)) {
+      const jobPath = options.windowsHookJobPath ?? join(dirname(dirname(node)), 'windows-hook-job.exe');
+      this.windowsHookJob = new HookExecutableIdentity(jobPath, options.windowsHookJobSha256, 1024 * 1024);
+    }
   }
 
   private invoke<T>(lane: Lane, deadline: number, outer: AbortSignal | undefined,
@@ -108,7 +114,13 @@ export class HookRunners {
     const node = await this.interpreter.inspect(signal);
     const source = this.source ??= await trustedWorkerSource(this.workerPath);
     return launchHookChild({ mode: 'wasm', executable: node.path, args: [...managedOptions, '-e', source], cwd, temp: cwd,
-      jobPath: this.jobPath, input: packetBytes, signal });
+      input: packetBytes, signal });
+  }
+
+  private async trustedWindowsHookJob(signal: AbortSignal): Promise<string | undefined> {
+    if (process.platform !== 'win32') return;
+    if (!this.windowsHookJob) throw new HookRunnerError('unavailable');
+    return (await this.windowsHookJob.inspect(signal)).path;
   }
 
   async validateCommunity(bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
@@ -124,9 +136,10 @@ export class HookRunners {
   async inspectLocalScript(path: string, args: readonly string[] = [], signal?: AbortSignal): Promise<TrustedHookScript> {
     const argv = hookArgv(args);
     return this.invoke('async', localDeadlineMs, signal, async current => {
+      await this.trustedWindowsHookJob(current);
       const { canonical, source, digest } = await readTrustedHookSource(path, current);
       const interpreter = await this.interpreter.inspect(current);
-      return { path: canonical, sha256: digest, bytes: source.length, args: argv, interpreter };
+      return { path: canonical, sha256: digest, bytes: source.length, args: argv, interpreter: { kind: 'node', ...interpreter } };
     });
   }
 
@@ -140,11 +153,12 @@ export class HookRunners {
       const worker = this.localSource ??= await trustedWorkerSource(this.localWorkerPath);
       const directory = await mkdtemp(join(await this.scratchDirectory(), 'local-'));
       try {
+        const windowsHookJobPath = await this.trustedWindowsHookJob(current);
         const size = Buffer.alloc(4);
         size.writeUInt32LE(source.byteLength, 0);
         return await launchHookChild({ mode: 'local', executable: node.path,
           args: ['--no-global-search-paths', '--input-type=commonjs', '-e', worker, '--', digest, ...trusted.args],
-          cwd: directory, temp: directory, jobPath: this.jobPath, input: Buffer.concat([size, source, json]), signal: current });
+          cwd: directory, temp: directory, windowsHookJobPath, input: Buffer.concat([size, source, json]), signal: current });
       } finally {
         // Never recursively delete content trusted local code could have created.
         await rmdir(directory).catch(() => {});
@@ -167,7 +181,8 @@ export class HookRunners {
     const argv = this.validateRecipe(executable, args, cwd);
     await this.invoke('recipe', recipeDeadlineMs, signal, async current => {
       const temp = await this.scratchDirectory();
-      await launchHookChild({ mode: 'recipe', executable, args: argv, cwd, temp, jobPath: this.jobPath, signal: current });
+      const windowsHookJobPath = await this.trustedWindowsHookJob(current);
+      await launchHookChild({ mode: 'recipe', executable, args: argv, cwd, temp, windowsHookJobPath, signal: current });
     });
   }
 

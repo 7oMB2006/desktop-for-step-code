@@ -19,7 +19,7 @@ export interface HookChild {
   args: string[];
   cwd: string;
   temp: string;
-  jobPath: string;
+  windowsHookJobPath?: string;
   input?: Buffer;
   signal: AbortSignal;
 }
@@ -47,8 +47,24 @@ export function windowsRecipeFits(executable: string, args: readonly string[], c
   return command + 1 <= 32_767 && cwd.length + 1 <= 32_767;
 }
 
+function windowsHookFrame(job: string, executable: string, args: string[], cwd: string): Buffer {
+  if (args.length > 24 || !windowsRecipeFits(executable, args, cwd)) throw new HookRunnerError('invalid-input');
+  const fields = [job, executable, cwd, ...args].map(value => Buffer.from(value, 'utf16le'));
+  const size = fields.reduce((bytes, field) => bytes + 2 + field.length, 3);
+  const frame = Buffer.alloc(4 + size);
+  frame.writeUInt32LE(size);
+  frame.writeUInt8(1, 4);
+  frame.writeUInt16LE(args.length, 5);
+  let offset = 7;
+  for (const field of fields) {
+    frame.writeUInt16LE(field.length / 2, offset);
+    offset += field.copy(frame, offset + 2) + 2;
+  }
+  return frame;
+}
+
 export function launchHookChild(spec: HookChild): Promise<unknown> {
-  const { args, mode, cwd, temp, jobPath, signal } = spec;
+  const { args, mode, cwd, temp, windowsHookJobPath, signal } = spec;
   if (signal.aborted) throw new HookRunnerError('aborted');
   const managed = mode === 'wasm';
   let executable = spec.executable;
@@ -57,19 +73,13 @@ export function launchHookChild(spec: HookChild): Promise<unknown> {
   let job: string | undefined;
   const group = !managed && process.platform !== 'win32';
   if (!managed && process.platform === 'win32') {
-    // Assignment at creation and kill-on-close prevent a cancellation race on Windows.
+    // The staged helper assigns the job at creation and holds its kill-on-close handle.
+    if (!windowsHookJobPath) throw new HookRunnerError('unavailable');
     job = `Local\\DFSC-${randomUUID()}`;
-    executable = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
-    launchArgs = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', jobPath];
-    if (mode === 'recipe') {
-      // The spec can exceed PowerShell's argv limit even if the real command fits.
-      // Encode each string so the PowerShell JSON parser cannot coerce literal argv.
-      const encode = (value: string) => Buffer.from(value, 'utf16le').toString('base64');
-      launchArgs.push('-ReadRecipeSpec');
-      input = Buffer.from(JSON.stringify({ job, node: encode(spec.executable), args: args.map(encode), cwd: encode(cwd) }) + '\n', 'ascii');
-    } else {
-      launchArgs.push('-Spec', Buffer.from(JSON.stringify({ job, node: spec.executable, args, cwd }), 'utf8').toString('base64'));
-    }
+    executable = windowsHookJobPath;
+    launchArgs = [];
+    const frame = windowsHookFrame(job, spec.executable, args, cwd);
+    input = input ? Buffer.concat([frame, input]) : frame;
   }
   return new Promise((resolve, reject) => {
     const child = spawn(executable, launchArgs, { cwd, env: hookProcessEnv(temp, !managed), shell: false,

@@ -7,7 +7,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const profile = await mkdtemp(join(tmpdir(), 'step-subagent-status-'));
-await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'dark', workspaces: [] }));
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+  language: 'zh', theme: 'dark', workspaces: [], interfaceSettings: { preset: 'standard' },
+}));
 await mkdir('test-results', { recursive: true });
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;

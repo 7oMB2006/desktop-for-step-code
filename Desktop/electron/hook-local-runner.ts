@@ -26,10 +26,12 @@ export function hookPathEqual(a: string, b: string) {
 }
 
 export function hookArgv(value: unknown) {
-  if (!Array.isArray(value) || value.length > 16
-    || !value.every(arg => typeof arg === 'string' && arg.length <= 256 && !/[\x00-\x1f\x7f]/u.test(arg)))
+  if (!Array.isArray(value) || value.length > 16) throw new HookRunnerError('invalid-input');
+  const argv = [...value];
+  if (!argv.every((arg): arg is string => typeof arg === 'string' && arg.length <= 256
+    && !/[\x00-\x1f\x7f\ud800-\udfff]/u.test(arg)))
     throw new HookRunnerError('invalid-input');
-  return [...value] as string[];
+  return argv;
 }
 
 export function parseTrustedHookScript(value: unknown): TrustedHookScript {
@@ -88,34 +90,34 @@ export async function readTrustedHookSource(path: string, signal: AbortSignal, s
   }
 }
 
-export class HookInterpreter {
+export class HookExecutableIdentity {
   private verified?: { stamp: string; identity: string };
-  constructor(readonly node: string, private readonly expected?: string) {}
+  constructor(private readonly path: string, private readonly expected?: string, private readonly maxBytes = maxInterpreter) {}
 
-  async inspect(signal: AbortSignal): Promise<TrustedHookScript['interpreter']> {
+  async inspect(signal: AbortSignal): Promise<{ path: string; identity: string }> {
     try {
-      const { canonical, stamp: before, size } = await regular(this.node, maxInterpreter);
+      const { canonical, stamp: before, size } = await regular(this.path, this.maxBytes);
       signal.throwIfAborted();
       const cached = this.verified;
-      if (cached?.stamp === before) return { kind: 'node', path: canonical, identity: cached.identity };
+      if (cached?.stamp === before) return { path: canonical, identity: cached.identity };
       const handle = await open(canonical, openFlags);
       try {
-        if (stamp(await handle.stat({ bigint: true })) !== before) throw new Error('interpreter changed');
-        const hash = createHash('sha256'), buffer = Buffer.alloc(1024 * 1024);
+        if (stamp(await handle.stat({ bigint: true })) !== before) throw new Error('executable changed');
+        const hash = createHash('sha256'), buffer = Buffer.alloc(Math.min(size, 1024 * 1024));
         let cursor = 0;
         while (cursor < size) {
           signal.throwIfAborted();
           const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - cursor), cursor);
-          if (!bytesRead) throw new Error('interpreter changed');
+          if (!bytesRead) throw new Error('executable changed');
           hash.update(buffer.subarray(0, bytesRead));
           cursor += bytesRead;
         }
-        if (stamp(await handle.stat({ bigint: true })) !== before || (await regular(this.node, maxInterpreter)).stamp !== before)
-          throw new Error('interpreter changed');
+        if (stamp(await handle.stat({ bigint: true })) !== before || (await regular(this.path, this.maxBytes)).stamp !== before)
+          throw new Error('executable changed');
         const identity = hash.digest('hex');
-        if (this.expected !== undefined && this.expected !== identity) throw new Error('interpreter not from staged manifest');
+        if (this.expected !== undefined && this.expected !== identity) throw new Error('executable not from staged manifest');
         this.verified = { stamp: before, identity };
-        return { kind: 'node', path: canonical, identity };
+        return { path: canonical, identity };
       } finally { await handle.close(); }
     } catch {
       throw new HookRunnerError(signal.aborted ? 'aborted' : 'unavailable');

@@ -60,6 +60,10 @@ for (const name of ['compaction-configuration.mjs', 'project-instructions.mjs', 
   assert.ok(bytes.length > 0, `Missing bundled runtime helper: ${name}`);
   helpers[name] = hash(bytes);
 }
+const windowsHookJob = 'windows-hook-job.exe';
+const hookJobHash = hash(await readFile(join(runtime, windowsHookJob)));
+assert.equal(hookJobHash, manifest.windowsHookJobSha256, 'Staged Windows hook job must match its runtime manifest');
+helpers[windowsHookJob] = hookJobHash;
 
 await mkdir(output);
 const stage = join(output, 'build-app');

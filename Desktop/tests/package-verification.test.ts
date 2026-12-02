@@ -18,7 +18,8 @@ const copiedHelpers = ['admin.mjs', 'windows-runtime-job.ps1', 'capability-admin
   'runtime-compile-cache.mjs', 'remote-channel.mjs',
   'remote-channel-core.mjs', 'remote-media-channel.mjs', 'remote-card.mjs', 'remote-form.mjs'];
 const bundledHelpers = ['compaction-configuration.mjs', 'project-instructions.mjs', 'remote-markdown.mjs',
-  'session-reading-worker.mjs'];
+  'session-reading-worker.mjs', 'session-import-sources.mjs'];
+const hookJob = 'windows-hook-job.exe';
 const windowsOnly = { skip: process.platform !== 'win32' };
 
 type Fixture = { root: string; script: string; runtime: string; terminal: string; electron: string };
@@ -43,13 +44,16 @@ async function fixture(action: (value: Fixture) => Promise<void>, missing?: stri
     await symlink(terminal, join(desktop, 'terminal-runtime'), 'junction');
     await symlink(electron, join(desktop, 'node_modules/electron/dist'), 'junction');
     const node = 'Synthetic fixture bytes, never executed.';
+    const hookLauncher = 'Synthetic launcher bytes, never executed.';
     await file(join(runtime, 'node/node.exe'), node);
+    if (missing !== hookJob) await file(join(runtime, hookJob), hookLauncher);
     const patchedSources = { 'fixture/source.ts': 'fixture-source-hash' };
     const commit = 'fixture-pinned-commit';
     await file(join(repository, 'patches', defaultRuntimeBaseline, 'manifest.json'), JSON.stringify({ commit, patchedSources }));
     await file(join(runtime, 'manifest.json'), JSON.stringify({
       commit, patchedSourceHashes: patchedSources, platform: 'win32', arch: 'x64',
       nodeSha256: createHash('sha256').update(node).digest('hex'),
+      windowsHookJobSha256: createHash('sha256').update(hookLauncher).digest('hex'),
     }));
     for (const name of copiedHelpers) {
       const content = `// Synthetic copied helper: ${name}\n`;
@@ -87,7 +91,7 @@ for (const input of ['runtime', 'terminal', 'electron'] as const) {
     }));
 }
 
-for (const name of [...copiedHelpers, ...bundledHelpers]) {
+for (const name of [...copiedHelpers, ...bundledHelpers, hookJob]) {
   test(`package preflight rejects missing required helper ${name} before creating output`, windowsOnly,
     () => fixture(async value => {
       const stderr = await rejectedBeforeOutput(value, join(value.root, 'verification-output'), /ENOENT/);
@@ -107,4 +111,11 @@ test('package preflight rejects empty bundled helpers before creating output', w
     await writeFile(join(value.runtime, 'remote-markdown.mjs'), '');
     await rejectedBeforeOutput(value, join(value.root, 'verification-output'),
       /Missing bundled runtime helper: remote-markdown\.mjs/);
+  }));
+
+test('package preflight rejects a staged Windows hook job that differs from the runtime manifest', windowsOnly,
+  () => fixture(async value => {
+    await writeFile(join(value.runtime, hookJob), 'Different staged launcher bytes.');
+    await rejectedBeforeOutput(value, join(value.root, 'verification-output'),
+      /Staged Windows hook job must match its runtime manifest/);
   }));

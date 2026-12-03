@@ -81,7 +81,11 @@ export interface Snapshot { customBackground?: import('./custom-background').Cus
 export interface Snapshot { providerApplyFailed?: boolean }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
 export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
-export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo }
+export interface Preferences {
+  workspaceSourceFolders?: Record<string, import('./project-source-folders').ProjectSourceFolders>;
+  workspaceSessionProjects?: Record<string, string | null>;
+}
+export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
 export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
@@ -268,6 +272,9 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   contextMessages(runtimeId: string, sessionId: string): Promise<Message[]>;
   beginSession(workspace?: string, resume?: boolean): Promise<Snapshot>;
   chooseSessionProject(): Promise<Snapshot | null>;
+  editProjectSources(project: string): Promise<import('./project-source-folders').ProjectSourceEditorState>;
+  chooseProjectSourceFolder(editId: string): Promise<string | null>;
+  saveProjectSources(editId: string, folders: import('./project-source-folders').ProjectSourceFolders): Promise<Preferences>;
   setDraftTaskWorkspace(draftId: string, isolated: boolean): Promise<Snapshot>;
   createDraftSession(draftId: string): Promise<Snapshot>;
   sessionStartup(runtimeId: string, sessionId: string): Promise<RuntimeState['desktopStartup']>;
@@ -433,6 +440,7 @@ export interface SessionSummary {
 }
 export interface SessionStatusDetails {
   trusted?: boolean; agents?: string[]; agentsTruncated?: boolean;
+  sourceFolders?: string[];
   collaboration?: 'Plan' | 'Default'; version?: string;
   versionSource?: 'override' | 'embedded' | 'fallback'; endpoint?: string;
   provider?: string; model?: string; commit?: string; node?: string;

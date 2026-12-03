@@ -31,7 +31,8 @@ export class SessionCollaboration {
     private attachments?: SessionAttachmentExports,
     private openPreview?: (worker: SessionRuntime, url: string) => unknown,
     private playwrightPreview?: (worker: SessionRuntime, request: Record<string, unknown>, signal?: AbortSignal) => unknown,
-    private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> }) {}
+    private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> },
+    private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>) {}
 
   async start() {
     await this.attachments?.clearStale();
@@ -78,6 +79,7 @@ export class SessionCollaboration {
     this.tokens.set(token, worker);
     return {
       env: { DESKTOP_SESSION_URL: this.url, DESKTOP_SESSION_TOKEN: token, DESKTOP_CRON_STATE: '1',
+        ...(this.projectSources ? { DESKTOP_PROJECT_SOURCE_FOLDERS: '1' } : {}),
         ...(this.attachments ? { DESKTOP_SESSION_ATTACHMENTS: '1' } : {}),
         ...(this.openPreview ? { DESKTOP_BROWSER_PREVIEW: '1' } : {}),
         ...(this.playwrightPreview ? { DESKTOP_PLAYWRIGHT_PREVIEW: '1' } : {}) },
@@ -107,6 +109,15 @@ export class SessionCollaboration {
     requireSource();
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid session request');
     const data = request as Record<string, unknown>;
+    if (data.action === 'project-source-folders') {
+      const sessionId = source.state?.sessionId, rpc = source.rpc;
+      if (!this.projectSources || Object.keys(data).length !== 2 || !sessionId || data.sessionId !== sessionId)
+        throw new Error('Project source folders are unavailable');
+      const current = () => !signal?.aborted && isAuthorized() && this.pool.workers.get(source.id) === source
+        && source.rpc === rpc && source.state?.sessionId === sessionId;
+      const paths = await this.projectSources(source, current);
+      return { paths: current() ? paths : [] };
+    }
     if (data.action === 'attachments') {
       const sessionId = source.state?.sessionId;
       const rpc = source.rpc;

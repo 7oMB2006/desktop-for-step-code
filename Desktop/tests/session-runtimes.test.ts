@@ -2044,6 +2044,18 @@ test('new sessions reuse background empties only in the same workspace', async (
   await pool.stopAll();
 });
 
+test('an empty worker at the same cwd is not reused across project owners', async () => {
+  const { pool, transports, open } = fixture();
+  try {
+    const empty = await open('same-cwd');
+    const other = await pool.open('node', 'step', 'same-cwd', {}, undefined, undefined, false, worker => worker !== empty);
+    assert.notEqual(other, empty);
+    assert.equal(await pool.open('node', 'step', 'same-cwd', {}, undefined, undefined, false, worker => worker === empty), empty);
+    assert.equal(transports.length, 2);
+    assert.equal(transports[0].stopped, false);
+  } finally { await pool.stopAll(); }
+});
+
 test('restoring a saved session never reuses an unrelated empty worker', async () => {
   const { pool, transports, open } = fixture();
   const empty = await open('workspace');

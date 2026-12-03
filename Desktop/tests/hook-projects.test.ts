@@ -128,6 +128,42 @@ test('normalizing a registered alias preserves its generation but explicit reloc
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
+test('a project handle resolves only its current primary and never transfers Hook grants on a switch', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dfsc-hook-primary-'));
+  try {
+    const original = join(await realpath(directory), 'original');
+    const next = join(await realpath(directory), 'next');
+    await mkdir(original);
+    await mkdir(next);
+    const registered = [original];
+    let primary = original;
+    let generations = restoreHookWorkspaceGenerations(undefined, registered);
+    const reopen = () => new HookProjects({ registered: () => registered, directory: () => primary,
+      generation: path => generations.get(key(path)), name: () => 'Stable name', trusted: async root => root === original });
+    const initial = reopen();
+    const first = await initial.workspace(original);
+    assert.ok(first);
+    assert.equal(await initial.workspace(next), undefined);
+    assert.equal(await initial.authorizedRoot(first), original);
+
+    primary = next;
+    generations = nextHookWorkspaceGenerations(generations, registered, { relocate: original });
+    const second = await initial.workspace(next);
+    assert.ok(second && second !== first);
+    assert.equal(await initial.workspace(original), undefined);
+    assert.equal(await initial.authorizedRoot(first), undefined);
+    assert.deepEqual(await initial.list(), [{ ref: second, label: 'Stable name', trusted: false }]);
+
+    primary = original;
+    generations = nextHookWorkspaceGenerations(generations, registered, { relocate: original });
+    generations = restoreHookWorkspaceGenerations(Object.fromEntries(generations), registered);
+    const restored = reopen();
+    assert.notEqual(await restored.workspace(original), first);
+    assert.equal(await restored.authorizedRoot(first), undefined);
+    assert.equal(await restored.authorizedRoot(second), undefined);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 test('privately persisted registration metadata never treats a malformed known profile as legacy', () => {
   const first = 'C:\\Users\\test\\Workspace', alias = 'c:/users/test/workspace/';
   const legacy = restoreHookWorkspaceGenerations(undefined, [first], 'win32');

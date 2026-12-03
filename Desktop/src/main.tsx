@@ -1,5 +1,7 @@
 import { FeedbackExport } from './FeedbackExport';
 import { normalizedWorkspaceKey } from './workspace-key';
+import { projectSourceFolders } from './project-source-folders';
+import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
 import { searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
@@ -677,13 +679,15 @@ function App() {
     }
   }, [contextMenu, sessionLabelFilter, sessionLabels]);
   const [removeProject, setRemoveProject] = useState<string | null>(null);
+  const [editProject, setEditProject] = useState<{ path: string; trigger?: HTMLElement } | null>(null);
   const [sessionMove, setSessionMove] = useState<{ session: Session; destination?: string } | null>(null);
   const [workspaceAttemptIssue, setWorkspaceAttemptIssue] = useState<string | null>(null);
   const [dismissedStartupIssue, setDismissedStartupIssue] = useState<string>();
   const unavailableWorkspace = workspaceAttemptIssue ?? (!navigationTarget && data.startupWorkspaceIssue !== dismissedStartupIssue
     ? data.startupWorkspaceIssue : undefined);
+  const projectDirectory = (path: string) => projectSourceFolders(data.preferences, path, bridge?.platform ?? 'win32').primary;
   const unavailableProject = !isMini && unavailableWorkspace
-    ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(unavailableWorkspace)) : undefined;
+    ? data.preferences.workspaces.find(path => workspaceKey(projectDirectory(path)) === workspaceKey(unavailableWorkspace)) : undefined;
   const manualOrder = data.preferences.sessionSort !== 'updated';
   const reorderSession = (id: string, target: string, after: boolean) => {
     const order = reconcileSessionOrder(data.preferences.sessionOrder ?? [], data.sessions);
@@ -708,12 +712,13 @@ function App() {
     after: sessionDrag.after, workspaceTarget: sessionDrag.workspaceTarget } : null,
   [sessionDrag?.id, sessionDrag?.target, sessionDrag?.after, sessionDrag?.workspaceTarget]);
   const sidebarPreferences = useMemo<SidebarPreferences>(() => ({
-    language: data.preferences.language, workspace: data.preferences.workspace, workspaces: data.preferences.workspaces,
+    language: data.preferences.language, workspace: data.projectPath ?? (data.independent ? undefined : data.preferences.workspace),
+    workspaces: data.preferences.workspaces,
     workspaceNames: data.preferences.workspaceNames, archivedSessionIds: data.preferences.archivedSessionIds,
     sessionSort: data.preferences.sessionSort, sessionOrder: data.preferences.sessionOrder,
     pinnedWorkspaces: data.preferences.pinnedWorkspaces, collapsedWorkspaces: data.preferences.collapsedWorkspaces,
     sessionLabels: data.preferences.sessionLabels,
-  }), [data.preferences.language, data.preferences.workspace, data.preferences.workspaces, data.preferences.workspaceNames,
+  }), [data.preferences.language, data.preferences.workspace, data.projectPath, data.independent, data.preferences.workspaces, data.preferences.workspaceNames,
     data.preferences.archivedSessionIds, data.preferences.sessionSort, data.preferences.sessionOrder,
     data.preferences.pinnedWorkspaces, data.preferences.collapsedWorkspaces, data.preferences.sessionLabels]);
   const readSidebarActivities = useMemo(createSidebarActivityReader, []);
@@ -2342,7 +2347,7 @@ function App() {
   };
   const newSession = () => {
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
-    const project = data.taskWorkspace?.project;
+    const project = data.projectPath ?? data.taskWorkspace?.project;
     const workspace = project ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(project))
       : data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace;
     return applySnapshot(() => bridge!.beginSession(workspace, true));
@@ -2392,7 +2397,7 @@ function App() {
     const handler = (event: KeyboardEvent) => {
       const action = appShortcut(event, bridge?.platform);
       if (!action || !bridge || event.target instanceof Element && event.target.closest('.xterm, .user-message-editor, .session-label-context, [role="dialog"], [role="menu"]')
-        || feedbackTarget || settingsOpen || preview || renaming || removeProject || imageMenu || windowMenuOpen
+        || feedbackTarget || settingsOpen || preview || renaming || removeProject || editProject || imageMenu || windowMenuOpen
         || requests.length && approvalOpen || speechConsentOpen || projectPickerOpen) return;
       if (isMini && !['new-session', 'settings'].includes(action)) return;
       if (loading && action !== 'sidebar') return;
@@ -2643,7 +2648,18 @@ function App() {
           requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`.session-row[data-reorder-id="${CSS.escape(id)}"] > button`)?.focus());
         } finally { switching.current = false; setLoading(false); }
       }}/>}
-    {removeProject && <ProjectRemoval title={workspaceTitle(removeProject)} path={removeProject} language={data.preferences.language}
+    {editProject && bridge && <ProjectSourcesDialog project={editProject.path} name={workspaceTitle(editProject.path)}
+      trigger={editProject.trigger} language={data.preferences.language} bridge={bridge}
+      onClose={() => setEditProject(null)} onSaved={preferences => {
+        setData(value => ({ ...value, preferences: { ...preferences, workspace: value.preferences.workspace } }));
+        if (unavailableWorkspace && workspaceKey(unavailableWorkspace) === workspaceKey(projectDirectory(editProject.path))
+          && workspaceKey(projectSourceFolders(preferences, editProject.path, bridge.platform ?? 'win32').primary) !== workspaceKey(unavailableWorkspace)) {
+          setWorkspaceAttemptIssue(null); setDismissedStartupIssue(unavailableWorkspace); setError('');
+        }
+        setEditProject(null);
+        setNotice({ id: ++nextNoticeId.current, message: t('源文件夹已保存', 'Source folders saved'), type: 'info' });
+      }}/>}
+    {removeProject && <ProjectRemoval title={workspaceTitle(removeProject)} path={projectDirectory(removeProject)} language={data.preferences.language}
       onCancel={() => setRemoveProject(null)} onConfirm={async () => {
         const result = await run(() => bridge!.removeWorkspace(removeProject));
         if (!result) return false;
@@ -2653,6 +2669,10 @@ function App() {
       canAdd={Boolean(bridge) && attachments.length < MAX_ATTACHMENTS}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
     {contextMenu?.type === 'workspace' && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
+      <button role="menuitem" disabled={!bridge || loading || Boolean(navigationTarget)} onClick={() => {
+        setEditProject({ path: contextMenu.id, trigger: contextMenu.trigger });
+        setContextMenu(null);
+      }}><SettingsIcon size={15}/>{t('编辑项目…', 'Edit project...')}</button>
       <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={!bridge || loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
         <button role="menuitem" onClick={() => {
           const key = workspaceKey(contextMenu.id);
@@ -2670,7 +2690,8 @@ function App() {
       close={closeSessionContext} onAction={action => bridge.changeSessionLabel(contextMenu.id, action)}>
         <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
         <button role="menuitem" disabled={!bridge || loading || !data.sessions.some(session => session.id === contextMenu.id && session.path
-          && !archived.has(session.id) && data.preferences.workspaces.some(path => workspaceKey(path) !== workspaceKey(session.cwd))) ||
+          && !archived.has(session.id) && data.preferences.workspaces.some(path => session.independent
+            || workspaceKey(path) !== workspaceKey(session.workspacePath ?? session.cwd))) ||
           data.runtimes?.some(runtime => runtime.sessionId === contextMenu.id && ['running', 'waiting'].includes(runtime.status))}
           onClick={() => {
             const session = data.sessions.find(session => session.id === contextMenu.id);
@@ -2928,7 +2949,8 @@ function App() {
               ? <StellarEmblem motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
             renderGreeting={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
               ? text => <StellarLettering text={text} motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
-            workspace={data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)} workspaces={data.preferences.workspaces}
+            workspace={data.projectPath ?? data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)}
+            workspaces={data.preferences.workspaces} directory={projectDirectory}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
             taskWorkspace={taskWorkspaceOption}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
@@ -3175,7 +3197,7 @@ function App() {
       width={browserWidth} onWidthChange={setBrowserWidth}
       replaced={desktopSideOpen || inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       expanded={inspectorExpanded && visibleRightPanel === 'browser'} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'browser')}
-      blocked={speechConsentOpen || Boolean(quitReview.request) || handleBlocked || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen || settingsOpen || Boolean(removeProject) || Boolean(sessionMove) || Boolean(preview) || renaming || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen)}
+      blocked={speechConsentOpen || Boolean(quitReview.request) || handleBlocked || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen)}
       overlay={!summarySpace} language={data.preferences.language} onClose={closeRightPanel}/>
     <FilePreviewPanel file={previewFile} open={visibleRightPanel === 'file' && !details}
       replaced={Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'file')}

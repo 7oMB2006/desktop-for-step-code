@@ -9,7 +9,7 @@ import { CapabilityService } from '../electron/capability-service';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
-import { removeWorkspace } from '../electron/workspace-management';
+import { forgetSessionWorkspace, removeWorkspace } from '../electron/workspace-management';
 import { resolveTheme } from '../src/theme';
 import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
@@ -243,6 +243,17 @@ test('Hook preload forwards only to current main IPC and blocks writes during tr
   assert.equal(f.state.resumes, 0);
 });
 
+test('project source editing stays main-only and does not apply pending provider settings', async () => {
+  const f = ipcFixture();
+  for (const method of ['editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources']) {
+    assert.equal(await f.read(method), method);
+    await assert.rejects(f.miniRead(method), /Return to the main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+  }
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
+});
+
 function hookWorkspaceWriteFixture() {
   const functions = ['queuePreferenceWrite', 'persistPreferences', 'savePreferences', 'editWorkspaceMembership',
     'saveWorkspacePreferences', 'withHookWorkspaceChange', 'retireHookWorkspace',
@@ -276,6 +287,7 @@ function hookWorkspaceWriteFixture() {
     let transition = false, startupWorkspaceIssue, startupError;
     const deletingArchived = false, sessionDraft = undefined, sessionNavigation = { busy: false }, miniNavigation = { busy: false };
     const cronWakeLaunches = { hasWorkspace: () => false }, text = value => value, pathKey = value => value;
+    const primaryWorkspace = value => value, cachedSessions = () => [];
     const preferencesFile = 'preferences.json', runtimes = { workers };
     const samePath = async (left, right) => left === right, externallyOwned = () => false;
     const taskHookWorkspaces = { required: worker => worker.cwd.startsWith('task/'), parent: worker => worker.project };
@@ -430,16 +442,19 @@ function deleteSessionFixture() {
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
   const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[],
     usagePrepared: false, usageEvicted: [] as string[] };
-  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', javascript(`
+  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', 'forgetSessionWorkspace', javascript(`
     let settingsMutation = false, transition = false;
-    const deletingArchived = false, preferences = { language: 'en', sessionLabels }, miniView = {}, window = {};
+    const deletingArchived = false, miniView = {}, window = {};
+    const preferences = { language: 'en', sessionLabels,
+      workspaceSessionProjects: { saved: '/shop', other: '/another-project' },
+      workspaceSessionRedirects: { saved: '/shop-client', other: '/another-folder' } };
     const worker = { id: 'background', state: { sessionId: 'saved' }, mutating: false, operations: 0 };
     const runtimes = { workers: new Map([[worker.id, worker]]),
       async assertIdle() {}, async remove() { state.removes++; } };
     const text = value => value, listSessions = async () => [{ id: 'saved', path: 'saved.jsonl' }];
-    let sessionCatalog = [{ id: 'saved' }], savedLabels;
+    let sessionCatalog = [{ id: 'saved' }], savedPreferences;
     const sessionLabelWrites = Promise.resolve();
-    const savePreferences = async () => { savedLabels = preferences.sessionLabels; };
+    const savePreferences = async () => { savedPreferences = structuredClone(preferences); };
     const externallyOwned = () => false;
     const cronWakeLaunches = new Set();
     const ${cronGuard.getText(file)};
@@ -463,11 +478,12 @@ function deleteSessionFixture() {
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
       reserveCronOwner: () => cronWakeLaunches.add('saved'),
       failUsage: () => { usageError = true; },
-      savedLabels: () => savedLabels,
+      savedLabels: () => savedPreferences?.sessionLabels,
+      savedPreferences: () => savedPreferences,
       invoke: async () => { const args = ['saved']; ${clause.statements.map(node => node.getText(file)).join('\n')} } };
   `));
   const labels = normalizeSessionLabels({ bySession: { saved: ['resume'], other: ['status-red'] } });
-  return { ...create(state, confirmation, entered, labels, forgetSessionLabels), state, confirm, dialogEntered };
+  return { ...create(state, confirmation, entered, labels, forgetSessionLabels, forgetSessionWorkspace), state, confirm, dialogEntered };
 }
 
 test('actual deletion refuses the update lock before prompting and rechecks it after confirmation', async () => {
@@ -497,6 +513,8 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.deepEqual(ready.state.usageEvicted, ['saved']);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
   assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
+  assert.deepEqual(ready.savedPreferences().workspaceSessionProjects, { other: '/another-project' });
+  assert.deepEqual(ready.savedPreferences().workspaceSessionRedirects, { other: '/another-folder' });
 });
 
 test('actual deletion preserves the conversation when usage history cannot be prepared', async () => {

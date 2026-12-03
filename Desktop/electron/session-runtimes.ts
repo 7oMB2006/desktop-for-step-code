@@ -602,7 +602,8 @@ export class SessionRuntimes {
     if (!worker || worker.status !== 'connected' || worker.cronGated) throw new Error('This session runtime is not connected');
     return worker;
   }
-  async open(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation, recoverModel = false) {
+  async open(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
+    recoverModel = false, canReuse: (worker: SessionRuntime) => boolean = () => true) {
     if (sessionPath || branch) return this.openWorker(node, entry, cwd, env, sessionPath, branch, true, undefined, recoverModel);
     const key = workspaceKey(cwd);
     for (;;) {
@@ -612,7 +613,7 @@ export class SessionRuntimes {
         workspaceKey(worker.cwd) === key && worker.status === 'connected' && worker.state?.sessionId &&
         !worker.messages.length && !worker.state.isStreaming && !this.isBusy(worker) && !hasBackgroundWork(worker) && !worker.mutating &&
         !worker.failed && !worker.modelUnavailable && !worker.interrupted && !worker.remoteAttached && !this.hooks.retain?.(worker) &&
-        (this.hooks.canReuseEmpty?.(worker) ?? true));
+        (this.hooks.canReuseEmpty?.(worker) ?? true) && canReuse(worker));
       const empty = candidates.find(worker => !worker.operations);
       if (empty) {
         const transport = empty.rpc;

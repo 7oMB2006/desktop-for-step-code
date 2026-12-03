@@ -32,7 +32,8 @@ class Transport implements WorkerTransport {
 async function fixture(beforePrompt?: (worker: import('../electron/session-runtimes').SessionRuntime, message: string) => Promise<void>,
   remote?: ConstructorParameters<typeof SessionCollaboration>[4], attachments?: SessionAttachmentExports,
   openPreview?: ConstructorParameters<typeof SessionCollaboration>[6],
-  desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit']) {
+  desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit'],
+  projectSources?: ConstructorParameters<typeof SessionCollaboration>[9]) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const pool: SessionRuntimes = new SessionRuntimes(event => events.push(event), () => {
@@ -42,7 +43,8 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   }, { beforePrompt, desktopHookBeforeSubmit, launch: worker => broker.attach(worker), dispose: worker => broker.detach(worker) });
   const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message));
   const broker: SessionCollaboration = new SessionCollaboration(pool, 'extension.mjs', () => 'zh',
-    (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview);
+    (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview,
+    undefined, undefined, projectSources);
   await broker.start();
   const a = await pool.open('node', 'step', 'workspace-a', {});
   const b = await pool.open('node', 'step', 'workspace-b', {});
@@ -54,6 +56,38 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   };
   return { pool, broker, queue, events, transports, a, b, close, approve };
 }
+
+test('project source lookup is scoped to the authenticated conversation and drops revoked responses', async () => {
+  let release: (() => void) | undefined, entered: (() => void) | undefined;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  let blocked = false;
+  const f = await fixture(undefined, undefined, undefined, undefined, undefined, async (worker, current) => {
+    assert.ok(current());
+    if (blocked) { entered!(); await hold; }
+    return worker.cwd === 'workspace-a' ? ['shared-fixture-directory'] : [];
+  });
+  try {
+    const call = (index: number, sessionId: string) => {
+      const env = f.transports[index].env;
+      return fetch(env.DESKTOP_SESSION_URL!, {
+        method: 'POST', headers: { authorization: `Bearer ${env.DESKTOP_SESSION_TOKEN}` },
+        body: JSON.stringify({ action: 'project-source-folders', sessionId }),
+      });
+    };
+    assert.equal(f.transports[0].env.DESKTOP_PROJECT_SOURCE_FOLDERS, '1');
+    assert.equal((await call(1, 'session-0')).status, 400);
+    assert.deepEqual(await (await call(1, 'session-1')).json(), { paths: [] });
+    assert.deepEqual(await (await call(0, 'session-0')).json(), { paths: ['shared-fixture-directory'] });
+    blocked = true;
+    const pending = call(0, 'session-0');
+    await reading;
+    f.broker.detach(f.a);
+    release!();
+    assert.deepEqual(await (await pending).json(), { paths: [] });
+    assert.equal((await call(0, 'session-0')).status, 403);
+  } finally { release!(); await f.close(); }
+});
 
 test('prose snapshots exclude thinking, tool payloads and images and bound their output', () => {
   const snapshot = publicMessages([

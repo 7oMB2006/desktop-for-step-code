@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { SessionRuntimes, taskOutcome, type DesktopHookRuntimeEvent, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, SessionRuntimes, runtimeUpdateTarget, taskOutcome,
+  type DesktopHookRuntimeEvent, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
 import { WORKSPACE_POLICY, DESKTOP_SYSTEM_POLICY, DESKTOP_CRON_POLICY, desktopSystemPolicy } from '../electron/workspace-policy';
 import type { RuntimeEvent } from '../src/contracts';
 import { QUESTION_TITLE } from '../src/questionnaire';
@@ -246,6 +247,40 @@ test('snapshot errors from the current runtime still reach the caller', async ()
       return request(type, args);
     };
     await assert.rejects(pool.read(worker), error => error === failure);
+    assert.equal(worker.operations, 0);
+  } finally { await pool.stopAll(); }
+});
+
+test('manual refresh can retire a read-only snapshot but not a session operation', async () => {
+  const transports: Transport[] = [];
+  const pool = new SessionRuntimes(() => {}, receive => {
+    const transport = new Transport(receive, 'same-session');
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => type === 'get_state'
+      ? { ...await request(type, args), isCompacting: false, pendingMessageCount: 0 }
+      : request(type, args);
+    transports.push(transport);
+    return transport;
+  });
+  try {
+    const worker = await pool.open('node', 'step', 'workspace', {});
+    const transport = transports[0], request = transport.request.bind(transport);
+    let cancelRead!: (error: Error) => void;
+    transport.request = (type, args) => type === 'get_entries'
+      ? new Promise((_resolve, reject) => { cancelRead = reject; })
+      : request(type, args);
+    transport.stop = async () => { transport.stopped = true; cancelRead(new Error('Runtime stopped')); };
+    const reading = pool.read(worker);
+    const restart = () => pool.refresh(worker, 'node', 'step', {}, { manualRestart: { validate() {} } });
+    worker.operations++;
+    await assert.rejects(restart(), /Session operation in progress/);
+    worker.operations--;
+    assert.equal(transport.stopped, false);
+    await assert.rejects(pool.refresh(worker, 'node', 'step', {}), /Session operation in progress/);
+    await Promise.all([reading, restart()]);
+    assert.equal(transport.stopped, true);
+    assert.equal(pool.active, worker);
+    assert.equal(worker.rpc, transports[1]);
     assert.equal(worker.operations, 0);
   } finally { await pool.stopAll(); }
 });
@@ -1165,8 +1200,8 @@ test('live background commands keep only their owner resident without making the
     assert.equal(transports[0].stopped, false);
     assert.equal(pool.isBusy(owner), false);
     await pool.assertIdle(owner);
-    await assert.rejects(pool.assertIdle(owner, { stopHost: true }), /bash_kill/);
-    await assert.rejects(pool.assertBackgroundCommandsMayStop(owner), /bash_kill/);
+    await assert.rejects(pool.assertIdle(owner, { stopHost: true }), BackgroundCommandsRunningError);
+    await assert.rejects(pool.assertBackgroundCommandsMayStop(owner), BackgroundCommandsRunningError);
     await pool.assertIdle(owner, { stopHost: true, allowStoppingBackgroundCommands: true });
     pool.activate(owner);
     pool.activate(active);
@@ -1227,6 +1262,72 @@ test('recycling requires a current, valid zero command count from the owning ses
     transport.request = async () => zero;
     await pool.recycle();
     assert.equal(transport.stopped, true);
+  } finally { await pool.stopAll(); }
+});
+
+test('a restart approval is usable only for the same verified command state on the same worker', async () => {
+  const { pool, open, transports } = fixture({ backgroundCommandsAvailable: () => true });
+  try {
+    const worker = await open();
+    const rpc = transports[0];
+    const base = { sessionId: rpc.sessionId, isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+    const live = { ...base, desktopBackgroundCommands: { version: 1, count: 1 } };
+    rpc.request = async () => live;
+    await assert.rejects(pool.assertIdle(worker, { stopHost: true, verifyState: true }),
+      error => error instanceof BackgroundCommandsRunningError && error.count === 1);
+    const approval = { ...runtimeUpdateTarget(worker), revision: worker.revision, count: 1 };
+    await pool.assertConfirmedRestartIdle(approval);
+    await assert.rejects(pool.assertIdle(worker, { stopHost: true }), BackgroundCommandsRunningError,
+      'An approval is never used by another maintenance operation');
+
+    for (const count of [0, 2]) {
+      rpc.request = async () => ({ ...live, desktopBackgroundCommands: { version: 1, count } });
+      await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-changed/);
+    }
+    for (const state of [base, { ...live, sessionId: 'other-session' }, { ...live, pendingMessageCount: undefined }]) {
+      rpc.request = async () => state;
+      await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-unknown/);
+    }
+    rpc.request = async () => { throw new Error('timed out'); };
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-unknown/);
+    rpc.request = async () => ({ ...live, isStreaming: true });
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /Stop this session task first/);
+    rpc.request = async () => live;
+    worker.queued = true;
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /pending messages/);
+    worker.queued = false;
+    worker.remoteAttached = true;
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /Unbind Remote/);
+    await pool.assertConfirmedRestartIdle(approval, true);
+    worker.remoteAttached = false;
+    await assert.rejects(pool.refresh(worker, 'node', 'step', {}, { manualRestart: { approval, validate() {
+      throw new Error('Origin window changed');
+    } } }), /Origin window changed/);
+    const peer = await open();
+    const oldTransport = worker.rpc;
+    worker.rpc = peer.rpc;
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-changed/);
+    worker.rpc = oldTransport;
+    assert.equal(rpc.stopped, false);
+    assert.equal(transports[1].stopped, false);
+  } finally { await pool.stopAll(); }
+});
+
+test('a positive count from an older revision cannot trigger a restart confirmation', async () => {
+  const { pool, open, transports } = fixture({ backgroundCommandsAvailable: () => true });
+  try {
+    const worker = await open();
+    const rpc = transports[0];
+    const approval = { ...runtimeUpdateTarget(worker), revision: worker.revision, count: 1 };
+    rpc.request = async () => {
+      rpc.receive({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'fixture-revision' });
+      return { sessionId: rpc.sessionId, isStreaming: false, isCompacting: false, pendingMessageCount: 0,
+        desktopBackgroundCommands: { version: 1, count: 1 } };
+    };
+    await assert.rejects(pool.assertIdle(worker, { stopHost: true }),
+      error => error instanceof BackgroundCommandStateError && !(error instanceof BackgroundCommandsRunningError));
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-changed/);
+    assert.equal(rpc.stopped, false);
   } finally { await pool.stopAll(); }
 });
 
@@ -2042,6 +2143,18 @@ test('new sessions reuse background empties only in the same workspace', async (
   assert.equal(await open('workspace-a'), next);
   assert.equal(transports.length, 3);
   await pool.stopAll();
+});
+
+test('an empty worker at the same cwd is not reused across project owners', async () => {
+  const { pool, transports, open } = fixture();
+  try {
+    const empty = await open('same-cwd');
+    const other = await pool.open('node', 'step', 'same-cwd', {}, undefined, undefined, false, worker => worker !== empty);
+    assert.notEqual(other, empty);
+    assert.equal(await pool.open('node', 'step', 'same-cwd', {}, undefined, undefined, false, worker => worker === empty), empty);
+    assert.equal(transports.length, 2);
+    assert.equal(transports[0].stopped, false);
+  } finally { await pool.stopAll(); }
 });
 
 test('restoring a saved session never reuses an unrelated empty worker', async () => {

@@ -70,7 +70,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
   runtimeId?: string; sessionId?: string; language: 'zh' | 'en'; onOpenChanges: () => void;
   tasksRequest?: number; onTasksRequestHandled?: (sequence: number) => void;
   messages?: Message[]; backgroundActivity?: import('./contracts').BackgroundLaneActivity; busy?: boolean; onOpenSubagent?: (task: SubagentDisplayTask) => void; onOpenWorkflow?: (id: string) => void; onClose?: () => void;
-  mcpBusy?: boolean; capabilityRevision?: number; onMcpChanged?: () => Promise<void>; onRestart?: () => Promise<void>; onManageMcp?: () => void;
+  mcpBusy?: boolean; capabilityRevision?: number; onMcpChanged?: () => Promise<void>; onRestart?: () => Promise<boolean>; onManageMcp?: () => void;
   onManageSkills?: () => void;
   showTaskMap?: boolean;
 }) {

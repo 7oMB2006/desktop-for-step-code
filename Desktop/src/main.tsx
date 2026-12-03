@@ -1,5 +1,7 @@
 import { FeedbackExport } from './FeedbackExport';
 import { normalizedWorkspaceKey } from './workspace-key';
+import { projectSourceFolders } from './project-source-folders';
+import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
 import { searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
@@ -43,8 +45,11 @@ import { appShortcut, shortcutLabel } from './app-shortcuts';
 import { MINI_INDEPENDENT_PROJECT, miniChatCatalog } from './mini-chat-sessions';
 import { ConversationDisclosureMemory, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { useWindowComposer } from './use-window-composer';
+import { usePastedText } from './use-pasted-text';
+import { pasteExceedsPromptLimit, savePasteOriginal } from './composer-paste';
+import { PastedTextAttachment, pastedTextName } from './PastedTextAttachment';
 import { composerErrorText, composerKey, composerOwner, type ComposerOwner, type ComposerReceipt, type WindowPresentation } from './window-conversation';
-import { imageBatchTooLarge, MAX_ATTACHMENTS, MAX_IMAGE_BYTES } from './attachment-limits';
+import { imageBatchTooLarge, MAX_ATTACHMENTS, MAX_CLIPBOARD_TEXT_LENGTH, MAX_IMAGE_BYTES } from './attachment-limits';
 import { accountRemoteError, type AccountRemoteReason } from './account-remote';
 import './session-navigation.css';
 import { startupBlocked, startupNeedsAttention, startupWaiting } from './runtime-startup';
@@ -72,6 +77,7 @@ import { afterConversationLayout, followConversationTail, observeConversationLay
 import { cancelProcessCollapse } from './ProcessCollapseButton';
 import { updateRunMetrics, type RunMetrics } from './performance';
 import { ConversationMessages, PendingUserMessages } from './ConversationMessages';
+import { mountTranscriptMessage } from './transcript-window';
 import { prepareHistoryMarkdown } from './markdown-preparation';
 import type { PreparedMarkdown } from './markdown-parser';
 import { messageBlocks, messageText } from './conversation-presentation';
@@ -307,6 +313,7 @@ function App() {
   const sessionActivity = useRef(new Map<string, RuntimeSummary['status']>());
   const nextNoticeId = useRef(0);
   const composer = useWindowComposer(bridge, message => setError(composerErrorText(message, data.preferences.language)));
+  const pastedText = usePastedText(bridge, composer.client);
   const { text: draft, quotes, attachments } = composer.value;
   const { setDraft, setQuotes, setAttachments } = composer;
   const [speechActive, setSpeechActive] = useState(false);
@@ -521,7 +528,9 @@ function App() {
   }, [panelOwner]);
   const [statusRevision, setStatusRevision] = useState(0);
   const [expandedRightPanel, setExpandedRightPanel] = useState<'context' | 'review' | 'terminal' | 'browser' | 'file' | 'subagent' | 'btw' | null>(null);
-  const [previewFile, setPreviewFile] = useState<FilePreviewData>();
+  const [filePreview, setFilePreview] = useState<{ file: FilePreviewData; owner?: string }>();
+  const previewFile = filePreview?.file.pastedText && (navigationTarget || filePreview.owner !== panelOwner)
+    ? undefined : filePreview?.file;
   const [browserWidth, setBrowserWidth] = useState<'standard' | 'wide'>('standard');
   const [btwWidth, setBtwWidth] = useState<'standard' | 'wide'>('standard');
   const [terminalWidth, setTerminalWidth] = useState<'standard' | 'wide'>('standard');
@@ -575,9 +584,11 @@ function App() {
     if (!stillCurrent() || !result || result.destination === 'external') return;
     setDetails('');
     if (result.destination === 'preview') {
-      const same = previewFile && workspaceKey(previewFile.path) === workspaceKey(result.file.path);
+      const same = previewFile && (previewFile.pastedText || result.file.pastedText
+        ? previewFile.id === result.file.id : workspaceKey(previewFile.path) === workspaceKey(result.file.path));
       if (toggle && target && same && rightPanel === 'file' && !details) { setRightPanel(null); return; }
-      setPreviewFile(result.file); setRightPanel('file');
+      setFilePreview({ file: result.file, owner: result.file.pastedText ? composerKey(composerOwner(source)) : undefined });
+      setRightPanel('file');
     } else {
       const same = before?.activeId === result.browser.activeId;
       setRightPanel(toggle && same && rightPanel === 'browser' && !details ? null : 'browser');
@@ -677,13 +688,15 @@ function App() {
     }
   }, [contextMenu, sessionLabelFilter, sessionLabels]);
   const [removeProject, setRemoveProject] = useState<string | null>(null);
+  const [editProject, setEditProject] = useState<{ path: string; trigger?: HTMLElement } | null>(null);
   const [sessionMove, setSessionMove] = useState<{ session: Session; destination?: string } | null>(null);
   const [workspaceAttemptIssue, setWorkspaceAttemptIssue] = useState<string | null>(null);
   const [dismissedStartupIssue, setDismissedStartupIssue] = useState<string>();
   const unavailableWorkspace = workspaceAttemptIssue ?? (!navigationTarget && data.startupWorkspaceIssue !== dismissedStartupIssue
     ? data.startupWorkspaceIssue : undefined);
+  const projectDirectory = (path: string) => projectSourceFolders(data.preferences, path, bridge?.platform ?? 'win32').primary;
   const unavailableProject = !isMini && unavailableWorkspace
-    ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(unavailableWorkspace)) : undefined;
+    ? data.preferences.workspaces.find(path => workspaceKey(projectDirectory(path)) === workspaceKey(unavailableWorkspace)) : undefined;
   const manualOrder = data.preferences.sessionSort !== 'updated';
   const reorderSession = (id: string, target: string, after: boolean) => {
     const order = reconcileSessionOrder(data.preferences.sessionOrder ?? [], data.sessions);
@@ -708,12 +721,13 @@ function App() {
     after: sessionDrag.after, workspaceTarget: sessionDrag.workspaceTarget } : null,
   [sessionDrag?.id, sessionDrag?.target, sessionDrag?.after, sessionDrag?.workspaceTarget]);
   const sidebarPreferences = useMemo<SidebarPreferences>(() => ({
-    language: data.preferences.language, workspace: data.preferences.workspace, workspaces: data.preferences.workspaces,
+    language: data.preferences.language, workspace: data.projectPath ?? (data.independent ? undefined : data.preferences.workspace),
+    workspaces: data.preferences.workspaces,
     workspaceNames: data.preferences.workspaceNames, archivedSessionIds: data.preferences.archivedSessionIds,
     sessionSort: data.preferences.sessionSort, sessionOrder: data.preferences.sessionOrder,
     pinnedWorkspaces: data.preferences.pinnedWorkspaces, collapsedWorkspaces: data.preferences.collapsedWorkspaces,
     sessionLabels: data.preferences.sessionLabels,
-  }), [data.preferences.language, data.preferences.workspace, data.preferences.workspaces, data.preferences.workspaceNames,
+  }), [data.preferences.language, data.preferences.workspace, data.projectPath, data.independent, data.preferences.workspaces, data.preferences.workspaceNames,
     data.preferences.archivedSessionIds, data.preferences.sessionSort, data.preferences.sessionOrder,
     data.preferences.pinnedWorkspaces, data.preferences.collapsedWorkspaces, data.preferences.sessionLabels]);
   const readSidebarActivities = useMemo(createSidebarActivityReader, []);
@@ -985,6 +999,11 @@ function App() {
   const anyBusy = data.runtimes?.some(runtime => runtime.status === 'running' || runtime.status === 'waiting') ?? busy;
   const composerBusy = busy || Boolean(data.state?.isCompacting);
   const action = composerAction(composerBusy, draft, attachments.length + quotes.length, speechActive);
+  const pasteOwner: ComposerOwner | undefined = navigationTarget ? { sessionId: navigationTarget.session.id } : composer.client.active?.owner;
+  const pasteRecovery = pastedText.find(pasteOwner);
+  const canSavePaste = () => !navigationPending.current && !switching.current && connected && !loading && !firstSend.current
+    && !composer.client.active?.conflict;
+  const hasUnresolvedPaste = () => Boolean(pastedText.find(composer.client.active?.owner));
   const preparationLabel = t('正在准备会话', 'Preparing session');
   const current = data.sessions.find(s => s.id === data.state?.sessionId);
   const sessionReferenceTitles = useMemo(() => new Map(data.sessions.flatMap(session => {
@@ -1817,13 +1836,32 @@ function App() {
     if (background && !latestData.current.sessions.some(session => session.id === id)) return;
     const owner: ComposerOwner | undefined = id ? latestData.current.sessions.some(session => session.id === id)
       ? { sessionId: id } : { draftId: id } : undefined;
-    const previous = background && owner ? composer.client.peek(owner)?.attachments ?? [] : attachmentsRef.current;
+    const previous = owner ? composer.client.peek(owner)?.attachments ?? [] : attachmentsRef.current;
     const next = [...previous, ...added];
     if (next.length > MAX_ATTACHMENTS) throw new Error(t('最多添加 10 个附件', 'Maximum 10 attachments'));
     if (imageBatchTooLarge(next.flatMap(item => item.kind === 'image' ? [item.content] : [])))
       throw new Error(t('图片合计不能超过 20 MiB', 'Total image size exceeds 20 MiB'));
     if (background && owner) composer.client.update(owner, value => ({ ...value, attachments: [...value.attachments, ...added] }));
     else { attachmentsRef.current = next; setAttachments(next); }
+  };
+  const handleTextPaste = (original: string, text: string, { start, end }: { start: number; end: number }) => {
+    if (!pasteOwner || !pasteExceedsPromptLimit(text, start, end, original,
+      composer.client.peek(pasteOwner)?.quotes ?? [], data.preferences.language)) return false;
+    if (pendingFirstSend.current) cancelFirstSend();
+    if (!pastedText.accept(pasteOwner, original, canSavePaste())) {
+      setNotice({ id: ++nextNoticeId.current, type: 'info', message: t('请先处理上一次长粘贴', 'Resolve the previous long paste first') });
+    }
+    return true;
+  };
+  const removeAttachment = (item: ComposerAttachment, index: number) => {
+    setAttachments(value => value.filter((entry, n) => item.kind === 'file' ? entry.kind !== 'file' || entry.id !== item.id : n !== index));
+    if (item.kind === 'file' && item.source === 'paste' && pasteOwner) {
+      if (previewFile?.pastedText && previewFile.id === item.id) {
+        setFilePreview(undefined);
+        if (rightPanel === 'file') closeRightPanel();
+      }
+      void pastedText.release(pasteOwner, item.id).catch(() => {});
+    }
   };
   const importFiles = async (files: File[]) => run(async () => {
     const id = view.current.sessionId ?? view.current.draftId;
@@ -1888,7 +1926,7 @@ function App() {
     });
   };
   const send = async () => {
-    if (speechActive || firstSend.current || pendingFirstSend.current) return;
+    if (speechActive || firstSend.current || pendingFirstSend.current || hasUnresolvedPaste()) return;
     const capability = capabilityCommand(draft, attachments.length, quotes.length);
     if (!navigationPending.current && !loading && capability) {
       setDraft(value => value === draft ? '' : value);
@@ -1980,7 +2018,8 @@ function App() {
           pending = next;
         }
       }
-      if (navigationPending.current || switching.current || id !== viewId.current || data.draftId !== latestData.current.draftId) return;
+      if (navigationPending.current || switching.current || id !== viewId.current || data.draftId !== latestData.current.draftId
+        || hasUnresolvedPaste()) return;
     }
     catch (error) { setError(composerErrorText(error, data.preferences.language)); return; }
     finally { firstSend.current = false; }
@@ -2014,7 +2053,7 @@ function App() {
     const version = originalRecord?.version ?? 0;
     let preparedStartupEpoch: string | undefined;
     const stillCurrent = () => pendingFirstSend.current === attempt && composer.client.active === originalRecord
-      && !navigationPending.current && viewId.current === id && latestData.current.state?.sessionId === sessionId;
+      && !navigationPending.current && !hasUnresolvedPaste() && viewId.current === id && latestData.current.state?.sessionId === sessionId;
     if (attempt) {
       pendingFirstSend.current = attempt;
       setPreparingFirstSend(true);
@@ -2099,12 +2138,13 @@ function App() {
     catch (error) { setError(String(error instanceof Error ? error.message : error)); throw error; }
   };
   const shortcutSteer = async () => {
-    if (navigationPending.current) return;
+    if (navigationPending.current || hasUnresolvedPaste()) return;
     const runtimeId = viewId.current;
     try {
       const pendingSend = queueSend.current;
       if (pendingSend) await pendingSend;
-      if (!runtimeId || runtimeId !== viewId.current || view.current.draft.trim() || view.current.attachments.length || view.current.quotes.length) return;
+      if (!runtimeId || runtimeId !== viewId.current || hasUnresolvedPaste() || view.current.draft.trim()
+        || view.current.attachments.length || view.current.quotes.length) return;
       await bridge!.command('queue_steer_first', undefined, runtimeId);
     } catch (error) { if (runtimeId === viewId.current) setError(String(error instanceof Error ? error.message : error)); }
   };
@@ -2228,10 +2268,11 @@ function App() {
     closeMcpEdit(); setSettings(await bridge!.settings()); setCapabilityRevision(value => value + 1);
   });
   const restartCapabilitySession = async () => {
-    const next = await bridge!.restart();
+    const next = await bridge!.restart(viewId.current);
+    if (!next || !installSnapshot(next)) return false;
     setSelectedSubagent(null); setSelectedBackgroundLane(undefined); setSelectedBackgroundAgent(undefined);
     setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent');
-    installSnapshot(next);
+    return true;
   };
   const archived = new Set(data.preferences.archivedSessionIds ?? []);
   const archivedSessions = data.sessions.filter(session => archived.has(session.id));
@@ -2342,10 +2383,16 @@ function App() {
   };
   const newSession = () => {
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
-    const project = data.taskWorkspace?.project;
+    const project = data.projectPath ?? data.taskWorkspace?.project;
     const workspace = project ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(project))
       : data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace;
     return applySnapshot(() => bridge!.beginSession(workspace, true));
+  };
+  const openIndependentDraft = () => {
+    if (!bridge || loading || switching.current) return;
+    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setCompactSidebarOpen(false);
+    return applySnapshot(() => bridge.beginSession());
   };
   const openRepositoryChanges = () => {
     if (navigationPending.current || data.runtimeId !== latestData.current.runtimeId) return;
@@ -2392,7 +2439,7 @@ function App() {
     const handler = (event: KeyboardEvent) => {
       const action = appShortcut(event, bridge?.platform);
       if (!action || !bridge || event.target instanceof Element && event.target.closest('.xterm, .user-message-editor, .session-label-context, [role="dialog"], [role="menu"]')
-        || feedbackTarget || settingsOpen || preview || renaming || removeProject || imageMenu || windowMenuOpen
+        || feedbackTarget || settingsOpen || preview || renaming || removeProject || editProject || imageMenu || windowMenuOpen
         || requests.length && approvalOpen || speechConsentOpen || projectPickerOpen) return;
       if (isMini && !['new-session', 'settings'].includes(action)) return;
       if (loading && action !== 'sidebar') return;
@@ -2417,7 +2464,7 @@ function App() {
   const menus: WindowMenu[] = [
     { id: 'file', label: t('文件', 'File'), items: [
       { label: t('新建会话', 'New session'), shortcut: keyLabel('new-session'), disabled: !bridge || loading, action: () => void newSession() },
-      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => { setRemoteOpen(false); setPluginsOpen(false); setScheduledOpen(false); void applySnapshot(() => bridge!.beginSession()); } },
+      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => void openIndependentDraft() },
       { label: t('打开项目…', 'Open project...'), shortcut: keyLabel('open-project'), disabled: !bridge || loading, action: () => void openProject() },
       { label: t('打开会话文件夹', 'Open session folder'), disabled: !bridge || !data.runtimeId || loading || Boolean(navigationTarget), action: () => void run(() => bridge!.openSessionFolder()) },
       { label: t('退出应用', 'Quit application'), disabled: !bridge, action: () => void run(() => bridge!.windowControl('quit')) },
@@ -2432,12 +2479,18 @@ function App() {
       { label: t('终端', 'Terminal'), shortcut: keyLabel('terminal'), action: toggleTerminal },
       { label: t('会话统计', 'Session statistics'), disabled: !data.runtimeId || Boolean(navigationTarget), action: () => void run(async () => setDetails(JSON.stringify(await bridge!.command('get_session_stats', undefined, viewId.current), null, 2))) },
       { label: t('重启运行时', 'Restart runtime'), disabled: !data.runtimeId || busy || loading || Boolean(navigationTarget),
-        action: () => void applySnapshot(async () => {
-          try { return await bridge!.restart(); } catch (error) {
-            if (/capability:(?:runtime-history-unavailable|remote-maintenance-unavailable)\b/u.test(String(error)))
+        action: () => void run(async () => {
+          if (switching.current) return;
+          switching.current = true; setLoading(true);
+          try {
+            if (!await restartCapabilitySession()) return;
+            setFulltextOpen(false); setSearchLocation(undefined);
+          } catch (error) {
+            if (/capability:[a-z-]+/u.test(String(error)))
               throw new Error(capabilityErrorText(error, data.preferences.language === 'zh'));
             throw error;
-          }
+          } finally { switching.current = false; setLoading(false); }
+          void refresh().catch(() => {});
         }) },
     ] },
     { id: 'help', label: t('帮助', 'Help'), items: [
@@ -2643,7 +2696,18 @@ function App() {
           requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`.session-row[data-reorder-id="${CSS.escape(id)}"] > button`)?.focus());
         } finally { switching.current = false; setLoading(false); }
       }}/>}
-    {removeProject && <ProjectRemoval title={workspaceTitle(removeProject)} path={removeProject} language={data.preferences.language}
+    {editProject && bridge && <ProjectSourcesDialog project={editProject.path} name={workspaceTitle(editProject.path)}
+      trigger={editProject.trigger} language={data.preferences.language} bridge={bridge}
+      onClose={() => setEditProject(null)} onSaved={preferences => {
+        setData(value => ({ ...value, preferences: { ...preferences, workspace: value.preferences.workspace } }));
+        if (unavailableWorkspace && workspaceKey(unavailableWorkspace) === workspaceKey(projectDirectory(editProject.path))
+          && workspaceKey(projectSourceFolders(preferences, editProject.path, bridge.platform ?? 'win32').primary) !== workspaceKey(unavailableWorkspace)) {
+          setWorkspaceAttemptIssue(null); setDismissedStartupIssue(unavailableWorkspace); setError('');
+        }
+        setEditProject(null);
+        setNotice({ id: ++nextNoticeId.current, message: t('源文件夹已保存', 'Source folders saved'), type: 'info' });
+      }}/>}
+    {removeProject && <ProjectRemoval title={workspaceTitle(removeProject)} path={projectDirectory(removeProject)} language={data.preferences.language}
       onCancel={() => setRemoveProject(null)} onConfirm={async () => {
         const result = await run(() => bridge!.removeWorkspace(removeProject));
         if (!result) return false;
@@ -2653,6 +2717,10 @@ function App() {
       canAdd={Boolean(bridge) && attachments.length < MAX_ATTACHMENTS}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
     {contextMenu?.type === 'workspace' && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
+      <button role="menuitem" disabled={!bridge || loading || Boolean(navigationTarget)} onClick={() => {
+        setEditProject({ path: contextMenu.id, trigger: contextMenu.trigger });
+        setContextMenu(null);
+      }}><SettingsIcon size={15}/>{t('编辑项目…', 'Edit project...')}</button>
       <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={!bridge || loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
         <button role="menuitem" onClick={() => {
           const key = workspaceKey(contextMenu.id);
@@ -2670,7 +2738,8 @@ function App() {
       close={closeSessionContext} onAction={action => bridge.changeSessionLabel(contextMenu.id, action)}>
         <button role="menuitem" onClick={() => beginRename(contextMenu.type, contextMenu.id)} disabled={loading}><Pencil size={15}/>{t('重命名', 'Rename')}</button>
         <button role="menuitem" disabled={!bridge || loading || !data.sessions.some(session => session.id === contextMenu.id && session.path
-          && !archived.has(session.id) && data.preferences.workspaces.some(path => workspaceKey(path) !== workspaceKey(session.cwd))) ||
+          && !archived.has(session.id) && data.preferences.workspaces.some(path => session.independent
+            || workspaceKey(path) !== workspaceKey(session.workspacePath ?? session.cwd))) ||
           data.runtimes?.some(runtime => runtime.sessionId === contextMenu.id && ['running', 'waiting'].includes(runtime.status))}
           onClick={() => {
             const session = data.sessions.find(session => session.id === contextMenu.id);
@@ -2716,7 +2785,8 @@ function App() {
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
           context: setContextMenu, toggle: toggleWorkspace, moveSession: reorderSession, moveWorkspace: reorderWorkspace,
-          create: path => { void createInWorkspace(path); }, openProject: () => { void openProject(); },
+          create: path => { void createInWorkspace(path); }, createIndependent: () => { void openIndependentDraft(); },
+          openProject: () => { void openProject(); },
         }}/>
       <div className="sidebar-bottom"><div className="sidebar-remote-utilities">
         <button className="icon-button sidebar-settings" aria-label={updateAvailable ? t('设置，有更新', 'Settings, update available') : t('设置', 'Settings')}
@@ -2767,10 +2837,7 @@ function App() {
             });
           });
         }}
-        onRestart={async () => {
-          const next = await bridge.restart();
-          setSelectedSubagent(null); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); installSnapshot(next);
-        }}/>
+        onRestart={restartCapabilitySession}/>
     </main>}
     {bridge && pluginEntries.filter(entry => entry.desktop.surface === 'main-view' && desktopVisited.has(entry.id)).map(entry =>
       <main key={`${entry.id}:${entry.plugin.package!.ref}`} hidden={!pluginsOpen || desktopMainId !== entry.id}
@@ -2915,6 +2982,7 @@ function App() {
             {/* Match the live hierarchy without exposing another session's pending questions. */}
             <QuestionContext.Provider value={readingQuestionContext}>
             <ConversationMessages key={`session-${navigationTarget.session.id}`} messages={navigationTarget.reading.messages} modelChanges={navigationTarget.reading.modelChanges}
+              transcriptViewport={scroll} readingAnchor={previewPosition.current?.anchor}
               preparedMarkdown={preparedMarkdown?.sessionId === navigationTarget.session.id ? preparedMarkdown.trees : undefined}
               language={data.preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
               openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError}
@@ -2928,7 +2996,8 @@ function App() {
               ? <StellarEmblem motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
             renderGreeting={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
               ? text => <StellarLettering text={text} motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
-            workspace={data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)} workspaces={data.preferences.workspaces}
+            workspace={data.projectPath ?? data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)}
+            workspaces={data.preferences.workspaces} directory={projectDirectory}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
             taskWorkspace={taskWorkspaceOption}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
@@ -2936,6 +3005,7 @@ function App() {
             <QuestionContext.Provider value={questionContext}>
               <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
                 onProcessCollapse={prepareProcessCollapse}
+                transcriptViewport={scroll} readingAnchor={readingRestore.current?.position.anchor}
                 preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
                 mediaSessionId={connected ? data.state?.sessionId : undefined}
                 onQuoteDiagram={canQuoteDiagram ? anchor => {
@@ -2956,6 +3026,7 @@ function App() {
                 plan={activePlanExecution.plan} state="running" language={data.preferences.language}/>}
             </div>}
             <PendingUserMessages messages={data.pendingMessages ?? []} connected={connected} busy={busy}
+              pastedTextSessionId={connected ? data.state?.sessionId : undefined}
               onRecover={() => bridge!.command('queue_recover', undefined, data.runtimeId)}
               language={data.preferences.language} openImage={openImage} onError={setError} onLayoutChange={scheduleFollowLayout}/>
           </div>}
@@ -2981,12 +3052,14 @@ function App() {
             handleScrollIntent('backward');
             afterConversationLayout(transcript.current, () => {
               if (scope !== quoteScopeRef.current || navigationPending.current) return;
+              const wasOffscreen = mountTranscriptMessage(scroll.current, index);
               const selector = `[data-message-index="${index}"]`;
               const message = transcript.current?.querySelector<HTMLElement>(selector);
               const diagram = quote.diagramIndex === undefined ? undefined
                 : [...(transcript.current?.querySelectorAll<HTMLElement>(`.response-text${selector}, .message.user${selector}`) ?? [])]
                   .map(source => findQuotedDiagram(source, quote)).find(Boolean);
-              (diagram ?? message)?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+              (diagram ?? message)?.scrollIntoView({ block: 'center',
+                behavior: wasOffscreen || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
               diagram?.querySelector<HTMLElement>('[data-quote-diagram]')?.focus({ preventScroll: true });
             });
           }}/>
@@ -3026,10 +3099,36 @@ function App() {
           }}>
         <div className={`composer ${draggingFiles ? 'composer-file-drop' : ''}`} {...fileDropHandlers}>
           {!navigationTarget && attachments.length > 0 && <div className="attachments" aria-label={t('待发送附件', 'Pending attachments')}>{attachments.map((item, i) => <div className={`attachment-card ${item.kind}`} key={item.kind === 'file' ? item.id : `${item.name}-${i}`}>
-            {item.kind === 'image' ? <button type="button" className="attachment-open" aria-label={t(`预览 ${item.name}`, `Preview ${item.name}`)} onClick={e => openImage(`data:${item.content.mimeType};base64,${item.content.data}`, item.name, e.currentTarget)}><img src={`data:${item.content.mimeType};base64,${item.content.data}`} alt={item.name}/></button> : <div className="attachment-file"><FileText size={27}/><span>{item.name}</span><small>{t('本地文件引用', 'Local file reference')}</small></div>}
-            <IconButton title={t('移除附件', 'Remove attachment')} tooltip={false} className="attachment-remove" onClick={() => { const next = attachmentsRef.current.filter((_, n) => n !== i); attachmentsRef.current = next; setAttachments(next); }}><X size={13}/></IconButton>
+            {item.kind === 'image' ? <button type="button" className="attachment-open" aria-label={t(`预览 ${item.name}`, `Preview ${item.name}`)} onClick={e => openImage(`data:${item.content.mimeType};base64,${item.content.data}`, item.name, e.currentTarget)}><img src={`data:${item.content.mimeType};base64,${item.content.data}`} alt={item.name}/></button>
+              : item.source === 'paste' ? <PastedTextAttachment id={item.id} owner={pasteOwner} language={data.preferences.language} size={item.size}/>
+              : <div className="attachment-file"><FileText size={27}/><span>{item.name}</span><small>{t('本地文件引用', 'Local file reference')}</small></div>}
+            <IconButton title={t('移除附件', 'Remove attachment')} tooltip={false} className="attachment-remove"
+              disabled={item.kind === 'file' && pasteRecovery?.phase === 'saving' && pasteRecovery.file?.id === item.id}
+              onClick={() => removeAttachment(item, i)}><X size={13}/></IconButton>
           </div>)}</div>}
-          <ComposerInput key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
+          {pasteRecovery && <div className="composer-paste-recovery">
+            <span role="status">{pasteRecovery.phase === 'saving' ? t('正在保存粘贴文本…', 'Saving pasted text\u2026')
+              : pasteRecovery.phase === 'size' ? t('粘贴文本超过 1 MiB，未添加附件', 'Pasted text exceeds the 1 MiB attachment limit')
+              : pasteRecovery.phase === 'discarding' ? t('正在移除粘贴文本', 'Removing pasted text')
+              : pasteRecovery.phase === 'full' ? t('附件已满，移除一个后可重试', 'Remove an attachment to retry')
+              : pasteRecovery.phase === 'waiting' ? t('会话就绪后可重试添加', 'Retry when the conversation is ready')
+              : t('未能添加文本附件，原文仍可复制', 'Could not add the text attachment. The original is available to copy.')}</span>
+            {!pastedText.processing(pasteRecovery) && <div>
+              {pasteRecovery.original.length <= MAX_CLIPBOARD_TEXT_LENGTH
+                ? <button type="button" onClick={() => void run(() => bridge!.copyText(pasteRecovery.original))}>
+                  <Copy size={13}/>{t('复制原文', 'Copy original')}</button>
+                : <button type="button" onClick={() => savePasteOriginal(pasteRecovery.original, pastedTextName(data.preferences.language))}>
+                  <Download size={13}/>{t('保存原文', 'Save original')}</button>}
+              {pasteRecovery.phase !== 'size' && <button type="button"
+                disabled={!canSavePaste() || (attachments.length >= MAX_ATTACHMENTS && !attachments.some(item => item.kind === 'file' && item.id === pasteRecovery.file?.id))}
+                onClick={() => void pastedText.save(pasteRecovery)}><RotateCcw size={13}/>{t('重试', 'Retry')}</button>}
+              <IconButton title={t('放弃粘贴', 'Discard paste')} onClick={() => {
+                void pastedText.discard(pasteRecovery);
+                document.querySelector<HTMLElement>('main .composer-input')?.focus({ preventScroll: true });
+              }}><X size={14}/></IconButton>
+            </div>}
+          </div>}
+          <ComposerInput key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
             // ProseMirror consumes Escape before the workflow panel's document listener.
             if (e.key === 'Escape' && workflowCatalogOpen && !e.defaultPrevented
               && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.repeat) {
@@ -3039,7 +3138,7 @@ function App() {
             }
             if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.repeat) return;
             e.preventDefault();
-            if (navigationPending.current || speechActive || pendingFirstSend.current) return;
+            if (navigationPending.current || speechActive || pendingFirstSend.current || hasUnresolvedPaste()) return;
             if (!draft.trim() && !attachments.length && !quotes.length && !loading && connected && !stopping) {
               void shortcutSteer();
             } else void send();
@@ -3081,7 +3180,7 @@ function App() {
             <IconButton title={preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
               className="composer-action-button" data-action={preparingFirstSend ? 'cancel' : action.mode}
               disabled={Boolean(navigationTarget) || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
-                || (action.mode === 'stop' ? stopping : Boolean(data.state?.modelAvailabilityIssue) || startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
+                || (action.mode === 'stop' ? stopping : Boolean(pasteRecovery) || Boolean(data.state?.modelAvailabilityIssue) || startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
               onClick={event => {
                 if (pendingFirstSend.current) { cancelFirstSend(); return; }
                 if (action.mode === 'stop') { void stop(); return; }
@@ -3175,7 +3274,7 @@ function App() {
       width={browserWidth} onWidthChange={setBrowserWidth}
       replaced={desktopSideOpen || inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       expanded={inspectorExpanded && visibleRightPanel === 'browser'} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'browser')}
-      blocked={speechConsentOpen || Boolean(quitReview.request) || handleBlocked || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen || settingsOpen || Boolean(removeProject) || Boolean(sessionMove) || Boolean(preview) || renaming || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen)}
+      blocked={speechConsentOpen || Boolean(quitReview.request) || handleBlocked || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen)}
       overlay={!summarySpace} language={data.preferences.language} onClose={closeRightPanel}/>
     <FilePreviewPanel file={previewFile} open={visibleRightPanel === 'file' && !details}
       replaced={Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'file')}
@@ -3195,13 +3294,15 @@ function App() {
         || Boolean(removeProject) || Boolean(preview) || requests.length > 0 || Boolean(data.state?.isCompacting)}
       request={btwRequest && btwRequest.runtimeId === data.runtimeId && btwRequest.sessionId === data.state?.sessionId ? btwRequest : undefined}
       onRevealQuote={quote => {
+        const index = quote.entryId ? data.messages.findIndex(message => message.entryId === quote.entryId) : quote.messageIndex;
+        const wasOffscreen = mountTranscriptMessage(scroll.current, index);
         const range = transcript.current && quoteSourceRange(transcript.current, quote);
         if (!range) return false;
         readingRestore.current = undefined;
         handleScrollIntent('backward');
         setExpandedRightPanel(null);
         range.startContainer.parentElement?.scrollIntoView({ block: 'center',
-          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+          behavior: wasOffscreen || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
         return true;
       }}
       openImage={openImage}/>
@@ -3247,10 +3348,7 @@ function App() {
             onMcpChanged={async () => { setSettings(await bridge!.settings()); setCapabilityRevision(value => value + 1); }}
             onManageMcp={() => { setCapabilityTarget(undefined); setTab('mcp'); void openSettings(); }}
             onManageSkills={() => { selectSettingsTab('skills'); void openSettings(); }}
-            onRestart={async () => {
-              const next = await bridge!.restart();
-              setSelectedSubagent(null); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); installSnapshot(next);
-            }}
+            onRestart={restartCapabilitySession}
             language={data.preferences.language} onOpenChanges={openRepositoryChanges}/>
         </aside>
       </div>}

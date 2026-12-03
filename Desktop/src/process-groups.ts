@@ -1,8 +1,10 @@
 import { toolPresentation, toolSubject, type IndexedMessage, type ResponseItem } from './conversation-presentation';
-import { groupableTool, ordinaryToolFailure, toolGroupLabel } from './tool-groups';
+import { groupableTool, ordinaryToolFailure, toolGroupLabel, type HistoricalToolGroup } from './tool-groups';
 
-export function hideOrdinaryProcess(content: ResponseItem[], active: boolean, awaiting: readonly string[] = []): ResponseItem[] {
-  return content.filter(item => item.type !== 'thinking' && !groupableTool(item, active, awaiting));
+export function hideOrdinaryProcess<T extends ResponseItem | HistoricalToolGroup>(
+  content: readonly T[], active: boolean, awaiting: readonly string[] = [],
+): T[] {
+  return content.filter(item => item.type === 'historical-tool-group' || item.type !== 'thinking' && !groupableTool(item, active, awaiting));
 }
 
 /** A stopped stream, a model message ending on tools, and a settled run are different boundaries. */
@@ -39,7 +41,7 @@ export type ProcessItem = Extract<ResponseItem, { type: 'tool' }> | (ResponseIte
 export type ProcessGroup = { type: 'process-group'; key: string; index: number; items: ProcessItem[]; running: boolean; failedToolKeys: ReadonlySet<string> };
 
 /** Only the last nonempty thinking block can still be receiving thought deltas. */
-export function liveThinkingKey(content: ResponseItem[], active: boolean): string | undefined {
+export function liveThinkingKey(content: readonly (ResponseItem | HistoricalToolGroup)[], active: boolean): string | undefined {
   if (!active) return;
   const tail = [...content].reverse().find(item => item.type !== 'text' || Boolean(item.block.text?.trim()));
   return tail?.type === 'thinking' ? tail.key : undefined;
@@ -52,16 +54,17 @@ export function thinkingPreview(text: string, running: boolean): string {
 }
 
 /** A reply, attachment or dedicated interaction closes the current process range. */
-export function groupProcesses(content: ResponseItem[], active: boolean, awaiting: readonly string[] = [],
-  options?: { simple: true; foldableKeys?: ReadonlySet<string> }): (ResponseItem | ProcessGroup)[] {
-  const result: (ResponseItem | ProcessGroup)[] = [];
+export function groupProcesses<T extends ResponseItem | HistoricalToolGroup>(content: readonly T[], active: boolean, awaiting: readonly string[] = [],
+  options?: { simple: true; foldableKeys?: ReadonlySet<string> }): (T | ProcessGroup)[] {
+  const result: (T | ProcessGroup)[] = [];
   let pending: ProcessItem[] = [];
   let failedToolKeys = new Set<string>();
   const liveThought = liveThinkingKey(content, active);
   const flush = () => {
     if (!pending.length) return;
+    const first = pending[0];
     result.push({
-      type: 'process-group', key: `process:${pending[0].key}`, index: pending[0].index, items: pending, failedToolKeys,
+      type: 'process-group', key: `process:${first.type}:${first.key}`, index: first.index, items: pending, failedToolKeys,
       running: pending.some(item => item.key === liveThought
         || (active && item.type === 'tool' && (!item.result || item.result.desktopToolPending))),
     });
@@ -76,7 +79,10 @@ export function groupProcesses(content: ResponseItem[], active: boolean, awaitin
     if (failed) failedToolKeys.add(item.key);
   };
   for (const item of content) {
-    if (item.type === 'thinking') append({ ...item, type: 'thinking' });
+    if (item.type === 'historical-tool-group') {
+      flush();
+      result.push(item);
+    } else if (item.type === 'thinking') append({ ...item, type: 'thinking' });
     else if (options?.simple && ordinaryToolFailure(item, awaiting)) append(item, true);
     else if (groupableTool(item, active, awaiting)) append(item);
     else {

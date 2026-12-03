@@ -75,6 +75,7 @@ function Harness() {
           if (failRestart) throw new Error('Scheduled host protected');
           servers = servers.map(server => ({ ...server, status: catalog.mcp.find(item => item.name === server.name)?.enabled ? 'connected' : 'disabled' }));
           setKey(value => value + 1);
+          return true;
         }} onOpenChanges={() => {}}/>
     </aside>
   </div></div>;

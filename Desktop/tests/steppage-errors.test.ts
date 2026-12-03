@@ -11,6 +11,7 @@ test('StepPage messages distinguish a protected Cron restart from installation o
   assert.match(stepPageOperationError(new Error('Shared settings operation in progress'), 'prepare', 'zh'), /其他设置/);
   assert.match(stepPageOperationError(new Error('Pause the active goal first'), 'prepare', 'zh'), /Goal/);
   assert.match(stepPageOperationError(new Error('Send or withdraw the pending messages first'), 'prepare', 'en'), /queued messages/);
+  assert.match(stepPageOperationError(new Error('capability:restart-state-changed'), 'restart', 'zh'), /本次没有重启/);
   assert.doesNotMatch(stepPageOperationError(new Error('private-token raw subprocess'), 'prepare', 'en'), /private|subprocess/);
 });
 test('preparation and capability edits retain idle checks without stopping Cron hosts; polling keeps feedback', async () => {
@@ -33,7 +34,7 @@ test('preparation and capability edits retain idle checks without stopping Cron 
   const entry = app.slice(app.indexOf('<CapabilitySettings'), app.indexOf('/> : null}', app.indexOf('<CapabilitySettings')));
   assert.doesNotMatch(entry, /applySnapshot/);
   assert.match(entry, /onRestart=\{restartCapabilitySession\}/);
-  assert.match(app, /const restartCapabilitySession = async \(\) => \{\s*const next = await bridge!\.restart\(\)/);
+  assert.match(app, /const restartCapabilitySession = async \(\) => \{\s*const next = await bridge!\.restart\(viewId\.current\)/);
   const view = await readFile(new URL('../src/StepPageSettings.tsx', import.meta.url), 'utf8');
   assert.match(view, /setState\(value\); setReadError\(''\)/);
   assert.doesNotMatch(view, /setState\(value\); setError\(''\)/);

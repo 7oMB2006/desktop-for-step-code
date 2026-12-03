@@ -9,7 +9,9 @@ import { CapabilityService } from '../electron/capability-service';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
-import { removeWorkspace } from '../electron/workspace-management';
+import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, registeredWorkspace, removeWorkspace, sessionProject,
+  workspaceKey } from '../electron/workspace-management';
+import { projectSourceFolders } from '../src/project-source-folders';
 import { resolveTheme } from '../src/theme';
 import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
@@ -243,6 +245,17 @@ test('Hook preload forwards only to current main IPC and blocks writes during tr
   assert.equal(f.state.resumes, 0);
 });
 
+test('project source editing stays main-only and does not apply pending provider settings', async () => {
+  const f = ipcFixture();
+  for (const method of ['editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources']) {
+    assert.equal(await f.read(method), method);
+    await assert.rejects(f.miniRead(method), /Return to the main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+  }
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
+});
+
 function hookWorkspaceWriteFixture() {
   const functions = ['queuePreferenceWrite', 'persistPreferences', 'savePreferences', 'editWorkspaceMembership',
     'saveWorkspacePreferences', 'withHookWorkspaceChange', 'retireHookWorkspace',
@@ -276,6 +289,7 @@ function hookWorkspaceWriteFixture() {
     let transition = false, startupWorkspaceIssue, startupError;
     const deletingArchived = false, sessionDraft = undefined, sessionNavigation = { busy: false }, miniNavigation = { busy: false };
     const cronWakeLaunches = { hasWorkspace: () => false }, text = value => value, pathKey = value => value;
+    const primaryWorkspace = value => value, cachedSessions = () => [];
     const preferencesFile = 'preferences.json', runtimes = { workers };
     const samePath = async (left, right) => left === right, externallyOwned = () => false;
     const taskHookWorkspaces = { required: worker => worker.cwd.startsWith('task/'), parent: worker => worker.project };
@@ -344,6 +358,115 @@ test('actual workspace removal rebinds a late resident before publishing and rev
     ['forget-declarative', 'project-ref', ['other-project']], ['forget-runtime', 'project-ref', ['other-project']],
     ['resume', 'resident'], ['opened', 'resident', false], ['resume', 'late-task'], ['resume', 'late'], ['opened', 'late', false],
   ]);
+});
+
+test('actual source-folder save protects the original primary only for surviving isolated conversations', async () => {
+  const guard = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'projectPrimaryHasTaskSessions');
+  const save = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'saveProjectSources') as ts.CaseClause;
+  const create = new Function('bindings', 'workers', 'history', 'events', javascript(`
+    const original = { primary: 'project', additional: ['extra'] };
+    const edit = { project: 'project' };
+    let projectSourceEdit = edit, startupWorkspaceIssue, transition = false;
+    let preferences = { workspaces: ['project'], workspaceSourceFolders: { project: original } };
+    const quitting = false, quitPending = false, deletingArchived = false, settingsMutation = false;
+    const creatingDrafts = new Set(), pathKey = value => value, isChildSession = id => id.startsWith('child');
+    const requireProjectSourceEdit = () => edit, sourceFoldersInput = value => value, projectSourceFolders = () => original;
+    const otherProjectUsesPrimary = () => false, isPrivateSourceFolder = () => false, isAvailableSourceFolder = async () => true;
+    const taskWorkspaces = { async associations() { events.push('bindings'); return bindings; } };
+    const admin = { async request(method) { events.push(method); return history; } };
+    const runtimes = { workers };
+    const editWorkspaceMembership = async action => { events.push('locked'); return action(); };
+    const saveWorkspacePreferences = async update => { events.push('save'); preferences = update(preferences); };
+    const retireHookWorkspace = async (_path, update) => { events.push('retire'); await saveWorkspacePreferences(update); };
+    const emit = event => events.push(event.type);
+    ${guard.getText(file)}
+    return async (...args) => { ${save.statements.map(statement => statement.getText(file)).join('\n')} };
+  `));
+  const bindings = new Map([
+    ['bound-task', { project: 'project', path: 'managed/task' }],
+    ['child-task', { project: 'project', path: 'managed/child' }],
+    ['other-task', { project: 'another', path: 'managed/other' }],
+  ]);
+  const promote = { primary: 'extra', additional: ['project'] };
+  const live = { state: { sessionId: 'bound-task' }, cwd: 'managed/task' };
+  for (const [workers, history, readsHistory] of [
+    [[live], [], false],
+    [[], [{ id: 'bound-task', cwd: 'managed/task' }], true],
+  ] as const) {
+    const events: string[] = [];
+    await assert.rejects(create(bindings, workers, history, events)('editor', promote), /project-folders:task-workspaces/);
+    assert.deepEqual(events, ['locked', 'bindings', ...(readsHistory ? ['sessions'] : [])]);
+  }
+
+  const events: string[] = [];
+  const ordinary = { id: 'bound-task', cwd: 'project' }; // An unrelated history must not revive a stale binding.
+  const child = { id: 'child-task', cwd: 'managed/child' };
+  const other = { id: 'other-task', cwd: 'managed/other' };
+  const allowed = await create(bindings, [], [ordinary, child, other], events)('editor', promote);
+  assert.deepEqual(allowed.workspaceSourceFolders.project, promote);
+  assert.deepEqual(events, ['locked', 'bindings', 'sessions', 'retire', 'save', 'desktop_preferences']);
+
+  events.length = 0;
+  const removeExtra = await create(bindings, [live], [], events)('editor', { primary: 'project', additional: [] });
+  assert.deepEqual(removeExtra.workspaceSourceFolders, {});
+  assert.deepEqual(events, ['locked', 'save', 'desktop_preferences']);
+});
+
+test('opening a legacy workspace alias normalizes registration while configured project keys stay stable', async () => {
+  const methods = ['connect', 'projectForDirectory', 'sessionWorkspacePath', 'assignSessionProject']
+    .map(name => find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file));
+  const open = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'workspace') as ts.CaseClause;
+  const create = new Function('preferences', 'alias', 'duplicate', 'canonical', 'helpers', javascript(`
+    const { canonicalizeWorkspaceAliases, registeredWorkspace, sessionProject, nextHookWorkspaceGenerations,
+      projectSourceFolders, workspaceKey: pathKey } = helpers;
+    const primaryWorkspace = path => projectSourceFolders(preferences, path, process.platform).primary;
+    const workspaceDirectory = async path => path === alias || path === duplicate ? canonical : path;
+    const realpath = workspaceDirectory;
+    const samePath = async (a, b) => await realpath(a) === await realpath(b);
+    const isTaskWorktreePath = () => false, isIndependentPath = () => false, text = value => value;
+    let generations = new Map([[pathKey(alias), 'original-generation']]), transition = false, status;
+    const runtimes = { open: async (_node, _entry, cwd) => ({ cwd, state: { sessionId: 'new' } }), recycle: async () => {} };
+    const capabilityService = { recover: async () => {} }, selectRuntime = () => {}, savePreferences = async () => {};
+    const editWorkspaceMembership = action => action();
+    const saveWorkspacePreferences = async (update, change) => {
+      preferences = update(preferences);
+      generations = nextHookWorkspaceGenerations(generations, preferences.workspaces, change);
+    };
+    const authEnvironment = () => ({}), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
+    const snapshot = async worker => ({
+      preferences: { ...preferences, workspace: worker.cwd },
+      projectPath: sessionProject(preferences, worker.state.sessionId, worker.cwd),
+      generations,
+    });
+    ${methods.join('\n')}
+    return async (args, surface = 'main') => { ${open.statements.map(statement => statement.getText(file)).join('\n')} };
+  `));
+  const alias = '/project-link', duplicate = '/another-project-link', canonical = '/real-project', other = '/other';
+  const initial = { workspaces: [alias, other, duplicate], workspace: alias, workspaceNames: { [alias]: 'My project' },
+    pinnedWorkspaces: [alias, duplicate], collapsedWorkspaces: [duplicate, '__independent__'],
+    workspaceSessionProjects: { old: duplicate, independent: null }, workspaceSessionRedirects: { moved: alias } };
+  const helpers = { canonicalizeWorkspaceAliases, registeredWorkspace, sessionProject, nextHookWorkspaceGenerations,
+    projectSourceFolders, workspaceKey };
+  const opened = await create(initial, alias, duplicate, canonical, helpers)([alias]);
+  assert.equal(opened.preferences.workspace, canonical);
+  assert.deepEqual(opened.preferences.workspaces, [canonical, other]);
+  assert.deepEqual(opened.preferences.workspaceNames, { [canonical]: 'My project' });
+  assert.deepEqual(opened.preferences.pinnedWorkspaces, [canonical]);
+  assert.deepEqual(opened.preferences.collapsedWorkspaces, [canonical, '__independent__']);
+  assert.deepEqual(opened.preferences.workspaceSessionProjects, { old: canonical, independent: null });
+  assert.deepEqual(opened.preferences.workspaceSessionRedirects, { moved: canonical });
+  assert.equal(opened.projectPath, canonical);
+  assert.equal(opened.generations.get(canonical), 'original-generation');
+
+  const configured = { ...initial, workspaceSourceFolders: { [alias]: { primary: canonical, additional: [other] } } };
+  const withSources = await create(configured, alias, duplicate, canonical, helpers)([alias]);
+  assert.deepEqual(withSources.preferences.workspaces, initial.workspaces);
+  assert.deepEqual(withSources.preferences.workspaceSourceFolders, configured.workspaceSourceFolders);
+  assert.equal(withSources.preferences.workspace, canonical);
+  assert.equal(withSources.projectPath, alias);
+  assert.equal(withSources.generations.get(alias), 'original-generation');
 });
 
 test('skill read IPC stays passive and inaccessible to MiniChat and untrusted frames', async () => {
@@ -430,16 +553,19 @@ function deleteSessionFixture() {
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
   const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[],
     usagePrepared: false, usageEvicted: [] as string[] };
-  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', javascript(`
+  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', 'forgetSessionWorkspace', javascript(`
     let settingsMutation = false, transition = false;
-    const deletingArchived = false, preferences = { language: 'en', sessionLabels }, miniView = {}, window = {};
+    const deletingArchived = false, miniView = {}, window = {};
+    const preferences = { language: 'en', sessionLabels,
+      workspaceSessionProjects: { saved: '/shop', other: '/another-project' },
+      workspaceSessionRedirects: { saved: '/shop-client', other: '/another-folder' } };
     const worker = { id: 'background', state: { sessionId: 'saved' }, mutating: false, operations: 0 };
     const runtimes = { workers: new Map([[worker.id, worker]]),
       async assertIdle() {}, async remove() { state.removes++; } };
     const text = value => value, listSessions = async () => [{ id: 'saved', path: 'saved.jsonl' }];
-    let sessionCatalog = [{ id: 'saved' }], savedLabels;
+    let sessionCatalog = [{ id: 'saved' }], savedPreferences;
     const sessionLabelWrites = Promise.resolve();
-    const savePreferences = async () => { savedLabels = preferences.sessionLabels; };
+    const savePreferences = async () => { savedPreferences = structuredClone(preferences); };
     const externallyOwned = () => false;
     const cronWakeLaunches = new Set();
     const ${cronGuard.getText(file)};
@@ -463,11 +589,12 @@ function deleteSessionFixture() {
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
       reserveCronOwner: () => cronWakeLaunches.add('saved'),
       failUsage: () => { usageError = true; },
-      savedLabels: () => savedLabels,
+      savedLabels: () => savedPreferences?.sessionLabels,
+      savedPreferences: () => savedPreferences,
       invoke: async () => { const args = ['saved']; ${clause.statements.map(node => node.getText(file)).join('\n')} } };
   `));
   const labels = normalizeSessionLabels({ bySession: { saved: ['resume'], other: ['status-red'] } });
-  return { ...create(state, confirmation, entered, labels, forgetSessionLabels), state, confirm, dialogEntered };
+  return { ...create(state, confirmation, entered, labels, forgetSessionLabels, forgetSessionWorkspace), state, confirm, dialogEntered };
 }
 
 test('actual deletion refuses the update lock before prompting and rechecks it after confirmation', async () => {
@@ -497,6 +624,8 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.deepEqual(ready.state.usageEvicted, ['saved']);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
   assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
+  assert.deepEqual(ready.savedPreferences().workspaceSessionProjects, { other: '/another-project' });
+  assert.deepEqual(ready.savedPreferences().workspaceSessionRedirects, { other: '/another-folder' });
 });
 
 test('actual deletion preserves the conversation when usage history cannot be prepared', async () => {

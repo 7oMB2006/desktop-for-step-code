@@ -166,7 +166,7 @@ export function SkillsDetailPreview({ language }: { language: 'zh' | 'en' }) {
     }) };
   }
   return <div className="settings-content is-skills">
-    <SkillsSettings bridge={bridge.current} language={language} busy={false} revision={0} preview onRestart={async () => {}}/>
+    <SkillsSettings bridge={bridge.current} language={language} busy={false} revision={0} preview onRestart={async () => true}/>
     <input ref={input} type="file" hidden onChange={event => {
       const files = Array.from(event.currentTarget.files ?? []);
       event.currentTarget.value = '';

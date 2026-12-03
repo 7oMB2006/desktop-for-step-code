@@ -88,7 +88,7 @@ try {
       assert.equal(await focus(page.getByRole('spinbutton', { name: '代码字号', exact: true }), undefined, 1), 1);
       await shot('typography');
       await nav.getByRole('button', { name: '界面复杂度', exact: true }).click();
-      const toggle = page.getByRole('switch', { name: '工具详情默认展开', exact: true });
+      const toggle = page.getByRole('switch', { name: '普通工具详情默认展开', exact: true });
       await read('interface', ['.interface-heading', '.interface-presets', '.interface-presets button[aria-pressed=true]',
         '.interface-option', '.interface-switch', '.interface-preview']);
       const checked = await toggle.isChecked();

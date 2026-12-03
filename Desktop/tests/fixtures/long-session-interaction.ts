@@ -1,8 +1,10 @@
 import type { DesktopBridge, Message, Preferences, RuntimeEvent, Session, Snapshot, UIRequest } from '../../src/contracts';
 import type { FulltextQuery } from '../../src/fulltext-search';
 import { highlightCode } from '../../src/markdown-math';
+import { selectInterfacePreset } from '../../src/interface-presets';
 
 const params = new URLSearchParams(location.search);
+const preset = params.get('preset');
 const turns = params.get('size') === 'short' ? 3 : 180;
 const project = 'D:\\Projects\\Performance';
 const model = { provider: 'fixture', id: 'fixture', name: 'Interaction fixture', contextWindow: 200000 };
@@ -27,6 +29,7 @@ const sessions: Session[] = Array.from({ length: sessionCount }, (_, index) => (
 let snapshot: Snapshot = {
   preferences: { theme: params.get('theme') === 'dark' ? 'original-dark' : 'original-light',
     language: params.get('language') === 'zh' ? 'zh' : 'en',
+    interfaceSettings: preset === 'simple' || preset === 'standard' || preset === 'detailed' ? selectInterfacePreset(preset) : undefined,
     workspace: project, workspaces: [project, 'D:\\Projects\\Other'], sessionOrder: sessions.map(session => session.id) },
   status: 'connected', runtimeId: 'performance-runtime', permissionPreset: 'ask',
   state: { sessionId: 'session-0', sessionName: sessions[0].name, isStreaming: false, model },
@@ -46,6 +49,7 @@ let streamUpdates = 0;
 let readingDelay = 0;
 let navigationDelay = 0;
 let readingMessages = messages;
+let contextMessages: Message[] | undefined;
 let copiedText = '';
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const clone = () => structuredClone(snapshot);
@@ -58,6 +62,7 @@ const fixture = {
   referenceCode(text: string, className: string) { return highlightCode(text, className); },
   setNavigationDelays(reading: number, navigation: number) { readingDelay = reading; navigationDelay = navigation; },
   setReadingHistory(next: Message[]) { readingMessages = next; },
+  setContextHistory(next: Message[]) { contextMessages = next; },
   updateSessions(next: Session[]) { snapshot = { ...snapshot, sessions: next }; emit({ type: 'desktop_sessions_changed' }); },
   setRuntimes(runtimes: NonNullable<Snapshot['runtimes']>, unreadSessionIds: string[] = []) {
     const sessions = snapshot.sessions.map(session => {
@@ -126,6 +131,9 @@ window.interactionFixture = fixture;
 window.desktop = {
   platform: 'win32', snapshot: async () => clone(), navigateSession: open, switchSession: open,
   sessionReading: async (id: string) => { await wait(readingDelay); return { sessionId: id, version: 'fixture', messages: structuredClone(readingMessages) }; },
+  contextMessages: async () => structuredClone(contextMessages ?? snapshot.messages),
+  artifactFiles: async () => [],
+  turnUndo: async () => ({ state: 'unavailable' }),
   searchSessions: async (query: FulltextQuery) => ({ id: query.id,
     hits: [{ sessionId: 'session-0', entryId: 'assistant-40', role: 'assistant', timestamp,
       snippet: 'A completed reply remains selectable and searchable while the panel changes width.' }],

@@ -12,6 +12,7 @@ interface Props {
   workspace?: string;
   workspaces: string[];
   title: (path: string) => string;
+  directory?: (path: string) => string;
   disabled: boolean;
   composing: boolean;
   taskWorkspace?: { isolated: boolean; disabled: boolean; onChange: (isolated: boolean) => void };
@@ -21,7 +22,8 @@ interface Props {
   onOpenChange: (open: boolean) => void;
 }
 
-export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, disabled, composing, taskWorkspace, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
+export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, directory = path => path, disabled,
+  composing, taskWorkspace, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
   const zh = language === 'zh';
   const worktreeHint = useId();
   const [text, setText] = useState(() => selectFirstGreeting(language));
@@ -115,7 +117,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
     };
   }, [open, onOpenChange]);
   const choose = (path?: string) => { close(); onSelect(path); };
-  const matches = workspaces.filter(path => `${title(path)} ${path}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const matches = workspaces.filter(path => `${title(path)} ${directory(path)}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
   return <section className="new-session empty-state">
     <div className="empty-symbol">{emblem ?? <img src="./StepCode.svg" width="48" height="48" alt=""/>}</div>
     <h1 aria-label={text}><span className="terminal-heading" aria-hidden="true"><span className="terminal-line"><span className="terminal-heading-space">{text}</span>
@@ -143,7 +145,7 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         <label className="new-session-search"><Search size={15}/><input ref={input} aria-label={zh ? '搜索项目' : 'Search projects'}
           placeholder={zh ? '搜索项目' : 'Search projects'} value={search} onChange={event => setSearch(event.target.value)}/></label>
         <div className="new-session-project-list">
-          {matches.map(path => <button key={path} type="button" title={path} aria-pressed={path === workspace} onClick={() => choose(path)}>
+          {matches.map(path => <button key={path} type="button" title={directory(path)} aria-pressed={path === workspace} onClick={() => choose(path)}>
             <FolderOpen size={16}/><span>{title(path)}</span>{path === workspace && <Check size={15}/>}
           </button>)}
           {!matches.length && <p>{zh ? '暂无匹配项目' : 'No matching projects'}</p>}

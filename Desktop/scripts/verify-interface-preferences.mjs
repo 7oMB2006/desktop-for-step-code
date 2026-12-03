@@ -40,11 +40,11 @@ async function preset(page, name) {
   await page.waitForFunction(name => document.querySelector('.interface-presets button[aria-pressed="true"]')?.textContent === name && !document.querySelector('.interface-presets button:disabled'), name);
 }
 async function enableToolDetails(page) {
-  const toggle = settings(page).getByRole('switch', { name: '工具详情默认展开' });
+  const toggle = settings(page).getByRole('switch', { name: '普通工具详情默认展开' });
   assert.equal(await toggle.isChecked(), false);
   await toggle.click();
   await page.waitForFunction(() => {
-    const input = document.querySelector('.interface-option input[aria-label="工具详情默认展开"]');
+    const input = document.querySelector('.interface-option input[aria-label="普通工具详情默认展开"]');
     return input?.checked && !input.disabled;
   });
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.interfaceSettings.toolsExpanded, true);
@@ -472,11 +472,11 @@ try {
   assert.equal(persisted.interfaceSettings.preset, 'custom');
   page = await launch();
   await openSettings(page);
-  assert.equal(await settings(page).getByRole('switch', { name: '工具详情默认展开' }).isChecked(), true);
+  assert.equal(await settings(page).getByRole('switch', { name: '普通工具详情默认展开' }).isChecked(), true);
   assert.equal(await settings(page).locator('.interface-custom.is-active').count(), 1);
   await settings(page).getByRole('button', { name: '恢复默认预设' }).click();
   await page.waitForFunction(() => !document.querySelector('.interface-option input:disabled'));
-  assert.equal(await settings(page).getByRole('switch', { name: '工具详情默认展开' }).isChecked(), false);
+  assert.equal(await settings(page).getByRole('switch', { name: '普通工具详情默认展开' }).isChecked(), false);
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.interfaceSettings.preset, 'simple');
   assert.deepEqual(errors, []);
   console.log('Interface preferences: real renderer mapping, history reapplication without remount, stream-safe overrides, anchored collapse without tail following, safe grouping, approval/error visibility, custom expansion, IPC validation, persistence and reset passed.');

@@ -4,6 +4,7 @@ import type { Message } from './contracts';
 import { isUserMessage } from './user-message';
 import { scrollOverlayWheel } from './conversation-scroll';
 import { afterConversationLayout } from './conversation-layout';
+import { mountTranscriptMessage } from './transcript-window';
 
 export type ConversationTurn = { index: number; preview: string; timestamp?: number };
 
@@ -42,10 +43,11 @@ export function createConversationTurnsReader() {
 
 export function scrollToTurn(scroll: HTMLDivElement | null, index: number) {
   afterConversationLayout(scroll, () => {
+    const wasOffscreen = mountTranscriptMessage(scroll, index);
     const message = scroll?.querySelector<HTMLElement>(`[data-message-index="${index}"]`);
     if (!scroll || !message) return;
     const top = message.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
-    scroll.scrollTo({ top, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    scroll.scrollTo({ top, behavior: wasOffscreen || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
   });
 }
 

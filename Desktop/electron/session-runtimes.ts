@@ -100,6 +100,10 @@ export function runtimeUpdateTarget(worker: SessionRuntime): RuntimeUpdateTarget
 export function sameRuntimeUpdateTarget(left: RuntimeUpdateTarget, right: RuntimeUpdateTarget) {
   return left.worker === right.worker && left.rpc === right.rpc && left.sessionId === right.sessionId && left.epoch === right.epoch;
 }
+export interface RuntimeRestartApproval extends RuntimeUpdateTarget {
+  readonly revision: number;
+  readonly count: number;
+}
 export interface RuntimeUpdateLease {
   readonly worker: SessionRuntime;
   readonly rpc: WorkerTransport;
@@ -189,7 +193,12 @@ type TaskWorkspaceStart = ({ candidate: TaskWorkspace; sessionId?: never; worksp
   | { sessionId: string; workspace: TaskWorkspace; candidate?: never })
   & { signal?: AbortSignal };
 export class RuntimeIdleError extends Error {}
-class BackgroundCommandStateError extends RuntimeIdleError {}
+export class BackgroundCommandStateError extends RuntimeIdleError {}
+export class BackgroundCommandsRunningError extends BackgroundCommandStateError {
+  constructor(readonly count: number) { super('Stop background commands in this session before changing its runtime'); }
+}
+const backgroundCommandsUnverified = () => new BackgroundCommandStateError(
+  'Cannot verify background commands for this session; try again once the session is connected');
 function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
   if (!sessionId || !state || typeof state !== 'object' || !('sessionId' in state) || state.sessionId !== sessionId
     || !('desktopBackgroundCommands' in state)) return;
@@ -602,7 +611,8 @@ export class SessionRuntimes {
     if (!worker || worker.status !== 'connected' || worker.cronGated) throw new Error('This session runtime is not connected');
     return worker;
   }
-  async open(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation, recoverModel = false) {
+  async open(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
+    recoverModel = false, canReuse: (worker: SessionRuntime) => boolean = () => true) {
     if (sessionPath || branch) return this.openWorker(node, entry, cwd, env, sessionPath, branch, true, undefined, recoverModel);
     const key = workspaceKey(cwd);
     for (;;) {
@@ -612,7 +622,7 @@ export class SessionRuntimes {
         workspaceKey(worker.cwd) === key && worker.status === 'connected' && worker.state?.sessionId &&
         !worker.messages.length && !worker.state.isStreaming && !this.isBusy(worker) && !hasBackgroundWork(worker) && !worker.mutating &&
         !worker.failed && !worker.modelUnavailable && !worker.interrupted && !worker.remoteAttached && !this.hooks.retain?.(worker) &&
-        (this.hooks.canReuseEmpty?.(worker) ?? true));
+        (this.hooks.canReuseEmpty?.(worker) ?? true) && canReuse(worker));
       const empty = candidates.find(worker => !worker.operations);
       if (empty) {
         const transport = empty.rpc;
@@ -1258,27 +1268,50 @@ export class SessionRuntimes {
       if (this.isBusy(worker)) throw new RuntimeIdleError('Stop this session task first');
     };
     assertHost();
-    if (protectCommands && worker.status === 'connecting')
-      throw new BackgroundCommandStateError('Cannot verify background commands for this session; try again once the session is connected');
+    if (protectCommands && worker.status === 'connecting') throw backgroundCommandsUnverified();
     for (let attempt = 0; worker.status === 'connected'; attempt++) {
       const revision = worker.revision;
-      const state = await worker.rpc.request('get_state', {}, options.stateTimeout);
+      const state = await rpc.request('get_state', {}, options.stateTimeout).catch(error => {
+        if (protectCommands) throw backgroundCommandsUnverified();
+        throw error;
+      });
       assertHost();
       if ((requireConnected || worker.remoteAttached && options.allowRemote)
-        && (!sessionId || state?.sessionId !== sessionId || typeof state?.isStreaming !== 'boolean'))
+        && (!sessionId || state?.sessionId !== sessionId || typeof state?.isStreaming !== 'boolean')) {
+        if (protectCommands) throw backgroundCommandsUnverified();
         throw new Error('Runtime is not connected');
+      }
       if (options.verifyState && (typeof state.isCompacting !== 'boolean'
         || !Number.isSafeInteger(state.pendingMessageCount) || state.pendingMessageCount < 0))
         throw new Error('capability:runtime-state-unknown');
-      if (state.isStreaming || state.isCompacting || state.pendingMessageCount) throw new RuntimeIdleError('Stop this session task first');
+      if (state?.isStreaming || state?.isCompacting || state?.pendingMessageCount) throw new RuntimeIdleError('Stop this session task first');
       if (!protectCommands) return;
-      if (worker.status !== 'connected')
-        throw new BackgroundCommandStateError('Cannot verify background commands for this session; try again once the session is connected');
-      this.assertNoBackgroundCommands(state, sessionId);
-      if (worker.revision === revision) return;
-      if (attempt || !options.recheckChangedCommandState)
-        throw new BackgroundCommandStateError('Cannot verify background commands for this session; try again once the session is connected');
+      if (worker.status !== 'connected') throw backgroundCommandsUnverified();
+      if (worker.revision === revision) return this.assertNoBackgroundCommands(state, sessionId);
+      if (attempt || !options.recheckChangedCommandState) throw backgroundCommandsUnverified();
     }
+  }
+  async assertConfirmedRestartIdle(approval: RuntimeRestartApproval, previewRemotePause = false) {
+    const { worker, count, revision } = approval;
+    const assertCurrent = () => {
+      if (!this.isUpdateTargetCurrent(approval) || worker.revision !== revision || worker.status !== 'connected')
+        throw new Error('capability:restart-state-changed');
+    };
+    assertCurrent();
+    try {
+      await this.assertIdle(worker, { stopHost: true, verifyState: true, previewRemotePause, stateTimeout: 5000 });
+    } catch (error) {
+      assertCurrent();
+      if (error instanceof BackgroundCommandsRunningError) {
+        if (error.count === count) return;
+      } else {
+        if (error instanceof BackgroundCommandStateError
+          || error instanceof Error && error.message === 'capability:runtime-state-unknown')
+          throw new Error('capability:restart-state-unknown');
+        throw error;
+      }
+    }
+    throw new Error('capability:restart-state-changed');
   }
   async assertBackgroundCommandsMayStop(worker: SessionRuntime) {
     if (!this.hooks.backgroundCommandsAvailable?.() || worker.status === 'disconnected') return;
@@ -1288,17 +1321,15 @@ export class SessionRuntimes {
     const state = await rpc.request('get_state', {}, 2000).catch(() => undefined);
     if (this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.revision !== revision
       || worker.state?.sessionId !== sessionId || worker.status !== 'connected' || typeof state?.isStreaming !== 'boolean')
-      throw new BackgroundCommandStateError('Cannot verify background commands for this session; try again once the session is connected');
+      throw backgroundCommandsUnverified();
     if (state.isStreaming || state.isCompacting || state.pendingMessageCount || this.isBusy(worker))
       throw new BackgroundCommandStateError('Wait for the current session task to finish before changing its runtime');
     this.assertNoBackgroundCommands(state, sessionId);
   }
   private assertNoBackgroundCommands(state: unknown, sessionId: string | undefined) {
     const count = backgroundCommandCount(state, sessionId);
-    if (count === undefined)
-      throw new BackgroundCommandStateError('Cannot verify background commands for this session; try again once the session is connected');
-    if (count > 0)
-      throw new BackgroundCommandStateError('Stop background commands in this session with bash_kill before changing its runtime');
+    if (count === undefined) throw backgroundCommandsUnverified();
+    if (count > 0) throw new BackgroundCommandsRunningError(count);
   }
   private async canRecycleBackgroundCommands(worker: SessionRuntime) {
     try { await this.assertBackgroundCommandsMayStop(worker); return true; }
@@ -1379,9 +1410,15 @@ export class SessionRuntimes {
       throw new Error('Session operation in progress');
   }
   async refresh(worker: SessionRuntime, node: string, entry: string, env: NodeJS.ProcessEnv,
-    options: { allowUnavailableModel?: boolean } = {}) {
-    await this.assertIdle(worker, { stopHost: true });
-    if (worker.operations || worker.mutating || worker.stopping) throw new Error('Session operation in progress');
+    options: { allowUnavailableModel?: boolean; manualRestart?: { approval?: RuntimeRestartApproval; validate(): void } } = {}) {
+    const restart = options.manualRestart;
+    if (restart?.approval) {
+      if (restart.approval.worker !== worker) throw new Error('capability:restart-state-changed');
+      await this.assertConfirmedRestartIdle(restart.approval);
+    } else await this.assertIdle(worker, { stopHost: true, verifyState: Boolean(restart) });
+    restart?.validate();
+    const operationsInProgress = restart ? this.hasNonSnapshotOperations(worker) : worker.operations > 0;
+    if (operationsInProgress || worker.mutating || worker.stopping) throw new Error('Session operation in progress');
     const sessionFile = worker.state?.sessionFile && existsSync(worker.state.sessionFile) ? worker.state.sessionFile : undefined;
     const sessionId = worker.state?.sessionId;
     const model = worker.modelUnavailable?.model ?? worker.state?.model;
@@ -1463,6 +1500,19 @@ export class SessionRuntimes {
         || cronBlocksResourceWrite(worker.cron, { resources: true })))
       || leases.some(lease => !this.isReleasedForUpdate(lease))) throw new RuntimeIdleError('Session operation in progress');
   }
+  private async readUpdateTranscript(target: RuntimeUpdateTarget) {
+    const { worker, rpc } = target;
+    const history = await rpc.request('get_entries').catch(() => undefined);
+    if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+    const rawLeafId: unknown = history?.leafId;
+    const leafId = typeof rawLeafId === 'string' && rawLeafId ? rawLeafId : undefined;
+    if (!Array.isArray(history?.entries) || !leafId && (rawLeafId != null || worker.leafId || worker.messages.length))
+      throw new Error('capability:runtime-history-unavailable');
+    try {
+      const saved = sessionTranscript(history.entries, leafId ?? null);
+      return { leafId, messages: this.hooks.messages ? await this.hooks.messages(worker, saved) : saved };
+    } catch { throw new Error('capability:runtime-history-unavailable'); }
+  }
   async releaseForUpdate(targets: readonly RuntimeUpdateTarget[], released: RuntimeUpdateLease[], beforeStop?: (target: RuntimeUpdateTarget) => Promise<void>) {
     for (const target of targets) {
       await this.assertUpdateIdle(released);
@@ -1470,8 +1520,12 @@ export class SessionRuntimes {
       if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
       if (beforeStop) await beforeStop(target);
       if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      // A finished turn can be saved before Desktop's live view catches up to its new leaf.
+      const transcriptRevision = this.transcriptRevision(worker);
+      const { leafId, messages } = await this.readUpdateTranscript(target);
       await this.assertIdle(worker, { stopHost: true, resources: true, verifyState: true });
       if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (this.transcriptRevision(worker) !== transcriptRevision) throw new Error('capability:session-busy');
       if (worker.remoteAttached || worker.status !== 'connected' || !worker.state?.sessionId || !worker.rpc.stopForUpdate
         || worker.operations || worker.mutating || worker.stopping) throw new Error('capability:release-unconfirmed');
       this.assertUpdateRestorable(worker);
@@ -1480,7 +1534,7 @@ export class SessionRuntimes {
         state: worker.state, model: worker.modelUnavailable?.model ?? worker.state.model,
         thinkingLevel: worker.modelUnavailable ? undefined : worker.state.thinkingLevel,
         permissionPreset: worker.permissionPreset, pendingModel: worker.pendingModel, touched: worker.touched,
-        messages: worker.messages, leafId: worker.leafId, models: worker.models, stats: worker.stats, launch: worker.launch };
+        messages, leafId, models: worker.models, stats: worker.stats, launch: worker.launch };
       worker.mutating = true;
       this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
       worker.status = 'disconnected';

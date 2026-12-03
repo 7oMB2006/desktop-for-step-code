@@ -33,6 +33,7 @@ export function composerErrorText(error: unknown, language: 'zh' | 'en') {
     ['Composer changed', '草稿已在另一窗口更新，请核对后再发送。'],
     ['already been sent or cleared', '这份草稿已发送或清空，没有重复发送。'],
     ['Composer submission in progress', '草稿正在发送，请稍候。'],
+    ['Resolve the pending paste', '请先在粘贴原文的窗口处理待恢复的内容，再发送。'],
     ['Draft attachments exceed', '待发送附件占用过大，请移除不再需要的附件。'],
     ['Draft cache is full', '草稿缓存已满，请保留待发内容后重启应用。'],
     ['draft submission has expired', '这份草稿的发送请求已失效，请核对当前内容。'],

@@ -42,7 +42,7 @@ function Harness() {
     summary: (value: SessionSummary) => { currentSummary = value; setRevision(value => value + 1); },
     remount: () => setMountRevision(value => value + 1),
     resetDisclosures: () => setDisclosureRevision(value => value + 1),
-    disclosures: () => [...(disclosures ?? [])],
+    disclosures: () => disclosures && [...disclosures],
     restoreDisclosures: (entries: [string, { revision: string; expanded: boolean }][]) => setDisclosures(new Map(entries)),
     thought, command, result,
   } });

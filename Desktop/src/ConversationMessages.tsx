@@ -510,7 +510,7 @@ function ProcessGroup({ group, stateKey, children, ...props }: {
       }}>
       <div ref={body}>{content.mounted && <><ProcessPageControls pagination={page} language={props.language}/>
         {children(group.items.slice(page.start, page.end), single ? setExpanded : undefined)}</>}
-        {!single && <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
+        {group.items.length > 1 && <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
           onStart={props.onProcessCollapse} onFinish={props.onLayoutChange}/>}
       </div>
     </div>

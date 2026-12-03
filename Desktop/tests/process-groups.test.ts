@@ -120,7 +120,7 @@ test('Simple never absorbs approvals, dedicated errors, unresolved results or re
   const first = thought('old');
   const groups = groupProcesses([first, failed, question, missing, tool('approval')], false, ['approval'],
     { simple: true, foldableKeys: new Set(['failed']) });
-  assert.deepEqual(groups.map(item => item.key), ['process:old', 'process:failed', 'question', 'missing', 'approval']);
+  assert.deepEqual(groups.map(item => item.key), ['process:thinking:old', 'process:tool:failed', 'question', 'missing', 'approval']);
 });
 
 test('thinking activity ends on tools or prose and ignores empty text placeholders', () => {

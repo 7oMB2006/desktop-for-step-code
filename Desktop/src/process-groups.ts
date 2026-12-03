@@ -62,8 +62,9 @@ export function groupProcesses<T extends ResponseItem | HistoricalToolGroup>(con
   const liveThought = liveThinkingKey(content, active);
   const flush = () => {
     if (!pending.length) return;
+    const first = pending[0];
     result.push({
-      type: 'process-group', key: `process:${pending[0].key}`, index: pending[0].index, items: pending, failedToolKeys,
+      type: 'process-group', key: `process:${first.type}:${first.key}`, index: first.index, items: pending, failedToolKeys,
       running: pending.some(item => item.key === liveThought
         || (active && item.type === 'tool' && (!item.result || item.result.desktopToolPending))),
     });

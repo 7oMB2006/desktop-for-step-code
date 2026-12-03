@@ -44,5 +44,6 @@
 .thinking[data-expanded="true"] > summary > .thinking-chevron { transform: rotate(0); }
 .large-message-text { min-width: 0; }
 .large-message-controls { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.process-page-controls { position: relative; padding-inline-start: 12px; font-variant-numeric: tabular-nums; }
 .large-message-text > pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow: auto; }
 @media (prefers-reduced-motion: reduce) { .tool-group-disclosure, .tool-group-chevron, .thinking-chevron, .turn-process-slot, .tool-group-collapse { transition: none; } }

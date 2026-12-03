@@ -74,6 +74,7 @@ import { afterConversationLayout, followConversationTail, observeConversationLay
 import { cancelProcessCollapse } from './ProcessCollapseButton';
 import { updateRunMetrics, type RunMetrics } from './performance';
 import { ConversationMessages, PendingUserMessages } from './ConversationMessages';
+import { mountTranscriptMessage } from './transcript-window';
 import { prepareHistoryMarkdown } from './markdown-preparation';
 import type { PreparedMarkdown } from './markdown-parser';
 import { messageBlocks, messageText } from './conversation-presentation';
@@ -2352,6 +2353,12 @@ function App() {
       : data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace;
     return applySnapshot(() => bridge!.beginSession(workspace, true));
   };
+  const openIndependentDraft = () => {
+    if (!bridge || loading || switching.current) return;
+    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setCompactSidebarOpen(false);
+    return applySnapshot(() => bridge.beginSession());
+  };
   const openRepositoryChanges = () => {
     if (navigationPending.current || data.runtimeId !== latestData.current.runtimeId) return;
     setRepositoryRequest(value => ({ runtimeId: data.runtimeId, sequence: (value?.sequence ?? 0) + 1 }));
@@ -2422,7 +2429,7 @@ function App() {
   const menus: WindowMenu[] = [
     { id: 'file', label: t('文件', 'File'), items: [
       { label: t('新建会话', 'New session'), shortcut: keyLabel('new-session'), disabled: !bridge || loading, action: () => void newSession() },
-      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => { setRemoteOpen(false); setPluginsOpen(false); setScheduledOpen(false); void applySnapshot(() => bridge!.beginSession()); } },
+      { label: t('新建独立会话', 'New independent session'), disabled: !bridge || loading, action: () => void openIndependentDraft() },
       { label: t('打开项目…', 'Open project...'), shortcut: keyLabel('open-project'), disabled: !bridge || loading, action: () => void openProject() },
       { label: t('打开会话文件夹', 'Open session folder'), disabled: !bridge || !data.runtimeId || loading || Boolean(navigationTarget), action: () => void run(() => bridge!.openSessionFolder()) },
       { label: t('退出应用', 'Quit application'), disabled: !bridge, action: () => void run(() => bridge!.windowControl('quit')) },
@@ -2737,7 +2744,8 @@ function App() {
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
           context: setContextMenu, toggle: toggleWorkspace, moveSession: reorderSession, moveWorkspace: reorderWorkspace,
-          create: path => { void createInWorkspace(path); }, openProject: () => { void openProject(); },
+          create: path => { void createInWorkspace(path); }, createIndependent: () => { void openIndependentDraft(); },
+          openProject: () => { void openProject(); },
         }}/>
       <div className="sidebar-bottom"><div className="sidebar-remote-utilities">
         <button className="icon-button sidebar-settings" aria-label={updateAvailable ? t('设置，有更新', 'Settings, update available') : t('设置', 'Settings')}
@@ -2936,6 +2944,7 @@ function App() {
             {/* Match the live hierarchy without exposing another session's pending questions. */}
             <QuestionContext.Provider value={readingQuestionContext}>
             <ConversationMessages key={`session-${navigationTarget.session.id}`} messages={navigationTarget.reading.messages} modelChanges={navigationTarget.reading.modelChanges}
+              transcriptViewport={scroll} readingAnchor={previewPosition.current?.anchor}
               preparedMarkdown={preparedMarkdown?.sessionId === navigationTarget.session.id ? preparedMarkdown.trees : undefined}
               language={data.preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
               openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError}
@@ -2958,6 +2967,7 @@ function App() {
             <QuestionContext.Provider value={questionContext}>
               <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
                 onProcessCollapse={prepareProcessCollapse}
+                transcriptViewport={scroll} readingAnchor={readingRestore.current?.position.anchor}
                 preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
                 mediaSessionId={connected ? data.state?.sessionId : undefined}
                 onQuoteDiagram={canQuoteDiagram ? anchor => {
@@ -3003,12 +3013,14 @@ function App() {
             handleScrollIntent('backward');
             afterConversationLayout(transcript.current, () => {
               if (scope !== quoteScopeRef.current || navigationPending.current) return;
+              const wasOffscreen = mountTranscriptMessage(scroll.current, index);
               const selector = `[data-message-index="${index}"]`;
               const message = transcript.current?.querySelector<HTMLElement>(selector);
               const diagram = quote.diagramIndex === undefined ? undefined
                 : [...(transcript.current?.querySelectorAll<HTMLElement>(`.response-text${selector}, .message.user${selector}`) ?? [])]
                   .map(source => findQuotedDiagram(source, quote)).find(Boolean);
-              (diagram ?? message)?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+              (diagram ?? message)?.scrollIntoView({ block: 'center',
+                behavior: wasOffscreen || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
               diagram?.querySelector<HTMLElement>('[data-quote-diagram]')?.focus({ preventScroll: true });
             });
           }}/>
@@ -3217,13 +3229,15 @@ function App() {
         || Boolean(removeProject) || Boolean(preview) || requests.length > 0 || Boolean(data.state?.isCompacting)}
       request={btwRequest && btwRequest.runtimeId === data.runtimeId && btwRequest.sessionId === data.state?.sessionId ? btwRequest : undefined}
       onRevealQuote={quote => {
+        const index = quote.entryId ? data.messages.findIndex(message => message.entryId === quote.entryId) : quote.messageIndex;
+        const wasOffscreen = mountTranscriptMessage(scroll.current, index);
         const range = transcript.current && quoteSourceRange(transcript.current, quote);
         if (!range) return false;
         readingRestore.current = undefined;
         handleScrollIntent('backward');
         setExpandedRightPanel(null);
         range.startContainer.parentElement?.scrollIntoView({ block: 'center',
-          behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+          behavior: wasOffscreen || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
         return true;
       }}
       openImage={openImage}/>

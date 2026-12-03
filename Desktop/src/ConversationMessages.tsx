@@ -2,7 +2,7 @@ import { createContext, memo, useContext, useEffect, useId, useLayoutEffect, use
 import { CommandCatalog, CommandReference } from './CommandReference';
 import { remarkCommandReferences } from './command-references';
 import type { ComposerCommand } from './composer-commands';
-import type { ComponentProps, Dispatch, ReactNode, SetStateAction } from 'react';
+import type { ComponentProps, Dispatch, ReactNode, RefObject, SetStateAction } from 'react';
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import { ArrowLeft, ArrowRight, ArrowRightLeft, Bot, Brain, Check, CircleAlert, Copy, FilePenLine, FileText, FolderSearch, GitBranch, Globe, MessagesSquare, MessageSquare, Pencil, Search, Send, Terminal, Undo2, Wrench } from 'lucide-react';
 import type { Content, Message, ModelChange, PendingMessage } from './contracts';
@@ -45,7 +45,7 @@ import { approvedPlan, planExecutionResponses } from './plan-execution';
 import type { ApprovedPlan, PlanExecutionState } from './plan-execution';
 import { PlanExecution } from './PlanExecution';
 import { normalizeInterfaceSettings, type InterfacePreferences } from './interface-presets';
-import { groupConsecutiveTools, toolGroupLabel, type ToolItem } from './tool-groups';
+import { groupConsecutiveTools, groupHistoricalTools, toolGroupLabel, type ToolItem } from './tool-groups';
 import { groupProcesses, hideOrdinaryProcess, liveThinkingKey, processFailureLabel, processGroupSummary, settledTurnProcess, thinkingPreview, type ProcessGroup as ProcessGroupData } from './process-groups';
 import './tool-groups.css';
 import { QuestionTool } from './QuestionTool';
@@ -57,11 +57,14 @@ import { searchTextMatch, type SearchTextTarget } from './fulltext-search';
 import './auto-resume-message.css';
 import { incompleteResponse } from './incomplete-response';
 import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser';
-import { useConversationDisclosure } from './ConversationDisclosureState';
+import { ConversationDisclosureFallback, useConversationDisclosure, type ConversationDisclosureState } from './ConversationDisclosureState';
 import { attachmentPresentation } from './attachment-references';
 import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, MermaidBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
 import { mermaidFence } from './conversation-media';
+import { ProcessPageControls, ProcessPageMemory, useGroupContent, useProcessPage } from './ProcessPage';
+import { TranscriptArticle, transcriptSlots, useTranscriptWindow } from './transcript-window';
+import type { ReadingPosition } from './session-reading';
 
 type Props = {
   preparedMarkdown?: PreparedMarkdown;
@@ -85,6 +88,9 @@ type Props = {
   settledStatus?: ReactNode;
   completedStatus?: { responseIndex: number; content: ReactNode };
   searchTarget?: SearchTextTarget;
+  transcriptViewport?: RefObject<HTMLElement | null>;
+  readingAnchor?: ReadingPosition['anchor'];
+  startAt?: 'start' | 'end';
 };
 type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'onProcessCollapse' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'> & { disclosureReset?: string };
 type EditState = { entryId: string; text: string; submitting: boolean };
@@ -343,10 +349,11 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
   item: Extract<ResponseItem, { type: 'tool' }>; active: boolean;
   onExpandedChange?: (expanded: boolean) => void;
 } & BodyProps) {
-  const defaultExpanded = props.interfaceSettings?.toolsExpanded ?? false;
+  const historical = Boolean(item.call?.historical || item.result?.desktopImported);
+  const defaultExpanded = !historical && (props.interfaceSettings?.toolsExpanded ?? false);
   const identity = item.call?.id ?? item.result?.toolCallId;
   const stateKey = identity ? `tool:${identity}` : undefined;
-  const [expanded, setExpanded] = useConversationDisclosure(stateKey, defaultExpanded, props.disclosureReset);
+  const [expanded, setExpanded] = useConversationDisclosure(stateKey, defaultExpanded, historical ? undefined : props.disclosureReset);
   const [visited, setVisited] = useState(expanded);
   const { details, body } = useAnimatedDisclosure(expanded, props.onLayoutChange);
   useLayoutEffect(() => {
@@ -357,12 +364,13 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
   const subject = toolSubject(item.call);
   const presentation = toolPresentation(name, item.result, active, props.language, item.call?.arguments);
   const waiting = !item.result && Boolean(item.call?.id && props.awaitingToolCalls?.includes(item.call.id));
-  const historical = item.call?.historical || item.result?.desktopImported;
   if (name === 'clarify_user' && !historical) return <QuestionTool item={item} waitingApproval={waiting} zh={zh}/>;
   const { kind, status } = presentation;
-  const historicalStatus = !item.result || item.result.details?.importedStatus !== 'completed' && !item.result.isError
-    ? (zh ? '结果未知' : 'Outcome unknown') : item.result.isError ? (zh ? '失败' : 'Failed') : (zh ? '完成' : 'Completed');
-  const state = historical ? item.result?.isError ? 'failed' : item.result?.details?.importedStatus === 'completed' ? 'done' : 'missing' : waiting ? 'waiting' : presentation.state;
+  const historicalFailure = item.result?.isError || item.result?.details?.importedStatus === 'failed';
+  const historicalComplete = item.result?.details?.importedStatus === 'completed';
+  const historicalStatus = historicalFailure ? (zh ? '失败' : 'Failed')
+    : historicalComplete ? (zh ? '完成' : 'Completed') : (zh ? '结果未知' : 'Outcome unknown');
+  const state = historical ? historicalFailure ? 'failed' : historicalComplete ? 'done' : 'missing' : waiting ? 'waiting' : presentation.state;
   const label = historical ? `${zh ? '历史工具' : 'Historical tool'} · ${name} · ${historicalStatus}`
     : waiting ? (zh ? `等待批准 · ${name}` : `Awaiting approval · ${name}`) : presentation.label;
   const Icon = { command: Terminal, read: FileText, write: FilePenLine, edit: FilePenLine,
@@ -373,7 +381,7 @@ export function Tool({ item, active, onExpandedChange, ...props }: {
     }}><Icon size={14}/>
       <ProcessRowLabel label={label} running={state === 'running'}/>
       <span className="thinking-chevron"><DisclosureChevron/></span>
-      {props.interfaceSettings?.compactProcess && !expanded && subject && <span className="process-group-preview">{subject}</span>}
+      {!historical && props.interfaceSettings?.compactProcess && !expanded && subject && <span className="process-group-preview">{subject}</span>}
     </summary>
     <div ref={body} className="process-tool-body" aria-hidden={!expanded} inert={!expanded}>{(visited || expanded) &&
     <div className="process-tool-content">
@@ -427,29 +435,41 @@ function ToolText({ text, ...props }: { text: string } & Pick<BodyProps, 'langua
   return text.length > 32_768 ? <LargeText text={text} {...props}/> : <pre>{text}</pre>;
 }
 
-function ToolGroup({ items, active, stateKey, ...props }: { items: ToolItem[]; active: boolean; stateKey?: string } & BodyProps) {
-  const defaultExpanded = props.interfaceSettings?.toolsExpanded ?? false;
-  const [expanded, setExpanded] = useConversationDisclosure(stateKey, defaultExpanded, props.disclosureReset);
+function ToolGroup({ items, active, historical = false, stateKey, ...props }: {
+  items: ToolItem[]; active: boolean; historical?: boolean; stateKey?: string;
+} & BodyProps) {
+  const defaultExpanded = !historical && (props.interfaceSettings?.toolsExpanded ?? false);
+  const [expanded, setExpanded] = useConversationDisclosure(stateKey, defaultExpanded, historical ? undefined : props.disclosureReset);
   const id = useId();
-  useLayoutEffect(() => { props.onLayoutChange?.(); }, [expanded]);
-  const running = items.some(item => !item.result || item.result.desktopToolPending);
-  const label = toolGroupLabel(items, props.language);
-  return <section className={`process-tool-group${running ? ' running' : ''}`} data-message-index={items[0].index}>
+  const running = !historical && items.some(item => !item.result || item.result.desktopToolPending);
+  const page = useProcessPage(items.length, running, stateKey);
+  const content = useGroupContent(expanded, historical || page.pages > 1);
+  useLayoutEffect(() => { props.onLayoutChange?.(); }, [expanded, page.page, content.mounted]);
+  const label = historical ? props.language === 'zh' ? `历史工具记录 · ${items.length} 项` : `Historical tools · ${items.length} records`
+    : toolGroupLabel(items, props.language);
+  return <section className={`process-tool-group${running ? ' running' : ''}${historical ? ' historical-tool-group' : ''}`} data-message-index={items[0].index}>
     <button type="button" className="tool-group-trigger" aria-expanded={expanded} aria-controls={id} onClick={() => setExpanded(value => !value)}>
-      {running ? <Wrench size={14}/> : <Check size={14}/>}
+      {historical || running ? <Wrench size={14}/> : <Check size={14}/>}
       <ProcessRowLabel label={label} running={running}/>
       <span className="tool-group-chevron"><DisclosureChevron/></span>
     </button>
     <div id={id} className={`tool-group-disclosure${expanded ? ' is-expanded' : ''}`} aria-hidden={!expanded} inert={!expanded}
-      onTransitionEnd={event => { if (event.target === event.currentTarget) props.onLayoutChange?.(); }}>
-      <div>{items.map(item => <Tool key={item.key} item={item} active={active} {...props}/>)}
+      onTransitionEnd={event => {
+        if (event.target !== event.currentTarget || event.propertyName !== 'grid-template-rows') return;
+        content.transitionEnded(); props.onLayoutChange?.();
+      }}>
+      <div>{content.mounted && <><ProcessPageControls pagination={page} language={props.language}/>
+        {items.slice(page.start, page.end).map(item => <Tool key={item.key} item={item} active={active && !historical} {...props}/>)}</>}
         <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
           onStart={props.onProcessCollapse} onFinish={props.onLayoutChange}/>
       </div>
     </div>
   </section>;
 }
-function ProcessGroup({ group, stateKey, children, ...props }: { group: ProcessGroupData; stateKey?: string; children: (onExpandedChange?: (expanded: boolean) => void) => ReactNode } & BodyProps) {
+function ProcessGroup({ group, stateKey, children, ...props }: {
+  group: ProcessGroupData; stateKey?: string;
+  children: (members: ProcessGroupData['items'], onExpandedChange?: (expanded: boolean) => void) => ReactNode;
+} & BodyProps) {
   const defaultExpanded = props.interfaceSettings?.toolsExpanded ?? false;
   const [expanded, setExpanded] = useConversationDisclosure(stateKey, defaultExpanded, props.disclosureReset);
   const id = useId();
@@ -458,7 +478,9 @@ function ProcessGroup({ group, stateKey, children, ...props }: { group: ProcessG
   const body = useRef<HTMLDivElement>(null);
   const [focused, setFocused] = useState(false);
   const open = single || expanded;
-  useLayoutEffect(() => { props.onLayoutChange?.(); }, [expanded]);
+  const page = useProcessPage(group.items.length, group.running, stateKey);
+  const content = useGroupContent(open, page.pages > 1);
+  useLayoutEffect(() => { props.onLayoutChange?.(); }, [expanded, page.page, content.mounted]);
   useLayoutEffect(() => {
     if (single && document.activeElement === trigger.current)
       body.current?.querySelector<HTMLElement>('.thinking > summary, .process-tool > summary')?.focus({ preventScroll: true });
@@ -475,9 +497,13 @@ function ProcessGroup({ group, stateKey, children, ...props }: { group: ProcessG
       {!open && detail && <span className="process-group-preview">{detail}</span>}
     </button>
     <div id={id} className={`tool-group-disclosure${open ? ' is-expanded' : ''}`} aria-hidden={!open} inert={!open}
-      onTransitionEnd={event => { if (event.target === event.currentTarget) props.onLayoutChange?.(); }}>
-      <div ref={body}>{children(single ? setExpanded : undefined)}
-        {group.items.length > 1 && <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
+      onTransitionEnd={event => {
+        if (event.target !== event.currentTarget || event.propertyName !== 'grid-template-rows') return;
+        content.transitionEnded(); props.onLayoutChange?.();
+      }}>
+      <div ref={body}>{content.mounted && <><ProcessPageControls pagination={page} language={props.language}/>
+        {children(group.items.slice(page.start, page.end), single ? setExpanded : undefined)}</>}
+        {!single && <ProcessCollapseButton id={id} language={props.language} collapse={() => setExpanded(false)}
           onStart={props.onProcessCollapse} onFinish={props.onLayoutChange}/>}
       </div>
     </div>
@@ -560,7 +586,8 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
     onOpenSubagent: (task: SubagentDisplayTask) => void;
     onOpenWorkflow?: (id: string) => void;
   } & BodyProps) {
-    const { content, text } = responsePresentation(items);
+    const { content, text } = useMemo(() => responsePresentation(items), [items]);
+    const savedMessages = useMemo(() => new Map(items.map(item => [item.index, item.message])), [items]);
     const incomplete = incompleteResponse(items.map(item => item.message), active, props.language);
     const liveThought = liveThinkingKey(content, active);
     const simple = props.interfaceSettings?.preset === 'simple';
@@ -572,10 +599,11 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
     const revealMatch = searchEntry && content.some(item => item.index === searchEntry.index && item.type === 'text' && round?.keys.has(item.key));
     const [roundOpen, setRoundOpen] = useConversationDisclosure(turnKey && `turn-process:${turnKey}`, Boolean(revealMatch),
       JSON.stringify([props.disclosureReset, revealMatch ? searchTarget?.requestId : null]));
-    const presentation = simple ? groupProcesses(content, active, props.awaitingToolCalls, { simple: true, foldableKeys: round?.keys })
-      : props.interfaceSettings?.hideProcess ? hideOrdinaryProcess(content, active, props.awaitingToolCalls)
-      : props.interfaceSettings?.compactProcess ? groupProcesses(content, active, props.awaitingToolCalls)
-      : props.interfaceSettings?.groupTools ? groupConsecutiveTools(content, active, props.awaitingToolCalls) : content;
+    const withHistory = groupHistoricalTools(content, props.awaitingToolCalls);
+    const presentation = simple ? groupProcesses(withHistory, active, props.awaitingToolCalls, { simple: true, foldableKeys: round?.keys })
+      : props.interfaceSettings?.hideProcess ? hideOrdinaryProcess(withHistory, active, props.awaitingToolCalls)
+      : props.interfaceSettings?.compactProcess ? groupProcesses(withHistory, active, props.awaitingToolCalls)
+      : props.interfaceSettings?.groupTools ? groupConsecutiveTools(withHistory, active, props.awaitingToolCalls) : withHistory;
     const historicalAgents = historical ? content.filter(item => {
       if (item.type !== 'tool') return false;
       const name = item.call?.name ?? item.result?.toolName;
@@ -592,7 +620,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
     const zh = props.language === 'zh';
     const stamp = [...items].reverse().find(item => item.message.timestamp)?.message.timestamp;
     const disclosureKey = (item: ResponseItem) => {
-      const entryId = items.find(entry => entry.index === item.index)?.message.entryId;
+      const entryId = savedMessages.get(item.index)?.entryId;
       const identity = item.type === 'tool' ? item.call?.id ?? item.result?.toolCallId : undefined;
       return identity ? `tool:${identity}` : entryId ? `${entryId}:${item.key.slice(item.key.indexOf(':') + 1)}` : undefined;
     };
@@ -644,7 +672,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
                 : <Tool key={item.key} item={item} active={active} onExpandedChange={onExpandedChange} {...props}/>
           : item.type === 'thinking' ? <ThinkingDisclosure key={item.key} index={item.index}
             stateKey={disclosureKey(item)}
-            elapsed={<ElapsedLabel timing={items.find(entry => entry.index === item.index)?.message.desktopTiming?.thinking[item.key.split(':')[1]]}
+            elapsed={<ElapsedLabel timing={savedMessages.get(item.index)?.desktopTiming?.thinking[item.key.split(':')[1]]}
               active={item.key === liveThought} language={props.language}/>}
             autoOpen={Boolean(props.interfaceSettings?.thinkingExpanded && item.key === liveThought)}
             running={item.key === liveThought} preview={thinkingPreview(item.block.thinking ?? '', item.key === liveThought)}
@@ -653,13 +681,14 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
           </ThinkingDisclosure>
             : item.type === 'image' ? <Image key={item.key} block={item.block} {...props}/>
               : <div className={`response-prose${simple ? ' turn-process-slot' : ''}`} key={item.key} {...(simple ? slotProps(item) : {})}>
-                <div><div className="response-text" data-message-index={item.index} data-message-entry-id={items.find(entry => entry.index === item.index)?.message.entryId}><Text text={item.block.text ?? ''} streaming={active} richMedia {...props}
+                <div><div className="response-text" data-message-index={item.index} data-message-entry-id={savedMessages.get(item.index)?.entryId}><Text text={item.block.text ?? ''} streaming={active} richMedia {...props}
                   searchTarget={searchEntry?.index === item.index ? searchTarget : undefined}/></div></div></div>;
-    return <ArtifactContext.Provider value={{ runtimeId, onError: props.onError }}><article className={`message assistant${active ? ' response-active' : ''}`} data-message-index={items[0].index}>
+    return <ArtifactContext.Provider value={{ runtimeId, onError: props.onError }}>
       {modelChange && <ModelChangeNote change={modelChange} language={props.language}/>}
       <div className="response-content message-body">
         {round && <button type="button" className="tool-group-trigger turn-process-trigger" aria-expanded={roundOpen}
-          aria-controls={presentation.flatMap(item => item.type !== 'tool-group' && isFoldable(item) ? [slotId(item.key)] : []).join(' ')}
+          aria-controls={presentation.flatMap(item => item.type !== 'tool-group' && item.type !== 'historical-tool-group' && isFoldable(item)
+            ? [slotId(item.key)] : []).join(' ')}
           onClick={() => setRoundOpen(!roundOpen)}>
           <span>{round.failures > 0 && `${processFailureLabel(round.failures, props.language)} · `}{zh ? '用时 ' : 'Worked for '}{formatElapsedDuration(round.duration, props.language)}</span>
           <span className="tool-group-chevron"><DisclosureChevron/></span>
@@ -671,11 +700,13 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
           </HistoricalAgents> : null
         : item.type === 'process-group' ? (() => {
           const group = <ProcessGroup key={item.key} group={item} stateKey={groupDisclosureKey('process', item.items[0])} {...props}>
-            {onExpandedChange => item.items.map(member => renderItem(member, onExpandedChange))}
+            {(members, onExpandedChange) => members.map(member => renderItem(member, onExpandedChange))}
           </ProcessGroup>;
           return simple ? <div className="turn-process-slot" key={item.key} {...slotProps(item)}><div>{group}</div></div> : group;
         })()
-          : item.type === 'tool-group' ? <ToolGroup key={item.key} items={item.items} active={active} stateKey={groupDisclosureKey('tools', item.items[0])} {...props}/>
+          : item.type === 'tool-group' || item.type === 'historical-tool-group'
+            ? <ToolGroup key={item.key} items={item.items} active={active} historical={item.type === 'historical-tool-group'}
+              stateKey={groupDisclosureKey(item.type === 'tool-group' ? 'tools' : 'historical-tools', item.items[0])} {...props}/>
             : simple && (item.type === 'thinking' || item.type === 'tool')
               ? <div className="turn-process-slot" key={item.key} {...slotProps(item)}><div>{renderItem(item)}</div></div>
               : renderItem(item))}</div>
@@ -687,13 +718,12 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
     {actions && (settledStatus || execution) ? <div className="assistant-footer-row working working-idle">{actions}
       {execution && <PlanExecution plan={execution.plan} state={execution.state} language={props.language}/>}
       {settledStatus}</div> : actions}
-  </article></ArtifactContext.Provider>;
+  </ArtifactContext.Provider>;
 });
-const UserMessage = memo(function UserMessage({ message, index, arriving, editState, setEditState, searchTarget, ...props }: {
-  message: Message; index: number; arriving: boolean;
+const UserMessage = memo(function UserMessage({ message, editState, setEditState, searchTarget, ...props }: {
+  message: Message;
   editState: EditState | null; setEditState: Dispatch<SetStateAction<EditState | null>>;
 } & BodyProps & Pick<Props, 'canEdit' | 'edit'>) {
-  const article = useRef<HTMLElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const inputId = useId();
   const pencil = useRef<HTMLButtonElement>(null);
@@ -720,19 +750,7 @@ const UserMessage = memo(function UserMessage({ message, index, arriving, editSt
     props.onLayoutChange?.();
   }, [editing, text]);
   useEffect(() => { if (editing) input.current?.focus(); }, [editing]);
-  const played = useRef(false);
-  useLayoutEffect(() => {
-    if (!arriving || played.current) return;
-    played.current = true;
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const animation = article.current!.animate(
-      [{ opacity: .45, transform: 'translateY(4px)' }, { opacity: 1, transform: 'translateY(0)' }],
-      { duration: 160, easing: 'cubic-bezier(.215, .61, .355, 1)' },
-    );
-    return () => animation.cancel();
-  }, [arriving]);
-  return <article ref={article} className="message user" data-message-index={index} data-message-entry-id={message.entryId}>
-    {editing ? <div className="user-message-editor">
+  return editing ? <div className="user-message-editor">
       <div className="user-edit-input">
         <textarea ref={input} id={inputId} aria-label={zh ? '编辑消息' : 'Edit message'} value={text} disabled={submitting}
           onChange={event => { const value = event.target.value; setEditState(state => state ? { ...state, text: value } : state); }} onKeyDown={event => {
@@ -761,8 +779,7 @@ const UserMessage = memo(function UserMessage({ message, index, arriving, editSt
         disabled={!props.canEdit || !message.entryId || (!messageText(message) && !messageBlocks(message).some(block => block.type === 'image'))}
         onClick={() => setEditState({ entryId: message.entryId!, text: messageText(message), submitting: false })}><Pencil size={15}/></button>
       {message.desktopSteered && <em className="message-steered">{zh ? '已插队引导' : 'Steered'}</em>}
-    </UserMessageActions></>}
-  </article>;
+    </UserMessageActions></>;
 });
 export function ConversationMessages(props: Props) {
   const timeFormat = useMessageTimeFormat(props.language);
@@ -774,6 +791,11 @@ export function ConversationMessages(props: Props) {
   const [editState, setEditState] = useState<EditState | null>(null);
   const readEntries = useMemo(createConversationEntriesReader, []);
   const entries = useMemo(() => readEntries(props.messages), [props.messages, readEntries]);
+  const slots = useMemo(() => props.transcriptViewport ? transcriptSlots(entries, props.messages.length) : undefined,
+    [props.transcriptViewport, entries, props.messages.length]);
+  const visible = useTranscriptWindow(props.transcriptViewport, slots, props.readingAnchor, props.startAt ?? 'end');
+  const [disclosureFallback] = useState<ConversationDisclosureState>(() => new Map());
+  const [processPages] = useState(() => new Map<string, number>());
   const executions = useMemo(() => planExecutionResponses(props.messages, props.busy), [props.messages, props.busy]);
   const background = useMemo(() => projectBackgroundSubagentStates(backgroundSubagentStates(props.messages), props.backgroundActivity), [props.messages, props.backgroundActivity]);
   const emptyBackground = useMemo<BackgroundSubagentStates>(() => new Map(), []);
@@ -790,32 +812,49 @@ export function ConversationMessages(props: Props) {
   const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError,
     onLayoutChange: props.onLayoutChange, onProcessCollapse: props.onProcessCollapse, interfaceSettings, disclosureReset,
     awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined };
-  const latestUser = [...props.messages].reverse().find(isUserMessage);
+  const latestUser = useMemo(() => [...props.messages].reverse().find(isUserMessage), [props.messages]);
+  const searchEntryId = props.searchTarget?.entryId;
+  const searchIndex = useMemo(() => searchEntryId ? props.messages.findIndex(message => message.entryId === searchEntryId) : -1,
+    [props.messages, searchEntryId]);
   const lastEntry = entries.at(-1);
   const hasSettledFooter = !props.busy && lastEntry?.type === 'response' && responsePresentation(lastEntry.items).content.length > 0;
   let userTimestamp: number | undefined;
   return <ConversationDiagramQuote.Provider value={props.onQuoteDiagram ? callbacks.onQuoteDiagram : undefined}>
-    <ConversationImageScope.Provider value={imageScope}><MarkdownPreparation.Provider value={props.preparedMarkdown}><MessageTimeFormat.Provider value={timeFormat}>{entries.map((entry, index) => {
+    <ConversationImageScope.Provider value={imageScope}><MarkdownPreparation.Provider value={props.preparedMarkdown}><MessageTimeFormat.Provider value={timeFormat}>
+    <ConversationDisclosureFallback.Provider value={disclosureFallback}><ProcessPageMemory.Provider value={processPages}>{entries.map((entry, index) => {
+    const shell = { ordinal: index, estimatedHeight: slots?.[index].height, focusEdge: visible.focusEdge(index),
+      enterFrom: visible.enterFrom(index), language: props.language };
     if (entry.type === 'user') {
       userTimestamp = entry.item.message.timestamp;
-      return <UserMessage key={entry.item.index} message={entry.item.message} index={entry.item.index}
-      editState={editState?.entryId === entry.item.message.entryId ? editState : null} setEditState={setEditState}
-      arriving={entry.item.message === props.arrivingUser} {...body} edit={callbacks.edit}
-      searchTarget={props.searchTarget?.entryId === entry.item.message.entryId ? props.searchTarget : undefined}
-      canEdit={props.canEdit && entry.item.message.role === 'user' && entry.item.message === latestUser}/>;
+      const editEntry = editState?.entryId === entry.item.message.entryId ? editState : null;
+      const arriving = entry.item.message === props.arrivingUser;
+      const searchTarget = searchIndex === entry.item.index ? props.searchTarget : undefined;
+      const show = visible.visible(index) || Boolean(editEntry || arriving || searchTarget);
+      return <TranscriptArticle key={entry.item.index} {...shell} index={entry.item.index} entryId={entry.item.message.entryId}
+        user arriving={arriving} visible={show}>
+        {show && <UserMessage message={entry.item.message} editState={editEntry} setEditState={setEditState}
+          {...body} edit={callbacks.edit} searchTarget={searchTarget}
+          canEdit={props.canEdit && entry.item.message.role === 'user' && entry.item.message === latestUser}/>}
+      </TranscriptArticle>;
     }
     if (cronMessage(entry.items[0].message)) userTimestamp = undefined;
+    const searchTarget = searchIndex >= entry.index && searchIndex <= entry.items.at(-1)!.index ? props.searchTarget : undefined;
+    const show = visible.visible(index) || Boolean(searchTarget);
+    const active = props.busy && index === entries.length - 1;
     const modelChange = userTimestamp === undefined ? undefined : props.modelChanges?.find(change => change.userTimestamp === userTimestamp);
     const settledStatus = hasSettledFooter && index === entries.length - 1 ? props.settledStatus : undefined;
     const completedStatus = props.completedStatus?.responseIndex === entry.index ? props.completedStatus.content : undefined;
-    return <Response key={entry.index} items={entry.items} active={props.busy && index === entries.length - 1}
+    return <TranscriptArticle key={entry.index} {...shell} index={entry.index} active={active} visible={show}>
+      {show && <Response items={entry.items} active={active}
       historical={index < entries.length - 1}
       modelChange={modelChange} canBranch={props.canEdit && index === entries.length - 1}
       background={background.size ? background : emptyBackground} {...body} runtimeId={props.runtimeId} branch={callbacks.branch}
       onOpenSubagent={callbacks.onOpenSubagent} onOpenWorkflow={props.onOpenWorkflow ? callbacks.onOpenWorkflow : undefined}
-      searchTarget={props.searchTarget?.entryId && entry.items.some(item => item.message.entryId === props.searchTarget!.entryId) ? props.searchTarget : undefined}
+      searchTarget={searchTarget}
       execution={executions.get(entry.index)}
-      settledStatus={completedStatus ? <>{completedStatus}{settledStatus}</> : settledStatus}/>;
-  })}{props.settledStatus && !hasSettledFooter && <div className="working working-idle">{props.settledStatus}</div>}</MessageTimeFormat.Provider></MarkdownPreparation.Provider></ConversationImageScope.Provider>
+      settledStatus={completedStatus ? <>{completedStatus}{settledStatus}</> : settledStatus}/>}
+    </TranscriptArticle>;
+  })}{props.settledStatus && !hasSettledFooter && <div className="working working-idle">{props.settledStatus}</div>}
+    </ProcessPageMemory.Provider></ConversationDisclosureFallback.Provider></MessageTimeFormat.Provider></MarkdownPreparation.Provider></ConversationImageScope.Provider>
   </ConversationDiagramQuote.Provider>;
 }

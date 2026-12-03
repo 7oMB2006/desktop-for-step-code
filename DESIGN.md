@@ -859,6 +859,14 @@ Source paths are context for subsequent local turns, not extra tool permissions,
 project trust, instructions loaded from additional folders, or copies in an
 isolated worktree. Remote sessions, external tasks, and Cron turns retain their
 own execution scope. Removing a source does not delete files or move history.
+Changing the primary retires the old directory's Desktop Hook grants; extra
+folders never grant Hook authority.
+
+When the unfiltered Independent sessions section is empty, its heading opens an
+independent proposal via the same action as File > New independent session.
+This does not create a worker or saved history. The icon and zero count stay in
+place; the tooltip and accessible description name the action. A search or label
+filter never turns the heading into a new-session action.
 
 Independent sessions always remain the first sidebar section, followed by pinned projects and ordinary projects. Archived sessions live only in Settings > Archived, grouped by project with an independent-session group, search and project filtering. Opening an archived title does not restore it; Unarchive returns it to its saved sidebar group and manual order. Single-session and all-archive permanent deletion execute directly without a secondary confirmation. The current session, active tasks and non-archived IDs are protected; deletion unlinks validated Desktop-profile JSONL history only, never project files. Project context menus pin/unpin whole projects; the pinned heading has no add-project button. Projects always have a persisted fixed order, and reopening a project cannot promote it. Sessions default to persisted manual order; General offers manual or recently updated first without discarding the saved manual order. New sessions enter at the top of their own group without reordering older rows. Primary-button long press drags sessions within their group and projects within their pinned/ordinary section, with a compact label preview, insertion line and edge scrolling. Drag completion never activates the row. Escape cancels; Alt+Up/Down provides keyboard reordering. Switching sessions or receiving output does not disturb manual positions.
 
@@ -887,6 +895,12 @@ The diff inspector's source and base pickers use Electron native radio menus, wi
 Context, Changes and Conversation navigation share the `right-panel-header` visual primitive: 52px height, 20px left/12px right padding, 13px semibold title and 26px close/action buttons. Navigation follows Context's 344px full-height neutral inspector surface and divided, unframed rows; code diffs retain their wider reading surface. Wide layouts consume the existing right gutter before reserving space. Narrow inspectors are nonmodal, leaving visible transcript and composer controls interactive. Navigation retains cubic enter/exit, its right-rail anchor, trackless scrolling and original per-turn timestamps. Summary retains its separate hanging-board treatment.
 
 Conversation navigation lists the newest saved turn first, retaining the original chronological numbers. The transcript and ruler remain oldest-first. Compaction only changes the model's working context, shown in the Context panel; the transcript and navigation follow the saved history of the active branch instead.
+
+Long transcripts keep lightweight, chronological message anchors. Message content
+mounts around the viewport, including in saved-reading and search previews.
+The current tail and explicit restore, search, navigation, focus and selection
+targets remain available. Replacing offscreen content with its measured space
+does not discard messages, change copied prose or change the model's context.
 
 Inspection-oriented right panels share a header expand/restore control. Context and Changes expand leftward across the main view while retaining the window bar, sidebar and right rail; this is not native window fullscreen. Both directions use 260ms cubic width transitions, disabled during native window resizing and under reduced motion. Expansion preserves the mounted content, filters, disclosures and reading position where the resized scroll range permits. Context uses a centered, bounded reading surface and two-column statistics when space permits. Covered conversation controls are inert. Escape first restores the inspector and returns focus to its expand control; closing or switching tools clears expansion. Future inspection tools should reuse this convention. Conversation navigation deliberately has no expand control, and its row backgrounds and pointer targets span the full panel width with padding inside each row. Summary remains outside this convention.
 
@@ -1158,8 +1172,9 @@ localStorage or the personal Step Code profile.
 Main conversations and saved-reading previews use the same presentation.
 Manual disclosure choices survive subsequent streaming/snapshot updates.
 Choosing any preset (including the active one), resetting or changing a custom
-option reapplies the current defaults to already mounted historical records.
-Only disclosure state is reset; prose and runtime state are not remounted.
+option reapplies the current defaults to ordinary records. Manual disclosures
+for imported tools and their groups do not reset. Prose and runtime state are
+not remounted for a preset change.
 Ordinary tool groups never cross thinking boundaries; compact process groups
 can contain both thinking and tools. Neither crosses prose, image or turn
 boundaries. Approval, missing-result, Subagent, Workflow, Plan, structured
@@ -1167,6 +1182,14 @@ questions and peer-delivery records remain separate. Errors remain separate
 except for ordinary tool failures in Simple. Group
 summaries count actual operations without model-generated narration or inferred
 validation success. Partial tool output remains pending until the final event.
+Adjacent imported calls with matching saved results use a separate, neutral
+Historical tools disclosure in all presets and Custom, independent of ordinary
+tool grouping or expansion defaults. It is initially closed. It never joins
+live groups, crosses the original boundaries or implies a successful outcome.
+Prose, failures, missing records and dedicated interactions stay separate.
+Imported tool group contents unmount after closing. Very large tool and compact
+process groups mount a bounded page of records on expansion, preserving
+individual outcomes, original order and manual disclosures.
 Expanding a group retains its trigger. Expanded multi-record tool and process
 groups add a secondary, theme-accented Collapse process action at the end. The
 action closes only that group with the same cubic motion as the header and

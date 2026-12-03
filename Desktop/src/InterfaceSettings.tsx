@@ -30,9 +30,9 @@ export function InterfaceSettings({ language, value, onChange }: {
   const options: [keyof InterfaceOptions, string][] = [
     ['hideProcess', t('隐藏思考与普通工具过程', 'Hide thinking and ordinary tool activity')],
     ['thinkingExpanded', t('思考时展开，结束后收起', 'Expand while thinking, fold when finished')],
-    ['toolsExpanded', t('工具详情默认展开', 'Expand tool details by default')],
-    ['groupTools', t('合并连续工具记录', 'Group consecutive tool records')],
-    ['compactProcess', t('单行汇总思考与工具', 'Summarize thinking and tools in one row')],
+    ['toolsExpanded', t('普通工具详情默认展开', 'Expand ordinary tool details by default')],
+    ['groupTools', t('合并连续普通工具记录', 'Group consecutive ordinary tool records')],
+    ['compactProcess', t('单行汇总思考与普通工具', 'Summarize thinking and ordinary tools in one row')],
     ['performanceVisible', t('显示性能与用量统计', 'Show performance and usage')],
   ];
   const messages: Message[] = [

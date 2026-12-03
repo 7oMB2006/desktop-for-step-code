@@ -21,6 +21,7 @@ type Actions = {
   moveSession: (id: string, target: string, after: boolean) => void;
   moveWorkspace: (id: string, target: string, after: boolean) => void;
   create: (path: string) => void;
+  createIndependent: () => void;
   openProject: () => void;
 };
 type Props = {
@@ -56,6 +57,7 @@ export function SidebarTree({ actions, ...props }: Props) {
     moveSession: (id, target, after) => handlers.current.moveSession(id, target, after),
     moveWorkspace: (id, target, after) => handlers.current.moveWorkspace(id, target, after),
     create: path => handlers.current.create(path),
+    createIndependent: () => handlers.current.createIndependent(),
     openProject: () => handlers.current.openProject(),
   }), []);
   return <MemoizedTree {...props} actions={callbacks}/>;
@@ -197,15 +199,24 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     </section>;
   };
   const independentExpanded = searching || !closed.has('__independent__');
+  const emptyIndependent = !searching && independent.length === 0;
+  const independentLabel = t('独立会话', 'Independent sessions');
+  const createIndependentLabel = emptyIndependent ? t('新建独立会话', 'New independent session') : undefined;
   return <nav ref={tree} className={`workspace-tree ${drag ? 'is-reordering' : ''}`} aria-label={t('工作区与会话', 'Workspaces and sessions')}
     onScroll={event => { event.currentTarget.dataset.scrolled = String(event.currentTarget.scrollTop > 0); }}>
     {searching && <div className="session-search-status" role="status">{t(`找到 ${visible.length} 个会话`, `${visible.length} sessions found`)}</div>}
     {searching && !visible.length && <p className="list-empty">{t('没有匹配的会话', 'No matching sessions')}</p>}
-    {(!searching || independent.length > 0) && <section className="workspace-group independent-group" aria-label={t('独立会话', 'Independent sessions')}>
-      <div className="workspace-heading"><button className="workspace-toggle" aria-label={t('独立会话', 'Independent sessions')} aria-expanded={independentExpanded}
-        aria-disabled={searching || undefined} onClick={() => { if (!searching) actions.toggle('__independent__'); }}><MessageSquare size={15}/>
-        <span><SessionSearchText text={t('独立会话', 'Independent sessions')} query={highlightQuery}/></span><small>{independent.length}</small></button></div>
-      <div className="workspace-disclosure" aria-hidden={!independentExpanded} inert={!independentExpanded}><div className="workspace-sessions">{rows(independent, '__independent__')}</div></div>
+    {(!searching || independent.length > 0) && <section className="workspace-group independent-group" aria-label={independentLabel}>
+      <div className="workspace-heading"><button type="button" className="workspace-toggle" aria-label={independentLabel}
+        aria-expanded={emptyIndependent ? undefined : independentExpanded} aria-description={createIndependentLabel}
+        data-tooltip={createIndependentLabel} disabled={emptyIndependent && (!available || loading)}
+        aria-disabled={searching || undefined} onClick={() => {
+          if (searching) return;
+          if (emptyIndependent) actions.createIndependent();
+          else actions.toggle('__independent__');
+        }}><MessageSquare size={15}/>
+        <span><SessionSearchText text={independentLabel} query={highlightQuery}/></span><small>{independent.length}</small></button></div>
+      {!emptyIndependent && <div className="workspace-disclosure" aria-hidden={!independentExpanded} inert={!independentExpanded}><div className="workspace-sessions">{rows(independent, '__independent__')}</div></div>}
     </section>}
     {[...pinned].some(id => groups.has(id) && (!searching || groups.get(id)!.sessions.length > 0)) && <div className="pinned-projects">
       <div className="section-label">{t('置顶', 'Pinned')}</div>

@@ -100,15 +100,16 @@ function jsonPeer(program, args, options, request) {
       if (response.ready) { start(response.ready); return; }
       const pending = waiting.get(response.id);
       if (!pending) throw new Error('Unexpected fixture response identifier');
+      pending.inspect?.(line);
       waiting.delete(response.id);
       if (response.ok === false) pending.reject(new Error(response.error.code));
       else pending.resolve(Object.hasOwn(response, 'result') ? response.result : response.value);
     } catch (error) { fail(error); child.stdin.end(); }
   });
-  const send = (op, value) => {
+  const send = (op, value, inspect) => {
     if (exited) return Promise.reject(exited);
     const id = randomUUID();
-    const answer = new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); });
+    const answer = new Promise((resolve, reject) => { waiting.set(id, { resolve, reject, inspect }); });
     child.stdin.write(encode(request(id, op, value)));
     return bounded(answer, op).finally(() => waiting.delete(id));
   };
@@ -303,9 +304,24 @@ try {
   assert.equal((await stats()).model.APPROVAL, 2, 'Exactly one prompt and one post-tool completion');
   checked('Lost acknowledgment preserves the original live turn, action retries are idempotent, and approval survives reconnect and client restart');
 
-  stage = 'file, Git diff and PTY';
+  stage = 'credential rejection through OpenSSH and Electron';
   await tool('File preview').click();
   const inspector = () => workspace().locator('.ssh-tool-region');
+  const settings = inspector().getByRole('button', { name: 'settings.json', exact: true });
+  await settings.waitFor();
+  assert.equal(typeof ready.previewSentinel, 'string');
+  await assert.rejects(raw.send('file.read', { ...scope, path: 'settings.json' }, line => {
+    assert.equal(line.includes(ready.previewSentinel), false, 'The raw SSH reply contains fixture credential data');
+  }), { message: 'host-failed' });
+  const issue = workspace().getByRole('alert');
+  await issue.waitFor({ state: 'hidden' });
+  await settings.click();
+  await issue.waitFor();
+  assert.equal(await workspace().getByText(ready.previewSentinel, { exact: false }).count(), 0);
+  await button('Dismiss error').click();
+  checked('The native host rejects an ordinary config file with a mock credential before it reaches OpenSSH or the Electron preview');
+
+  stage = 'file, Git diff and PTY';
   await inspector().getByRole('button', { name: 'approved.txt', exact: true }).click();
   await hasText(inspector(), 'remote approved content');
   await page.screenshot({ path: join(output, 'file-preview.png') });

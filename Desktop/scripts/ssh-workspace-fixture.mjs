@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
@@ -39,6 +39,7 @@ const connectEntry = join(base, 'connect');
 const username = 'dfsc-fixture';
 const bridgeCommand = 'exec "$HOME/.local/share/dfsc-ssh/connect"';
 const previewBody = 'dfsc isolated remote preview';
+const previewSentinel = `fixture-only-${randomUUID()}`;
 const env = { PATH: '/usr/bin:/bin', HOME: home, SHELL: '/bin/sh', LANG: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1',
   XDG_CONFIG_HOME: join(home, '.config'), XDG_CACHE_HOME: join(home, '.cache'), TMPDIR: scratch };
 const encode = value => `${JSON.stringify(value)}\n`;
@@ -157,9 +158,10 @@ async function setup() {
     'exec "$base/runtime/node/node" "$base/runtime/ssh-host.cjs" bridge --config "$base/host.json"\n', { mode: 0o700 });
   const git = (...args) => execFileSync('git', args, { cwd: workspace, env, stdio: ['ignore', 'pipe', 'pipe'] });
   await writeFile(join(workspace, 'approved.txt'), 'remote baseline\n');
+  await writeFile(join(workspace, 'settings.json'), JSON.stringify({ service: { apiKey: previewSentinel } }));
   await writeFile(join(scratch, 'private-marker.txt'), 'outside workspace');
   git('init', '--quiet');
-  git('add', '--', 'approved.txt');
+  git('add', '--', 'approved.txt', 'settings.json');
   git('-c', 'user.name=Isolated Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--quiet', '-m', 'fixture baseline');
   const providerPort = await listening(provider);
   const step = join(profile, 'step');
@@ -261,7 +263,7 @@ async function setup() {
     socket.once('close', () => socketSet.delete(socket));
     (rotate ? changed : original).injectSocket(socket);
   }));
-  return { sshPort, previewPort, unavailablePort, workspace, username, previewBody, publicKey: firstKey.publicKey,
+  return { sshPort, previewPort, unavailablePort, workspace, username, previewBody, previewSentinel, publicKey: firstKey.publicKey,
     fingerprint: firstKey.fingerprint, rotatedFingerprint: rotatedKey.fingerprint, platform: manifest.platform,
     commit: manifest.commit, node: process.version };
 }

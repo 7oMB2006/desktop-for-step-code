@@ -428,6 +428,8 @@ async function launch() {
     };
   });
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile);
+  await page.waitForURL('**/renderer/index.html');
+  await page.waitForFunction(() => typeof window.desktop?.hookRuntimeSettings === 'function');
   assert.equal(await page.evaluate(() => typeof window.require), 'undefined');
   assert.equal((await globalSettings()).supported, true, 'The exact candidate must include the negotiated runtime');
 }

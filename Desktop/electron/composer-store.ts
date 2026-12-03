@@ -74,6 +74,7 @@ export class ComposerStore {
   private records = new Map<string, ComposerSnapshot>();
   private aliases = new Map<string, ComposerOwner>();
   private receipts = new Map<string, { owner: ComposerOwner; value: ComposerValue; issuer?: number; submitting?: boolean }>();
+  private pasteRecoveries = new Map<number, Set<string>>();
   constructor(private publish: (value: ComposerUpdate) => void,
     private acceptsPaste: (owner: ComposerOwner, attachment: ComposerFileAttachment) => boolean = () => false) {}
   owner(input: ComposerOwner): ComposerOwner {
@@ -93,6 +94,25 @@ export class ComposerStore {
   hasInput(input: ComposerOwner) {
     const value = this.records.get(composerKey(this.owner(input)))?.value;
     return Boolean(value && (value.text || value.quotes.length || value.attachments.length));
+  }
+  setPasteRecovery(input: ComposerOwner, issuer: number, pending: boolean) {
+    const owner = this.owner(input), key = composerKey(owner);
+    const tracked = this.pasteRecoveries.get(issuer);
+    if (!pending) {
+      if (tracked?.delete(key) && !tracked.size) this.pasteRecoveries.delete(issuer);
+      return;
+    }
+    this.current(owner);
+    if (tracked) tracked.add(key);
+    else this.pasteRecoveries.set(issuer, new Set([key]));
+  }
+  hasPasteRecovery(input: ComposerOwner) {
+    const key = composerKey(this.owner(input));
+    for (const tracked of this.pasteRecoveries.values()) if (tracked.has(key)) return true;
+    return false;
+  }
+  assertNoPasteRecovery(owner: ComposerOwner) {
+    if (this.hasPasteRecovery(owner)) throw new Error('Resolve the pending paste in its original window before sending');
   }
   hasPastedText(owner: ComposerOwner, id: string) {
     const key = composerKey(this.owner(owner));
@@ -134,6 +154,7 @@ export class ComposerStore {
   take(owner: ComposerOwner, revision: number, issuer?: number) {
     const current = this.read(owner);
     if (current.revision !== revision) throw new Error('Composer changed in another window; review the current draft before sending');
+    this.assertNoPasteRecovery(owner);
     if (!current.value.text.trim() && !current.value.quotes.length && !current.value.attachments.length)
       throw new Error('This draft has already been sent or cleared');
     if (this.receipts.size >= 64) throw new Error('Too many pending submissions');
@@ -144,6 +165,7 @@ export class ComposerStore {
   }
   settle(token: string) { this.receipts.delete(token); }
   recover(issuer: number) {
+    this.pasteRecoveries.delete(issuer);
     for (const [token, receipt] of this.receipts) {
       if (receipt.issuer === issuer && !receipt.submitting)
         this.restore({ owner: receipt.owner, token, value: receipt.value });
@@ -185,10 +207,14 @@ export class ComposerStore {
     const source: ComposerOwner = { draftId }, owner: ComposerOwner = { sessionId };
     const previous = this.read(source);
     if (this.aliases.size >= 512) throw new Error('Draft cache is full; restart after saving pending input');
-    this.aliases.set(composerKey(source), owner);
-    this.records.delete(composerKey(source));
+    const draftKey = composerKey(source), sessionKey = composerKey(owner);
+    this.aliases.set(draftKey, owner);
+    this.records.delete(draftKey);
+    for (const tracked of this.pasteRecoveries.values()) {
+      if (tracked.delete(draftKey)) tracked.add(sessionKey);
+    }
     const record = { owner, revision: previous.revision + 1, value: previous.value };
-    this.records.set(composerKey(owner), record);
+    this.records.set(sessionKey, record);
     this.publish(structuredClone(record));
   }
 }

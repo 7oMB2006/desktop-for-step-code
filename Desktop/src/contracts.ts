@@ -330,6 +330,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   chooseAttachments(): Promise<ComposerAttachment[]>;
   importFile(file: File): Promise<ComposerAttachment>;
   importClipboardImage(data: string, mimeType: string, name: string): Promise<ComposerAttachment>;
+  setPasteRecovery(owner: ComposerOwner, pending: boolean): Promise<void>;
   importPastedText(owner: ComposerOwner, text: string): Promise<PastedTextAttachment>;
   discardPastedText(owner: ComposerOwner, id: string): Promise<boolean>;
   imageAction(action: 'copy' | 'save' | 'reveal', src: string, name: string): Promise<boolean>;

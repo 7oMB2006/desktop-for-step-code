@@ -1036,9 +1036,12 @@ selection or send automatically. Reuse the existing attachment strip, remove
 action and read-only File Preview, including Copy. The file stays with the
 original composer across navigation. While saving, prevent that composer from
 sending or steering; Stop remains independent. On failure retain the original
-in the current window for explicit copy (or save for larger text), retry or discard. Do not substitute
-partial content or expand runtime file permissions. Existing draft lifetime
-rules still apply; a delivered attachment remains available from history.
+in the originating window for explicit copy (or save for larger text), retry or
+discard. An unresolved paste keeps its draft available across conversation
+switches in that window, even when the composer is otherwise empty. It does not
+copy the original to another window or save it separately. Do not send partial
+content or expand runtime file permissions. Pasted text previews are scoped to
+their conversation, and a delivered attachment remains available from history.
 
 The `desktop_session_attachments` tool lets the main Agent list or export user images from its own conversation's saved active branch, including inputs before compaction. Export defaults to the latest image-bearing user message; explicit selection uses a stable message ID and optional one-based image index. It preserves the received bytes and order and returns only temporary paths and metadata. Hidden inputs, assistant images, tool screenshots, and other branches or conversations are excluded. A bounded Desktop-owned cache reuses paths for repeated exports and clears the files on worker disconnect or app quit. Normal file tool and output permissions still apply.
 

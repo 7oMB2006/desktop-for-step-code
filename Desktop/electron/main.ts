@@ -282,7 +282,7 @@ let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Mode
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
 const miniView: { draft?: typeof sessionDraft; runtimeId?: string; worker?: SessionRuntime } = {};
-const parkedDrafts = new Map<string, { surface: Surface; draft: NonNullable<typeof sessionDraft> }>();
+const parkedDrafts = new Map<string, { surfaces: Set<Surface>; draft: NonNullable<typeof sessionDraft> }>();
 let miniChat: MiniChatWindow | undefined;
 let pluginWindows: PluginWindows | undefined;
 let resumeMini = false;
@@ -291,10 +291,32 @@ const presentationRevisions = { main: 0, mini: 0 };
 const selectedDraft = (surface: Surface) => surface === 'mini' ? miniView.draft : sessionDraft;
 const draftHasContent = (id: string) => {
   const owner = { draftId: id };
-  return composers.hasInput(owner) || browser?.hasTabs(composerKey(owner));
+  return composers.hasInput(owner) || composers.hasPasteRecovery(owner) || browser?.hasTabs(composerKey(owner));
+};
+const parkDraft = (surface: Surface, draft: NonNullable<typeof sessionDraft>) => {
+  if (creatingDrafts.has(draft.id) || createdDrafts.has(draft.id)) return;
+  for (const [id, parked] of parkedDrafts) {
+    if (!parked.surfaces.has(surface) || draftHasContent(id)) continue;
+    parked.surfaces.delete(surface);
+    if (parked.surfaces.size) continue;
+    parkedDrafts.delete(id);
+    browser?.discard(composerKey({ draftId: id }));
+  }
+  const parked = parkedDrafts.get(draft.id);
+  if (parked) {
+    parked.surfaces.add(surface);
+    parked.draft = draft;
+  } else parkedDrafts.set(draft.id, { surfaces: new Set([surface]), draft });
 };
 const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
-  if (draft) parkedDrafts.delete(draft.id);
+  const previous = selectedDraft(surface);
+  if (previous && previous.id !== draft?.id && draftHasContent(previous.id)) parkDraft(surface, previous);
+  const parked = draft && parkedDrafts.get(draft.id);
+  if (draft && parked) {
+    parked.surfaces.delete(surface);
+    if (parked.surfaces.size) parked.draft = draft;
+    else parkedDrafts.delete(draft.id);
+  }
   if (draft && sessionDraft?.id === draft.id) sessionDraft = draft;
   if (draft && miniView.draft?.id === draft.id) miniView.draft = draft;
   if (surface === 'mini') { miniView.draft = draft; miniView.runtimeId = undefined; miniView.worker = undefined; }
@@ -310,15 +332,7 @@ function replaceMiniRuntime(worker: SessionRuntime) {
 }
 const selectRuntime = (surface: Surface, worker: SessionRuntime) => {
   const draft = selectedDraft(surface);
-  if (draft && !creatingDrafts.has(draft.id) && !createdDrafts.has(draft.id)) {
-    for (const [id, parked] of parkedDrafts) {
-      if (parked.surface === surface && !draftHasContent(id)) {
-        parkedDrafts.delete(id);
-        browser?.discard(composerKey({ draftId: id }));
-      }
-    }
-    parkedDrafts.set(draft.id, { surface, draft });
-  }
+  if (draft) parkDraft(surface, draft);
   if (surface === 'mini') {
     miniView.draft = undefined; miniView.runtimeId = worker.id; miniView.worker = worker; worker.touched = Date.now();
     if (worker.state?.sessionId) runtimes.unreadSessionIds.delete(worker.state.sessionId);
@@ -742,7 +756,7 @@ const createdDrafts = new Map<string, string>();
 const creatingDrafts = new Set<string>();
 const miniMethods = new Set([
   'snapshot', 'windowControl', 'miniChatState', 'miniChatPin', 'miniChatReturn', 'miniChatMainAction',
-  'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore',
+  'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore', 'setPasteRecovery',
   'beginSession', 'chooseSessionProject', 'createDraftSession', 'sessionStartup', 'navigateSession', 'sessionReading', 'cancelSessionReading', 'renameSession',
   'command', 'projectInstructions', 'branchSession', 'retryMessage', 'preferences',
   'chooseAttachments', 'importFile', 'importClipboardImage', 'importPastedText', 'discardPastedText', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
@@ -2389,8 +2403,8 @@ async function newIndependentSession(surface: Surface = 'main') {
 async function beginSession(workspace?: string, surface: Surface = 'main', resume = false) {
   if (transition || deletingArchived) throw new Error('Workspace operation in progress');
   const active = selectedDraft(surface);
-  const parked = active ? undefined : [...parkedDrafts.values()].reverse().find(({ surface: owner, draft }) =>
-    owner === surface && draftHasContent(draft.id)
+  const parked = active ? undefined : [...parkedDrafts.values()].reverse().find(({ surfaces, draft }) =>
+    surfaces.has(surface) && draftHasContent(draft.id)
     && (resume || pathKey(draft.workspace ?? '') === pathKey(workspace ?? ''))
     && (!draft.workspace || preferences.workspaces.some(path => pathKey(path) === pathKey(draft.workspace!))));
   const previous = active ?? parked?.draft;
@@ -3007,6 +3021,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'createDraftSession': {
       const draftId = text(args[0], 80);
+      composers.assertNoPasteRecovery({ draftId });
       const existing = createdDrafts.get(draftId);
       if (existing) {
         const worker = runtimes.require(existing);
@@ -4164,7 +4179,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         if (type === 'queue_steer_first') {
           const first = pendingMessages.list(worker).find(item => !item.sending);
-          if (first) await pendingMessages.steer(worker, first.id, first.version);
+          if (first) {
+            if (worker.state?.sessionId) composers.assertNoPasteRecovery({ sessionId: worker.state.sessionId });
+            await pendingMessages.steer(worker, first.id, first.version);
+          }
           return;
         }
         if (['queue_edit', 'queue_remove', 'queue_steer'].includes(type)) {
@@ -5419,6 +5437,16 @@ else app.whenReady().then(async () => {
     if (surface === 'main' && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) throw new Error('Untrusted sender');
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
+    if (method === 'setPasteRecovery') {
+      // Keep the draft alive before navigation can park it, without moving the original text.
+      if (generation === undefined || typeof args[1] !== 'boolean') throw new Error('Invalid paste recovery');
+      const pending = args[1];
+      const owner = pending ? requireComposerOwner(args[0]) : parseComposerOwner(args[0]);
+      if (pending && 'draftId' in owner && selectedDraft(surface)?.id !== owner.draftId
+        && !parkedDrafts.get(owner.draftId)?.surfaces.has(surface)) throw new Error('Unknown session draft');
+      composers.setPasteRecovery(owner, senderId, pending);
+      return;
+    }
     const execute = () => diagnoseCapabilityMutation(method, args[0], async markCapabilityPhase => {
       if (method === 'quitRespond' || method === 'windowControl' || method === 'appBuildInfo'
         || method === 'listFeedbackTurns' || method === 'previewFeedback' || method === 'saveFeedback') return handle(method, args, surface);

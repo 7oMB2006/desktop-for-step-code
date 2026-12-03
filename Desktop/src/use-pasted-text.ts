@@ -8,10 +8,10 @@ type PastedFile = Extract<ComposerAttachment, { kind: 'file' }>;
 type PasteJob = {
   owner: ComposerOwner;
   original: string;
-  phase: 'saving' | 'size' | 'full' | 'failed' | 'waiting';
+  phase: 'saving' | 'discarding' | 'size' | 'full' | 'failed' | 'waiting';
   file?: PastedFile;
 };
-type PasteBridge = Pick<DesktopBridge, 'importPastedText' | 'discardPastedText'>;
+type PasteBridge = Pick<DesktopBridge, 'setPasteRecovery' | 'importPastedText' | 'discardPastedText'>;
 
 export function usePastedText(bridge: PasteBridge | undefined, composer: WindowComposerClient) {
   const jobs = useRef(new Set<PasteJob>());
@@ -23,9 +23,16 @@ export function usePastedText(bridge: PasteBridge | undefined, composer: WindowC
     for (const job of jobs.current) if (composerKey(composer.resolveOwner(job.owner)) === key) return job;
   };
   const phase = (job: PasteJob, value: PasteJob['phase']) => { job.phase = value; changed(); };
+  const finish = (job: PasteJob) => {
+    jobs.current.delete(job);
+    void bridge?.setPasteRecovery?.(job.owner, false).catch(() => {});
+    changed();
+  };
   const contains = ({ file, owner }: PasteJob) => Boolean(file && composer.peek(owner)?.attachments
     .some(item => item.kind === 'file' && item.id === file.id));
+  const processing = (job: PasteJob) => job.phase === 'saving' || job.phase === 'discarding';
   const save = async (job: PasteJob) => {
+    if (processing(job)) return;
     if (!bridge) return phase(job, 'failed');
     if (!contains(job) && (composer.peek(job.owner)?.attachments.length ?? 0) >= MAX_ATTACHMENTS) return phase(job, 'full');
     phase(job, 'saving');
@@ -37,8 +44,7 @@ export function usePastedText(bridge: PasteBridge | undefined, composer: WindowC
       }
       await composer.flush(job.owner);
       if (!contains(job)) return phase(job, 'failed');
-      jobs.current.delete(job);
-      changed();
+      finish(job);
     } catch {
       phase(job, 'failed');
     }
@@ -47,6 +53,7 @@ export function usePastedText(bridge: PasteBridge | undefined, composer: WindowC
     if (find(owner)) return false;
     const job: PasteJob = { owner, original, phase: 'waiting' };
     jobs.current.add(job);
+    void bridge?.setPasteRecovery?.(owner, true).catch(() => {});
     if (original.length > MAX_PASTED_TEXT_BYTES || new TextEncoder().encode(original).byteLength > MAX_PASTED_TEXT_BYTES)
       phase(job, 'size');
     else if (ready) void save(job);
@@ -58,16 +65,21 @@ export function usePastedText(bridge: PasteBridge | undefined, composer: WindowC
     await composer.flush(owner);
     await bridge?.discardPastedText(owner, id);
   };
-  const discard = (job: PasteJob) => {
-    if (job.phase === 'saving') return;
-    jobs.current.delete(job);
-    changed();
-    if (!job.file) return;
+  const discard = async (job: PasteJob) => {
+    if (processing(job)) return;
+    if (!job.file) { finish(job); return; }
     const id = job.file.id;
+    phase(job, 'discarding');
     if (contains(job)) composer.update(job.owner, value => ({
       ...value, attachments: value.attachments.filter(item => item.kind !== 'file' || item.id !== id),
     }));
-    void release(job.owner, id).catch(() => {});
+    try {
+      await release(job.owner, id);
+      if (contains(job)) return phase(job, 'failed');
+      finish(job);
+    } catch {
+      phase(job, 'failed');
+    }
   };
-  return { find, accept, save, discard, release };
+  return { find, accept, save, discard, release, processing };
 }

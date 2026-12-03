@@ -271,6 +271,7 @@ const bridge: DesktopBridge = {
     return invoke('importFile', path);
   },
   importClipboardImage: (data, mimeType, name) => invoke('importClipboardImage', data, mimeType, name),
+  setPasteRecovery: (owner, pending) => invoke('setPasteRecovery', owner, pending),
   importPastedText: (owner, text) => invoke('importPastedText', owner, text),
   discardPastedText: (owner, id) => invoke('discardPastedText', owner, id),
   imageAction: (action, src, name) => invoke('imageAction', action, src, name),

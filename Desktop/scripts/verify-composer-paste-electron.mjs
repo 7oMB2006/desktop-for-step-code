@@ -295,12 +295,86 @@ try {
   await launch();
   const independent = page.getByRole('button', { name: 'Independent sessions', exact: true });
   if (await independent.getAttribute('aria-expanded') === 'false') await independent.click();
-  await page.locator(`[data-reorder-kind="session"][data-reorder-id="${sessionId}"]`).locator('button').first().click();
-  await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === sessionId, 'the sent conversation');
+  const sentRow = page.locator(`[data-reorder-kind="session"][data-reorder-id="${sessionId}"]`);
+  const returnToSent = async () => {
+    await sentRow.locator('button').first().click();
+    await sentRow.and(page.locator('.selected')).waitFor();
+    await waitForNewSessionButton(page);
+    await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === sessionId, 'the sent conversation');
+  };
+  await returnToSent();
   await page.locator('.sent-attachments').getByRole('button', { name: 'Preview pasted text', exact: true }).click();
   await verifyPreview(longPaste);
+
+  phase = 'pasted text preview never follows navigation to a different draft';
+  const openEmptyDraft = async () => {
+    await page.locator('.new-chat').click();
+    await page.locator('.new-session-project-trigger:enabled').waitFor();
+    await content('');
+    const { draftId } = await waitForSessionFixtureSnapshot(page, snapshot => snapshot.draftId, 'an empty draft');
+    await storedIt({ draftId }, '', 0);
+    return draftId;
+  };
+  const emptyDraftId = await openEmptyDraft();
+  await page.locator('.right-tool-rail').getByRole('button', { name: 'File preview', exact: true }).click();
+  await preview().locator('.file-preview-empty').waitFor();
+  assert.equal(await preview().locator('.file-preview-source code').count(), 0);
   await preview().getByRole('button', { name: 'Close file preview', exact: true }).click();
   await preview().waitFor({ state: 'hidden' });
+
+  phase = 'a shared empty draft keeps private overflow recovery across both windows switching';
+  await paste(oversized, [0, 0]);
+  await recovery().getByRole('button', { name: 'Copy original', exact: true }).waitFor();
+  const [mini] = await Promise.all([
+    app.waitForEvent('window', { timeout: 30000 }),
+    page.evaluate(() => window.desktop.miniChatOpen()),
+  ]);
+  mini.on('pageerror', error => errors.push(error.message));
+  await mini.waitForFunction(() => window.desktop?.surface === 'mini' && document.querySelector('.mini-chat-session'));
+  await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat');
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+  });
+  const miniRecovery = mini.locator('.composer-paste-recovery');
+  const miniPicker = mini.getByRole('button', { name: 'Switch MiniChat conversation', exact: true });
+  const miniMenu = mini.getByRole('dialog', { name: 'MiniChat conversations', exact: true });
+  const waitForSharedDraftInMini = async () => {
+    await mini.locator('.new-session-project-trigger:enabled').waitFor();
+    const { draftId } = await waitForSessionFixtureSnapshot(mini, snapshot => snapshot.draftId, 'the MiniChat draft');
+    assert.equal(draftId, emptyDraftId, 'MiniChat selects the same draft');
+    assert.equal(await miniRecovery.count(), 0, 'The original paste never enters the other renderer');
+  };
+  const miniReturnToSent = async () => {
+    await miniPicker.click();
+    await miniMenu.locator(`[data-mini-session="${sessionId}"]`).click();
+    await mini.locator('.messages:not(.session-reading-preview) .sent-attachments').waitFor();
+    await waitForSessionFixtureSnapshot(mini, snapshot => snapshot.state?.sessionId === sessionId, 'the sent conversation in MiniChat');
+  };
+  await waitForSharedDraftInMini();
+  await returnToSent();
+  assert.equal(await recovery().count(), 0, 'Another conversation never receives this original');
+  await miniReturnToSent();
+  await miniPicker.click();
+  await miniMenu.getByRole('button', { name: 'New independent session', exact: true }).click();
+  await waitForSharedDraftInMini();
+  assert.equal(await openEmptyDraft(), emptyDraftId, 'The recovery alone keeps its draft recoverable');
+  const takeFromMini = () => mini.evaluate(async draftId => {
+    const owner = { draftId };
+    const { revision } = await window.desktop.composerRead(owner);
+    return window.desktop.composerTake(owner, revision);
+  }, emptyDraftId);
+  await assert.rejects(takeFromMini, /Resolve the pending paste/);
+  await copied(recovery().getByRole('button', { name: 'Copy original', exact: true }), oversized);
+  await recovery().getByRole('button', { name: 'Discard paste', exact: true }).click();
+  await recovery().waitFor({ state: 'hidden' });
+  // Fence the originating renderer's release before trying again from MiniChat.
+  await page.evaluate(() => window.desktop.snapshot());
+  await assert.rejects(takeFromMini, /already been sent or cleared/);
+  await miniReturnToSent();
+  await mini.evaluate(() => window.desktop.windowControl('close'));
+  await returnToSent();
+  assert.notEqual(await openEmptyDraft(), emptyDraftId, 'Discard no longer keeps the empty draft parked');
+  await returnToSent();
 
   phase = 'busy-turn queue keeps the attachment through editing and FIFO delivery';
   await submitSessionFixture(page, async () => {
@@ -351,7 +425,7 @@ try {
   assert.equal(queued.requests, 2, 'The queued prompt is delivered once, followed by its tool result');
   assert.deepEqual(errors, []);
   assert.equal(providerFailure, undefined);
-  console.log('Composer paste passed: inline boundary, storage retry, overflow recovery, exact bytes, native tool read, reload, restart and queue edit/delivery.');
+  console.log('Composer paste passed: inline boundary, storage retry, private overflow recovery across both windows switching, scoped preview, exact bytes, native tool read, reload, restart and queue edit/delivery.');
 } catch (error) {
   console.error('Composer paste acceptance failed:', phase, providerFailure ?? error);
   await page?.screenshot({ path: join(output, 'failure.png'), animations: 'disabled', timeout: 5000 }).catch(() => {});

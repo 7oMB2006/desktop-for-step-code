@@ -528,7 +528,9 @@ function App() {
   }, [panelOwner]);
   const [statusRevision, setStatusRevision] = useState(0);
   const [expandedRightPanel, setExpandedRightPanel] = useState<'context' | 'review' | 'terminal' | 'browser' | 'file' | 'subagent' | 'btw' | null>(null);
-  const [previewFile, setPreviewFile] = useState<FilePreviewData>();
+  const [filePreview, setFilePreview] = useState<{ file: FilePreviewData; owner?: string }>();
+  const previewFile = filePreview?.file.pastedText && (navigationTarget || filePreview.owner !== panelOwner)
+    ? undefined : filePreview?.file;
   const [browserWidth, setBrowserWidth] = useState<'standard' | 'wide'>('standard');
   const [btwWidth, setBtwWidth] = useState<'standard' | 'wide'>('standard');
   const [terminalWidth, setTerminalWidth] = useState<'standard' | 'wide'>('standard');
@@ -585,7 +587,8 @@ function App() {
       const same = previewFile && (previewFile.pastedText || result.file.pastedText
         ? previewFile.id === result.file.id : workspaceKey(previewFile.path) === workspaceKey(result.file.path));
       if (toggle && target && same && rightPanel === 'file' && !details) { setRightPanel(null); return; }
-      setPreviewFile(result.file); setRightPanel('file');
+      setFilePreview({ file: result.file, owner: result.file.pastedText ? composerKey(composerOwner(source)) : undefined });
+      setRightPanel('file');
     } else {
       const same = before?.activeId === result.browser.activeId;
       setRightPanel(toggle && same && rightPanel === 'browser' && !details ? null : 'browser');
@@ -1854,7 +1857,7 @@ function App() {
     setAttachments(value => value.filter((entry, n) => item.kind === 'file' ? entry.kind !== 'file' || entry.id !== item.id : n !== index));
     if (item.kind === 'file' && item.source === 'paste' && pasteOwner) {
       if (previewFile?.pastedText && previewFile.id === item.id) {
-        setPreviewFile(undefined);
+        setFilePreview(undefined);
         if (rightPanel === 'file') closeRightPanel();
       }
       void pastedText.release(pasteOwner, item.id).catch(() => {});
@@ -3106,10 +3109,11 @@ function App() {
           {pasteRecovery && <div className="composer-paste-recovery">
             <span role="status">{pasteRecovery.phase === 'saving' ? t('正在保存粘贴文本…', 'Saving pasted text\u2026')
               : pasteRecovery.phase === 'size' ? t('粘贴文本超过 1 MiB，未添加附件', 'Pasted text exceeds the 1 MiB attachment limit')
+              : pasteRecovery.phase === 'discarding' ? t('正在移除粘贴文本', 'Removing pasted text')
               : pasteRecovery.phase === 'full' ? t('附件已满，移除一个后可重试', 'Remove an attachment to retry')
               : pasteRecovery.phase === 'waiting' ? t('会话就绪后可重试添加', 'Retry when the conversation is ready')
               : t('未能添加文本附件，原文仍可复制', 'Could not add the text attachment. The original is available to copy.')}</span>
-            {pasteRecovery.phase !== 'saving' && <div>
+            {!pastedText.processing(pasteRecovery) && <div>
               {pasteRecovery.original.length <= MAX_CLIPBOARD_TEXT_LENGTH
                 ? <button type="button" onClick={() => void run(() => bridge!.copyText(pasteRecovery.original))}>
                   <Copy size={13}/>{t('复制原文', 'Copy original')}</button>
@@ -3119,7 +3123,7 @@ function App() {
                 disabled={!canSavePaste() || (attachments.length >= MAX_ATTACHMENTS && !attachments.some(item => item.kind === 'file' && item.id === pasteRecovery.file?.id))}
                 onClick={() => void pastedText.save(pasteRecovery)}><RotateCcw size={13}/>{t('重试', 'Retry')}</button>}
               <IconButton title={t('放弃粘贴', 'Discard paste')} onClick={() => {
-                pastedText.discard(pasteRecovery);
+                void pastedText.discard(pasteRecovery);
                 document.querySelector<HTMLElement>('main .composer-input')?.focus({ preventScroll: true });
               }}><X size={14}/></IconButton>
             </div>}

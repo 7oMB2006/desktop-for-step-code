@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { after, before, test, type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { HookRunners, parseTrustedHookScript } from '../electron/hook-runner';
+import { inspectHookExecutable } from '../electron/hook-runtime-actions';
 import { buildWindowsHookJob } from '../scripts/build-windows-hook-job.mjs';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 import { hookFixtureWasm } from './fixtures/hook-runner-wasm.mjs';
@@ -150,27 +151,65 @@ test('a changed staged binary hash and aliases do not become local script approv
 
 test('approved recipe is executed in selected directory with no plugin-provided shell or host environment', async t => {
   const { runners, profile } = await create(t);
-  const program = "require('node:fs').writeFileSync('recipe.txt',JSON.stringify([process.cwd(), process.argv.slice(1)]));";
+  const program = "require('node:fs').writeFileSync('recipe.txt',JSON.stringify([process.cwd(), process.execPath, process.argv.slice(1)]));";
   const values = ['literal ; %TEMP% $() & fixed', '', String.raw`quoted \"text" and trailing` + '\\\\',
     '/Date(0)/', '2026-01-01T12:30:00Z', ...Array(16).fill('\u8def\u5f84\u{1f642}'.repeat(256))];
   const args = ['-e', program, '--', ...values];
   assert.equal(args.length, 24);
-  await runners.runRecipe(node, args, profile);
-  const [cwd, received] = JSON.parse(await readFile(join(profile, 'recipe.txt'), 'utf8'));
+  await runners.runRecipe({ ...await inspectHookExecutable(node), args }, profile);
+  const [cwd, launched, received] = JSON.parse(await readFile(join(profile, 'recipe.txt'), 'utf8'));
   assert.equal(cwd.toLowerCase(), profile.toLowerCase());
+  assert.equal(dirname(dirname(launched)).toLowerCase(), join(profile, 'work').toLowerCase());
+  assert.equal(basename(launched), basename(node));
   assert.deepEqual(received, values);
+  assert.deepEqual(await readdir(join(profile, 'work')), []);
+});
+
+test('a recipe starts the reviewed snapshot after its source is changed, and refuses later runs of the changed source', async t => {
+  const { runners, profile } = await create(t);
+  const executable = join(profile, 'reviewed.exe');
+  await copyFile(node, executable);
+  const reviewed = await inspectHookExecutable(executable);
+  const marker = join(profile, 'reviewed.txt');
+  const args = ['-e', "require('node:fs').appendFileSync('reviewed.txt','reviewed\\n');"];
+  let checks = 0;
+  await runners.runRecipe({ ...reviewed, args }, profile, undefined, async () => {
+    checks++;
+    await writeFile(executable, 'A changed fixture, never executed.');
+    return true;
+  });
+  assert.equal(await readFile(marker, 'utf8'), 'reviewed\n');
+  await assert.rejects(runners.runRecipe({ ...reviewed, args }, profile, undefined, () => { checks++; return true; }),
+    { code: 'unavailable' });
+  assert.equal(checks, 1, 'a digest mismatch must fail before launch authorization');
+  assert.equal(await readFile(marker, 'utf8'), 'reviewed\n');
+  assert.deepEqual(await readdir(join(profile, 'work')), []);
+});
+
+test('a recipe revoked at the launch boundary is not started and the snapshot is removed', async t => {
+  const { runners, profile } = await create(t);
+  const args = ['-e', "require('node:fs').writeFileSync('unapproved.txt','unexpected');"];
+  const controller = new AbortController();
+  await assert.rejects(runners.runRecipe({ ...await inspectHookExecutable(node), args }, profile, controller.signal, () => {
+    controller.abort();
+    return true;
+  }), { code: 'aborted' });
+  await runners.dispose();
+  assert.equal(existsSync(join(profile, 'unapproved.txt')), false);
+  assert.deepEqual(await readdir(join(profile, 'work')), []);
 });
 
 test('rejects recipes beyond their approved argv or Windows quoted command limit', async t => {
   const { runners, profile } = await create(t);
-  await assert.rejects(runners.runRecipe('node', ['-v'], profile), { code: 'invalid-input' });
+  const sha256 = 'a'.repeat(64);
+  await assert.rejects(runners.runRecipe({ executable: 'node', sha256, args: ['-v'] }, profile), { code: 'invalid-input' });
   assert.throws(() => runners.validateRecipe(node, Array(25).fill('arg'), profile), { code: 'invalid-input' });
   assert.throws(() => runners.validateRecipe(node, ['x'.repeat(1025)], profile), { code: 'invalid-input' });
   assert.throws(() => runners.validateRecipe(node, ['\ud800'], profile), { code: 'invalid-input' });
   const slashHeavy = Array(16).fill('\\'.repeat(1023) + '"');
   if (process.platform === 'win32') {
     assert.doesNotThrow(() => runners.validateRecipe(node, slashHeavy.slice(1), profile));
-    await assert.rejects(runners.runRecipe(node, slashHeavy, profile), { code: 'invalid-input' });
+    await assert.rejects(runners.runRecipe({ executable: node, sha256, args: slashHeavy }, profile), { code: 'invalid-input' });
   } else {
     assert.doesNotThrow(() => runners.validateRecipe(node, slashHeavy, profile));
   }
@@ -191,8 +230,8 @@ for (const mode of ['missing', 'undeclared', 'copy'] as const) {
     }
     await assert.rejects(runners.inspectLocalScript(path), { code: 'unavailable' });
     await assert.rejects(runners.runLocal(receipt, {}), { code: 'unavailable' });
-    await assert.rejects(runners.runRecipe(node, ['-e', "require('node:fs').writeFileSync('uncontained.txt', 'unexpected')"], profile),
-      { code: 'unavailable' });
+    const args = ['-e', "require('node:fs').writeFileSync('uncontained.txt', 'unexpected')"];
+    await assert.rejects(runners.runRecipe({ ...await inspectHookExecutable(node), args }, profile), { code: 'unavailable' });
     assert.equal(existsSync(marker), false);
     assert.deepEqual(await runners.runCommunity(hookFixtureWasm(cases.expected), cases.matching), cases.expected);
   });

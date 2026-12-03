@@ -100,6 +100,8 @@ if (bridgeMode) for (const [name, scenario] of Object.entries({
   'then-run-blocked': { file: 'then-run-blocked.txt', thenRun: true },
   'queue-host': { textOnly: true, holdModel: true },
   'queued-block': { file: 'queued-block.txt' },
+  'queued-pass-first': { textOnly: true },
+  'queued-pass-second': { textOnly: true },
   'cron-fire': { file: 'cron-fire.txt' },
   'goal-complete': { tool: 'update_goal', args: { status: 'complete' } },
   'workflow-blocked': { tool: 'workflow', args: { script: 'return await agent("HOOK_PROBE_CHILD:workflow-node");' } },
@@ -312,17 +314,18 @@ async function verifyBridge() {
   let blockNextPrompt = false;
   let blockEmbedded = false;
   let blockWorkflow = false;
+  let queueAnswers = [];
   const event = (frames, name) => frames.filter(frame => frame.type === 'desktop_hook_event' && frame.event === name);
   const decision = (frames, phase) => frames.filter(frame => frame.type === 'desktop_hook_request' && frame.phase === phase);
   const parent = launch(['--tool-override', 'run_command=allow'], {
     request(frame) {
       if (frame.phase === 'before-prompt') {
-        if (frame.source === 'queue') return { kind: 'block' };
+        if (frame.source === 'queue') return queueAnswers.shift() ?? { kind: 'block' };
         if (frame.source === 'external' && refuseExternalPrompt) return { kind: 'require-confirmation' };
         if (frame.source === 'workflow' && !frame.lane && blockWorkflow) return { kind: 'block' };
         if (blockNextPrompt) {
           blockNextPrompt = false;
-          return { kind: 'block' };
+          return { kind: 'block', rejected: true };
         }
       }
       if (frame.phase === 'before-tool') {
@@ -461,11 +464,14 @@ async function verifyBridge() {
   check('real then_run spends a separate ticket at command launch; its before decision can prevent both file and command');
 
   blockNextPrompt = true;
-  assert.equal((await startTurn('main-block-prompt').accepted).success, false);
+  const plain = startTurn('main-block-prompt', { desktopHookOrigin: 'local', desktopHookQueueReceipt: randomUUID() });
+  assert.equal((await plain.accepted).success, false);
+  assert.ok(!parent.frames.slice(plain.start).some(frame => frame.type === 'desktop_hook_queue_rejected'));
   assert.ok(!requests.some(row => row.name === 'main-block-prompt'));
   await verifyNativeOrigins({ parent, sessionId, event, decision, startTurn, settle, turn,
     setRefuseExternalPrompt: value => { refuseExternalPrompt = value; },
     setBlockWorkflow: value => { blockWorkflow = value; },
+    setQueueAnswers: value => { queueAnswers = value; },
   });
   await verifyBackgroundReplies({ parent, sessionId, event, decision, startTurn, settle });
   await parent.wait(() => parent.permits.size === 0, 'retirement of all test permits');
@@ -652,7 +658,9 @@ async function verifyBackgroundReplies({ parent, sessionId, event, decision, sta
   check('a live background reply is gated on dequeue; an idle reply keeps the original lineage without silent confirmation');
 }
 
-async function verifyNativeOrigins({ parent, sessionId, event, decision, startTurn, settle, turn, setRefuseExternalPrompt, setBlockWorkflow }) {
+async function verifyNativeOrigins({
+  parent, sessionId, event, decision, startTurn, settle, turn, setRefuseExternalPrompt, setBlockWorkflow, setQueueAnswers,
+}) {
   let frames = await turn('remote-pass', { desktopHookOrigin: 'remote' });
   assert.ok(decision(frames, 'before-prompt').some(frame => frame.source === 'remote' && !frame.unattended));
   await written('remote-pass.txt');
@@ -670,20 +678,95 @@ async function verifyNativeOrigins({ parent, sessionId, event, decision, startTu
   assert.ok(!frames.some(frame => frame.type === 'extension_ui_request' && frame.desktopHook));
   await absent('external-hook-confirmation.txt');
 
+  assert.equal((await parent.call('set_steering_mode', { mode: 'one-at-a-time' })).success, true);
+  setQueueAnswers(['block', 'block', 'block', 'continue', 'continue']
+    .map(kind => ({ kind, ...(kind === 'block' && { rejected: true }) })));
   const queued = startTurn('queue-host');
   assert.equal((await queued.accepted).success, true);
   await parent.wait(() => releaseQueueHost, 'open model request during queuing');
+  const receipts = [randomUUID(), randomUUID()];
+  const later = ['queued-pass-first', 'queued-pass-second'];
   try {
+    for (const receipt of receipts) {
+      const result = await parent.call('prompt', {
+        message: 'HOOK_PROBE:queued-block', streamingBehavior: 'steer',
+        desktopHookOrigin: 'queue', desktopHookQueueReceipt: receipt,
+      });
+      assert.equal(result.success, true, 'Prompt RPC must acknowledge enqueuing before the dequeue decision');
+    }
+    assert.equal((await parent.call('steer', { message: 'HOOK_PROBE:queued-block', desktopHookOrigin: 'local' })).success, true);
+    for (const name of later) {
+      assert.equal((await parent.call('prompt', {
+        message: `HOOK_PROBE:${name}`, streamingBehavior: 'steer',
+        desktopHookOrigin: 'queue', desktopHookQueueReceipt: randomUUID(),
+      })).success, true);
+    }
     assert.equal((await parent.call('follow_up', { message: 'HOOK_PROBE:queued-block', desktopHookOrigin: 'local' })).success, true);
     assert.equal(decision(parent.frames.slice(queued.start), 'before-prompt').filter(frame => frame.source === 'queue').length, 0);
+    assert.ok(!parent.frames.slice(queued.start).some(frame => frame.type === 'desktop_hook_queue_rejected'));
   } finally { releaseQueueHost(); }
   await settle(queued.start);
-  const dequeue = decision(parent.frames.slice(queued.start), 'before-prompt').find(frame => frame.source === 'queue');
-  assert.ok(dequeue?.relatedSources.includes('local'));
+  const queueFrames = parent.frames.slice(queued.start);
+  const dequeue = decision(queueFrames, 'before-prompt').filter(frame => frame.source === 'queue');
+  assert.equal(dequeue.length, receipts.length + later.length + 2);
+  assert.ok(dequeue.every(frame => frame.relatedSources.includes('local')));
+  assert.deepEqual(queueFrames.filter(frame => frame.type === 'desktop_hook_queue_rejected'),
+    receipts.map(receipt => ({ type: 'desktop_hook_queue_rejected', version: 1, sessionId, receipt })));
+  assert.ok(!queueFrames.some(frame => frame.type === 'message_start' && frame.message.role === 'user' &&
+    textOf(frame.message).includes('queued-block')));
+  assert.deepEqual(requests.filter(row => later.includes(row.name)).map(row => row.name), later,
+    'Refused drafts must not strand or batch the later authorized one-at-a-time inputs');
   assert.ok(!requests.some(row => row.name === 'queued-block'));
   assert.equal((await parent.call('get_state')).data.pendingMessageCount, 0);
   await absent('queued-block.txt');
-  check('queued message is evaluated at actual dequeue, not when added; refused input never reaches the model');
+  check('identical queued inputs are evaluated at dequeue; only Desktop-owned attempts receive exact private rejections and later authorized inputs continue FIFO');
+
+  releaseQueueHost = undefined;
+  setQueueAnswers(['hold']);
+  const cancelled = startTurn('queue-host');
+  assert.equal((await cancelled.accepted).success, true);
+  await parent.wait(() => releaseQueueHost, 'open model request during cancellation setup');
+  try {
+    assert.equal((await parent.call('prompt', {
+      message: 'HOOK_PROBE:queued-block', streamingBehavior: 'steer',
+      desktopHookOrigin: 'queue', desktopHookQueueReceipt: randomUUID(),
+    })).success, true);
+  } finally { releaseQueueHost(); }
+  const gated = await parent.wait(() => decision(parent.frames.slice(cancelled.start), 'before-prompt')
+    .find(frame => frame.source === 'queue'), 'held dequeue admission');
+  assert.equal((await parent.call('abort')).success, true);
+  await settle(cancelled.start);
+  const cancelledFrames = parent.frames.slice(cancelled.start);
+  assert.ok(cancelledFrames.some(frame => frame.type === 'desktop_hook_cancel' && frame.id === gated.id));
+  assert.ok(!cancelledFrames.some(frame => frame.type === 'desktop_hook_queue_rejected'));
+  assert.ok(!requests.some(row => row.name === 'queued-block'));
+  check('abort cancels a held dequeue without misreporting it as a confirmed policy rejection');
+
+  setQueueAnswers([{ kind: 'block', rejected: true }, { kind: 'block' }, 'hold']);
+  for (const confirmed of [true, false]) {
+    const receipt = randomUUID();
+    const idle = startTurn('queued-block', { desktopHookOrigin: 'queue', desktopHookQueueReceipt: receipt });
+    const rejected = await idle.accepted;
+    assert.equal(rejected.success, false);
+    assert.match(rejected.error, /Desktop Hook blocked this prompt/u);
+    const idleFrames = parent.frames.slice(idle.start);
+    assert.deepEqual(idleFrames.filter(frame => frame.type === 'desktop_hook_queue_rejected'),
+      confirmed ? [{ type: 'desktop_hook_queue_rejected', version: 1, sessionId, receipt }] : []);
+    assert.ok(!idleFrames.some(frame => frame.type === 'message_start'));
+  }
+  const cancelledIdle = startTurn('queued-block', { desktopHookOrigin: 'queue', desktopHookQueueReceipt: randomUUID() });
+  const idleGate = await parent.wait(() => decision(parent.frames.slice(cancelledIdle.start), 'before-prompt')[0],
+    'held initial queue admission');
+  assert.equal((await parent.call('abort')).success, true);
+  assert.equal((await cancelledIdle.accepted).success, false);
+  parent.send({ type: 'desktop_hook_response', version: 1, id: idleGate.id, decision: { kind: 'block', rejected: true } });
+  const barrier = await parent.call('get_state');
+  assert.equal(barrier.success, true);
+  const stoppedAdmission = parent.frames.slice(cancelledIdle.start);
+  assert.ok(stoppedAdmission.some(frame => frame.type === 'desktop_hook_cancel' && frame.id === idleGate.id));
+  assert.ok(!stoppedAdmission.some(frame => frame.type === 'desktop_hook_queue_rejected'));
+  assert.ok(!requests.some(row => row.name === 'queued-block'));
+  check('initial queue admission sends one private receipt only for an affirmative denial, not fail-closed, abort or late responses');
 
   const cronStart = parent.frames.length;
   const cron = await parent.call('desktop_cron', {

@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { installationReceipt, packageFingerprint, writeReceipts } from '../electron/plugin-files.mjs';
 import { readInstalledPluginHooks, readPluginHooks } from '../electron/plugin-hooks.mjs';
+import { hookFixtureWasm } from './fixtures/hook-runner-wasm.mjs';
 
 const id = 'dfsc-progress-board';
 const starter = fileURLToPath(new URL(`../../examples/plugins/hooks-starter/plugins/${id}/`, import.meta.url));
@@ -44,6 +45,37 @@ test('only the current unique recorded install can contribute a Hook', async t =
   await rm(duplicate, { recursive: true });
   await writeFile(join(directory, 'README.md'), '# Changed after installation\n');
   assert.deepEqual(await readInstalledPluginHooks(root), []);
+});
+
+test('installed Hook delivery binds its manifest and runner bytes to the recorded package fingerprint', async t => {
+  const { root, directory, manifest, writeJson, receipt, record } = await fixture(t);
+  const module = 'hooks/observe.wasm';
+  const target = join(directory, module);
+  const initial = hookFixtureWasm({ state: { generation: 1 } });
+  await mkdir(dirname(target));
+  await writeFile(target, initial);
+  await writeJson('dfsc.hooks.json', { schemaVersion: 1, hooksApiVersion: 1, rules: [], runtime: {
+    apiVersion: 1, abi: 'wasm-json-v1', handlers: [{ id: 'observe', module, on: 'run.settled', origins: ['local'] }],
+  } });
+  receipt.state = 'installed';
+  receipt.fingerprint = await packageFingerprint(directory);
+  await record();
+  const [installed] = await readInstalledPluginHooks(root, [receipt.instance]);
+  assert.equal(installed.name, manifest.name);
+  assert.equal(installed.fingerprint, receipt.fingerprint);
+  assert.equal(installed.file.runtime?.handlers[0]?.module, module);
+  assert.ok(installed.modules);
+  assert.deepEqual(installed.modules.get(module), initial);
+
+  const updated = hookFixtureWasm({ state: { generation: 2 } });
+  await writeFile(target, updated);
+  assert.deepEqual(await readInstalledPluginHooks(root, [receipt.instance]), []);
+  assert.deepEqual(installed.modules.get(module), initial, 'the delivered snapshot does not change with the file');
+
+  receipt.fingerprint = await packageFingerprint(directory);
+  await record();
+  const [reinstalled] = await readInstalledPluginHooks(root, [receipt.instance]);
+  assert.deepEqual(reinstalled.modules?.get(module), updated);
 });
 
 test('Hook packages reject executable and implicit native capabilities, and non-data files', async t => {

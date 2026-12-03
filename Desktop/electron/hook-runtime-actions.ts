@@ -1,19 +1,24 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import { addAbortListener } from 'node:events';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { constants, type BigIntStats } from 'node:fs';
+import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isAbsolute, resolve } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import type { HookRecord, HookRuntimeResourceDraft } from '../src/hook-runtime-contract';
 import { hookObject, parseHookFieldNames } from './hook-runtime-schema.mjs';
 import { publicAddress } from './link-preview';
 
 const controls = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const executableLimit = 128 * 1024 * 1024;
+const executableReadFlags = constants.O_RDONLY
+  | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
+const exec = promisify(execFile);
 export const hookHash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 export const hookUuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value);
 export function safeHookText(value: unknown, max: number): value is string {
@@ -25,8 +30,9 @@ export function hookArgs(value: unknown) {
     || Array.from(value).some(arg => arg !== '' && !safeHookText(arg, 1024))) hookFail('invalid-arguments');
   return value.slice() as string[];
 }
+export interface HookRecipeExecutable { executable: string; sha256: string }
 export type HookResource = { id: string; revision: string } & (
-  | Extract<HookRuntimeResourceDraft, { kind: 'command.runRecipe' }> & { executable: string; sha256: string }
+  | Extract<HookRuntimeResourceDraft, { kind: 'command.runRecipe' }> & HookRecipeExecutable
   | Extract<HookRuntimeResourceDraft, { kind: 'http.postProfile' }>
 );
 
@@ -49,32 +55,74 @@ export function parseHookResource(value: unknown): HookResource {
   return { ...draft, ...identity, executable: value.executable, sha256: value.sha256 };
 }
 
-function sameFile(a: Awaited<ReturnType<typeof lstat>>, b: Awaited<ReturnType<typeof lstat>>) {
-  return a.dev === b.dev && a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.mtimeMs === b.mtimeMs && a.size === b.size;
+function sameFile(a: BigIntStats, b: BigIntStats) {
+  return b.isFile() && a.dev === b.dev && a.ino === b.ino && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size;
 }
 
-export async function inspectHookExecutable(path: string, signal?: AbortSignal) {
-  if (!safeHookText(path, 4096) || !isAbsolute(path)) hookFail('invalid-executable');
-  const executable = await realpath(path);
-  if (process.platform === 'win32' && !/\.exe$/iu.test(executable)) hookFail('invalid-executable');
-  const info = await lstat(executable);
-  if (!info.isFile() || info.size > executableLimit || process.platform !== 'win32' && !(info.mode & 0o111))
-    hookFail('invalid-executable');
-  const handle = await open(executable, 'r');
-  try {
-    if (!sameFile(info, await handle.stat())) hookFail('stale-executable');
-    const hash = createHash('sha256');
-    let size = 0;
-    for await (const chunk of handle.createReadStream({ autoClose: false })) {
-      signal?.throwIfAborted();
-      size += (chunk as Buffer).length;
-      if (size > executableLimit) hookFail('invalid-executable');
-      hash.update(chunk);
+async function checkRecipeLaunchMetadata(path: string, signal?: AbortSignal) {
+  // A byte snapshot cannot carry these native download/quarantine restrictions.
+  if (process.platform === 'win32') {
+    try { await lstat(`${path}:Zone.Identifier`); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
     }
-    if (size !== info.size || !sameFile(info, await handle.stat()) || !sameFile(info, await lstat(executable))
+    hookFail('quarantined-executable');
+  } else if (process.platform === 'darwin') {
+    const { stdout } = await exec('/usr/bin/xattr', [path], {
+      encoding: 'utf8', maxBuffer: 64 * 1024, timeout: 1_000, signal, env: { LANG: 'C' },
+    });
+    if (stdout.split('\n').includes('com.apple.quarantine')) hookFail('quarantined-executable');
+  }
+}
+
+async function readHookExecutable(path: string, signal?: AbortSignal, destination?: FileHandle): Promise<HookRecipeExecutable> {
+  if (!safeHookText(path, 4096) || !isAbsolute(path)) hookFail('invalid-executable');
+  signal?.throwIfAborted();
+  const executable = await realpath(path);
+  if (destination && executable !== path) hookFail('stale-executable');
+  if (process.platform === 'win32' && !/\.exe$/iu.test(executable)) hookFail('invalid-executable');
+  const info = await lstat(executable, { bigint: true });
+  if (!info.isFile() || info.size < 1n || info.size > executableLimit || process.platform !== 'win32' && !(info.mode & 0o111n))
+    hookFail('invalid-executable');
+  signal?.throwIfAborted();
+  const handle = await open(executable, executableReadFlags);
+  try {
+    if (!sameFile(info, await handle.stat({ bigint: true }))) hookFail('stale-executable');
+    await checkRecipeLaunchMetadata(executable, signal);
+    const hash = createHash('sha256');
+    const size = Number(info.size), buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024));
+    for (let offset = 0; offset < size;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - offset), offset);
+      if (!bytesRead) hookFail('stale-executable');
+      hash.update(buffer.subarray(0, bytesRead));
+      if (destination) {
+        // The launcher will use exactly the bytes that participated in this digest.
+        for (let written = 0; written < bytesRead;) {
+          signal?.throwIfAborted();
+          const { bytesWritten } = await destination.write(buffer, written, bytesRead - written, offset + written);
+          if (!bytesWritten) hookFail('unavailable');
+          written += bytesWritten;
+        }
+      }
+      offset += bytesRead;
+    }
+    if (destination) await checkRecipeLaunchMetadata(executable, signal);
+    if (!sameFile(info, await handle.stat({ bigint: true })) || !sameFile(info, await lstat(executable, { bigint: true }))
       || resolve(await realpath(path)) !== executable) hookFail('stale-executable');
+    signal?.throwIfAborted();
     return { executable, sha256: hash.digest('hex') };
   } finally { await handle.close(); }
+}
+
+export function inspectHookExecutable(path: string, signal?: AbortSignal) {
+  return readHookExecutable(path, signal);
+}
+
+export async function copyHookExecutable(approved: HookRecipeExecutable, destination: FileHandle, signal: AbortSignal) {
+  const actual = await readHookExecutable(approved.executable, signal, destination);
+  if (actual.sha256 !== approved.sha256) hookFail('stale-executable');
 }
 
 function parseHookEndpoint(value: unknown) {

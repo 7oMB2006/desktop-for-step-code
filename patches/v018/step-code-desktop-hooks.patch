@@ -136,53 +136,66 @@ index c6cbd201c712cd1aa665a91b0bccd7762611da31..e8ea11d2ce88b8fce10f39ab69bff57d
  	let isError = executed.isError;
  
 diff --git a/packages/agent-core/src/agent.ts b/packages/agent-core/src/agent.ts
-index e7c3b237f8161305e3a1449c756eec3ee0814343..8d61b9586fabe82997e1755793a67a506185487a 100644
+index e7c3b237f8161305e3a1449c756eec3ee0814343..fd28f0167600f16fbf90eae33e0550a833f247cf 100644
 --- a/packages/agent-core/src/agent.ts
 +++ b/packages/agent-core/src/agent.ts
-@@ -377,6 +377,9 @@ export class Agent {
+@@ -145,6 +145,10 @@ class PendingMessageQueue {
+ 		return this.messages.length > 0;
+ 	}
+ 
++	snapshot(): Set<AgentMessage> {
++		return new Set(this.messages);
++	}
++
+ 	/**
+ 	 * Take the messages that may be delivered now.
+ 	 *
+@@ -377,6 +381,31 @@ export class Agent {
  		this.queueDeliveryFilter = filter;
  	}
  
 +	/** Authorize dequeued input before it is injected into a turn. */
 +	public admitQueuedMessages?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 +
++	private async drainAdmittedQueue(queue: PendingMessageQueue, signal = this.signal) {
++		const admit = this.admitQueuedMessages;
++		if (!admit) return { messages: queue.drain(this.queueDeliveryFilter), attempted: false };
++
++		// A refusal advances the poll, not the turn. Don't admit new arrivals in
++		// the same poll or consume more than one accepted slice in one-at-a-time mode.
++		const pending = queue.snapshot();
++		const eligible = (message: AgentMessage) => pending.has(message) && (this.queueDeliveryFilter?.(message) ?? true);
++		let attempted = false;
++		while (!signal?.aborted && pending.size > 0) {
++			const candidates = queue.drain(eligible);
++			if (candidates.length === 0) break;
++			attempted = true;
++			for (const message of candidates) pending.delete(message);
++			const messages = await admit.call(this, candidates, signal);
++			if (signal?.aborted) break;
++			if (messages.length > 0) return { messages, attempted };
++			if (queue.mode === "all") break;
++		}
++		return { messages: [], attempted };
++	}
++
  	/** Active abort signal for the current run, if any. */
  	get signal(): AbortSignal | undefined {
  		return this.activeRun?.abortController.signal;
-@@ -443,37 +446,28 @@ export class Agent {
+@@ -433,7 +462,7 @@ export class Agent {
+ 	 * resume the same work, and a follow-up the person queued is meant to arrive
+ 	 * after it finishes, not to replace it.
+ 	 */
+-	async continue(options: { deliverQueued?: boolean } = {}): Promise<void> {
++	async continue(options: { deliverQueued?: boolean; queueAdmissionSignal?: AbortSignal } = {}): Promise<void> {
+ 		if (this.activeRun) {
+ 			throw new Error("Agent is already processing. Wait for completion before continuing.");
+ 		}
+@@ -443,37 +472,22 @@ export class Agent {
  			throw new Error("No messages to continue from");
  		}
  
 -		if (lastMessage.role === "assistant") {
--			const queuedSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
-+		if (lastMessage.role === "assistant" || options.deliverQueued) {
-+			// A rejected delivery is not permission to continue from old input.
-+			const pendingSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
-+			const queuedSteering = this.admitQueuedMessages && pendingSteering.length > 0
-+				? await this.admitQueuedMessages(pendingSteering, this.signal)
-+				: pendingSteering;
- 			if (queuedSteering.length > 0) {
- 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
- 				return;
- 			}
- 
--			const queuedFollowUps = this.followUpQueue.drain(this.queueDeliveryFilter);
-+			const pendingFollowUps = this.followUpQueue.drain(this.queueDeliveryFilter);
-+			const queuedFollowUps = this.admitQueuedMessages && pendingFollowUps.length > 0
-+				? await this.admitQueuedMessages(pendingFollowUps, this.signal)
-+				: pendingFollowUps;
- 			if (queuedFollowUps.length > 0) {
- 				await this.runPromptMessages(queuedFollowUps);
- 				return;
- 			}
- 
--			throw new Error("Cannot continue from message role: assistant");
--		}
--
--		// `runContinuation` only polls steering before its first request, so a queued
--		// follow-up would otherwise wait behind a request the model takes without ever
--		// seeing it. Delivering it here makes it that request's input.
--		if (options.deliverQueued) {
 -			const queuedSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
 -			if (queuedSteering.length > 0) {
 -				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
@@ -194,26 +207,51 @@ index e7c3b237f8161305e3a1449c756eec3ee0814343..8d61b9586fabe82997e1755793a67a50
 -				await this.runPromptMessages(queuedFollowUps);
 -				return;
 -			}
-+			if (pendingSteering.length > 0 || pendingFollowUps.length > 0) return;
+-
+-			throw new Error("Cannot continue from message role: assistant");
+-		}
+-
+-		// `runContinuation` only polls steering before its first request, so a queued
+-		// follow-up would otherwise wait behind a request the model takes without ever
+-		// seeing it. Delivering it here makes it that request's input.
+-		if (options.deliverQueued) {
+-			const queuedSteering = this.steeringQueue.drain(this.queueDeliveryFilter);
+-			if (queuedSteering.length > 0) {
+-				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
+-				return;
++		if (lastMessage.role === "assistant" || options.deliverQueued) {
++			// A rejected delivery is not permission to continue from old input.
++			let attempted = false;
++			for (const queue of [this.steeringQueue, this.followUpQueue]) {
++				const result = this.admitQueuedMessages
++					? await this.drainAdmittedQueue(queue, options.queueAdmissionSignal)
++					: { messages: queue.drain(this.queueDeliveryFilter), attempted: false };
++				if (result.messages.length > 0 && !options.queueAdmissionSignal?.aborted) {
++					await this.runPromptMessages(result.messages, { skipInitialSteeringPoll: queue === this.steeringQueue });
++					return;
++				}
++				attempted ||= result.attempted;
+ 			}
+ 
+-			const queuedFollowUps = this.followUpQueue.drain(this.queueDeliveryFilter);
+-			if (queuedFollowUps.length > 0) {
+-				await this.runPromptMessages(queuedFollowUps);
+-				return;
+-			}
++			if (attempted || options.queueAdmissionSignal?.aborted) return;
 +			if (lastMessage.role === "assistant") throw new Error("Cannot continue from message role: assistant");
  		}
  
  		await this.runContinuation();
-@@ -574,9 +568,15 @@ export class Agent {
+@@ -574,9 +588,9 @@ export class Agent {
  					skipInitialSteeringPoll = false;
  					return [];
  				}
 -				return this.steeringQueue.drain(this.queueDeliveryFilter);
-+				const messages = this.steeringQueue.drain(this.queueDeliveryFilter);
-+				return this.admitQueuedMessages && messages.length > 0
-+					? this.admitQueuedMessages(messages, this.signal) : messages;
-+			},
-+			getFollowUpMessages: async () => {
-+				const messages = this.followUpQueue.drain(this.queueDeliveryFilter);
-+				return this.admitQueuedMessages && messages.length > 0
-+					? this.admitQueuedMessages(messages, this.signal) : messages;
++				return (await this.drainAdmittedQueue(this.steeringQueue)).messages;
  			},
 -			getFollowUpMessages: async () => this.followUpQueue.drain(this.queueDeliveryFilter),
++			getFollowUpMessages: async () => (await this.drainAdmittedQueue(this.followUpQueue)).messages,
  		};
  	}
  
@@ -244,7 +282,7 @@ index 400883f0e12f3a5cfd904986b57fe4c35296db7b..9f63377070545de6e0425bcb1a999b3a
  	context: AgentContext;
  }
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4e946dd4d 100644
+index bace37d70d12210a533722ae8b884e1507f5dd66..a7eea32d7746af5323de005c227f88bdbddc59ae 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -94,6 +94,19 @@ import {
@@ -267,17 +305,18 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  import { acquireExecutionAdmission, type ExecutionAdmission, ExecutionNotReadyError } from "./execution-admission.ts";
  import { SessionExecutionTrace } from "./execution-trace.ts";
  import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
-@@ -356,6 +369,9 @@ export interface PromptOptions {
+@@ -356,6 +369,10 @@ export interface PromptOptions {
  	customMessage?: Pick<CustomMessage, "customType" | "display" | "details">;
  	/** Internal hook used by RPC mode to observe prompt preflight acceptance or rejection. */
  	preflightResult?: (success: boolean) => void;
 +	/** Private origin stamped by the desktop-owned transport, never read from a message body. */
 +	desktopHookOrigin?: DesktopHookOrigin;
++	desktopHookQueueReceipt?: string;
 +	desktopGoalCommandApproval?: string;
  }
  
  /** Options for model/thinking mutations. */
-@@ -470,6 +486,12 @@ export class AgentSession {
+@@ -470,6 +487,13 @@ export class AgentSession {
  	private _steeringMessages: string[] = [];
  	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
  	private _followUpMessages: string[] = [];
@@ -286,11 +325,12 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +		queue: "steering" | "followUp";
 +		text: string;
 +		childRunId?: string;
++		receipt?: string;
 +	}>();
  	/**
  	 * Queued messages a person wrote, by identity, so the decision gate below can
  	 * tell the user's own words from work a feature queued on their behalf.
-@@ -598,6 +620,9 @@ export class AgentSession {
+@@ -598,6 +622,9 @@ export class AgentSession {
  		// Installed once: the loop drains the queues long after a run-start check,
  		// so the decision has to be consulted at delivery time.
  		this.agent.setQueueDeliveryFilter(this._queueDeliveryAllowed);
@@ -300,7 +340,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		this.sessionManager = config.sessionManager;
  		this.settingsManager = config.settingsManager;
  		this._scopedModels = config.scopedModels ?? [];
-@@ -730,8 +755,22 @@ export class AgentSession {
+@@ -730,8 +757,22 @@ export class AgentSession {
  		this.agent.transformToolResult = (content, signal) => this._boundToolContent(content, signal);
  		this.agent.onToolExecutionStarted = this._trace.onToolStarted;
  
@@ -324,7 +364,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  			if (!runner.hasHandlers("tool_call")) {
  				return undefined;
  			}
-@@ -1372,6 +1411,7 @@ export class AgentSession {
+@@ -1372,6 +1413,7 @@ export class AgentSession {
  
  	/** Emit an event to all listeners */
  	private _emit(event: AgentSessionEvent): void {
@@ -332,7 +372,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		for (const l of this._eventListeners) {
  			l(event);
  		}
-@@ -1445,6 +1485,7 @@ export class AgentSession {
+@@ -1445,6 +1487,7 @@ export class AgentSession {
  		this._runFailure = undefined;
  		// Close the turn before listeners run: one of them may start the next turn.
  		this._trace.onRunSettled(failure !== undefined, aborted);
@@ -340,12 +380,13 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		try {
  			await this._extensionRunner.emit(failure ? { type: "agent_settled", failure } : { type: "agent_settled" });
  			this._emit(failure ? { type: "agent_settled", failure } : { type: "agent_settled" });
-@@ -2188,8 +2229,13 @@ export class AgentSession {
+@@ -2188,8 +2231,14 @@ export class AgentSession {
  	private async _runAgentPrompt(
  		messages: AgentMessage | AgentMessage[],
  		admission?: ExecutionAdmission,
 +		desktopOrigin?: DesktopHookOrigin,
 +		onAccepted?: () => void,
++		desktopQueueReceipt?: string,
  	): Promise<void> {
  		(admission ?? acquireExecutionAdmission(this.sessionManager)).verify();
 +		const hookBridge = desktopHookBridge();
@@ -354,7 +395,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		const runAbortController = new AbortController();
  		this._agentRunAbortController = runAbortController;
  		this._isAgentRunActive = true;
-@@ -2199,7 +2245,29 @@ export class AgentSession {
+@@ -2199,7 +2248,33 @@ export class AgentSession {
  		this._runFailure = undefined;
  		this._lastAutoCompactionFailure = undefined;
  		try {
@@ -367,7 +408,11 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +					origin.localGoalApproval = desktopGoalMessageApproval(primary, this.sessionManager);
 +				}
 +				const scope = hookBridge.begin(this.sessionId, origin);
-+				if (!await admitDesktopPrompt(scope, primary, runAbortController.signal, this._desktopCronJobId(primary))) {
++				const onRejected = desktopQueueReceipt ? () => {
++					hookBridge.rejectQueuedPrompt(scope.sessionId, desktopQueueReceipt);
++					this._extensionUIContext?.notify("Desktop Hook blocked a queued prompt", "warning");
++				} : undefined;
++				if (!await admitDesktopPrompt(scope, primary, runAbortController.signal, this._desktopCronJobId(primary), onRejected)) {
 +					throw new Error("Desktop Hook blocked this prompt");
 +				}
 +				if (incoming.length > 1) {
@@ -385,7 +430,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  			const context = {
  				systemPrompt: this.systemPrompt,
  				messages: this.agent.state.messages,
-@@ -2258,7 +2326,7 @@ export class AgentSession {
+@@ -2258,7 +2333,7 @@ export class AgentSession {
  							model,
  						}
  					: undefined;
@@ -394,7 +439,19 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  			while (!runAbortController.signal.aborted) {
  				const next = await this._handlePostAgentRun();
  				if (next === "stop" || runAbortController.signal.aborted) break;
-@@ -2491,6 +2559,7 @@ export class AgentSession {
+@@ -2274,7 +2349,10 @@ export class AgentSession {
+ 				// Only the queued-work decision turns a waiting message into this turn's
+ 				// input. A retry or a context repair resumes the same work, and a message
+ 				// the person queued behind it is meant to arrive after it finishes.
+-				await this.agent.continue({ deliverQueued: next === "deliver" });
++				await this.agent.continue({
++					deliverQueued: next === "deliver",
++					queueAdmissionSignal: hookBridge ? runAbortController.signal : undefined,
++				});
+ 			}
+ 		} finally {
+ 			// The user's cancellation outranks our diagnosis: a terminal empty turn can
+@@ -2491,6 +2569,7 @@ export class AgentSession {
  					text,
  					() => preflightResult?.(true),
  					options?.source ?? "interactive",
@@ -402,19 +459,25 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  				);
  				if (handled) {
  					// Extension command executed, no prompt to send
-@@ -2545,9 +2614,9 @@ export class AgentSession {
+@@ -2545,9 +2624,15 @@ export class AgentSession {
  					);
  				}
  				if (options.streamingBehavior === "followUp") {
 -					await this._queueFollowUp(expandedText, currentImages, options?.source, originalInput, admission);
-+						await this._queueFollowUp(expandedText, currentImages, options?.source, originalInput, admission, options.desktopHookOrigin);
++					await this._queueFollowUp(
++						expandedText, currentImages, options.source, originalInput, admission,
++						options.desktopHookOrigin, options.desktopHookQueueReceipt,
++					);
  				} else {
 -					await this._queueSteer(expandedText, currentImages, options?.source, originalInput, admission);
-+					await this._queueSteer(expandedText, currentImages, options?.source, originalInput, admission, options.desktopHookOrigin);
++					await this._queueSteer(
++						expandedText, currentImages, options.source, originalInput, admission,
++						options.desktopHookOrigin, options.desktopHookQueueReceipt,
++					);
  				}
  				preflightResult?.(true);
  				return;
-@@ -2557,7 +2626,7 @@ export class AgentSession {
+@@ -2557,7 +2642,7 @@ export class AgentSession {
  			// answered; the message waits for the turn that answers it. A user's own
  			// message always runs, because that is how the decision gets answered.
  			if (options?.source === "extension" && this.hasPendingUserDecision) {
@@ -423,7 +486,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  				preflightResult?.(true);
  				return;
  			}
-@@ -2670,8 +2739,12 @@ export class AgentSession {
+@@ -2670,8 +2755,13 @@ export class AgentSession {
  		}
  
  		admission?.verify();
@@ -434,11 +497,12 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +			admission,
 +			options?.desktopHookOrigin ?? (options?.source === "extension" ? { source: "external", unattended: true } : undefined),
 +			() => preflightResult?.(true),
++			options?.desktopHookQueueReceipt,
 +		);
  	}
  
  	/**
-@@ -2681,6 +2754,7 @@ export class AgentSession {
+@@ -2681,6 +2771,7 @@ export class AgentSession {
  		text: string,
  		onAccepted?: () => void,
  		source: InputSource = "interactive",
@@ -446,7 +510,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  	): Promise<boolean> {
  		// Parse command name and args
  		const commandName = slashCommandNameOf(text) ?? "";
-@@ -2702,6 +2776,8 @@ export class AgentSession {
+@@ -2702,6 +2793,8 @@ export class AgentSession {
  
  		// Get command context from extension runner (includes session control methods)
  		const ctx = this._extensionRunner.createCommandContext();
@@ -455,7 +519,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  
  		const turns: Promise<unknown>[] = [];
  		// The source entry travels with its own handler: two commands can overlap and
-@@ -2781,7 +2857,7 @@ export class AgentSession {
+@@ -2781,7 +2874,7 @@ export class AgentSession {
  	 * @param images Optional image attachments to include with the message
  	 * @throws Error if text is a command
  	 */
@@ -464,7 +528,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		// A command is not a message: it runs on the spot, so it cannot be queued.
  		this._throwIfCommand(text);
  
-@@ -2789,7 +2865,7 @@ export class AgentSession {
+@@ -2789,7 +2882,7 @@ export class AgentSession {
  		let expandedText = this._expandSkillCommand(text);
  		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
  
@@ -473,7 +537,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  	}
  
  	/**
-@@ -2799,7 +2875,7 @@ export class AgentSession {
+@@ -2799,7 +2892,7 @@ export class AgentSession {
  	 * @param images Optional image attachments to include with the message
  	 * @throws Error if text is a command
  	 */
@@ -482,7 +546,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		// A command is not a message: it runs on the spot, so it cannot be queued.
  		this._throwIfCommand(text);
  
-@@ -2807,7 +2883,7 @@ export class AgentSession {
+@@ -2807,7 +2900,7 @@ export class AgentSession {
  		let expandedText = this._expandSkillCommand(text);
  		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
  
@@ -491,7 +555,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  	}
  
  	/**
-@@ -2826,12 +2902,89 @@ export class AgentSession {
+@@ -2826,12 +2919,96 @@ export class AgentSession {
  	private _queueDeliveryAllowed = (message: AgentMessage): boolean =>
  		!this.hasPendingUserDecision || this._queuedFromUser.has(message);
  
@@ -515,22 +579,25 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +	private async _admitDesktopQueuedMessages(messages: AgentMessage[], signal?: AbortSignal): Promise<AgentMessage[]> {
 +		const admitted: AgentMessage[] = [];
 +		const bridge = desktopHookBridge();
++		const sessionId = this.sessionId;
 +		const lifetime = signal ?? this._agentRunAbortController?.signal;
 +		for (const message of messages) {
-+			const current = bridge?.getScope(this.sessionId);
++			const current = bridge?.getScope(sessionId);
 +			const queued = this._desktopQueuedOrigins.get(message);
 +			const origin = this._desktopOrigin(message, queued?.origin ?? {
 +				source: message.role === "user" ? "queue" : "external", unattended: message.role !== "user",
 +			});
 +			// A denied delivery must be removed from the displayed queue as well as the core queue.
 +			let accepted = false;
-+			if (current && (!queued?.childRunId || queued.childRunId === current.runId) && !lifetime?.aborted) {
++			if (bridge && current && (!queued?.childRunId || queued.childRunId === current.runId) && !lifetime?.aborted) {
 +				try {
 +					const relatedSources = [...new Set([current.source, ...(current.relatedSources ?? []), ...(origin.relatedSources ?? [])])]
 +						.filter(source => source !== origin.source);
++					const receipt = queued?.receipt;
 +					accepted = await admitDesktopPrompt({
 +						...current, ...origin, unattended: current.unattended || origin.unattended, relatedSources,
-+					}, message, lifetime, this._desktopCronJobId(message));
++					}, message, lifetime, this._desktopCronJobId(message),
++					receipt ? () => bridge.rejectQueuedPrompt(sessionId, receipt) : undefined);
 +				} catch {
 +					// A failure preparing or contacting the host declines this delivery.
 +				}
@@ -545,7 +612,9 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +					list.splice(index, 1);
 +					this._emitQueueUpdate();
 +				}
-+				if (!lifetime?.aborted) this._extensionUIContext?.notify("Desktop Hook blocked a queued prompt", "warning");
++				if (!lifetime?.aborted) {
++					this._extensionUIContext?.notify("Desktop Hook blocked a queued prompt", "warning");
++				}
 +			}
 +		}
 +		return lifetime?.aborted ? [] : admitted;
@@ -557,6 +626,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +		text: string,
 +		source?: InputSource,
 +		inherited?: DesktopHookOrigin,
++		receipt?: string,
 +	): void {
 +		if (!desktopHooksEnabled()) return;
 +		const origin: DesktopHookOrigin = {
@@ -568,7 +638,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
 +		};
 +		// Live child replies target an existing generation, not a later turn of this lane.
 +		const childRunId = inherited?.lane ? desktopHookBridge()?.getScope(this.sessionId)?.runId : undefined;
-+		this._desktopQueuedOrigins.set(message, { queue, text, origin, childRunId });
++		this._desktopQueuedOrigins.set(message, { queue, text, origin, childRunId, receipt });
 +	}
 +
  	private async _queueSteer(
@@ -578,34 +648,36 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		originalInput?: string,
  		admission?: ExecutionAdmission,
 +		desktopOrigin?: DesktopHookOrigin,
++		desktopReceipt?: string,
  	): Promise<void> {
  		(admission ?? acquireExecutionAdmission(this.sessionManager)).verify();
  		this._steeringMessages.push(text);
-@@ -2847,6 +3000,7 @@ export class AgentSession {
+@@ -2847,6 +3024,7 @@ export class AgentSession {
  			...desktopTemplateInput(originalInput, text),
  		};
  		if (source !== "extension") this._queuedFromUser.add(message);
-+		this._recordDesktopQueueOrigin(message, "steering", text, source, desktopOrigin);
++		this._recordDesktopQueueOrigin(message, "steering", text, source, desktopOrigin, desktopReceipt);
  		this.agent.steer(message);
  	}
  
-@@ -2859,6 +3013,7 @@ export class AgentSession {
+@@ -2859,6 +3037,8 @@ export class AgentSession {
  		source?: InputSource,
  		originalInput?: string,
  		admission?: ExecutionAdmission,
 +		desktopOrigin?: DesktopHookOrigin,
++		desktopReceipt?: string,
  	): Promise<void> {
  		(admission ?? acquireExecutionAdmission(this.sessionManager)).verify();
  		this._followUpMessages.push(text);
-@@ -2874,6 +3029,7 @@ export class AgentSession {
+@@ -2874,6 +3054,7 @@ export class AgentSession {
  			...desktopTemplateInput(originalInput, text),
  		};
  		if (source !== "extension") this._queuedFromUser.add(message);
-+		this._recordDesktopQueueOrigin(message, "followUp", text, source, desktopOrigin);
++		this._recordDesktopQueueOrigin(message, "followUp", text, source, desktopOrigin, desktopReceipt);
  		this.agent.followUp(message);
  	}
  
-@@ -2923,6 +3079,10 @@ export class AgentSession {
+@@ -2923,6 +3104,10 @@ export class AgentSession {
  			details: message.details,
  			timestamp: Date.now(),
  		} satisfies CustomMessage<T>;
@@ -616,7 +688,7 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  		if (options?.deliverAs === "nextTurn") {
  			this._pendingNextTurnMessages.push(appMessage);
  		} else if (this.isStreaming && options?.triggerTurn !== false) {
-@@ -2981,7 +3141,8 @@ export class AgentSession {
+@@ -2981,7 +3166,8 @@ export class AgentSession {
  		const pending = this._pendingCustomMessages;
  		this._pendingCustomMessages = [];
  		for (const appMessage of pending) {
@@ -628,10 +700,10 @@ index bace37d70d12210a533722ae8b884e1507f5dd66..9c712b993e223fc91061d8fce29c6ac4
  
 diff --git a/packages/coding-agent/src/core/desktop-hooks.ts b/packages/coding-agent/src/core/desktop-hooks.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f1e174589
+index 0000000000000000000000000000000000000000..ac19b3f91a964c1fd874789acb872ddfd2069a32
 --- /dev/null
 +++ b/packages/coding-agent/src/core/desktop-hooks.ts
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,780 @@
 +import { createHash, randomUUID } from "node:crypto";
 +import { lstatSync, realpathSync } from "node:fs";
 +import path from "node:path";
@@ -665,7 +737,7 @@ index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f
 +	ticket?: string;
 +}
 +type DesktopHookDecision =
-+	| { kind: "block" }
++	| { kind: "block"; rejected?: true }
 +	| { kind: "continue"; ticket?: string }
 +	| { kind: "require-confirmation"; ticket: string }
 +	| { kind: "amend"; changes: { path: string }; requireConfirmation?: true; ticket: string };
@@ -779,6 +851,11 @@ index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f
 +	return typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\x00-\x1f\x7f]/.test(value);
 +}
 +
++export function desktopHookQueueReceipt(value: unknown): value is string {
++	return typeof value === "string" && value.length === 36 &&
++		/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
++}
++
 +export function nativeHookPath(value: unknown): value is string {
 +	return typeof value === "string" && value.length > 0 && value.length <= 1024 &&
 +		value.split("/").every((part) => part !== "" && part !== "." && part !== ".." &&
@@ -842,7 +919,12 @@ index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f
 +
 +export function readDesktopHookDecision(value: unknown, phase: DesktopHookRequestFields["phase"]): DesktopHookDecision {
 +	const data = record(value);
-+	if (!data || data.kind === "block") return blocked;
++	if (!data) return blocked;
++	if (data.kind === "block") {
++		return phase === "before-prompt" && data.rejected === true && Object.keys(data).length === 2
++			? { kind: "block", rejected: true }
++			: blocked;
++	}
 +	if (phase === "commit") return data.kind === "continue" ? { kind: "continue" } : blocked;
 +	if (!nativeHookRef(data.ticket)) return blocked;
 +	if (data.kind === "continue" || data.kind === "require-confirmation") return { kind: data.kind, ticket: data.ticket };
@@ -889,6 +971,10 @@ index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f
 +
 +	get generationSignal(): AbortSignal {
 +		return this.epoch.signal;
++	}
++
++	rejectQueuedPrompt(sessionId: string, receipt: string): void {
++		this.output({ type: "desktop_hook_queue_rejected", version: 1, sessionId, receipt });
 +	}
 +
 +	begin(sessionId: string, origin: DesktopHookOrigin): DesktopHookScope {
@@ -1368,6 +1454,7 @@ index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f
 +	input: unknown,
 +	signal?: AbortSignal,
 +	cronJobId?: string,
++	onRejected?: () => void,
 +): Promise<boolean> {
 +	const bridge = desktopHookBridge();
 +	if (!bridge || signal?.aborted) return false;
@@ -1375,7 +1462,12 @@ index 0000000000000000000000000000000000000000..aca0110943658658b77ccb128416b29f
 +	const candidateDigest = hookDigest([scope.sessionId, scope.runId, randomUUID(), input]);
 +	const request = { candidateDigest };
 +	const decision = await bridge.request(scope, { phase: "before-prompt", ...request }, signal);
-+	if (decision.kind === "block" || decision.kind === "amend" || !decision.ticket || signal?.aborted || generation.aborted) return false;
++	if (signal?.aborted || generation.aborted) return false;
++	if (decision.kind === "block") {
++		if (decision.rejected) onRejected?.();
++		return false;
++	}
++	if (decision.kind === "amend" || !decision.ticket) return false;
 +	const { ticket } = decision;
 +	let committed = false;
 +	try {
@@ -2391,10 +2483,10 @@ index 8a06d6fa64afa6cacbca75ff599cc92235d24a92..ebecc65fce776e283ba0e9326d26bb0b
  	parentToolCallId?: string;
  }
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7ae38b6f3b 100644
+index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..3d4aec59f33941e41a98d8ff584ddd4520511f0f 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-@@ -13,6 +13,17 @@
+@@ -13,6 +13,18 @@
  
  import * as crypto from "node:crypto";
  import type { AgentSessionRuntimeHost } from "../../core/agent-session-runtime.ts";
@@ -2404,6 +2496,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
 +	DesktopHookBridge,
 +	desktopHooksEnabled,
 +	type DesktopHookOrigin,
++	desktopHookQueueReceipt,
 +	isDesktopHookSource,
 +	nativeHookRef,
 +	readDesktopChildOrigin,
@@ -2412,7 +2505,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  import { acquireExecutionAdmission } from "../../core/execution-admission.ts";
  import type {
  	ExtensionUIContext,
-@@ -179,14 +190,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -179,14 +191,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			const onAbort = () => {
  				cleanup();
  				resolve(defaultValue);
@@ -2429,7 +2522,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  			}
  
  			pendingExtensionRequests.set(id, {
-@@ -200,6 +209,40 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -200,6 +210,40 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  		});
  	}
  
@@ -2470,7 +2563,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  	/**
  	 * Create an extension UI context that uses the RPC protocol.
  	 */
-@@ -398,6 +441,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -398,6 +442,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  	const rebindSession = async (): Promise<void> => {
  		btw.reset();
  		review.skip("rebound");
@@ -2478,18 +2571,21 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  		desktopUltracode = false;
  		desktopBackgroundWork = false;
  		const nextSession = runtimeHost.session;
-@@ -547,6 +591,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -547,6 +592,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  					images: command.images,
  					streamingBehavior: command.streamingBehavior,
  					source: "rpc" as const,
 +					desktopHookOrigin: hookOrigin(command),
++					desktopHookQueueReceipt: desktopHooks && process.env.DFSC_HOOK_CHILD_V1 !== "1" &&
++						(command.desktopHookOrigin === "queue" || command.desktopHookOrigin === "remote" || command.desktopHookOrigin === "external") &&
++						desktopHookQueueReceipt(command.desktopHookQueueReceipt) ? command.desktopHookQueueReceipt : undefined,
 +					desktopGoalCommandApproval: desktopHooks && process.env.DFSC_HOOK_CHILD_V1 !== "1" &&
 +						command.desktopHookOrigin === "local" && command.desktopHookUnattended !== true &&
 +						nativeHookRef(command.desktopHookGoalApproval) ? command.desktopHookGoalApproval : undefined,
  					preflightResult: (didSucceed: boolean) => {
  						if (didSucceed) {
  							preflightSucceeded = true;
-@@ -566,20 +614,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -566,20 +618,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  				return undefined;
  			}
  
@@ -2529,7 +2625,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  				await session.abort();
  				return success(id, "abort");
  			}
-@@ -1058,6 +1117,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1058,6 +1121,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			// =================================================================
  
  			case "bash": {
@@ -2537,7 +2633,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  				acquireExecutionAdmission(session.sessionManager, false).verify();
  				const eventResult = await session.extensionRunner.emitUserBash({
  					type: "user_bash",
-@@ -1221,6 +1281,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1221,6 +1285,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<never> {
  		btw.reset();
  		review.skip("cancelled");
@@ -2545,7 +2641,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  		if (shuttingDown) {
  			process.exit(exitCode);
  		}
-@@ -1263,6 +1324,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1263,6 +1328,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			return;
  		}
  
@@ -2559,7 +2655,7 @@ index 6ea89bb9a894c68c698f27fb6f6e5ed8b7146fd8..b8befbddd1cc76327ab3efbc4dd99d7a
  		if (
  			typeof parsed === "object" &&
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
-index 71fc7d48f5a72f70be332e60685b4eb1df42e503..85fe9ac00d41d4933161a8fe1c082514442601c4 100644
+index 71fc7d48f5a72f70be332e60685b4eb1df42e503..bacbe736a7df0784eb38b364f8812c11d013e6ae 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
 @@ -10,6 +10,7 @@ import type { ImageContent, Model } from "@step-harness/providers";
@@ -2570,7 +2666,7 @@ index 71fc7d48f5a72f70be332e60685b4eb1df42e503..85fe9ac00d41d4933161a8fe1c082514
  import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
  import type { SourceInfo } from "../../core/source-info.ts";
  import type { DesktopStartupState } from "../../step/desktop-startup.ts";
-@@ -58,10 +59,22 @@ export type RpcCommand =
+@@ -58,10 +59,23 @@ export type RpcCommand =
  			streamingBehavior?: "steer" | "followUp";
  			completionReview?: true;
  			startupApproval?: { submissionId: string; receipt: string };
@@ -2578,6 +2674,7 @@ index 71fc7d48f5a72f70be332e60685b4eb1df42e503..85fe9ac00d41d4933161a8fe1c082514
 +			desktopHookUnattended?: true;
 +			desktopHookExternalApproval?: true;
 +			desktopHookGoalApproval?: string;
++			desktopHookQueueReceipt?: string;
 +			desktopHookParent?: DesktopHookOrigin;
  	  }
  	| { id?: string; type: "desktop_completion_review_skip" }

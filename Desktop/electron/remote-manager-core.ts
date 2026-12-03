@@ -1224,11 +1224,14 @@ export class RemoteManager {
   }
   queueEvent(worker: SessionRuntime, queueId: string, event: QueueReceiptEvent) {
     for (const [messageId, receipt] of this.receipts) if (receipt.target.worker === worker && receipt.queueId === queueId) {
-      receipt.state = event === 'removed' ? 'removed' : event === 'delivered' ? 'delivered' : event;
+      receipt.state = event === 'rejected' ? 'unknown' : event;
       if (event === 'removed') this.receipts.delete(messageId);
-      if ((event === 'dispatching' || event === 'delivered' || event === 'unknown')
-        && this.binding?.targets.get(receipt.target.session.sessionId) === receipt.target)
-        void this.reaction(messageId, true, this.binding, this.channel, event === 'unknown' ? 'unknown' : 'running');
+      if (this.binding?.targets.get(receipt.target.session.sessionId) === receipt.target) {
+        if (event === 'dispatching' || event === 'delivered' || event === 'unknown' || event === 'rejected')
+          void this.reaction(messageId, true, this.binding, this.channel, receipt.state === 'unknown' ? 'unknown' : 'running');
+        if (event === 'rejected') this.send({ key: this.platform.uuid(), title: 'Input blocked / 输入被拦截',
+          text: 'Hook 拦截了这条排队消息。草稿保留在 Desktop，请在那里检查后再手动发送。 / A Hook blocked this queued input. The draft is held in Desktop for manual review and resend.' });
+      }
     }
     const target = [...this.binding?.targets.values() ?? []].find(item => item.worker === worker);
     if (!target) return;

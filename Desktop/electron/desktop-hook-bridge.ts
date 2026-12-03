@@ -15,12 +15,13 @@ const hookControl = new Set(['desktop_hook_ready', 'desktop_hook_event', 'deskto
   'desktop_hook_approval_cancel', 'desktop_hook_ticket_cancel', 'desktop_hook_unsupported']);
 const stopObservations = new Set(['run.settled', 'subagent.settled', 'goal.settled', 'cron.settled', 'workflow.settled',
   'workflow.nodeSettled', 'approval.resolved', 'context.compactionFailed']);
+const goalStatuses = ['complete', 'blocked', 'paused', 'usage_limited', 'budget_limited', 'cleared'];
 const settlementStatuses: Partial<Record<HookObservation, readonly string[]>> = {
-  'goal.settled': ['complete', 'blocked', 'paused', 'usage_limited', 'budget_limited', 'cleared'],
+  'goal.settled': goalStatuses,
   'workflow.nodeSettled': ['completed', 'cached', 'failed', 'aborted'],
   'workflow.settled': ['completed', 'failed', 'partial_failed', 'aborted', 'budget_exceeded'],
 };
-type Reply = { kind: 'block' } | { kind: 'continue'; ticket?: string }
+type Reply = { kind: 'block'; rejected?: true } | { kind: 'continue'; ticket?: string }
   | { kind: 'require-confirmation'; ticket: string }
   | { kind: 'amend'; ticket: string; changes: { path: string }; requireConfirmation?: true };
 const blocked: Reply = { kind: 'block' };
@@ -180,10 +181,14 @@ export class DesktopHookBridge {
 
   constructor(private readonly options: Options) {}
 
-  private current(session: BridgeSession) {
-    const { worker, transport, nativeSessionId, ownerKey } = session;
+  private runtimeCurrent(session: BridgeSession) {
+    const { worker, transport, nativeSessionId } = session;
     return !session.closed && this.sessions.get(worker) === session && worker.state?.sessionId === nativeSessionId
-      && this.options.current(worker, transport) && this.options.ownership(worker) === ownerKey;
+      && worker.rpc === transport && this.options.current(worker, transport);
+  }
+
+  private current(session: BridgeSession) {
+    return this.runtimeCurrent(session) && this.options.ownership(session.worker) === session.ownerKey;
   }
 
   private lease(worker: SessionRuntime, transport: WorkerTransport, rootSessionId: string) {
@@ -340,6 +345,28 @@ export class DesktopHookBridge {
     for (const run of session.runs.values()) if (!run.settled) run.interrupted = true;
     this.cancelActivity(session);
     session.lifetime = new AbortController();
+  }
+
+  remoteOwnershipChanged(worker: SessionRuntime) {
+    const previous = this.sessions.get(worker);
+    if (!previous) return;
+    const ownerKey = this.options.ownership(worker);
+    if (!this.runtimeCurrent(previous) || previous.ownerKey === 'external' || ownerKey === 'external') {
+      this.cancel(worker);
+      return;
+    }
+    if (previous.ownerKey === ownerKey) return;
+    // Remote attachment does not restart Step. Keep its run lineage but give
+    // the new owner no pending approvals, permits or queued Hook effects.
+    const runs = new Map([...previous.runs].map(([id, run]) => [id, { ...run,
+      lifetime: run.lifetime.signal.aborted ? run.lifetime : new AbortController() }]));
+    const session: BridgeSession = { ...previous, ownerKey, runs, lifetime: new AbortController(),
+      active: new Map(), permits: new Map(), localGoalApproval: undefined };
+    this.sessions.set(worker, session);
+    if (this.opened.get(worker) === previous) this.opened.set(worker, session);
+    previous.closed = true;
+    this.cancelActivity(previous);
+    if (!session.workspace.opened) this.observeOpened(session);
   }
 
   cancel(worker: SessionRuntime, terminal = false) {
@@ -572,11 +599,15 @@ export class DesktopHookBridge {
       ...(request.callId && { toolRef: this.toolRef(run, request.callId) }),
       ...(request.path && { projectPath: request.path }),
     } : {};
+    let rejected = false;
     const policy = owner ? await this.options.service.before(owner,
-      request.phase === 'before-tool' ? 'tool.beforeExecute' : 'prompt.beforeSubmit', payload) : undefined;
+      request.phase === 'before-tool' ? 'tool.beforeExecute' : 'prompt.beforeSubmit', payload, undefined,
+      request.phase === 'before-prompt' ? () => { rejected = true; } : undefined) : undefined;
     if ((owner ? !policy || !await stillBound() : !valid()) || session.permits.size >= limit) {
+      // Cancellation, timeout and stale ownership deny execution without parking a draft as explicitly rejected.
+      const confirmedRejection = rejected && await stillBound();
       if (request.phase === 'before-prompt' && !run.started) run.settled = Date.now();
-      return blocked;
+      return confirmedRejection ? { kind: 'block', rejected: true } : blocked;
     }
     const ticket = randomUUID();
     session.permits.set(ticket, { request, run, workspace, policy, expires: Date.now() + approvalDeadline + 3_000 });
@@ -703,20 +734,33 @@ export class DesktopHookBridge {
     const goalSettlement = type === 'goal.settled';
     const scope = scopeFrom(value, goalSettlement);
     if (!scope || !hookObservations.includes(type) || type === 'session.opened' || type === 'session.closed' || !hookObject(value.payload)) return;
-    if (goalSettlement && (scope.source !== 'goal' || scope.parentRunId && !scope.goalActivity)) return;
-    const interrupted = session.runs.get(scope.runId)?.interrupted === true;
+    if (goalSettlement && (!oneOf(value.payload.status, goalStatuses)
+      || scope.source !== 'goal' || scope.parentRunId && !scope.goalActivity)) return;
+    const existing = session.runs.get(scope.runId);
+    if (goalSettlement && existing) return;
+    // Step allocates the Goal activity ID only when the interrupted native
+    // Goal publishes its new status. Accept it only under that known parent.
+    const stoppedGoalActivity = scope.goalActivity === true && scope.sessionId === session.nativeSessionId
+      && session.runs.get(scope.parentRunId!)?.interrupted === true;
+    const nativeStop = type === 'run.settled' && value.payload.status === 'stopped' && existing?.started === true;
+    const interrupted = existing?.interrupted === true || stoppedGoalActivity || nativeStop;
     if ((session.worker.stopping || interrupted) && (!interrupted || !stopObservations.has(type))) return;
-    const run = this.scopeRun(session, scope, !interrupted && ['run.started', 'context.compacted', 'context.compactionFailed',
-      'subagent.started', 'goal.settled', 'workflow.settled', 'workflow.nodeSettled', 'cron.fired', 'cron.settled'].includes(type), interrupted);
+    const create = stoppedGoalActivity || !interrupted && ['run.started', 'context.compacted', 'context.compactionFailed',
+      'subagent.started', 'goal.settled', 'workflow.settled', 'workflow.nodeSettled', 'cron.fired', 'cron.settled'].includes(type);
+    const run = this.scopeRun(session, scope, create, interrupted);
     if (!run) return;
     if (type === 'run.started') {
       if (run.started || run.settled) return;
       run.started = true;
     }
-    if (type === 'run.settled') {
+    if (type === 'run.settled' || goalSettlement) {
       if (run.settled) return;
       run.settled = Date.now();
       for (const [id, permit] of session.permits) if (permit.run === run) session.permits.delete(id);
+      if (stoppedGoalActivity || nativeStop) {
+        run.interrupted = true;
+        run.lifetime.abort();
+      }
     }
     const payload = this.projectPayload(type, value.payload, run);
     if (!payload) return;

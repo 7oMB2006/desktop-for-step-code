@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,6 +27,7 @@ const automation = parseHookRuntimeScope({
   id: 'observer', on: 'tool.finished', origins: ['local'], match: { category: 'write' },
   actions: [{ id: 'report', kind: 'artifact.emit', fields: ['status'] }, { id: 'board', kind: 'panel.publish', fields: ['status'] }],
 });
+const approveGrant = { confirm: async () => {}, assertActive: () => {} };
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-hook-service-')));
@@ -40,6 +42,7 @@ async function fixture(t: TestContext) {
     reply: {} as unknown, trusted: true,
     run: undefined as undefined | ((signal: AbortSignal, input: HookRuntimeInput) => Promise<unknown>),
     recipe: undefined as undefined | ((cwd: string, signal: AbortSignal) => Promise<void>),
+    prepareRecipe: undefined as undefined | (() => void),
     script: undefined as TrustedHookScript | undefined, localRuns: 0,
     setPlugin(handlers: HookRuntimeHandler[], fingerprint = 'c'.repeat(64)) {
       if (!handlers.length) { plugins = []; return; }
@@ -70,9 +73,11 @@ async function fixture(t: TestContext) {
         ++config.localRuns;
         return config.reply;
       },
-      runRecipe: async (_path: string, _args: string[], cwd: string, signal: AbortSignal) => {
+      runRecipe: async (_recipe: unknown, cwd: string, signal?: AbortSignal, canLaunch?: () => boolean | Promise<boolean>) => {
         if (!config.recipe) throw new Error('not installed');
-        return config.recipe(cwd, signal);
+        config.prepareRecipe?.();
+        if (!await canLaunch?.() || signal?.aborted) throw new HookRunnerError('aborted');
+        return config.recipe(cwd, signal!);
       },
       dispose: async () => {},
     },
@@ -89,7 +94,7 @@ async function fixture(t: TestContext) {
   const authorize = async (id: string, protection = false, ref = firstProject, bindings: Record<string, string> = {}) => {
     const { handlers } = await service.pluginSettings(instance);
     const handler = handlers.find(row => row.scope.id === id)!;
-    return service.authorizePlugin({ projectRef: ref, handlerId: id, revision: handler.revision, protection, bindings }, instance, async () => {});
+    return service.authorizePlugin({ projectRef: ref, handlerId: id, revision: handler.revision, protection, bindings }, instance, approveGrant);
   };
   return { root, service, config, owner, authorize, inputs, opts };
 }
@@ -182,9 +187,154 @@ test('project and mixed-source scoping; required protection survives new or miss
   try {
     assert.equal(await reopened.before(f.owner(), 'tool.beforeExecute', candidate), undefined);
     const { grants } = await reopened.settings();
-    await reopened.disable(grants[0].key, grants[0].revision);
+    await reopened.disable(grants[0].key, grants[0].revision, () => {});
     assert.ok(await reopened.before(f.owner(), 'tool.beforeExecute', candidate));
   } finally { await reopened.dispose(); }
+});
+
+test('a stale disable confirmation cannot revoke the replacement protection or its live permit', async t => {
+  const f = await fixture(t);
+  f.config.setPlugin([handler(grantScope)]);
+  f.config.reply = { decision: { kind: 'continue' } };
+  const old = (await f.authorize(grantScope.id, true)).grants[0];
+  const fresh = (await f.authorize(grantScope.id, true)).grants[0];
+  assert.equal(fresh.key, old.key);
+  assert.notEqual(fresh.revision, old.revision);
+  const owner = f.owner();
+  const ticket = await f.service.before(owner, 'tool.beforeExecute', candidate);
+  assert.ok(ticket);
+  await assert.rejects(f.service.disable(old.key, old.revision, () => {}), /hooks:stale/u);
+  assert.equal(await f.service.revalidate(owner, ticket), true);
+  assert.ok((await f.service.settings()).grants.some(row => row.key === fresh.key && row.revision === fresh.revision && row.protection));
+});
+
+test('a queued offline disable requires the confirming window to still be current when its write starts', async t => {
+  const f = await fixture(t);
+  f.config.setPlugin([handler(grantScope)]);
+  const { key, revision } = (await f.authorize(grantScope.id, true)).grants[0];
+  f.config.trusted = false;
+  const before = await f.service.settings();
+  assert.ok(before.grants.some(row => row.key === key && row.protection && !row.available));
+
+  const writing = checkpoint<void>(), proceed = checkpoint<void>();
+  const projectRoot = f.opts.projectRoot;
+  let checks = 0;
+  f.opts.projectRoot = async ref => {
+    if (ref === secondProject && ++checks === 2) {
+      writing.release(undefined);
+      await proceed.ready;
+    }
+    return projectRoot(ref);
+  };
+  const resource = { id: randomUUID(), revision: randomUUID(), projectRef: secondProject, name: 'Fixture endpoint',
+    kind: 'http.postProfile', url: 'http://127.0.0.1:9876/report', fields: ['status'] } as const;
+  const writer = f.service.addResource({ ...resource, fields: [...resource.fields] }, f.service.epoch);
+  try {
+    await writing.ready;
+    const epoch = f.service.epoch;
+    let current = true, activityChecks = 0;
+    const assertActive = () => {
+      ++activityChecks;
+      if (!current) throw new Error('hooks:unavailable');
+    };
+    assertActive();
+    const denied = assert.rejects(f.service.disable(key, revision, assertActive), /hooks:unavailable/u);
+    assert.equal(activityChecks, 1);
+    current = false;
+    proceed.release(undefined);
+    await writer;
+    await denied;
+    assert.equal(activityChecks, 2);
+    assert.equal(f.service.epoch, epoch);
+  } finally {
+    proceed.release(undefined);
+    await writer;
+  }
+
+  const reopened = new HookRuntimeService(f.opts);
+  try {
+    assert.ok((await reopened.settings()).grants.some(row => row.key === key && row.revision === revision && row.protection));
+    const allowed = await reopened.disable(key, revision, () => {});
+    assert.ok(!allowed.grants.some(row => row.key === key));
+  } finally { await reopened.dispose(); }
+});
+
+test('an offline disable loses write authority if its window changes during durable staging', async t => {
+  const f = await fixture(t);
+  f.config.setPlugin([handler(grantScope)]);
+  const { key, revision } = (await f.authorize(grantScope.id, true)).grants[0];
+  f.config.trusted = false;
+  const settingsDirectory = join(f.root, 'desktop-plugins', 'hooks');
+  const path = join(settingsDirectory, 'runtime-v1.json');
+  const original = await readFile(path);
+  const epoch = f.service.epoch;
+  let current = true, checks = 0;
+  await assert.rejects(f.service.disable(key, revision, () => {
+    if (++checks === 1) {
+      queueMicrotask(() => { current = false; });
+      return;
+    }
+    assert.ok(readdirSync(settingsDirectory).some(name => name.endsWith('.tmp')));
+    if (!current) throw new Error('hooks:unavailable');
+  }), /hooks:unavailable/u);
+  assert.equal(checks, 2);
+  assert.equal(f.service.epoch, epoch);
+  assert.deepEqual(await readFile(path), original);
+  assert.ok(!(await readdir(settingsDirectory)).some(name => name.endsWith('.tmp')));
+});
+
+test('reauthorization cannot weaken required protection if the confirming window expires at the write boundary', async t => {
+  const f = await fixture(t);
+  f.config.setPlugin([handler(grantScope)]);
+  f.config.reply = { decision: { kind: 'continue' } };
+  const { key, revision } = (await f.authorize(grantScope.id, true)).grants[0];
+  const { handlers: [handlerView] } = await f.service.pluginSettings(instance);
+  const owner = f.owner();
+  const permit = await f.service.before(owner, 'tool.beforeExecute', candidate);
+  assert.ok(permit);
+
+  const directory = join(f.root, 'desktop-plugins', 'hooks'), path = join(directory, 'runtime-v1.json');
+  const original = await readFile(path);
+  const epoch = f.service.epoch;
+  let windowCurrent = true, confirmed = 0, staged: string | undefined;
+  const change = HookRuntimeStore.prototype.change;
+  const mock = t.mock.method(HookRuntimeStore.prototype, 'change', function(this: HookRuntimeStore,
+    ...[apply, boundary]: Parameters<typeof change>) {
+    return change.call(this, apply, { ...boundary, beforeCommit: () => {
+      staged = readdirSync(directory).find(name => name.endsWith('.tmp'));
+      windowCurrent = false;
+      boundary?.beforeCommit?.();
+    } });
+  });
+  const input = { projectRef: firstProject, handlerId: grantScope.id, revision: handlerView.revision, protection: false, bindings: {} };
+  const confirm: Parameters<HookRuntimeService['authorizePlugin']>[2]['confirm'] = async (row, protection, resources, weakening) => {
+    ++confirmed;
+    assert.equal(row.key, key);
+    assert.equal(protection, false);
+    assert.deepEqual(resources, []);
+    assert.equal(weakening, true);
+  };
+  await assert.rejects(f.service.authorizePlugin(input, instance, {
+    confirm,
+    assertActive: () => { if (!windowCurrent) throw new Error('hooks:unavailable'); },
+  }), /hooks:unavailable/u);
+  mock.mock.restore();
+
+  assert.ok(staged && !(await readdir(directory)).includes(staged));
+  assert.equal(confirmed, 1);
+  assert.equal(f.service.epoch, epoch);
+  assert.deepEqual(await readFile(path), original);
+  assert.ok((await f.service.settings()).grants.some(row => row.key === key && row.revision === revision && row.protection && row.available));
+  assert.equal(permit.signal.aborted, false);
+  assert.equal(await f.service.revalidate(owner, permit), true);
+
+  const { grants: [updated] } = await f.service.authorizePlugin(input, instance, { ...approveGrant, confirm });
+  assert.equal(confirmed, 2);
+  assert.equal(updated.key, key);
+  assert.notEqual(updated.revision, revision);
+  assert.equal(updated.protection, false);
+  assert.equal(f.service.epoch, epoch + 1);
+  assert.equal(permit.signal.aborted, true);
 });
 
 test('optional handlers preserve upstream permission on transport failure, but not invalid decisions or conflicting amendments', async t => {
@@ -255,7 +405,7 @@ test('a synchronous trusted local Hook cannot launch for a stale task checkout',
   const script = f.config.script = { path: join(f.root, 'fixture.cjs'), sha256: '1'.repeat(64), bytes: 1, args: [],
     interpreter: { kind: 'node', path: process.execPath, identity: '2'.repeat(64) } };
   const proposal = await f.service.chooseLocal(script.path, { scope: grantScope, args: [] });
-  await f.service.authorizeLocal({ ticket: proposal.ticket, projectRef: firstProject, protection: true, bindings: {} }, async () => {});
+  await f.service.authorizeLocal({ ticket: proposal.ticket, projectRef: firstProject, protection: true, bindings: {} }, approveGrant);
   f.config.reply = { decision: { kind: 'continue' } };
   let available = false, checked = 0;
   const owner = { ...f.owner(), verifyTaskWorkspace: async () => { ++checked; return available; } };
@@ -313,6 +463,13 @@ test('delayed task Hooks recheck the checkout before handlers and effects, but r
   f.service.observe(task, 'tool.finished', candidate);
   await until(async () => (await f.service.settings()).history.some(row => !row.actionId && row.status === 'cancelled'));
   assert.equal(f.inputs.length, 2, 'stale task jobs do not start another handler');
+
+  available = true;
+  f.config.run = undefined;
+  f.config.prepareRecipe = () => { available = false; };
+  f.service.observe(task, 'tool.finished', candidate);
+  await until(async () => (await f.service.settings()).history.filter(row => row.actionId === 'recipe' && row.status === 'cancelled').length === 2);
+  assert.deepEqual(calls, [parent], 'the checkout is checked again after recipe preparation');
 });
 
 test('async state and panel are grant-and-project scoped; reports are structured and stopped work is not replayed', async t => {
@@ -344,7 +501,7 @@ test('async state and panel are grant-and-project scoped; reports are structured
   assert.deepEqual(f.inputs[1].state, { count: 2 });
   controller.abort();
   finish(f.config.reply);
-  await f.service.disable(granted.grants[0].key, granted.grants[0].revision);
+  await f.service.disable(granted.grants[0].key, granted.grants[0].revision, () => {});
   assert.deepEqual(await f.service.panel(instance, firstProject), []);
 });
 

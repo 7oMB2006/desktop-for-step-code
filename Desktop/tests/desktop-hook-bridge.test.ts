@@ -37,12 +37,13 @@ function fixture() {
   const pending: { localOnly: boolean; preformatted: boolean; signal: AbortSignal; resolve(value: boolean): void }[] = [];
   const requests: { type: string; owner: HookRuntimeOwner; payload: HookRuntimePayload }[] = [];
   let controller = new AbortController(), epoch = 0, ownership = 'local', interactive = true, externalOwner = false, supported = true;
-  let decision: Partial<HookPolicyTicket> | undefined = {};
+  let decision: Partial<HookPolicyTicket> | undefined = {}, explicitRejection = false;
   let project: string | undefined = projectRef, registered = true, required = false;
   let beforeWait: Promise<void> | undefined, beforeRevalidate: (() => Promise<void>) | undefined;
   let readWorkspace: (() => Promise<string | undefined>) | undefined;
   const config = {
     set policy(value: Partial<HookPolicyTicket> | undefined) { decision = value; },
+    set explicitRejection(value: boolean) { explicitRejection = value; },
     set beforeWait(value: Promise<void> | undefined) { beforeWait = value; },
     set beforeRevalidate(value: (() => Promise<void>) | undefined) { beforeRevalidate = value; },
     set readWorkspace(value: (() => Promise<string | undefined>) | undefined) { readWorkspace = value; },
@@ -56,9 +57,11 @@ function fixture() {
   };
   const service = {
     get signal() { return controller.signal; }, get epoch() { return epoch; },
-    before: async (owner: HookRuntimeOwner, type: string, payload: HookRuntimePayload, support = true) => {
+    before: async (owner: HookRuntimeOwner, type: string, payload: HookRuntimePayload, support = true,
+      rejected?: () => void) => {
       requests.push({ type, owner, payload });
       await beforeWait;
+      if (explicitRejection) { rejected?.(); return undefined; }
       if (!supported && !support || !decision) return undefined;
       return { epoch, grants: [], projectRef: owner.projectRef, requireConfirmation: false, ...decision };
     },
@@ -103,6 +106,23 @@ test('the unnegotiated native bridge cannot admit an unknown required route', as
   await assert.rejects(f.bridge.ensureAdmission(f.worker, 'workflow'), /hooks:unsupported/u);
   f.receive({ type: 'desktop_hook_ready' });
   await f.bridge.ensureAdmission(f.worker, 'workflow');
+});
+
+test('only an affirmative prompt denial under the current owner is marked for queue recovery', async () => {
+  const f = fixture();
+  f.receive({ type: 'desktop_hook_ready' });
+  const prompt = () => f.request({ ...rootScope(), source: 'queue' }, { phase: 'before-prompt' });
+  f.config.policy = undefined;
+  assert.deepEqual(await prompt(), { kind: 'block' });
+  f.config.explicitRejection = true;
+  assert.deepEqual(await prompt(), { kind: 'block', rejected: true });
+  const wait = deferred<void>();
+  f.config.beforeWait = wait.promise;
+  const denied = prompt();
+  await until(() => f.requests.length === 3);
+  f.config.revoke();
+  wait.resolve();
+  assert.deepEqual(await denied, { kind: 'block' }, 'A stale decision cannot mark a cancelled admission');
 });
 
 test('negotiated bridge admission stays cheap for ordinary sessions but fails closed for an unavailable managed task', async () => {
@@ -210,6 +230,84 @@ test('only a valid worker, run, call and final path may spend an amended permit,
     { worker: replacement, rpc: displacedTransport }), { kind: 'block' });
   f.config.ownership = 'remote';
   assert.deepEqual(await commit(third!.ticket), { kind: 'block' });
+});
+
+test('Remote attach and detach preserve live run lineage without carrying old approvals or effects', async () => {
+  const f = fixture();
+  f.receive({ type: 'desktop_hook_ready' });
+  f.bridge.sessionOpened(f.worker, 'local');
+  const root = await f.start();
+  const child = { ...rootScope(), source: 'subagent', sessionId: 'private-child-session', lane: 'private-lane',
+    parentSessionId: root.sessionId, parentRunId: root.runId };
+  await f.start(child);
+  await until(() => f.observes.filter(row => row.event === 'run.started').length === 2);
+  const started = f.observes.filter(row => row.event === 'run.started').map(row => row.owner);
+  const candidate = { callId, toolName: 'write_file', path: 'before.txt' };
+  const propose = (scope: Scope) => f.request(scope, { phase: 'before-tool', ...candidate });
+  const commit = (scope: Scope, ticket: unknown) => f.request(scope, { phase: 'commit', ...candidate, ticket });
+  f.config.policy = { requireConfirmation: true };
+  const local = await propose(root);
+  assert.equal(local?.kind, 'require-confirmation');
+  const id = randomUUID();
+  f.receive({ type: 'extension_ui_request', id, method: 'confirm', title: 'Approve write', message: 'Target: before.txt',
+    desktopHook: { ...root, version: 1, ticket: local?.ticket, callId, path: candidate.path, candidateDigest: beforeDigest } });
+  await until(() => f.pending.length === 1);
+
+  const delayed = deferred<void>();
+  f.config.beforeWait = delayed.promise;
+  const calls = f.requests.length, oldRequest = propose(child);
+  await until(() => f.requests.length > calls);
+  f.config.ownership = 'remote';
+  f.bridge.remoteOwnershipChanged(f.worker);
+  assert.ok(started.every(owner => owner.signal.aborted && !owner.current()));
+  assert.equal(f.pending[0].signal.aborted, true);
+  f.config.beforeWait = undefined;
+  f.config.policy = {};
+  delayed.resolve();
+  f.pending[0].resolve(true);
+  await until(() => f.nativeApprovalAnswers.length === 1);
+  assert.deepEqual(f.nativeApprovalAnswers[0], { id, cancelled: true });
+  assert.deepEqual(await oldRequest, { kind: 'block' });
+  assert.deepEqual(await commit(root, local?.ticket), { kind: 'block' });
+  const remote = await propose(child);
+  assert.equal(remote?.kind, 'continue');
+  assert.deepEqual(await commit(child, remote?.ticket), { kind: 'continue' });
+  const oldRemote = await propose(root);
+  assert.ok(oldRemote?.ticket);
+
+  f.config.ownership = 'local';
+  f.bridge.remoteOwnershipChanged(f.worker);
+  assert.deepEqual(await commit(root, oldRemote?.ticket), { kind: 'block' });
+  const fresh = await propose(root);
+  assert.equal(fresh?.kind, 'continue');
+  assert.deepEqual(await commit(root, fresh?.ticket), { kind: 'continue' });
+  for (const scope of [child, root]) f.receive({ ...scope, type: 'desktop_hook_event', event: 'run.settled', payload: { status: 'completed' } });
+  await until(() => f.observes.filter(row => row.event === 'run.settled').length === 2);
+  const [childEnd, rootEnd] = f.observes.filter(row => row.event === 'run.settled').map(row => row.owner);
+  assert.equal(rootEnd.runRef, started[0].runRef);
+  assert.equal(childEnd.runRef, started[1].runRef);
+  assert.equal(childEnd.parentRunRef, rootEnd.runRef);
+  assert.ok([childEnd, rootEnd].every(owner => owner.current() && !owner.signal.aborted));
+  assert.deepEqual(f.observes.map(row => row.event), ['session.opened', 'run.started', 'run.started', 'run.settled', 'run.settled']);
+});
+
+test('Remote ownership cannot reuse a run across a transport or native session replacement', async t => {
+  for (const replacement of ['transport', 'session'] as const) await t.test(replacement, async () => {
+    const f = fixture();
+    f.receive({ type: 'desktop_hook_ready' });
+    const root = await f.start();
+    await until(() => f.observes.length === 1);
+    if (replacement === 'transport') {
+      f.worker.rpc = { ...f.transport };
+      f.receive({ type: 'desktop_hook_ready' }, f.worker, f.worker.rpc);
+    } else f.worker.state = { ...f.worker.state!, sessionId: 'replacement-session' };
+    f.config.ownership = 'remote';
+    f.bridge.remoteOwnershipChanged(f.worker);
+    assert.equal(f.observes[0].owner.signal.aborted, true);
+    const scope = { ...root, sessionId: f.worker.state!.sessionId! };
+    assert.deepEqual(await f.request(scope, { phase: 'before-tool', callId, toolName: 'write_file' },
+      { worker: f.worker, rpc: f.worker.rpc }), { kind: 'block' });
+  });
 });
 
 test('Hook-required approval is local-only, bound to final digest, and revoked while pending', async () => {
@@ -482,6 +580,62 @@ test('Stop invalidates active work but preserves the authoritative terminal obse
   assert.equal(f.observes.at(-1)?.owner.sessionRef, previous.owner.sessionRef);
 });
 
+test('an interrupted Goal publishes its new settlement scope as observation only across Stop ordering', async t => {
+  for (const order of ['while Stop is pending', 'after Stop replies', 'native stop first', 'native stop only']) await t.test(order, async () => {
+    const f = fixture();
+    f.receive({ type: 'desktop_hook_ready' });
+    const root = await f.start({ ...rootScope(), source: 'goal', unattended: true });
+    await until(() => f.observes.length === 1);
+    const nativeStopped = () => f.receive({ ...root, type: 'desktop_hook_event', event: 'run.settled', payload: { status: 'stopped' } });
+    const stop = () => { f.worker.stopping = true; f.bridge.interrupt(f.worker); };
+    if (order.startsWith('native stop')) {
+      nativeStopped();
+      await until(() => f.observes.length === 2);
+      assert.equal(f.observes[1].owner.observationOnly, true);
+      if (order === 'native stop first') stop();
+    } else {
+      stop();
+      nativeStopped();
+      if (order === 'after Stop replies') f.worker.stopping = false;
+    }
+    const activity = { ...root, runId: randomUUID(), parentRunId: root.runId, parentSessionId: root.sessionId };
+    const paused = { ...activity, type: 'desktop_hook_event', event: 'goal.settled', payload: { status: 'paused', goalId: 'private-goal' } };
+    f.receive({ ...paused, parentRunId: randomUUID() });
+    f.receive(paused);
+    f.receive(paused);
+    await until(() => f.observes.length >= 3);
+    assert.deepEqual(f.observes.map(row => row.event), ['run.started', 'run.settled', 'goal.settled']);
+    const settled = f.observes.at(-1)!;
+    assert.equal(settled.payload.status, 'paused');
+    assert.equal(settled.owner.parentRunRef, f.observes[0].owner.runRef);
+    assert.equal(settled.owner.observationOnly, true);
+    assert.equal(settled.owner.current(), true);
+    assert.equal(settled.owner.signal.aborted, false);
+    f.worker.stopping = false;
+    assert.deepEqual(await f.request(activity, { phase: 'before-prompt' }), { kind: 'block' });
+    assert.equal(f.requests.length, 1);
+  });
+});
+
+test('Stop does not turn an already completed run into an interrupted Goal parent', async () => {
+  const f = fixture();
+  f.receive({ type: 'desktop_hook_ready' });
+  const root = await f.start();
+  f.receive({ ...root, type: 'desktop_hook_event', event: 'run.settled', payload: { status: 'completed' } });
+  await until(() => f.observes.length === 2);
+  f.worker.stopping = true;
+  f.bridge.interrupt(f.worker);
+  f.receive({ ...root, type: 'desktop_hook_event', event: 'run.settled', payload: { status: 'stopped' } });
+  const activity = { ...root, source: 'goal', runId: randomUUID(), parentRunId: root.runId, parentSessionId: root.sessionId,
+    type: 'desktop_hook_event', event: 'goal.settled', payload: { status: 'paused' } };
+  f.receive(activity);
+  f.worker.stopping = false;
+  f.receive(activity);
+  await f.start();
+  await until(() => f.observes.length >= 3);
+  assert.deepEqual(f.observes.map(row => row.event), ['run.started', 'run.settled', 'run.started']);
+});
+
 test('authoritative child relations and mixed sources propagate without raw refs, arguments or text', async () => {
   const f = fixture();
   f.receive({ type: 'desktop_hook_ready' });
@@ -522,8 +676,10 @@ test('native Goal settlements retain root ancestry and their exact outcomes with
   const statuses = ['complete', 'blocked', 'paused', 'usage_limited', 'budget_limited', 'cleared'];
   const settled = (scope: Scope, status: string) => f.receive({ ...scope, type: 'desktop_hook_event', event: 'goal.settled',
     payload: { status, goalId: nativeGoalId, durationMs: 123 } });
+  settled(activity, 'completed');
   settled(activity, statuses[0]);
-  for (const status of [...statuses.slice(1), 'completed']) settled({ ...activity, runId: randomUUID() }, status);
+  for (const status of statuses.slice(1)) settled({ ...activity, runId: randomUUID() }, status);
+  settled({ ...activity, runId: randomUUID() }, 'completed');
   settled({ ...activity, runId: randomUUID(), parentRunId: randomUUID() }, 'complete');
   f.receive({ ...activity, type: 'desktop_hook_event', event: 'turn.finished', payload: { turn: 4 } });
   assert.deepEqual(await f.request(activity, { phase: 'before-prompt' }), { kind: 'block' });
@@ -534,9 +690,9 @@ test('native Goal settlements retain root ancestry and their exact outcomes with
   await f.start(child);
   settled({ ...activity, sessionId: child.sessionId, parentSessionId: child.sessionId, parentRunId: child.runId,
     runId: randomUUID() }, 'complete');
-  await until(() => f.observes.length >= statuses.length + 4);
+  await until(() => f.observes.length >= statuses.length + 3);
   const outcomes = f.observes.filter(row => row.event === 'goal.settled');
-  assert.deepEqual(outcomes.map(row => row.payload.status), [...statuses, undefined]);
+  assert.deepEqual(outcomes.map(row => row.payload.status), statuses);
   assert.ok(!f.observes.some(row => row.event === 'turn.finished'));
   for (const { owner, payload } of outcomes) {
     assert.equal(owner.origin, 'goal');

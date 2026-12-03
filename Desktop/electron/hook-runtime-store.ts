@@ -23,6 +23,7 @@ export interface RuntimeScopeRow {
 export type RuntimeBinding = { id: string; revision: string };
 export type RuntimeGrant = RuntimeScopeRow & { bindings: Record<string, RuntimeBinding> };
 export interface RuntimeConfig { grants: RuntimeGrant[]; protections: RuntimeScopeRow[]; resources: HookResource[] }
+interface WriteBoundary { beforeCommit?(): void; afterCommit?(): void }
 
 export function runtimeScopeKey(projectRef: string, scope: HookRuntimeScope, target: HookTarget) {
   // The protection keeps its original coverage even when its code or declaration becomes unavailable.
@@ -104,8 +105,8 @@ export class HookRuntimeStore {
       ? parseConfig(JSON.parse(bytes.toString('utf8'))) : { grants: [], protections: [], resources: [] });
   }
 
-  change(apply: (current: RuntimeConfig) => Promise<RuntimeConfig>) {
-    return this.write(apply, true);
+  change(apply: (current: RuntimeConfig) => Promise<RuntimeConfig>, boundary?: WriteBoundary) {
+    return this.write(apply, true, boundary);
   }
 
   forgetProject(projectRef: string) {
@@ -118,7 +119,8 @@ export class HookRuntimeStore {
     }), false);
   }
 
-  private write(apply: (current: RuntimeConfig) => RuntimeConfig | Promise<RuntimeConfig>, blocksRuntime: boolean) {
+  private write(apply: (current: RuntimeConfig) => RuntimeConfig | Promise<RuntimeConfig>, blocksRuntime: boolean,
+    { beforeCommit, afterCommit }: WriteBoundary = {}) {
     if (this.closed) hookFail('unavailable');
     if (blocksRuntime) ++this.pending;
     const operation = this.writes.then(async () => {
@@ -126,8 +128,9 @@ export class HookRuntimeStore {
       const file = { version: 1, ...next };
       parseConfig(file);
       if (Buffer.byteLength(JSON.stringify(file)) >= 1024 * 1024) hookFail('store-limit');
-      await writePrivateData(this.root, settingsPath, file);
+      await writePrivateData(this.root, settingsPath, file, { beforeCommit });
       this.loaded = Promise.resolve(next);
+      afterCommit?.();
     }).finally(() => { if (blocksRuntime) --this.pending; });
     this.writes = operation.catch(() => {});
     return operation;

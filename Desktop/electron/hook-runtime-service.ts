@@ -84,7 +84,10 @@ interface Options {
   runners: Pick<HookRunners, 'inspectLocalScript' | 'validateCommunity' | 'runCommunity' | 'runLocal' | 'runRecipe' | 'dispose'>;
   notify(owner: HookRuntimeOwner, eventId: string): HookDeliveryStatus;
 }
-type Confirm = (target: RuntimeScopeRow, protection: boolean, resources: HookResource[], weakening: boolean) => Promise<void>;
+interface GrantAuthority {
+  assertActive(): void;
+  confirm(target: RuntimeScopeRow, protection: boolean, resources: HookResource[], weakening: boolean): Promise<void>;
+}
 
 function matches(row: RuntimeScopeRow, job: EventJob, unknownCategory = false) {
   const { event, owner } = job;
@@ -252,39 +255,52 @@ export class HookRuntimeService {
   }
 
   private async grant(projectRef: unknown, protection: unknown, ids: unknown, scope: HookRuntimeScope, target: HookTarget,
-    name: string, validate: () => Promise<void>, confirm: Confirm) {
+    name: string, validate: () => Promise<void>, authority: GrantAuthority) {
     if (this.closed || !this.options.supported || !hookHash(projectRef) || typeof protection !== 'boolean'
       || protection && !hookInterventions.includes(scope.on as never)) hookFail('invalid-input');
     const key = runtimeScopeKey(projectRef, scope, target);
     const row = { projectRef, key, name, scope, target, revision: randomUUID() };
+    const epoch = this.epoch, project = this.projectSignal(projectRef);
+    const assertCurrent = () => {
+      authority.assertActive();
+      if (this.closed || this.epoch !== epoch) hookFail('stale');
+      if (project.aborted) hookFail('untrusted-project');
+    };
+    const protectionRevision = (config: RuntimeConfig) => config.protections.find(item => item.key === key)?.revision;
+    assertCurrent();
     if (!await this.projectRoot(projectRef)) hookFail('untrusted-project');
-    const snapshot = this.epoch;
     const config = await this.store.read();
     const bindings = this.bindingRows(ids, scope, projectRef, config);
+    const previousProtection = protectionRevision(config);
     await validate();
-    if (snapshot !== this.epoch) hookFail('stale');
-    await confirm(row, protection, bindings.map(item => item.resource), !protection && config.protections.some(item => item.key === key));
-    if (snapshot !== this.epoch || this.closed) hookFail('stale');
-    this.bump();
-    const grantEpoch = this.epoch;
+    assertCurrent();
+    await authority.confirm(row, protection, bindings.map(item => item.resource), !protection && previousProtection !== undefined);
+    assertCurrent();
     await this.store.change(async config => {
-      if (!await this.projectRoot(projectRef) || this.epoch !== grantEpoch) hookFail('untrusted-project');
+      assertCurrent();
+      if (!await this.projectRoot(projectRef)) hookFail('untrusted-project');
       await validate();
       const current = this.bindingRows(ids, scope, projectRef, config);
-      if (this.epoch !== grantEpoch || !isDeepStrictEqual(current, bindings)) hookFail('stale');
+      assertCurrent();
+      if (protectionRevision(config) !== previousProtection || !isDeepStrictEqual(current, bindings)) hookFail('stale');
       const grant = { ...row, bindings: Object.fromEntries(bindings.map(({ action, resource }) => [action.id,
         { id: resource.id, revision: resource.revision }])) };
       if (target.source === 'local' && config.grants.filter(item => item.target.source === 'local' && item.key !== key).length >= 12)
         hookFail('store-limit');
       return { ...config, grants: [...config.grants.filter(item => item.key !== key), grant],
         protections: [...config.protections.filter(item => item.key !== key), ...(protection ? [row] : [])] };
+    }, {
+      beforeCommit: assertCurrent,
+      afterCommit: () => {
+        this.bump();
+        this.state.delete(key);
+        this.panelRows.delete(key);
+      },
     });
-    this.state.delete(key);
-    this.panelRows.delete(key);
     return this.settings();
   }
 
-  async authorizePlugin(input: unknown, instance: string, confirm: Confirm) {
+  async authorizePlugin(input: unknown, instance: string, authority: GrantAuthority) {
     if (!hookObject(input) || !hookId(input.handlerId) || !hookHash(input.revision)) hookFail('invalid-input');
     const plugin = await this.installed(instance);
     const handler = plugin.file.runtime?.handlers.find(item => item.id === input.handlerId);
@@ -295,7 +311,7 @@ export class HookRuntimeService {
     return this.grant(input.projectRef, input.protection, input.bindings, scope, target, displayName, async () => {
       const current = await this.pluginHandler({ scope, target });
       await this.options.runners.validateCommunity(current, this.lifecycle.signal);
-    }, confirm);
+    }, authority);
   }
 
   async chooseLocal(path: string, input: unknown): Promise<HookLocalProposal> {
@@ -309,7 +325,7 @@ export class HookRuntimeService {
     return { ticket, scope, script: this.scriptView(script) };
   }
 
-  async authorizeLocal(input: unknown, confirm: Confirm) {
+  async authorizeLocal(input: unknown, authority: GrantAuthority) {
     if (!hookObject(input) || !hookUuid(input.ticket)) hookFail('invalid-input');
     const proposal = this.proposals.get(input.ticket);
     if (!proposal || proposal.expires < Date.now()) hookFail('stale');
@@ -317,21 +333,26 @@ export class HookRuntimeService {
     const chosen = await this.grant(input.projectRef, input.protection, input.bindings, scope, { source: 'local', script },
       basename(script.path), async () => {
         if (!isDeepStrictEqual(await this.options.runners.inspectLocalScript(script.path, script.args, this.lifecycle.signal), script)) hookFail('stale');
-      }, confirm);
+      }, authority);
     this.proposals.delete(input.ticket);
     return chosen;
   }
 
-  async disable(key: unknown, revision: unknown) {
+  async disable(key: unknown, revision: unknown, assertActive: () => void) {
     if (!hookHash(key) || !hookUuid(revision)) hookFail('invalid-input');
-    this.bump();
-    this.state.delete(key);
-    this.panelRows.delete(key);
     await this.store.change(async config => {
       const row = config.grants.find(item => item.key === key) ?? config.protections.find(item => item.key === key);
       if (!row || row.revision !== revision) hookFail('stale');
+      assertActive();
       return { ...config, grants: config.grants.filter(item => item.key !== key),
         protections: config.protections.filter(item => item.key !== key) };
+    }, {
+      beforeCommit: assertActive,
+      afterCommit: () => {
+        this.bump();
+        this.state.delete(key);
+        this.panelRows.delete(key);
+      },
     });
     return this.settings();
   }
@@ -439,7 +460,7 @@ export class HookRuntimeService {
   }
 
   async before(owner: HookRuntimeOwner, type: 'prompt.beforeSubmit' | 'tool.beforeExecute', payload: HookRuntimePayload,
-    supported = this.options.supported): Promise<HookPolicyTicket | undefined> {
+    supported = this.options.supported, rejected?: () => void): Promise<HookPolicyTicket | undefined> {
     const job = this.job(owner, type, payload);
     const config = await this.store.read().catch(() => undefined);
     if (!config || !this.current(job)) { this.record(job, 'unavailable'); return; }
@@ -479,9 +500,9 @@ export class HookRuntimeService {
       }
       if (!decision || !this.current(job)) { this.record(job, 'cancelled', grant); return; }
       ticket.grants.push(grant);
-      if (decision.kind === 'block') { this.record(job, 'blocked', grant); return; }
+      if (decision.kind === 'block') { this.record(job, 'blocked', grant); rejected?.(); return; }
       if (decision.kind === 'require-confirmation') {
-        if (owner.unattended) { this.record(job, 'blocked', grant); return; }
+        if (owner.unattended) { this.record(job, 'blocked', grant); rejected?.(); return; }
         ticket.requireConfirmation = true;
         this.record(job, 'confirmation', grant);
       } else if (decision.kind === 'amend') {
@@ -627,9 +648,14 @@ export class HookRuntimeService {
         await hookPost(resource, params, AbortSignal.any([job.signal, AbortSignal.timeout(3_000)]), () => this.current(job));
         status = 'requested';
       } else if (resource?.kind === 'command.runRecipe') {
-        if (!await hookExecutableCurrent(resource, job.signal) || !await this.projectRoot(grant.projectRef)
-          || !await this.checkTaskWorkspace(job)) return;
-        await this.options.runners.runRecipe(resource.executable, resource.args, root, job.signal);
+        try {
+          await this.options.runners.runRecipe(resource, root, job.signal, async () => this.current(job)
+            && await this.projectRoot(grant.projectRef) === root && await this.checkTaskWorkspace(job));
+        } catch (error) {
+          if (!(error instanceof HookRunnerError) || error.code !== 'aborted') throw error;
+          status = 'cancelled';
+          return;
+        }
         status = 'ran';
       }
     } catch (error) { status = this.failure(error, job); }

@@ -1,11 +1,11 @@
-import { lstat, mkdir, mkdtemp, readFile, realpath, rmdir } from 'node:fs/promises';
-import { dirname, isAbsolute, join } from 'node:path';
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { hookArgv, HookExecutableIdentity, hookPathEqual, parseTrustedHookScript, readTrustedHookSource, type TrustedHookScript } from './hook-local-runner';
 import {
   HookRunnerError, hookInputBytes, hookManagedDeadlineMs, hookMemoryPages, hookModuleBytes, hookTableEntries,
 } from './hook-runner-abi';
 import { launchHookChild, windowsRecipeFits } from './hook-runner-process';
-import { hookArgs, hookHash } from './hook-runtime-actions';
+import { copyHookExecutable, hookArgs, hookHash, type HookRecipeExecutable } from './hook-runtime-actions';
 
 export { HookRunnerError, type HookRunnerFailure, managedHookAbi } from './hook-runner-abi';
 export { parseTrustedHookScript, type TrustedHookScript } from './hook-local-runner';
@@ -19,6 +19,7 @@ interface Options {
 const limits: Record<Lane, number> = { sync: 2, async: 2, recipe: 2 };
 const localDeadlineMs = 4_000;
 const recipeDeadlineMs = 60_000;
+const recipeDirectory = 'recipe-';
 const managedOptions = [
   '--permission', '--allow-worker', '--no-addons', '--no-global-search-paths', '--max-old-space-size=32',
   '--max-semi-space-size=4', '--wasm-num-compilation-tasks=1', '--no-wasm-tier-up', '--max-wasm-functions=4096',
@@ -172,17 +173,47 @@ export class HookRunners {
     catch { throw new HookRunnerError('invalid-input'); }
     if (!isAbsolute(executable) || !isAbsolute(cwd) || /[\0\ud800-\udfff]/u.test(executable)
       || /[\0\ud800-\udfff]/u.test(cwd) || argv.some(arg => /[\ud800-\udfff]/u.test(arg))
-      || process.platform === 'win32' && !windowsRecipeFits(executable, argv, cwd))
+      || process.platform === 'win32' && !windowsRecipeFits(join(this.scratch, `${recipeDirectory}XXXXXX`, basename(executable)), argv, cwd))
       throw new HookRunnerError('invalid-input');
     return argv;
   }
 
-  async runRecipe(executable: string, args: string[], cwd: string, signal?: AbortSignal): Promise<void> {
-    const argv = this.validateRecipe(executable, args, cwd);
+  async runRecipe(approved: HookRecipeExecutable & { args: readonly string[] }, cwd: string, signal?: AbortSignal,
+    canLaunch?: () => boolean | Promise<boolean>): Promise<void> {
+    const { executable, sha256 } = approved;
+    const argv = this.validateRecipe(executable, approved.args, cwd);
+    if (!hookHash(sha256)) throw new HookRunnerError('invalid-input');
     await this.invoke('recipe', recipeDeadlineMs, signal, async current => {
       const temp = await this.scratchDirectory();
       const windowsHookJobPath = await this.trustedWindowsHookJob(current);
-      await launchHookChild({ mode: 'recipe', executable, args: argv, cwd, temp, windowsHookJobPath, signal: current });
+      current.throwIfAborted();
+      const directory = await mkdtemp(join(temp, recipeDirectory));
+      const identity = await lstat(directory, { bigint: true });
+      const ownsDirectory = async () => {
+        const actual = await lstat(directory, { bigint: true });
+        return actual.isDirectory() && actual.dev === identity.dev && actual.ino === identity.ino
+          && (process.platform === 'win32' || (actual.mode & 0o077n) === 0n)
+          && hookPathEqual(await realpath(directory), directory);
+      };
+      const snapshot = join(directory, basename(executable));
+      let created = false;
+      try {
+        if (!await ownsDirectory()) throw new HookRunnerError('unavailable');
+        current.throwIfAborted();
+        const file = await open(snapshot, 'wx', 0o700);
+        created = true;
+        try { await copyHookExecutable({ executable, sha256 }, file, current); }
+        finally { await file.close(); }
+        if (!await ownsDirectory()) throw new HookRunnerError('unavailable');
+        if (canLaunch && !await canLaunch()) throw new HookRunnerError('aborted');
+        await launchHookChild({ mode: 'recipe', executable: snapshot, args: argv, cwd, temp, windowsHookJobPath, signal: current });
+      } finally {
+        // The running recipe can create other files. Never recursively remove its directory.
+        if (await ownsDirectory().catch(() => false)) {
+          if (created) await unlink(snapshot).catch(() => {});
+          await rmdir(directory).catch(() => {});
+        }
+      }
     });
   }
 

@@ -851,6 +851,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   desktopHookEpoch: () => hooks.epoch,
   desktopHookEvent: runtimeHookEvent,
   desktopHookPacket: (worker, transport, event) => desktopHookBridge.receive(worker, transport, event),
+  desktopHookQueueRejected: (worker, receipt) => { pendingMessages.rejected(worker, receipt); },
   desktopHookOpened: openRuntimeHooks,
   desktopHookBeforeSubmit: (worker, origin) => desktopHookBridge.ensureAdmission(worker, origin),
   desktopHookExternalApproval: worker => externalTasks.retains(worker),
@@ -1071,9 +1072,9 @@ async function hookProjectLabel(ref: string) {
   return project.label;
 }
 
-function hookGrantConfirmation(current: () => boolean) {
+function hookGrantAuthority(current: () => boolean) {
   const ui = hookAdminDialog(current);
-  return async (row: RuntimeScopeRow, protection: boolean, resources: HookResource[], weakening: boolean) => {
+  const confirm = async (row: RuntimeScopeRow, protection: boolean, resources: HookResource[], weakening: boolean) => {
     const { zh } = ui, { scope, target } = row;
     const project = await hookProjectLabel(row.projectRef);
     const lines = [
@@ -1097,6 +1098,7 @@ function hookGrantConfirmation(current: () => boolean) {
     } else lines.push(`Package SHA-256: ${target.fingerprint}`);
     await ui.confirm(zh ? '允许此处理器在该项目运行？' : 'Authorize this handler for this project?', lines.filter(Boolean).join('\n'));
   };
+  return { confirm, assertActive: ui.active };
 }
 const bvrBridge = new BvrBridge(dataRoot, runtimes, () => appliedAuthData,
   () => settingsMutation || providerSettingsPending || providerApplyFailed || quitting || quitPending,
@@ -1192,7 +1194,8 @@ const pendingMessages = new PendingMessages(worker => {
   (worker, id, event) => {
     remote.queueEvent(worker, id, event);
     externalTasks.queueEvent(worker, id, event);
-  }, (worker, payload, valid, dispatched, source) => runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched, false, source));
+  }, (worker, payload, valid, dispatched, source, attempt) =>
+    runtimes.submitPrompt(worker, payload, false, 600000, valid, dispatched, false, source, attempt));
 const remote: RemoteManager = new RemoteManager({
   language: () => preferences.language,
   sessions: remoteSessions,
@@ -1239,7 +1242,7 @@ const remote: RemoteManager = new RemoteManager({
   sendImage: (channel, bindingId, sessionId, worker, path, valid, signal) =>
     sendRemoteImage(channel, bindingId, sessionId, worker.cwd, path, valid, signal),
   stop: async worker => { await handle('command', ['abort', {}, worker.id]); },
-  ownershipChanged: worker => desktopHookBridge.cancel(worker),
+  ownershipChanged: worker => desktopHookBridge.remoteOwnershipChanged(worker),
   respond: (worker, answer) => {
     if (externalTasks.retains(worker)) throw new Error('Review external task approvals locally');
     if (quitting || quitPending || updateInstalling || settingsMutation) throw new Error('Desktop is unavailable');
@@ -4251,27 +4254,29 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'hookRuntimeAuthorize': {
       const input = args[0];
       if (!hookObject(input)) hookFail('invalid-input');
-      return hookRuntime.authorizePlugin(input, await hookPluginRef(input.ref), hookGrantConfirmation(hookAdminCurrent));
+      return hookRuntime.authorizePlugin(input, await hookPluginRef(input.ref), hookGrantAuthority(hookAdminCurrent));
     }
     case 'hookRuntimeDisable': {
       const [key, revision] = args, ui = hookAdminDialog(hookAdminCurrent);
       ui.active();
-      const row = (await hookRuntime.settings()).grants.find(item => item.key === key && item.revision === revision);
+      const settings = await hookRuntime.settings();
+      const row = settings.grants.find(item => item.key === key && item.revision === revision);
       if (!row) hookFail('stale');
       if (row.protection) {
-        const project = await hookProjectLabel(row.projectRef);
+        const project = settings.projects.find(item => item.ref === row.projectRef);
+        const label = project ? JSON.stringify(project.label) : ui.zh ? '项目已不可用' : 'Project unavailable';
         await ui.confirm(ui.zh ? '关闭此项目的强制保护？' : 'Disable required protection for this project?',
-          `${JSON.stringify(project)}\n${JSON.stringify(row.name)} / ${row.scope.id}\n${row.scope.on}`);
+          `${label}\n${ui.zh ? '项目引用' : 'Project reference'}: ${row.projectRef}\n${JSON.stringify(row.name)} / ${row.scope.id}\n${row.scope.on}`);
       }
       ui.active();
-      return hookRuntime.disable(key, revision);
+      return hookRuntime.disable(key, revision, ui.active);
     }
     case 'hookLocalChoose': {
       if (!hookExecutionAvailable) hookFail('unavailable');
       const path = await hookAdminDialog(hookAdminCurrent).pick('script');
       return path ? hookRuntime.chooseLocal(path, args[0]) : null;
     }
-    case 'hookLocalAuthorize': return hookRuntime.authorizeLocal(args[0], hookGrantConfirmation(hookAdminCurrent));
+    case 'hookLocalAuthorize': return hookRuntime.authorizeLocal(args[0], hookGrantAuthority(hookAdminCurrent));
     case 'hookRuntimeAddResource': {
       if (!hookExecutionAvailable) hookFail('unavailable');
       const draft = parseHookResourceDraft(args[0]), ui = hookAdminDialog(hookAdminCurrent), epoch = hookRuntime.epoch;

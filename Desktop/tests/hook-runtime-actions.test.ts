@@ -1,16 +1,23 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import type { LookupAddress } from 'node:dns';
 import { getEventListeners, once } from 'node:events';
+import { open, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import test, { type TestContext } from 'node:test';
-import { hookPost, type HookResource } from '../electron/hook-runtime-actions';
+import { copyHookExecutable, hookPost, inspectHookExecutable, type HookResource } from '../electron/hook-runtime-actions';
+import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 
 const profile = (url: string): Extract<HookResource, { kind: 'http.postProfile' }> => ({
   kind: 'http.postProfile', id: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa', revision: 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb',
   projectRef: 'a'.repeat(64), name: 'Test endpoint', url, fields: [],
 });
 const domain = profile('https://hooks.example.test/approved');
+const exec = promisify(execFile);
 const localAddress = [{ address: '127.0.0.1', family: 4 }];
 function delayedLookup() {
   let resolve!: (addresses: LookupAddress[]) => void, reject!: (error: Error) => void;
@@ -28,6 +35,28 @@ async function loopback(t: TestContext) {
   assert.ok(address && typeof address !== 'string');
   return { profile: profile(`http://127.0.0.1:${address.port}/approved`), requests: () => requests };
 }
+
+test('recipe enrollment and staging refuse native quarantine without removing it', {
+  skip: !['win32', 'darwin'].includes(process.platform),
+}, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-hook-recipe-tag-')));
+  t.after(() => removeTestProfile(root));
+  const source = join(root, 'source.exe');
+  await writeFile(source, 'Tag inspection fixture, not an executable.', { mode: 0o700 });
+  const approved = await inspectHookExecutable(source);
+  const stream = `${source}:Zone.Identifier`, attribute = 'com.apple.quarantine';
+  const tag = process.platform === 'win32' ? '[ZoneTransfer]\r\nZoneId=3\r\n' : '0081;00000000;Desktop Hook Test;';
+  if (process.platform === 'win32') await writeFile(stream, tag);
+  else await exec('/usr/bin/xattr', ['-w', attribute, tag, source]);
+  await assert.rejects(inspectHookExecutable(source), /hooks:quarantined-executable/u);
+  const file = await open(join(root, 'snapshot.exe'), 'wx', 0o700);
+  try {
+    await assert.rejects(copyHookExecutable(approved, file, AbortSignal.timeout(3000)), /hooks:quarantined-executable/u);
+    assert.equal((await file.stat()).size, 0);
+  } finally { await file.close(); }
+  assert.equal(process.platform === 'win32' ? await readFile(stream, 'utf8')
+    : (await exec('/usr/bin/xattr', ['-p', attribute, source])).stdout.trimEnd(), tag);
+});
 
 test('a pre-aborted Hook HTTP action does not start DNS resolution', async () => {
   const reason = new Error('already cancelled');

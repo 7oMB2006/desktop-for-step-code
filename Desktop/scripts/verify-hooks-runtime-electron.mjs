@@ -73,6 +73,9 @@ const observer = { id: 'dfsc-fixture-observer', name: 'Fixture Observer', handle
 const stopObserver = { ...observer, handler: 'observe-stopped-effects' };
 const approvalObserver = { ...observer, handler: 'observe-cancelled-approval' };
 const goalObserver = { ...observer, handler: 'observe-goal-settlement' };
+const offlineProtection = { ...observer, handler: 'offline-protection-fixture' };
+const queueProtection = { ...observer, handler: 'guard-steered-prompt' };
+const idleQueueGuard = { ...observer, handler: 'guard-idle-queued-prompt' };
 const automation = { id: 'dfsc-fixture-automation', name: 'Fixture Automation', handler: 'after-fixture-write' };
 const guard = { id: 'dfsc-fixture-guard', name: 'Fixture Guard', handler: 'guard-fixture-write' };
 const packages = [observer, automation, guard];
@@ -136,13 +139,27 @@ await publish(observer, '1.0.0', { on: 'run.settled', actions: [panelAction] },
   bytes: hookFixtureWasm({}, { cases: [{ tokens: ['"type":"approval.resolved"', '"status":"cancelled"'],
     response: panelOutput('observed-cancelled-approval') }] }),
 }, {
-  id: goalObserver.handler, scope: { on: 'goal.settled', origins: ['goal'], actions: [panelAction] },
+  id: goalObserver.handler, scope: { on: 'goal.settled', origins: ['goal'], actions: [panelAction, ...effectActions] },
   bytes: hookFixtureWasm(panelOutput('invalid-goal-projection'), { cases: [
     ...[...canaries, '"goalId"', '"runId"', '"parentRunId"', '"objective"']
       .map(token => ({ tokens: [token], response: panelOutput('private-goal-projection') })),
     { tokens: ['"type":"goal.settled"', '"origin":"goal"', '"status":"complete"', '"parentRunRef":"', '"runRef":"', '"ref":"'],
       response: panelOutput('observed-goal-completion') },
+    { tokens: ['"type":"goal.settled"', '"origin":"goal"', '"status":"paused"', '"parentRunRef":"', '"runRef":"', '"ref":"'],
+      response: { actions: [...panelOutput('observed-goal-pause').actions, { id: 'recipe', params: {} },
+        { id: 'report', params: { result: 'unexpected-goal-effect' } }, { id: 'post', params: { result: 'unexpected-goal-effect' } }] } },
   ] }),
+}, {
+  id: offlineProtection.handler, scope: { on: 'prompt.beforeSubmit' },
+  bytes: hookFixtureWasm(respond('continue')),
+}, {
+  id: queueProtection.handler, scope: { on: 'prompt.beforeSubmit', origins: ['queue'] },
+  // A new run starts with prompt admission; steering is evaluated within the existing run.
+  bytes: hookFixtureWasm(respond('block'), { cases: [{ tokens: ['"origin":"queue"', '"seq":1,'],
+    response: respond('continue') }] }),
+}, {
+  id: idleQueueGuard.handler, scope: { on: 'prompt.beforeSubmit', origins: ['queue'] },
+  bytes: hookFixtureWasm(respond('block')),
 }]);
 await publish(automation, '1.0.0', { on: 'tool.finished', match: { category: 'write' }, fields: ['tool.projectPath'],
   actions: effectActions },
@@ -169,9 +186,12 @@ const scenarios = new Map([
   ['workspace-registered', {}], ['workspace-observed', {}], ['workspace-removed', {}],
   ['workspace-before-offline', {}], ['workspace-restored-inert', {}], ['workspace-restored-granted', {}],
   ['workspace-peer-seed', {}], ['workspace-peer-write', { file: 'workspace-peer-live.txt' }],
-  ['goal-ungranted', { goal: true }], ['goal-granted', { goal: true }],
+  ['goal-ungranted', { goal: true }], ['goal-granted', { goal: true }], ['goal-stopped', { goal: true, hold: true }],
+  ['queue-host', { waitForRelease: true }], ['queue-first', {}], ['queue-second', {}],
+  ['queue-idle-host', { waitForRelease: true }], ['queue-resume-host', { waitForRelease: true }], ['queue-after-resume', {}],
 ]);
 const requests = [], posts = [], errors = [], pageErrors = [], checks = [], approvals = [];
+let releaseQueueHost;
 const textOf = message => typeof message.content === 'string' ? message.content
   : (message.content ?? []).filter(part => part.type === 'text').map(part => part.text).join('\n');
 // Native Goal continuations wrap the objective inside a system-generated user message.
@@ -201,6 +221,9 @@ const transport = createServer(async (request, response) => {
     }
     assert.equal(request.url, '/v1/chat/completions');
     assert.equal(body.model, modelId);
+    assert.ok(!body.messages.some(message => ['queue-blocked', 'queue-idle-blocked']
+      .some(name => textOf(message).includes(prompt(name)))),
+      'The rejected draft must never reach the model, including in later request history');
     const index = body.messages.findLastIndex(message => message.role === 'user' && pattern.test(textOf(message).trim()));
     const [, child, direct, goal] = index >= 0 ? pattern.exec(textOf(body.messages[index]).trim()) : [];
     const name = direct ?? goal;
@@ -223,6 +246,11 @@ const transport = createServer(async (request, response) => {
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (scenario.hold || scenario.waitForRelease) {
+      response.flushHeaders();
+      if (scenario.hold) return;
+      await new Promise(resolve => { releaseQueueHost = resolve; });
+    }
     if (result || !scenario.file && !scenario.goal) {
       send({ role: 'assistant', content: `${answer(name)} ${answerCanary}` });
       send({}, 'stop');
@@ -703,9 +731,10 @@ try {
   assert.deepEqual(await panel(residentObserver, lateRef), []);
   checks.push(stage);
 
-  mark('F: removing an offline workspace after relaunch does not restore its previous grant when re-registered');
+  mark('F: an offline workspace supports explicit protection revocation without restoring its older grants');
   await navigate(unrelated);
   const offlineGrant = await grant(residentObserver, observer, { owner: otherRef });
+  const offlineRequired = await grant(residentObserver, offlineProtection, { owner: otherRef, protection: true });
   await turn(unrelated, 'workspace-before-offline');
   await until(() => panel(residentObserver, otherRef), rows => rows.length === 1, 'the grant before the workspace goes offline');
   await navigate(primary);
@@ -719,7 +748,29 @@ try {
   await navigate(primary);
   const offline = await globalSettings();
   assert.ok(offline.grants.some(row => row.key === offlineGrant.key && !row.available));
+  assert.ok(offline.grants.some(row => row.key === offlineRequired.key && row.protection && !row.available));
   assert.ok(!offline.projects.some(row => row.ref === otherRef));
+  await openHooksSettings();
+  const offlineRow = page.locator(`[data-hook-runtime-grant="${offlineProtection.handler}"]`);
+  await offlineRow.getByText(/Project unavailable/u).waitFor();
+  const disableOffline = offlineRow.getByTestId('hooks-runtime-disable');
+  const lastNativeChoice = async () => (await nativeState()).shown.at(-1);
+  await nativeResponses({ confirm: [false] });
+  await disableOffline.click();
+  await until(lastNativeChoice, row => row?.approved === false, 'native cancellation for the offline protection');
+  assert.ok((await globalSettings()).grants.some(row => row.key === offlineRequired.key && row.protection));
+  await nativeResponses({ confirm: [true] });
+  await disableOffline.click();
+  await offlineRow.waitFor({ state: 'detached' });
+  const choice = await lastNativeChoice();
+  assert.equal(choice.message, 'Disable required protection for this project?');
+  assert.equal(choice.approved, true);
+  assert.ok(choice.detail.includes(`Project reference: ${otherRef}`));
+  const updated = await globalSettings();
+  assert.ok(!updated.grants.some(row => row.key === offlineRequired.key));
+  assert.ok(updated.grants.some(row => row.key === offlineGrant.key));
+  await assert.rejects(ipc('hookRuntimeDisable', offlineRequired.key, offlineRequired.revision), /hooks:stale/u);
+  await closeSettings();
   await ipc('removeWorkspace', otherProject);
   assert.ok(!(await ipc('snapshot')).preferences.workspaces.includes(otherProject));
   const previousHistory = await projectHistory(otherRef);
@@ -801,7 +852,7 @@ try {
   const ungrantedGoal = await finishGoal('goal-ungranted');
   assert.deepEqual(await goalRows(), []);
   assert.ok(!(await pluginSettings(restoredObserver)).history.some(row => row.handlerId === goalObserver.handler));
-  await grant(restoredObserver, goalObserver);
+  await grant(restoredObserver, goalObserver, { bindings: autoGrant.bindings });
   assert.deepEqual(await goalRows(), [], 'Adding the grant must not replay the earlier Goal');
   const grantedGoal = await finishGoal('goal-granted');
   assert.notEqual(grantedGoal, ungrantedGoal, 'The granted Goal must be a separate native run');
@@ -809,6 +860,96 @@ try {
   assert.deepEqual(observedGoal.map(row => row.fields), [{ result: 'observed-goal-completion' }]);
   assertPublic(observedGoal);
   await checkHistory(goalObserver.handler, 'published', 'goal.settled');
+  checks.push(stage);
+
+  mark('I: Stop delivers the paused Goal once without allowing terminal side effects');
+  await submit(`/goal ${prompt('goal-stopped')}`);
+  await until(() => requests, rows => rows.some(row => row.name === 'goal-stopped' && row.stage === 'initial'),
+    'the real in-flight Goal continuation');
+  await button('Stop response').click();
+  await until(() => ipc('snapshot'), value => !value.state?.isStreaming && value.launch?.goal?.status === 'paused'
+    && value.launch.goal.objective === prompt('goal-stopped'), 'the native paused Goal');
+  const paused = await until(goalRows, rows => rows.some(row => row.fields.result === 'observed-goal-pause'), 'the paused Goal publication');
+  assert.deepEqual(paused.map(row => row.fields.result).sort(), ['observed-goal-completion', 'observed-goal-pause']);
+  assertPublic(paused);
+  await until(async () => (await globalSettings()).history, rows => effectActions.every(action =>
+    rows.some(row => row.handlerId === goalObserver.handler && row.actionId === action.id && row.status === 'suppressed'
+      && row.type === 'goal.settled')), 'all paused-Goal effects are suppressed');
+  assert.deepEqual(requests.filter(row => row.name === 'goal-stopped').map(row => row.stage), ['initial']);
+  checks.push(stage);
+
+  mark('J: a denied steering attempt restores its editable draft without delaying the remaining queue');
+  const rejectedText = prompt('queue-blocked');
+  const followers = ['queue-first', 'queue-second'];
+  await grant(restoredObserver, queueProtection, { protection: true });
+  await submit(prompt('queue-host'));
+  await until(() => requests, rows => rows.some(row => row.name === 'queue-host'), 'the running queue fixture');
+  const pending = async () => (await ipc('snapshot')).pendingMessages ?? [];
+  for (const [index, text] of [rejectedText, ...followers.map(name => prompt(name))].entries()) {
+    await submit(text);
+    await until(pending, rows => rows[index]?.message === text && !rows[index].sending, `queued draft ${index + 1}`);
+  }
+  const [rejectedDraft] = await pending();
+  const queue = page.getByRole('dialog', { name: 'Pending messages', exact: true });
+  const queueTrigger = page.locator('.queue-trigger');
+  const rejectedRow = queue.locator('.queue-row').filter({ hasText: rejectedText });
+  await queueTrigger.click();
+  await rejectedRow.getByRole('button', { name: 'Steer queued message', exact: true }).click();
+  await until(pending, rows => rows.some(row => row.id === rejectedDraft.id && row.sending && row.steered),
+    'a dispatched steering attempt awaiting native dequeue');
+  releaseQueueHost();
+  await checkHistory(queueProtection.handler, 'blocked', 'prompt.beforeSubmit');
+  const recovered = await until(pending, rows => rows[0]?.id === rejectedDraft.id && !rows[0].sending
+    && rows[0].version === rejectedDraft.version + 1, 'the original rejected draft restored in place');
+  assert.equal(recovered[0].message, rejectedText);
+  assert.equal(recovered[0].attachmentCount, rejectedDraft.attachmentCount);
+  assert.ok(!recovered[0].steered);
+  const queueDone = await until(() => ipc('snapshot'), value => value.state?.sessionId === primary.id
+    && !value.state.isStreaming && value.pendingMessages?.length === 1
+    && value.messages.some(message => message.role === 'assistant' && textOf(message).includes(answer(followers[1]))),
+  'the later queued drafts finishing in order');
+  assert.equal(queueDone.pendingMessages[0].id, rejectedDraft.id);
+  assert.deepEqual(requests.filter(row => row.name.startsWith('queue-')).map(row => row.name), ['queue-host', ...followers]);
+  assert.ok(!queueDone.messages.some(message => textOf(message).includes(rejectedText)));
+  if (!await queue.isVisible()) await queueTrigger.click();
+  await rejectedRow.getByRole('button', { name: 'Edit queued message', exact: true }).click();
+  const editor = queue.getByRole('textbox', { name: 'Edit queued message', exact: true });
+  assert.equal(await editor.inputValue(), rejectedText);
+  await editor.fill(`${rejectedText} edited`);
+  await queue.getByRole('button', { name: 'Save queued edit', exact: true }).click();
+  await until(pending, rows => rows.length === 1 && rows[0].id === rejectedDraft.id && !rows[0].sending
+    && rows[0].version === rejectedDraft.version + 2 && rows[0].message === `${rejectedText} edited`,
+  'the original rejected draft editable in the real Desktop queue');
+  checks.push(stage);
+
+  mark('K: disabling a Hook and making an unrelated send does not retry a denied automatic dispatch');
+  const idleBlocked = prompt('queue-idle-blocked');
+  const idleGrant = await grant(restoredObserver, idleQueueGuard);
+  const waitForQueueHost = async name => {
+    await submit(prompt(name));
+    await until(() => requests, rows => rows.some(row => row.name === name), `the ${name} model request`);
+  };
+  const findDraft = async text => until(async () => (await pending()).find(row => row.message === text && !row.sending),
+    Boolean, 'the newly queued draft');
+  await waitForQueueHost('queue-idle-host');
+  await submit(idleBlocked);
+  const idleDraft = await findDraft(idleBlocked);
+  releaseQueueHost();
+  await checkHistory(idleQueueGuard.handler, 'blocked', 'prompt.beforeSubmit');
+  const parkedIdle = await until(async () => (await pending()).find(row => row.id === idleDraft.id),
+    row => row?.version === idleDraft.version + 1 && !row.sending && row.message === idleBlocked,
+    'the automatically dispatched draft parked after its initial denial');
+  await disable(idleGrant);
+  await waitForQueueHost('queue-resume-host');
+  await submit(prompt('queue-after-resume'));
+  await findDraft(prompt('queue-after-resume'));
+  releaseQueueHost();
+  const resumedQueue = await until(() => ipc('snapshot'), value => value.state?.sessionId === primary.id
+    && !value.state.isStreaming && value.pendingMessages?.length === 2
+    && value.messages.some(message => message.role === 'assistant' && textOf(message).includes(answer('queue-after-resume'))),
+  'the unrelated submission and its authorized queued draft completing');
+  assert.deepEqual(resumedQueue.pendingMessages.find(row => row.id === idleDraft.id), parkedIdle);
+  assert.ok(!resumedQueue.messages.some(message => textOf(message).includes(idleBlocked)));
   checks.push(stage);
 
   const afterRestart = await nativeState();
@@ -819,8 +960,8 @@ try {
   }
   const dialogs = [...beforeRestart.shown, ...afterRestart.shown];
   assert.equal(dialogs.filter(row => row.kind === 'picker').length, 4);
-  assert.equal(dialogs.filter(row => row.kind === 'confirm' && !row.approved).length, 1);
-  assert.equal(dialogs.filter(row => row.message === 'Disable required protection for this project?').length, 3);
+  assert.equal(dialogs.filter(row => row.kind === 'confirm' && !row.approved).length, 2);
+  assert.equal(dialogs.filter(row => row.message === 'Disable required protection for this project?').length, 5);
   assert.deepEqual(posts, [{ result: 'ok' }]);
   assert.deepEqual(errors, []);
   assert.deepEqual(pageErrors, []);
@@ -831,8 +972,10 @@ try {
   console.log(`Hooks runtime Electron acceptance passed (${checks.length} checks).`);
 } catch (error) {
   await page?.screenshot({ path: join(output, 'failure.png'), timeout: 1500 }).catch(() => {});
+  const hookActivity = page && await globalSettings().then(value => value.history.map(({ type, handlerId, actionId, status }) =>
+    ({ type, handlerId, actionId, status }))).catch(() => undefined);
   await json(join(output, 'failure.json'), { stage, checks, versions, requests, approvals, errors, pageErrors,
-    error: String(error), stack: error?.stack });
+    hookActivity, error: String(error), stack: error?.stack });
   throw error;
 } finally {
   try { if (app) await closeDesktopFixtureAndWait(app); }

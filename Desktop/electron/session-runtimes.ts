@@ -254,6 +254,7 @@ export class SessionRuntimes {
       desktopHookAllowed?: (worker: SessionRuntime) => boolean;
       desktopHookEvent?: (worker: SessionRuntime, event: DesktopHookRuntimeEvent) => void;
       desktopHookPacket?: (worker: SessionRuntime, transport: WorkerTransport, event: RuntimeEvent) => boolean;
+      desktopHookQueueRejected?: (worker: SessionRuntime, receipt: string) => void;
       desktopHookOpened?: (worker: SessionRuntime) => void;
       desktopHookBeforeSubmit?: (worker: SessionRuntime, origin: HookOrigin) => Promise<void>;
       desktopHookExternalApproval?: (worker: SessionRuntime) => boolean;
@@ -342,7 +343,7 @@ export class SessionRuntimes {
   }
   async submitPrompt(worker: SessionRuntime, payload: Record<string, unknown>, interactive = false, timeout = 600000,
     valid: () => boolean = () => true, dispatched: () => void = () => {}, desktopHookLocal = false,
-    source: HookOrigin = 'local') {
+    source: HookOrigin = 'local', queueAttempt?: string) {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const state = await this.readStartup(worker);
     this.assertModelAvailable(worker);
@@ -369,12 +370,15 @@ export class SessionRuntimes {
       && !worker.busy && !worker.runActive && !worker.queued && !worker.state?.pendingMessageCount
       && this.hookWorkerAllowed(worker)
       ? this.hookOrigin(worker, rpc, sessionId, payload.message) : undefined;
-    const request = this.hooks.desktopHookPacket ? { ...payload, desktopHookOrigin: source,
+    // Never accept receipt IDs from the general RPC payload.
+    const { desktopHookQueueReceipt: _payloadReceipt, ...input } = payload;
+    const request = this.hooks.desktopHookPacket ? { ...input, desktopHookOrigin: source,
+      ...(sessionId && queueAttempt && { desktopHookQueueReceipt: queueAttempt }),
       desktopHookUnattended: source === 'cron' || source === 'goal' || source === 'external' ? true : undefined,
       desktopHookExternalApproval: source === 'external' && this.hooks.desktopHookExternalApproval?.(worker) ? true : undefined,
       desktopHookGoalApproval: interactive && source === 'local' && startsGoal ? this.localGoalApproval(worker, rpc) : undefined,
       desktopHookParent: undefined,
-    } : payload;
+    } : input;
     if (!origin) return rpc.request('prompt', request, timeout);
     this.hookSubmissions.set(worker, origin);
     try {
@@ -665,6 +669,13 @@ export class SessionRuntimes {
     let recoveryPending = false;
     const transport = this.create(event => {
       if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected') return;
+      if (event.type === 'desktop_hook_queue_rejected') {
+        if (worker.status === 'connected' && event.version === 1 && worker.state?.sessionId
+          && event.sessionId === worker.state.sessionId && typeof event.receipt === 'string' && event.receipt.length === 36
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(event.receipt))
+          this.hooks.desktopHookQueueRejected?.(worker, event.receipt);
+        return;
+      }
       if (this.hooks.desktopHookPacket?.(worker, transport, event) || event.type.startsWith('desktop_hook_')
         || event.type === 'extension_ui_request' && Object.hasOwn(event, 'desktopHook')) return;
       if (event.type === 'desktop_task_completed') return;

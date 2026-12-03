@@ -12,7 +12,7 @@ const saved: SavedRemote = { version: 1, identity: { botId: 'bot',
 function storage() {
   const key = randomBytes(32);
   return {
-    isEncryptionAvailable: () => true,
+    isEncryptionAvailable: () => true, getSelectedStorageBackend: () => 'gnome_libsecret' as const,
     encryptString: (text: string) => {
       const iv = randomBytes(16), cipher = createCipheriv('aes-256-cbc', key, iv);
       return Buffer.concat([iv, cipher.update(text, 'utf8'), cipher.final()]);

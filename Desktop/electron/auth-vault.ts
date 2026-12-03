@@ -1,13 +1,16 @@
-import type { safeStorage as safeStorageType } from 'electron';
+import { assertSystemCredentialStorage, CredentialStorageUnavailableError, type SystemCredentialStorage } from './system-credential-storage';
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PLUGIN_HOST_ACCOUNT_FIELD } from './plugin-host-account';
 import { WEB_SEARCH_FIELD } from './web-search-config';
 
+export { CredentialStorageUnavailableError } from './system-credential-storage';
+
 type AuthData = Record<string, unknown>;
-type SafeStorageLike = Pick<typeof safeStorageType, 'isEncryptionAvailable' | 'encryptString' | 'decryptString'>;
+type SafeStorageLike = SystemCredentialStorage;
 
 async function optionalFile(path: string): Promise<Buffer | undefined> {
   try { return await readFile(path); }
@@ -40,7 +43,10 @@ function legacyCredentials(data: AuthData): AuthData {
 }
 
 async function optionalAuthData(path: string): Promise<{ data: AuthData; empty: boolean } | undefined> {
-  const raw = await optionalFile(path);
+  return parseOptionalAuthData(await optionalFile(path));
+}
+
+function parseOptionalAuthData(raw: Buffer | undefined, stripPrivate = true): { data: AuthData; empty: boolean } | undefined {
   if (!raw) return undefined;
   const text = raw.toString('utf8');
   if (text.trim().length === 0) return { data: {}, empty: true };
@@ -49,7 +55,7 @@ async function optionalAuthData(path: string): Promise<{ data: AuthData; empty: 
   catch { throw new Error('Invalid desktop credentials'); }
   if (parsed === null) return { data: {}, empty: true };
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid desktop credentials');
-  const data = legacyCredentials(parsed as AuthData);
+  const data = stripPrivate ? legacyCredentials(parsed as AuthData) : parsed as AuthData;
   return { data, empty: isEmptyAuthData(data) };
 }
 
@@ -61,24 +67,64 @@ export class AuthVault {
 
   // The optional storage parameter keeps the vault unit-testable outside
   // Electron; production always passes Electron safeStorage resolved here.
-  constructor(root: string, storage?: SafeStorageLike) {
+  constructor(root: string, storage?: SafeStorageLike, private readonly platform: NodeJS.Platform = process.platform) {
     this.path = join(root, 'auth.dpapi');
     this.legacyPath = join(root, 'auth.json');
     this.retiredPath = join(root, 'legacy-auth.json');
     this.storage = storage;
   }
 
-  private async backend(): Promise<SafeStorageLike> {
+  private async backend(): Promise<SafeStorageLike | undefined> {
     if (this.storage) return this.storage;
     const electron = await import('electron');
     const safeStorage = (electron as { safeStorage?: SafeStorageLike }).safeStorage;
-    if (!safeStorage) throw new Error('System credential protection is unavailable');
     return safeStorage;
   }
 
-  async load(): Promise<AuthData> {
-    const safeStorage = await this.backend();
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('System credential protection is unavailable');
+  private async secureBackend(): Promise<SafeStorageLike> {
+    const storage = await this.backend();
+    assertSystemCredentialStorage(storage, this.platform);
+    return storage;
+  }
+
+  // Explicitly requested by the user. The native keyring may show an unlock
+  // dialog, so neither startup of an empty profile nor status polling calls this.
+  async availability(): Promise<boolean> {
+    try { await this.assertAvailable(); return true; }
+    catch { return false; }
+  }
+
+  async assertAvailable(): Promise<void> {
+    await this.secureBackend();
+  }
+
+  private async entryExists(path: string): Promise<boolean> {
+    try { await lstat(path); return true; }
+    catch (error: any) { if (error.code === 'ENOENT') return false; throw error; }
+  }
+
+  private async emptyPlaintext(path: string, test: (bytes: Buffer) => boolean): Promise<boolean> {
+    // Only inspect bounded, regular files. Linked, malformed or ambiguous
+    // entries never qualify for Linux's read-only startup exception.
+    try {
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await file.stat();
+        if (!info.isFile() || info.size > 64 * 1024) return false;
+        const bytes = Buffer.alloc(info.size + 1);
+        const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+        return bytesRead === info.size && test(bytes.subarray(0, bytesRead));
+      } finally { await file.close(); }
+    } catch (error: any) { return error.code === 'ENOENT'; }
+  }
+
+  async load({ allowEmptyWithoutKeyring = false }: { allowEmptyWithoutKeyring?: boolean } = {}): Promise<AuthData> {
+    if (this.platform === 'linux' && allowEmptyWithoutKeyring && !await this.entryExists(this.path)
+      && await this.emptyPlaintext(this.retiredPath, bytes => Object.keys(parseAuth(bytes.toString('utf8'))).length === 0)
+      && await this.emptyPlaintext(this.legacyPath, bytes => parseOptionalAuthData(bytes, false)?.empty === true)) {
+      return {};
+    }
+    const safeStorage = await this.secureBackend();
     const retired = await optionalFile(this.retiredPath);
     if (retired) {
       if (Object.keys(parseAuth(retired.toString('utf8'))).length !== 0) {
@@ -113,12 +159,18 @@ export class AuthVault {
   }
 
   async save(data: AuthData): Promise<void> {
-    const safeStorage = await this.backend();
-    if (!safeStorage.isEncryptionAvailable()) throw new Error('System credential protection is unavailable');
+    // An explicit removal of the last credential does not open the vault.
+    // Keeping an encrypted empty file would require a keyring on next launch.
+    if (this.platform === 'linux' && isEmptyAuthData(data)) {
+      try { await unlink(this.path); }
+      catch (error: any) { if (error.code !== 'ENOENT') throw error; }
+      return;
+    }
+    const safeStorage = await this.secureBackend();
     const encrypted = safeStorage.encryptString(JSON.stringify(data));
     const temp = `${this.path}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temp, encrypted, { flag: 'wx' });
+      await writeFile(temp, encrypted, { flag: 'wx', mode: 0o600 });
       await rename(temp, this.path);
     } catch (error) {
       await unlink(temp).catch(() => {});

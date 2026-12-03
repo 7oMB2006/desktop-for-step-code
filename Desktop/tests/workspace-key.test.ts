@@ -9,6 +9,25 @@ test('Windows identity remains insensitive while POSIX case and literal backslas
   assert.equal(normalizedWorkspaceKey('/Work/a\\b/', 'darwin'), '/Work/a\\b');
 });
 
+test('Linux distinguishes the root workspace from an absent path', () => {
+  assert.equal(normalizedWorkspaceKey('/', 'linux'), '/');
+  assert.equal(normalizedWorkspaceKey('///', 'linux'), '/');
+  assert.equal(normalizedWorkspaceKey('', 'linux'), '');
+});
+
+test('saved Linux root metadata migrates to the new key only if root is registered', () => {
+  const base = { theme: 'light' as const, language: 'en' as const, workspaces: ['/'],
+    workspaceNames: { '': 'Root project' }, pinnedWorkspaces: [''], collapsedWorkspaces: [''] };
+  const migrated = migrateWorkspaceIdentity(base, 'linux');
+  assert.deepEqual(migrated.workspaceNames, { '/': 'Root project' });
+  assert.deepEqual(migrated.pinnedWorkspaces, ['/']);
+  assert.deepEqual(migrated.collapsedWorkspaces, ['/']);
+  const withoutRoot = { ...base, workspaces: ['/home/projects'] };
+  assert.deepEqual(migrateWorkspaceIdentity(withoutRoot, 'linux').workspaceNames, {});
+  assert.deepEqual(migrateWorkspaceIdentity(withoutRoot, 'linux').pinnedWorkspaces, []);
+  assert.deepEqual(migrateWorkspaceIdentity(base, 'darwin').workspaceNames, base.workspaceNames);
+});
+
 test('old macOS metadata is migrated only to an unambiguous registered project', () => {
   const base = { theme: 'light' as const, language: 'en' as const, workspaces: ['/Work/Foo'],
     workspaceNames: { '/work/foo': 'Name' }, pinnedWorkspaces: ['/work/foo'], collapsedWorkspaces: ['/work/foo'] };

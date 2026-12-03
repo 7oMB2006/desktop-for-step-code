@@ -295,6 +295,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   deleteArchivedSessions(ids: string[]): Promise<boolean>;
   restart(): Promise<Snapshot>;
   settings(): Promise<Settings>;
+  credentialStorage(): Promise<{ available: boolean }>;
   compactionSettings(): Promise<import('./compaction-settings').CompactionSettings>;
   subagentRoleSettings(): Promise<import('./subagent-role-models').SubagentRoleSettings>;
   subagentDefinitions(): Promise<import('./subagent-definitions').SubagentDefinitionCatalog>;

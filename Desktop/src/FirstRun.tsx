@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Check, Cloud, ExternalLink, FolderOpen, KeyRound, LoaderCircle, MessageSquare, ShieldCheck, X } from 'lucide-react';
+import { CredentialStorageNotice, useCredentialStorageCheck } from './CredentialStorageNotice';
+import { isCredentialStorageUnavailable, loginStorageReady } from './credential-storage';
 import { AppMenu, type AppMenuItem } from './AppMenu';
 import { DisclosureChevron } from './DisclosureChevron';
 import { ModelEffortPicker } from './ModelEffortPicker';
@@ -41,6 +43,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
   const [pending, setPending] = useState(false);
   const [providerBusy, setProviderBusy] = useState(false);
   const [authorizing, setAuthorizing] = useState(false);
+  const credentialStorage = useCredentialStorageCheck(bridge);
   const [error, setError] = useState('');
   const [intro, setIntro] = useState(false);
   const lock = useRef(false);
@@ -103,7 +106,11 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
     if (lock.current || providerBusy) return;
     lock.current = true; setPending(true); setError(''); stopIntro();
     try { await action(); }
-    catch {
+    catch (failure) {
+      if (bridge.platform === 'linux' && isCredentialStorageUnavailable(failure, language)) {
+        credentialStorage.markUnavailable();
+        return;
+      }
       // RPC errors can contain a user-supplied endpoint; keep onboarding errors bounded and credential-free.
       setError(t('未能完成这一步，请检查配置或网络后重试。', 'Could not complete this step. Check the configuration or connection and retry.'));
     } finally { lock.current = false; setPending(false); setAuthorizing(false); }
@@ -116,6 +123,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
   const profile = kind === 'plan' ? region === 'cn' ? 'step_plan' : 'step_plan_oversea'
     : region === 'cn' ? 'platform_cn' : 'platform_oversea';
   const accountReady = settings?.account.loggedIn && settings.account.profile === profile && settings.account.validity !== 'invalid';
+  const keyringReady = loginStorageReady(bridge.platform, credentialStorage.state);
   const providers = settings?.providers?.filter(provider => provider.enabled && provider.models.length && (provider.hasKey || provider.keyless)) ?? [];
   const provider = providers.find(value => value.id === customId) ?? providers[0];
   const model = snapshot.state?.model;
@@ -142,6 +150,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
       } else {
         if (!settings) setSettings(await bridge.settings());
         if (!accountReady) {
+          if (!keyringReady) return;
           setAuthorizing(true);
           await bridge.login(profile, kind === 'api' ? key : undefined);
           setKey('');
@@ -196,6 +205,8 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
                 {(['cn', 'global'] as const).map(value => <button type="button" key={value} aria-pressed={region === value} disabled={pending}
                   onClick={() => { setRegion(value); setKey(''); setError(''); }}>{value === 'cn' ? t('中国大陆', 'Mainland China') : t('海外', 'International')}</button>)}
               </div></div>
+              {bridge.platform === 'linux' && !accountReady && <CredentialStorageNotice state={credentialStorage.state}
+                language={language} disabled={pending || providerBusy} onCheck={() => { setError(''); void credentialStorage.check(); }}/>}
               {kind === 'api' && !accountReady && <label>API Key<input type="password" autoComplete="off" value={key} disabled={pending} onChange={event => setKey(event.target.value)}/></label>}
               <div className="first-run-route"><ShieldCheck size={15}/><span>{kind === 'plan' ? t('Step Plan · 不自动转为 API 计费', 'Step Plan · No automatic API billing fallback')
                 : t('官方 API · 与 Plan 套餐分开计费', 'Official API · Billed separately from Plan')}</span></div>
@@ -269,7 +280,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
             {authorizing && kind === 'plan' && <button type="button" className="icon-button" aria-label={t('取消授权', 'Cancel authorization')} data-tooltip={t('取消授权', 'Cancel authorization')}
               onClick={() => { void bridge.cancelLogin().catch(() => {}); }}><X size={17}/></button>}
             <button type="button" className="primary first-run-next" onClick={next}
-              disabled={pending || providerBusy || stage === 0 && (kind === 'custom' ? !provider : kind === 'api' && !accountReady && !key.trim()) || stage === 1 && scope === 'project' && !workspace || stage === 2 && !model}>
+              disabled={pending || providerBusy || stage === 0 && (kind === 'custom' ? !provider : !accountReady && (!keyringReady || kind === 'api' && !key.trim())) || stage === 1 && scope === 'project' && !workspace || stage === 2 && !model}>
               {pending ? <><LoaderCircle size={17} className="first-run-spinner"/>{authorizing ? t('等待授权…', 'Waiting for sign-in…') : t('正在应用…', 'Applying…')}</>
                 : stage === 0 && kind === 'plan' && !accountReady ? <><ExternalLink size={16}/>{t('浏览器授权', 'Authorize in browser')}</>
                 : <>{stage === 2 ? t('开始会话', 'Start a conversation') : t('继续', 'Continue')}<ArrowRight size={16}/></>}

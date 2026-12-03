@@ -1,10 +1,10 @@
-import type { safeStorage as safeStorageType } from 'electron';
+import { assertSystemCredentialStorage, type SystemCredentialStorage } from './system-credential-storage';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { savedRemote, type RemotePersistence, type SavedRemote } from './remote-schema';
 export { remoteIdentity, remotePeer, savedRemote, type RemoteIdentity, type RemotePeer, type RemotePersistence, type SavedRemote } from './remote-schema';
-type Storage = Pick<typeof safeStorageType, 'isEncryptionAvailable' | 'encryptString' | 'decryptString'>;
+type Storage = SystemCredentialStorage;
 
 // Separate from model credentials: this file never becomes a runtime auth environment.
 export class RemoteStore implements RemotePersistence {
@@ -13,7 +13,7 @@ export class RemoteStore implements RemotePersistence {
   constructor(private root: string, private storage?: Storage) { this.path = join(root, 'connection.dpapi'); }
   private async backend() {
     const storage = this.storage ?? (await import('electron')).safeStorage;
-    if (!storage?.isEncryptionAvailable()) throw new Error('Remote credential protection is unavailable');
+    assertSystemCredentialStorage(storage);
     return storage;
   }
   async load() {

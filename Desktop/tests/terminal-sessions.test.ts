@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { TerminalSessions, terminateTerminalHost } from '../electron/terminal-sessions';
@@ -54,6 +54,16 @@ test('closing a starting terminal settles creation rather than leaving it pendin
     await rejected;
     assert.equal(sessions.list(cwd).length, 0);
   } finally { await sessions.stopAll(); await rm(root, { recursive: true, force: true }); }
+});
+test('terminal exit before the host announces readiness rejects creation', { timeout: 5000 }, async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'terminal-early-exit-'));
+  const host = join(cwd, 'host.cjs');
+  await writeFile(host, `process.once('message', () => process.send({ type: 'exit', exitCode: 1 }, () => process.disconnect()));\n`);
+  const sessions = new TerminalSessions(process.execPath, host, () => {});
+  try {
+    await assert.rejects(sessions.create(cwd), /before it was ready/);
+    assert.equal(sessions.list(cwd)[0].status, 'exited');
+  } finally { await sessions.stopAll(); await rm(cwd, { recursive: true, force: true }); }
 });
 test('terminal count is bounded per directory and failures do not cross directories', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'terminal-count-'));
@@ -119,4 +129,21 @@ test('Windows default termination allows a slow OS cleanup but still confirms ho
     assert.equal(confirmed, true);
     assert.equal(sessions.list(cwd).length, 0);
   } finally { slow = false; await sessions.stopAll(); await rm(cwd, { recursive: true, force: true }); }
+});
+
+test('Linux terminal directories retain case-sensitive identity', { skip: process.platform !== 'linux' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'terminal-case-'));
+  const upper = join(root, 'Project'); const lower = join(root, 'project');
+  await mkdir(upper); await mkdir(lower);
+  const sessions = new TerminalSessions(process.execPath, resolve('tests/fixtures/terminal-host.cjs'), () => {});
+  try {
+    const first = await sessions.create(upper);
+    const second = await sessions.create(lower);
+    assert.equal(first.title.endsWith(' 1'), true);
+    assert.equal(second.title.endsWith(' 1'), true);
+    assert.equal(sessions.list(upper)[0].id, first.id);
+    assert.equal(sessions.list(lower)[0].id, second.id);
+    assert.equal(sessions.list(upper).length, 1);
+    assert.equal(sessions.list(lower).length, 1);
+  } finally { await sessions.stopAll(); await rm(root, { recursive: true, force: true }); }
 });

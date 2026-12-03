@@ -56,12 +56,13 @@ export function relocateWorkspace(preferences: Preferences, path: string, destin
     collapsedWorkspaces: preferences.collapsedWorkspaces?.map(value => identity(value) === key ? nextKey : value) };
 }
 
-/** Retain metadata written by earlier Mac previews when its owner is unambiguous. */
+/** Retain unambiguous workspace metadata from earlier macOS and Linux previews. */
 export function migrateWorkspaceIdentity(preferences: Preferences, platform: string = process.platform): Preferences {
   if (platform === 'win32') return preferences;
   const keys = preferences.workspaces.map(path => workspaceKey(path, platform));
   const migrate = (key: string) => {
     if (keys.includes(key) || key === '__independent__') return key;
+    if (platform === 'linux' && key === '' && keys.includes('/')) return '/';
     const matches = keys.filter(path => path.toLowerCase() === key);
     return matches.length === 1 ? matches[0] : undefined;
   };

@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { AppUpdateState, DesktopBridge, Preferences } from './contracts';
+import { updatePlatform } from './update-platform';
 import './app-updates.css';
 
 export function useAppUpdates(bridge: DesktopBridge | undefined) {
@@ -39,11 +40,14 @@ export function AppUpdates({ bridge, state, preferences, onPreferences }: {
   const checking = state?.status === 'checking';
   const release = state?.release;
   const available = state?.updateAvailable === true;
-  const transfer = state?.transfer;
+  const linuxArchive = bridge?.platform === 'linux';
+  const platform = updatePlatform(bridge?.platform ?? 'win32', state?.source, preferences.language);
+  const installer = platform.supportsInstaller ? release?.installer : undefined;
+  const transfer = platform.supportsInstaller ? state?.transfer : undefined;
   const downloading = transfer?.status === 'preparing' || transfer?.status === 'downloading';
   const installing = transfer?.status === 'installing';
   const ready = transfer?.status === 'ready';
-  const inApp = transfer?.supported && release?.installer?.inApp;
+  const inApp = transfer?.supported && installer?.inApp;
   const transferErrors = {
     download: t('下载未完成，请检查网络后重试。', 'Download failed. Check your connection and retry.'),
     metadata: t('更新校验信息不匹配，请在发布页核对安装包。', 'Update metadata does not match. Check the releases page.'),
@@ -66,7 +70,8 @@ export function AppUpdates({ bridge, state, preferences, onPreferences }: {
   };
   const status = transferStatus ?? (checking ? t('正在检查更新…', 'Checking for updates…')
     : state?.status === 'error' ? errors[state.error ?? 'network']
-    : available ? t(`发现新版本 ${release!.version}`, `Version ${release!.version} is available`)
+    : available ? linuxArchive ? t(`已发布新版本 ${release!.version}`, `Version ${release!.version} was published`)
+      : t(`发现新版本 ${release!.version}`, `Version ${release!.version} is available`)
     : state?.status === 'current' ? state.source === 'release-feed' ? t('近期发布中未发现更高版本', 'No newer version in recent releases') : t('当前没有更高版本', 'No newer version is available')
     : state?.status === 'no-release' ? state.source === 'release-feed' ? t('近期发布中暂无可识别版本', 'No recognized versions in recent releases') : t('此通道暂无发布版本', 'No releases in this channel yet')
     : t('尚未检查更新', 'Updates have not been checked'));
@@ -81,34 +86,35 @@ export function AppUpdates({ bridge, state, preferences, onPreferences }: {
     </div>
     {transfer?.status === 'downloading' && <div className="update-progress">
       <progress aria-label={t('更新下载进度', 'Update download progress')} max={100} value={transfer.percent ?? 0}/>
-      <div><span>{Math.floor(transfer.percent ?? 0)}%</span><span>{((transfer.transferred ?? 0) / 1024 ** 2).toFixed(1)} / {((transfer.total ?? release?.installer?.size ?? 0) / 1024 ** 2).toFixed(1)} MB</span>
+        <div><span>{Math.floor(transfer.percent ?? 0)}%</span><span>{((transfer.transferred ?? 0) / 1024 ** 2).toFixed(1)} / {((transfer.total ?? installer?.size ?? 0) / 1024 ** 2).toFixed(1)} MB</span>
         <span>{((transfer.bytesPerSecond ?? 0) / 1024 ** 2).toFixed(1)} MB/s</span></div>
     </div>}
     {release && <div className="update-release">
       <div className="update-release-heading"><strong>{release.name || `v${release.version}`}</strong><span>{release.prerelease === undefined ? t('GitHub 发布', 'GitHub release') : release.prerelease ? t('预览版', 'Preview') : t('正式版', 'Stable')}</span></div>
       {release.publishedAt && <small>{t('发布于 ', 'Published ')}{time(Date.parse(release.publishedAt))}</small>}
-      {available && !release.installer && <p className="update-package-missing">{state.source === 'release-feed' ? t(bridge?.platform === 'darwin' ? '请在发布页核对 macOS Apple Silicon 安装包。' : '请在发布页核对 Windows x64 安装包。', bridge?.platform === 'darwin' ? 'Check the releases page for a macOS Apple Silicon installer.' : 'Check the releases page for a Windows x64 installer.') : t(bridge?.platform === 'darwin' ? '此版本暂未提供 macOS Apple Silicon 安装包。' : '此版本暂未提供 Windows x64 安装包。', bridge?.platform === 'darwin' ? 'This release has no macOS Apple Silicon installer yet.' : 'This release has no Windows x64 installer yet.')}</p>}
+      {available && !installer && platform.supportsInstaller && <p className="update-package-missing">{platform.missingPackage}</p>}
       {release.notes && <details className="update-notes"><summary>{t('版本说明', 'Release notes')}<DisclosureChevron/></summary><div><ReactMarkdown skipHtml components={{ a: ({ children }) => <span>{children}</span>, img: () => null }}>{release.notes}</ReactMarkdown></div></details>}
     </div>}
     <div className="update-actions">
-      <button disabled={!bridge || busy || checking || downloading || installing} onClick={() => void run(() => bridge!.checkUpdates())}><RefreshCw size={15}/>{t('检查更新', 'Check for updates')}</button>
-      {available && release?.installer && !downloading && !ready && !installing && <button className="primary" disabled={busy}
+      <button disabled={!bridge || busy || checking || downloading || installing} onClick={() => void run(() => bridge!.checkUpdates())}><RefreshCw size={15}/>{linuxArchive ? t('检查发布', 'Check releases') : t('检查更新', 'Check for updates')}</button>
+      {available && installer && !downloading && !ready && !installing && <button className="primary" disabled={busy}
         onClick={() => void run(() => inApp ? bridge!.downloadUpdate() : bridge!.openUpdate('download'))}><Download size={15}/>{inApp ? t('下载更新', 'Download update') : t('下载安装包', 'Download installer')}</button>}
       {downloading && <button onClick={() => { void bridge!.cancelUpdateDownload().catch(() => {}); }}><X size={15}/>{t('取消下载', 'Cancel download')}</button>}
       {ready && <button className="primary" disabled={busy} onClick={() => void run(() => bridge!.installUpdate())}><RotateCw size={15}/>{t('重启并安装', 'Restart and install')}</button>}
       <button disabled={!bridge || busy} onClick={() => void run(() => bridge!.openUpdate('release'))}><ArrowUpRight size={15}/>{t('发布页', 'Releases')}</button>
     </div>
-    {available && release?.installer && <p className="update-download-detail">{(release.installer.size / 1024 ** 2).toFixed(1)} MB · {inApp
+    {available && installer && <p className="update-download-detail">{(installer.size / 1024 ** 2).toFixed(1)} MB · {inApp
       ? t('下载不影响当前任务。安装需确认重启，登录与会话历史会保留。', 'Downloading does not interrupt tasks. Installation requires a confirmed restart; sign-in and history are retained.')
       : t('此安装方式或发布版本需由系统浏览器下载后手动安装。', 'This installation or release requires a manual download in your system browser.')}</p>}
     {bridge?.platform === 'darwin' && <p className="update-download-detail">{t('实验版未签名：安装时 macOS 可能要求安全确认。请先将应用放入可写的应用程序目录；启动失败会尝试恢复旧版。', 'This preview is unsigned: macOS may require security confirmation. Install in a writable Applications folder; failed startup triggers recovery of the previous version.')}</p>}
+    {!platform.supportsInstaller && <p className="update-package-missing">{platform.missingPackage}</p>}
     {transfer?.error && transfer.status !== 'error' && <p className="update-action-error" role="alert">{transferErrors[transfer.error]}</p>}
     {actionError && <p className="update-action-error" role="alert">{actionError}</p>}
     <div className="update-preferences">
-      <label className="checkbox"><input type="checkbox" checked={preferences.autoCheckUpdates !== false} disabled={busy} onChange={event => {
+      {platform.supportsInstaller && <label className="checkbox"><input type="checkbox" checked={preferences.autoCheckUpdates !== false} disabled={busy} onChange={event => {
         const autoCheckUpdates = event.target.checked;
         void run(async () => { await onPreferences({ autoCheckUpdates }); if (autoCheckUpdates) await bridge!.checkUpdates(); });
-      }}/>{t('自动检查更新', 'Automatically check for updates')}</label>
+      }}/>{t('自动检查更新', 'Automatically check for updates')}</label>}
       <label className="update-channel-field">{t('更新通道', 'Update channel')}
         <DisclosureSelect aria-label={t('更新通道', 'Update channel')} value={preferences.updateChannel ?? 'preview'}
           disabled={!bridge || busy || checking || downloading || installing} onChange={event => {

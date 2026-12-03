@@ -15,6 +15,9 @@ import './terminal-panel.css';
 type Chunk = { seq: number; data: string };
 type Controller = { terminal: Terminal; fit: FitAddon; element: HTMLDivElement; seq: number; info: TerminalInfo; hydrated: boolean; pending: Chunk[] };
 const directoryKey = (value: string) => normalizedWorkspaceKey(value, window.desktop?.platform ?? 'win32');
+const shellLabel = (title?: string) => window.desktop?.platform === 'linux'
+  ? title?.replace(/ \d+$/, '') || 'Shell'
+  : window.desktop?.platform === 'darwin' ? 'zsh' : 'PowerShell';
 
 export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cwd, language, onClose, onToggleExpanded, onError, width, onWidthChange,
   dock = 'right', onDockChange, height = 280, onHeightChange, bottomHost, rightHost, onResizeActive }: {
@@ -127,7 +130,7 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
     element.hidden = true;
     host.current?.append(element);
     terminal.open(element);
-    terminal.textarea?.setAttribute('aria-label', window.desktop?.platform === 'darwin' ? 'zsh' : 'PowerShell');
+    terminal.textarea?.setAttribute('aria-label', shellLabel(info.title));
     terminal.parser.registerOscHandler(52, () => true);
     controller = { terminal, fit, element, seq: 0, info, hydrated: false, pending: orphanChunks.current.get(info.id) ?? [] };
     orphanChunks.current.delete(info.id);
@@ -296,7 +299,7 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
           onClick={() => runtimeId && void create(runtimeId, scope)}><Plus size={16}/></button>
       </div>
       <div className="terminal-toolbar">
-        <span>{window.desktop?.platform === 'darwin' ? 'zsh' : 'PowerShell'}</span>
+        <span>{shellLabel(selected?.title)}</span>
         <button className="icon-button" disabled={!selected} aria-label={t('复制所选文本', 'Copy selected text')}
           data-tooltip={t('复制所选文本', 'Copy selected text')} onClick={() => void copy(controller)}><Copy size={14}/></button>
         <button className="icon-button" disabled={selected?.status !== 'running'} aria-label={t('粘贴到终端', 'Paste into terminal')}

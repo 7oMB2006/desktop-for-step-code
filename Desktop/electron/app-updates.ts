@@ -174,7 +174,8 @@ export class AppUpdates {
   private results = new Map<UpdateChannel, AppUpdateState>();
   private blockedUntil = 0;
   constructor(currentVersion: string, private request: (url: string, options: RequestInit) => Promise<Response>,
-    private changed: (state: AppUpdateState) => void, private now = Date.now, private timeout = 15_000, private platform: UpdatePlatform = 'win32') {
+    private changed: (state: AppUpdateState) => void, private now = Date.now, private timeout = 15_000,
+    private platform: UpdatePlatform | 'linux' = 'win32') {
     this.state = { currentVersion, channel: 'preview', status: 'idle' };
   }
   snapshot(): AppUpdateState { return structuredClone(this.state); }
@@ -230,18 +231,22 @@ export class AppUpdates {
         const response = await this.fetch(UPDATE_MANIFEST_URL, abort.signal, 'application/json');
         let release: AppRelease | undefined;
         let source: AppUpdateState['source'] = 'manifest';
+        // The experimental Linux archive shares release notes with the main catalog.
+        // Keep its existing validation, but never expose a Windows installer on Linux.
+        const feedPlatform = this.platform === 'linux' ? 'win32' : this.platform;
         if (response.status === 404) {
           await response.body?.cancel();
           // Atom cannot identify GitHub's stable/prerelease flag or installer assets.
           if (channel === 'stable') throw new UpdateFailure('feed-unavailable');
           source = 'release-feed';
-          release = parseReleaseFeed(await responseText(await this.fetch(RELEASES_FEED_URL, abort.signal, 'application/atom+xml')), this.platform);
+          release = parseReleaseFeed(await responseText(await this.fetch(RELEASES_FEED_URL, abort.signal, 'application/atom+xml')), feedPlatform);
         } else {
           let manifest: unknown;
           try { manifest = JSON.parse(await responseText(response)); }
           catch (error) { if (error instanceof UpdateFailure) throw error; throw new UpdateFailure('invalid-response'); }
-          release = parseUpdateManifest(manifest, channel, this.platform);
+          release = parseUpdateManifest(manifest, channel, feedPlatform);
         }
+        if (this.platform === 'linux' && release) delete release.installer;
         if (revision === this.revision) this.publish({
           currentVersion, channel, checkedAt: this.now(), source, updateAvailable: Boolean(release && gt(release.version, currentVersion)),
           status: !release ? 'no-release' : gt(release.version, currentVersion) ? 'available' : 'current', release,

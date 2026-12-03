@@ -80,6 +80,7 @@ import { ModelSelections, modelThinkingLevels } from './model-selection';
 import { modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { AuthVault } from './auth-vault';
+import { withLoginPreflight } from './login-preflight';
 import { RemoteStore } from './remote-store';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
@@ -129,7 +130,7 @@ import { FilePreviews, fileMode, canOpenExternally, inlineFileExtensions, readPr
 import { readConversationImage } from './conversation-images';
 import { exportableDiagramSvg } from './diagram-export';
 import { LocalPagePreview } from './local-page-preview';
-import { associationRequest, fileApplications, macApplicationPath } from './file-applications';
+import { assertFileAssociationSupport, associationRequest, fileApplications, macApplicationPath } from './file-applications';
 import { AppUpdates, updatePreferences } from './app-updates';
 import { UpdateInstaller, InstallerFailure } from './update-installer';
 import { MacUpdateDriver, macUpdateVersion, acknowledgeMacUpdate } from './macos-update-driver';
@@ -210,7 +211,8 @@ const network = new DesktopNetwork({
 let discoveringProviders = 0;
 const updateVersion = process.platform === 'darwin' && app.isPackaged ? macUpdateVersion(process.resourcesPath, app.getVersion()) : app.getVersion();
 const updates = new AppUpdates(updateVersion, (url, options) => net.fetch(url, options),
-  state => { installer.reconcile(state.release); publishUpdate(); }, () => Date.now(), 15_000, process.platform === 'darwin' ? 'darwin' : 'win32');
+  state => { installer.reconcile(state.release); publishUpdate(); }, () => Date.now(), 15_000,
+  process.platform === 'linux' ? 'linux' : process.platform === 'darwin' ? 'darwin' : 'win32');
 const updateRoot = join(app.getPath('userData'), 'app-updates');
 let updateInstalling = false;
 let updateCleanup: Promise<void> | undefined;
@@ -2600,9 +2602,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       runtime: bundledStepCode(runtimeManifest),
     };
     case 'updateState': return { ...updates.snapshot(), transfer: installer.snapshot() };
-    case 'checkUpdates': await updates.check(); return { ...updates.snapshot(), transfer: installer.snapshot() };
+    case 'checkUpdates':
+      await updates.check(); return { ...updates.snapshot(), transfer: installer.snapshot() };
     case 'openUpdate': return shell.openExternal(updates.openTarget(args[0]));
     case 'downloadUpdate': {
+      if (process.platform === 'linux') throw new Error('Automatic updates are unavailable for the experimental Linux archive');
       await maintainUpdateCache();
       const state = updates.snapshot();
       if (!state.updateAvailable || !state.release) throw new Error('No available update');
@@ -2610,6 +2614,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'cancelUpdateDownload': return installer.cancel();
     case 'installUpdate': {
+      if (process.platform === 'linux') throw new Error('Automatic updates are unavailable for the experimental Linux archive');
       if (!window || window.isDestroyed() || quitPending) throw new Error('Window unavailable');
       const zh = preferences.language === 'zh';
       const confirmation = await dialog.showMessageBox(window, {
@@ -2691,6 +2696,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const error = await shell.openPath(file.path);
         if (error) throw new Error(error);
       } else if (destination === 'other') {
+        assertFileAssociationSupport();
         if (process.platform === 'darwin') {
           const selected = await dialog.showOpenDialog(window, { properties: ['openFile'], defaultPath: '/Applications',
             filters: [{ name: 'Applications', extensions: ['app'] }] });
@@ -4132,6 +4138,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return saved;
     }
     case 'settings': return { ...await admin.request('settings', { cwd: (sessionDraft ? sessionDraft.workspace : preferences.workspace) ?? app.getPath('documents') }), providers: providerInfos(authData) };
+    // This route is only called from the explicit Linux keyring check control.
+    case 'credentialStorage': return { available: process.platform !== 'linux' || await vault.availability() };
     case 'networkSettings': return network.settings();
     case 'testNetwork': return network.probe(args[0]);
     case 'saveNetwork': {
@@ -4180,6 +4188,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'logout': {
       const login = method === 'login';
       const credentials = login ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
+      if (login && process.platform === 'linux') await withLoginPreflight(vault, preferences.language, async () => {});
       const targets = [...runtimes.workers.values()].filter(worker => worker.remoteAttached).map(worker => ({
         worker, name: worker.state?.sessionName || basename(worker.cwd),
       }));
@@ -4196,8 +4205,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         enteredAccountChange = true;
         officialAccountChanging = true;
         try {
-          const next = login ? await admin.request('login', credentials, 300000) : await admin.request('logout');
-          await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
+          const change = async () => {
+            const next = login ? await admin.request('login', credentials, 300000) : await admin.request('logout');
+            await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
+          };
+          if (login && process.platform === 'linux') await withLoginPreflight(vault, preferences.language, change);
+          else await change();
           appliedAuthData = authData;
         } finally { officialAccountChanging = false; }
         await admin.stop();
@@ -4867,7 +4880,7 @@ else app.whenReady().then(async () => {
   // vault.load() also migrates and removes a legacy plaintext auth.json. safeStorage
   // requires the ready state, which whenReady provides.
   startupCheckpoint('credentials');
-  authData = await vault.load();
+  authData = await vault.load({ allowEmptyWithoutKeyring: true });
   startupCheckpoint('credentials');
   if (authData.step && authData[PLUGIN_HOST_ACCOUNT_FIELD] === undefined) {
     authData = withPluginHostAccount(authData);
@@ -4962,7 +4975,7 @@ else app.whenReady().then(async () => {
     return { systemDark: nativeTheme.shouldUseDarkColors };
   });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'"] } }));
-  window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !backgroundAcceptance, webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, ...(backgroundAcceptance ? { backgroundThrottling: false } : {}) } });
+  window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform !== 'win32' ? 'icon.png' : 'icon.ico') : resolve(process.platform !== 'win32' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !backgroundAcceptance, webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, ...(backgroundAcceptance ? { backgroundThrottling: false } : {}) } });
   watchComposerWindow(window);
   miniChat = new MiniChatWindow({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
@@ -5038,15 +5051,17 @@ else app.whenReady().then(async () => {
   window.on('hide', () => speech.cancel());
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
-  try {
-    tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'tray.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/tray.png' : 'build/icon.ico'),
-      () => preferences.language, showMainWindow, () => app.quit(), {
-        theme: resolvedTheme, colors: resolvedColors, material: themeMaterial, motion: () => preferences.themeMotion !== false,
-        quitting: () => quitting, noFocus: backgroundAcceptance,
-        devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
-        onError: error => { void crashLog.record('tray-menu', error); },
-      });
-  } catch (error) { void crashLog.record('tray-creation', error); }
+  if (process.platform !== 'linux') {
+    try {
+      tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform !== 'win32' ? 'tray.png' : 'icon.ico') : resolve(process.platform !== 'win32' ? 'build/tray.png' : 'build/icon.ico'),
+        () => preferences.language, showMainWindow, () => app.quit(), {
+          theme: resolvedTheme, colors: resolvedColors, material: themeMaterial, motion: () => preferences.themeMotion !== false,
+          quitting: () => quitting, noFocus: backgroundAcceptance,
+          devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
+          onError: error => { void crashLog.record('tray-menu', error); },
+        });
+    } catch (error) { void crashLog.record('tray-creation', error); }
+  }
   window.on('close', event => {
     if (quitting) return;
     event.preventDefault();

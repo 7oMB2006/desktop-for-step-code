@@ -155,6 +155,8 @@ export const acceptanceGroups = {
 // Local-only checks are explicitly registered rather than silently skipped.
 // A new verify-*.mjs must be explicitly assigned; never silently default to local-only.
 export const localOnly = [
+  // Experimental Linux archive checks require native staging and an isolated profile.
+  'verify-linux-archive.mjs', 'verify-linux-negative.mjs', 'verify-linux-package.mjs',
   // Menu state/copy preview; native creation/read-only enforcement also has runtime tests.
   'verify-project-instructions-preview.mjs',
   // Chromium renderer fixture; the sessions group covers native feedback IPC and disk output.

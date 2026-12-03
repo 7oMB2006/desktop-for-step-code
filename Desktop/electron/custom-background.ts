@@ -20,7 +20,10 @@ interface SavedBackground {
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const failure = (code = 'storage') => new Error(`custom-background:${code}`);
-const sameFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
+// Linux can immediately recycle a removed directory's inode. Its creation time
+// must also match before a live store trusts a replacement as its original root.
+const sameFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino
+  && (process.platform !== 'linux' || a.birthtimeMs === b.birthtimeMs);
 const revisionPattern = /^[a-f0-9]{64}$/u;
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);

@@ -9,7 +9,9 @@ import { CapabilityService } from '../electron/capability-service';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
-import { forgetSessionWorkspace, removeWorkspace } from '../electron/workspace-management';
+import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, registeredWorkspace, removeWorkspace, sessionProject,
+  workspaceKey } from '../electron/workspace-management';
+import { projectSourceFolders } from '../src/project-source-folders';
 import { resolveTheme } from '../src/theme';
 import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
@@ -409,6 +411,62 @@ test('actual source-folder save protects the original primary only for surviving
   const removeExtra = await create(bindings, [live], [], events)('editor', { primary: 'project', additional: [] });
   assert.deepEqual(removeExtra.workspaceSourceFolders, {});
   assert.deepEqual(events, ['locked', 'save', 'desktop_preferences']);
+});
+
+test('opening a legacy workspace alias normalizes registration while configured project keys stay stable', async () => {
+  const methods = ['connect', 'projectForDirectory', 'sessionWorkspacePath', 'assignSessionProject']
+    .map(name => find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file));
+  const open = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'workspace') as ts.CaseClause;
+  const create = new Function('preferences', 'alias', 'duplicate', 'canonical', 'helpers', javascript(`
+    const { canonicalizeWorkspaceAliases, registeredWorkspace, sessionProject, nextHookWorkspaceGenerations,
+      projectSourceFolders, workspaceKey: pathKey } = helpers;
+    const primaryWorkspace = path => projectSourceFolders(preferences, path, process.platform).primary;
+    const workspaceDirectory = async path => path === alias || path === duplicate ? canonical : path;
+    const realpath = workspaceDirectory;
+    const samePath = async (a, b) => await realpath(a) === await realpath(b);
+    const isTaskWorktreePath = () => false, isIndependentPath = () => false, text = value => value;
+    let generations = new Map([[pathKey(alias), 'original-generation']]), transition = false, status;
+    const runtimes = { open: async (_node, _entry, cwd) => ({ cwd, state: { sessionId: 'new' } }), recycle: async () => {} };
+    const capabilityService = { recover: async () => {} }, selectRuntime = () => {}, savePreferences = async () => {};
+    const editWorkspaceMembership = action => action();
+    const saveWorkspacePreferences = async (update, change) => {
+      preferences = update(preferences);
+      generations = nextHookWorkspaceGenerations(generations, preferences.workspaces, change);
+    };
+    const authEnvironment = () => ({}), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
+    const snapshot = async worker => ({
+      preferences: { ...preferences, workspace: worker.cwd },
+      projectPath: sessionProject(preferences, worker.state.sessionId, worker.cwd),
+      generations,
+    });
+    ${methods.join('\n')}
+    return async (args, surface = 'main') => { ${open.statements.map(statement => statement.getText(file)).join('\n')} };
+  `));
+  const alias = '/project-link', duplicate = '/another-project-link', canonical = '/real-project', other = '/other';
+  const initial = { workspaces: [alias, other, duplicate], workspace: alias, workspaceNames: { [alias]: 'My project' },
+    pinnedWorkspaces: [alias, duplicate], collapsedWorkspaces: [duplicate, '__independent__'],
+    workspaceSessionProjects: { old: duplicate, independent: null }, workspaceSessionRedirects: { moved: alias } };
+  const helpers = { canonicalizeWorkspaceAliases, registeredWorkspace, sessionProject, nextHookWorkspaceGenerations,
+    projectSourceFolders, workspaceKey };
+  const opened = await create(initial, alias, duplicate, canonical, helpers)([alias]);
+  assert.equal(opened.preferences.workspace, canonical);
+  assert.deepEqual(opened.preferences.workspaces, [canonical, other]);
+  assert.deepEqual(opened.preferences.workspaceNames, { [canonical]: 'My project' });
+  assert.deepEqual(opened.preferences.pinnedWorkspaces, [canonical]);
+  assert.deepEqual(opened.preferences.collapsedWorkspaces, [canonical, '__independent__']);
+  assert.deepEqual(opened.preferences.workspaceSessionProjects, { old: canonical, independent: null });
+  assert.deepEqual(opened.preferences.workspaceSessionRedirects, { moved: canonical });
+  assert.equal(opened.projectPath, canonical);
+  assert.equal(opened.generations.get(canonical), 'original-generation');
+
+  const configured = { ...initial, workspaceSourceFolders: { [alias]: { primary: canonical, additional: [other] } } };
+  const withSources = await create(configured, alias, duplicate, canonical, helpers)([alias]);
+  assert.deepEqual(withSources.preferences.workspaces, initial.workspaces);
+  assert.deepEqual(withSources.preferences.workspaceSourceFolders, configured.workspaceSourceFolders);
+  assert.equal(withSources.preferences.workspace, canonical);
+  assert.equal(withSources.projectPath, alias);
+  assert.equal(withSources.generations.get(alias), 'original-generation');
 });
 
 test('skill read IPC stays passive and inaccessible to MiniChat and untrusted frames', async () => {

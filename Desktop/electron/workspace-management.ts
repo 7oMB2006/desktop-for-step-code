@@ -8,6 +8,30 @@ export function registeredWorkspace(preferences: Preferences, path?: string, pla
   if (path) return preferences.workspaces.find(value => workspaceKey(value, platform) === workspaceKey(path, platform));
 }
 
+/** Collapse host-verified legacy aliases without relocating the physical project. */
+export function canonicalizeWorkspaceAliases(preferences: Preferences, aliases: readonly string[], canonical: string,
+  platform: string = process.platform): Preferences {
+  const identity = (path: string) => workspaceKey(path, platform);
+  const keys = new Set(aliases.map(identity));
+  const canonicalKey = identity(canonical);
+  const canonicalPath = (path: string) => keys.has(identity(path)) ? canonical : path;
+  const keyed = (paths?: string[]) => paths && [...new Set(paths.map(path => keys.has(identity(path)) ? canonicalKey : path))];
+  const names = preferences.workspaceNames && { ...preferences.workspaceNames };
+  if (names) {
+    const name = names[canonicalKey] ?? aliases.map(path => names[identity(path)]).find(label => label !== undefined);
+    for (const key of keys) delete names[key];
+    if (name !== undefined) names[canonicalKey] = name;
+  }
+  return { ...preferences, workspaces: [...new Set(preferences.workspaces.map(canonicalPath))],
+    workspace: preferences.workspace && canonicalPath(preferences.workspace), workspaceNames: names,
+    pinnedWorkspaces: keyed(preferences.pinnedWorkspaces), collapsedWorkspaces: keyed(preferences.collapsedWorkspaces),
+    workspaceSessionProjects: preferences.workspaceSessionProjects && Object.fromEntries(
+      Object.entries(preferences.workspaceSessionProjects).map(([id, owner]) => [id, owner === null ? null : canonicalPath(owner)])),
+    workspaceSessionRedirects: preferences.workspaceSessionRedirects && Object.fromEntries(
+      Object.entries(preferences.workspaceSessionRedirects).map(([id, path]) => [id, canonicalPath(path)])),
+  };
+}
+
 export function sessionProject(preferences: Preferences, id: string | undefined, fallback?: string, platform: string = process.platform) {
   const assigned = id ? preferences.workspaceSessionProjects?.[id] : undefined;
   return registeredWorkspace(preferences, assigned === undefined ? fallback : assigned ?? undefined, platform);

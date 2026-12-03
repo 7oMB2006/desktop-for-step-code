@@ -154,8 +154,8 @@ import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, S
 import { SessionHistoryReaders, historyProcessRunner } from './session-history-readers';
 import { assertReadingBudget } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
-import { forgetSessionWorkspace, migrateWorkspaceIdentity, relocatedWorkspace, relocateWorkspace, removeWorkspace, moveSessionToWorkspace,
-  registeredWorkspace, sessionProject } from './workspace-management';
+import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, migrateWorkspaceIdentity, relocatedWorkspace, relocateWorkspace,
+  removeWorkspace, moveSessionToWorkspace, registeredWorkspace, sessionProject } from './workspace-management';
 import { MAX_PROJECT_SOURCE_FOLDERS, projectSourceFolders } from '../src/project-source-folders';
 import { foldersOutsideCwd, isAvailableSourceFolder, otherProjectUsesPrimary, sourceFolderOnDisk, sourceFoldersInput } from './project-source-folders';
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
@@ -2338,7 +2338,7 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
     const canonical = task?.path ?? await workspaceDirectory(cwd);
     if ((taskId || isTaskWorktreePath(cwd) || isTaskWorktreePath(canonical)) && (!task || !sessionPath))
       throw new Error('Open this worktree from its original task');
-    const project = projectPath !== undefined ? projectPath : task ? sessionProject(preferences, taskId, task.project) ?? null
+    let project = projectPath !== undefined ? projectPath : task ? sessionProject(preferences, taskId, task.project) ?? null
       : isIndependentPath(canonical) ? null
       : rememberProject ? await projectForDirectory(canonical) ?? canonical : await sessionWorkspacePath(canonical) ?? null;
     if (!sessionPath && project && preferences.workspaceSourceFolders?.[pathKey(project)]
@@ -2351,10 +2351,25 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
       : surface === 'mini' ? await runtimes.prepare(nodePath, entry, canonical, environment, sessionPath, undefined, true)
       : await runtimes.open(nodePath, entry, canonical, environment, sessionPath, undefined, true,
         peer => (workerProject(peer) ?? null) === project);
-    if (!task && project && rememberProject && !registeredWorkspace(preferences, project)) await editWorkspaceMembership(async () => {
-      if (!registeredWorkspace(preferences, project))
-        await withHookWorkspaceChange([canonical], publish => saveWorkspaceList([project, ...preferences.workspaces], publish));
-    });
+    const requestedProject = project;
+    if (!task && requestedProject && rememberProject && (requestedProject !== canonical || !registeredWorkspace(preferences, requestedProject))) {
+      project = await editWorkspaceMembership(async () => {
+        const registered = registeredWorkspace(preferences, requestedProject);
+        if (!registered) {
+          await withHookWorkspaceChange([canonical], publish => saveWorkspaceList([requestedProject, ...preferences.workspaces], publish));
+          return requestedProject;
+        }
+        const configured = (path: string) => preferences.workspaceSourceFolders?.[pathKey(path)] !== undefined;
+        // A configured project's registration key is independent of its primary.
+        if (registered === canonical || configured(registered) || configured(canonical)) return registered;
+        const aliases = (await Promise.all(preferences.workspaces.map(async path =>
+          !configured(path) && await samePath(path, canonical) ? path : undefined))).filter((path): path is string => path !== undefined);
+        if (!aliases.includes(registered)) return registered;
+        await saveWorkspacePreferences(current => canonicalizeWorkspaceAliases(current, aliases, canonical),
+          { alias: { from: aliases[0]!, to: canonical } });
+        return canonical;
+      });
+    }
     assignSessionProject(worker.state?.sessionId, project, worker.cwd);
     selectRuntime(surface, worker);
     if (surface === 'main') preferences.workspace = project ?? canonical;

@@ -1,7 +1,7 @@
 import type { Message, RuntimeEvent, UIRequest } from '../src/contracts';
 import { remoteCommands, remoteWorkspaceLimit, type RemoteAction, type RemoteImage, type RemoteProject, type RemoteSession, type RemoteSnapshot } from '../src/remote';
 import { remoteSessionList, type RemoteListProject, type RemoteListSession } from '../src/remote-session-list';
-import type { SessionRuntime, WorkerTransport } from './session-runtimes';
+import { runtimeBinding, sameRuntimeBinding, type RuntimeBinding, type SessionRuntime, type WorkerTransport } from './session-runtimes';
 import { uniquePendingApprovalCall } from './approval-call-identity';
 import { taskOutcome } from './task-outcome';
 import { permissionApprovalPresentation, redactApprovalText } from '../src/approval-presentation';
@@ -68,7 +68,7 @@ interface Binding {
 }
 export interface RemoteMaintenanceLease {
   ready: Promise<void>;
-  finish(worker?: SessionRuntime): Promise<boolean>;
+  finish(replacement?: RuntimeBinding): Promise<boolean>;
 }
 class RemoteMaintenanceError extends Error {}
 interface Decision { target: Target; id: string; request: UIRequest; signature: string; key: string; expiresAt: number; expired?: boolean; timer?: NodeJS.Timeout }
@@ -546,32 +546,42 @@ export class RemoteManager {
     return { ready, finish: async replacement => {
       if (finished) return false;
       finished = true;
-      let activated = false;
+      let activated = false, restored = false;
+      let fresh: Target | undefined;
       try {
         await ready;
-        if (!replacement || binding.accountReselection || !active() || !binding.workspaces.includes(workspace)) return false;
-        const validReplacement = () => replacement.status === 'connected' && !replacement.failed && !replacement.interrupted
-          && !replacement.pendingUI.size && this.host.worker(replacement.id, sessionId) === replacement
+        if (!replacement || replacement.sessionId !== sessionId) return false;
+        const worker = replacement.worker;
+        const validReplacement = () => active() && !binding.accountReselection && binding.workspaces.includes(workspace)
+          && sameRuntimeBinding(replacement, runtimeBinding(worker)) && worker.status === 'connected'
+          && !worker.failed && !worker.interrupted && !worker.pendingUI.size && this.host.worker(worker.id, sessionId) === worker
           && this.host.sessions().some(session => session.sessionId === sessionId && session.workspace === workspace
-            && session.runtimeId === replacement.id);
+            && session.runtimeId === worker.id);
         if (!validReplacement()) return false;
         activated = true;
         await channel.request('sessionScope', { ...scope, active: true });
-        if (!active() || !validReplacement()) return false;
-        const fresh = this.target(replacement, target.session);
-        binding.targets.set(sessionId, fresh); replacement.remoteAttached = true;
-        this.host.ownershipChanged?.(replacement);
-        if (wasCurrent && this.routing === route && !binding.current && !binding.selecting) {
-          binding.current = fresh; this.routing = Promise.resolve(fresh);
-        }
+        if (!validReplacement()) return false;
+        fresh = this.target(worker, target.session);
+        binding.targets.set(sessionId, fresh); worker.remoteAttached = true;
+        this.host.ownershipChanged?.(worker);
+        if (wasCurrent && this.routing === route && !binding.current && !binding.selecting) binding.current = fresh;
         this.publish();
-        activated = false;
-        if (binding.current === fresh) await this.saveSelection(binding);
-        return this.binding === binding && binding.targets.get(sessionId) === fresh;
+        if (binding.current === fresh && !await this.saveSelection(binding)) return false;
+        if (!validReplacement() || binding.targets.get(sessionId) !== fresh) return false;
+        if (binding.current === fresh && this.routing === route && !binding.selecting) this.routing = Promise.resolve(fresh);
+        restored = true;
+        return true;
       } catch { return false; }
       finally {
         // Keep this session fenced until cleanup has been sent to the same helper.
-        if (activated && this.binding === binding && this.channel === channel)
+        if (!restored && fresh && this.binding === binding && binding.targets.get(sessionId) === fresh) {
+          this.retiredTargets.add(fresh);
+          this.dropTarget(binding, fresh);
+          if (binding.current === fresh) { binding.current = undefined; binding.unconfirmed = true; }
+          this.publish();
+          await this.saveSelection(binding);
+        }
+        if (!restored && activated && this.binding === binding && this.channel === channel)
           await channel.request('sessionScope', { ...scope, active: false }).catch(() => {});
         if (this.maintenance.get(sessionId) === entry) this.maintenance.delete(sessionId);
         if (this.binding === binding && this.routing === route && !binding.current) {

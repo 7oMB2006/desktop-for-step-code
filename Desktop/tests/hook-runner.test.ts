@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { copyFile, lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { after, before, test, type TestContext } from 'node:test';
 import { build } from 'esbuild';
 import { HookRunners, parseTrustedHookScript } from '../electron/hook-runner';
@@ -20,6 +23,7 @@ let jobSha256: string | undefined;
 before(async () => {
   if (process.platform !== 'win32') return;
   if (existsSync(job)) {
+    job = await realpath(job);
     jobSha256 = createHash('sha256').update(await readFile(job)).digest('hex');
     assert.equal(JSON.parse(await readFile('runtime/manifest.json', 'utf8')).windowsHookJobSha256, jobSha256);
   }
@@ -41,7 +45,8 @@ function compile(base: string) {
   }
   return compiled;
 }
-async function create(t: TestContext, interpreterSha256?: string, jobMode: 'staged' | 'missing' | 'undeclared' | 'copy' = 'staged') {
+async function create(t: TestContext, interpreterSha256?: string,
+  jobMode: 'staged' | 'missing' | 'undeclared' | 'copy' = 'staged') {
   const profile = await realpath(await mkdtemp(join(process.env.DESKTOP_TEST_SCRATCH ?? tmpdir(), 'dfsc-hook-runner-')));
   const workerPath = join(profile, 'worker.cjs');
   const localWorkerPath = join(profile, 'local-worker.cjs');
@@ -123,7 +128,7 @@ test('trusted local execution authenticates script and interpreter, strips envir
   const receipt = parseTrustedHookScript(JSON.parse(JSON.stringify(await runners.inspectLocalScript(path, args))));
   assert.equal(receipt.interpreter.kind, 'node');
   assert.equal(receipt.bytes, (await lstat(path)).size);
-  const input = { ...cases.matching, text: '\u8def\u5f84\u{1f642}'.repeat(256) };
+  const input = { ...cases.matching, text: '\u8def\u5f84\u{1f642}'.repeat(416) };
   assert.deepEqual(await runners.runLocal(receipt, input), { body: input, args, inherited: false });
   await assert.rejects(runners.runLocal({ ...receipt, interpreter: { ...receipt.interpreter, identity: '0'.repeat(64) } }, {}), { code: 'stale-script' });
   await writeFile(path, "process.stdout.write('{\"changed\": true}')");
@@ -237,15 +242,22 @@ for (const mode of ['missing', 'undeclared', 'copy'] as const) {
   });
 }
 
-test('cancelled local script cannot leave its cooperating child process running', async t => {
-  const { runners, profile } = await create(t);
-  const path = join(profile, 'local.cjs');
-  const pids = join(profile, 'pids.txt');
-  await writeFile(path, "const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 99999)'],"
-    + " { stdio: 'ignore', windowsHide: true });"
-    + " const fs = require('node:fs'), ready = process.argv[2];"
-    + " fs.writeFileSync(ready + '.part', JSON.stringify([process.pid, child.pid])); fs.renameSync(ready + '.part', ready);"
-    + " setInterval(() => {}, 99999);");
+async function startLocalProcessTree(t: TestContext, runners: HookRunners, profile: string) {
+  const invocation = await mkdtemp(join(profile, 'tree-'));
+  const path = join(invocation, 'local.cjs');
+  const pids = join(invocation, 'pids.txt');
+  const child = `
+    const fs = require('node:fs'), ready = process.argv[1];
+    const grandchild = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 99999)'],
+      { stdio: 'ignore', windowsHide: true });
+    fs.writeFileSync(ready + '.part', JSON.stringify({ supervisor: Number(process.argv[2]),
+      children: [process.ppid, process.pid, grandchild.pid] }));
+    fs.renameSync(ready + '.part', ready);
+    setInterval(() => {}, 99999);
+  `;
+  await writeFile(path, `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(child)},
+    '--', process.argv[2], String(process.ppid)], { stdio: 'ignore', windowsHide: true });
+    setInterval(() => {}, 99999);`);
   const receipt = await runners.inspectLocalScript(path, [pids]);
   const ctrl = new AbortController();
   const run = runners.runLocal(receipt, {}, ctrl.signal);
@@ -254,26 +266,103 @@ test('cancelled local script cannot leave its cooperating child process running'
     cause => new Error('Local script failed before publishing its process IDs', { cause }),
   );
   t.after(() => ctrl.abort());
-  let children: number[];
-  try {
-    for (;;) {
-      try { children = JSON.parse(await readFile(pids, 'utf8')); break; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      const early = await Promise.race([settled, delay(25)]);
-      if (early) throw early;
+  let report: { supervisor: number; children: number[] };
+  for (;;) {
+    try { report = JSON.parse(await readFile(pids, 'utf8')); break; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const early = await Promise.race([settled, delay(25)]);
+    if (early) throw early;
+  }
+  const { supervisor, children } = report;
+  assert.equal(children.length, 3);
+  assert.ok(children.every(pid => Number.isSafeInteger(pid) && pid > 0));
+  for (const pid of children) process.kill(pid, 0);
+  return { ctrl, run, children, supervisor };
+}
+
+async function watchWindowsHookMembers(t: TestContext, children: number[]) {
+  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    $handles = @([Console]::ReadLine().Split(' ') | ForEach-Object { [Diagnostics.Process]::GetProcessById([int]$_) })
+    foreach ($member in $handles) {
+      $null = $member.Handle
+      if ($member.WaitForExit(0)) { throw 'Hook member exited before cancellation' }
     }
-    assert.equal(children.length, 2);
-    assert.ok(children.every(pid => Number.isSafeInteger(pid) && pid > 0));
-    for (const pid of children) process.kill(pid, 0);
-  } finally { ctrl.abort(); }
+    [Console]::WriteLine('ready')
+    if ([Console]::ReadLine() -ne 'check') { exit 3 }
+    foreach ($member in $handles) {
+      if (-not $member.WaitForExit(0)) { throw 'Hook member still running at release' }
+    }
+  `;
+  const probe = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = createInterface({ input: probe.stdout });
+  const ready = once(lines, 'line');
+  const closed = once(probe, 'close');
+  t.after(async () => {
+    probe.stdin.destroy();
+    if (probe.exitCode === null && probe.signalCode === null) probe.kill();
+    await closed;
+  });
+  let errors = '';
+  probe.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
+  probe.stdin.write(`${children.join(' ')}\n`);
+  assert.equal(await Promise.race([ready.then(([line]) => line), closed.then(() => errors)]), 'ready');
+  return async () => {
+    probe.stdin.end('check\n');
+    assert.equal((await closed)[0], 0, errors);
+  };
+}
+
+test('cancelled local Hook Job and its descendants are gone before the release barrier opens', async t => {
+  const { runners, profile } = await create(t);
+  for (let attempt = 0; attempt < (process.platform === 'win32' ? 3 : 1); attempt++) {
+    const { ctrl, run, children } = await startLocalProcessTree(t, runners, profile);
+    const checkWindowsHandles = process.platform === 'win32' ? await watchWindowsHookMembers(t, children) : undefined;
+    ctrl.abort();
+    await assert.rejects(run, { code: 'aborted' });
+    await runners.drainCancelled();
+    if (checkWindowsHandles) await checkWindowsHandles();
+    else for (const pid of children) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
+  assert.deepEqual(await runners.runCommunity(hookFixtureWasm(cases.expected), cases.matching), cases.expected);
+});
+
+test('ordinary Windows recipes can run short-lived grandchildren without poisoning the release barrier', windowsOnly, async t => {
+  const { runners, profile } = await create(t);
+  const script = join(profile, 'short-lived.cjs');
+  const child = `
+    const spawnSync = require('node:child_process').spawnSync;
+    const cmd = require('node:path').join(process.env.SystemRoot, 'System32', 'cmd.exe');
+    for (let i = 0; i < 12; i++)
+      if (spawnSync(cmd, ['/d', '/c', 'exit', '0'], { stdio: 'ignore', windowsHide: true }).status !== 0) process.exit(1);
+  `;
+  const program = `const child = require('node:child_process').spawnSync(process.execPath,
+    ['-e', ${JSON.stringify(child)}], { stdio: 'ignore', windowsHide: true });
+    if (child.status !== 0) process.exit(1);`;
+  await writeFile(script, program);
+  const recipe = { ...await inspectHookExecutable(node), args: [script] };
+  for (let attempt = 0; attempt < 3; attempt++) await runners.runRecipe(recipe, profile);
+  await runners.drainCancelled();
+});
+
+test('supervisor death does not open the plugin barrier, even if kill-on-close cleans up', windowsOnly, async t => {
+  const { runners, profile } = await create(t);
+  const { ctrl, run, children, supervisor } = await startLocalProcessTree(t, runners, profile);
+  assert.ok(Number.isSafeInteger(supervisor) && supervisor > 0 && supervisor !== process.pid && !children.includes(supervisor));
+  process.kill(supervisor, 'SIGKILL');
+  ctrl.abort();
   await assert.rejects(run, { code: 'aborted' });
-  await runners.dispose();
+  await assert.rejects(runners.drainCancelled(), { code: 'release-unconfirmed' });
+  // OS cleanup can succeed even when its verifier cannot run. Do not substitute fixture PID evidence in production.
+  await assert.rejects(runners.drainCancelled(), { code: 'release-unconfirmed' });
   for (const pid of children) {
     const expires = Date.now() + 1500;
     for (;;) {
       try { process.kill(pid, 0); }
       catch (error: any) { assert.equal(error.code, 'ESRCH'); break; }
-      assert.ok(Date.now() < expires, 'owned child did not exit');
+      assert.ok(Date.now() < expires, 'owned fixture child did not exit');
       await delay(30);
     }
   }

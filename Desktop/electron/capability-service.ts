@@ -49,7 +49,7 @@ export class CapabilityService {
     validateImage?(bytes: Buffer, maxDimension?: number): boolean;
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
-    beforeHookPluginChange?(pluginId?: string): void;
+    beforeHookPluginChange?(pluginId?: string): void | Promise<void>;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
     hostAccountChoice?(): PluginHostSourceChoice | undefined;
@@ -148,8 +148,8 @@ export class CapabilityService {
     if (!this.options.guardRecovery) throw new Error('capability:update-recovery-required');
     await this.options.guardRecovery(pending.id, async () => {
       this.desktopRevision++;
-      this.invalidateHookInstallations(pending.id);
       try {
+        await this.invalidateHookInstallations(pending.id);
         this.options.beforePluginMutation?.();
         await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
       }
@@ -160,12 +160,12 @@ export class CapabilityService {
       }
     });
   }); }
-  private invalidateHookInstallations(pluginId?: string) {
+  private async invalidateHookInstallations(pluginId?: string) {
     if (pluginId === undefined) this.hookFingerprints.clear();
     else for (const [instance, value] of this.hookFingerprints) {
       if (value.id === pluginId) this.hookFingerprints.delete(instance);
     }
-    this.options.beforeHookPluginChange?.(pluginId);
+    await this.options.beforeHookPluginChange?.(pluginId);
   }
   hookInstallations(instances?: readonly string[]): Promise<HookInstallation[]> {
     const requested = instances && [...instances];
@@ -667,7 +667,7 @@ export class CapabilityService {
         if (policy.scope === 'runtime') this.options.beforePluginMutation?.(expected?.expectedInstance);
         if (input.action === 'plugin-install' || input.action === 'plugin-remove' || input.action === 'plugin-update') {
           hookInstallationsChanged = true;
-          if (input.action !== 'plugin-install') this.invalidateHookInstallations(input.id);
+          if (input.action !== 'plugin-install') await this.invalidateHookInstallations(input.id);
         }
         return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
           policy.scope === 'runtime');

@@ -180,6 +180,8 @@ export const localOnly = [
   // Functional catalog isolation and target verification run in protocol tests.
   'verify-plugin-target-reads.mjs',
   'verify-session-plugin-cold-start.mjs',
+  // Windows research probe requires the matching staged runtime and disposable Job fixtures.
+  'verify-shared-runtime-rpc-job.mjs',
   // Cross-package SDK startup diagnostics and an explicitly supplied StepAudio release.
   'verify-session-plugin-startup.mjs',
   'verify-stepaudio-release.mjs',

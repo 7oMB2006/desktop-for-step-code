@@ -79,6 +79,7 @@ async function fixture(t: TestContext) {
         if (!await canLaunch?.() || signal?.aborted) throw new HookRunnerError('aborted');
         return config.recipe(cwd, signal!);
       },
+      drainCancelled: async () => {},
       dispose: async () => {},
     },
     notify: () => 'suppressed' as const,
@@ -190,6 +191,50 @@ test('project and mixed-source scoping; required protection survives new or miss
     await reopened.disable(grants[0].key, grants[0].revision, () => {});
     assert.ok(await reopened.before(f.owner(), 'tool.beforeExecute', candidate));
   } finally { await reopened.dispose(); }
+});
+
+test('plugin invalidation waits runner cleanup without waiting the capability-dependent Hook queue', async t => {
+  const f = await fixture(t);
+  f.config.setPlugin([handler(grantScope), handler(automation)]);
+  await f.authorize(grantScope.id, true);
+  await f.authorize(automation.id);
+  const running = checkpoint<AbortSignal>(), proof = checkpoint<void>(), queuedLookup = checkpoint<void>();
+  f.config.run = async signal => {
+    running.release(signal);
+    await proof.wait(signal);
+    return { decision: { kind: 'continue' } };
+  };
+  const before = f.service.before(f.owner(), 'tool.beforeExecute', candidate);
+  const blocked = await running.ready;
+  const lookup = f.opts.plugins;
+  let queueEntered = false;
+  f.opts.plugins = async instances => {
+    queueEntered = true;
+    await queuedLookup.ready;
+    return lookup(instances);
+  };
+  f.service.observe(f.owner(), 'tool.finished', candidate);
+  try {
+    await until(() => queueEntered);
+    f.opts.runners.drainCancelled = async () => {
+      assert.ok(blocked.aborted, 'policy cancellation must precede native verification');
+      await proof.ready;
+    };
+    let wrote = false;
+    const writing = f.service.invalidatePluginAndDrain('fixture-hooks').then(() => { wrote = true; });
+    assert.ok(blocked.aborted);
+    await before;
+    assert.equal(wrote, false);
+    proof.release(undefined);
+    await writing;
+    assert.equal(wrote, true, 'an independent Hook queue must not block the writer');
+    f.service.pluginsChanged();
+    f.opts.runners.drainCancelled = async () => { throw new HookRunnerError('release-unconfirmed'); };
+    wrote = false;
+    await assert.rejects(f.service.invalidatePluginAndDrain('fixture-hooks').then(() => { wrote = true; }),
+      /capability:release-unconfirmed/u);
+    assert.equal(wrote, false);
+  } finally { queuedLookup.release(undefined); }
 });
 
 test('a stale disable confirmation cannot revoke the replacement protection or its live permit', async t => {

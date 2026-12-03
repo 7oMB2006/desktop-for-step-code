@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { _electron as electron } from 'playwright';
+import { readReceipts } from '../electron/plugin-files.mjs';
 import { hookFixtureWasm } from '../tests/fixtures/hook-runner-wasm.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
@@ -78,6 +81,15 @@ const queueProtection = { ...observer, handler: 'guard-steered-prompt' };
 const idleQueueGuard = { ...observer, handler: 'guard-idle-queued-prompt' };
 const automation = { id: 'dfsc-fixture-automation', name: 'Fixture Automation', handler: 'after-fixture-write' };
 const guard = { id: 'dfsc-fixture-guard', name: 'Fixture Guard', handler: 'guard-fixture-write' };
+const guardRecipe = { ...guard, handler: 'hold-guard-old-manifest' };
+const powerShell = process.platform === 'win32'
+  ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe') : undefined;
+const guardLockRequest = join(profile, 'guard-lock-request');
+const guardLockWitness = join(profile, 'guard-lock-witness.json');
+const guardManifest = join(runtime, 'plugins', guard.id, 'step.plugin.json');
+const psLiteral = value => `'${value.replaceAll("'", "''")}'`;
+const psArgs = script => ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+  Buffer.from(script, 'utf16le').toString('base64')];
 const packages = [observer, automation, guard];
 await json(join(market, '.step-plugin/marketplace.json'), {
   name: 'dfsc-runtime-test-market',
@@ -166,10 +178,16 @@ await publish(automation, '1.0.0', { on: 'tool.finished', match: { category: 'wr
   hookFixtureWasm({}, { cases: [{ tokens: [pathToken('automation-target.txt'), '"outcome":"returned"'], response: effects }] }));
 const guardScope = { on: 'tool.beforeExecute', origins: ['local', 'subagent'], match: { category: 'write' },
   fields: ['tool.projectPath'], amend: ['tool.projectPath'] };
+const guardLockHandlers = powerShell ? [{
+  id: guardRecipe.handler, scope: { on: 'tool.finished', match: { category: 'write' },
+    fields: ['tool.projectPath'], actions: [effectActions[0]] },
+  bytes: hookFixtureWasm({}, { cases: [{ tokens: [pathToken('guard-control.txt'), '"outcome":"returned"'],
+    response: { actions: [{ id: 'recipe', params: {} }] } }] }),
+}] : [];
 const blockPaths = names => names.map(name => ({ tokens: [pathToken(name)], response: respond('block') }));
 await publish(guard, '1.0.0', guardScope, hookFixtureWasm(respond('continue'), {
   cases: blockPaths(['guarded.txt', 'guarded-child.txt']),
-}));
+}), guardLockHandlers);
 const versions = { before: commit('Three independent managed Hook fixture packages') };
 
 const scenarios = new Map([
@@ -300,6 +318,47 @@ async function until(read, accepts, label, timeout = 25000) {
     await delay(60);
   } while (Date.now() < deadline);
   assert.fail(`Timed out waiting for ${label}`);
+}
+async function withGuardLock(apply) {
+  const { pid, started } = await until(() => readFile(guardLockWitness, 'utf8').then(JSON.parse).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  }), Boolean, 'the updated plugin recipe holding its old manifest');
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  assert.match(started, /^[0-9]+$/u);
+  // Retain the original process handle; a fresh PID lookup after the transaction is not an exit check.
+  const probe = spawn(powerShell, psArgs(`
+    $ErrorActionPreference = 'Stop'
+    $member = [Diagnostics.Process]::GetProcessById(${pid})
+    $null = $member.Handle
+    if ($member.StartTime.ToUniversalTime().Ticks.ToString() -ne '${started}' -or $member.WaitForExit(0)) {
+      throw 'The original Hook descendant is not live'
+    }
+    try {
+      [IO.File]::Open(${psLiteral(guardManifest)}, 'Open', 'ReadWrite', 'Read').Dispose()
+      throw 'The Hook descendant did not lock the installed manifest'
+    } catch [IO.IOException] {
+      if (($_.Exception.HResult -band 0xffff) -ne 32) { throw }
+    }
+    [Console]::WriteLine('locked')
+    if ([Console]::ReadLine() -ne 'committed') { exit 3 }
+    if (-not $member.WaitForExit(0)) { throw 'Hook descendant still running after plugin commit' }
+  `), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], timeout: 35000 });
+  const lines = createInterface({ input: probe.stdout });
+  const ready = once(lines, 'line');
+  let errors = '';
+  probe.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
+  probe.on('error', error => { errors += String(error); });
+  probe.stdin.on('error', error => { errors += String(error); });
+  const closed = new Promise(done => probe.once('close', done));
+  try {
+    assert.equal(await Promise.race([ready.then(([line]) => line), closed.then(() => errors)]), 'locked');
+    await apply();
+    probe.stdin.end('committed\n');
+    assert.equal(await closed, 0, errors);
+  } finally {
+    if (probe.exitCode === null && probe.signalCode === null) probe.kill();
+    await closed;
+  }
 }
 async function navigate(fixture) {
   await page.locator(`[data-reorder-kind="session"][data-reorder-id="${fixture.id}"] > button`).first().click();
@@ -495,7 +554,32 @@ try {
   mark('B: successful native write triggers the separately approved fixed recipe, artifact, and HTTP profile');
   const autoRef = await install(automation);
   const runnable = await realpath(process.execPath);
-  const args = ['-e', `const fs=require('node:fs');if(fs.readFileSync('automation-target.txt','utf8')!==${JSON.stringify(contentCanary)})process.exit(2);fs.appendFileSync('recipe-witness.txt','recipe-observed-write\\n');`];
+  const recipeScript = join(profile, 'approved-fixture-recipe.cjs');
+  await writeFile(recipeScript, `
+    const fs = require('node:fs');
+    ${powerShell ? `
+    if (fs.existsSync(${JSON.stringify(guardLockRequest)})) {
+      fs.unlinkSync(${JSON.stringify(guardLockRequest)});
+      if (fs.readFileSync('guard-control.txt', 'utf8') !== ${JSON.stringify(contentCanary)}) process.exit(2);
+      const child = require('node:child_process').spawn(${JSON.stringify(powerShell)}, ${JSON.stringify(psArgs(`
+        $ErrorActionPreference = 'Stop'
+        $stream = [IO.File]::Open(${psLiteral(guardManifest)}, 'Open', 'Read', 'Read')
+        try {
+          $current = [Diagnostics.Process]::GetCurrentProcess()
+          $record = @{pid = $PID; started = $current.StartTime.ToUniversalTime().Ticks.ToString()} | ConvertTo-Json -Compress
+          [IO.File]::WriteAllText(${psLiteral(`${guardLockWitness}.part`)}, $record)
+          [IO.File]::Move(${psLiteral(`${guardLockWitness}.part`)}, ${psLiteral(guardLockWitness)})
+          Start-Sleep -Seconds 75
+        } finally { $stream.Dispose() }
+      `))}, { stdio: 'ignore', windowsHide: true });
+      child.on('exit', () => { process.exitCode = 3; });
+    } else` : ''}
+    {
+      if (fs.readFileSync('automation-target.txt', 'utf8') !== ${JSON.stringify(contentCanary)}) process.exit(2);
+      fs.appendFileSync('recipe-witness.txt', 'recipe-observed-write\\n');
+    }
+  `);
+  const args = [recipeScript];
   await nativeResponses({ picker: [runnable], confirm: [true] });
   const recipe = (await ipc('hookRuntimeAddResource', { kind: 'command.runRecipe', projectRef, name: 'Fixture recipe', args }))
     .resources.find(row => row.kind === 'command.runRecipe');
@@ -537,8 +621,6 @@ try {
   const oldRef = await install(guard);
   const originalGuard = (await pluginSettings(oldRef)).handlers[0];
   await grant(oldRef, guard, { protection: true });
-  await turn(primary, 'guard-control');
-  await written('guard-control.txt');
   await turn(primary, 'guard-block');
   await absent(join(project, 'guarded.txt'));
   await checkHistory(guard.handler, 'blocked', 'tool.beforeExecute');
@@ -555,15 +637,36 @@ try {
   await publish(guard, '1.1.0', guardScope, hookFixtureWasm(respond('continue'), {
     cases: [{ tokens: [pathToken('move-me.txt')], response: respond('amend', { path: 'final-target.txt' }) },
       { tokens: [pathToken('stop-before-confirm.txt')], response: respond('amend', { path: 'stopped-final-target.txt' }) }],
-  }));
+  }), guardLockHandlers);
   versions.after = commit('Update only the independent guard package');
   assert.deepEqual(git('diff', '--name-only', versions.before, versions.after).split(/\r?\n/u).sort(),
     [`plugins/${guard.id}/hooks/${guard.handler}.wasm`, `plugins/${guard.id}/step.plugin.json`]);
   await mutate({ action: 'plugin-check-updates' });
   const previous = await until(() => installed(guard.id), row => row?.update?.status === 'available', 'the marketplace update');
-  const preflight = await ipc('pluginUpdatePreflight', { id: guard.id, ref: previous.package.ref, candidate: previous.update.ref });
-  assert.equal(preflight.readiness, 'ready');
-  assert.equal((await ipc('pluginUpdateApply', { token: preflight.token, release: false })).installation, 'committed');
+  const guardReceipt = async () => (await readReceipts(runtime)).installations
+    .find(row => row.id === guard.id && row.state === 'installed');
+  const oldReceipt = await guardReceipt();
+  assert.equal(oldReceipt.folder, guard.id);
+  assert.equal(JSON.parse(await readFile(guardManifest, 'utf8')).version, '1.0.0');
+  if (powerShell) {
+    await grant(previous.package.ref, guardRecipe, { bindings: { recipe: recipe.id } });
+    await writeFile(guardLockRequest, '', { flag: 'wx' });
+  }
+  await turn(primary, 'guard-control');
+  await written('guard-control.txt');
+  const applyGuardUpdate = async () => {
+    const preflight = await ipc('pluginUpdatePreflight', { id: guard.id, ref: previous.package.ref, candidate: previous.update.ref });
+    assert.equal(preflight.readiness, 'ready');
+    assert.equal((await ipc('pluginUpdateApply', { token: preflight.token, release: false })).installation, 'committed');
+  };
+  if (powerShell) {
+    await withGuardLock(applyGuardUpdate);
+    checks.push('C: Windows plugin update replaces a manifest previously locked by its own approved Hook descendant');
+  } else await applyGuardUpdate();
+  const newReceipt = await guardReceipt();
+  assert.equal(newReceipt.folder, oldReceipt.folder);
+  assert.notEqual(newReceipt.fingerprint, oldReceipt.fingerprint);
+  assert.equal(JSON.parse(await readFile(guardManifest, 'utf8')).version, '1.1.0');
   const next = await until(() => installed(guard.id), row => row?.version === '1.1.0', 'the replaced package receipt');
   const newRef = next.package.ref;
   assert.notEqual(newRef, previous.package.ref);
@@ -572,6 +675,11 @@ try {
   assert.deepEqual(replacement.handlers[0].scope, originalGuard.scope);
   assert.notEqual(replacement.handlers[0].revision, originalGuard.revision);
   assert.ok(replacement.grants.some(row => row.protection && !row.available));
+  if (powerShell) {
+    const staleRecipe = replacement.grants.find(row => row.scope.id === guardRecipe.handler);
+    assert.ok(staleRecipe && !staleRecipe.available);
+    await disable(staleRecipe);
+  }
   await assert.rejects(ipc('hookRuntimeAuthorize', { ref: newRef, projectRef, protection: true,
     handlerId: guard.handler, revision: originalGuard.revision, bindings: {} }), /hooks:stale/u);
   await turn(primary, 'guard-stale');

@@ -55,6 +55,7 @@ export class HookRunners {
   private source?: string;
   private localSource?: string;
   private disposed = false;
+  private releaseUnconfirmed = false;
   constructor(node: string, private readonly scratch: string, options: Options = {}) {
     this.interpreter = new HookExecutableIdentity(node, options.interpreterSha256);
     this.workerPath = options.workerPath ?? join(__dirname, 'hook-runner-worker.cjs');
@@ -76,6 +77,7 @@ export class HookRunners {
     outer?.addEventListener('abort', aborted, { once: true });
     const timer = setTimeout(() => controller.abort(new HookRunnerError('timed-out')), deadline);
     const operation = Promise.resolve().then(() => work(controller.signal)).catch(error => {
+      if (error instanceof HookRunnerError && error.code === 'release-unconfirmed') this.releaseUnconfirmed = true;
       if (controller.signal.aborted) throw controller.signal.reason;
       throw error instanceof HookRunnerError ? error : new HookRunnerError('unavailable');
     });
@@ -215,6 +217,21 @@ export class HookRunners {
         }
       }
     });
+  }
+
+  async drainCancelled() {
+    // Policy cancellation is synchronous; only wait on runner work it already invalidated.
+    const cancelled = [...this.active.keys()].filter(({ controller }) => controller.signal.aborted);
+    if (cancelled.length) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([Promise.all(cancelled.map(({ done }) => done)), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new HookRunnerError('release-unconfirmed')), 20_000);
+        })]);
+      } finally { clearTimeout(timer); }
+    }
+    // A completed request with unknown OS cleanup must not be mistaken for a released job.
+    if (this.releaseUnconfirmed) throw new HookRunnerError('release-unconfirmed');
   }
 
   async dispose() {

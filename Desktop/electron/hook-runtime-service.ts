@@ -81,7 +81,7 @@ interface Options {
   projects(): Promise<HookProject[]>;
   projectRoot(ref: string): Promise<string | undefined>;
   plugins(instances?: readonly string[]): Promise<HookInstallation[]>;
-  runners: Pick<HookRunners, 'inspectLocalScript' | 'validateCommunity' | 'runCommunity' | 'runLocal' | 'runRecipe' | 'dispose'>;
+  runners: Pick<HookRunners, 'inspectLocalScript' | 'validateCommunity' | 'runCommunity' | 'runLocal' | 'runRecipe' | 'drainCancelled' | 'dispose'>;
   notify(owner: HookRuntimeOwner, eventId: string): HookDeliveryStatus;
 }
 interface GrantAuthority {
@@ -140,6 +140,13 @@ export class HookRuntimeService {
     this.changing.set(id ?? '*', this.epoch);
     this.panelRows.clear();
     this.state.clear();
+  }
+
+  async invalidatePluginAndDrain(id?: string) {
+    this.invalidatePlugin(id);
+    // Hook queues may themselves be awaiting the capability operation's serialization queue.
+    try { await this.options.runners.drainCancelled(); }
+    catch { throw new Error('capability:release-unconfirmed'); }
   }
 
   pluginsChanged() { this.changing.clear(); }

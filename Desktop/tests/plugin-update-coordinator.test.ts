@@ -6,8 +6,8 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
 import { PluginUpdateCoordinator } from '../electron/plugin-update-coordinator';
-import { BackgroundCommandStateError, BackgroundCommandsRunningError, RuntimeIdleError, runtimeUpdateTarget, sameRuntimeUpdateTarget,
-  type RuntimeUpdateLease, type RuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes } from '../electron/session-runtimes';
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, RuntimeIdleError, runtimeBinding, sameRuntimeBinding,
+  type RuntimeBinding, type RuntimeUpdateLease, type SessionRuntime, type SessionRuntimes } from '../electron/session-runtimes';
 import type { PluginUpdateOperation, PluginUpdateRequest } from '../src/plugin-update';
 import type { ToolStartup } from '../src/runtime-startup';
 
@@ -42,6 +42,7 @@ function fixture(config: {
   failMutation?: boolean;
   remoteHandoff?: boolean;
   failForwarding?: boolean;
+  duringForwarding?: (owner: RuntimeBinding) => void;
   releaseSupported?: boolean;
   now?: () => number;
 } = {}) {
@@ -71,12 +72,12 @@ function fixture(config: {
     return worker;
   });
   const workerMap = new Map(workers.map(worker => [worker.id, worker]));
-  const isUpdateTargetCurrent = (target: RuntimeUpdateTarget) => workerMap.get(target.worker.id) === target.worker
-    && sameRuntimeUpdateTarget(target, runtimeUpdateTarget(target.worker));
+  const isBindingCurrent = (target: RuntimeBinding) => workerMap.get(target.worker.id) === target.worker
+    && sameRuntimeBinding(target, runtimeBinding(target.worker));
   const pool = {
     workers: workerMap,
     hasUnreleasedTransports: false,
-    isUpdateTargetCurrent,
+    isBindingCurrent,
     readStartup(worker: SessionRuntime) { return worker.rpc.request('desktop_startup'); },
     async assertIdle(worker: SessionRuntime, options: { stopHost?: boolean }) {
       record('idle', { runtimeId: worker.id });
@@ -100,12 +101,12 @@ function fixture(config: {
           throw new Error('Session operation in progress');
       }
     },
-    async releaseForUpdate(affected: readonly RuntimeUpdateTarget[], leases: RuntimeUpdateLease[],
-      beforeStop: (target: RuntimeUpdateTarget) => Promise<void>) {
+    async releaseForUpdate(affected: readonly RuntimeBinding[], leases: RuntimeUpdateLease[],
+      beforeStop: (target: RuntimeBinding) => Promise<void>) {
       for (let index = 0; index < affected.length; index++) {
         const target = affected[index], { worker } = target;
         await beforeStop(target);
-        if (!isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+        if (!isBindingCurrent(target)) throw new Error('capability:runtime-changed');
         record('release', { runtimeId: worker.id });
         worker.status = 'disconnected';
         if (index === config.failReleaseAt) {
@@ -113,12 +114,17 @@ function fixture(config: {
           throw new Error('capability:release-unconfirmed');
         }
         worker.mutating = true;
-        const lease = { worker, rpc: worker.rpc, sessionId: worker.state!.sessionId } as RuntimeUpdateLease;
+        const lease = { ...target, sessionId: worker.state!.sessionId } as RuntimeUpdateLease;
         leases.push(lease); confirmed.add(lease); released.push(worker.id);
       }
     },
     isReleasedForUpdate(lease: RuntimeUpdateLease) {
-      return confirmed.has(lease) && lease.worker.status === 'disconnected' && lease.worker.mutating;
+      return confirmed.has(lease) && isBindingCurrent(lease) && lease.worker.status === 'disconnected' && lease.worker.mutating;
+    },
+    finishRuntimeReplacement(binding: RuntimeBinding, announce: boolean) {
+      assert.ok(isBindingCurrent(binding));
+      record(announce ? `hook-open-${binding.worker.remoteAttached ? 'remote' : 'local'}` : 'hook-open-suppressed',
+        { runtimeId: binding.worker.id });
     },
   } as unknown as SessionRuntimes;
   const checked: Checked = {
@@ -146,10 +152,13 @@ function fixture(config: {
       pauseForMaintenance(worker: SessionRuntime) {
         record('remote-pause', { runtimeId: worker.id });
         worker.remoteAttached = false;
-        return { ready: Promise.resolve(), async finish(replacement?: SessionRuntime) {
+        return { ready: Promise.resolve(), async finish(replacement?: RuntimeBinding) {
           record('remote-finish', { runtimeId: worker.id });
           if (!replacement || config.failForwarding) return false;
-          replacement.remoteAttached = true;
+          assert.equal(replacement.worker, worker);
+          config.duringForwarding?.(replacement);
+          if (!isBindingCurrent(replacement)) return false;
+          worker.remoteAttached = true;
           return true;
         } };
       },
@@ -162,6 +171,8 @@ function fixture(config: {
       if (restores++ === config.failRestoreAt) throw new Error('Restoration failed');
       lease.worker.status = 'connected';
       confirmed.delete(lease);
+      lease.worker.rpc = { ...lease.rpc };
+      return runtimeBinding(lease.worker);
     },
     async refreshed() { refreshes++; record('refresh'); },
     async mutate(input, guard, proof) {
@@ -493,6 +504,8 @@ for (const removal of [false, true]) {
     assert.deepEqual(f.events.filter(event => ['remote-pause', 'release', 'restore', 'remote-finish'].includes(event.kind))
       .map(event => [event.kind, event.runtimeId, event.locked]), ['remote-pause', 'release', 'restore', 'remote-finish']
       .map(kind => [kind, f.workers[0].id, true]));
+    assert.deepEqual(f.events.filter(event => event.kind.startsWith('hook-open')),
+      [{ kind: 'hook-open-remote', runtimeId: f.workers[0].id, locked: false }]);
     assert.equal(f.workers[1].remoteAttached, true);
   });
 }
@@ -503,6 +516,19 @@ test('Remote forwarding failure does not make a committed plugin operation retry
   const result = await f.coordinator.apply({ token: preview.token, release: true });
   assert.deepEqual([result.phase, result.installation, result.sessions[0].restoration, result.sessions[0].remote],
     ['attention', 'committed', 'restored', 'not-restored']);
+  assert.deepEqual(f.events.filter(event => event.kind.startsWith('hook-open')),
+    [{ kind: 'hook-open-suppressed', runtimeId: f.workers[0].id, locked: false }]);
+});
+
+test('transport replacement during Remote handoff cannot inherit restoration', async () => {
+  const f = fixture({ remoteHandoff: true, workers: [{ remote: true }],
+    duringForwarding: owner => { owner.worker.rpc = { ...owner.rpc }; } });
+  const preview = await f.coordinator.preflight(request);
+  const result = await f.coordinator.apply({ token: preview.token, release: true });
+  assert.deepEqual([result.phase, result.installation, result.sessions[0].restoration, result.sessions[0].remote],
+    ['attention', 'committed', 'unknown', 'not-restored']);
+  assert.equal(f.workers[0].remoteAttached, false);
+  assert.equal(f.events.some(event => event.kind.startsWith('hook-open')), false);
 });
 
 test('a new Remote attachment cannot extend previously confirmed restart scope', async () => {
@@ -626,6 +652,8 @@ test('a failed restoration does not prevent later leases from being restored', a
   const result = await f.coordinator.apply({ token: preview.token, release: true });
   assert.deepEqual(f.restored, f.workers.map(worker => worker.id));
   assert.deepEqual(result.sessions.map(session => session.restoration), ['failed', 'restored', 'restored']);
+  assert.deepEqual(f.events.filter(event => event.kind.startsWith('hook-open')).map(event => [event.kind, event.runtimeId]),
+    f.workers.slice(1).map(worker => ['hook-open-local', worker.id]));
   assert.equal(result.installation, 'committed');
   assert.equal(result.phase, 'attention');
   assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package update');

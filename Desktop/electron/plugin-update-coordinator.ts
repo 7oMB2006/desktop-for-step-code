@@ -5,17 +5,16 @@ import type { PluginUpdateCompatibility, PluginUpdateOperation, PluginUpdatePref
   PluginUpdateSession } from '../src/plugin-update';
 import { pluginUpdateSessionReasons } from '../src/plugin-update';
 import { BackgroundCommandsRunningError, BackgroundCommandStateError, RuntimeIdleError,
-  runtimeUpdateTarget, sameRuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes,
-  type RuntimeUpdateLease, type RuntimeUpdateTarget } from './session-runtimes';
+  runtimeBinding, sameRuntimeBinding, type RuntimeBinding, type RuntimeUpdateLease, type SessionRuntime, type SessionRuntimes } from './session-runtimes';
 import { assertPluginUnused, inspectPluginHolding } from './plugin-ownership';
 import type { CapabilityGuard } from './capability-policy';
 import type { CapabilityGate } from './capability-gate';
 import type { RemoteMaintenanceLease, RemoteManager } from './remote-manager-core';
 
 type Checked = PluginUpdateCompatibility & { stamp: string; identity: string; version: string; scope: 'runtime' | 'theme' };
-type Owner = { target: RuntimeUpdateTarget; remote: boolean };
-type Observation = { sessions: PluginUpdateSession[]; affected: RuntimeUpdateTarget[]; owners: Owner[]; blockers: string[] };
-type ObservationRow = { session?: PluginUpdateSession; target?: RuntimeUpdateTarget; owner?: Owner; blocker?: string };
+type Owner = { target: RuntimeBinding; remote: boolean };
+type Observation = { sessions: PluginUpdateSession[]; affected: RuntimeBinding[]; owners: Owner[]; blockers: string[] };
+type ObservationRow = { session?: PluginUpdateSession; target?: RuntimeBinding; owner?: Owner; blocker?: string };
 type Preview<Request> = { input: Request; checked: Checked; observation: Observation; expires: number };
 type Waiting<Request> = { preview: Preview<Request>; operation: PluginUpdateOperation; expires: number };
 const waitMs = 30 * 60_000;
@@ -67,7 +66,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     acquire(): () => void;
     external(worker: SessionRuntime): boolean;
     canRestore(): boolean;
-    restore(lease: RuntimeUpdateLease): Promise<void>;
+    restore(lease: RuntimeUpdateLease): Promise<RuntimeBinding>;
     remote?: Pick<RemoteManager, 'maintenanceBlocker' | 'pauseForMaintenance'>;
     refreshed(): Promise<void>;
     releaseSupported?: boolean;
@@ -85,7 +84,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
   private async observe(id: string, scope: Checked['scope']): Promise<Observation> {
     if (scope === 'theme') return { sessions: [], affected: [], owners: [], blockers: [] };
     const { pool } = this.options;
-    const targets = [...pool.workers.values()].map(runtimeUpdateTarget);
+    const targets = [...pool.workers.values()].map(runtimeBinding);
     const draining = pool.hasUnreleasedTransports;
     const rows = await Promise.all(targets.map(async (target): Promise<ObservationRow> => {
       const { worker, sessionId } = target;
@@ -108,7 +107,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       try { await pool.assertIdle(worker, { stopHost: affected, allowRemote: !affected, previewRemotePause: remotePause,
         resources: true, verifyState: true }); }
       catch (error) {
-        if (pool.isUpdateTargetCurrent(target) && worker.status === 'connected') {
+        if (pool.isBindingCurrent(target) && worker.status === 'connected') {
           if (error instanceof BackgroundCommandsRunningError)
             return issue('busy', 'background-commands-running', 'background-commands-running');
           if (error instanceof RuntimeIdleError && !(error instanceof BackgroundCommandStateError)) return busy();
@@ -134,7 +133,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     const owners = rows.flatMap(row => row.owner ? [row.owner] : []);
     const blockers = rows.flatMap(row => row.blocker ? [row.blocker] : []);
     if (draining || pool.hasUnreleasedTransports) blockers.push('runtime-cleanup-unconfirmed');
-    if (targets.length !== pool.workers.size || targets.some(target => !pool.isUpdateTargetCurrent(target))) blockers.push('runtime-changed');
+    if (targets.length !== pool.workers.size || targets.some(target => !pool.isBindingCurrent(target))) blockers.push('runtime-changed');
     return { sessions, affected, owners, blockers: [...new Set(blockers)] };
   }
   async preflight(input: Request): Promise<PluginUpdatePreflight> {
@@ -207,7 +206,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       if (this.waiting !== waiting) return false;
       if (observation.blockers.includes('runtime-changed')) return false;
       const newOwner = observation.owners.some(owner => !preview.observation.owners.some(approved =>
-        sameRuntimeUpdateTarget(approved.target, owner.target) && approved.remote === owner.remote));
+        sameRuntimeBinding(approved.target, owner.target) && approved.remote === owner.remote));
       if (newOwner) { this.finishWaiting(waiting, 'capability:runtime-changed'); return false; }
       waiting.operation.sessions = observation.sessions.map(item => ({ ...item, restoration: 'pending' }));
       if (observation.blockers.length) {
@@ -288,7 +287,8 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     this.running = true;
     if (this.waitingResult?.pluginId === preview.input.id) this.waitingResult = undefined;
     const leases: RuntimeUpdateLease[] = [];
-    const remoteLeases = new Map<string, { target: RuntimeUpdateTarget; lease: RemoteMaintenanceLease }>();
+    const remoteLeases = new Map<string, { target: RuntimeBinding; lease: RemoteMaintenanceLease }>();
+    const replacements = new Map<string, RuntimeBinding>();
     let releaseStarted = false;
     this.operation = { id: input.token, pluginId: preview.input.id, version: preview.checked.version,
       phase: 'releasing', installation: 'unchanged', sessions: preview.observation.sessions.map(session =>
@@ -322,7 +322,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               const current = await this.observe(id, preview.checked.scope);
               if (current.blockers.length) throw new Error(`capability:${current.blockers[0]}`);
               if (current.affected.length && !input.release || current.affected.length !== preview.observation.affected.length
-                || current.affected.some(target => !preview.observation.affected.some(previous => sameRuntimeUpdateTarget(target, previous))
+                || current.affected.some(target => !preview.observation.affected.some(previous => sameRuntimeBinding(target, previous))
                   || Boolean(current.sessions.find(row => row.runtimeId === target.worker.id)?.remotePause)
                     !== Boolean(preview.observation.sessions.find(row => row.runtimeId === target.worker.id)?.remotePause)))
                 throw new Error('capability:runtime-changed');
@@ -373,7 +373,14 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               const item = this.operation!.sessions.find(session => session.runtimeId === lease.worker.id);
               if (!item) continue;
               if (!this.options.canRestore()) { item.restoration = 'unknown'; continue; }
-              try { await this.options.restore(lease); item.restoration = 'restored'; }
+              try {
+                const binding = await this.options.restore(lease);
+                if (binding.worker !== lease.worker || binding.sessionId !== lease.sessionId
+                  || !this.options.pool.isBindingCurrent(binding) || binding.worker.status !== 'connected')
+                  throw new Error('capability:runtime-changed');
+                replacements.set(item.runtimeId, binding);
+                item.restoration = 'restored';
+              }
               catch { item.restoration = 'failed'; }
               await this.persistProgress();
             }
@@ -381,14 +388,28 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               const paused = remoteLeases.get(item.runtimeId);
               if (!paused) continue;
               const { target, lease } = paused;
-              const unchanged = item.restoration === 'pending' && this.options.pool.isUpdateTargetCurrent(target);
-              const safe = this.operation!.installation !== 'unknown' && (item.restoration === 'restored' || unchanged);
-              item.remote = await lease.finish(safe ? target.worker : undefined).catch(() => false) ? 'restored' : 'not-restored';
+              const replacement = replacements.get(item.runtimeId);
+              const ownerToResume = replacement ?? (item.restoration === 'pending' ? target : undefined);
+              const safe = this.operation!.installation !== 'unknown' && ownerToResume
+                && this.options.pool.isBindingCurrent(ownerToResume);
+              item.remote = await lease.finish(safe ? ownerToResume : undefined).catch(() => false) ? 'restored' : 'not-restored';
+              if (replacement && !this.options.pool.isBindingCurrent(replacement)) item.restoration = 'unknown';
               await this.persistProgress();
             }
           }
         } finally { unlock?.(); }
       });
+      for (const item of this.operation.sessions) {
+        const binding = replacements.get(item.runtimeId);
+        if (!binding) continue;
+        if (!this.options.pool.isBindingCurrent(binding) || binding.worker.status !== 'connected') {
+          item.restoration = 'unknown';
+          if (item.remote === 'restored') item.remote = 'not-restored';
+          continue;
+        }
+        this.options.pool.finishRuntimeReplacement(binding, item.remotePause
+          ? item.remote === 'restored' && Boolean(binding.worker.remoteAttached) : !binding.worker.remoteAttached);
+      }
       await this.options.refreshed();
     } catch (error) {
       this.operation.error = failure(error);

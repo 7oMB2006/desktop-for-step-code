@@ -3,7 +3,7 @@ import { appendFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { SessionRuntimes, runtimeUpdateTarget, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
+import { SessionRuntimes, runtimeBinding, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { HistoryEntry } from '../electron/session-branching';
 import type { TaskWorkspace } from '../electron/task-workspaces';
 import type { Message, Model, PermissionPreset, RuntimeEvent, RuntimeState, SessionStats } from '../src/contracts';
@@ -217,7 +217,7 @@ test('cold task open refuses altered binding metadata before starting the transp
 
 async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   const leases: RuntimeUpdateLease[] = [];
-  await pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases);
+  await pool.releaseForUpdate([runtimeBinding(worker)], leases);
   assert.equal(leases.length, 1);
   assert.equal(pool.isReleasedForUpdate(leases[0]), true);
   return leases[0];
@@ -310,13 +310,32 @@ test('a replacement during release validation cannot inherit the stop authorizat
   const f = await fixture(t);
   const first = await f.open('first'), second = await f.open('second');
   const leases: RuntimeUpdateLease[] = [];
-  await assert.rejects(f.pool.releaseForUpdate([first, second].map(runtimeUpdateTarget), leases, async target => {
+  await assert.rejects(f.pool.releaseForUpdate([first, second].map(runtimeBinding), leases, async target => {
     if (target.worker === second) second.rpc = { ...second.rpc, stopForUpdate: async () => assert.fail('replacement stopped') };
   }), /runtime-changed/);
   assert.equal(leases.length, 1);
   assert.equal(leases[0].worker, first);
   assert.equal(f.transports[1].updateStopCalls, 0);
   second.rpc = f.transports[1];
+});
+
+test('a removed runtime cannot issue an update lease even if its old process has stopped', async t => {
+  const f = await fixture(t);
+  const worker = await f.open('affected');
+  const unrelated = await f.open('unrelated');
+  const started = deferred<void>(), stopped = deferred<void>();
+  worker.rpc.stopForUpdate = async () => { started.resolve(); await stopped.promise; };
+  const leases: RuntimeUpdateLease[] = [];
+  const release = f.pool.releaseForUpdate([runtimeBinding(worker)], leases);
+  await started.promise;
+  await assert.rejects(f.pool.assertUpdateIdle([]), /runtime-cleanup-unconfirmed/);
+  const removing = f.pool.remove(worker);
+  stopped.resolve();
+  await removing;
+  await assert.rejects(release, /runtime-changed/);
+  assert.deepEqual(leases, []);
+  assert.equal(unrelated.status, 'connected');
+  assert.equal(f.transports[1].stopCalls + f.transports[1].updateStopCalls, 0);
 });
 
 for (const missing of ['file', 'empty-file', 'path-with-messages', 'path-with-leaf', 'empty-session'] as const) {
@@ -335,7 +354,7 @@ for (const missing of ['file', 'empty-file', 'path-with-messages', 'path-with-le
     const savedLeaf = worker.leafId;
     const leases: RuntimeUpdateLease[] = [];
     assert.throws(() => f.pool.assertUpdateRestorable(worker), /capability:runtime-history-unavailable/);
-    await assert.rejects(f.pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases), /capability:runtime-history-unavailable/);
+    await assert.rejects(f.pool.releaseForUpdate([runtimeBinding(worker)], leases), /capability:runtime-history-unavailable/);
     assert.deepEqual(leases, []);
     assert.equal(transport.updateStopCalls, 0);
     assert.equal(transport.stopCalls, 0);
@@ -393,6 +412,34 @@ test('background update restoration preserves navigation, unread state, recency 
   assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
 });
 
+for (const outcome of ['local', 'remote', 'remote-failed', 'history-failed'] as const) {
+  test(`replacement Hook ownership follows confirmed restoration (${outcome})`, async t => {
+    const opened: { rpc: WorkerTransport; origin: string }[] = [];
+    const f = await fixture(t, { desktopHookOpened: worker => {
+      opened.push({ rpc: worker.rpc, origin: worker.remoteAttached ? 'remote' : 'local' });
+    } });
+    const worker = await f.open();
+    const initial = opened[0];
+    const lease = await release(f.pool, worker);
+    if (outcome === 'history-failed') {
+      await assert.rejects(f.restore(lease, { changedLeaf: true }), /history restoration is unconfirmed/);
+      assert.deepEqual(opened, [initial]);
+      assert.equal(worker.status, 'disconnected');
+      return;
+    }
+    const replacement = await f.restore(lease);
+    assert.notEqual(replacement.rpc, initial.rpc);
+    assert.ok(f.pool.isBindingCurrent(replacement));
+    assert.deepEqual(opened, [initial]);
+    await assert.rejects(f.pool.assertDesktopHookAdmission(worker, 'goal'), /restoration is not confirmed/);
+    worker.remoteAttached = outcome === 'remote';
+    f.pool.finishRuntimeReplacement(replacement, outcome !== 'remote-failed');
+    f.pool.finishRuntimeReplacement(replacement);
+    assert.deepEqual(opened, outcome === 'remote-failed' ? [initial] : [initial, { rpc: replacement.rpc, origin: outcome }]);
+    await f.pool.assertDesktopHookAdmission(worker, 'local');
+  });
+}
+
 test('release after a completed turn restores its saved reply even if the Desktop leaf is stale', async t => {
   const f = await fixture(t);
   const worker = await f.open();
@@ -428,7 +475,7 @@ test('release does not interrupt a runtime if its saved history cannot be read',
   const transport = f.transports[0], request = transport.request.bind(transport);
   transport.request = (type, args) => type === 'get_entries' ? Promise.reject(new Error('Fixture read failed')) : request(type, args);
   const leases: RuntimeUpdateLease[] = [];
-  await assert.rejects(f.pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases), /capability:runtime-history-unavailable/);
+  await assert.rejects(f.pool.releaseForUpdate([runtimeBinding(worker)], leases), /capability:runtime-history-unavailable/);
   assert.deepEqual(leases, []);
   assert.equal(transport.updateStopCalls, 0);
   assert.equal(worker.status, 'connected');
@@ -458,6 +505,11 @@ for (const startupMetadata of ['foreign-session', 'invocation'] as const) {
 }
 
 const failedRestorations: { name: string; options: RestoreOptions; error: RegExp }[] = [
+  { name: 'failed startup', options: { configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = (type, args) => type === 'switch_session'
+      ? Promise.reject(new Error('Fixture startup failed')) : request(type, args);
+  } }, error: /Fixture startup failed/ },
   { name: 'model false success', options: { modelFalseSuccess: true }, error: /Model fixture\/original is unavailable/ },
   { name: 'effort false success', options: { effortFalseSuccess: true }, error: /restoration is unconfirmed/ },
   { name: 'permission false success', options: { permissionFalseSuccess: true }, error: /restoration is unconfirmed/ },
@@ -497,10 +549,86 @@ for (const failure of failedRestorations) {
     assert.equal(worker.touched, lease.touched);
     assert.equal(f.pool.isReleasedForUpdate(lease), false);
     assert.equal(f.transports.at(-1)!.stopCalls, 1);
-      assert.notEqual(worker.permissionPreset, 'full-access');
+    assert.notEqual(worker.permissionPreset, 'full-access');
     assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
   });
 }
+
+test('update startup cannot register a runtime again after removal', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const lease = await release(f.pool, worker);
+  const entered = deferred<void>(), resume = deferred<void>();
+  const restoration = f.restore(lease, { configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'switch_session') { entered.resolve(); await resume.promise; }
+      return request(type, args);
+    };
+  } });
+  const rejected = assert.rejects(restoration, /Session runtime stopped during startup/);
+
+  try {
+    await Promise.race([entered.promise, rejected.then(() => assert.fail('Startup did not reach its session switch'))]);
+    const laterPendingModel = { model: fallback, thinkingLevel: 'low' };
+    worker.pendingModel = laterPendingModel;
+    worker.touched = 456;
+    await f.pool.remove(worker);
+    resume.resolve();
+    await rejected;
+
+    assert.equal(f.pool.workers.has(worker.id), false);
+    assert.equal(f.pool.activeId, undefined);
+    assert.equal(worker.pendingModel, laterPendingModel);
+    assert.equal(worker.touched, 456);
+  } finally {
+    resume.resolve();
+    await rejected;
+  }
+});
+
+test('an obsolete update restore cannot roll back a later transport', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const lease = await release(f.pool, worker);
+  const entered = deferred<void>(), resume = deferred<void>();
+  const restoration = f.restore(lease, { configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'set_thinking_level') { entered.resolve(); await resume.promise; }
+      return request(type, args);
+    };
+  } });
+  const rejected = assert.rejects(restoration, /Runtime state restoration is unconfirmed/);
+
+  try {
+    await Promise.race([entered.promise, rejected.then(() => assert.fail('Restoration did not reach its effort request'))]);
+    // Simulate a higher-level lock handoff while the old request is still pending.
+    worker.mutating = false;
+    const later = await f.refresh(worker);
+    assert.ok(later);
+    const laterState = worker.state, laterMessages = worker.messages;
+    const laterPendingModel = { model: fallback, thinkingLevel: 'low' };
+    worker.pendingModel = laterPendingModel;
+    worker.touched = 456;
+    worker.mutating = true;
+    resume.resolve();
+    await rejected;
+
+    assert.ok(f.pool.isBindingCurrent(later));
+    assert.equal(f.transports[1].stopCalls, 1);
+    assert.equal(f.transports[2].stopCalls, 0);
+    assert.equal(worker.status, 'connected');
+    assert.equal(worker.state, laterState);
+    assert.equal(worker.messages, laterMessages);
+    assert.equal(worker.pendingModel, laterPendingModel);
+    assert.equal(worker.touched, 456);
+    assert.equal(worker.mutating, true);
+  } finally {
+    resume.resolve();
+    await rejected;
+  }
+});
 
 test('a process-local Full Access grant is not replayed after update', async t => {
   const f = await fixture(t);

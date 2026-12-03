@@ -19,7 +19,7 @@ function fixture(run: (parent: string) => void) {
 function runChild(parent: string, { keep = false, ending = '', beforeImport = '', status = 0 } = {}) {
   const script = [
     beforeImport,
-    `const { mkdtemp, removeTestProfile } = await import(${JSON.stringify(helperUrl)});`,
+    `const { mkdtemp, removeTestProfile, retainTestProfile } = await import(${JSON.stringify(helperUrl)});`,
     `const profile = await mkdtemp(${JSON.stringify(join(parent, 'profile-'))});`,
     'console.log(JSON.stringify({ profile }));',
     ending,
@@ -78,9 +78,25 @@ test('unregistered paths are refused without touching their contents', () => fix
   runChild(parent, { ending: [
     "const assert = (await import('node:assert/strict')).default;",
     `await assert.rejects(removeTestProfile(${JSON.stringify(unrelated)}), /Unregistered test profile/);`,
+    `assert.throws(() => retainTestProfile(${JSON.stringify(unrelated)}), /Unregistered test profile/);`,
   ].join('\n') });
   assert.equal(readFileSync(unrelated, 'utf8'), 'preserve');
 }));
+
+for (const ending of ['process.exitCode = 1;', 'process.exit(1);']) {
+  test(`an unconfirmed process teardown retains only its own profile: ${ending}`, () => fixture(parent => {
+    const { profiles: [retained, sibling], stderr } = runChild(parent, { status: 1, ending: [
+      'retainTestProfile(profile);',
+      'await removeTestProfile(profile);',
+      `const sibling = await mkdtemp(${JSON.stringify(join(parent, 'sibling-'))});`,
+      'console.log(JSON.stringify({ profile: sibling }));',
+      ending,
+    ].join('\n') });
+    assert.equal(statSync(retained).isDirectory(), true);
+    assert.throws(() => statSync(sibling), { code: 'ENOENT' });
+    assert.equal(stderr, `Retained test profile: ${realpathSync.native(retained)}\n`);
+  }));
+}
 
 for (const ending of ['process.exit(1);', "throw new Error('fixture failure');"]) {
   test(`failure cleanup: ${ending}`, () => fixture(parent => {

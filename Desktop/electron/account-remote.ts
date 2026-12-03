@@ -1,5 +1,5 @@
 import type { RemoteMaintenanceLease, RemoteManager } from './remote-manager-core';
-import type { SessionRuntime } from './session-runtimes';
+import { runtimeBinding, type RuntimeBinding, type SessionRuntime } from './session-runtimes';
 import type { AccountRemoteReason } from '../src/account-remote';
 
 type Remote = Pick<RemoteManager, 'accountChangeBlocker' | 'maintenanceBlocker' | 'pauseForMaintenance' | 'requireAccountReselection'>;
@@ -35,14 +35,14 @@ export async function pauseRemoteForAccountChange(
     throw error;
   }
   checkRemote();
-  const leases: { target: Target; lease: RemoteMaintenanceLease }[] = [];
+  const leases: { target: Target; binding: RuntimeBinding; lease: RemoteMaintenanceLease }[] = [];
   async function finish(restore: boolean) {
-    return Promise.all(leases.map(({ target, lease }) => lease.finish(restore ? target.worker : undefined)));
+    return Promise.all(leases.map(({ binding, lease }) => lease.finish(restore ? binding : undefined)));
   }
   try {
     for (const target of targets) {
       if (!target.worker.remoteAttached) continue;
-      try { leases.push({ target, lease: remote.pauseForMaintenance(target.worker) }); }
+      try { leases.push({ target, binding: runtimeBinding(target.worker), lease: remote.pauseForMaintenance(target.worker) }); }
       catch { check(target); throw blocked('remote-unavailable', target.name); }
     }
     await Promise.all(leases.map(async ({ target, lease }) => {

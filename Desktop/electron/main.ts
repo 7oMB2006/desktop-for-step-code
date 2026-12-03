@@ -15,7 +15,7 @@ import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
 import { BackgroundCommandsRunningError, BackgroundCommandStateError, SessionRuntimes, firstUserText, hookToolCategory,
-  runtimeUpdateTarget, type DesktopHookRuntimeEvent, type RuntimeRestartApproval, type SessionRuntime } from './session-runtimes';
+  runtimeBinding, type DesktopHookRuntimeEvent, type RuntimeBinding, type RuntimeRestartApproval, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -544,7 +544,10 @@ async function refreshThemePacks() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
-  beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
+  beforeHookPluginChange: id => {
+    hooks.invalidatePlugin(id);
+    return hookRuntime.invalidatePluginAndDrain(id);
+  },
   afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
     if (instance) pluginHosts.invalidateInstance(instance);
@@ -1087,7 +1090,7 @@ const hookRuntime = new HookRuntimeService({
 const desktopHookBridge = new DesktopHookBridge({
   service: hookRuntime,
   current: (worker, transport) => !quitting && !quitPending && !updateInstalling
-    && worker.status === 'connected' && worker.rpc === transport && runtimes.workers.get(worker.id) === worker
+    && worker.status === 'connected' && worker.rpc === transport && runtimes.workers.get(worker.id) === worker && runtimes.canUseDesktopHooks(worker)
     && (!taskHookWorkspaces.required(worker) || !!taskHookWorkspaces.current(worker)),
   ownership: worker => externallyOwned(worker) ? 'external' : worker.remoteAttached ? 'remote' : 'local',
   externalApprovalOwner: worker => externalTasks.retains(worker),
@@ -1691,6 +1694,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
   }, async (worker, raw, signal) => {
     const owner = browserOwner(undefined, worker);
     const run = localPreviewRuns.get(worker);
+    const binding = runtimeBinding(worker);
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
         persistent: Boolean(run?.handoff?.persistentWorker) };
@@ -1698,7 +1702,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       if (!browser || quitting || quitPending || !owner || !run || localPreviewRuns.get(worker) !== run
         || !worker.runActive || worker.stopping || worker.mutating || worker.remoteAttached || worker.cronGated
         || hasScheduledCron(worker.cron)
-        || runtimes.workers.get(worker.id) !== worker || browserOwner(undefined, worker) !== owner || signal?.aborted)
+        || !runtimes.isBindingCurrent(binding) || worker.status !== 'connected' || browserOwner(undefined, worker) !== owner || signal?.aborted)
         throw new Error('Built-in Playwright requires an active local Desktop conversation');
       return browser;
     };
@@ -1723,7 +1727,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       scope.signedIn = tabs.profiles.usesAgentProfile(scope.site);
     }
     const owned = scope.kind === 'local' && run && !run.stoppedByUser && worker.permissionPreset === 'full-access'
-      && await worker.rpc.ownsPreviewListener?.(Number(new URL(target.url).port || 80), run.startedAt, signal,
+      && await binding.rpc.ownsPreviewListener?.(Number(new URL(target.url).port || 80), run.startedAt, signal,
         process.platform === 'darwin' ? join(app.isPackaged ? process.resourcesPath : __dirname, 'macos-runtime/preview-listener') : undefined);
     requireLocalRun();
     const zh = preferences.language === 'zh';
@@ -1744,12 +1748,15 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
             : `This turn may browse ${scope.site} in an isolated built-in tab without using your sign-ins, uploading files or taking foreground focus. You can stop it at any time.`), signal);
       if (!approved) throw new Error('Browser site was not approved');
     }
-    const preview = await requireLocalRun().startPlaywright(owner, worker.id, target, signal, () => {
-      requireLocalRun();
+    const requireStart = () => {
+      if (requireLocalRun() !== tabs) throw new Error('Desktop browser was replaced');
+    };
+    requireStart();
+    const preview = await tabs.startPlaywright(owner, worker.id, target, signal, () => {
       if (!run || scope.kind === 'public' || run.playwrightRevealed) return false;
       run.playwrightRevealed = true;
       return true;
-    }, () => {
+    }, requireStart, () => {
       if (run) run.stoppedByUser = true;
     });
     if (scope.kind === 'public' && run) {
@@ -1760,7 +1767,10 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
-  localSessionSources);
+  localSessionSources,
+  () => {
+    if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
+  });
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -3255,10 +3265,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'clm': {
       const worker = runtimes.require(text(args[0], 80));
-      const sessionId = worker.state?.sessionId;
+      const binding = runtimeBinding(worker);
+      const { sessionId, rpc } = binding;
       if (!sessionId || transition || worker.mutating) throw new Error('Session is not ready');
-      const result = await worker.rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      const result = await rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
+      if (!runtimes.isBindingCurrent(binding) || worker.status !== 'connected' || transition || worker.mutating)
+        throw new Error('Session changed');
       return clmSnapshot(result, sessionId);
     }
     case 'clmAction': {
@@ -3297,28 +3309,29 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const runtimeId = text(args[0], 80);
       const sessionId = text(args[1], 300);
       const worker = runtimes.require(runtimeId);
-      const rpc = worker.rpc;
+      const binding = runtimeBinding(worker);
       const isCurrent = () => runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
-        && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
-        && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+        && runtimes.isBindingCurrent(binding) && worker.status === 'connected' && binding.sessionId === sessionId;
       if (!isCurrent()) throw new Error('Session changed');
-      const { messages } = await rpc.request('get_messages');
+      const { messages } = await binding.rpc.request('get_messages');
       if (!isCurrent()) throw new Error('Session changed');
       if (!Array.isArray(messages)) throw new Error('Invalid runtime context');
       return messages;
     }
     case 'summary': {
       const worker = runtimes.require(text(args[0], 80));
-      const sessionId = worker.state?.sessionId;
+      const binding = runtimeBinding(worker);
+      const { sessionId, rpc } = binding;
       if (!sessionId) throw new Error('Session is not ready');
-      const result = await worker.rpc.request('get_desktop_summary');
+      const current = () => runtimes.isBindingCurrent(binding) && worker.status === 'connected';
+      const result = await rpc.request('get_desktop_summary');
       let build = {};
       try { build = statusBuild(JSON.parse(await readFile(join(runtimeRoot, 'manifest.json'), 'utf8'))); }
       catch { /* Source and older runtimes may not have a build manifest. */ }
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      if (!current()) throw new Error('Session changed');
       const summary = sessionSummary(result, sessionId);
-      const sourceFolders = await localSessionSources(worker);
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      const sourceFolders = await localSessionSources(worker, current);
+      if (!current()) throw new Error('Session changed');
       summary.status = { ...summary.status, ...build, sourceFolders };
       return summary;
     }
@@ -3523,13 +3536,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (restartPending) throw new Error('Session operation in progress');
       const owner = window, senderId = owner.webContents.id, generation = rendererGenerations.get(senderId);
       const presentation = presentationRevisions.main;
-      const target = runtimeUpdateTarget(worker);
+      const target = runtimeBinding(worker);
       const { cwd, revision } = worker, sessionFile = worker.state?.sessionFile;
       const wasRemote = Boolean(worker.remoteAttached);
       let approval: RuntimeRestartApproval | undefined;
       const validate = (remotePaused = false, locked = false) => {
         if (window !== owner || owner.isDestroyed() || rendererGenerations.get(senderId) !== generation
-          || presentationRevisions.main !== presentation || runtimes.active !== worker || !runtimes.isUpdateTargetCurrent(target)
+          || presentationRevisions.main !== presentation || runtimes.active !== worker || !runtimes.isBindingCurrent(target)
           || worker.state?.sessionFile !== sessionFile || worker.cwd !== cwd
           || Boolean(worker.remoteAttached) !== (wasRemote && !remotePaused)
           || (approval && worker.revision !== approval.revision)) throw new Error('capability:restart-state-changed');
@@ -3592,17 +3605,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           if (approval || wasRemote) runtimes.assertUpdateRestorable(worker);
           if (wasRemote) {
             const handoff = remote.pauseForMaintenance(worker);
-            let restored = false, remoteRestored = false;
+            let restored: RuntimeBinding | undefined;
+            let remoteRestored = false;
             try {
               await handoff.ready;
               const validatePaused = () => { validate(true, true); runtimes.assertUpdateRestorable(worker); };
               validatePaused();
-              await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
+              restored = await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
                 ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
-              }, { manualRestart: { approval, validate: validatePaused } });
-              restored = true;
+              }, { deferHookOpen: true, manualRestart: { approval, validate: validatePaused } });
             } finally {
-              remoteRestored = await handoff.finish(restored || runtimes.isUpdateTargetCurrent(target) ? worker : undefined);
+              const ownerToResume = restored ?? target;
+              remoteRestored = await handoff.finish(runtimes.isBindingCurrent(ownerToResume) ? ownerToResume : undefined);
+              if (restored) runtimes.finishRuntimeReplacement(restored, remoteRestored && Boolean(worker.remoteAttached));
             }
             return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
           }

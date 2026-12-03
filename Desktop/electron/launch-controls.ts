@@ -1,4 +1,4 @@
-import { goalEditMayRun, runtimeUpdateTarget, type SessionRuntime, type SessionRuntimes } from './session-runtimes';
+import { goalEditMayRun, runtimeBinding, type SessionRuntime, type SessionRuntimes } from './session-runtimes';
 import { emptyLaunch, type LaunchMode, type LaunchState } from '../src/launch-state';
 import { ultracodeInput } from '../src/ultracode-input';
 
@@ -65,7 +65,7 @@ export class LaunchControls {
     this.pool.publishLaunch(worker);
   }
   async goal(worker: SessionRuntime, action: string, value?: unknown) {
-    const target = runtimeUpdateTarget(worker);
+    const target = runtimeBinding(worker);
     await this.pool.readLaunch(worker);
     const goal = worker.launch?.goal;
     if (!goal) throw new Error('No goal is set');
@@ -82,7 +82,7 @@ export class LaunchControls {
     } else if (!['pause', 'resume', 'clear'].includes(action)) throw new Error('Unknown goal action');
     const startsGoal = action === 'resume' || action === 'edit' && goalEditMayRun(goal.status);
     const assertCurrent = startsGoal ? () => {
-      if (worker.status !== 'connected' || worker.stopping || !this.pool.isUpdateTargetCurrent(target))
+      if (worker.status !== 'connected' || worker.stopping || !this.pool.isBindingCurrent(target))
         throw new Error('STARTUP_NOT_READY: submission context changed');
     } : undefined;
     if (assertCurrent) {
@@ -101,9 +101,9 @@ export class LaunchControls {
       throw new Error('Goal change was not confirmed; check its current state');
   }
   async startGoal(worker: SessionRuntime, payload: Record<string, unknown>, selected?: LaunchState) {
-    const target = runtimeUpdateTarget(worker);
+    const target = runtimeBinding(worker);
     const assertCurrent = () => {
-      if (worker.status !== 'connected' || worker.stopping || !this.pool.isUpdateTargetCurrent(target))
+      if (worker.status !== 'connected' || worker.stopping || !this.pool.isBindingCurrent(target))
         throw new Error('STARTUP_NOT_READY: submission context changed');
     };
     await this.pool.readLaunch(worker);

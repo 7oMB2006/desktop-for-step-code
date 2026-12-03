@@ -88,25 +88,23 @@ function goalCommandExecution(message: unknown): 'run' | 'edit' | 'manage' | und
 export function goalEditMayRun(status?: string) {
   return status === 'active' || status === 'complete' || status === 'budget_limited';
 }
-export interface RuntimeUpdateTarget {
+export interface RuntimeBinding {
   readonly worker: SessionRuntime;
   readonly rpc: WorkerTransport;
   readonly sessionId: string | undefined;
   readonly epoch: string | undefined;
 }
-export function runtimeUpdateTarget(worker: SessionRuntime): RuntimeUpdateTarget {
+export function runtimeBinding(worker: SessionRuntime): RuntimeBinding {
   return { worker, rpc: worker.rpc, sessionId: worker.state?.sessionId, epoch: worker.startup?.startupEpoch };
 }
-export function sameRuntimeUpdateTarget(left: RuntimeUpdateTarget, right: RuntimeUpdateTarget) {
+export function sameRuntimeBinding(left: RuntimeBinding, right: RuntimeBinding) {
   return left.worker === right.worker && left.rpc === right.rpc && left.sessionId === right.sessionId && left.epoch === right.epoch;
 }
-export interface RuntimeRestartApproval extends RuntimeUpdateTarget {
+export interface RuntimeRestartApproval extends RuntimeBinding {
   readonly revision: number;
   readonly count: number;
 }
-export interface RuntimeUpdateLease {
-  readonly worker: SessionRuntime;
-  readonly rpc: WorkerTransport;
+export interface RuntimeUpdateLease extends RuntimeBinding {
   readonly sessionId: string;
   readonly sessionFile?: string;
   readonly state: RuntimeState;
@@ -227,6 +225,7 @@ export class SessionRuntimes {
   private openingEmpty = new Map<string, Promise<SessionRuntime>>();
   private reads = new Map<SessionRuntime, Set<Promise<void>>>();
   private snapshotEpochs = new WeakMap<SessionRuntime, number>();
+  private pendingHookOpens = new WeakMap<SessionRuntime, WorkerTransport>();
   private transcriptMetadataRevisions = new WeakMap<SessionRuntime, number>();
   private statsVersions = new WeakMap<SessionRuntime, number>();
   private statsReads = new WeakMap<SessionRuntime, {
@@ -284,8 +283,18 @@ export class SessionRuntimes {
     this.drainingTransports.set(transport, stop);
     return stop;
   }
-  isUpdateTargetCurrent(target: RuntimeUpdateTarget) {
-    return this.workers.get(target.worker.id) === target.worker && sameRuntimeUpdateTarget(runtimeUpdateTarget(target.worker), target);
+  isBindingCurrent(binding: RuntimeBinding) {
+    return this.workers.get(binding.worker.id) === binding.worker && sameRuntimeBinding(runtimeBinding(binding.worker), binding);
+  }
+  canUseDesktopHooks(worker: SessionRuntime) {
+    return this.pendingHookOpens.get(worker) !== worker.rpc;
+  }
+  finishRuntimeReplacement(binding: RuntimeBinding, announce = true) {
+    const { worker, rpc } = binding;
+    if (this.pendingHookOpens.get(worker) !== rpc || !this.isBindingCurrent(binding)
+      || worker.status !== 'connected' || worker.mutating || worker.stopping) return;
+    this.pendingHookOpens.delete(worker);
+    if (announce) this.hooks.desktopHookOpened?.(worker);
   }
   get running() { return [...this.workers.values()].some(worker => this.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive || worker.queued
     || worker.status === 'connected' && (worker.launch?.goal?.status === 'active' || hasScheduledCron(worker.cron))); }
@@ -345,6 +354,7 @@ export class SessionRuntimes {
       throw new Error('STARTUP_NOT_READY: wait for tools or reconnect this runtime');
   }
   async assertDesktopHookAdmission(worker: SessionRuntime, source: HookOrigin) {
+    if (!this.canUseDesktopHooks(worker)) throw new Error('STARTUP_NOT_READY: session restoration is not confirmed');
     await this.hooks.desktopHookBeforeSubmit?.(worker, source);
   }
   localGoalApproval(worker: SessionRuntime, rpc = worker.rpc) {
@@ -365,7 +375,7 @@ export class SessionRuntimes {
     if (goalAction === 'edit') await this.readLaunch(worker);
     const startsGoal = goalAction === 'run' || goalAction === 'edit' && goalEditMayRun(worker.launch?.goal?.status);
     if (startsGoal) await this.assertDesktopHookAdmission(worker, 'goal');
-    if (!valid() || worker.status !== 'connected' || rpc !== worker.rpc
+    if (!valid() || !this.canUseDesktopHooks(worker) || worker.status !== 'connected' || rpc !== worker.rpc
       || sessionId !== worker.state?.sessionId || this.workers.get(worker.id) !== worker
       || state && (worker.startup?.startupEpoch !== state.startupEpoch
         || worker.startup.catalogRevision !== state.catalogRevision || startupBlocked(worker.startup)))
@@ -653,7 +663,9 @@ export class SessionRuntimes {
       throw new Error('Session runtime stopped during startup');
   }
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
-    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart) {
+    activate = true, replacing?: { worker: SessionRuntime; updateStartup?: { rpc: WorkerTransport } },
+    recoverModel = false, task?: TaskWorkspaceStart) {
+    const existing = replacing?.worker;
     const worker: SessionRuntime = existing ?? {
       id: randomUUID(), cwd, rpc: undefined!, status: 'connecting', busy: false,
       submissions: 0, operations: 0, mutating: false, messages: [], models: [], pendingUI: new Map(), uiTimers: new Map(), fullAccessCancellationRevision: 0, failed: false, interrupted: false, runActive: false, revision: 0, touched: Date.now(), createdAt: Date.now(),
@@ -898,7 +910,10 @@ export class SessionRuntimes {
         this.assertModelAvailable(worker);
       return send(type, args, timeout);
     };
+    // A replacement is not a Hook owner until its restored state and routing are committed.
+    if (existing) this.pendingHookOpens.set(worker, transport);
     worker.rpc = transport;
+    if (replacing?.updateStartup) replacing.updateStartup.rpc = transport;
     this.workers.set(worker.id, worker);
     const startedAt = performance.now();
     let phase: RuntimeStartupDiagnostic['phase'] = 'launch', phaseStartedAt = startedAt;
@@ -984,7 +999,7 @@ export class SessionRuntimes {
         if (worker.state?.sessionId !== sessionId) throw new Error('Task session identity changed during startup');
       }
       // A new task is only observable once its association has been written.
-      if (!task?.candidate) this.hooks.desktopHookOpened?.(worker);
+      if (!existing && !task?.candidate) this.hooks.desktopHookOpened?.(worker);
       const snapshotAt = performance.now();
       progress('model');
       // Recovery is already explicitly confirmed with its own model, and refresh
@@ -1046,6 +1061,8 @@ export class SessionRuntimes {
       progress(phase, 'failed');
       if (this.workers.get(worker.id) === worker && worker.rpc === transport) {
         worker.status = 'disconnected';
+        // Keep the registration for the update lease's disconnected fallback.
+        if (replacing?.updateStartup) throw error;
         this.hooks.dispose?.(worker);
         for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
       }
@@ -1294,7 +1311,7 @@ export class SessionRuntimes {
   async assertConfirmedRestartIdle(approval: RuntimeRestartApproval, previewRemotePause = false) {
     const { worker, count, revision } = approval;
     const assertCurrent = () => {
-      if (!this.isUpdateTargetCurrent(approval) || worker.revision !== revision || worker.status !== 'connected')
+      if (!this.isBindingCurrent(approval) || worker.revision !== revision || worker.status !== 'connected')
         throw new Error('capability:restart-state-changed');
     };
     assertCurrent();
@@ -1410,7 +1427,8 @@ export class SessionRuntimes {
       throw new Error('Session operation in progress');
   }
   async refresh(worker: SessionRuntime, node: string, entry: string, env: NodeJS.ProcessEnv,
-    options: { allowUnavailableModel?: boolean; manualRestart?: { approval?: RuntimeRestartApproval; validate(): void } } = {}) {
+    options: { allowUnavailableModel?: boolean; deferHookOpen?: boolean;
+      manualRestart?: { approval?: RuntimeRestartApproval; validate(): void } } = {}) {
     const restart = options.manualRestart;
     if (restart?.approval) {
       if (restart.approval.worker !== worker) throw new Error('capability:restart-state-changed');
@@ -1427,12 +1445,15 @@ export class SessionRuntimes {
     const previousState = worker.state;
     worker.modelUnavailable = undefined;
     worker.mutating = true;
+    let replacement: RuntimeBinding;
+    let unavailableReplacement: RuntimeBinding | undefined;
     // Ignore late exit events from the old transport without changing the UI identity.
     this.workers.delete(worker.id);
     try {
       this.hooks.dispose?.(worker);
       await this.stopTracked(worker.rpc);
-      await this.openWorker(node, entry, worker.cwd, env, sessionFile, undefined, false, worker);
+      await this.openWorker(node, entry, worker.cwd, env, sessionFile, undefined, false, { worker });
+      replacement = runtimeBinding(worker);
       if (worker.state?.sessionId !== sessionId) throw new Error('Runtime changed session identity');
       try { await restoreSelectedModel(worker, model); }
       catch (error) {
@@ -1445,6 +1466,7 @@ export class SessionRuntimes {
         }
         worker.pendingModel = undefined;
         worker.modelUnavailable = error.issue;
+        unavailableReplacement = replacement;
         return;
       }
       if (model && thinkingLevel) {
@@ -1461,13 +1483,19 @@ export class SessionRuntimes {
         worker.modelUnavailable = error.issue;
       }
       throw error;
-    } finally { worker.mutating = false; this.publish(); }
-    await this.hooks.pluginsReady?.(worker);
+    } finally {
+      worker.mutating = false;
+      if (unavailableReplacement) this.finishRuntimeReplacement(unavailableReplacement, false);
+      this.publish();
+    }
+    try { await this.hooks.pluginsReady?.(worker); }
+    catch (error) { this.finishRuntimeReplacement(replacement, false); throw error; }
+    if (!options.deferHookOpen) this.finishRuntimeReplacement(replacement);
+    return replacement;
   }
   isReleasedForUpdate(lease: RuntimeUpdateLease) {
-    const { worker, rpc, sessionId } = lease;
-    return this.updateLeases.has(lease) && this.workers.get(worker.id) === worker && worker.rpc === rpc
-      && worker.state?.sessionId === sessionId && worker.status === 'disconnected' && worker.mutating;
+    const { worker } = lease;
+    return this.updateLeases.has(lease) && this.isBindingCurrent(lease) && worker.status === 'disconnected' && worker.mutating;
   }
   assertUpdateRestorable(worker: SessionRuntime) {
     const file = worker.state?.sessionFile;
@@ -1486,24 +1514,26 @@ export class SessionRuntimes {
       if (!this.isReleasedForUpdate(lease)) throw new Error('capability:release-unconfirmed');
       return lease.worker;
     }));
-    const owners = workers.map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId }));
+    const owners = workers.map(runtimeBinding);
     for (const worker of workers) {
       if (released.has(worker)) continue;
       if (worker.operations || worker.mutating || worker.stopping) throw new RuntimeIdleError('Session operation in progress');
       await this.assertIdle(worker, { stopHost: false, allowRemote: true, resources: true, verifyState: true });
     }
     if (this.hasUnreleasedTransports) throw new Error('capability:runtime-cleanup-unconfirmed');
-    if (workers.length !== this.workers.size || owners.some(({ worker, rpc, sessionId }) =>
-      this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
-      || !released.has(worker) && (worker.status !== 'connected' || worker.operations || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
-        || worker.btwActive || hasBackgroundWork(worker) || worker.launch?.goal?.status === 'active'
-        || cronBlocksResourceWrite(worker.cron, { resources: true })))
+    if (workers.length !== this.workers.size || owners.some(binding => {
+      const { worker } = binding;
+      return !this.isBindingCurrent(binding)
+        || !released.has(worker) && (worker.status !== 'connected' || worker.operations || worker.mutating || worker.stopping || worker.queued || this.isBusy(worker)
+          || worker.btwActive || hasBackgroundWork(worker) || worker.launch?.goal?.status === 'active'
+          || cronBlocksResourceWrite(worker.cron, { resources: true }));
+    })
       || leases.some(lease => !this.isReleasedForUpdate(lease))) throw new RuntimeIdleError('Session operation in progress');
   }
-  private async readUpdateTranscript(target: RuntimeUpdateTarget) {
+  private async readUpdateTranscript(target: RuntimeBinding) {
     const { worker, rpc } = target;
     const history = await rpc.request('get_entries').catch(() => undefined);
-    if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+    if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
     const rawLeafId: unknown = history?.leafId;
     const leafId = typeof rawLeafId === 'string' && rawLeafId ? rawLeafId : undefined;
     if (!Array.isArray(history?.entries) || !leafId && (rawLeafId != null || worker.leafId || worker.messages.length))
@@ -1513,23 +1543,24 @@ export class SessionRuntimes {
       return { leafId, messages: this.hooks.messages ? await this.hooks.messages(worker, saved) : saved };
     } catch { throw new Error('capability:runtime-history-unavailable'); }
   }
-  async releaseForUpdate(targets: readonly RuntimeUpdateTarget[], released: RuntimeUpdateLease[], beforeStop?: (target: RuntimeUpdateTarget) => Promise<void>) {
+  async releaseForUpdate(targets: readonly RuntimeBinding[], released: RuntimeUpdateLease[], beforeStop?: (target: RuntimeBinding) => Promise<void>) {
     for (const target of targets) {
       await this.assertUpdateIdle(released);
       const { worker } = target;
-      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       if (beforeStop) await beforeStop(target);
-      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       // A finished turn can be saved before Desktop's live view catches up to its new leaf.
       const transcriptRevision = this.transcriptRevision(worker);
       const { leafId, messages } = await this.readUpdateTranscript(target);
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       await this.assertIdle(worker, { stopHost: true, resources: true, verifyState: true });
-      if (!this.isUpdateTargetCurrent(target)) throw new Error('capability:runtime-changed');
+      if (!this.isBindingCurrent(target)) throw new Error('capability:runtime-changed');
       if (this.transcriptRevision(worker) !== transcriptRevision) throw new Error('capability:session-busy');
       if (worker.remoteAttached || worker.status !== 'connected' || !worker.state?.sessionId || !worker.rpc.stopForUpdate
         || worker.operations || worker.mutating || worker.stopping) throw new Error('capability:release-unconfirmed');
       this.assertUpdateRestorable(worker);
-      const lease: RuntimeUpdateLease = { worker, rpc: worker.rpc, sessionId: worker.state.sessionId,
+      const lease: RuntimeUpdateLease = { ...target, sessionId: worker.state.sessionId,
         sessionFile: worker.state.sessionFile && existsSync(worker.state.sessionFile) ? worker.state.sessionFile : undefined,
         state: worker.state, model: worker.modelUnavailable?.model ?? worker.state.model,
         thinkingLevel: worker.modelUnavailable ? undefined : worker.state.thinkingLevel,
@@ -1541,10 +1572,14 @@ export class SessionRuntimes {
       this.hooks.dispose?.(worker);
       try {
         await this.stopTracked(lease.rpc, () => lease.rpc.stopForUpdate!());
+        if (!this.isBindingCurrent(lease) || worker.status !== 'disconnected' || !worker.mutating)
+          throw new Error('capability:runtime-changed');
         this.updateLeases.add(lease);
         released.push(lease);
       } catch (error) {
-        worker.mutating = false; worker.failed = true;
+        if (this.isBindingCurrent(lease) && worker.status === 'disconnected') {
+          worker.mutating = false; worker.failed = true;
+        }
         throw error;
       } finally { this.publish(); }
     }
@@ -1569,51 +1604,75 @@ export class SessionRuntimes {
           || row.customType === 'step.activity' && row.data.kind === 'skill' && row.data.stage === 'discovered');
     })) throw new Error('Runtime history restoration is unconfirmed');
   }
-  async restoreAfterUpdate(lease: RuntimeUpdateLease, node: string, entry: string, env: NodeJS.ProcessEnv) {
+  async restoreAfterUpdate(lease: RuntimeUpdateLease, node: string, entry: string, env: NodeJS.ProcessEnv): Promise<RuntimeBinding> {
     if (!this.isReleasedForUpdate(lease)) throw new Error('capability:release-unconfirmed');
     const { worker } = lease;
     const unavailable = worker.modelUnavailable;
     this.updateLeases.delete(lease);
     this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
+    const updateStartup = { rpc: lease.rpc };
+    const ownsRestoration = () => this.workers.get(worker.id) === worker && worker.rpc === updateStartup.rpc;
+    let replacement: RuntimeBinding;
     try {
       worker.modelUnavailable = undefined;
       worker.permissionPreset = undefined;
-      await this.openWorker(node, entry, worker.cwd, env, lease.sessionFile, undefined, false, worker);
+      await this.openWorker(node, entry, worker.cwd, env, lease.sessionFile, undefined, false, { worker, updateStartup });
+      if (!ownsRestoration() || worker.status !== 'connected') throw new Error('Runtime state restoration is unconfirmed');
       if (worker.state?.sessionId !== lease.sessionId) throw new Error('Runtime changed session identity');
+      replacement = runtimeBinding(worker);
+      const assertCurrent = () => {
+        if (!this.isBindingCurrent(replacement) || worker.status !== 'connected')
+          throw new Error('Runtime state restoration is unconfirmed');
+      };
       await restoreSelectedModel(worker, lease.model);
+      assertCurrent();
       if (lease.model && lease.thinkingLevel) {
-        const { levels } = await worker.rpc.request('get_available_thinking_levels');
+        const { levels } = await replacement.rpc.request('get_available_thinking_levels');
+        assertCurrent();
         if (!levels?.includes(lease.thinkingLevel)) throw new Error('Runtime effort is unavailable');
-        await worker.rpc.request('set_thinking_level', { level: lease.thinkingLevel });
+        await replacement.rpc.request('set_thinking_level', { level: lease.thinkingLevel });
       }
+      assertCurrent();
       if (lease.permissionPreset && lease.permissionPreset !== 'full-access')
-        await worker.rpc.request('prompt', { message: `/permissions ${lease.permissionPreset}` });
+        await replacement.rpc.request('prompt', { message: `/permissions ${lease.permissionPreset}` });
+      assertCurrent();
       this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
       await this.read(worker);
+      assertCurrent();
       await this.assertUpdateHistory(lease);
+      assertCurrent();
       await this.modelReady(worker);
-      if (this.workers.get(worker.id) !== worker || worker.state?.sessionId !== lease.sessionId
+      assertCurrent();
+      if (worker.state?.sessionId !== lease.sessionId
         || worker.messages.length !== lease.messages.length
         || lease.model && (worker.state.model?.provider !== lease.model.provider || worker.state.model.id !== lease.model.id)
         || lease.thinkingLevel && worker.state?.thinkingLevel !== lease.thinkingLevel
         || lease.permissionPreset && lease.permissionPreset !== 'full-access' && worker.permissionPreset !== lease.permissionPreset
         || worker.permissionPreset === 'full-access') throw new Error('Runtime state restoration is unconfirmed');
     } catch (error) {
-      worker.state = lease.state;
-      worker.modelUnavailable = error instanceof UnavailableModelError ? error.issue : unavailable;
-      worker.messages = lease.messages; worker.leafId = lease.leafId;
-      worker.models = lease.models; worker.stats = lease.stats; worker.launch = lease.launch;
-      worker.permissionPreset = lease.permissionPreset === 'full-access' ? undefined : lease.permissionPreset;
-      await this.suspend([worker]);
+      if (ownsRestoration()) {
+        worker.state = lease.state;
+        worker.modelUnavailable = error instanceof UnavailableModelError ? error.issue : unavailable;
+        worker.messages = lease.messages; worker.leafId = lease.leafId;
+        worker.models = lease.models; worker.stats = lease.stats; worker.launch = lease.launch;
+        worker.permissionPreset = lease.permissionPreset === 'full-access' ? undefined : lease.permissionPreset;
+        await this.suspend([worker]);
+      }
       throw error;
     } finally {
-      this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
-      worker.pendingModel = lease.pendingModel;
-      worker.touched = lease.touched;
-      worker.mutating = false;
-      this.publish();
+      if (ownsRestoration()) {
+        this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
+        worker.pendingModel = lease.pendingModel;
+        worker.touched = lease.touched;
+        worker.mutating = false;
+        this.publish();
+      }
     }
-    await this.hooks.pluginsReady?.(worker);
+    try { await this.hooks.pluginsReady?.(worker); }
+    catch (error) { this.finishRuntimeReplacement(replacement, false); throw error; }
+    if (!this.isBindingCurrent(replacement) || worker.status !== 'connected')
+      throw new Error('Runtime state restoration is unconfirmed');
+    return replacement;
   }
   async suspend(workers: SessionRuntime[] = [...this.workers.values()]) {
     // Keep history and navigation identities, but expose no usable mixed-config transport.

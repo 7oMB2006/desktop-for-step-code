@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { BackgroundCommandStateError, BackgroundCommandsRunningError, SessionRuntimes, runtimeUpdateTarget, taskOutcome,
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, SessionRuntimes, runtimeBinding, taskOutcome,
   type DesktopHookRuntimeEvent, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
 import { WORKSPACE_POLICY, DESKTOP_SYSTEM_POLICY, DESKTOP_CRON_POLICY, desktopSystemPolicy } from '../electron/workspace-policy';
 import type { RuntimeEvent } from '../src/contracts';
@@ -1275,7 +1275,7 @@ test('a restart approval is usable only for the same verified command state on t
     rpc.request = async () => live;
     await assert.rejects(pool.assertIdle(worker, { stopHost: true, verifyState: true }),
       error => error instanceof BackgroundCommandsRunningError && error.count === 1);
-    const approval = { ...runtimeUpdateTarget(worker), revision: worker.revision, count: 1 };
+    const approval = { ...runtimeBinding(worker), revision: worker.revision, count: 1 };
     await pool.assertConfirmedRestartIdle(approval);
     await assert.rejects(pool.assertIdle(worker, { stopHost: true }), BackgroundCommandsRunningError,
       'An approval is never used by another maintenance operation');
@@ -1318,7 +1318,7 @@ test('a positive count from an older revision cannot trigger a restart confirmat
   try {
     const worker = await open();
     const rpc = transports[0];
-    const approval = { ...runtimeUpdateTarget(worker), revision: worker.revision, count: 1 };
+    const approval = { ...runtimeBinding(worker), revision: worker.revision, count: 1 };
     rpc.request = async () => {
       rpc.receive({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'fixture-revision' });
       return { sessionId: rpc.sessionId, isStreaming: false, isCompacting: false, pendingMessageCount: 0,

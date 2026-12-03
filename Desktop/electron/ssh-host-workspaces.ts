@@ -4,7 +4,8 @@ import { constants } from 'node:fs';
 import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { sensitiveDiffPath } from '../src/review-source';
+import { redactDiffText, sensitiveDiffPath } from '../src/review-source';
+import { createBoundedSecretRedactor } from './feedback-upstream/secret-redaction';
 import { repositoryDiff, repositoryFileDiff, type RepositoryDiffGit } from './repository-diff';
 import { terminalEnvironment } from './terminal-policy';
 
@@ -102,6 +103,10 @@ export class SshHostWorkspaces {
       const data = bytes.subarray(0, offset);
       const text = data.toString('utf8');
       if (text.includes('\0') || !Buffer.from(text).equals(data) || /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text))
+        throw new Error('Workspace file is not previewable text');
+      // A match can cover only part of a multiline credential, so withhold the entire preview.
+      const scanned = createBoundedSecretRedactor().redact(text);
+      if (scanned.status !== 'ready' || scanned.value !== text || redactDiffText(text) !== text)
         throw new Error('Workspace file is not previewable text');
       return { path, text };
     } finally { await file.close(); }

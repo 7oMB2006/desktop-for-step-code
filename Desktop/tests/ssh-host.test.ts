@@ -133,6 +133,35 @@ async function failure(requested: Promise<SshWireReply>, code: string) {
   assert.ok(!reply.ok, JSON.stringify(reply));
   assert.equal(reply.error.code, code);
 }
+
+test('SSH file.read withholds previews of ordinary files containing credentials', async t => {
+  const { host, epoch, projectId, root } = await fixture(t);
+  const files = {
+    'config.json': (value: string) => JSON.stringify({ profiles: [{ apiKey: value }] }, null, 2),
+    'settings.yaml': (value: string) => `database:\n  password: |-\n    ${value}\n`,
+    'environment.yaml': (value: string) => `env:\n  "STEPFUN_API_KEY": "${value}"\n`,
+    'providers.toml': (value: string) => `[service]\n"access_token" = """\n${value}\n"""\n`,
+    'request.txt': (value: string) => `Authorization: Bearer ${value}\n`,
+    'response.txt': (value: string) => `Set-Cookie: session=${value}; HttpOnly\n`,
+    'extended-headers.txt': (value: string) => `Authorization: Bearer ${value}${'x'.repeat(64 * 1024)}\n`,
+  };
+  for (const [path, content] of Object.entries(files)) {
+    const marker = `fixture-only-${randomUUID()}`;
+    await writeFile(join(root, path), content(marker));
+    const reply = await request(host, 'file.read', { epoch, projectId, path });
+    assert.equal(JSON.stringify(reply).includes(marker), false, `Fixture credential escaped from ${path}`);
+    assert.deepEqual(reply, { id: reply.id, ok: false, error: {
+      code: 'host-failed', message: 'Operation could not be completed on the SSH host',
+    } });
+  }
+
+  const path = 'preferences.json';
+  const text = '{\r\n  "title": "\u6d4b\u8bd5",\r\n  "retries": 2\r\n}\r\n';
+  await writeFile(join(root, path), text);
+  assert.deepEqual(await call(host, 'file.read', { epoch, projectId, path }),
+    { path, name: path, size: Buffer.byteLength(text), text });
+});
+
 async function until(predicate: () => boolean | Promise<boolean>) {
   for (let attempt = 0; attempt < 300; attempt++) {
     if (await predicate()) return;

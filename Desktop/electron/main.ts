@@ -1906,6 +1906,19 @@ async function setDraftModel(draft: NonNullable<typeof sessionDraft>, type: 'set
   finally { if (draftModelWrites.get(draft) === write) draftModelWrites.delete(draft); }
 }
 let sessionCatalog: Session[] = [];
+async function projectPrimaryHasTaskSessions(primary: string) {
+  const key = pathKey(primary);
+  const bindings = await taskWorkspaces.associations();
+  if (![...bindings.values()].some(workspace => pathKey(workspace.project) === key)) return false;
+  const usesPrimary = (id: string | undefined, cwd: string) => {
+    const workspace = id && !isChildSession(id) ? bindings.get(id) : undefined;
+    return workspace && pathKey(workspace.project) === key && pathKey(workspace.path) === pathKey(cwd);
+  };
+  if ([...runtimes.workers.values()].some(worker => usesPrimary(worker.state?.sessionId, worker.cwd))) return true;
+  // Worktree bindings survive deletion. A binding without a conversation must not block an edit.
+  const history: Session[] = await admin.request('sessions');
+  return history.some(session => usesPrimary(session.id, session.cwd));
+}
 // Upstream spawns one real session per subagent so it can resume the child transcript.
 // Those are an implementation detail of the subagent feature, not sessions the user opened,
 // so they are kept out of the Desktop session list. The files stay on disk.
@@ -2949,6 +2962,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await editWorkspaceMembership(async () => {
           if (changedPrimary && otherProjectUsesPrimary(preferences, edit.project, folders.primary))
             throw new Error('project-folders:primary-in-use');
+          if (changedPrimary && await projectPrimaryHasTaskSessions(previous.primary))
+            throw new Error('project-folders:task-workspaces');
           const update = (current: Preferences): Preferences => {
             const next = { ...current.workspaceSourceFolders };
             if (!folders.additional.length && pathKey(folders.primary) === key) delete next[key];

@@ -869,7 +869,9 @@ project trust, instructions loaded from additional folders, or copies in an
 isolated worktree. Remote sessions, external tasks, and Cron turns retain their
 own execution scope. Removing a source does not delete files or move history.
 Changing the primary retires the old directory's Desktop Hook grants; extra
-folders never grant Hook authority.
+folders never grant Hook authority. If isolated worktree conversations still
+depend on the original primary, keep it registered and show an inline error
+on Save. Additional folders remain editable.
 
 When the unfiltered Independent sessions section is empty, its heading opens an
 independent proposal via the same action as File > New independent session.

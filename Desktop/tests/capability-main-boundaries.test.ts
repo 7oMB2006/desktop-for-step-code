@@ -358,6 +358,59 @@ test('actual workspace removal rebinds a late resident before publishing and rev
   ]);
 });
 
+test('actual source-folder save protects the original primary only for surviving isolated conversations', async () => {
+  const guard = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'projectPrimaryHasTaskSessions');
+  const save = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'saveProjectSources') as ts.CaseClause;
+  const create = new Function('bindings', 'workers', 'history', 'events', javascript(`
+    const original = { primary: 'project', additional: ['extra'] };
+    const edit = { project: 'project' };
+    let projectSourceEdit = edit, startupWorkspaceIssue, transition = false;
+    let preferences = { workspaces: ['project'], workspaceSourceFolders: { project: original } };
+    const quitting = false, quitPending = false, deletingArchived = false, settingsMutation = false;
+    const creatingDrafts = new Set(), pathKey = value => value, isChildSession = id => id.startsWith('child');
+    const requireProjectSourceEdit = () => edit, sourceFoldersInput = value => value, projectSourceFolders = () => original;
+    const otherProjectUsesPrimary = () => false, isPrivateSourceFolder = () => false, isAvailableSourceFolder = async () => true;
+    const taskWorkspaces = { async associations() { events.push('bindings'); return bindings; } };
+    const admin = { async request(method) { events.push(method); return history; } };
+    const runtimes = { workers };
+    const editWorkspaceMembership = async action => { events.push('locked'); return action(); };
+    const saveWorkspacePreferences = async update => { events.push('save'); preferences = update(preferences); };
+    const retireHookWorkspace = async (_path, update) => { events.push('retire'); await saveWorkspacePreferences(update); };
+    const emit = event => events.push(event.type);
+    ${guard.getText(file)}
+    return async (...args) => { ${save.statements.map(statement => statement.getText(file)).join('\n')} };
+  `));
+  const bindings = new Map([
+    ['bound-task', { project: 'project', path: 'managed/task' }],
+    ['child-task', { project: 'project', path: 'managed/child' }],
+    ['other-task', { project: 'another', path: 'managed/other' }],
+  ]);
+  const promote = { primary: 'extra', additional: ['project'] };
+  const live = { state: { sessionId: 'bound-task' }, cwd: 'managed/task' };
+  for (const [workers, history, readsHistory] of [
+    [[live], [], false],
+    [[], [{ id: 'bound-task', cwd: 'managed/task' }], true],
+  ] as const) {
+    const events: string[] = [];
+    await assert.rejects(create(bindings, workers, history, events)('editor', promote), /project-folders:task-workspaces/);
+    assert.deepEqual(events, ['locked', 'bindings', ...(readsHistory ? ['sessions'] : [])]);
+  }
+
+  const events: string[] = [];
+  const ordinary = { id: 'bound-task', cwd: 'project' }; // An unrelated history must not revive a stale binding.
+  const child = { id: 'child-task', cwd: 'managed/child' };
+  const other = { id: 'other-task', cwd: 'managed/other' };
+  const allowed = await create(bindings, [], [ordinary, child, other], events)('editor', promote);
+  assert.deepEqual(allowed.workspaceSourceFolders.project, promote);
+  assert.deepEqual(events, ['locked', 'bindings', 'sessions', 'retire', 'save', 'desktop_preferences']);
+
+  events.length = 0;
+  const removeExtra = await create(bindings, [live], [], events)('editor', { primary: 'project', additional: [] });
+  assert.deepEqual(removeExtra.workspaceSourceFolders, {});
+  assert.deepEqual(events, ['locked', 'save', 'desktop_preferences']);
+});
+
 test('skill read IPC stays passive and inaccessible to MiniChat and untrusted frames', async () => {
   const id = 'a'.repeat(64), fileId = 'b'.repeat(64);
   const calls: unknown[] = [];

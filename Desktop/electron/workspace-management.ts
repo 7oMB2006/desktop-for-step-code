@@ -44,11 +44,11 @@ export function removeWorkspace(preferences: Preferences, path: string, platform
   const key = identity(path);
   if (!preferences.workspaces.some(value => identity(value) === key)) throw new Error('Unknown workspace');
   const names = { ...preferences.workspaceNames };
-  const sourceFolders = { ...preferences.workspaceSourceFolders };
-  const owners = Object.fromEntries(Object.entries(preferences.workspaceSessionProjects ?? {})
+  const sourceFolders = preferences.workspaceSourceFolders && { ...preferences.workspaceSourceFolders };
+  const owners = preferences.workspaceSessionProjects && Object.fromEntries(Object.entries(preferences.workspaceSessionProjects)
     .map(([id, owner]) => [id, owner && identity(owner) === key ? null : owner]));
   delete names[key];
-  delete sourceFolders[key];
+  if (sourceFolders) delete sourceFolders[key];
   return { ...preferences, workspaces: preferences.workspaces.filter(value => identity(value) !== key),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? undefined : preferences.workspace,
     workspaceNames: names, workspaceSourceFolders: sourceFolders, workspaceSessionProjects: owners,

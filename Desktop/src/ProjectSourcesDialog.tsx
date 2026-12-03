@@ -13,6 +13,7 @@ function projectSourcesError(error: unknown, zh: boolean) {
     duplicate: ['这个文件夹已经在列表里。', 'This folder is already in the list.'],
     managed: ['不能添加应用数据或由应用管理的工作区。', 'App data and managed worktrees cannot be added.'],
     'primary-in-use': ['这个文件夹已是另一个项目的目录。可继续作为附加目录使用。', 'This folder belongs to another project. It can still be an extra folder.'],
+    'task-workspaces': ['还有独立工作区会话使用当前主目录，暂不能更换主目录。仍可修改附加目录。', 'Isolated worktree conversations still use the current primary folder. You can still edit extra folders.'],
     unavailable: ['文件夹已不可用，请重新选择。', 'This folder is unavailable. Choose it again.'],
     busy: ['项目正在切换或创建会话，请稍后重试。', 'A project or conversation is opening. Try again shortly.'],
   };

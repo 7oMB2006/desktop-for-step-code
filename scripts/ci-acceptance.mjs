@@ -99,6 +99,7 @@ export const acceptanceGroups = {
     'verify-model-switch.mjs',
     'verify-cross-session.mjs',
     'verify-session-attachments.mjs',
+    'verify-composer-paste-electron.mjs',
     'verify-conversation-media.mjs',
     'verify-session-import.mjs',
     'verify-migration-center.mjs',

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
-import { submitColdSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { submitColdSessionFixture, submitSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-composer-paste-')));
@@ -17,13 +17,22 @@ const fileName = 'pasted-text.txt';
 const message = 'Read the original pasted text.';
 const contentMarker = 'PASTED_TEXT_READ_BY_NATIVE_TOOL';
 const done = 'Pasted text fixture complete.';
+const holdMessage = 'Hold the current response for the queue fixture.';
+const queuedDraft = 'Read this attachment after the current response.';
+const first = { message, contentMarker, done, requests: 0, read: false };
+const queued = {
+  message: 'Read this queued attachment with the edited prompt.', contentMarker: 'QUEUED_PASTE_READ_BY_NATIVE_TOOL',
+  done: 'Queued attachment fixture complete.', requests: 0, read: false,
+};
 const longPaste = `\ufeff${contentMarker}\r\n${'\u6587\u672c\u{1f9ea} with an intact Windows line ending.\r\n'.repeat(3000)}\r\nEND.`;
 const maxInline = 100000;
 const maxBytes = 1024 * 1024;
 assert.ok(longPaste.length > maxInline && Buffer.byteLength(longPaste) < maxBytes);
 const text = value => typeof value?.content === 'string' ? value.content
   : value?.content?.filter(block => block.type === 'text').map(block => block.text).join('\n') ?? '';
-let sentPath, providerFailure, requests = 0, toolRead = false;
+let releaseHold;
+const hold = new Promise(resolve => { releaseHold = resolve; });
+let providerFailure, requests = 0, holdObserved = false;
 const server = createServer(async (request, response) => {
   try {
     requests++;
@@ -32,23 +41,34 @@ const server = createServer(async (request, response) => {
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
     const prompt = text(body.messages.findLast(value => value.role === 'user'));
-    assert.ok(prompt.startsWith(`${message}\n\nThe user attached these local file paths.`));
-    assert.ok(prompt.endsWith(`\n- ${JSON.stringify(sentPath)} (${JSON.stringify(fileName)})`));
-    assert.ok(prompt.length < 1000 && !prompt.includes(contentMarker), 'Only the file reference goes into the prompt');
     const last = body.messages.at(-1);
     const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({
       id: 'composer-paste-fixture', object: 'chat.completion.chunk', created: 1, model: body.model,
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`;
     response.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (prompt === holdMessage) {
+      assert.equal(holdObserved, false, 'The held turn is delivered once');
+      holdObserved = true;
+      response.write(chunk({ role: 'assistant', content: 'Holding the current turn.' }));
+      await hold;
+      response.end(chunk({}, 'stop') + 'data: [DONE]\n\n');
+      return;
+    }
+    const scenario = [first, queued].find(value => prompt.startsWith(`${value.message}\n\nThe user attached these local file paths.`));
+    assert.ok(scenario && scenario.path, 'Expected a recognized prompt with a pasted text attachment');
+    scenario.requests++;
+    assert.ok(prompt.endsWith(`\n- ${JSON.stringify(scenario.path)} (${JSON.stringify(fileName)})`));
+    assert.ok(prompt.length < 1000 && !prompt.includes(scenario.contentMarker), 'Only the file reference goes into the prompt');
     if (last?.role === 'tool') {
-      assert.ok(text(last).includes(contentMarker), 'The pinned read_file tool could not read the pasted text');
-      toolRead = true;
-      response.end(chunk({ role: 'assistant', content: done }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+      assert.ok(text(last).includes(scenario.contentMarker), 'The pinned read_file tool could not read the pasted text');
+      scenario.read = true;
+      response.end(chunk({ role: 'assistant', content: scenario.done }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
     } else {
       assert.ok(body.tools?.some(tool => tool.function?.name === 'read_file'));
-      response.end(chunk({ role: 'assistant', tool_calls: [{ index: 0, id: 'read-pasted-text', type: 'function',
-        function: { name: 'read_file', arguments: JSON.stringify({ path: sentPath, end_line: 1 }) } }] })
+      const id = scenario === first ? 'read-first-paste' : 'read-queued-paste';
+      response.end(chunk({ role: 'assistant', tool_calls: [{ index: 0, id, type: 'function',
+        function: { name: 'read_file', arguments: JSON.stringify({ path: scenario.path, end_line: 1 }) } }] })
         + chunk({}, 'tool_calls') + 'data: [DONE]\n\n');
     }
   } catch (error) {
@@ -88,7 +108,7 @@ async function launch() {
   await waitForNewSessionButton(page);
 }
 const input = () => page.getByRole('textbox', { name: 'Message', exact: true });
-const staged = () => page.getByRole('button', { name: 'Preview pasted text', exact: true });
+const staged = () => page.locator('.attachments').getByRole('button', { name: 'Preview pasted text', exact: true });
 const preview = () => page.getByRole('complementary', { name: 'File preview', exact: true });
 const recovery = () => page.locator('.composer-paste-recovery');
 const content = expected => page.waitForFunction(expected => {
@@ -240,7 +260,7 @@ try {
   assert.deepEqual(await input().evaluate(element => [element.selectionStart, element.selectionEnd]), [0, message.length]);
   const [attachment] = await storedIt(owner, message, 1);
   const stagedPath = pathOf(attachment);
-  sentPath = pathOf(attachment, store);
+  const sentPath = first.path = pathOf(attachment, store);
   assert.equal(attachment.size, Buffer.byteLength(longPaste));
   assert.ok((await readFile(stagedPath)).equals(Buffer.from(longPaste)), 'The saved file contains the exact UTF-8 bytes');
   await assert.rejects(readFile(sentPath), { code: 'ENOENT' });
@@ -259,7 +279,7 @@ try {
   await submitColdSessionFixture(page, () => input().press('Enter'));
   const sent = await waitForSessionFixtureSnapshot(page, snapshot => {
     if (providerFailure) throw providerFailure;
-    return toolRead && !snapshot.state?.isStreaming
+    return first.read && !snapshot.state?.isStreaming
       && snapshot.messages.some(value => value.role === 'assistant' && text(value).includes(done));
   }, 'the pinned runtime to read the attachment and complete');
   const sessionId = sent.state.sessionId;
@@ -279,14 +299,65 @@ try {
   await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === sessionId, 'the sent conversation');
   await page.locator('.sent-attachments').getByRole('button', { name: 'Preview pasted text', exact: true }).click();
   await verifyPreview(longPaste);
+  await preview().getByRole('button', { name: 'Close file preview', exact: true }).click();
+  await preview().waitFor({ state: 'hidden' });
+
+  phase = 'busy-turn queue keeps the attachment through editing and FIFO delivery';
+  await submitSessionFixture(page, async () => {
+    await input().fill(holdMessage);
+    await input().press('Enter');
+  });
+  await waitForSessionFixtureSnapshot(page, snapshot => {
+    if (providerFailure) throw providerFailure;
+    return holdObserved && snapshot.state?.isStreaming;
+  }, 'the held response');
+  const sessionOwner = { sessionId };
+  const queuedText = longPaste.replace(contentMarker, queued.contentMarker);
+  await input().fill(queuedDraft);
+  await paste(queuedText, [queuedDraft.length, queuedDraft.length]);
+  await staged().waitFor();
+  const [queueAttachment] = await storedIt(sessionOwner, queuedDraft, 1);
+  queued.path = pathOf(queueAttachment, store);
+  await page.getByRole('button', { name: 'Queue message', exact: true }).click();
+  const pending = await waitForSessionFixtureSnapshot(page, snapshot => {
+    if (providerFailure) throw providerFailure;
+    return snapshot.pendingMessages.some(item => item.message === queuedDraft);
+  }, 'the queued paste');
+  const [entry] = pending.pendingMessages;
+  assert.equal(pending.pendingMessages.length, 1);
+  assert.equal(entry.attachmentCount, 1);
+  assert.equal(Boolean(entry.sending), false);
+  await storedIt(sessionOwner, '', 0);
+  await page.locator('.queue-trigger').hover();
+  const queue = page.getByRole('dialog', { name: 'Pending messages', exact: true });
+  await queue.getByRole('button', { name: 'Edit queued message', exact: true }).click();
+  await queue.getByRole('textbox', { name: 'Edit queued message', exact: true }).fill(queued.message);
+  await queue.getByRole('button', { name: 'Save queued edit', exact: true }).click();
+  const afterEdit = await waitForSessionFixtureSnapshot(page, snapshot =>
+    snapshot.pendingMessages.some(item => item.id === entry.id && item.message === queued.message), 'the edited queue entry');
+  assert.equal(afterEdit.pendingMessages[0].version, entry.version + 1);
+  assert.equal(afterEdit.pendingMessages[0].attachmentCount, 1);
+  assert.ok((await readFile(queued.path)).equals(Buffer.from(queuedText)), 'The queued file remains intact after edit');
+  assert.equal(queued.requests, 0, 'Queued edits cannot dispatch while the original turn is held');
+  releaseHold();
+  const delivered = await waitForSessionFixtureSnapshot(page, snapshot => {
+    if (providerFailure) throw providerFailure;
+    return queued.read && !snapshot.state?.isStreaming && snapshot.pendingMessages.length === 0
+      && snapshot.messages.some(value => value.role === 'assistant' && text(value).includes(queued.done));
+  }, 'FIFO native read of the edited queued paste');
+  const userTurns = delivered.messages.filter(value => value.role === 'user' && text(value).startsWith(queued.message));
+  assert.equal(userTurns.length, 1);
+  assert.equal(Boolean(userTurns[0].desktopSteered), false);
+  assert.equal(queued.requests, 2, 'The queued prompt is delivered once, followed by its tool result');
   assert.deepEqual(errors, []);
   assert.equal(providerFailure, undefined);
-  console.log('Composer paste passed: inline boundary, real storage failure and retry, overflow recovery, exact bytes, native tool read, reload and restart.');
+  console.log('Composer paste passed: inline boundary, storage retry, overflow recovery, exact bytes, native tool read, reload, restart and queue edit/delivery.');
 } catch (error) {
   console.error('Composer paste acceptance failed:', phase, providerFailure ?? error);
   await page?.screenshot({ path: join(output, 'failure.png'), animations: 'disabled', timeout: 5000 }).catch(() => {});
   throw error;
 } finally {
+  releaseHold();
   try { if (app) await closeDesktopFixtureAndWait(app); }
   finally {
     server.closeAllConnections();

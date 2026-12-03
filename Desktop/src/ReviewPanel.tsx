@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Columns2, FileCode2, GitBranch, RefreshCw, Rows2, X } from 'lucide-react';
 import type { DiffLayout } from './panel-preferences';
 import type { Message, RepositoryDiff, RepositoryFile, RepositoryFileDiff } from './contracts';
@@ -7,6 +7,7 @@ import { lastCompletedResponse, redactDiffText, sensitiveDiffPath } from './revi
 import { FilePreview } from './TurnChanges';
 import { DiffCount } from './DiffCount';
 import { DisclosureChevron } from './DisclosureChevron';
+import { AppMenu } from './AppMenu';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { turnTime } from './ConversationNavigation';
@@ -14,9 +15,14 @@ import './review-panel.css';
 
 type Source = 'turn' | 'branch';
 type ReviewFile = { file: TurnFile; repository?: RepositoryFile };
-function DiffFile({ file, repository, source, runtimeId, base, revision, language, onError, layout }: ReviewFile & {
+interface RemoteReviewSource {
+  platform: 'darwin' | 'linux';
+  diff(base?: string): Promise<RepositoryDiff>;
+  fileDiff(base: string, path: string): Promise<RepositoryFileDiff>;
+}
+function DiffFile({ file, repository, source, runtimeId, base, revision, language, onError, layout, remote }: ReviewFile & {
   source: Source; runtimeId?: string; base?: string; revision: string; language: 'zh' | 'en'; onError: (error: string) => void;
-  layout: DiffLayout;
+  layout: DiffLayout; remote?: RemoteReviewSource;
 }) {
   const [open, setOpen] = useState(false);
   const [present, setPresent] = useState(false);
@@ -30,16 +36,17 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
     return () => clearTimeout(timer);
   }, [open, present]);
   useEffect(() => {
-    if (!open || source !== 'branch' || !runtimeId || !base || !window.desktop) return;
+    if (!open || source !== 'branch' || !runtimeId || !base || (!remote && !window.desktop)) return;
     let live = true;
     setFailed(false);
     setPatch(undefined);
-    void window.desktop.repositoryFileDiff(runtimeId, base, file.path).then(value => { if (live) setPatch(value); })
+    void (remote ? remote.fileDiff(base, file.path) : window.desktop!.repositoryFileDiff(runtimeId, base, file.path))
+      .then(value => { if (live) setPatch(value); })
       .catch(() => { if (live) { setPatch(undefined); setFailed(true); } });
     return () => { live = false; };
-  }, [open, source, runtimeId, base, file.path, revision]);
+  }, [open, source, runtimeId, base, file.path, revision, remote]);
   const zh = language === 'zh';
-  const normalized = file.path.replace(/\\/g, '/');
+  const normalized = remote ? file.path : file.path.replace(/\\/g, '/');
   const slash = normalized.lastIndexOf('/');
   const sensitive = sensitiveDiffPath(file.path) || file.edits.some(edit =>
     edit.rows.some(row => /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(row.text)));
@@ -78,7 +85,7 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
   </div>;
 }
 
-function ReviewContent({ runtimeId, messages, busy, active, language, expanded, onToggleExpanded, onClose, onError, repositoryRequest, onRepositoryRequestHandled, layout = 'unified', onLayoutChange, width = 'standard', onWidthChange }: {
+function ReviewContent({ runtimeId, messages, busy, active, language, expanded, onToggleExpanded, onClose, onError, repositoryRequest, onRepositoryRequestHandled, layout = 'unified', onLayoutChange, width = 'standard', onWidthChange, remote }: {
   runtimeId?: string; messages: Message[]; busy: boolean; active: boolean; language: 'zh' | 'en';
   onClose: () => void; onError: (error: string) => void;
   expanded: boolean; onToggleExpanded: () => void;
@@ -86,8 +93,13 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   repositoryRequest?: number;
   onRepositoryRequestHandled?: (request: number) => void;
   layout?: DiffLayout; onLayoutChange?: (layout: DiffLayout) => void;
+  remote?: RemoteReviewSource;
 }) {
-  const [source, setSource] = useState<Source>(repositoryRequest ? 'branch' : 'turn');
+  const [source, setSource] = useState<Source>(repositoryRequest || remote ? 'branch' : 'turn');
+  const [menu, setMenu] = useState<'source' | 'base'>();
+  const sourceAnchor = useRef<HTMLButtonElement>(null);
+  const baseAnchor = useRef<HTMLButtonElement>(null);
+  const closeMenu = useCallback(() => setMenu(undefined), []);
   useEffect(() => {
     if (!active || repositoryRequest === undefined) return;
     setSource('branch');
@@ -98,22 +110,23 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [revision, setRevision] = useState(0);
-  const read = useMemo(() => createTurnChangesReader(window.desktop?.platform ?? 'win32'), []);
+  const platform = remote?.platform ?? window.desktop?.platform ?? 'win32';
+  const read = useMemo(() => createTurnChangesReader(platform), [platform]);
   const last = useMemo(() => lastCompletedResponse(messages, busy), [messages, busy]);
   const changes = read(last?.items ?? []);
   const toolResults = messages.filter(message => message.role === 'toolResult').length;
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   useEffect(() => {
-    if (!active || !runtimeId || !window.desktop) return;
+    if (!active || !runtimeId || (!remote && !window.desktop)) return;
     let live = true;
     setLoading(true); setFailed(false);
-    void window.desktop.repositoryDiff(runtimeId, base || undefined).then(value => {
+    void (remote ? remote.diff(base || undefined) : window.desktop!.repositoryDiff(runtimeId, base || undefined)).then(value => {
       if (!live) return;
       setRepository(value);
     }).catch(() => { if (live) { setRepository(undefined); setFailed(true); } }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [active, runtimeId, base, revision, busy, toolResults]);
+  }, [active, runtimeId, base, revision, busy, toolResults, remote]);
   const files: ReviewFile[] = source === 'turn' ? changes.files.map(file => ({ file })) : (repository?.files ?? []).map(repo => ({
     repository: repo, file: { path: repo.path, added: repo.added, removed: repo.removed, edits: [] },
   }));
@@ -122,6 +135,7 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const partial = source === 'turn' ? changes.incomplete : repository?.truncated || repository?.files.some(file => file.unavailable);
   const time = last?.timestamp ? turnTime(last.timestamp, language) : '';
   const choose = async (kind: 'source' | 'base', button: HTMLButtonElement) => {
+    if (remote) { setMenu(value => value === kind ? undefined : kind); return; }
     if (!window.desktop) return;
     const box = button.getBoundingClientRect();
     try {
@@ -160,7 +174,8 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
       <button type="button" className="icon-button" aria-label={t('关闭变更', 'Close changes')} onClick={onClose}><X size={16}/></button>
     </header>
     <div className="review-toolbar">
-      <button type="button" className="review-select" aria-label={t('变更来源', 'Change source')} aria-haspopup="menu"
+      <button ref={sourceAnchor} type="button" className="review-select" aria-label={t('变更来源', 'Change source')} aria-haspopup="menu"
+        aria-expanded={remote ? menu === 'source' : undefined}
         onClick={event => void choose('source', event.currentTarget)}>
       {source === 'turn' ? t('上一轮', 'Last turn') : t('分支', 'Branch')}
       <DisclosureChevron/>
@@ -170,12 +185,20 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
     </div>
     {source === 'branch' && repository?.state === 'ready' ? <div className="review-base">
       <GitBranch size={14}/><span className="review-current-branch" title={repository?.branch}>{repository?.branch}</span><span>←</span>
-      <button type="button" className="review-select" aria-label={t('对比基线', 'Comparison base')} aria-haspopup="menu"
+      <button ref={baseAnchor} type="button" className="review-select" aria-label={t('对比基线', 'Comparison base')} aria-haspopup="menu"
+        aria-expanded={remote ? menu === 'base' : undefined}
         onClick={event => void choose('base', event.currentTarget)}>
       <span>{base || repository.base}</span>
       <DisclosureChevron/>
       </button>
     </div> : null}
+    {remote && <>
+      <AppMenu anchor={sourceAnchor} open={active && menu === 'source'} label={t('变更来源', 'Change source')} selected={source} onClose={closeMenu}
+        items={[{ id: 'turn', label: t('上一轮', 'Last turn') }, { id: 'branch', label: t('分支', 'Branch') }]}
+        onSelect={value => { if (value === 'turn' || value === 'branch') setSource(value); }}/>
+      <AppMenu anchor={baseAnchor} open={active && menu === 'base'} label={t('对比基线', 'Comparison base')} selected={base || repository?.base} onClose={closeMenu}
+        items={(repository?.bases ?? []).map(value => ({ id: value, label: value }))} onSelect={value => setBase(value)}/>
+    </>}
     <div className="review-scope">
       <span>{source === 'turn' ? `${t('工具记录', 'Tool records')}${last ? ` · ${t(`第 ${last.number} 轮`, `Turn ${last.number}`)}` : ''}`
         : repository?.state === 'ready' ? t('仓库净变化 · 含工作区', 'Repository net changes · includes worktree')
@@ -187,7 +210,7 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
     <div className="review-scroll" aria-busy={source === 'branch' && loading}>
       {files.map(item => <DiffFile key={`${source}:${source === 'branch' ? base || repository?.base : ''}:${item.file.path}`} {...item} source={source}
         base={base || repository?.base} runtimeId={runtimeId} revision={`${revision}:${toolResults}:${busy}`}
-        language={language} onError={onError} layout={layout}/>)}
+        language={language} onError={onError} layout={layout} remote={remote}/>)}
       {!files.length && <div className="review-empty"><FileCode2 size={22}/>
         <p>{empty}</p>
       </div>}
@@ -205,6 +228,7 @@ export function ReviewPanel({ open, replaced, overlay, ...props }: {
   repositoryRequest?: number;
   onRepositoryRequestHandled?: (request: number) => void;
   layout?: DiffLayout; onLayoutChange?: (layout: DiffLayout) => void;
+  remote?: RemoteReviewSource;
 }) {
   const [present, setPresent] = useState(open);
   if (open && !present) setPresent(true);
@@ -218,7 +242,7 @@ export function ReviewPanel({ open, replaced, overlay, ...props }: {
   }, [open, present]);
   if (!present) return null;
   return <div className={`review-track${open ? ' is-open' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}${props.width === 'wide' ? ' is-wide' : ''}`}>
-    <aside className={`review-panel right-inspector-surface${props.expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`} id="review-panel"
+    <aside className={`review-panel right-inspector-surface${props.expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`} id={props.remote ? 'ssh-review-panel' : 'review-panel'}
       aria-label={props.language === 'zh' ? '变更' : 'Changes'} aria-hidden={!open} inert={!open}>
       <ReviewContent key={props.runtimeId ?? 'empty'} {...props} active={open}/>
     </aside>

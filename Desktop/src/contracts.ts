@@ -6,6 +6,7 @@ import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
 import type { WindowConversationBridge, WindowPresentation } from './window-conversation';
 import type { RemoteBridge } from './remote';
+import type { SshWorkspaceBridge } from './ssh-workspace';
 import type { ExternalConnectorBridge } from './external-connectors';
 import type { SpeechBridge } from './speech';
 import type { WebSearchBridge } from './web-search';
@@ -97,6 +98,7 @@ export interface NetworkConfig { mode: 'system' | 'direct' | 'manual'; proxyUrl:
 export interface NetworkProbe { outcome: 'reachable' | 'timeout' | 'network'; status?: number; route: 'direct' | 'proxy' | 'unknown'; elapsedMs: number }
 export interface Preferences { network?: NetworkConfig }
 export interface DesktopBridge {
+  ssh: SshWorkspaceBridge;
   networkSettings(): Promise<NetworkConfig>;
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
   testNetwork(url: string): Promise<NetworkProbe>;

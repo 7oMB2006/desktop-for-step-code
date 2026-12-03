@@ -71,6 +71,7 @@ import { modelPreference, preferredModel, restoreSelectedModel, savedSessionMode
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { AuthVault } from './auth-vault';
 import { RemoteStore } from './remote-store';
+import { SshWorkspaceClient } from './ssh-client';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
 import { CapabilityService } from './capability-service';
@@ -175,6 +176,10 @@ const conversationTiming = new ConversationTiming(join(app.getPath('userData'), 
 const modelSelections = new ModelSelections(join(app.getPath('userData'), 'model-changes'),
   worker => publishModelSelection(worker), error => { void crashLog.record('model-changes', error); });
 let window: BrowserWindow;
+const sshWorkspace = new SshWorkspaceClient(join(app.getPath('userData'), 'ssh-workspace'), id => {
+  if (window && !window.isDestroyed() && !window.webContents.isCrashed())
+    window.webContents.send('desktop-ssh:disconnected', id);
+});
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
 type LocalPreviewRun = {
@@ -4356,6 +4361,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
 app.on('will-quit', () => {
   // Schedule a relaunch only after the existing shutdown flow has succeeded.
   if (restartAfterStartupQuit) { restartAfterStartupQuit = false; app.relaunch(); }
+  sshWorkspace.detachAll();
   notifications.dispose(); startupWindow?.destroy(); tray?.dispose(); tray = undefined; localPages.dispose(); updates.dispose(); installer.dispose();
 });
 app.on('before-quit', event => {
@@ -4626,6 +4632,34 @@ else app.whenReady().then(async () => {
   window.on('hide', () => speech.cancel());
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
+  window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) sshWorkspace.detachAll();
+  });
+  window.webContents.on('render-process-gone', () => sshWorkspace.detachAll());
+  window.once('closed', () => sshWorkspace.detachAll());
+  ipcMain.handle('desktop-ssh', async (event, method, ...args) => {
+    if (window.isDestroyed() || event.sender !== window.webContents || !event.senderFrame
+      || event.senderFrame !== window.webContents.mainFrame) throw new Error('Untrusted sender');
+    if (quitting || quitPending || updateInstalling) throw new Error('SSH_CLIENT_BUSY');
+    switch (method) {
+      case 'hosts': return sshWorkspace.hosts();
+      case 'chooseIdentity': {
+        const result = await dialog.showOpenDialog(window, { title: preferences.language === 'zh' ? '选择 SSH 私钥文件' : 'Select SSH identity file', properties: ['openFile'] });
+        return result.canceled ? null : result.filePaths[0] ?? null;
+      }
+      case 'inspectHost': return sshWorkspace.inspectHost(args[0]);
+      case 'saveHost': return sshWorkspace.saveHost(args[0], args[1], args[2]);
+      case 'removeHost': return sshWorkspace.removeHost(args[0]);
+      case 'connect': return sshWorkspace.connect(args[0]);
+      case 'disconnect': return sshWorkspace.disconnect(args[0]);
+      case 'call': return sshWorkspace.call(args[0], args[1], args[2]);
+      case 'forwards': return sshWorkspace.forwards(args[0]);
+      case 'forward': return sshWorkspace.forward(args[0], args[1]);
+      case 'unforward': return sshWorkspace.unforward(args[0], args[1]);
+      case 'openPreview': return shell.openExternal(sshWorkspace.previewUrl(args[0], args[1]));
+      default: throw new Error('SSH_INVALID_REQUEST');
+    }
+  });
   try {
     tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'tray.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/tray.png' : 'build/icon.ico'),
       () => preferences.language, showMainWindow, () => app.quit(), {

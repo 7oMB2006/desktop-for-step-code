@@ -1,0 +1,301 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { createServer, type Server, type Socket } from 'node:net';
+import { join } from 'node:path';
+import {
+  sshBridgeCommand, sshId, sshOperations, sshProtocolVersion, sshReplyLimit, sshRequestLimit,
+  type SshArgs, type SshConnection, type SshForward, type SshHello, type SshHostInput, type SshOperation, type SshValue,
+} from '../src/ssh-workspace';
+import { SshHosts, sshExecutable, type PinnedSshHost } from './ssh-hosts';
+
+const maxPending = 32;
+const maxForwards = 4;
+const maxForwardStreams = 16;
+const pinName = (id: string) => `known-${id}`;
+const pinAlias = 'dfsc-host';
+
+export function sshClientArgs(host: PinnedSshHost, pin: string, forwardPort?: number) {
+  return ['-T', '-F', 'none',
+    '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', `HostKeyAlias=${pinAlias}`,
+    '-o', 'HostKeyAlgorithms=ssh-ed25519', '-o', `UserKnownHostsFile=${pin}`,
+    '-o', 'GlobalKnownHostsFile=none', '-o', 'KnownHostsCommand=none', '-o', 'UpdateHostKeys=no',
+    '-o', 'VerifyHostKeyDNS=no', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+    '-o', 'PermitLocalCommand=no', '-o', 'ClearAllForwardings=yes',
+    '-o', 'PreferredAuthentications=publickey', '-o', 'PasswordAuthentication=no',
+    '-o', 'KbdInteractiveAuthentication=no', '-o', 'NumberOfPasswordPrompts=0',
+    '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
+    ...(host.identityFile ? ['-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-i', host.identityFile] : ['-o', 'IdentityFile=none']),
+    '-p', String(host.port), '-l', host.username,
+    ...(forwardPort === undefined ? [] : ['-W', `127.0.0.1:${forwardPort}`]),
+    '--', host.hostname, ...(forwardPort === undefined ? [sshBridgeCommand] : [])];
+}
+
+function failure(stderr: string) {
+  if (/host key verification failed|host identification has changed|required strict checking|no matching host key/i.test(stderr))
+    return 'SSH_HOST_KEY_REJECTED';
+  if (/permission denied|authentication failed/i.test(stderr)) return 'SSH_AUTH_FAILED';
+  if (/no such file or directory|not found/i.test(stderr) && /dfsc-ssh\/connect|ssh-host/i.test(stderr)) return 'SSH_HOST_NOT_INSTALLED';
+  if (/dfsc-ssh: SSH_HOST_NOT_RUNNING/.test(stderr)) return 'SSH_HOST_NOT_RUNNING';
+  if (/timed out|connection refused|could not resolve|no route to host|network is unreachable/i.test(stderr)) return 'SSH_UNREACHABLE';
+  return 'SSH_DISCONNECTED';
+}
+
+function hello(value: unknown): SshHello {
+  if (!value || typeof value !== 'object') throw new Error('SSH_INCOMPATIBLE_HOST');
+  const { version, epoch, platform, arch, root } = value as Partial<SshHello>;
+  if (version !== sshProtocolVersion || typeof epoch !== 'string' || !sshId.test(epoch)
+    || !(platform === 'linux' && arch === 'x64' || platform === 'darwin' && arch === 'arm64')
+    || typeof root !== 'string' || !root.startsWith('/') || root.length > 4096 || /[\x00-\x1f\x7f]/.test(root))
+    throw new Error('SSH_INCOMPATIBLE_HOST');
+  return { version, epoch, platform, arch, root };
+}
+
+class RpcConnection {
+  private pending = new Map<string, {
+    timer: NodeJS.Timeout; resolve: (value: unknown) => void; reject: (error: Error) => void;
+  }>();
+  private line = '';
+  private closed = false;
+  private stderr = '';
+  constructor(private child: ChildProcessWithoutNullStreams, private onClose: () => void) {
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => this.receive(chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      this.stderr = (this.stderr + chunk).slice(-4096);
+    });
+    child.once('error', (error: NodeJS.ErrnoException) => this.close(error.code === 'ENOENT' ? 'SSH_OPENSSH_MISSING' : 'SSH_UNREACHABLE'));
+    child.once('close', () => this.close(failure(this.stderr)));
+    child.stdin.on('error', () => {
+      // Exit classification comes from close, not from a write racing with it.
+    });
+  }
+  get alive() { return !this.closed; }
+
+  private receive(chunk: string) {
+    if (this.closed) return;
+    const lines = chunk.split('\n');
+    lines[0] = this.line + lines[0];
+    this.line = lines.pop()!;
+    if (Buffer.byteLength(this.line) > sshReplyLimit) return this.close('SSH_INVALID_REPLY');
+    for (const line of lines) {
+      if (Buffer.byteLength(line) > sshReplyLimit) return this.close('SSH_INVALID_REPLY');
+      try {
+        const reply = JSON.parse(line);
+        if (!reply || typeof reply.id !== 'string' || !sshId.test(reply.id) || typeof reply.ok !== 'boolean'
+          || reply.ok && !Object.hasOwn(reply, 'value')) throw new Error();
+        const wait = this.pending.get(reply.id);
+        if (!wait) continue;
+        if (!reply.ok && (!reply.error || typeof reply.error.code !== 'string' || !/^[a-z][a-z0-9-]{1,63}$/.test(reply.error.code)))
+          throw new Error();
+        this.pending.delete(reply.id);
+        clearTimeout(wait.timer);
+        if (reply.ok) wait.resolve(reply.value);
+        else wait.reject(new Error(reply.error.code));
+      } catch { return this.close('SSH_INVALID_REPLY'); }
+    }
+  }
+
+  request(op: SshOperation, args: unknown) {
+    if (this.closed) return Promise.reject(new Error('SSH_DISCONNECTED'));
+    if (this.pending.size >= maxPending || this.child.stdin.writableLength > sshRequestLimit * 2)
+      return Promise.reject(new Error('SSH_REQUEST_BUSY'));
+    const id = randomUUID();
+    const line = JSON.stringify({ id, op, args });
+    if (Buffer.byteLength(line) > sshRequestLimit) return Promise.reject(new Error('SSH_REQUEST_TOO_LARGE'));
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error('SSH_REQUEST_TIMEOUT'));
+      }, op === 'session.open' ? 90_000 : 25_000);
+      timer.unref();
+      this.pending.set(id, { timer, resolve, reject });
+      this.child.stdin.write(`${line}\n`);
+    });
+  }
+
+  close(code = 'SSH_DISCONNECTED') {
+    if (this.closed) return;
+    this.closed = true;
+    this.child.stdin.destroy();
+    this.child.kill();
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error(code));
+    }
+    this.pending.clear();
+    this.onClose();
+  }
+}
+
+type ForwardStream = { socket: Socket; child: ChildProcessWithoutNullStreams };
+type ForwardListener = { server: Server; streams: Set<ForwardStream>; info?: SshForward };
+type Attachment = {
+  info: SshConnection; host: PinnedSshHost; rpc: RpcConnection; forwards: Map<string, ForwardListener>;
+};
+
+export class SshWorkspaceClient {
+  private hostsStore: SshHosts;
+  private attachment?: Attachment;
+  private opening?: { id: string; rpc?: RpcConnection };
+  constructor(private directory: string, private onDisconnected: (id: string) => void = () => {}) {
+    this.hostsStore = new SshHosts(directory);
+  }
+
+  hosts() { return this.hostsStore.hosts(); }
+  inspectHost(input: SshHostInput) { return this.hostsStore.inspectHost(input); }
+  async saveHost(probeId: string, expectedFingerprint: string, replaceId?: string) {
+    if (this.opening) throw new Error('SSH_CONNECT_BUSY');
+    const result = await this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId);
+    if (this.attachment?.host.id === replaceId) this.attachment?.rpc.close();
+    return result;
+  }
+
+  async removeHost(hostId: string) {
+    if (this.opening) throw new Error('SSH_CONNECT_BUSY');
+    await this.hostsStore.removeHost(hostId);
+    if (this.attachment?.host.id === hostId) this.attachment.rpc.close();
+  }
+
+  private spawn(host: PinnedSshHost, id: string, forwardPort?: number) {
+    return spawn(sshExecutable('ssh'), sshClientArgs(host, pinName(id), forwardPort),
+      { cwd: this.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  }
+
+  async connect(hostId: string): Promise<SshConnection> {
+    if (this.opening) throw new Error('SSH_CONNECT_BUSY');
+    if (this.attachment?.host.id === hostId && this.attachment.rpc.alive) return this.attachment.info;
+    const id = randomUUID();
+    const opening: NonNullable<SshWorkspaceClient['opening']> = { id };
+    this.opening = opening;
+    const pin = join(this.directory, pinName(id));
+    try {
+      const host = await this.hostsStore.require(hostId);
+      if (this.opening !== opening) throw new Error('SSH_DISCONNECTED');
+      this.attachment?.rpc.close();
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      await writeFile(pin, `${pinAlias} ssh-ed25519 ${host.publicKey}\n`, { flag: 'wx', mode: 0o600 });
+      if (this.opening !== opening) throw new Error('SSH_DISCONNECTED');
+      const rpc = opening.rpc = new RpcConnection(this.spawn(host, id), () => {
+        if (this.attachment?.info.id === id) {
+          for (const forward of this.attachment.forwards.values()) this.closeForward(forward);
+          this.attachment = undefined;
+          this.onDisconnected(id);
+        }
+        void unlink(pin).catch(() => {});
+      });
+      const info = { ...hello(await rpc.request('hello', {})), id, hostId };
+      if (!rpc.alive || this.opening !== opening) throw new Error('SSH_DISCONNECTED');
+      this.attachment = { info, host, rpc, forwards: new Map() };
+      return info;
+    } catch (error) {
+      opening.rpc?.close();
+      await unlink(pin).catch(() => {});
+      throw error;
+    } finally {
+      if (this.opening === opening) this.opening = undefined;
+    }
+  }
+
+  private require(connectionId: string) {
+    if (!this.attachment?.rpc.alive || this.attachment.info.id !== connectionId) throw new Error('SSH_DISCONNECTED');
+    return this.attachment;
+  }
+  disconnect(connectionId: string) {
+    this.require(connectionId).rpc.close();
+  }
+  detachAll() {
+    const opening = this.opening;
+    this.opening = undefined;
+    opening?.rpc?.close();
+    this.attachment?.rpc.close();
+  }
+
+  async call<Op extends Exclude<SshOperation, 'hello'>>(connectionId: string, op: Op, args: SshArgs<Op>): Promise<SshValue<Op>> {
+    const connection = this.require(connectionId);
+    if (typeof op !== 'string' || String(op) === 'hello' || !Object.hasOwn(sshOperations, op)
+      || !args || typeof args !== 'object' || Array.isArray(args) || args.epoch !== connection.info.epoch)
+      throw new Error('SSH_INVALID_REQUEST');
+    const value = await connection.rpc.request(op, args);
+    if (this.attachment !== connection) throw new Error('SSH_DISCONNECTED');
+    return value as SshValue<Op>;
+  }
+
+  forwards(connectionId: string) {
+    return [...this.require(connectionId).forwards.values()].flatMap(forward => forward.info ? [forward.info] : []);
+  }
+
+  async forward(connectionId: string, remotePort: number) {
+    const connection = this.require(connectionId);
+    if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) throw new Error('SSH_INVALID_PORT');
+    const existing = this.forwards(connectionId).find(forward => forward.remotePort === remotePort);
+    if (existing) return existing;
+    if (connection.forwards.size >= maxForwards) throw new Error('SSH_FORWARD_LIMIT');
+    const id = randomUUID();
+    const listener: ForwardListener = { server: createServer(), streams: new Set() };
+    const { server, streams } = listener;
+    connection.forwards.set(id, listener);
+    server.on('connection', socket => {
+      if (this.attachment !== connection || !connection.forwards.has(id) || streams.size >= maxForwardStreams) {
+        socket.destroy();
+        return;
+      }
+      const child = this.spawn(connection.host, connection.info.id, remotePort);
+      const stream = { socket, child };
+      streams.add(stream);
+      const close = () => {
+        if (!streams.delete(stream)) return;
+        child.stdin.destroy();
+        child.kill();
+        socket.destroy();
+      };
+      socket.once('error', close).once('close', close);
+      child.once('error', close).once('close', close);
+      child.stdin.once('error', close);
+      child.stdout.once('error', close);
+      child.stderr.resume();
+      socket.pipe(child.stdin);
+      child.stdout.pipe(socket);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen({ host: '127.0.0.1', port: 0, exclusive: true }, resolve);
+      });
+      const address = server.address();
+      if (this.attachment !== connection || !address || typeof address === 'string') throw new Error();
+      server.on('error', () => {
+        this.closeForward(listener);
+        connection.forwards.delete(id);
+      });
+      return listener.info = { id, remotePort, localPort: address.port, url: `http://127.0.0.1:${address.port}/` };
+    } catch {
+      connection.forwards.delete(id);
+      this.closeForward(listener);
+      throw new Error('SSH_FORWARD_UNAVAILABLE');
+    }
+  }
+
+  previewUrl(connectionId: string, forwardId: string) {
+    const forward = this.require(connectionId).forwards.get(forwardId)?.info;
+    if (!forward) throw new Error('SSH_FORWARD_UNAVAILABLE');
+    return forward.url;
+  }
+
+  unforward(connectionId: string, forwardId: string) {
+    const connection = this.require(connectionId);
+    const listener = connection.forwards.get(forwardId);
+    if (!listener) throw new Error('SSH_FORWARD_UNAVAILABLE');
+    connection.forwards.delete(forwardId);
+    this.closeForward(listener);
+  }
+
+  private closeForward(forward: ForwardListener) {
+    forward.server.close();
+    for (const { socket, child } of forward.streams) {
+      socket.destroy();
+      child.stdin.destroy();
+      child.kill();
+    }
+    forward.streams.clear();
+  }
+}

@@ -48,11 +48,11 @@ export function MessageLink({ href, children, language }: { href?: string; child
     return () => clearTimeout(exit);
   }, [open]);
   useEffect(() => {
-    if (!address || !open) return;
+    if (opening.remote || !address || !open) return;
     let mounted = true;
     void load(address).then(value => { if (mounted) setPreview(value); });
     return () => { mounted = false; };
-  }, [address, open]);
+  }, [address, open, opening.remote]);
   useLayoutEffect(() => {
     if (!present) return;
     const place = () => {
@@ -69,6 +69,8 @@ export function MessageLink({ href, children, language }: { href?: string; child
     window.addEventListener('resize', close); window.addEventListener('scroll', close, true); window.addEventListener('keydown', key);
     return () => { window.removeEventListener('resize', close); window.removeEventListener('scroll', close, true); window.removeEventListener('keydown', key); };
   }, [present]);
+  // Remote text never initiates a preview request on this computer.
+  if (opening.remote) return <span className="message-link-label">{children}</span>;
   if (!address) return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
   const enter = () => { clearTimeout(timer.current); timer.current = setTimeout(() => setOpen(true), 280); };
   const leave = () => { clearTimeout(timer.current); timer.current = setTimeout(() => setOpen(false), 180); };

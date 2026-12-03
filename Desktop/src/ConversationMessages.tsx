@@ -38,6 +38,7 @@ import { TurnChanges } from './TurnChanges';
 import { turnChanges } from './turn-changes';
 import { MessageLink } from './MessageLink';
 import { ArtifactContext, FileReference, TurnArtifacts } from './TurnArtifacts';
+import { FileOpeningContext } from './FileOpening';
 import { localReference, turnOutputPaths } from './turn-artifacts';
 import { isUserMessage } from './user-message';
 import { approvedPlan, planExecutionResponses } from './plan-execution';
@@ -67,6 +68,7 @@ type Props = {
   interfaceSettings?: InterfacePreferences;
   interfaceRevision?: number;
   runtimeId?: string;
+  platform?: string;
   mediaSessionId?: string;
   awaitingToolCalls?: string[];
   modelChanges?: ModelChange[];
@@ -84,7 +86,7 @@ type Props = {
   completedStatus?: { responseIndex: number; content: ReactNode };
   searchTarget?: SearchTextTarget;
 };
-type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'> & { disclosureReset?: string };
+type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget' | 'platform'> & { disclosureReset?: string };
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
 const MarkdownPreparation = createContext<PreparedMarkdown | undefined>(undefined);
@@ -552,6 +554,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
     onOpenSubagent: (task: SubagentDisplayTask) => void;
     onOpenWorkflow?: (id: string) => void;
   } & BodyProps) {
+    const remote = useContext(FileOpeningContext).remote;
     const { content, text } = responsePresentation(items);
     const incomplete = incompleteResponse(items.map(item => item.message), active, props.language);
     const liveThought = liveThinkingKey(content, active);
@@ -577,8 +580,9 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
         && (task.status === 'running' || task.status === 'queued'));
     }) : [];
     const historicalKeys = new Set(historicalAgents.map(item => item.key));
-    const changes = useMemo(() => turnChanges(active ? [] : items, window.desktop?.platform ?? 'win32'), [items, active]);
-    const outputPaths = useMemo(() => active ? [] : turnOutputPaths(items, window.desktop?.platform ?? 'win32'), [items, active]);
+    const platform = props.platform ?? window.desktop?.platform ?? 'win32';
+    const changes = useMemo(() => turnChanges(active ? [] : items, platform), [items, active, platform]);
+    const outputPaths = useMemo(() => active || remote ? [] : turnOutputPaths(items, platform), [items, active, platform, remote]);
     const finalItem = [...content].reverse().find(item => item.type === 'text');
     const finalProse = finalItem?.type === 'text' ? finalItem.block.text ?? '' : '';
     const zh = props.language === 'zh';
@@ -622,7 +626,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
               ? <Tool key={item.key} item={item} active={false} {...props}/>
               : approvedPlan(item.result)
               ? <PlanExecution key={item.key} plan={approvedPlan(item.result)!} state={execution?.state ?? 'interrupted'} note language={props.language}/>
-              : item.call?.name === 'subagent' || item.result?.toolName === 'subagent'
+              : !remote && (item.call?.name === 'subagent' || item.result?.toolName === 'subagent')
               ? <SubagentLane key={item.key} item={item} active={active} background={background} onOpen={onOpenSubagent} {...props}/>
               : (item.call?.name === 'workflow' || item.result?.toolName === 'workflow') && onOpenWorkflow
                 ? (() => {
@@ -674,7 +678,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
       {incomplete && <div className={`client-event-note incomplete-response${active ? '' : ' is-failed'}`} role="status">
         <CircleAlert size={14} aria-hidden="true"/><span>{incomplete}</span>
       </div>}
-      {!active && <TurnArtifacts text={finalProse} outputPaths={outputPaths} language={props.language}/>}
+      {!active && !remote && <TurnArtifacts text={finalProse} outputPaths={outputPaths} language={props.language}/>}
       {!active && <TurnChanges changes={changes} runtimeId={runtimeId} language={props.language} onError={props.onError}/>}
     {actions && (settledStatus || execution) ? <div className="assistant-footer-row working working-idle">{actions}
       {execution && <PlanExecution plan={execution.plan} state={execution.state} language={props.language}/>}
@@ -781,7 +785,7 @@ export function ConversationMessages(props: Props) {
   }), []);
   const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError,
     onLayoutChange: props.onLayoutChange, interfaceSettings, disclosureReset,
-    awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined };
+    awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined, platform: props.platform };
   const latestUser = [...props.messages].reverse().find(isUserMessage);
   const lastEntry = entries.at(-1);
   const hasSettledFooter = !props.busy && lastEntry?.type === 'response' && responsePresentation(lastEntry.items).content.length > 0;

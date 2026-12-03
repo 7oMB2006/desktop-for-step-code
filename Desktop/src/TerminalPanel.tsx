@@ -4,7 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { ClipboardPaste, Copy, Eraser, PanelBottom, PanelRight, Plus, X } from 'lucide-react';
 import { normalizedWorkspaceKey } from './workspace-key';
-import type { TerminalInfo, TerminalSnapshot } from './contracts';
+import type { DesktopBridge, TerminalInfo, TerminalSnapshot } from './contracts';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl } from './RightPanelWidthControl';
 import { TerminalHeightHandle } from './TerminalHeightHandle';
@@ -15,9 +15,14 @@ import './terminal-panel.css';
 type Chunk = { seq: number; data: string };
 type Controller = { terminal: Terminal; fit: FitAddon; element: HTMLDivElement; seq: number; info: TerminalInfo; hydrated: boolean; pending: Chunk[] };
 const directoryKey = (value: string) => normalizedWorkspaceKey(value, window.desktop?.platform ?? 'win32');
+type RemoteTerminalEvent = import('./contracts').TerminalEvent | { type: 'snapshot'; terminal: TerminalSnapshot };
+export type RemoteTerminalTransport = Pick<DesktopBridge, 'terminalList' | 'terminalCreate' | 'terminalWrite' |
+  'terminalResize' | 'terminalClose'> & Partial<Pick<DesktopBridge, 'terminalAck'>> & {
+    onTerminalEvent(callback: (event: RemoteTerminalEvent) => void): () => void;
+  };
 
 export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cwd, language, onClose, onToggleExpanded, onError, width, onWidthChange,
-  dock = 'right', onDockChange, height = 280, onHeightChange, bottomHost, rightHost, onResizeActive }: {
+  dock = 'right', onDockChange, height = 280, onHeightChange, bottomHost, rightHost, onResizeActive, remote }: {
   open: boolean; replaced: boolean; overlay: boolean; expanded: boolean; runtimeId?: string; cwd?: string;
   language: 'zh' | 'en'; onClose: () => void; onToggleExpanded: () => void; onError: (error: string) => void;
   width: 'standard' | 'wide'; onWidthChange: (value: 'standard' | 'wide') => void;
@@ -25,7 +30,10 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
   height?: number; onHeightChange?: (height: number) => void;
   bottomHost?: RefObject<HTMLDivElement | null>; rightHost?: RefObject<HTMLDivElement | null>;
   onResizeActive?: (active: boolean) => void;
+  remote?: { transport: RemoteTerminalTransport; label: string };
 }) {
+  const transport = remote ? remote.transport : window.desktop;
+  const outputId = remote ? 'ssh-terminal-output' : 'terminal-output';
   const [mount] = useState(() => {
     const element = document.createElement('div');
     element.className = 'terminal-mount';
@@ -71,11 +79,12 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
   const [present, setPresent] = useState(open);
   const latest = useRef({ language, onError });
   latest.current = { language, onError };
-  const scope = directoryKey(cwd ?? '');
-  const tabs = infos.filter(info => directoryKey(info.cwd) === scope);
+  const scope = remote ? cwd ?? '' : directoryKey(cwd ?? '');
+  const tabs = infos.filter(info => (remote ? info.cwd : directoryKey(info.cwd)) === scope);
   const selected = tabs.find(info => info.id === active[scope]) ?? tabs[0];
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
+  const shell = remote?.label ?? (window.desktop?.platform === 'darwin' ? 'zsh' : 'PowerShell');
   if (open && !present) setPresent(true);
   const report = () => latest.current.onError(latest.current.language === 'zh' ? '终端操作失败，请重试' : 'Terminal operation failed. Please retry.');
   const sync = () => setInfos([...controllers.current.values()].map(controller => controller.info));
@@ -127,17 +136,17 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
     element.hidden = true;
     host.current?.append(element);
     terminal.open(element);
-    terminal.textarea?.setAttribute('aria-label', window.desktop?.platform === 'darwin' ? 'zsh' : 'PowerShell');
+    terminal.textarea?.setAttribute('aria-label', shell);
     terminal.parser.registerOscHandler(52, () => true);
     controller = { terminal, fit, element, seq: 0, info, hydrated: false, pending: orphanChunks.current.get(info.id) ?? [] };
     orphanChunks.current.delete(info.id);
     controllers.current.set(info.id, controller);
     terminal.onData(data => {
       if (controllers.current.get(info.id)?.info.status === 'running')
-        void window.desktop?.terminalWrite(info.id, data).catch(report);
+        void transport?.terminalWrite(info.id, data).catch(report);
     });
     terminal.onResize(({ cols, rows }) => {
-      if (controllers.current.has(info.id)) void window.desktop?.terminalResize(info.id, cols, rows).catch(report);
+      if (controllers.current.has(info.id)) void transport?.terminalResize(info.id, cols, rows).catch(report);
     });
     terminal.attachCustomKeyEventHandler(event => {
       if (event.type !== 'keydown') return true;
@@ -157,12 +166,12 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
     controller.seq = seq;
     controller.terminal.write(data, () => {
       if (controllers.current.get(controller.info.id) === controller)
-        void window.desktop?.terminalAck(controller.info.id, seq).catch(() => {});
+        void transport?.terminalAck?.(controller.info.id, seq).catch(() => {});
     });
   };
   const replay = (snapshot: TerminalSnapshot) => {
-    if (closed.current.has(snapshot.id)) return;
-    const controller = controllers.current.get(snapshot.id) ?? ensure(snapshot);
+    if ((remote && !host.current) || closed.current.has(snapshot.id)) return;
+    const controller = ensure(snapshot);
     const chunks = [...snapshot.chunks, ...controller.pending].sort((a, b) => a.seq - b.seq);
     controller.hydrated = true;
     controller.pending = [];
@@ -170,10 +179,11 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
     sync();
   };
   useEffect(() => {
-    const bridge = window.desktop;
+    const bridge = transport;
     if (!bridge) return;
-    const unsubscribe = bridge.onTerminalEvent(event => {
-      if (event.type === 'state') {
+    const unsubscribe = bridge.onTerminalEvent((event: RemoteTerminalEvent) => {
+      if (event.type === 'snapshot') replay(event.terminal);
+      else if (event.type === 'state') {
         if (!closed.current.has(event.terminal.id)) { ensure(event.terminal); sync(); }
       }
       else if (event.type === 'data') {
@@ -193,7 +203,7 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
       }
     });
     let live = true;
-    void bridge.terminalList().then(snapshots => {
+    if (!remote) void bridge.terminalList().then(snapshots => {
       if (!live) return;
       snapshots.forEach(replay);
     }).catch(() => {}); // Opening a directory retries a failed background restore.
@@ -215,29 +225,29 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
       controllers.current.forEach(controller => { controller.terminal.dispose(); controller.element.remove(); });
       controllers.current.clear();
     };
-  }, []);
+  }, [transport]);
   const create = async (id: string, directory: string) => {
-    if (!window.desktop || creating.current.has(directory)) return;
+    if (!transport || creating.current.has(directory)) return;
     creating.current.add(directory); setPending(true);
     try {
-      const snapshot = await window.desktop.terminalCreate(id);
+      const snapshot = await transport.terminalCreate(id);
       replay(snapshot);
       setActive(value => ({ ...value, [directory]: snapshot.id }));
     } catch { report(); }
     finally { creating.current.delete(directory); setPending(creating.current.size > 0); }
   };
   useEffect(() => {
-    if (!open || !runtimeId || !cwd || !window.desktop || loaded.current.has(scope) || loading.current.has(scope)) return;
-    const bridge = window.desktop;
+    if (!open || !runtimeId || !cwd || !transport || loaded.current.has(scope) || loading.current.has(scope)) return;
+    const bridge = transport;
     const id = runtimeId;
     const directory = scope;
     loading.current.add(directory);
     void bridge.terminalList(id).then(async snapshots => {
       snapshots.forEach(replay);
       loaded.current.add(directory);
-      if (!snapshots.length) await create(id, directory);
+      if (!snapshots.length && !remote) await create(id, directory);
     }).catch(report).finally(() => loading.current.delete(directory));
-  }, [open, runtimeId, scope]);
+  }, [open, runtimeId, scope, transport]);
   useLayoutEffect(() => {
     const element = host.current;
     if (!element) return;
@@ -267,7 +277,7 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
     style={bottom ? { height: open && !replaced ? displayHeight : 0 } : undefined}>
     {bottom && <TerminalHeightHandle height={displayHeight} {...heightBounds} language={language} onPreview={setLocalHeight}
       onCommit={value => onHeightChange?.(Math.max(140, value))} onDragging={dragState}/>}
-    <aside id="terminal-panel" className={`terminal-panel${bottom ? ' is-bottom' : ' right-inspector-surface'}${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
+    <aside id={remote ? 'ssh-terminal-panel' : 'terminal-panel'} className={`terminal-panel${bottom ? ' is-bottom' : ' right-inspector-surface'}${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
       style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={t('终端', 'Terminal')} aria-hidden={!open} inert={!open}>
       <header className="right-panel-header"><h2>{t('终端', 'Terminal')}</h2>
         {onDockChange && <button type="button" className="icon-button" data-terminal-dock={dock}
@@ -286,17 +296,17 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
       </header>
       <div className="terminal-tabs" role="tablist" aria-label={t('终端标签', 'Terminal tabs')}>
         {tabs.map(info => <div className={`terminal-tab${selected?.id === info.id ? ' is-active' : ''}`} key={info.id}>
-          <button className="text-tab" role="tab" aria-selected={selected?.id === info.id} aria-controls="terminal-output"
+          <button className="text-tab" role="tab" aria-selected={selected?.id === info.id} aria-controls={outputId}
             onClick={() => setActive(value => ({ ...value, [scope]: info.id }))}>{info.title}</button>
           <button className="icon-button" aria-label={`${t('结束', 'End')} ${info.title}`} data-tooltip={t('结束终端', 'End terminal')}
-            onClick={() => void window.desktop?.terminalClose(info.id).catch(report)}><X size={12}/></button>
+            onClick={() => void transport?.terminalClose(info.id).catch(report)}><X size={12}/></button>
         </div>)}
         <button className="icon-button" disabled={!runtimeId || pending || loading.current.has(scope) || tabs.length >= 8}
           aria-label={t('新建终端', 'New terminal')} data-tooltip={t('新建终端', 'New terminal')}
           onClick={() => runtimeId && void create(runtimeId, scope)}><Plus size={16}/></button>
       </div>
       <div className="terminal-toolbar">
-        <span>{window.desktop?.platform === 'darwin' ? 'zsh' : 'PowerShell'}</span>
+        <span>{shell}</span>
         <button className="icon-button" disabled={!selected} aria-label={t('复制所选文本', 'Copy selected text')}
           data-tooltip={t('复制所选文本', 'Copy selected text')} onClick={() => void copy(controller)}><Copy size={14}/></button>
         <button className="icon-button" disabled={selected?.status !== 'running'} aria-label={t('粘贴到终端', 'Paste into terminal')}
@@ -304,7 +314,7 @@ export function TerminalPanel({ open, replaced, overlay, expanded, runtimeId, cw
         <button className="icon-button" disabled={!selected} aria-label={t('清空终端', 'Clear terminal')}
           data-tooltip={t('清空终端', 'Clear terminal')} onClick={() => { controller?.terminal.clear(); controller?.terminal.focus(); }}><Eraser size={14}/></button>
       </div>
-      <div id="terminal-output" ref={host} className="terminal-output" role="tabpanel"/>
+      <div id={outputId} ref={host} className="terminal-output" role="tabpanel"/>
       {!tabs.length && <p className="terminal-empty">{runtimeId ? t('暂无终端', 'No terminal') : t('请先打开一个会话', 'Open a session first')}</p>}
       <footer className="terminal-footer"><span title={cwd}>{cwd}</span><span>{selected?.status === 'running' ? t('运行中', 'Running')
         : selected?.status === 'starting' ? t('启动中', 'Starting') : selected?.status === 'failed' ? t('异常', 'Failed')

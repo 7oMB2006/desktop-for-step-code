@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "stage:runtime": "node scripts/stage-runtime.mjs",
+    "stage:ssh-host": "node scripts/stage-runtime.mjs --ssh-host",
     "package": "pnpm build && pnpm stage:runtime && electron-builder --win nsis --x64",
     "start": "electron .",
     "package:mac": "pnpm build && pnpm stage:runtime && node scripts/package-macos.mjs"

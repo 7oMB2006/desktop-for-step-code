@@ -33,7 +33,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     ts.ScriptTarget.Latest, true);
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
-    'selectedDraft', 'draftHasContent', 'selectDraft', 'selectedRuntime', 'selectRuntime',
+    'selectedDraft', 'draftHasContent', 'parkDraft', 'selectDraft', 'selectedRuntime', 'selectRuntime',
     'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace',
     'isIndependentPath', 'primaryWorkspace', 'assignSessionProject'];
   const declarations = names.map(name => {
@@ -191,6 +191,19 @@ test('global New restores the parked draft in its original project', async () =>
   assert.equal(resumed.draftId, f.draft.id);
   assert.equal(resumed.preferences.workspace, projectA);
   assert.equal(f.composers.read({ draftId: resumed.draftId! }).value.text, 'Unsent text');
+});
+
+test('either window can resume a shared draft held only by pending paste recovery', async () => {
+  const f = await fixture();
+  f.composers.setPasteRecovery({ draftId: f.draft.id }, 1, true);
+  f.navigateAway('main');
+  f.navigateAway('mini');
+  for (const surface of ['mini', 'main'] as const) {
+    const resumed = await f.api.handle('beginSession', [projectB, true], surface);
+    assert.equal(resumed.draftId, f.draft.id);
+    assert.equal(resumed.preferences.workspace, projectA);
+  }
+  await assert.rejects(f.api.handle('createDraftSession', [f.draft.id], 'mini'), /Resolve the pending paste/);
 });
 
 test('ordinary draft creation refuses to connect directly to a managed task worktree', async () => {

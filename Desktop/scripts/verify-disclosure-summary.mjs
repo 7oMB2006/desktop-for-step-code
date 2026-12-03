@@ -243,8 +243,132 @@ try {
     assert.equal(await thought.getAttribute('data-expanded'), String(expected),
       'Untouched previews adopt saved state; explicit open/close choices survive handoff and remount');
   }
+  for (const [preset, width, reducedMotion, preserveProse] of [
+    ['standard', 1200, 'no-preference', true],
+    ['detailed', 390, 'no-preference', false],
+    ['simple', 390, 'reduce', true],
+  ]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.emulateMedia({ reducedMotion });
+    await page.goto(url + `?collapse=1&memory=1${width === 390 ? '&lang=en&theme=light' : ''}`);
+    await page.waitForFunction(() => window.disclosureFixture);
+    await page.locator('select').selectOption(preset);
+    await load('tool');
+    assert.equal(await page.locator('.tool-group-collapse').count(), 0, 'single records have no footer');
+    await page.evaluate(() => {
+      const tools = (prefix, count) => Array.from({ length: count }, (_, index) => {
+        const id = `${prefix}-${index}`;
+        return [
+          { role: 'assistant', content: [{ type: 'toolCall', id, name: 'read_file', arguments: { path: `src/${id}.tsx` } }] },
+          { role: 'toolResult', toolCallId: id, toolName: 'read_file', content: 'const result = true;' },
+        ];
+      }).flat();
+      const turns = (prefix, count) => Array.from({ length: count }, (_, index) => [
+        { role: 'user', content: `${prefix} request ${index}` },
+        { role: 'assistant', content: `${prefix} answer ${index}` },
+      ]).flat();
+      window.disclosureFixture.load([
+        ...turns('Earlier', 6),
+        { role: 'user', content: 'Inspect these files.' },
+        ...tools('first', 16),
+        { role: 'assistant', content: 'Text after the first group.' },
+        ...tools('second', 4),
+        { role: 'assistant', content: 'Text after the second group.' },
+        ...turns('Later', 5),
+      ]);
+    });
+    const groups = page.locator('.process-tool-group');
+    const first = groups.first();
+    const header = first.locator('.tool-group-trigger');
+    const disclosure = first.locator('.tool-group-disclosure');
+    const collapse = first.getByRole('button', { name: width === 390 ? 'Collapse process' : '收起过程' });
+    const answer = page.getByText('Text after the first group.', { exact: true });
+    const viewport = page.locator('.fixture-collapse-scroll');
+    await header.waitFor();
+    assert.equal(await collapse.count(), 0, 'a closed footer is absent from the accessibility tree');
+    await header.click();
+    await groups.nth(1).locator('.tool-group-trigger').click();
+    const alignFooter = () => collapse.evaluate(async (button, preserveProse) => {
+      const panel = button.closest('.tool-group-disclosure');
+      await Promise.all(panel.getAnimations().map(animation => animation.finished));
+      const scroll = button.closest('.conversation');
+      const rect = scroll.getBoundingClientRect();
+      scroll.scrollTop += button.getBoundingClientRect().top - (preserveProse ? rect.top + 170 : rect.bottom - 34);
+    }, preserveProse);
+    await alignFooter();
+    const before = (await answer.boundingBox()).y;
+    const top = (await viewport.boundingBox()).y;
+    const footerAppearance = await collapse.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      const clip = button.parentElement.parentElement.getBoundingClientRect();
+      const text = button.lastElementChild;
+      const css = getComputedStyle(button);
+      const canvas = document.createElement('canvas').getContext('2d');
+      const luminance = color => {
+        canvas.fillStyle = color;
+        canvas.fillRect(0, 0, 1, 1);
+        const rgb = [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3).map(component => {
+          const value = component / 255;
+          return value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4;
+        });
+        return rgb[0] * .2126 + rgb[1] * .7152 + rgb[2] * .0722;
+      };
+      const colors = [luminance(css.color), luminance(css.backgroundColor)];
+      return { fits: rect.left - clip.left >= 4 && clip.right - rect.right >= 4
+        && clip.bottom - rect.bottom >= 4 && text.scrollWidth <= text.clientWidth,
+      contrast: (Math.max(...colors) + .05) / (Math.min(...colors) + .05) };
+    });
+    assert.equal(footerAppearance.fits, true, 'focus gutter and label fit the disclosure at this width');
+    assert.ok(footerAppearance.contrast >= 4.5, `${preset} footer text contrast: ${footerAppearance.contrast}`);
+    await viewport.screenshot({ path: `test-results/disclosure-collapse-${preset}-expanded.png` });
+    await collapse.evaluate(button => {
+      const panel = button.closest('.tool-group-disclosure');
+      const full = panel.getBoundingClientRect().height;
+      window.footerMotion = false;
+      button.addEventListener('click', () => {
+        const measure = () => {
+          const height = panel.getBoundingClientRect().height;
+          if (height > 0 && height < full - 2) window.footerMotion = true;
+          if (height > 0) requestAnimationFrame(measure);
+        };
+        requestAnimationFrame(measure);
+      }, { once: true });
+      button.focus({ preventScroll: true });
+    });
+    await page.keyboard.press('Enter');
+    assert.equal(await header.getAttribute('aria-expanded'), 'false');
+    assert.equal(await disclosure.getAttribute('inert'), '');
+    await page.waitForFunction(() => document.querySelector('.tool-group-disclosure')?.getBoundingClientRect().height === 0
+      && !document.querySelector('[data-process-collapse-scroll]'));
+    assert.equal(await page.evaluate(() => window.footerMotion), reducedMotion !== 'reduce');
+    assert.equal(await header.evaluate(button => button === document.activeElement), true);
+    assert.equal(await groups.nth(1).locator('.tool-group-trigger').getAttribute('aria-expanded'), 'true');
+    const shift = preserveProse ? (await answer.boundingBox()).y - before : (await header.boundingBox()).y - top - 12;
+    assert.ok(Math.abs(shift) <= 2, `${preset} shifted ${preserveProse ? 'prose' : 'header'} by ${shift}px`);
+    await viewport.screenshot({ path: `test-results/disclosure-collapse-${preset}-closed.png` });
+    await page.evaluate(() => window.disclosureFixture.remount());
+    assert.equal(await header.getAttribute('aria-expanded'), 'false');
+    assert.equal(await groups.nth(1).locator('.tool-group-trigger').getAttribute('aria-expanded'), 'true');
+    if (preset === 'standard') {
+      await header.click();
+      await alignFooter();
+      const box = await viewport.boundingBox();
+      await page.mouse.move(box.x + 60, box.y + 150);
+      await collapse.evaluate(button => {
+        const scroll = button.closest('.conversation');
+        scroll.addEventListener('wheel', () => {
+          window.footerWheelInterrupted = !scroll.hasAttribute('data-process-collapse-scroll');
+        }, { once: true });
+        button.click();
+        if (!scroll.hasAttribute('data-process-collapse-scroll')) throw new Error('Expected active collapse anchoring');
+      });
+      await page.mouse.wheel(0, -48);
+      await page.waitForFunction(() => window.footerWheelInterrupted === true);
+      await page.waitForFunction(() => document.querySelector('.tool-group-disclosure')?.getBoundingClientRect().height === 0);
+    }
+  }
   assert.deepEqual(errors, []);
-  console.log('Disclosure/Summary: saved-ID adoption, remount and explicit-reset memory, singleton identity and focus, native details motion, lazy body, keyboard, record navigation, canonical progress, activity semantics, zh/en, themes and 320/390px passed.');
+  console.log('Disclosure/Summary: saved-ID adoption, remount and explicit-reset memory, singleton identity and focus, native details motion, anchored group collapse, keyboard, record navigation, canonical progress, activity semantics, zh/en, themes and 320/390px passed.');
 } finally {
   await browser?.close();
   await server.close();

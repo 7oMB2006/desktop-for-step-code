@@ -52,7 +52,9 @@ const server = createServer(async (req, res) => {
   } catch (error) { errors.push(error.message); if (!res.headersSent) res.writeHead(500); res.end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'dark', workspaces: [workspace], workspace }));
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+  language: 'zh', theme: 'dark', workspaces: [workspace], workspace, interfaceSettings: { preset: 'standard' },
+}));
 await writeFile(join(root, 'config.toml'), `shellPath = ${JSON.stringify(shellPath)}\ndefaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n`);
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
   baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'isolated-then-run',

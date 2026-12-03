@@ -8,7 +8,7 @@ import { questionnaire } from '../src/questionnaire';
 
 // A permission dialog alone is not evidence of a complete native tool call.
 export function delegatedApproval(worker: SessionRuntime, request: UIRequest) {
-  if (request.runtimeId !== worker.id || request.projectTrust || request.messageStyle) return;
+  if (request.runtimeId !== worker.id || request.desktopLocalOnly || request.projectTrust || request.messageStyle) return;
   const question = questionnaire(request);
   if (question) {
     const call = uniquePendingApprovalCall(worker.messages, 'clarify_user', question.callId);

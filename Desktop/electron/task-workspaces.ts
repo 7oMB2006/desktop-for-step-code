@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { normalizedWorkspaceKey } from '../src/workspace-key';
 import type { RepositoryDiffGit } from './repository-diff';
 
@@ -276,9 +276,9 @@ export class TaskWorkspaces {
       .every(identity => typeof identity === 'string' && fileIdentity.test(identity));
   }
 
-  private async verifyAt(root: string, workspace: TaskWorkspace, git: Git): Promise<void> {
+  private async verifyRegistration(root: string, workspace: TaskWorkspace) {
     if (!this.validWorkspace(root, workspace)) throw new Error('Invalid task workspace association');
-    const { path, project, gitDirectory, branch } = workspace;
+    const { path, project, gitDirectory } = workspace;
     const common = join(project, '.git');
     const marker = join(path, '.git');
     if (await directoryIdentity(path) !== workspace.directoryIdentity
@@ -289,6 +289,12 @@ export class TaskWorkspaces {
     if (!same(await linkedGitDirectory(path), gitDirectory) || !same(resolve(gitDirectory, backlink), marker)
       || !same(resolve(gitDirectory, linkedCommon), common) || await existingPath(join(common, 'commondir')))
       throw new Error('Task workspace registration changed');
+    return common;
+  }
+
+  private async verifyAt(root: string, workspace: TaskWorkspace, git: Git): Promise<void> {
+    const { path, project, gitDirectory, branch } = workspace;
+    const common = await this.verifyRegistration(root, workspace);
     await assertLocalConfig(git, root, common, gitDirectory);
     await assertLocalGitData(project, common);
 
@@ -306,6 +312,18 @@ export class TaskWorkspaces {
     if (!root) throw new Error('Task workspace is unavailable');
     await regularFile(join(root, disabledOptions), 0);
     await this.verifyAt(root, workspace, gitIn(root));
+  }
+
+  async verifyBinding(sessionId: string, workspace: TaskWorkspace) {
+    const root = await this.root();
+    if (!root) throw new Error('Task workspace is unavailable');
+    await this.writing.catch(() => {});
+    const binding = (await this.read(root)).find(item => item.sessionId === sessionId);
+    if (!binding || !isDeepStrictEqual(binding.workspace, workspace))
+      throw new Error('Task workspace binding changed');
+    // Hook packets can recheck the durable record and physical registration
+    // without spawning Git. Launch and history restore still use verify().
+    await this.verifyRegistration(root, workspace);
   }
 
   async diffGit(workspace: TaskWorkspace): Promise<RepositoryDiffGit> {

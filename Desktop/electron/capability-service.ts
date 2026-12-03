@@ -9,6 +9,7 @@ import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import { PluginHostBindingStore, parseHostIndependent, parseHostModels, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
 import { dataOnlyThemeFingerprint, digest, optionalFile, scanInstalled } from './plugin-files.mjs';
+import { readInstalledPluginHooks } from './plugin-hooks.mjs';
 import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
 import type { PluginConfigurationInput, PluginHostRuntime, PluginHostSettings, PluginHostSettingsInput } from '../src/capabilities';
@@ -20,6 +21,7 @@ import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateReque
 import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src/plugin-confirmations';
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
+import type { HookInstallation } from '../src/hooks-contract';
 
 const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file',
   'skill-migration-scan', 'skill-migration-preview', 'skill-migration-file']);
@@ -38,6 +40,7 @@ export class CapabilityService {
   private desktopRead?: Promise<CapabilityCatalog>;
   private desktopRevision = 0;
   private initialized = false;
+  private hookFingerprints = new Map<string, { id: string; fingerprint: string }>();
   private migration = new Map<string, { directory: string; expires: number; reviewed?: SkillMigrationPreview }>();
   get available() { return !this.quarantined; }
   get runtimeAvailable() { return !this.runtimeQuarantined; }
@@ -46,6 +49,8 @@ export class CapabilityService {
     validateImage?(bytes: Buffer, maxDimension?: number): boolean;
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
+    beforeHookPluginChange?(pluginId?: string): void;
+    afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
     hostAccountChoice?(): PluginHostSourceChoice | undefined;
     selectHostAccount?(ticket: unknown): PluginHostAccountBinding | undefined;
@@ -143,14 +148,52 @@ export class CapabilityService {
     if (!this.options.guardRecovery) throw new Error('capability:update-recovery-required');
     await this.options.guardRecovery(pending.id, async () => {
       this.desktopRevision++;
+      this.invalidateHookInstallations(pending.id);
       try {
         this.options.beforePluginMutation?.();
         await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
       }
       catch (error) { this.runtimeQuarantined = true; throw error; }
-      finally { this.desktopRevision++; }
+      finally {
+        this.desktopRevision++;
+        this.options.afterHookPluginChange?.();
+      }
     });
   }); }
+  private invalidateHookInstallations(pluginId?: string) {
+    if (pluginId === undefined) this.hookFingerprints.clear();
+    else for (const [instance, value] of this.hookFingerprints) {
+      if (value.id === pluginId) this.hookFingerprints.delete(instance);
+    }
+    this.options.beforeHookPluginChange?.(pluginId);
+  }
+  hookInstallations(instances?: readonly string[]): Promise<HookInstallation[]> {
+    const requested = instances && [...instances];
+    return this.enqueue(async () => {
+      let installations: HookInstallation[];
+      try {
+        this.assertHealthy();
+        if (!this.runtimeAvailable) throw new Error('capability:management-unavailable');
+        installations = await readInstalledPluginHooks(this.options.root, requested);
+      } finally {
+        if (requested) {
+          for (const instance of requested) this.hookFingerprints.delete(instance);
+        } else this.hookFingerprints.clear();
+      }
+      for (const { instance, id, fingerprint } of installations) this.hookFingerprints.set(instance, { id, fingerprint });
+      return installations;
+    });
+  }
+  // Catalog references are view-specific. Hook grants bind the stable receipt
+  // and verified fingerprint, across catalog refreshes and window surfaces.
+  hookPluginRef(ref: unknown): string | undefined {
+    if (typeof ref !== 'string') return;
+    try {
+      const { descriptor } = this.library.referenceSnapshot(ref);
+      if (descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance
+        && this.hookFingerprints.get(descriptor.instance)?.fingerprint === descriptor.fingerprint) return descriptor.instance;
+    } catch { /* Expired view reference. */ }
+  }
   catalog(): Promise<CapabilityCatalog> { return this.enqueue(() => this.readCatalog()); }
   skillDetail(id: unknown): Promise<CapabilitySkillDetail> {
     if (!skillId(id)) return Promise.reject(new Error('capability:invalid-input'));
@@ -601,6 +644,7 @@ export class CapabilityService {
       } : undefined;
       const release = await guard?.(policy, recheck);
       let desktopInvalidated = false;
+      let hookInstallationsChanged = false;
       try {
         // Recovery is a different operation, guarded by the actual journal owner.
         // Neither a mutation nor a follow-up catalog read may perform it implicitly.
@@ -621,11 +665,16 @@ export class CapabilityService {
           desktopInvalidated = true;
         }
         if (policy.scope === 'runtime') this.options.beforePluginMutation?.(expected?.expectedInstance);
+        if (input.action === 'plugin-install' || input.action === 'plugin-remove' || input.action === 'plugin-update') {
+          hookInstallationsChanged = true;
+          if (input.action !== 'plugin-install') this.invalidateHookInstallations(input.id);
+        }
         return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
           policy.scope === 'runtime');
       } finally {
         if (desktopInvalidated) this.desktopRevision++;
-        release?.();
+        try { release?.(); }
+        finally { if (hookInstallationsChanged) this.options.afterHookPluginChange?.(); }
       }
     });
   }

@@ -39,6 +39,11 @@ export interface PluginPackage {
   configurationAvailable?: boolean;
   hostConfiguration?: 'custom-background-v1';
   hostSettingsAvailable?: boolean;
+  hooksAvailable?: boolean;
+  hooksProgressAvailable?: boolean;
+  hooksRuntimeAvailable?: boolean;
+  hooksRuntimePanelAvailable?: boolean;
+  hooksIssue?: 'unsupported' | 'invalid';
   dataOnlyTheme?: boolean;
   locales?: Partial<Record<'zh' | 'en', PluginLocale>>;
   desktop?: PluginDesktop;

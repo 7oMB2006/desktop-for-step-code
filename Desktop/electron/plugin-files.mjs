@@ -52,23 +52,26 @@ export async function optionalFile(root, path, limit) {
   try { return await plainFile(root, path, limit); }
   catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
 }
-export async function packageFingerprint(root) {
+async function readPackage(root, { entryLimit = 10000, byteLimit = 128 * 1024 * 1024,
+  fileLimit = () => byteLimit } = {}, snapshot) {
   const hash = createHash('sha256');
-  const files = [], limit = 128 * 1024 * 1024;
+  const files = [];
   let entries = 0, bytes = 0;
   async function visit(path = '') {
     const directory = path ? join(root, path) : root;
     if ((await lstat(directory)).isSymbolicLink()) throw new PluginFileError('invalid-path');
     for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (++entries > 10000) throw new PluginFileError('too-large');
+      if (++entries > entryLimit) throw new PluginFileError('too-large');
       const child = path ? `${path}/${entry.name}` : entry.name;
       packagePath(child);
       if (entry.isSymbolicLink()) throw new PluginFileError('invalid-path');
-      if (entry.isDirectory()) await visit(child);
-      else {
+      if (entry.isDirectory()) {
+        snapshot?.directories.push(child);
+        await visit(child);
+      } else {
         const info = await lstat(join(root, child));
         if (info.isSymbolicLink()) throw new PluginFileError('invalid-path');
-        if (!info.isFile() || info.size > limit || (bytes += info.size) > limit)
+        if (!info.isFile() || info.size > fileLimit(child) || (bytes += info.size) > byteLimit)
           throw new PluginFileError('too-large');
         files.push({ path: child, size: info.size });
       }
@@ -82,10 +85,20 @@ export async function packageFingerprint(root) {
     for (let offset = 0; offset < results.length; offset++) {
       const result = results[offset];
       if (result.status === 'rejected') throw result.reason;
-      hash.update(JSON.stringify([batch[offset].path, result.value.length])).update(result.value);
+      const { path } = batch[offset];
+      hash.update(JSON.stringify([path, result.value.length])).update(result.value);
+      snapshot?.files.set(path, result.value);
     }
   }
   return hash.digest('hex');
+}
+export async function packageFingerprint(root) {
+  return readPackage(root);
+}
+export async function packageSnapshot(root, limits) {
+  const snapshot = { directories: [], files: new Map() };
+  const fingerprint = await readPackage(root, limits, snapshot);
+  return { fingerprint, ...snapshot };
 }
 export async function dataOnlyThemeFingerprint(root, id) {
   try {
@@ -201,6 +214,7 @@ export async function writePrivateData(root, path, value, options = {}) {
     await assertOwned(temporaryPath);
     await optionalFile(root, path, 1024 * 1024);
     await assertOwned(temporaryPath);
+    options.beforeCommit?.();
     await rename(temporaryPath, destination);
     await assertOwned(destination);
     committed = true;

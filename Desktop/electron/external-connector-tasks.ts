@@ -39,7 +39,7 @@ interface Submission {
   keyHash: string;
   inputHash: string;
   queueId?: string;
-  receipt?: QueueReceiptEvent;
+  receipt?: Exclude<QueueReceiptEvent, 'rejected'>;
   delivered?: boolean;
 }
 export interface SavedExternalTask {
@@ -180,7 +180,7 @@ export class ExternalConnectorTasks {
               || submission.delivered !== undefined && typeof submission.delivered !== 'boolean') return fail('storage');
             task.submission = { keyHash: submission.keyHash as string, inputHash: submission.inputHash as string,
               ...(submission.queueId ? { queueId: submission.queueId as string } : {}),
-              ...(submission.receipt ? { receipt: submission.receipt as QueueReceiptEvent } : {}),
+              ...(submission.receipt ? { receipt: submission.receipt as Submission['receipt'] } : {}),
               ...(submission.delivered ? { delivered: true } : {}) };
           }
           if (!terminal(task.phase)) { task.phase = 'interrupted'; task.reason = 'desktop-restarted'; }
@@ -726,7 +726,7 @@ export class ExternalConnectorTasks {
   queueEvent(worker: SessionRuntime, id: string, event: QueueReceiptEvent) {
     const attached = this.attachments.get(worker), submission = attached?.task.submission;
     if (!attached || !submission || submission.queueId !== id || terminal(attached.task.phase)) return;
-    submission.receipt = event;
+    submission.receipt = event === 'rejected' ? 'unknown' : event;
     if (event === 'delivered') submission.delivered = true;
     if (event === 'removed') this.finish(attached.task, 'stopped', 'queued-input-removed');
     this.remember();

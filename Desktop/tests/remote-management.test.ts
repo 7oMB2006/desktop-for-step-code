@@ -29,6 +29,7 @@ const idle = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 
 const externalOwnership = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'externallyOwned');
 const ipc = find(node => ts.isCallExpression(node) && node.expression.getText(file) === 'ipcMain.handle'
   && node.arguments[0]?.getText(file) === "'desktop'") as ts.CallExpression;
+const hookMethods = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'hookMethods') as ts.VariableDeclaration;
 const remote = find(node => ts.isNewExpression(node) && node.expression.getText(file) === 'RemoteManager') as ts.NewExpression;
 const callback = (name: string) => {
   const property = (remote.arguments![0] as ts.ObjectLiteralExpression).properties.find(node =>
@@ -109,6 +110,7 @@ async function fixture() {
       const providerApplication = undefined, providerSettingsPending = false;
       const sessionNavigation = { busy: false }, miniNavigation = { busy: false };
       const pluginWindows = undefined, miniChat = undefined, miniMethods = new Set();
+      const hookMethods = ${hookMethods.initializer!.getText(file)};
       const rendererGenerations = { get: () => 1 };
       const preferences = { language: 'zh' }, themePacks = { packs: [] }, dataRoot = 'fixture';
       const window = { webContents: { id: 1, mainFrame: {}, send() {} } };

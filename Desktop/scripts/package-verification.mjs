@@ -41,6 +41,7 @@ assert.equal(hash(await readFile(join(runtime, 'node/node.exe'))), manifest.node
 const helpers = {};
 const copiedHelpers = ['admin.mjs', 'windows-runtime-job.ps1', 'capability-admin.mjs', 'capability-failure.mjs',
   'marketplace-refresh.mjs', 'capability-settings.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs',
+  'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs',
   'theme-composition.mjs', 'plugin-update.mjs', 'plugin-schema-update.mjs', 'plugin-configuration.mjs',
   'session-import.mjs', 'session-history.mjs', 'session-search.mjs', 'steppage-config.mjs', 'usage-overview.mjs',
   'usage-ledger.cjs', 'usage-ledger-overview.mjs',
@@ -59,6 +60,10 @@ for (const name of ['compaction-configuration.mjs', 'project-instructions.mjs', 
   assert.ok(bytes.length > 0, `Missing bundled runtime helper: ${name}`);
   helpers[name] = hash(bytes);
 }
+const windowsHookJob = 'windows-hook-job.exe';
+const hookJobHash = hash(await readFile(join(runtime, windowsHookJob)));
+assert.equal(hookJobHash, manifest.windowsHookJobSha256, 'Staged Windows hook job must match its runtime manifest');
+helpers[windowsHookJob] = hookJobHash;
 
 await mkdir(output);
 const stage = join(output, 'build-app');

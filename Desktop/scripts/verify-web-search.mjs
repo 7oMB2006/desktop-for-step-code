@@ -69,7 +69,9 @@ try {
   await mkdir(root);
   await mkdir(evidence, { recursive: true });
   const address = `http://127.0.0.1:${server.address().port}`;
-  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [], autoSessionTitle: false }));
+  await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+    language: 'zh', theme: 'light', workspaces: [], autoSessionTitle: false, interfaceSettings: { preset: 'standard' },
+  }));
   await writeFile(join(root, 'config.toml'), [
     'defaultProvider = "fixture"', 'defaultModel = "fixture"', '[telemetry]', 'enabled = false',
     '[mcp_servers."steppage__steppage"]', 'enabled = false',

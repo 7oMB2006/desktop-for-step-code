@@ -14,7 +14,7 @@ class Notice extends EventEmitter {
 }
 function fixture(patch: Partial<Preferences> = {}) {
   const preferences: Preferences = { theme: 'system', language: 'zh', workspaces: [], ...patch };
-  const worker = { id: 'worker', state: { sessionId: 'session' }, pendingUI: new Map(), runActive: false } as SessionRuntime;
+  const worker = { id: 'worker', status: 'connected', state: { sessionId: 'session' }, pendingUI: new Map(), runActive: false } as SessionRuntime;
   const workers = new Map([[worker.id, worker]]);
   const foreground = new Set<string>();
   const notices: Notice[] = [];
@@ -30,7 +30,8 @@ function fixture(patch: Partial<Preferences> = {}) {
     worker.pendingUI.set(id, { type: 'extension_ui_request', method: 'confirm', id, message: 'secret tool payload' });
     controller.handle({ type: 'extension_ui_request', method: 'confirm', id, runtimeId: worker.id });
   };
-  const complete = () => controller.handle({ type: 'desktop_task_completed', runtimeId: worker.id });
+  const complete = (desktopHookRunId?: string) => controller.handle({ type: 'desktop_task_completed', runtimeId: worker.id,
+    sessionId: worker.state?.sessionId, desktopHookRunId });
   return { controller, preferences, worker, workers, foreground, notices, payloads, opened, options, approval, complete };
 }
 
@@ -80,6 +81,40 @@ test('completion toasts are opt-in and remain silent with completion audio enabl
   assert.equal(f.notices.length, 1);
   assert.equal(f.payloads[0].silent, true);
   f.controller.dispose();
+});
+
+test('Hook completion opts in independently and coalesces with a built-in notice for the same run', () => {
+  const f = fixture();
+  const deliver = (run: string) => f.controller.hookCompletion(f.worker.id, 'session', run);
+  f.complete('run-one');
+  assert.equal(f.notices.length, 0);
+  assert.equal(deliver('run-one'), 'requested');
+  assert.deepEqual(f.payloads[0], { title: '任务提醒', body: '本轮已满足桌面提醒条件。', silent: true });
+  f.controller.sync();
+  assert.equal(f.notices[0].closed, false);
+  assert.equal(deliver('run-one'), 'deduplicated');
+  f.preferences.completionNotifications = true;
+  f.complete('run-two');
+  f.complete('run-two');
+  assert.equal(deliver('run-two'), 'deduplicated');
+  assert.equal(f.notices.length, 2);
+  assert.equal(f.payloads[1].title, '任务已完成');
+  f.notices[1].emit('click');
+  assert.deepEqual(f.opened, [['session', 'completion']]);
+  f.controller.dispose();
+});
+
+test('Hook notices respect foreground suppression, ownership and native availability', () => {
+  const f = fixture();
+  f.foreground.add('session');
+  assert.equal(f.controller.hookCompletion(f.worker.id, 'session', 'foreground'), 'suppressed');
+  f.foreground.clear();
+  assert.equal(f.controller.hookCompletion(f.worker.id, 'other-session', 'stale'), 'suppressed');
+  const unsupported = new DesktopNotifications({ ...f.options, create: () => undefined });
+  assert.equal(unsupported.hookCompletion(f.worker.id, 'session', 'unsupported'), 'unsupported');
+  const failing = new DesktopNotifications({ ...f.options, create: () => { throw new Error('not available'); } });
+  assert.equal(failing.hookCompletion(f.worker.id, 'session', 'failing'), 'failed');
+  assert.equal(f.notices.length, 0);
 });
 
 test('informational events and restored history cannot trigger native notices', () => {

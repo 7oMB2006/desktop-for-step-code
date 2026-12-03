@@ -1,0 +1,10 @@
+{
+  "name": "dfsc-hooks-local",
+  "plugins": [
+    {
+      "name": "dfsc-progress-board",
+      "source": "./plugins/dfsc-progress-board",
+      "description": "A local tool-progress view using the DFSC Hooks API."
+    }
+  ]
+}

@@ -81,6 +81,7 @@ const history = [
 try {
   let page = await launch();
   const saved = await page.evaluate(() => window.desktop.snapshot());
+  assert.equal(saved.preferences.interfaceSettings.preset, 'simple', 'missing profile preference defaults to Simple');
   await app.evaluate(({ ipcMain }, snapshot) => {
     globalThis.interfaceFixture = { snapshot };
     const handler = ipcMain._invokeHandlers.get('desktop');
@@ -105,6 +106,9 @@ try {
   await load(history);
   const messages = page.locator('.messages');
   await messages.getByText('正文一：先确认项目结构。', { exact: true }).waitFor();
+  await openSettings(page);
+  await preset(page, '标准');
+  await closeSettings(page);
   assert.equal(await messages.locator('.compact-process').count(), 1, 'Standard combines thinking and tools');
   assert.equal(await messages.locator('.process-tool[open]').count(), 0);
   assert.equal(await messages.locator('.thinking[open]').count(), 0);
@@ -426,6 +430,38 @@ try {
     assert.deepEqual((await page.evaluate(() => window.desktop.snapshot())).messages, olderHistory, 'presentation never rewrites history');
   }
   await openSettings(page);
+  await preset(page, '标准');
+  await closeSettings(page);
+  const longGroup = Array.from({ length: 20 }, (_, index) => {
+    const id = `collapse-${index}`;
+    return [
+      { role: 'assistant', content: [{ type: 'toolCall', id, name: 'read_file', arguments: { path: `src/${id}.tsx` } }] },
+      { role: 'toolResult', toolCallId: id, toolName: 'read_file', content: 'Fixture result' },
+    ];
+  }).flat();
+  await load([...olderHistory.slice(0, 12), { role: 'user', content: '检查界面组件。' }, ...longGroup,
+    { role: 'assistant', content: '这是过程之后继续阅读的正文。' }, ...olderHistory.slice(12)]);
+  const groupHeading = messages.getByRole('button', { name: '已完成：读取文件 20 项', exact: true });
+  const collapse = groupHeading.locator('..').getByRole('button', { name: '收起过程', exact: true });
+  const followingText = messages.getByText('这是过程之后继续阅读的正文。', { exact: true });
+  await groupHeading.click();
+  await collapse.evaluate(async button => {
+    const panel = button.closest('.tool-group-disclosure');
+    await Promise.all(panel.getAnimations().map(animation => animation.finished));
+    const viewport = button.closest('.conversation');
+    viewport.scrollTop += button.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 210;
+  });
+  const beforeCollapse = (await followingText.boundingBox()).y;
+  await page.screenshot({ path: 'test-results/interface-process-collapse-expanded.png' });
+  await collapse.click();
+  await page.waitForFunction(() => !document.querySelector('[data-process-collapse-scroll]'));
+  assert.equal(await groupHeading.getAttribute('aria-expanded'), 'false');
+  assert.ok(Math.abs((await followingText.boundingBox()).y - beforeCollapse) <= 2, 'main window keeps visible prose in place');
+  assert.equal(await page.locator('.jump-to-bottom').isVisible(), true, 'footer collapse does not rearm tail following');
+  await page.screenshot({ path: 'test-results/interface-process-collapse-closed.png' });
+  await load(olderHistory);
+  await followingText.waitFor({ state: 'detached' });
+  await openSettings(page);
   await preset(page, '详细');
   await enableToolDetails(page);
   await closeSettings(page);
@@ -438,12 +474,12 @@ try {
   await openSettings(page);
   assert.equal(await settings(page).getByRole('switch', { name: '工具详情默认展开' }).isChecked(), true);
   assert.equal(await settings(page).locator('.interface-custom.is-active').count(), 1);
-  await settings(page).getByRole('button', { name: '恢复标准预设' }).click();
+  await settings(page).getByRole('button', { name: '恢复默认预设' }).click();
   await page.waitForFunction(() => !document.querySelector('.interface-option input:disabled'));
   assert.equal(await settings(page).getByRole('switch', { name: '工具详情默认展开' }).isChecked(), false);
-  assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.interfaceSettings.preset, 'standard');
+  assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.interfaceSettings.preset, 'simple');
   assert.deepEqual(errors, []);
-  console.log('Interface preferences: real renderer mapping, existing-history preset reapplication without remount, same-preset reset, stream-safe manual overrides, safe grouping, approval/error visibility, custom expansion, IPC validation, persistence and reset passed.');
+  console.log('Interface preferences: real renderer mapping, history reapplication without remount, stream-safe overrides, anchored collapse without tail following, safe grouping, approval/error visibility, custom expansion, IPC validation, persistence and reset passed.');
 } finally {
   if (app) await app.close();
 }

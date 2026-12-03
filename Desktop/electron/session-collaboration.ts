@@ -199,14 +199,21 @@ ${url}`, signal))
       this.enqueue(target, message);
       return { delivered: true, sessionId: target.state!.sessionId, delivery: 'queued', note: 'Delivery acknowledgement, not task completion' };
     }
+    const transport = target.rpc;
+    const deliveryCurrent = () => {
+      requireSource();
+      return target.rpc === transport && target.state?.sessionId === sessionId
+        && !target.mutating && !target.pendingUI.size && !target.state?.isCompacting;
+    };
     target.submissions++;
     target.operations++;
     target.touched = Date.now();
     this.pool.publish();
     try {
       await this.pool.preparePrompt(target, message);
-      await target.rpc.request('prompt', { message, streamingBehavior: 'followUp' }, 30000);
-      return { delivered: true, sessionId: target.state!.sessionId, delivery: queued ? 'queued' : 'started', note: 'Delivery acknowledgement, not task completion' };
+      if (!deliveryCurrent()) throw new Error('Target session changed while preparing delivery');
+      await this.pool.submitPrompt(target, { message, streamingBehavior: 'followUp' }, false, 30000, deliveryCurrent);
+      return { delivered: true, sessionId, delivery: 'started', note: 'Delivery acknowledgement, not task completion' };
     } finally {
       target.submissions--;
       target.operations--;

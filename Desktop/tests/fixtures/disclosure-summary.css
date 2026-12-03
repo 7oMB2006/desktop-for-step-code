@@ -3,6 +3,7 @@
 .disclosure-fixture-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 32px; align-items: start; }
 .disclosure-fixture .messages { width: 100%; padding: 0; min-width: 0; }
 .disclosure-fixture .summary-board { animation: none; }
+.disclosure-fixture .fixture-collapse-scroll { height: 420px; }
 @media (max-width: 700px) {
   .disclosure-fixture { padding: 16px; }
   .disclosure-fixture-layout { grid-template-columns: minmax(0, 1fr); gap: 24px; }

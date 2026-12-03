@@ -66,6 +66,24 @@ and themed hover and keyboard focus. Keep the selection underline separate from
 the hover surface; browser and terminal close buttons remain separate targets.
 Compact inspectors can reduce horizontal padding without removing the focus ring.
 
+## Desktop Hooks
+
+Settings > Hooks lists project-scoped event handlers and required protections,
+trusted local scripts, action resources and metadata-only activity. An
+unavailable required protection remains visible and retains an explicit disable
+action. Declarative rules and project import remain separate. Plugin Center
+shows a handler's event, origins, extra fields, amendments and actions before
+project authorization. A required protection is opt-in for before-execution
+handlers; upgrading does not silently remove it. Action bindings select an
+existing resource of the correct type in the selected project.
+Local script review shows the selected file, interpreter, digest and exact
+arguments, and states that the script runs with the user's permissions outside
+a sandbox. Commands and HTTP destinations use host-owned selection and native
+confirmation, with cancel as the default. The plugin workspace presents
+authorized structured output as text without executing a plugin frontend or
+showing results from another project. Reuse native form controls, the shared
+disclosure motion and chevron, the four-pixel focus gutter and reduced motion.
+
 ## Form Focus Visibility
 
 The #262 softened focus ring is the default for ordinary form fields across
@@ -1119,8 +1137,9 @@ Detailed keeps thinking on separate rows and groups adjacent ordinary tools.
 All presets fold tool details and enable the performance strip. Custom can
 disable the strip, show individual tool rows or expand thinking while it streams.
 Thinking expansion and grouping options are inactive while process rows are hidden.
-The default for missing preferences is Standard. Settings are stored in the
-Desktop profile, not browser localStorage or the personal Step Code profile.
+Missing preferences and explicit reset use Simple. Existing saved selections
+are preserved. Settings are stored in the Desktop profile, not browser
+localStorage or the personal Step Code profile.
 
 Main conversations and saved-reading previews use the same presentation.
 Manual disclosure choices survive subsequent streaming/snapshot updates.
@@ -1134,8 +1153,13 @@ questions and peer-delivery records remain separate. Errors remain separate
 except for ordinary tool failures in Simple. Group
 summaries count actual operations without model-generated narration or inferred
 validation success. Partial tool output remains pending until the final event.
-Expanding a group retains its trigger and uses cubic motion with a reduced-motion
-fallback. Dedicated right-panel inspectors retain their existing detailed view.
+Expanding a group retains its trigger. Expanded multi-record tool and process
+groups add a secondary, theme-accented Collapse process action at the end. The
+action closes only that group with the same cubic motion as the header and
+returns keyboard focus to the header. Keep the following prose in place when
+visible, otherwise keep the header in view. Explicit scrolling takes priority,
+and reduced motion applies the same position correction without animation.
+Dedicated right-panel inspectors retain their existing detailed view.
 Single-line thinking previews use the latest nonempty paragraph's first line
 while live and the first paragraph's first line when settled. Markdown emphasis
 markers are omitted only from previews. Automatic completion folding never

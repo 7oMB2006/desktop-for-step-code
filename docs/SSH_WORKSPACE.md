@@ -126,3 +126,15 @@ node scripts/verify-ssh-workspace.mjs Ubuntu-24.04 /absolute/test/runtime /absol
 夹具自行创建临时 Windows 用户数据、SSH 密钥、远端 HOME 和工作区；不访问现有 SSH 服务、不使用用户的 SSH agent 或模型凭据。它启动真实 SSH 协议和固定版本 Step Code，模型端点是仅回环的合成 SSE 服务。测试覆盖固定密钥与换钥拒绝、同一 turn 的断线及退出重连、待审批、Plan、停止、错误作用域拒绝、远端文件/Git/PTY 和仅回环转发。浏览器打开动作被截获来校验目标；转发的 HTTP 内容会真实读取。
 
 要复验**未安装的 Windows 解包版**，先从已构建的同一检出运行 `node scripts/package-verification.mjs <新的绝对输出目录> --dir`。将 `DESKTOP_VERIFY_EXE` 临时指向该输出中的 `package/win-unpacked/Desktop for Step Code.exe`，重跑同一夹具。源码和解包版的报告分别在 `Desktop/test-results/ssh-workspace/` 和 `Desktop/test-results/ssh-workspace-packaged/` 中各次运行独立的 `run-*/result.json`。不要绕过夹具直接启动解包程序进行隔离复验，否则可能打开日用配置。两者均不代表正式安装器升级、实际模型账号、系统 OpenSSH 服务端或 macOS ARM64 验收。
+
+## Windows → Mac mini 真机试跑
+
+仅在用户同意的内网和专用普通账号上进行。Windows 使用隔离的 DFSC 测试档案，Mac 使用同一候选提交原生构建的 ARM64 宿主、独立 Step Code profile 和临时 Git 仓库。两台机器上现有的 DFSC、Codex 和日用项目保持不动。Mac 侧需要已授权的 SSH 入口（地址、端口、账号），以及从 Mac 本机可信终端取得的主机键指纹。入口未就绪就先停在预检；不为测试自动开启远程登录或修改防火墙。
+
+| 检查 | 通过标准 |
+| --- | --- |
+| 原生宿主与登录 | Mac 的 `uname -m` 为 `arm64`，宿主 staging 的 PTY 自检通过。Windows 用专用密钥连到 Mac 的系统 SSH 服务，通过独立核对的指纹登记；若正式使用 SSH agent，再单独验证该认证方式。 |
+| 工作位置与工具 | 在 Mac 测试仓库打开会话。Windows 能读远端文本与 Git diff，PTY 的 `pwd` 指向远端测试项目，Windows 的本地项目无变化。合成凭据文件不可预览，随后普通文件仍可打开。 |
+| 同一任务续接 | 用 Mac 测试 profile 的模型启动一个有明确结果的任务。发出请求后断开 Windows 客户端，宿主保持运行；重新连接看到同一会话继续或已完成，没有重复提交。待审批的操作不自动执行，仍有效时可手动处理；显式停止只影响所选任务。 |
+| 开发页面 | 用测试服务验证 Windows 随机回环端口能读取 Mac 回环的 HTTP 内容，断开后监听关闭，重连不自动重开。不开公网端口。 |
+| 退出与复查 | 关闭测试连接，确认 Mac 的测试任务已结束，再正常停止测试宿主。记录两侧提交、系统及架构、认证方式和各项结果，不记录私钥、模型凭据或完整认证日志。不把真机试跑记作安装器或发布验收。 |

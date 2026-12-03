@@ -1,4 +1,4 @@
-import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
+import { goalEditMayRun, runtimeUpdateTarget, type SessionRuntime, type SessionRuntimes } from './session-runtimes';
 import { emptyLaunch, type LaunchMode, type LaunchState } from '../src/launch-state';
 import { ultracodeInput } from '../src/ultracode-input';
 
@@ -10,10 +10,20 @@ export class LaunchControls {
     for (const name of names) if (!commands?.some((item: { name: string; source: string }) => item.name === name && item.source === 'extension'))
       throw new Error(`This runtime does not support /${name}`);
   }
-  private async command(worker: SessionRuntime, name: string, args = '') {
+  private async command(worker: SessionRuntime, name: string, args = '', assertCurrent?: () => void, startsGoal = false) {
     await this.supports(worker, [name]);
-    await worker.rpc.request('prompt', { message: `/${name}${args ? ` ${args}` : ''}` }, 60000);
+    assertCurrent?.();
+    const rpc = worker.rpc;
+    const desktopHookGoalApproval = startsGoal ? this.pool.localGoalApproval(worker, rpc) : undefined;
+    await rpc.request('prompt', { message: `/${name}${args ? ` ${args}` : ''}`,
+      ...(desktopHookGoalApproval && { desktopHookGoalApproval, desktopHookOrigin: 'local' }) }, 60000);
     await this.pool.readLaunch(worker);
+  }
+  private async exitPlanForGoal(worker: SessionRuntime, assertCurrent?: () => void) {
+    if (!worker.launch?.plan) return;
+    await this.command(worker, 'plan', '', assertCurrent);
+    if (worker.launch?.plan) throw new Error('Exit Plan before enabling Goal');
+    if (worker.launch) worker.launch.planArmed = false;
   }
   async set(worker: SessionRuntime, mode: LaunchMode, enabled: boolean) {
     this.choices.set(worker, (this.choices.get(worker) ?? 0) + 1);
@@ -40,14 +50,11 @@ export class LaunchControls {
       if (worker.launch.plan !== enabled) throw new Error('Plan change was not confirmed');
       worker.launch.planArmed = enabled;
     } else {
-      if (enabled && worker.launch.plan) {
-        await this.command(worker, 'plan');
-        if (worker.launch.plan) throw new Error('Exit Plan before enabling Goal');
-        worker.launch.planArmed = false;
-      }
       const goal = worker.launch.goal;
+      const resumes = enabled && goal && goal.status !== 'active' && goal.status !== 'complete';
+      if (enabled && !resumes) await this.exitPlanForGoal(worker);
       if (goal && goal.status !== 'complete') {
-        if (enabled && goal.status !== 'active') await this.goal(worker, 'resume');
+        if (resumes) await this.goal(worker, 'resume');
         if (!enabled && goal.status === 'active') await this.goal(worker, 'pause');
       } else {
         if (enabled && (worker.busy || worker.state?.isStreaming || worker.queued))
@@ -58,6 +65,7 @@ export class LaunchControls {
     this.pool.publishLaunch(worker);
   }
   async goal(worker: SessionRuntime, action: string, value?: unknown) {
+    const target = runtimeUpdateTarget(worker);
     await this.pool.readLaunch(worker);
     const goal = worker.launch?.goal;
     if (!goal) throw new Error('No goal is set');
@@ -72,12 +80,18 @@ export class LaunchControls {
       if (value !== null && (!Number.isSafeInteger(value) || Number(value) <= 0)) throw new Error('Budget must be a positive integer');
       args += ` ${value === null ? 'none' : value}`;
     } else if (!['pause', 'resume', 'clear'].includes(action)) throw new Error('Unknown goal action');
-    if (action === 'resume' && worker.launch?.plan) {
-      await this.command(worker, 'plan');
-      if (worker.launch?.plan) throw new Error('Exit Plan before resuming Goal');
-      worker.launch.planArmed = false;
+    const startsGoal = action === 'resume' || action === 'edit' && goalEditMayRun(goal.status);
+    const assertCurrent = startsGoal ? () => {
+      if (worker.status !== 'connected' || worker.stopping || !this.pool.isUpdateTargetCurrent(target))
+        throw new Error('STARTUP_NOT_READY: submission context changed');
+    } : undefined;
+    if (assertCurrent) {
+      assertCurrent();
+      await this.pool.assertDesktopHookAdmission(worker, 'goal');
+      assertCurrent();
     }
-    await this.command(worker, 'goal', args);
+    if (action === 'resume') await this.exitPlanForGoal(worker, assertCurrent);
+    await this.command(worker, 'goal', args, assertCurrent, startsGoal);
     const next = worker.launch?.goal;
     if (action === 'clear' ? Boolean(next) : !next || next.id !== goal.id
       || action === 'pause' && next.status !== 'paused'
@@ -87,6 +101,11 @@ export class LaunchControls {
       throw new Error('Goal change was not confirmed; check its current state');
   }
   async startGoal(worker: SessionRuntime, payload: Record<string, unknown>, selected?: LaunchState) {
+    const target = runtimeUpdateTarget(worker);
+    const assertCurrent = () => {
+      if (worker.status !== 'connected' || worker.stopping || !this.pool.isUpdateTargetCurrent(target))
+        throw new Error('STARTUP_NOT_READY: submission context changed');
+    };
     await this.pool.readLaunch(worker);
     worker.launch ??= emptyLaunch();
     if (!(selected ?? worker.launch)?.goalArmed) return false;
@@ -103,9 +122,10 @@ export class LaunchControls {
     if (!['goal', '_desktop_goal_input'].every(name => commands?.some((item: { name: string; source: string }) => item.name === name && item.source === 'extension')))
       throw new Error('This runtime does not support Desktop Goal input');
     const previousId = worker.launch.goal?.id;
+    assertCurrent();
     if (!selected) this.consume(worker);
     await worker.rpc.request('prompt', { message: `/_desktop_goal_input ${JSON.stringify({ message: payload.message, images: payload.images })}` });
-    await this.command(worker, 'goal', `start ${objective}`);
+    await this.command(worker, 'goal', `start ${objective}`, assertCurrent, true);
     if (!worker.launch.goal || worker.launch.goal.id === previousId
       || worker.launch.goal.objective !== payload.message.trim().replace(/\s+/gu, ' ')) throw new Error('Goal creation was not confirmed');
     this.pool.publishLaunch(worker);

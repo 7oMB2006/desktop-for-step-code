@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { SessionRuntimes, runtimeUpdateTarget, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { HistoryEntry } from '../electron/session-branching';
+import type { TaskWorkspace } from '../electron/task-workspaces';
 import type { Message, Model, PermissionPreset, RuntimeEvent, RuntimeState, SessionStats } from '../src/contracts';
 
 const original: Model = { provider: 'fixture', id: 'original', name: 'Original' };
@@ -144,7 +145,7 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
 
   return {
     pool, transports, events,
-    async open(name = `session-${sessions.size}`) {
+    async open(name = `session-${sessions.size}`, task?: TaskWorkspace, options?: RestoreOptions) {
       const messages: Message[] = [
         { role: 'user', content: `Question for ${name}`, timestamp: 1 },
         { role: 'assistant', content: `Saved answer for ${name}`, timestamp: 2, stopReason: 'stop' },
@@ -156,16 +157,17 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
         ...session.entries.map(entry => JSON.stringify(entry)),
       ].join('\n') + '\n', 'utf8');
       sessions.set(name, session);
-      next = { session, restoring: false };
-      const worker = await pool.open('node', 'step', root, {}, session.file);
+      next = { session, restoring: false, options };
+      const worker = task ? await pool.prepare('node', 'step', root, {}, session.file, undefined, true, { sessionId: name, workspace: task })
+        : await pool.open('node', 'step', root, {}, session.file);
       transports.at(-1)!.receive({ type: 'extension_ui_request', method: 'setStatus',
         statusKey: 'step-permission', statusText: 'Mode: Ask' });
       return worker;
     },
-    refresh(worker: SessionRuntime) {
+    refresh(worker: SessionRuntime, options?: RestoreOptions) {
       const session = sessions.get(worker.state!.sessionId!);
       assert.ok(session);
-      next = { session, restoring: true };
+      next = { session, restoring: true, options };
       return pool.refresh(worker, 'node', 'step', {});
     },
     restore(lease: RuntimeUpdateLease, options: RestoreOptions = {}) {
@@ -176,6 +178,42 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
     },
   };
 }
+
+const hookTask: TaskWorkspace = {
+  path: '/task', branch: 'task-branch', project: '/project', gitDirectory: '/project/.git/worktrees/task',
+  directoryIdentity: '1:2', gitDirectoryIdentity: '3:4', projectGitIdentity: '5:6',
+};
+
+test('cold task open and refresh only announce the verified session on the new transport', async t => {
+  const restored: WorkerTransport[] = [], opened: WorkerTransport[] = [];
+  const f = await fixture(t, {
+    validateWorkspace: async () => hookTask,
+    taskWorkspaceRestored: async (worker, verified, pending) => {
+      assert.equal(verified, hookTask);
+      assert.equal(pending, false);
+      restored.push(worker.rpc);
+    },
+    desktopHookOpened: worker => {
+      assert.equal(restored.at(-1), worker.rpc);
+      opened.push(worker.rpc);
+    },
+  });
+  await assert.rejects(f.open('wrong-session', hookTask, { changedSession: true }), /identity changed during startup/);
+  assert.equal(restored.length, 0);
+  const worker = await f.open('bound-session', hookTask);
+  assert.deepEqual(opened, [f.transports[1]]);
+  await f.refresh(worker);
+  assert.deepEqual(opened, [f.transports[1], f.transports[2]]);
+  await assert.rejects(f.refresh(worker, { changedSession: true }), /identity changed during startup/);
+  assert.deepEqual(restored, opened);
+  assert.equal(worker.status, 'disconnected');
+});
+
+test('cold task open refuses altered binding metadata before starting the transport', async t => {
+  const f = await fixture(t, { validateWorkspace: async () => ({ ...hookTask, gitDirectoryIdentity: '7:8' }) });
+  await assert.rejects(f.open('bound-session', hookTask), /association changed during startup/);
+  assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), []);
+});
 
 async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   const leases: RuntimeUpdateLease[] = [];

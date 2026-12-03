@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "authors": [{ "name": "Desktop for Step Code contributors" }],
+  "license": "MIT",
+  "keywords": ["hooks", "tool progress", "进度"],
+  "requirements": { "external": [] },
+  "locales": {
+    "zh": { "description": "在插件侧栏查看 DFSC 开放的命令进度。" }
+  },
+  "desktop": {
+    "title": "Progress Board",
+    "surface": "side-panel",
+    "symbol": "wrench",
+    "defaultPage": "guide",
+    "pages": [{ "id": "guide", "title": "Guide", "document": "README.md" }]
+  },
+  "documentation": { "readme": "README.md" }
+}

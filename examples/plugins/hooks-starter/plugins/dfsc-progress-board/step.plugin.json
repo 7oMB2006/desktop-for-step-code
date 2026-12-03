@@ -1,0 +1,9 @@
+{
+  "id": "dfsc-progress-board",
+  "name": "Progress Board",
+  "description": "Shows command progress using the safe fields DFSC publishes through Hooks.",
+  "version": "1.0.0",
+  "skills": [],
+  "commands": [],
+  "agents": []
+}

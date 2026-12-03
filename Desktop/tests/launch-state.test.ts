@@ -92,7 +92,7 @@ test('Goal input is a visible user entry, while continuation reminders remain hi
   if (entries[1].type === 'response') assert.equal(entries[1].items.length, 1);
 });
 
-async function fixture() {
+async function fixture(desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit']) {
   const history: ReturnType<typeof entry>[] = [];
   const calls: Record<string, unknown>[] = [];
   let transport: WorkerTransport;
@@ -118,12 +118,13 @@ async function fixture() {
             : 'Ultracode session mode is off. Use ultracode: <task> for one-turn opt-in.' });
         if (message.startsWith('/goal start ')) { currentGoal = { ...goal, objective: message.slice(12) }; append('step-goal', currentGoal); }
         if (message === '/goal pause' || message === '/goal resume') { currentGoal.status = message.endsWith('pause') ? 'paused' : 'active'; append('step-goal', { ...currentGoal }); }
+        if (message.startsWith('/goal edit ')) { currentGoal.objective = message.slice(11); append('step-goal', { ...currentGoal }); }
         if (message === '/goal clear') { currentGoal = undefined; append('step-goal', { sessionId: 'session-1', cleared: true }); }
         return {};
       },
     };
     return transport;
-  });
+  }, { desktopHookBeforeSubmit });
   const worker = await pool.open('node', 'step', 'workspace', {});
   return { pool, worker, calls, controls: new LaunchControls(pool), unavailable: () => available = false };
 }
@@ -234,6 +235,55 @@ test('Goal starts from the original input including images, then Plan pauses wit
   await controls.goal(worker, 'clear');
   assert.equal(worker.launch?.goal, undefined);
   await pool.stopAll();
+});
+test('Goal checks before any edit that can resume work but can always be stopped', async () => {
+  const origins: string[] = [];
+  const { pool, worker, controls, calls } = await fixture(async (_worker, origin) => {
+    origins.push(origin);
+    if (origin === 'goal') throw new Error('hooks:unsupported');
+  });
+  try {
+    // Seed a previously started Goal; the Desktop checks initial admission before this command.
+    await controls.set(worker, 'goal', true);
+    await controls.startGoal(worker, { message: 'Initial goal' });
+    await assert.rejects(controls.goal(worker, 'edit', 'Edit active goal'), /hooks:unsupported/);
+    await assert.rejects(pool.submitPrompt(worker, { message: '/goal edit Edit active goal' }), /hooks:unsupported/);
+    const readLaunch = pool.readLaunch.bind(pool);
+    for (const status of ['complete', 'budget_limited'] as const) {
+      pool.readLaunch = async worker => {
+        await readLaunch(worker);
+        if (worker.launch?.goal) worker.launch.goal.status = status;
+      };
+      await assert.rejects(controls.goal(worker, 'edit', `Edit ${status} goal`), /hooks:unsupported/);
+      await assert.rejects(pool.submitPrompt(worker, { message: `/goal edit Edit ${status} goal` }), /hooks:unsupported/);
+    }
+    pool.readLaunch = readLaunch;
+    assert.equal(calls.some(call => String(call.message).startsWith('/goal edit')), false);
+    await controls.set(worker, 'plan', true);
+    assert.equal(worker.launch?.goal?.status, 'paused');
+    await assert.rejects(controls.goal(worker, 'resume'), /hooks:unsupported/);
+    await assert.rejects(controls.set(worker, 'goal', true), /hooks:unsupported/);
+    assert.equal(worker.launch?.plan, true);
+    assert.equal(worker.launch?.goal?.status, 'paused');
+    assert.equal(calls.some(call => call.message === '/goal resume'), false);
+    await pool.submitPrompt(worker, { message: '/goal edit Prepare while paused' });
+    await controls.goal(worker, 'clear');
+    assert.equal(worker.launch?.goal, undefined);
+    assert.deepEqual(origins, [...Array.from({ length: 3 }, () => ['goal', 'local', 'goal']).flat(), 'goal', 'goal', 'local']);
+  } finally { await pool.stopAll(); }
+});
+test('Goal resume cannot use successful admission from a replaced session identity', async () => {
+  const { pool, worker, controls, calls } = await fixture(async (target, origin) => {
+    assert.equal(origin, 'goal');
+    target.state = { ...target.state!, sessionId: 'other-session' };
+  });
+  try {
+    await controls.set(worker, 'goal', true);
+    await controls.startGoal(worker, { message: 'Initial goal' });
+    await controls.goal(worker, 'pause');
+    await assert.rejects(controls.goal(worker, 'resume'), /submission context changed/);
+    assert.equal(calls.some(call => call.message === '/goal resume'), false);
+  } finally { await pool.stopAll(); }
 });
 test('unsupported runtime commands never claim the mode is enabled', async () => {
   const { pool, worker, controls, unavailable } = await fixture();

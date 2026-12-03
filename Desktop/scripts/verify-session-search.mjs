@@ -385,6 +385,31 @@ try {
   console.error(`Session search phase: ${phase}`);
   const page = await app?.firstWindow().catch(() => null);
   if (page) {
+    if (phase === 'bounded label popovers') {
+      const layout = await page.evaluate(() => {
+        const inspect = element => {
+          if (!element) return null;
+          const { x, y, width, height } = element.getBoundingClientRect();
+          const { display, visibility, opacity, overflowY, transform, gridTemplateRows } = getComputedStyle(element);
+          return { x, y, width, height, display, visibility, opacity, overflowY, transform, gridTemplateRows,
+            scrollTop: element.scrollTop, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
+            hidden: element.getAttribute('aria-hidden'), inInertTree: Boolean(element.closest('[inert]')),
+            motion: element.getAnimations().map(animation => ({
+              state: animation.playState, progress: animation.effect?.getComputedTiming().progress,
+            })),
+          };
+        };
+        const alpha = document.querySelector('[data-reorder-id="search-alpha"] > button');
+        const project = alpha?.closest('.workspace-group');
+        return { viewport: [innerWidth, innerHeight], app: document.querySelector('.app')?.className,
+          sidebar: inspect(document.querySelector('.sidebar')), tree: inspect(document.querySelector('.workspace-tree')),
+          pinned: inspect(document.querySelector('.pinned-projects')), project: inspect(project),
+          heading: inspect(project?.querySelector('.workspace-heading')), disclosure: inspect(project?.querySelector('.workspace-disclosure')),
+          row: inspect(alpha?.parentElement), button: inspect(alpha),
+        };
+      }).catch(() => null);
+      if (layout) console.error(`Session search layout: ${JSON.stringify(layout)}`);
+    }
     await page.screenshot({ path: 'test-results/session-search-failure.png' }).catch(() => {});
     console.error(await page.locator('.app-error-banner').allTextContents().catch(() => []));
   }

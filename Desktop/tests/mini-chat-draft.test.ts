@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { ComposerStore } from '../electron/composer-store';
+import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { modelPreference, preferredModel } from '../electron/model-preference';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
 import type { SessionRuntime } from '../electron/session-runtimes';
@@ -31,7 +32,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
     'selectedDraft', 'draftHasContent', 'selectDraft', 'selectedRuntime', 'selectRuntime',
-    'isTaskWorktreePath', 'validateRuntimeWorkspace'];
+    'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace'];
   const declarations = names.map(name => {
     const declaration = source.statements.find(node =>
       ts.isFunctionDeclaration(node) && node.name?.text === name
@@ -115,12 +116,12 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } }, browser: undefined,
     sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences,
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
-    updateInstalling: false, status: 'ready', sessionNavigation: { busy: false },
+    updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
     providerSettingsPending: true, canApplyProviders: () => true, guardIdle: async () => {},
     projectProviders: async () => { providerEffects.push('projectProviders'); }, authData: {}, dataRoot: 'fixture-data',
     text: (value: string) => value, pathKey: (value: string) => value.toLowerCase(),
     workspaceDirectory: async (value: string) => value,
-    taskWorkspaces: new TaskWorkspaces(fixtureProfile), verifyTaskSession,
+    taskWorkspaces: new TaskWorkspaces(fixtureProfile), verifyTaskSession: verifyTaskSession ?? (async () => undefined),
     cronWakeLaunches: { hasWorkspace: (workspace: string) => wakingWorkspaces.has(workspace) },
     samePath: async (a: string, b: string) => a === b,
     admin: { stop: async () => { providerEffects.push('admin.stop'); },
@@ -132,6 +133,8 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     randomUUID: () => `new-draft-${++sequence}`,
     preferredModel, modelPreference,
     emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {},
+    workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
+    queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},
     nodePath: 'fixture-node', runtimeRoot: 'fixture-runtime', independentRoot: 'fixture-independent', join,
     authEnvironment: () => ({}), movedSessionEnvironment: () => ({}), crashLog: { setPhase() {} },
     capabilityService: { recover: async () => {} },

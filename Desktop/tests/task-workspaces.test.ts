@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { TaskWorkspaces } from '../electron/task-workspaces';
+import { TaskHookWorkspaces } from '../electron/task-hook-workspaces';
+import type { SessionRuntime } from '../electron/session-runtimes';
 import { repositoryDiff, repositoryFileDiff } from '../electron/repository-diff';
 
 const execute = promisify(execFile);
@@ -100,6 +102,9 @@ test('bindings are atomic, exclusive, durable and never redirect a mismatched se
   assert.deepEqual(await reopened.find('session-a', first.path), first);
   assert.deepEqual(await reopened.find('session-b'), second);
   assert.equal(await reopened.find('session-a', second.path), undefined);
+  await reopened.verifyBinding('session-a', first);
+  await assert.rejects(reopened.verifyBinding('session-a', second), /binding changed/);
+  await assert.rejects(reopened.verifyBinding('unknown-session', first), /binding changed/);
   await reopened.verify(first);
   await reopened.verify(second);
   await writeFile(join(first.path, 'pending.txt'), 'keep me');
@@ -109,9 +114,50 @@ test('bindings are atomic, exclusive, durable and never redirect a mismatched se
   await rename(first.path, preserved);
   await mkdir(first.path);
   assert.equal(await reopened.find('session-a', first.path), undefined);
+  await assert.rejects(reopened.verifyBinding('session-a', first), /repository changed/);
   await assert.rejects(reopened.verify(first), /repository changed/);
   assert.equal(await readFile(join(preserved, 'pending.txt'), 'utf8'), 'keep me');
   assert.equal(git(project, 'rev-parse', '--verify', first.branch), git(project, 'rev-parse', 'HEAD'));
+});
+
+test('task Hooks stay closed until durable binding and verify anew after transport replacement', async t => {
+  const { profile, project, service } = await fixture(t);
+  const task = await service.create(project);
+  const worker = { cwd: task.path, rpc: {}, state: { sessionId: 'new-task' } } as SessionRuntime;
+  const hooks = new TaskHookWorkspaces(service);
+  assert.equal(hooks.required(worker), true);
+  assert.equal(hooks.parent(worker), undefined);
+  await hooks.stage(worker, task, true);
+  assert.equal(hooks.parent(worker), project);
+  await assert.rejects(hooks.verify(worker), /binding is unavailable/);
+  await assert.rejects(hooks.activate(worker, 'new-task'), /binding changed/);
+  await service.bind('new-task', task, worker.cwd);
+  await hooks.activate(worker, 'new-task');
+  const original = await hooks.verify(worker);
+
+  const transport = worker.rpc;
+  const recheck = hooks.verify(worker);
+  worker.rpc = {} as SessionRuntime['rpc'];
+  await assert.rejects(recheck, /session changed/i);
+  await assert.rejects(hooks.verify(worker), /binding is unavailable/);
+  await hooks.stage(worker, task, false);
+  assert.notEqual(await hooks.verify(worker), original);
+  worker.rpc = transport;
+  assert.equal(hooks.current(worker), undefined);
+  worker.cwd = project;
+  assert.equal(hooks.required(worker), true);
+  await assert.rejects(hooks.stage(worker, task, false), /directory changed/);
+  worker.cwd = task.path;
+  worker.state = { ...worker.state!, sessionId: 'wrong-task' };
+  await assert.rejects(hooks.stage(worker, task, false), /association changed/);
+  worker.state = { ...worker.state, sessionId: 'new-task' };
+
+  const reopened = new TaskHookWorkspaces(new TaskWorkspaces(profile));
+  await reopened.stage(worker, task, false);
+  assert.equal((await reopened.verify(worker)).workspace, task);
+  await rename(join(task.gitDirectory, 'gitdir'), join(task.gitDirectory, 'gitdir.original'));
+  await writeFile(join(task.gitDirectory, 'gitdir'), join(project, '.git'));
+  await assert.rejects(reopened.verify(worker), /registration changed/);
 });
 
 test('rejects ineligible source paths without mutating a project', async t => {

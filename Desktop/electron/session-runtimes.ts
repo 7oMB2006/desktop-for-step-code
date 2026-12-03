@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { RpcProcess } from './runtime';
 import { permissionFromStatus } from './permission-status';
 import { projectLaunch, ultracodeNotification } from './launch-state';
@@ -16,7 +17,7 @@ import { sessionTranscript } from './session-transcript';
 import type { BackgroundLaneActivity, Message, Model, ModelSelection, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, SessionStats, UIRequest } from '../src/contracts';
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
-import { backgroundSubagentStates } from '../src/conversation-presentation';
+import { backgroundSubagentStates, toolPresentation } from '../src/conversation-presentation';
 import { isFullAccessRisk } from '../src/full-access-risk';
 import { questionnaire } from '../src/questionnaire';
 import { cronState, hasScheduledCron, type CronState } from './cron-state';
@@ -26,6 +27,7 @@ import { taskOutcome } from './task-outcome';
 export { taskOutcome } from './task-outcome';
 import { completionReview, reviewActive } from '../src/completion-review';
 import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runtime-startup';
+import type { HookOrigin } from '../src/hook-runtime-contract';
 import type { TaskWorkspace } from './task-workspaces';
 
 export interface WorkerTransport {
@@ -34,9 +36,57 @@ export interface WorkerTransport {
   start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args?: string[]): void;
   request(type: string, args?: Record<string, unknown>, timeout?: number): Promise<any>;
   respond(value: Record<string, unknown>): void;
+  hookDecision?(id: string, decision: object): void;
   stop(): Promise<void>;
   stopForUpdate?(): Promise<void>;
   hasNoJobPayload?(): Promise<boolean>;
+}
+type HookToolCategory = 'read' | 'write' | 'edit' | 'command' | 'search' | 'other';
+type HookToolPhase = 'announced' | 'updated' | 'ended';
+type HookToolOutcome = 'not_executed' | 'reported_error' | 'returned' | 'unknown';
+type HookRunSignal = { type: 'run.started' | 'task.completed' | 'run.closed' } | {
+  type: 'tool.phase'; callId: string; category: HookToolCategory; phase: HookToolPhase; outcome?: HookToolOutcome;
+};
+export type DesktopHookRuntimeEvent = HookRunSignal & { runId: string; epoch: number; sessionId: string };
+
+interface HookSubmission {
+  transport: WorkerTransport;
+  sessionId: string;
+  epoch: number;
+  digest: string;
+  acceptedAt?: number;
+}
+interface HookRun {
+  id: string;
+  generation: number;
+  submission: HookSubmission;
+  firstMessageAt?: number;
+  state: 'unverified' | 'running' | 'completed' | 'closed';
+  pending: { signal: HookRunSignal; epoch: number }[];
+  flushQueued?: boolean;
+}
+const hookToolPhases = new Map<string, HookToolPhase>([
+  ['tool_execution_start', 'announced'], ['tool_execution_update', 'updated'], ['tool_execution_end', 'ended'],
+]);
+const hookOriginMaxWait = 60_000;
+export function hookToolCategory(name: unknown): HookToolCategory {
+  if (typeof name !== 'string' || name.length > 128) return 'other';
+  const { kind } = toolPresentation(name, undefined, true, 'en');
+  if (kind === 'folder') return 'read';
+  if (kind === 'web') return 'search';
+  return ['read', 'write', 'edit', 'command', 'search'].includes(kind) ? kind as HookToolCategory : 'other';
+}
+function hookDigest(value: string) { return createHash('sha256').update(value).digest('hex'); }
+function goalCommandExecution(message: unknown): 'run' | 'edit' | 'manage' | undefined {
+  if (typeof message !== 'string' || message !== '/goal' && !message.startsWith('/goal ')) return;
+  const args = message.slice('/goal'.length).trim().toLowerCase();
+  if (!args || ['stop', 'off', 'reset', 'none', 'cancel'].includes(args)) return 'manage';
+  const [action, argument] = args.split(/\s+/u, 2);
+  if (['status', 'pause', 'clear', 'budget'].includes(action) || action === 'start' && !argument) return 'manage';
+  return action === 'edit' ? 'edit' : 'run';
+}
+export function goalEditMayRun(status?: string) {
+  return status === 'active' || status === 'complete' || status === 'budget_limited';
 }
 export interface RuntimeUpdateTarget {
   readonly worker: SessionRuntime;
@@ -135,7 +185,8 @@ interface RuntimeIdleOptions {
   allowWaitingCron?: boolean;
   verifyState?: boolean;
 }
-type TaskWorkspaceStart = ({ candidate: TaskWorkspace; sessionId?: never } | { sessionId: string; candidate?: never })
+type TaskWorkspaceStart = ({ candidate: TaskWorkspace; sessionId?: never; workspace?: never }
+  | { sessionId: string; workspace: TaskWorkspace; candidate?: never })
   & { signal?: AbortSignal };
 export class RuntimeIdleError extends Error {}
 class BackgroundCommandStateError extends RuntimeIdleError {}
@@ -161,6 +212,8 @@ export class SessionRuntimes {
   private drainingTransports = new Map<WorkerTransport, Promise<void> | undefined>();
   readonly workers = new Map<string, SessionRuntime>();
   readonly unreadSessionIds = new Set<string>();
+  private hookSubmissions = new WeakMap<SessionRuntime, HookSubmission>();
+  private hookRuns = new WeakMap<SessionRuntime, HookRun>();
   activeId?: string;
   private openingEmpty = new Map<string, Promise<SessionRuntime>>();
   private reads = new Map<SessionRuntime, Set<Promise<void>>>();
@@ -186,7 +239,9 @@ export class SessionRuntimes {
       new RpcProcess(receive, 256 * 1024 * 1024, true),
     private hooks: { launch?: (worker: SessionRuntime) => { env: Record<string, string>; args: string[] }; dispose?: (worker: SessionRuntime) => void;
       canReuseEmpty?: (worker: SessionRuntime) => boolean;
-      validateWorkspace?: (cwd: string, sessionPath: string | undefined, sessionId: string | undefined, candidate?: TaskWorkspace) => Promise<void> | undefined;
+      validateWorkspace?: (cwd: string, sessionPath: string | undefined, sessionId: string | undefined,
+        candidate?: TaskWorkspace) => Promise<TaskWorkspace | void> | undefined;
+      taskWorkspaceRestored?: (worker: SessionRuntime, task: TaskWorkspace, pending: boolean) => Promise<void>;
       event?: (worker: SessionRuntime, event: RuntimeEvent) => RuntimeEvent;
       messages?: (worker: SessionRuntime, messages: Message[]) => Promise<Message[]>;
       initializeModel?: (worker: SessionRuntime, restoring: boolean) => Promise<void>;
@@ -195,6 +250,15 @@ export class SessionRuntimes {
       snapshotSettled?: () => void;
       language?: () => 'zh' | 'en';
       startup?: (diagnostic: RuntimeStartupDiagnostic) => void;
+      desktopHookEpoch?: (worker: SessionRuntime) => number | undefined;
+      desktopHookAllowed?: (worker: SessionRuntime) => boolean;
+      desktopHookEvent?: (worker: SessionRuntime, event: DesktopHookRuntimeEvent) => void;
+      desktopHookPacket?: (worker: SessionRuntime, transport: WorkerTransport, event: RuntimeEvent) => boolean;
+      desktopHookQueueRejected?: (worker: SessionRuntime, receipt: string) => void;
+      desktopHookOpened?: (worker: SessionRuntime) => void;
+      desktopHookBeforeSubmit?: (worker: SessionRuntime, origin: HookOrigin) => Promise<void>;
+      desktopHookExternalApproval?: (worker: SessionRuntime) => boolean;
+      desktopHookLocalGoalApproval?: (worker: SessionRuntime, rpc: WorkerTransport) => string | undefined;
       idleLimit?: () => number; backgroundAvailable?: () => boolean; backgroundCommandsAvailable?: () => boolean;
       retain?: (worker: SessionRuntime) => boolean;
       beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void> } = {},
@@ -271,21 +335,184 @@ export class SessionRuntimes {
     if (startup && startupBlocked(startup))
       throw new Error('STARTUP_NOT_READY: wait for tools or reconnect this runtime');
   }
-  async submitPrompt(worker: SessionRuntime, payload: Record<string, unknown>, _interactive = false, timeout = 600000,
-    valid: () => boolean = () => true, dispatched: () => void = () => {}) {
+  async assertDesktopHookAdmission(worker: SessionRuntime, source: HookOrigin) {
+    await this.hooks.desktopHookBeforeSubmit?.(worker, source);
+  }
+  localGoalApproval(worker: SessionRuntime, rpc = worker.rpc) {
+    return this.hooks.desktopHookLocalGoalApproval?.(worker, rpc);
+  }
+  async submitPrompt(worker: SessionRuntime, payload: Record<string, unknown>, interactive = false, timeout = 600000,
+    valid: () => boolean = () => true, dispatched: () => void = () => {}, desktopHookLocal = false,
+    source: HookOrigin = 'local', queueAttempt?: string) {
     const rpc = worker.rpc, sessionId = worker.state?.sessionId;
     const state = await this.readStartup(worker);
     this.assertModelAvailable(worker);
     if (worker.status !== 'connected' || rpc !== worker.rpc || sessionId !== worker.state?.sessionId
       || this.workers.get(worker.id) !== worker) throw new Error('Session runtime is not connected');
     if (state && startupBlocked(state)) throw new Error('STARTUP_NOT_READY: wait for tools or reconnect this runtime');
+    // A slash command can start a native Goal continuation without an input run.
+    const goalAction = this.hooks.desktopHookBeforeSubmit && source !== 'goal' && goalCommandExecution(payload.message);
+    if (goalAction !== 'manage') await this.assertDesktopHookAdmission(worker, source);
+    if (goalAction === 'edit') await this.readLaunch(worker);
+    const startsGoal = goalAction === 'run' || goalAction === 'edit' && goalEditMayRun(worker.launch?.goal?.status);
+    if (startsGoal) await this.assertDesktopHookAdmission(worker, 'goal');
     if (!valid() || worker.status !== 'connected' || rpc !== worker.rpc
       || sessionId !== worker.state?.sessionId || this.workers.get(worker.id) !== worker
       || state && (worker.startup?.startupEpoch !== state.startupEpoch
         || worker.startup.catalogRevision !== state.catalogRevision || startupBlocked(worker.startup)))
       throw new Error('STARTUP_NOT_READY: submission context changed');
     dispatched();
-    return rpc.request('prompt', payload, timeout);
+    const previous = this.hookSubmissions.get(worker);
+    this.hookSubmissions.delete(worker);
+    const previousPending = previous && (previous.acceptedAt === undefined || performance.now() - previous.acceptedAt <= hookOriginMaxWait);
+    const origin = !previousPending && desktopHookLocal && sessionId && typeof payload.message === 'string'
+      && !payload.message.trimStart().startsWith('/') && !payload.streamingBehavior
+      && !worker.busy && !worker.runActive && !worker.queued && !worker.state?.pendingMessageCount
+      && this.hookWorkerAllowed(worker)
+      ? this.hookOrigin(worker, rpc, sessionId, payload.message) : undefined;
+    // Never accept receipt IDs from the general RPC payload.
+    const { desktopHookQueueReceipt: _payloadReceipt, ...input } = payload;
+    const request = this.hooks.desktopHookPacket ? { ...input, desktopHookOrigin: source,
+      ...(sessionId && queueAttempt && { desktopHookQueueReceipt: queueAttempt }),
+      desktopHookUnattended: source === 'cron' || source === 'goal' || source === 'external' ? true : undefined,
+      desktopHookExternalApproval: source === 'external' && this.hooks.desktopHookExternalApproval?.(worker) ? true : undefined,
+      desktopHookGoalApproval: interactive && source === 'local' && startsGoal ? this.localGoalApproval(worker, rpc) : undefined,
+      desktopHookParent: undefined,
+    } : input;
+    if (!origin) return rpc.request('prompt', request, timeout);
+    this.hookSubmissions.set(worker, origin);
+    try {
+      const result = await rpc.request('prompt', request, timeout);
+      origin.acceptedAt = performance.now();
+      const run = this.hookRuns.get(worker);
+      if (run?.submission === origin) this.flushHookSignals(worker, run);
+      return result;
+    } catch (error) {
+      if (this.hookSubmissions.get(worker) === origin) this.hookSubmissions.delete(worker);
+      const run = this.hookRuns.get(worker);
+      if (run?.submission === origin) this.hookRuns.delete(worker);
+      throw error;
+    }
+  }
+  private hookWorkerAllowed(worker: SessionRuntime) {
+    if (this.workers.get(worker.id) !== worker || worker.status !== 'connected' || worker.remoteAttached
+      || worker.cronGated || hasScheduledCron(worker.cron) || worker.stopping || worker.launch?.goal?.status === 'active') return false;
+    try { return this.hooks.desktopHookAllowed?.(worker) ?? true; }
+    catch { return false; }
+  }
+  private currentHookEpoch(worker: SessionRuntime) {
+    try {
+      const epoch = this.hooks.desktopHookEpoch?.(worker);
+      if (epoch !== undefined && Number.isSafeInteger(epoch)) return epoch;
+    } catch { /* Hook configuration cannot change prompt availability. */ }
+  }
+  private hookOrigin(worker: SessionRuntime, transport: WorkerTransport, sessionId: string, message: string): HookSubmission | undefined {
+    if (!this.hooks.desktopHookEvent) return;
+    const epoch = this.currentHookEpoch(worker);
+    if (epoch !== undefined) return { transport, sessionId, epoch, digest: hookDigest(message) };
+  }
+  private startHookRun(worker: SessionRuntime, transport: WorkerTransport, generation: number) {
+    const previous = this.hookRuns.get(worker);
+    if (previous) this.closeHookRun(worker, previous);
+    this.hookRuns.delete(worker);
+    const submission = this.hookSubmissions.get(worker);
+    this.hookSubmissions.delete(worker);
+    // An accepted input can be handled by a project extension without starting a run.
+    if (submission?.transport === transport && submission.sessionId === worker.state?.sessionId && this.hookWorkerAllowed(worker)
+      && (submission.acceptedAt === undefined || performance.now() - submission.acceptedAt <= hookOriginMaxWait))
+      this.hookRuns.set(worker, { id: randomUUID(), generation, submission, state: 'unverified', pending: [] });
+  }
+  private hookSignal(worker: SessionRuntime, run: HookRun, signal: HookRunSignal) {
+    // A response and early events can occupy the same JSONL chunk. Keep only
+    // bounded projected metadata and its original grant epoch until acceptance.
+    const epoch = signal.type === 'run.closed' ? run.submission.epoch : this.currentHookEpoch(worker);
+    if (epoch === undefined) return;
+    if (run.pending.length >= 64 && signal.type === 'tool.phase') {
+      if (signal.phase === 'updated') return;
+      const update = run.pending.findIndex(item => item.signal.type === 'tool.phase' && item.signal.phase === 'updated');
+      if (update < 0) return;
+      run.pending.splice(update, 1);
+    }
+    run.pending.push({ signal, epoch });
+    if (run.submission.acceptedAt !== undefined) this.flushHookSignals(worker, run);
+  }
+  private flushHookSignals(worker: SessionRuntime, run: HookRun) {
+    if (!run.pending.length || run.flushQueued) return;
+    run.flushQueued = true;
+    queueMicrotask(() => {
+      run.flushQueued = false;
+      for (const { signal, epoch } of run.pending.splice(0)) {
+        if (signal.type !== 'run.closed' && (this.hookRuns.get(worker) !== run || !this.hookWorkerAllowed(worker)
+          || worker.rpc !== run.submission.transport || worker.state?.sessionId !== run.submission.sessionId)) continue;
+        try {
+          this.hooks.desktopHookEvent?.(worker, { ...signal, runId: run.id, epoch, sessionId: run.submission.sessionId });
+        } catch { /* Observers cannot interrupt the runtime or suppress other notifications. */ }
+      }
+    });
+  }
+  private closeHookRun(worker: SessionRuntime, run: HookRun) {
+    if (run.state === 'running') this.hookSignal(worker, run, { type: 'run.closed' });
+    if (run.state !== 'completed') run.state = 'closed';
+  }
+  private clearHookState(worker: SessionRuntime) {
+    this.hookSubmissions.delete(worker);
+    const run = this.hookRuns.get(worker);
+    if (run) this.closeHookRun(worker, run);
+    this.hookRuns.delete(worker);
+  }
+  private observeHookEvent(worker: SessionRuntime, event: RuntimeEvent) {
+    const run = this.hookRuns.get(worker);
+    if (!run || run.state === 'closed' || run.state === 'completed') return;
+    if (!this.hookWorkerAllowed(worker) || worker.rpc !== run.submission.transport
+      || worker.state?.sessionId !== run.submission.sessionId) {
+      this.closeHookRun(worker, run);
+      return;
+    }
+    if (event.type === 'message_start' && event.message?.role === 'user') {
+      const { content, timestamp } = event.message;
+      const text = typeof content === 'string' ? content : Array.isArray(content) && content.length <= 32
+        ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n') : undefined;
+      const match = text !== undefined && text.length <= 256 * 1024 && hookDigest(text) === run.submission.digest;
+      if (run.state === 'unverified' && match && Number.isSafeInteger(timestamp)) {
+        run.state = 'running';
+        run.firstMessageAt = timestamp;
+        this.hookSignal(worker, run, { type: 'run.started' });
+      } else if (run.state === 'unverified' || !match || timestamp !== run.firstMessageAt) this.closeHookRun(worker, run);
+      return;
+    }
+    const phase = hookToolPhases.get(event.type);
+    if (run.state === 'unverified' && (phase || event.type === 'message_start' && event.message?.role === 'assistant')) {
+      this.closeHookRun(worker, run);
+      return;
+    }
+    const callId = event.toolCallId;
+    if (run.state !== 'running' || !phase || typeof callId !== 'string' || !callId || callId.length > 256) return;
+    const notExecuted = event.notExecuted?.kind;
+    const outcome = event.executed === false || notExecuted === 'not_run' || notExecuted === 'blocked'
+      ? 'not_executed' : event.isError === true ? 'reported_error'
+      : event.isError === false ? 'returned' : 'unknown';
+    const opaqueCallId = hookDigest(`${run.id}:${callId}`);
+    this.hookSignal(worker, run, { type: 'tool.phase', callId: opaqueCallId, category: hookToolCategory(event.toolName), phase,
+      ...(phase === 'ended' ? { outcome } : {}) });
+  }
+  private completeHookRun(worker: SessionRuntime, generation: number) {
+    const run = this.hookRuns.get(worker);
+    if (!run || run.state !== 'running' || run.generation !== generation || !this.hookWorkerAllowed(worker)
+      || worker.state?.sessionId !== run.submission.sessionId || worker.rpc !== run.submission.transport) return;
+    run.state = 'completed';
+    this.hookSignal(worker, run, { type: 'task.completed' });
+    return run.id;
+  }
+  private emitTaskCompletion(worker: SessionRuntime, sessionId: string | undefined, generation: number) {
+    const desktopHookRunId = this.completeHookRun(worker, generation);
+    this.emit({ type: 'desktop_task_completed', runtimeId: worker.id, sessionId,
+      ...(desktopHookRunId ? { desktopHookRunId } : {}) });
+  }
+  ownsDesktopHookRun(worker: SessionRuntime, runId: string, completed = false) {
+    const run = this.hookRuns.get(worker);
+    return run?.id === runId && (completed ? run.state === 'completed' && !worker.runActive
+      : run.state === 'running' || run.state === 'completed') && run.submission.acceptedAt !== undefined
+      && this.hookWorkerAllowed(worker) && worker.state?.sessionId === run.submission.sessionId && worker.rpc === run.submission.transport;
   }
   private invalidateBackground(worker: SessionRuntime) {
     this.backgroundVersions.set(worker, (this.backgroundVersions.get(worker) ?? 0) + 1);
@@ -421,6 +648,7 @@ export class SessionRuntimes {
       id: randomUUID(), cwd, rpc: undefined!, status: 'connecting', busy: false,
       submissions: 0, operations: 0, mutating: false, messages: [], models: [], pendingUI: new Map(), uiTimers: new Map(), fullAccessCancellationRevision: 0, failed: false, interrupted: false, runActive: false, revision: 0, touched: Date.now(), createdAt: Date.now(),
     };
+    if (existing) this.clearHookState(worker);
     worker.cronScopeDirectory = env.DESKTOP_CRON_SCOPE_DIR ?? existing?.cronScopeDirectory;
     worker.cronGated = env.DESKTOP_CRON_RECOVERY === '1';
     worker.status = 'connecting';
@@ -441,6 +669,20 @@ export class SessionRuntimes {
     let recoveryPending = false;
     const transport = this.create(event => {
       if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected') return;
+      if (event.type === 'desktop_hook_queue_rejected') {
+        if (worker.status === 'connected' && event.version === 1 && worker.state?.sessionId
+          && event.sessionId === worker.state.sessionId && typeof event.receipt === 'string' && event.receipt.length === 36
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(event.receipt))
+          this.hooks.desktopHookQueueRejected?.(worker, event.receipt);
+        return;
+      }
+      if (this.hooks.desktopHookPacket?.(worker, transport, event) || event.type.startsWith('desktop_hook_')
+        || event.type === 'extension_ui_request' && Object.hasOwn(event, 'desktopHook')) return;
+      if (event.type === 'desktop_task_completed') return;
+      if ('desktopHookRunId' in event) {
+        const { desktopHookRunId: _desktopHookRunId, ...nativeEvent } = event;
+        event = nativeEvent;
+      }
       if (event.type === 'desktop_startup_changed') {
         const state = runtimeStartup(event.startup, worker.id, worker.status === 'connected' ? worker.state?.sessionId : undefined);
         if (!state || state.configurationRevision !== worker.startupConfigurationRevision) return;
@@ -494,14 +736,14 @@ export class SessionRuntimes {
             && notifiedGeneration !== runGeneration && runGeneration > 0) {
             notifiedGeneration = runGeneration;
             if (worker.id !== this.activeId) this.unreadSessionIds.add(review.sessionId);
-            this.emit({ type: 'desktop_task_completed', runtimeId: worker.id, sessionId: review.sessionId });
+            this.emitTaskCompletion(worker, review.sessionId, runGeneration);
           }
         }
         this.publishLaunch(worker);
       }
       const reviewing = reviewActive(worker.launch?.review);
       if (event.type === 'agent_start') {
-        if (!worker.runActive) runGeneration++;
+        if (!worker.runActive) this.startHookRun(worker, transport, ++runGeneration);
         worker.busy = true; worker.runActive = true; worker.failed = false;
         if (!event.desktopRecoveryContinuation) worker.interrupted = false;
         if (worker.state) { this.unreadSessionIds.delete(worker.state.sessionId!); worker.state = { ...worker.state, isStreaming: true }; }
@@ -532,7 +774,7 @@ export class SessionRuntimes {
             || worker.runActive || hasBackgroundWork(worker) || completedGeneration !== runGeneration || notifiedGeneration === completedGeneration) return;
           notifiedGeneration = completedGeneration;
           if (worker.id !== this.activeId && worker.state?.sessionId) this.unreadSessionIds.add(worker.state.sessionId);
-          this.emit({ type: 'desktop_task_completed', runtimeId: worker.id, sessionId: worker.state?.sessionId });
+          this.emitTaskCompletion(worker, worker.state?.sessionId, completedGeneration);
         };
         if (completed && worker.launch?.goal?.status !== 'active') notifyCompleted();
         else if (completed) {
@@ -543,6 +785,12 @@ export class SessionRuntimes {
               && ['complete', 'blocked', 'usage_limited', 'budget_limited'].includes(worker.launch?.goal?.status ?? '')) { notifyCompleted(); this.publish(); }
           }).catch(() => {});
         }
+      }
+      this.observeHookEvent(worker, event);
+      if (event.type === 'agent_settled' && !reviewing || event.type === 'desktop_completion_review' && !reviewing) {
+        this.hookSubmissions.delete(worker);
+        const run = this.hookRuns.get(worker);
+        if (run) this.closeHookRun(worker, run);
       }
       if (event.type === 'agent_settled' || event.type === 'desktop_exit') recoveryPending = false;
       if (event.type === 'tool_execution_end' || event.type === 'agent_end') {
@@ -558,6 +806,7 @@ export class SessionRuntimes {
       if (['desktop_completion_review', 'message_start', 'message_update', 'message_end', 'agent_end', 'agent_settled', 'desktop_exit'].includes(event.type)) worker.messages = applyMessageEvent(worker.messages, event);
       if (event.type === 'message_end' && event.message?.stopReason === 'error') worker.failed = true;
       if (event.type === 'desktop_exit') {
+        this.clearHookState(worker);
         worker.status = 'disconnected'; worker.busy = false; worker.runActive = false;
         worker.cron = undefined;
         worker.backgroundActive = false;
@@ -656,11 +905,12 @@ export class SessionRuntimes {
     };
     progress('launch');
     try {
-      const validation = this.hooks.validateWorkspace?.(cwd, sessionPath, task?.sessionId ?? existing?.state?.sessionId, task?.candidate);
-      if (validation) {
-        await validation;
-        this.assertStartupOwner(worker, transport);
-      }
+      const expectedTaskSession = task?.sessionId ?? existing?.state?.sessionId;
+      const validation = this.hooks.validateWorkspace?.(cwd, sessionPath, expectedTaskSession, task?.candidate);
+      const verifiedTask = validation ? await validation : undefined;
+      this.assertStartupOwner(worker, transport);
+      if (task && !isDeepStrictEqual(verifiedTask, task.candidate ?? task.workspace))
+        throw new Error('Task workspace association changed during startup');
       task?.signal?.throwIfAborted();
       const launch = this.hooks.launch?.(worker);
       const request = async (type: string, args?: Record<string, unknown>, timeout?: number) => {
@@ -715,6 +965,16 @@ export class SessionRuntimes {
       worker.state = await request('get_state');
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
+      if (verifiedTask) {
+        const sessionId = worker.state?.sessionId;
+        if (!sessionId || !task?.candidate && sessionId !== expectedTaskSession)
+          throw new Error('Task session identity changed during startup');
+        await this.hooks.taskWorkspaceRestored?.(worker, verifiedTask, Boolean(task?.candidate));
+        this.assertStartupOwner(worker, transport);
+        if (worker.state?.sessionId !== sessionId) throw new Error('Task session identity changed during startup');
+      }
+      // A new task is only observable once its association has been written.
+      if (!task?.candidate) this.hooks.desktopHookOpened?.(worker);
       const snapshotAt = performance.now();
       progress('model');
       // Recovery is already explicitly confirmed with its own model, and refresh
@@ -1077,8 +1337,8 @@ export class SessionRuntimes {
     this.publish();
     try {
       await this.preparePrompt(worker, message);
-      await worker.rpc.request('prompt', { message: await projectInstructionsMessage(worker.cwd, message, images.length),
-        ...(images.length ? { images } : {}) }, 600000);
+      await this.submitPrompt(worker, { message: await projectInstructionsMessage(worker.cwd, message, images.length),
+        ...(images.length ? { images } : {}) }, true);
     } catch (error) {
       const current = await worker.rpc.request('get_entries');
       // A rejected submission may not append anything. Restore the saved leaf
@@ -1304,6 +1564,7 @@ export class SessionRuntimes {
   async suspend(workers: SessionRuntime[] = [...this.workers.values()]) {
     // Keep history and navigation identities, but expose no usable mixed-config transport.
     for (const worker of workers) {
+      this.clearHookState(worker);
       worker.status = 'disconnected'; worker.busy = false; worker.runActive = false;
       this.invalidateBackground(worker);
       this.backgroundReads.delete(worker);
@@ -1327,9 +1588,11 @@ export class SessionRuntimes {
     clearTimeout(worker.uiTimers.get(id));
     worker.uiTimers.delete(id); worker.pendingUI.delete(id);
   }
-  confirm(worker: SessionRuntime, title: string, message: string, signal?: AbortSignal, projectTrust?: UIRequest['projectTrust']): Promise<boolean> {
+  confirm(worker: SessionRuntime, title: string, message: string, signal?: AbortSignal, projectTrust?: UIRequest['projectTrust'],
+    native?: { id: string; localOnly: boolean; preformatted: boolean }): Promise<boolean> {
     if (signal?.aborted || this.workers.get(worker.id) !== worker) return Promise.resolve(false);
-    const id = randomUUID();
+    const id = native?.id ?? randomUUID();
+    if (worker.pendingUI.has(id)) return Promise.resolve(false);
     return new Promise(resolve => {
       const cancel = () => {
         this.clearRequest(worker, id);
@@ -1337,8 +1600,9 @@ export class SessionRuntimes {
         this.publish();
       };
       this.confirmations.set(id, { worker, resolve: approved => { signal?.removeEventListener('abort', cancel); resolve(approved); } });
-      const request: UIRequest = { type: 'extension_ui_request', method: 'confirm', id, runtimeId: worker.id, title, message, messageStyle: 'preformatted', timeout: 120000,
-        ...(projectTrust ? { projectTrust } : {}) };
+      const request: UIRequest = { type: 'extension_ui_request', method: 'confirm', id, runtimeId: worker.id, title, message, timeout: 120000,
+        ...((!native || native.preformatted) && { messageStyle: 'preformatted' }),
+        ...(projectTrust ? { projectTrust } : {}), ...(native?.localOnly && { desktopLocalOnly: true }) };
       worker.pendingUI.set(id, request);
       worker.uiTimers.set(id, setTimeout(cancel, 120000).unref());
       signal?.addEventListener('abort', cancel, { once: true });
@@ -1365,6 +1629,7 @@ export class SessionRuntimes {
   }
   async remove(worker: SessionRuntime) {
     const transport = worker.rpc;
+    this.clearHookState(worker);
     this.hooks.dispose?.(worker);
     this.workers.delete(worker.id);
     if (this.activeId === worker.id) this.activeId = undefined;
@@ -1407,6 +1672,7 @@ export class SessionRuntimes {
     const transports = workers.map(worker => worker.rpc);
     this.workers.clear(); this.activeId = undefined;
     for (const worker of workers) {
+      this.clearHookState(worker);
       this.hooks.dispose?.(worker);
       for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
     }

@@ -80,13 +80,18 @@ try {
   assert.equal(await readRow('Token 合计'), (641300).toLocaleString('zh-CN'));
   assert.equal(await page.locator('.app-tooltip').count(), 0, 'Chart hover must not also open the text tooltip');
   const cardNode = await card.elementHandle();
-  await page.mouse.move(pointer.x + 4, pointer.y + 8);
-  await page.waitForFunction(id => {
-    const element = document.getElementById(id);
-    return element && Number.parseFloat(element.style.left) > 0;
-  }, await card.getAttribute('id'));
+  // A hosted display can clip the bar at the scroll boundary.
+  const nextPoint = await hour.evaluate((element, { x, y }) =>
+    [[4, 8], [0, 8], [0, -8], [-4, 0], [4, 0]]
+      .map(([dx, dy]) => ({ x: x + dx, y: y + dy }))
+      .find(point => element.contains(document.elementFromPoint(point.x, point.y))), pointer);
+  assert.ok(nextPoint, 'A second visible pointer position must hit the same hour');
+  await page.mouse.move(nextPoint.x, nextPoint.y);
   await card.evaluate(() => new Promise(requestAnimationFrame));
-  await checkPosition(await readPointer());
+  const movedPointer = await readPointer();
+  assert.ok(Math.abs(movedPointer.x - nextPoint.x) < 1 && Math.abs(movedPointer.y - nextPoint.y) < 1,
+    'A real pointer move must reach the second chart position');
+  await checkPosition(movedPointer);
   assert.equal(await cardNode.evaluate(element => element.isConnected), true, 'Pointer motion must not remount the card');
   await page.screenshot({ path: join(evidence, 'hour-card-light.png') });
   await page.keyboard.press('Escape');

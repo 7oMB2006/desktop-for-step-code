@@ -3,9 +3,19 @@ import type { Message, PendingMessage, RuntimeEvent } from '../src/contracts';
 import type { SessionRuntime } from './session-runtimes';
 import { isUltracodeInput, ultracodeInput } from '../src/ultracode-input';
 import { isProjectInstructionsCommand } from '../src/project-instructions';
+import type { HookOrigin } from '../src/hook-runtime-contract';
 
-interface Entry extends PendingMessage { payload: Record<string, unknown>; files: string[]; bytes: number; dispatched?: boolean }
-export type QueueReceiptEvent = 'delivered' | 'removed' | 'dispatching' | 'unknown';
+type Source = Extract<HookOrigin, 'queue' | 'remote' | 'external'>;
+interface Attempt {
+  id: string;
+  binding?: { rpc: SessionRuntime['rpc']; sessionId?: string };
+  rejected?: boolean;
+}
+interface Entry extends PendingMessage {
+  payload: Record<string, unknown>; files: string[]; bytes: number; source: Source;
+  dispatched?: boolean; attempt?: Attempt; hookRejected?: boolean;
+}
+export type QueueReceiptEvent = 'delivered' | 'removed' | 'dispatching' | 'unknown' | 'rejected';
 export function promptNeedsQueue(worker: Pick<SessionRuntime, 'busy' | 'submissions' | 'state'>) {
   return worker.busy || worker.submissions > 0 || Boolean(worker.state?.isCompacting);
 }
@@ -23,7 +33,7 @@ export class PendingMessages {
     private beforePrompt: (worker: SessionRuntime, message: string) => Promise<void> = async () => {},
     private receipt: (worker: SessionRuntime, id: string, event: QueueReceiptEvent) => void = () => {},
     private submit: (worker: SessionRuntime, payload: Record<string, unknown>, valid: () => boolean,
-      dispatched: () => void) => Promise<unknown>
+      dispatched: () => void, source: Source, attempt: string) => Promise<unknown>
       = (worker, payload, _valid, dispatched) => { dispatched(); return worker.rpc.request('prompt', payload, 600000); },
   ) {}
   list(worker: SessionRuntime): PendingMessage[] {
@@ -33,13 +43,13 @@ export class PendingMessages {
     worker.queued = Boolean(this.entries.get(worker)?.length);
     this.changed(worker);
   }
-  enqueue(worker: SessionRuntime, message: string, payload: Record<string, unknown>, files: string[] = []) {
+  enqueue(worker: SessionRuntime, message: string, payload: Record<string, unknown>, files: string[] = [], source: Source = 'queue') {
     this.assertQueueable(message, payload, files);
     const entries = this.entries.get(worker) ?? [];
     const bytes = Buffer.byteLength(JSON.stringify(payload));
     if (entries.length >= 20 || entries.reduce((sum, entry) => sum + entry.bytes, 0) + bytes > 32 * 1024 * 1024)
       throw new Error('Pending messages exceed the queue limit (20 messages / 32 MiB)');
-    const entry: Entry = { id: randomUUID(), message, payload, files, attachmentCount: files.length + (Array.isArray(payload.images) ? payload.images.length : 0), version: 0, bytes };
+    const entry: Entry = { id: randomUUID(), message, payload, files, source, attachmentCount: files.length + (Array.isArray(payload.images) ? payload.images.length : 0), version: 0, bytes };
     entries.push(entry); this.entries.set(worker, entries); this.publish(worker);
     return entry.id;
   }
@@ -81,7 +91,7 @@ export class PendingMessages {
     this.pause(worker);
     for (const entry of this.entries.get(worker) ?? []) {
       if (!entry.sending) continue;
-      entry.sending = false; entry.steered = false; entry.version++;
+      entry.attempt = undefined; entry.sending = false; entry.steered = false; entry.version++;
     }
     this.publish(worker);
   }
@@ -104,6 +114,19 @@ export class PendingMessages {
       this.receipt(worker, entry.id, 'delivered');
     }
     return Boolean(entry);
+  }
+  rejected(worker: SessionRuntime, id: string) {
+    const entry = this.entries.get(worker)?.find(item => item.sending && item.attempt?.id === id);
+    const attempt = entry?.attempt, binding = attempt?.binding;
+    if (!entry || !attempt || !binding?.sessionId || binding.rpc !== worker.rpc || binding.sessionId !== worker.state?.sessionId)
+      return false;
+    // The rejected draft stays in place but requires a fresh, explicit send.
+    attempt.rejected = true; entry.attempt = undefined; entry.hookRejected = true;
+    entry.sending = false; entry.steered = false; entry.version++;
+    this.publish(worker);
+    this.receipt(worker, entry.id, 'rejected');
+    setTimeout(() => void this.drain(worker), 0).unref();
+    return true;
   }
   clear(worker: SessionRuntime) {
     const entries = this.entries.get(worker) ?? [];
@@ -134,7 +157,7 @@ export class PendingMessages {
     if (this.entries.get(worker)?.some(item => item.sending)) return;
     this.draining.add(worker);
     try {
-      const entry = this.entries.get(worker)?.find(item => !item.sending);
+      const entry = this.entries.get(worker)?.find(item => !item.sending && !item.hookRejected);
       if (entry) await this.dispatch(worker, entry, false);
     } catch (error) { this.pause(worker); this.failed(worker, error); }
     finally { this.draining.delete(worker); }
@@ -142,34 +165,42 @@ export class PendingMessages {
   private async dispatch(worker: SessionRuntime, entry: Entry, steer: boolean) {
     this.assertQueueable(entry.message, entry.payload, entry.files);
     const revision = this.revisions.get(worker), version = entry.version;
+    const attempt: Attempt = { id: randomUUID() };
+    const ownsEntry = () => this.entries.get(worker)?.includes(entry) && entry.attempt === attempt;
+    entry.attempt = attempt;
     entry.sending = true; entry.steered = steer && worker.busy; worker.submissions++; worker.operations++; this.publish(worker);
     try {
       if (!worker.busy) await this.beforePrompt(worker, String(entry.payload.message ?? ''));
       // Preparation can outlive abort/recovery, clear, or a worker transition.
       if (this.revisions.get(worker) !== revision || this.paused.has(worker)
-        || !this.entries.get(worker)?.includes(entry) || entry.version !== version || !entry.sending
+        || !ownsEntry() || entry.version !== version || !entry.sending
         || worker.stopping || worker.mutating || worker.state?.isCompacting || worker.status !== 'connected'
         || !steer && (worker.busy || worker.interrupted || worker.failed)) {
-        if (entry.version === version) { entry.sending = false; entry.steered = false; }
+        if (ownsEntry()) { entry.attempt = undefined; entry.sending = false; entry.steered = false; }
         return;
       }
       if (Array.isArray(entry.payload.images) && entry.payload.images.length && !worker.state?.model?.input?.includes('image'))
         throw new Error('The selected model does not support images. The queued input was not sent; choose an image-capable model in Desktop.');
       await this.submit(worker, { ...entry.payload, ...(steer ? { streamingBehavior: 'steer' } : {}) },
         () => this.revisions.get(worker) === revision && !this.paused.has(worker)
-          && Boolean(this.entries.get(worker)?.includes(entry)) && entry.version === version && Boolean(entry.sending)
+          && Boolean(ownsEntry()) && entry.version === version && Boolean(entry.sending)
           && !worker.stopping && !worker.mutating && !worker.state?.isCompacting
           && (steer || !worker.busy && !worker.interrupted && !worker.failed),
         () => {
           // Only the actual prompt RPC makes remote withdrawal irreversible.
+          attempt.binding = { rpc: worker.rpc, sessionId: worker.state?.sessionId };
           entry.dispatched = true;
           this.receipt(worker, entry.id, 'dispatching');
-        });
+        }, entry.source, attempt.id);
       // RPC success means accepted for delivery, not consumed by the agent.
       // Only the authoritative user message event releases the pending receipt.
     } catch (error) {
-      entry.sending = false; this.pause(worker);
-      if (entry.dispatched) this.receipt(worker, entry.id, 'unknown');
+      // A private rejection can arrive before this RPC settles or during a later retry.
+      if (attempt.rejected) return;
+      if (ownsEntry()) {
+        entry.attempt = undefined; entry.sending = false; this.pause(worker);
+        if (attempt.binding) this.receipt(worker, entry.id, 'unknown');
+      }
       throw error;
     } finally {
       worker.submissions--; worker.operations--; this.publish(worker);

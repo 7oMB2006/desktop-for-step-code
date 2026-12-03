@@ -1,4 +1,5 @@
 export type InterfacePreset = 'simple' | 'standard' | 'detailed';
+export const defaultInterfacePreset: InterfacePreset = 'simple';
 export interface InterfaceOptions {
   hideProcess: boolean;
   thinkingExpanded: boolean;
@@ -19,10 +20,10 @@ export function selectInterfacePreset(preset: InterfacePreset): InterfacePrefere
   return { preset, ...interfacePresets[preset] };
 }
 export function normalizeInterfaceSettings(value: unknown): InterfacePreferences {
-  if (!value || typeof value !== 'object') return selectInterfacePreset('standard');
+  if (!value || typeof value !== 'object') return selectInterfacePreset(defaultInterfacePreset);
   const input = value as Partial<InterfacePreferences>;
   if (input.preset === 'simple' || input.preset === 'standard' || input.preset === 'detailed') return selectInterfacePreset(input.preset);
-  if (input.preset !== 'custom') return selectInterfacePreset('standard');
+  if (input.preset !== 'custom') return selectInterfacePreset(defaultInterfacePreset);
   const fallback = interfacePresets.standard;
   return {
     preset: 'custom',

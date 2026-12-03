@@ -10,7 +10,7 @@ import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, MessageCircleQuestion, Plug } from 'lucide-react';
+import { BarChart3, MessageCircleQuestion, Plug, Zap } from 'lucide-react';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -69,6 +69,7 @@ import { ArchivedSessions } from './ArchivedSessions';
 import { ConversationScrollThumb } from './ConversationScrollThumb';
 import { followAfterScroll, scrollKeyIntent, type ScrollIntent } from './conversation-scroll';
 import { afterConversationLayout, followConversationTail, observeConversationLayout, releaseConversationLayout } from './conversation-layout';
+import { cancelProcessCollapse } from './ProcessCollapseButton';
 import { updateRunMetrics, type RunMetrics } from './performance';
 import { ConversationMessages, PendingUserMessages } from './ConversationMessages';
 import { prepareHistoryMarkdown } from './markdown-preparation';
@@ -135,6 +136,7 @@ import { SpeechInput } from './SpeechInput';
 import { SpeechSettings } from './SpeechSettings';
 import { appendSpeechText } from './speech-segments';
 import { NotificationSettings } from './NotificationSettings';
+import { HooksSettings } from './HooksSettings';
 import { SessionTitleSetting } from './SessionTitleSetting';
 import { GlobalInstructionsSettings, useGlobalInstructionsEditor } from './GlobalInstructionsSettings';
 import { InterfaceSettings } from './InterfaceSettings';
@@ -730,6 +732,7 @@ function App() {
   const touchY = useRef<number | undefined>(undefined);
   const followLayoutFrame = useRef(0);
   const handleScrollIntent = useCallback((intent: ScrollIntent) => {
+    cancelProcessCollapse(scroll.current);
     cancelAnimationFrame(followLayoutFrame.current);
     followLayoutFrame.current = 0;
     releaseConversationLayout(scroll.current);
@@ -746,6 +749,7 @@ function App() {
     }
   }, []);
   const returnToBottom = () => {
+    cancelProcessCollapse(scroll.current);
     cancelAnimationFrame(followLayoutFrame.current);
     followLayoutFrame.current = 0;
     const viewport = scroll.current;
@@ -781,10 +785,21 @@ function App() {
   const view = useRef({ runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments });
   view.current = { runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments };
   useLayoutEffect(() => { quoteScopeRef.current = quoteScope; }, [quoteScope]);
+  const prepareProcessCollapse = useCallback(() => {
+    const viewport = scroll.current;
+    if (viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 1) {
+      scrollIntent.current = 'backward';
+      follow.current = false;
+    }
+    releaseConversationLayout(viewport);
+    readingRestore.current = undefined;
+    followedLayout.current = undefined;
+  }, []);
   const followLayout = useCallback(() => {
     cancelAnimationFrame(followLayoutFrame.current);
     followLayoutFrame.current = 0;
     const viewport = scroll.current;
+    if (viewport?.hasAttribute('data-process-collapse-scroll')) return;
     if (viewport && navigationPending.current) {
       const pending = navigationPending.current;
       if (pending.reading && previewPosition.current) restoreReadingPosition(viewport, pending.reading.messages, previewPosition.current);
@@ -1713,6 +1728,7 @@ function App() {
     ['web-search', WorldSearchIcon, '联网搜索', 'Web search'],
     ...(!isMini ? [['browser', Globe, '内置浏览器', 'Built-in browser'] as const] : []),
     ['plugins', Plug, '插件', 'Plugins'], ['mcp', McpIcon, 'MCP', 'MCP'], ['skills', BookOpen, 'Skills', 'Skills'],
+    ...(!isMini ? [['hooks', Zap, 'Hooks', 'Hooks'] as const] : []),
     ['subagents', Bot, '子代理', 'Subagents'],
     ['instructions', FileText, '全局指令', 'Global instructions'], ['general', SunMoon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Pencil, '外观', 'Appearance'],
@@ -2873,11 +2889,13 @@ function App() {
             const distance = height - top - clientHeight;
             const previousTail = followedLayout.current;
             const pending = navigationPending.current;
+            const collapsing = viewport.hasAttribute('data-process-collapse-scroll');
             if (pending) {
-              follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
+              if (!collapsing) follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
               if (pending.reading) previewPosition.current = captureReadingPosition(scroll.current, pending.reading.messages, follow.current);
               return;
             }
+            if (collapsing) return;
             if (readingRestore.current?.expectedTop !== undefined &&
               Math.abs(top - readingRestore.current.expectedTop) > 2) readingRestore.current = undefined;
             if (!readingRestore.current) {
@@ -2900,7 +2918,7 @@ function App() {
               preparedMarkdown={preparedMarkdown?.sessionId === navigationTarget.session.id ? preparedMarkdown.trees : undefined}
               language={data.preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
               openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError}
-              onLayoutChange={scheduleFollowLayout} arrivingUser={null} onOpenSubagent={() => setError(t('请等待会话打开', 'Wait for the conversation to open'))}/>
+              onLayoutChange={scheduleFollowLayout} onProcessCollapse={prepareProcessCollapse} arrivingUser={null} onOpenSubagent={() => setError(t('请等待会话打开', 'Wait for the conversation to open'))}/>
             </QuestionContext.Provider>
           </div> : navigationTarget.readingUnavailable
             ? <div className="session-reading-unavailable">{t('未能读取历史', 'Could not read history')}</div>
@@ -2917,6 +2935,7 @@ function App() {
             onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div className="messages" ref={transcript}>
             <QuestionContext.Provider value={questionContext}>
               <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
+                onProcessCollapse={prepareProcessCollapse}
                 preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
                 mediaSessionId={connected ? data.state?.sessionId : undefined}
                 onQuoteDiagram={canQuoteDiagram ? anchor => {
@@ -3401,6 +3420,7 @@ function App() {
       <div key={tab} ref={settingsContent} hidden={searchingSettings} className={`settings-content${tab === 'skills' ? ' is-skills' : tab === 'subagents' ? ' is-subagents' : ''}`}
         onFocusCapture={revealFocusedTextField}>
       {tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
+        : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
         : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={openBrowserProfile}/>
         : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>

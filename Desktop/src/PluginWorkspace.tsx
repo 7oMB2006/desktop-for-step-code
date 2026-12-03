@@ -4,13 +4,19 @@ import type { DesktopBridge } from './contracts';
 import { PluginDocumentReader } from './PluginDocumentation';
 import { PluginDesktopIcon } from './PluginActionGroup';
 import { PluginConnectionPanel, type PluginConnectionBridge } from './PluginConnectionPanel';
+import { canShowPluginProgress, PluginHooksProgress, type PluginHooksProgressBridge } from './PluginHooks';
+import { canShowPluginRuntimePanel, PluginRuntimePanel, type PluginRuntimePanelBridge } from './PluginRuntimeHooks';
 import { pluginDesktopDefaultPage, type PluginDesktopEntry } from './plugin-desktop';
 import './plugin-center.css';
 import './plugin-workspace.css';
 import './text-tabs.css';
 
+const progressPageId = '$dfsc-hooks-progress';
+const runtimePageId = '$dfsc-hooks-output';
+
 export function PluginWorkspace({ entry, bridge, language, onBack, onClose, closeLabel, onConfigure, active = true }: {
-  entry: PluginDesktopEntry; bridge: Pick<DesktopBridge, 'pluginDocument'> & PluginConnectionBridge; language: 'zh' | 'en';
+  entry: PluginDesktopEntry; bridge: Pick<DesktopBridge, 'pluginDocument'> & PluginConnectionBridge
+    & Partial<PluginHooksProgressBridge & PluginRuntimePanelBridge>; language: 'zh' | 'en';
   onBack?: () => void; onClose?: () => void; closeLabel?: string; onConfigure?: () => void; active?: boolean;
 }) {
   const connected = entry.desktop.connection?.protocol === 'agent-bridge-v1';
@@ -22,7 +28,14 @@ export function PluginWorkspace({ entry, bridge, language, onBack, onClose, clos
   const lastFocused = useRef<HTMLElement | null>(null);
   const id = useId();
   const zh = language === 'zh';
-  const pages = [...(connected ? [{ id: 'connection', title: zh ? '连接' : 'Connection', document: '' }] : []), ...entry.desktop.pages];
+  const progressAvailable = entry.desktop.surface !== 'window' && entry.plugin.package?.hooksProgressAvailable && canShowPluginProgress(bridge);
+  const runtimePanelAvailable = entry.desktop.surface !== 'window' && entry.plugin.package?.hooksRuntimePanelAvailable && canShowPluginRuntimePanel(bridge);
+  const pages = [
+    ...(connected ? [{ id: 'connection', title: zh ? '连接' : 'Connection', document: '' }] : []),
+    ...(progressAvailable ? [{ id: progressPageId, title: zh ? '工具进度' : 'Tool progress', document: '' }] : []),
+    ...(runtimePanelAvailable ? [{ id: runtimePageId, title: zh ? '处理器输出' : 'Handler output', document: '' }] : []),
+    ...entry.desktop.pages,
+  ];
   const page = pages.find(item => item.id === selected) ?? pages[0];
   useEffect(() => {
     setVisited(value => value.has(page.id) ? value : new Set([...value, page.id]));
@@ -78,6 +91,7 @@ export function PluginWorkspace({ entry, bridge, language, onBack, onClose, clos
       }}>
       {pages.map(item => <button type="button" role="tab" key={item.id}
         id={`${id}-tab-${item.id}`} aria-controls={`${id}-page-${item.id}`} aria-selected={item.id === page.id}
+        data-testid={item.id === progressPageId ? 'plugin-hooks-progress-tab' : item.id === runtimePageId ? 'plugin-runtime-panel-tab' : undefined}
         tabIndex={item.id === page.id ? 0 : -1} data-tooltip={item.title} onClick={() => selectPage(item.id)}>
         <span>{item.title}</span>
       </button>)}
@@ -97,7 +111,13 @@ export function PluginWorkspace({ entry, bridge, language, onBack, onClose, clos
                 tabs.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
             });
           }}/>
-          : <div className="plugin-workspace-document">
+          : item.id === progressPageId
+            ? active && page.id === item.id && canShowPluginProgress(bridge)
+              && <PluginHooksProgress bridge={bridge} packageRef={entry.plugin.package!.ref} language={language}/>
+          : item.id === runtimePageId
+            ? active && page.id === item.id && canShowPluginRuntimePanel(bridge)
+              && <PluginRuntimePanel bridge={bridge} packageRef={entry.plugin.package!.ref} language={language}/>
+            : <div className="plugin-workspace-document">
           <PluginDocumentReader bridge={bridge} language={language} kind="readme"
             pkg={{ ...entry.plugin.package!, documentation: { readme: item.document } }}/>
         </div>}

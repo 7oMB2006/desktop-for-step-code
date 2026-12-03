@@ -1,0 +1,79 @@
+.hooks-panel { display: grid; gap: 24px; width: min(100%, 760px); min-width: 0; }
+.hooks-panel > section { display: grid; gap: 12px; min-width: 0; scroll-margin: 10px; }
+.hooks-panel h2, .hooks-panel h3, .hooks-panel p { margin: 0; }
+.hooks-panel h3 { font-size: 15px; font-weight: 600; }
+.hooks-panel p, .hooks-panel small { color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
+.hooks-panel .hooks-error { color: var(--danger); }
+.hooks-panel input, .hooks-panel select, .hooks-panel .appearance-select { max-width: 100%; min-width: 0; }
+.hooks-panel label { display: grid; gap: 7px; min-width: 0; margin: 0; }
+.hooks-panel :is(input, select, button, summary) { scroll-margin: 8px; }
+.hooks-panel button { white-space: normal; text-align: start; }
+.hooks-section-heading, .hooks-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.hooks-section-heading { justify-content: space-between; min-height: 30px; }
+.hooks-form {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 14px;
+  padding: 14px; border: 1px solid var(--border); border-radius: 10px;
+}
+.hooks-form > .hooks-actions { grid-column: 1 / -1; }
+.hooks-rows { list-style: none; display: grid; gap: 0; margin: 0; padding: 0 4px; min-width: 0; }
+.hooks-rows li { padding: 10px 0; border-bottom: 1px solid var(--border); min-width: 0; }
+.hooks-rows li:last-child { border-bottom: 0; }
+.hooks-rule-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; }
+.hooks-rule-row > div:first-child { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.hooks-rule-row strong { font-weight: 600; }
+.hooks-receipt-time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.hooks-project-control { width: min(100%, 380px); padding: 4px; margin-inline: -4px !important; }
+.hooks-preview { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.hooks-progress-panel { width: min(100%, 760px); margin-inline: auto; padding: 4px 8px; }
+.hooks-config-stack { display: grid; gap: 24px; min-width: 0; }
+.hooks-panel h4 { color: var(--ink); font-size: 13px; font-weight: 600; margin: 0; }
+.hooks-runtime-form, .hooks-runtime-review {
+  display: grid; gap: 12px; min-width: 0; padding: 12px 4px 4px;
+  border-top: 1px solid var(--border);
+}
+.hooks-rule-row + .hooks-runtime-review { margin-top: 10px; }
+.hooks-runtime-grid {
+  display: grid; min-width: 0; gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+}
+.hooks-runtime-grid .hooks-project-control { width: auto; padding: 0; margin: 0 !important; }
+.hooks-runtime-fieldset {
+  display: grid; gap: 8px; min-inline-size: 0; margin: 0; padding: 4px 0 0; border: 0;
+}
+.hooks-runtime-fieldset legend { margin: 0 0 4px; padding: 0; font-size: 13px; }
+.hooks-runtime-options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.hooks-panel .hooks-runtime-check { display: flex; align-items: flex-start; gap: 8px; }
+.hooks-runtime-check > input {
+  flex: none; width: 16px; height: 16px; margin: 2px 0 0; padding: 0; accent-color: var(--primary);
+}
+.hooks-runtime-check > span { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.hooks-runtime-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.hooks-runtime-action { display: grid; min-width: 0; gap: 8px; border-top: 1px solid var(--border); padding: 10px 0 4px; }
+.hooks-scope { display: grid; gap: 6px; margin: 0; font-size: 12px; }
+.hooks-scope > div {
+  display: grid; grid-template-columns: minmax(88px, 24%) minmax(0, 1fr); gap: 10px; align-items: start;
+  line-height: 1.55; overflow-wrap: anywhere;
+}
+.hooks-scope dt { color: var(--muted); }
+.hooks-scope dd { display: grid; gap: 3px; margin: 0; }
+.hooks-scope dd > code:only-child { color: var(--ink); }
+.hooks-scope div:first-child dd { display: block; }
+.hooks-exact { white-space: pre-wrap; overflow-wrap: anywhere; }
+.hooks-panel .hooks-runtime-warning { display: flex; align-items: flex-start; gap: 7px; color: var(--ink); }
+.hooks-runtime-warning > svg { color: var(--danger); margin-top: 2px; }
+.hooks-rule-row small:has(> svg) { display: flex; align-items: center; gap: 6px; }
+.hooks-runtime-disclosure { min-width: 0; margin-top: 6px; }
+.hooks-runtime-disclosure summary {
+  display: flex; gap: 4px; align-items: center; width: fit-content; min-height: 28px;
+  padding: 2px 4px; border-radius: 5px; list-style: none; font-size: 12px; color: var(--muted); cursor: pointer;
+}
+.hooks-runtime-disclosure summary::-webkit-details-marker { display: none; }
+.hooks-runtime-disclosure summary:hover { background: var(--surface); color: var(--ink); }
+.hooks-runtime-disclosure summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.hooks-runtime-disclosure summary > svg { transition: transform 240ms cubic-bezier(.215, .61, .355, 1); }
+.hooks-runtime-disclosure summary[data-expanded="true"] > svg { transform: rotate(180deg); }
+.hooks-grant-details { display: grid; gap: 12px; padding: 8px 4px 4px; }
+.hooks-progress-panel li > .hooks-scope { margin-top: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .hooks-runtime-disclosure summary > svg { transition: none; }
+}

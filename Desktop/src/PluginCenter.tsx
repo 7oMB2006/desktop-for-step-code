@@ -22,6 +22,8 @@ import { PluginUpdateAction, PluginUpdateBadge, PluginUpdateRow, pluginUpdatePen
 import { PluginUpdateDialog, pluginUpdateChangeText, type PluginUpdatePanel } from './PluginUpdateDialog';
 import type { PluginRemovalBridge, PluginUpdateBridge, PluginUpdateOperation, PluginUpdatePreflight } from './plugin-update';
 import { PluginReloadControl } from './PluginReloadControl';
+import { canConfigurePluginHooks, PluginHooksSettings, type PluginHooksSettingsBridge } from './PluginHooks';
+import { canConfigurePluginRuntime, PluginRuntimeHooks, type PluginRuntimeSettingsBridge } from './PluginRuntimeHooks';
 import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import type { PluginReloadBridge } from './plugin-reload';
 import './capability-settings.css';
@@ -36,7 +38,8 @@ function isCommunityMarketplace(market: CapabilityCatalog['marketplaces'][number
 
 export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<import('./contracts').DesktopBridge,
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
-  | 'pluginHostSettings' | 'pluginSaveHostSettings'> & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge>;
+  | 'pluginHostSettings' | 'pluginSaveHostSettings'>
+  & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function PluginCategoryTags({ pkg, language, compact = false }: { pkg?: PluginPackage; language: string; compact?: boolean }) {
@@ -716,13 +719,17 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     ...(catalog?.marketplaces ?? [])
       .filter(market => market !== communityMarketplace && `${market.name} ${market.origin ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
       .map(market => ({ market, community: false }))];
+  const hooksPackage = entry?.installed?.package;
+  const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksRuntimeAvailable || hooksPackage?.hooksIssue);
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
+    ...(showHooksTab ? [['hooks', 'Hooks']] : []),
     ...(entry?.package?.documentation.changelog ? [['updates', t('更新记录', 'Changelog')]] : [])];
   useEffect(() => {
     if (detailTab === 'updates' && !entry?.package?.documentation.changelog) setDetailTab('about');
     if (detailTab === 'capabilities' && isCustomBackground) setDetailTab('config');
-  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground]);
+    if (detailTab === 'hooks' && !showHooksTab) setDetailTab('config');
+  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab]);
   const tabKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]'));
@@ -905,6 +912,21 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               <div><dt>{t('配置范围', 'Configuration scope')}</dt><dd>{t('本机 Desktop 独立配置', 'Local Desktop profile')}</dd></div></dl>}
             {!!entry.installed?.warnings.length && <ul className="cap-notes">{entry.installed.warnings.map((value, index) => <li key={index}>{value}</li>)}</ul>}
           </div>
+          {showHooksTab && <div id={`${id}-hooks-panel`} role="tabpanel" aria-labelledby={`${id}-detail-hooks`} hidden={detailTab !== 'hooks'}>
+            {active && detailTab === 'hooks' && hooksPackage && <div className="hooks-config-stack">
+              {hooksPackage.hooksIssue && <p className="pc-body-copy" role="status">{hooksPackage.hooksIssue === 'unsupported'
+                ? t('此插件声明的 Hooks API 版本不受支持。', 'This plugin declares an unsupported Hooks API version.')
+                : t('此插件的 Hook 声明无效。', 'This plugin’s Hook declaration is invalid.')}</p>}
+              {hooksPackage.hooksRuntimeAvailable && (canConfigurePluginRuntime(bridge)
+                ? <PluginRuntimeHooks key={hooksPackage.ref} bridge={bridge} packageRef={hooksPackage.ref}
+                  language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
+                : <p className="pc-body-copy" role="status">{t('当前视图无法配置处理器。', 'Event handlers cannot be configured from this view.')}</p>)}
+              {hooksPackage.hooksAvailable && (canConfigurePluginHooks(bridge)
+                ? <PluginHooksSettings key={`${hooksPackage.ref}/legacy`} bridge={bridge} packageRef={hooksPackage.ref}
+                  language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
+                : <p className="pc-body-copy" role="status">{t('当前视图无法配置声明式规则。', 'Declarative rules cannot be configured from this view.')}</p>)}
+            </div>}
+          </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>
             {active && !pending && !checkingUpdates && detailTab === 'updates' && <PluginDocumentReader key={`${entry.package.ref}-${entry.package.documentation.changelog}`} bridge={bridge} pkg={entry.package} kind="changelog" language={language}/>}
@@ -912,7 +934,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
       </div></div><ScrollThumb scrollRef={scroll} language={language === 'zh' ? 'zh' : 'en'} sessionId={`${entry.key}-${detailTab}`} messageCount={1}
         scrollId={`${id}-scroll`} label={t('插件详情滚动', 'Scroll plugin details')} className="pc-detail-scroll-track" contentSelector=".pc-detail-document" compact/></div>
-      <footer className="pc-detail-footer" hidden={isCustomBackground || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
+      <footer className="pc-detail-footer" hidden={isCustomBackground || detailTab === 'hooks' || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
         : changed ? t('已保存，运行实例待应用', 'Saved; live instances await application') : t('Desktop 独立配置', 'Desktop profile')}</span>
         <div>{hasConfigurationForm && detailTab === 'config' && <button className="primary" type="submit" form={formId}
           disabled={!canEditBvr || !bvrState.dirty || configurationLocked}

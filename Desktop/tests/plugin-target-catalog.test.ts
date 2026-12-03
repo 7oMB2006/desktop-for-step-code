@@ -299,6 +299,7 @@ test('native available documents preserve builtin and local source identities an
     await symlink(join(cached, folder), join(runtime, folder), process.platform === 'win32' ? 'junction' : 'dir');
   for (const file of ['capability-admin.mjs', 'capability-failure.mjs', 'marketplace-refresh.mjs',
     'capability-settings.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs',
+    'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs',
     'theme-composition.mjs', 'plugin-update.mjs', 'plugin-configuration.mjs', 'plugin-schema-update.mjs',
     'windows-runtime-job.ps1'])
     await copyFile(resolve('electron', file), join(runtime, file));

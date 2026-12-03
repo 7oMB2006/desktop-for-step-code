@@ -6,8 +6,10 @@ import { CapabilityGate } from '../electron/capability-gate';
 import type { CapabilityPolicy } from '../electron/capability-policy';
 import { capabilityFailureCode, capabilityFailureDetails } from '../electron/capability-failure.mjs';
 import { CapabilityService } from '../electron/capability-service';
+import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
+import { removeWorkspace } from '../electron/workspace-management';
 import { resolveTheme } from '../src/theme';
 import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
@@ -110,14 +112,38 @@ const ipcCall = find(node => ts.isCallExpression(node) && node.expression.getTex
   && node.arguments[0]?.getText(file) === "'desktop'") as ts.CallExpression;
 const ipcSource = ipcCall.arguments[1].getText(file);
 const miniMethods = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'miniMethods') as ts.VariableDeclaration;
+const hookMethods = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'hookMethods') as ts.VariableDeclaration;
+const hookWrites = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'hookWrites') as ts.VariableDeclaration;
+
+const hookArguments: Record<string, unknown[]> = {
+  hookSettings: [],
+  hookSaveUser: [{ projectRef: 'project-ref', rule: { id: 'notify' } }],
+  hookPreviewProject: ['project-ref'],
+  hookImportProject: ['project-ref', 'revision'],
+  hookSetEnabled: [{ key: 'rule-key', revision: 'revision', enabled: true }],
+  hookPluginSettings: ['package-ref'],
+  hookSetPluginEnabled: [{ ref: 'package-ref', projectRef: 'project-ref', ruleId: 'progress', revision: 'revision', enabled: false }],
+  hookProgress: ['package-ref', 'progress', 'project-ref'],
+  hookRuntimeSettings: [],
+  hookRuntimePluginSettings: ['package-ref'],
+  hookRuntimePanel: ['package-ref', 'project-ref'],
+  hookRuntimeAuthorize: [{ ref: 'package-ref', projectRef: 'project-ref', handlerId: 'review', revision: 'revision', protection: true, bindings: {} }],
+  hookRuntimeDisable: ['handler-key', 'revision'],
+  hookLocalChoose: [{ scope: { id: 'review', on: 'prompt.beforeSubmit', origins: ['local'] }, args: [] }],
+  hookLocalAuthorize: [{ ticket: 'ticket', projectRef: 'project-ref', protection: true, bindings: {} }],
+  hookRuntimeAddResource: [{ kind: 'command.runRecipe', projectRef: 'project-ref', name: 'Test recipe', args: [] }],
+  hookRuntimeRemoveResource: ['resource-id', 'revision'],
+};
 
 function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' | 'mini',
-  mark?: (phase: string) => void) => unknown = method => method) {
-  const webContents = { id: 1, mainFrame: {} }, miniContents = { id: 2, mainFrame: {} };
-  const state = { applications: 0, submissions: 0, resumes: 0, generation: 1, reloadOnApply: false, miniBusy: false };
+  mark?: (phase: string) => void, options?: { hookAdminCurrent?: () => boolean }) => unknown = method => method) {
+  const state = { applications: 0, submissions: 0, resumes: 0, generation: 1, reloadOnApply: false,
+    reloadBeforeDispatch: false, miniBusy: false, destroyed: false, transition: false };
+  const webContents = { id: 1, mainFrame: {}, isDestroyed: () => state.destroyed };
+  const miniContents = { id: 2, mainFrame: {}, isDestroyed: () => false };
   const create = new Function('window', 'miniContents', 'state', 'applyProviderSettings', 'handle', 'capabilityFailureDetails', javascript(`
-    let settingsMutation = false;
-    const providerApplication = undefined, providerSettingsPending = true, undoBusy = false, transition = false;
+    let settingsMutation = false, transition = false;
+    const providerApplication = undefined, providerSettingsPending = true, undoBusy = false;
     const speechSaving = false, speech = { cancel() {} };
     const updateInstalling = false, quitting = false, quitPending = false;
     const capabilityGate = { active: false }, capabilityService = { available: true, runtimeAvailable: true };
@@ -125,14 +151,20 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
     const miniChat = { owns: event => event.sender === miniContents && event.senderFrame === miniContents.mainFrame };
     const pluginWindows = undefined;
     const miniMethods = ${miniMethods.initializer!.getText(file)};
+    const hookMethods = ${hookMethods.initializer!.getText(file)};
+    const hookWrites = ${hookWrites.initializer!.getText(file)};
     const rendererGenerations = { get: () => state.generation };
     const miniNavigation = { get busy() { return state.miniBusy; } };
     const runtimes = { workers: new Map() }, selectedRuntime = () => undefined, text = value => value;
     const composers = { submit: async (_receipt, _owner, execute) => { state.submissions++; return execute(); } };
     const canApplyProviders = () => true;
-    const diagnoseCapabilityMutation = async (_method, _input, action) => action(() => {});
+    const diagnoseCapabilityMutation = async (_method, _input, action) => {
+      if (state.reloadBeforeDispatch) state.generation++;
+      return action(() => {});
+    };
     const crashLog = { record: async () => {} };
-    return ${ipcSource};
+    const invoke = ${ipcSource};
+    return (...args) => { transition = state.transition; return invoke(...args); };
   `));
   const invoke = create({ webContents }, miniContents, state, async () => {
     state.applications++;
@@ -161,6 +193,157 @@ test('actual main passive capability reads never trigger pending provider applic
   assert.equal(f.state.applications, 0);
   await f.read('beginSession');
   assert.equal(f.state.applications, 1);
+});
+
+test('Hook preload forwards only to current main IPC and blocks writes during transitions', async () => {
+  const preload = ts.createSourceFile('preload.ts', readFileSync(new URL('../electron/preload.ts', import.meta.url), 'utf8'),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const bridge = preload.statements.flatMap(node => ts.isVariableStatement(node) ? [...node.declarationList.declarations] : [])
+    .find(node => node.name.getText(preload) === 'bridge');
+  assert.ok(bridge?.initializer && ts.isObjectLiteralExpression(bridge.initializer));
+  const properties = bridge.initializer.properties.filter(node => node.name && Object.hasOwn(hookArguments, node.name.getText(preload)));
+  assert.equal(properties.length, Object.keys(hookArguments).length);
+  const create = new Function('invoke', javascript(`return { ${properties.map(node => node.getText(preload)).join(',\n')} };`));
+  const calls: unknown[] = [];
+  let currentRenderer: (() => boolean) | undefined;
+  const f = ipcFixture((method, args, surface, mark, { hookAdminCurrent: current } = {}) => {
+    assert.equal(mark, undefined);
+    assert.equal(current?.(), true);
+    currentRenderer = current;
+    calls.push([method, args, surface]);
+    return method;
+  });
+  const api = create(f.read);
+  const methods = Object.entries(hookArguments);
+  for (const [method, args] of methods) {
+    assert.equal(await api[method](...args), method);
+    await assert.rejects(f.miniRead(method, ...args), /Return to the main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+  }
+  assert.deepEqual(calls, methods.map(([method, args]) => [method, args, 'main']));
+  calls.length = 0;
+  f.state.transition = true;
+  const reads = new Set(['hookSettings', 'hookPreviewProject', 'hookPluginSettings', 'hookProgress',
+    'hookRuntimeSettings', 'hookRuntimePluginSettings', 'hookRuntimePanel']);
+  for (const [method, args] of methods) {
+    if (reads.has(method)) assert.equal(await api[method](...args), method);
+    else await assert.rejects(api[method](...args), /hooks:unavailable/);
+  }
+  assert.deepEqual(calls, methods.filter(([method]) => reads.has(method)).map(([method, args]) => [method, args, 'main']));
+  calls.length = 0;
+  f.state.transition = false;
+  f.state.reloadBeforeDispatch = true;
+  await assert.rejects(api.hookRuntimeAuthorize(...hookArguments.hookRuntimeAuthorize), /hooks:unavailable/);
+  assert.equal(currentRenderer?.(), false);
+  f.state.reloadBeforeDispatch = false;
+  f.state.destroyed = true;
+  await assert.rejects(api.hookRuntimeSettings(), /hooks:unavailable/);
+  assert.deepEqual(calls, []);
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
+});
+
+function hookWorkspaceWriteFixture() {
+  const functions = ['queuePreferenceWrite', 'persistPreferences', 'savePreferences', 'editWorkspaceMembership',
+    'saveWorkspacePreferences', 'withHookWorkspaceChange', 'retireHookWorkspace',
+    'refreshDeclarativeHookWorkspace', 'openRuntimeHooks'].map(name =>
+    find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join('\n');
+  const removal = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'removeWorkspace') as ts.CaseClause;
+  let signalRename!: () => void, releaseRename!: () => void, failRename!: (error: Error) => void;
+  const renameStarted = new Promise<void>(resolve => { signalRename = resolve; });
+  const firstRename = new Promise<void>((resolve, reject) => { releaseRename = resolve; failRename = reject; });
+  const workers = new Map<string, { id: string; cwd: string; project?: string }>([['resident', { id: 'resident', cwd: 'project' }]]);
+  const initial = { theme: 'light', workspaces: ['project', 'other-project'],
+    hookWorkspaceGenerations: { project: null, 'other-project': null } };
+  const state = { disk: initial, writes: 0, events: [] as unknown[][] };
+  let pending = '';
+  const writeFile = async (path: string, contents: string) => {
+    assert.equal(path, 'preferences.json.tmp');
+    state.writes++;
+    pending = contents;
+  };
+  const rename = async (from: string, to: string) => {
+    assert.deepEqual([from, to], ['preferences.json.tmp', 'preferences.json']);
+    if (state.writes === 1) { signalRename(); await firstRename; }
+    state.disk = JSON.parse(pending);
+  };
+  const create = new Function('state', 'initial', 'workers', 'writeFile', 'rename',
+    'nextHookWorkspaceGenerations', 'removeWorkspace', javascript(`
+    let preferences = { theme: initial.theme, workspaces: [...initial.workspaces] };
+    let hookWorkspaceGenerations = new Map(Object.entries(initial.hookWorkspaceGenerations));
+    let preferenceWrites = Promise.resolve(), workspaceMembershipWrites = Promise.resolve();
+    let transition = false, startupWorkspaceIssue, startupError;
+    const deletingArchived = false, sessionDraft = undefined, sessionNavigation = { busy: false }, miniNavigation = { busy: false };
+    const cronWakeLaunches = { hasWorkspace: () => false }, text = value => value, pathKey = value => value;
+    const preferencesFile = 'preferences.json', runtimes = { workers };
+    const samePath = async (left, right) => left === right, externallyOwned = () => false;
+    const taskHookWorkspaces = { required: worker => worker.cwd.startsWith('task/'), parent: worker => worker.project };
+    const runtimeHookRegistered = worker => preferences.workspaces.includes(worker.project ?? worker.cwd);
+    const hookWorkspace = new WeakMap(), hookWorkspaceSuspended = new WeakSet(), hookRun = new WeakMap();
+    const hookProjects = { async workspace(path) {
+      return preferences.workspaces.includes(path) ? path + '-ref' : undefined;
+    } };
+    const desktopHookBridge = {
+      suspendWorkspace(worker) { state.events.push(['suspend', worker.id]); },
+      resumeWorkspace(worker) { state.events.push(['resume', worker.id]); },
+      sessionOpened(worker) { state.events.push(['opened', worker.id, preferences.workspaces.includes(worker.cwd)]); },
+    };
+    const hooks = { async forgetProject(ref) { state.events.push(['forget-declarative', ref, snapshot().workspaces]); } };
+    const hookRuntime = { async forgetProject(ref) { state.events.push(['forget-runtime', ref, snapshot().workspaces]); } };
+    const crashLog = { async record(kind) { state.events.push(['diagnostic', kind]); } };
+    const snapshot = () => ({ ...preferences, hookWorkspaceGenerations: Object.fromEntries(hookWorkspaceGenerations) });
+    ${functions}
+    return {
+      snapshot,
+      remove: async (...args) => { ${removal.statements.map(statement => statement.getText(file)).join('\n')} },
+      saveTheme: theme => { preferences.theme = theme; return savePreferences(); },
+    };
+  `));
+  return { ...create(state, initial, workers, writeFile, rename, nextHookWorkspaceGenerations, removeWorkspace),
+    initial, state, workers, renameStarted, releaseRename, failRename };
+}
+
+test('actual workspace removal preserves Hook settings and queues regular preferences on a failed write', { timeout: 5000 }, async () => {
+  const f = hookWorkspaceWriteFixture();
+  const failed = assert.rejects(f.remove('project'), /simulated preference rename failure/);
+  await f.renameStarted;
+  const saved = f.saveTheme('dark');
+  assert.equal(f.state.writes, 1);
+  assert.deepEqual(f.state.disk, f.initial);
+  assert.deepEqual(f.snapshot(), { ...f.initial, theme: 'dark' });
+  assert.deepEqual(f.state.events, [['suspend', 'resident']]);
+  f.failRename(new Error('simulated preference rename failure'));
+  await Promise.all([failed, saved]);
+  assert.equal(f.state.writes, 2);
+  assert.deepEqual(f.state.disk, { ...f.initial, theme: 'dark' });
+  assert.deepEqual(f.snapshot(), f.state.disk);
+  assert.deepEqual(f.state.events, [['suspend', 'resident'], ['resume', 'resident'], ['opened', 'resident', true]]);
+});
+
+test('actual workspace removal rebinds a late resident before publishing and revokes only after commit', { timeout: 5000 }, async () => {
+  const f = hookWorkspaceWriteFixture();
+  const task = { id: 'late-task', cwd: 'task/working-tree', project: undefined as string | undefined };
+  f.workers.set(task.id, task);
+  const removed = f.remove('project');
+  await f.renameStarted;
+  task.project = 'project';
+  f.workers.set('late', { id: 'late', cwd: 'project' });
+  f.workers.set('unrelated', { id: 'unrelated', cwd: 'other-project' });
+  const saved = f.saveTheme('dark');
+  assert.deepEqual(f.state.events, [['suspend', 'resident']]);
+  assert.deepEqual(f.state.disk, f.initial);
+  f.releaseRename();
+  await Promise.all([removed, saved]);
+  assert.equal(f.state.writes, 2);
+  assert.deepEqual(f.state.disk, { theme: 'dark', workspaces: ['other-project'],
+    workspaceNames: {}, hookWorkspaceGenerations: { 'other-project': null } });
+  assert.deepEqual(JSON.parse(JSON.stringify(f.snapshot())), f.state.disk);
+  assert.deepEqual(f.state.events, [
+    ['suspend', 'resident'], ['suspend', 'late-task'], ['suspend', 'late'],
+    ['forget-declarative', 'project-ref', ['other-project']], ['forget-runtime', 'project-ref', ['other-project']],
+    ['resume', 'resident'], ['opened', 'resident', false], ['resume', 'late-task'], ['resume', 'late'], ['opened', 'late', false],
+  ]);
 });
 
 test('skill read IPC stays passive and inaccessible to MiniChat and untrusted frames', async () => {
@@ -558,6 +741,8 @@ test('actual plugin-window IPC is scoped, revalidates stale refs and never dispa
     'themeScene', 'themePoster', 'themeImage', 'customBackgroundState', 'customBackgroundImage',
     'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove'])
     await assert.rejects(read(method), /capability:invalid-input/);
+  for (const [method, args] of Object.entries(hookArguments))
+    await assert.rejects(read(method, ...args), /capability:invalid-input/);
   await assert.rejects(read('pluginDocument', { ref: 'foreign', path: 'start.md' }), /capability:invalid-input/);
   await assert.rejects(invoke({ sender, senderFrame: {} }, 'pluginWindowState'), /Untrusted sender/);
   await read('pluginWindowConfigure');
@@ -658,7 +843,8 @@ for (const exitConfirmed of [true, false]) {
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
-      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0, externalFlushes: 0 };
+      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0,
+        externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0 };
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop, network = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
@@ -667,6 +853,8 @@ for (const exitConfirmed of [true, false]) {
       const btwUsageLedger = stop;
       const externalConnectors = { async shutdown() { state.externalShutdowns++; } };
       const externalTasks = { async flush() { state.externalFlushes++; } };
+      const hooks = { async dispose() { state.hooksDisposals++; } };
+      const hookRuntime = { async dispose() { state.hookRuntimeDisposals++; } };
       const quitReasons = () => ({}), needsQuitReview = () => false, showMainWindow = () => {};
       const preferences = { language: 'zh' }, quitReview = { reset() {} };
       const crashLog = { async record(kind, error, details) { state.diagnostics.push({ kind, stage: details.stage }); } };
@@ -688,6 +876,8 @@ for (const exitConfirmed of [true, false]) {
     if (!exitConfirmed) assert.match(f.state.messages[0], /退出未完成/);
     assert.equal(f.state.externalShutdowns, 1);
     assert.equal(f.state.externalFlushes, exitConfirmed ? 1 : 0);
+    assert.equal(f.state.hooksDisposals, exitConfirmed ? 1 : 0);
+    assert.equal(f.state.hookRuntimeDisposals, exitConfirmed ? 1 : 0);
     assert.equal(f.quitting(), exitConfirmed);
     assert.equal(f.pending(), exitConfirmed);
     assert.equal(service.available, false);
@@ -698,11 +888,14 @@ for (const exitConfirmed of [true, false]) {
 for (const duringStartup of [false, true]) for (const failExternalShutdown of [false, true]) {
   test(`actual before-quit ${duringStartup ? 'during startup' : 'in workspace'} waits for the capability writer before ${failExternalShutdown ? 'reporting external shutdown failure' : 'stopping services'}`, { timeout: 10000 }, async () => {
     const gate = new CapabilityGate(), events: string[] = [];
-    let release!: () => void, finished!: () => void;
+    let release!: () => void, finished!: () => void, disposeStarted!: () => void, finishDisposal!: () => void;
     const writing = new Promise<void>(resolve => { release = resolve; });
     const settled = new Promise<void>(resolve => { finished = resolve; });
+    const disposing = new Promise<void>(resolve => { disposeStarted = resolve; });
+    const disposal = new Promise<void>(resolve => { finishDisposal = resolve; });
     const operation = gate.run(async () => { await writing; events.push('write-finished'); });
-    const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled', javascript(`
+    const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
+      'disposeStarted', 'disposal', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
@@ -718,6 +911,13 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
         if (failExternalShutdown) throw new Error('External shutdown failed');
       } };
       const externalTasks = { async flush() { events.push('external-flushed'); } };
+      const hooks = { async dispose() { await Promise.resolve(); events.push('hooks-disposed'); } };
+      const hookRuntime = { async dispose() {
+        events.push('hook-runtime-disposing');
+        disposeStarted();
+        await disposal;
+        events.push('hook-runtime-disposed');
+      } };
       const quitReasons = () => ({}), needsQuitReview = () => false, showMainWindow = () => {};
       const preferences = { language: 'zh' }, quitReview = { reset() {} };
       const startupWindow = { fail(code) { events.push('startup-failed:' + code); } };
@@ -728,17 +928,24 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       return { start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
-    const f = create(gate, events, finished, failExternalShutdown, duringStartup);
+    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal);
     f.start();
     assert.equal(f.pending(), true);
     await Promise.resolve();
-    assert.deepEqual(events, [], 'No service may stop while a capability write is pending');
+    assert.equal(events.length, 0, 'No service may stop while a capability write is pending');
     release();
+    if (!failExternalShutdown) {
+      await Promise.race([disposing, settled]);
+      assert.ok(events.includes('hook-runtime-disposing'));
+      assert.equal(events.includes('quit'), false, 'Hook runtime disposal must finish before quit');
+      finishDisposal();
+    }
     await Promise.all([operation, settled]);
     assert.deepEqual(events, failExternalShutdown
       ? ['write-finished', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
         'quit-failure:external-connectors', 'error']
-      : ['write-finished', 'external-stopped', 'service-stopped', 'network-stopped', 'external-flushed', 'btw-usage-flushed', 'quit']);
+      : ['write-finished', 'external-stopped', 'service-stopped', 'network-stopped', 'external-flushed', 'btw-usage-flushed',
+        'hook-runtime-disposing', 'hooks-disposed', 'hook-runtime-disposed', 'quit']);
     assert.equal(f.pending(), !failExternalShutdown);
     assert.equal(f.quitting(), !failExternalShutdown);
     assert.equal(f.restarting(), !failExternalShutdown, 'Failed shutdown never schedules a startup relaunch');

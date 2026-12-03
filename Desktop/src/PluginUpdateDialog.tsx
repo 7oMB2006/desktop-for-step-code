@@ -1,15 +1,15 @@
 import { useEffect, useRef } from 'react';
-import { ArrowUpRight, Check, CircleAlert, LoaderCircle, RotateCcw, Trash2, X } from 'lucide-react';
+import { ArrowUpRight, Check, CircleAlert, Clock, LoaderCircle, RotateCcw, Trash2, X } from 'lucide-react';
 import { capabilityErrorText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure } from './CapabilitySettings';
 import { PluginInstanceRing, type PluginInstancePhase } from './PluginInstanceRing';
-import type { PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateSessionReason } from './plugin-update';
+import { pluginRemovalInProgress, type PluginUpdateOperation, type PluginUpdatePreflight, type PluginUpdateSessionReason } from './plugin-update';
 
 export interface PluginUpdatePanel {
   intent?: 'remove';
   pluginId: string; name: string; preflight?: PluginUpdatePreflight;
   operation?: PluginUpdateOperation; running: boolean; error?: string;
-  version?: string; checkUnavailable?: boolean;
+  version?: string; checkUnavailable?: boolean; automatic?: boolean;
 }
 export function pluginUpdateChangeText(code: string, zh: boolean) {
   const labels: Record<string, [string, string]> = {
@@ -33,6 +33,7 @@ export function pluginUpdateChangeText(code: string, zh: boolean) {
     'invalid-schema': ['配置声明无效或含未知字段', 'Invalid configuration declaration or unknown properties'],
     'services-changed': ['服务结构、默认开关或凭据边界变化', 'Service structure, defaults or credential boundary changed'],
     'session-busy': ['有会话仍有任务或受保护的运行状态，请处理后重新检查', 'A session has work or protected runtime state; resolve it and check again'],
+    'background-commands-running': ['后台命令尚未结束，插件占用不会强行释放', 'Background commands are still running. Their sessions will not be forcibly released'],
     'runtime-unknown': ['无法确认会话状态，不会强行停止', 'Session state is unknown; it will not be forcibly stopped'],
     'runtime-ownership-unknown': ['无法核实插件占用，请等待运行时连接后重新检查', 'Plugin ownership could not be verified. Wait for the runtime to connect, then check again'],
     'runtime-state-unknown': ['无法核实会话是否空闲，请重新检查', 'Session activity could not be verified. Check again'],
@@ -54,6 +55,7 @@ const sessionReasons: Record<PluginUpdateSessionReason, [string, string]> = {
   external: ['由外部任务管理', 'Managed by an external task'],
   'shared-runtime-busy': ['等待会话空闲，非插件占用', 'Waiting for idle; not a plugin owner'],
   'target-runtime-busy': ['插件未释放，等待会话空闲', 'Plugin not released; waiting for idle'],
+  'background-commands-running': ['后台命令仍在运行', 'Background commands still running'],
   'runtime-state-unknown': ['无法核实会话状态', 'Session state unverified'],
   'history-unavailable': ['缺少可恢复的会话历史', 'No restorable session history'],
   'release-unsupported': ['请先手动重启会话', 'Restart the session manually first'],
@@ -63,10 +65,12 @@ const sessionReasons: Record<PluginUpdateSessionReason, [string, string]> = {
   'remote-task-active': ['远程任务正在运行', 'Remote task running'],
   'remote-unavailable': ['暂无法暂停远程回传', 'Remote forwarding cannot be paused yet'],
 };
-export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession, onRemote }: {
+export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession, onRemote, onWait, onCancelWait }: {
   panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(): void; onCheck(): void;
   onSession?(sessionId: string): void;
   onRemote?(sessionId?: string): void;
+  onWait?(): void;
+  onCancelWait?(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -84,15 +88,21 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
   }, [open, Boolean(panel)]);
   panel = panel ?? lastPanel.current;
   if (!panel) return null;
-  const { preflight, operation, running } = panel;
+  const { preflight, operation } = panel;
   const removing = panel.intent === 'remove';
+  const waiting = operation?.phase === 'waiting';
+  const cancelled = operation?.phase === 'cancelled';
+  const running = panel.running || Boolean(removing && !waiting && pluginRemovalInProgress(operation));
   const needsRelease = preflight?.readiness === 'needs-release';
   const blocked = preflight?.readiness === 'blocked';
+  const canWait = removing && preflight?.canWaitForIdle && onWait;
   const ready = preflight?.readiness === 'ready';
   const sessions = operation?.sessions ?? preflight?.sessions ?? [];
-  const pauseRemote = needsRelease && sessions.some(item => item.remotePause);
+  const backgroundCommandsRunning = sessions.some(item => item.reason === 'background-commands-running');
+  const pauseRemote = (needsRelease || canWait) && sessions.some(item => item.remotePause);
   const remoteNeedsAttention = operation?.sessions.some(item => item.remote === 'not-restored');
-  const showAffectedSessions = !running && ((!operation && (blocked || pauseRemote || !removing)) || remoteNeedsAttention);
+  const showAffectedSessions = !running && (waiting || (!operation && (blocked || pauseRemote || !removing))
+    || remoteNeedsAttention || removing && operation?.phase === 'attention');
   const phases = sessions.map((item): PluginInstancePhase => {
     if (!('restoration' in item)) return item.status === 'idle' ? 'idle' : item.status === 'busy' ? 'occupied' : 'unknown';
     if (item.restoration === 'unknown') return 'unknown';
@@ -102,10 +112,13 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
   });
   const count = `${phases.filter(item => item === (operation ? 'done' : 'idle')).length}/${sessions.length}`;
   const countLabel = operation ? t(`${count} 已恢复`, `${count} restored`) : t(`${count} 可释放`, `${count} ready to release`);
-  const title = operation ? operation.installation === 'committed' ? removing ? t('插件已卸载', 'Plugin uninstalled') : t('新版已安装', 'New version installed')
+  const title = waiting ? t('正在等待会话空闲', 'Waiting for sessions to be idle')
+    : cancelled ? t('已取消卸载', 'Uninstall cancelled')
+    : operation ? operation.installation === 'committed' ? removing ? t('插件已卸载', 'Plugin uninstalled') : t('新版已安装', 'New version installed')
     : operation.installation === 'unknown' ? removing ? t('卸载结果待核对', 'Removal outcome needs review') : t('更新结果待核对', 'Update outcome needs review')
       : removing ? t('尚未卸载', 'Not uninstalled') : t('尚未更新', 'Not updated')
-    : needsRelease ? t('需要释放会话占用', 'Sessions need to release this plugin')
+    : canWait ? t('会话仍在使用中', 'Sessions are still busy')
+      : needsRelease ? t('需要释放会话占用', 'Sessions need to release this plugin')
       : ready ? removing ? t('确认卸载插件', 'Confirm plugin removal') : t('确认更新插件', 'Confirm plugin update')
         : panel.checkUnavailable ? t('插件配置记录不匹配', 'Plugin configuration mismatch')
           : blocked && !removing ? t('暂不能更新', 'Update blocked')
@@ -116,11 +129,11 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
       : phase === 'restoring' ? t('正在恢复会话', 'Restoring sessions') : title;
   const version = operation?.version ?? preflight?.version ?? panel.version;
   const sessionList = <ul className="pc-update-sessions">{sessions.map(item => <li key={item.runtimeId}>
-    <span>{item.name}</span><small>{'restoration' in item ? item.restoration === 'restored' ? t('会话已恢复', 'Session restored')
+    <span>{item.name}</span><small>{!waiting && 'restoration' in item ? item.restoration === 'restored' ? t('会话已恢复', 'Session restored')
       : item.restoration === 'failed' ? t('未恢复', 'Not restored')
         : item.restoration === 'unknown' ? t('状态待核对', 'Needs review')
           : item.restoration === 'untouched' ? t('未中断', 'Not interrupted') : t('待恢复', 'Pending restoration')
-      : item.remotePause ? t('空闲，将暂停远程回传', 'Idle; Remote forwarding will pause')
+      : item.remotePause && item.status === 'idle' ? t('空闲，将暂停远程回传', 'Idle; Remote forwarding will pause')
       : item.reason ? sessionReasons[item.reason][zh ? 0 : 1]
       : item.status === 'idle' ? needsRelease ? t('空闲，将重启', 'Idle; will restart') : t('空闲', 'Idle')
         : item.status === 'busy' ? t('需先处理任务', 'Work needs attention') : t('状态未知', 'Unknown')}
@@ -140,14 +153,22 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     <header><h2>{panel.name}</h2><button className="icon-button" aria-label={removing ? t('关闭卸载详情', 'Close removal details') : t('关闭更新详情', 'Close update details')}
       onClick={onClose}><X size={16}/></button></header>
     <div className="pc-update-dialog-status" role="status" aria-live="polite">
-      {running ? <LoaderCircle size={17} className="pc-spin"/> : operation?.phase === 'done' ? <Check size={17}/> : <CircleAlert size={17}/>}
+      {running ? <LoaderCircle size={17} className="pc-spin"/> : waiting ? <Clock size={17}/>
+        : operation?.phase === 'done' ? <Check size={17}/> : <CircleAlert size={17}/>}
       <strong>{running ? stage : title}</strong>{version && <span>v{version}</span>}
     </div>
     {!operation && removing && <p>{preflight?.readiness === 'needs-release' ? t(
       '将暂停以下空闲会话，卸载插件后恢复原会话。运行时临时状态会重置，会话记录不会删除。',
       'Pause these idle sessions, uninstall the plugin, then restore the conversations. Runtime-only state resets; conversation history is not deleted.')
+      : canWait ? backgroundCommandsRunning ? t(
+        '后台命令不会被自动停止。等会话空闲后，DFSC 会释放占用、卸载插件并恢复会话。聊天记录会保留。',
+        'Background commands will not be stopped automatically. Once sessions are idle, DFSC will release them, uninstall the plugin, and restore the conversations. Chat history is kept.')
+        : t('DFSC 会等任务结束，再释放占用、卸载插件并恢复相关会话。运行时临时状态会重置，会话记录不会删除。',
+          'DFSC will wait for work to finish, release affected sessions, uninstall the plugin, and restore those sessions. Runtime-only state resets; conversation history is not deleted.')
       : preflight?.readiness === 'blocked' ? t('请按下方原因处理后重新检查。不会强行停止任务或删除会话记录。', 'Review the reasons below, then check again. Work will not be forcibly stopped and history will not be deleted.')
         : t('卸载后将不再加载此插件，会话记录不会删除。', 'The plugin will no longer load. Conversation history is not deleted.')}</p>}
+    {waiting && <p>{t('关闭此窗口仍会继续等待。退出 DFSC 或等待超过 30 分钟将取消自动卸载。',
+      'Closing this dialog keeps the request active. Quitting DFSC or waiting more than 30 minutes cancels automatic uninstall.')}</p>}
     {!operation && !removing && preflight?.readiness === 'needs-release' && <p>{t(
       '将暂停以下空闲会话，安装新版后恢复原会话。运行时临时状态会重置，已有配置和服务开关保持不变。',
       'These idle sessions will pause, then reopen after installation. Runtime-only state resets; saved settings and service switches are kept.')}</p>}
@@ -164,7 +185,7 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
         <span key={countLabel} className="lc-instance-count" role="status">{countLabel}</span>
       </span>}>
       {sessionList}</CapabilityDisclosure>)}
-    {!operation && preflight && <ul className="pc-update-reasons">{[...preflight.changes, ...preflight.blockers.map(code => ({ code }))].map((change, index) =>
+    {!operation && preflight && !canWait && <ul className="pc-update-reasons">{[...preflight.changes, ...preflight.blockers.map(code => ({ code }))].map((change, index) =>
       <li key={index}>{'field' in change && typeof change.field === 'string' && <code>{change.field}: </code>}{pluginUpdateChangeText(change.code, zh)}</li>)}</ul>}
     {operation?.error && <p role="alert">{(removing ? capabilityErrorText : pluginUpdateErrorText)(operation.error, zh)}</p>}
     {panel.error && <p role="alert">{panel.error}</p>}
@@ -183,7 +204,11 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
           ? removing ? t('暂停回传并卸载', 'Pause forwarding and uninstall') : t('暂停回传并更新', 'Pause forwarding and update')
           : removing ? needsRelease ? t('释放占用并卸载', 'Release sessions and uninstall') : t('卸载插件', 'Uninstall plugin')
           : needsRelease ? t('重启相关会话并更新', 'Restart affected sessions and update') : t('安装更新', 'Install update')}</button>}
-      {!running && !panel.checkUnavailable && (!operation && !needsRelease && !ready
+      {!running && !operation && canWait && <button className="pc-danger-button" onClick={onWait}>
+        <Clock size={14}/>{pauseRemote ? t('空闲后暂停回传并卸载', 'Pause forwarding and uninstall when idle')
+          : t('空闲后自动卸载', 'Uninstall when idle')}</button>}
+      {!running && waiting && onCancelWait && <button onClick={onCancelWait}>{t('取消卸载', 'Cancel uninstall')}</button>}
+      {!running && !waiting && !cancelled && !canWait && !panel.checkUnavailable && (!operation && !needsRelease && !ready
         || operation?.installation === 'unchanged') && <button onClick={onCheck}>
         <RotateCcw size={14}/>{t('重新检查', 'Check again')}</button>}
     </footer>

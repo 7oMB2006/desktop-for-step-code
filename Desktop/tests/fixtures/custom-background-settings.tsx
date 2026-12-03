@@ -117,7 +117,7 @@ function Fixture() {
         key={revision} language={language} visible onPending={value => { pendingStates.push(value); }}/>
       : params.has('legacy') && !appearance ? <PluginCenter bridge={bridge} active language={language} busy runtimeId="fixture-runtime"
         onAppearance={() => setAppearance(true)}
-        onChanged={async () => {}} onRestart={async () => { counts.restarts++; }} onManageMcp={() => {}} onBack={() => {}}/>
+        onChanged={async () => {}} onRestart={async () => { counts.restarts++; return true; }} onManageMcp={() => {}} onBack={() => {}}/>
       : <div className="settings-content background-editor-fixture">
         <BackgroundStatus state={background} pack={theme(blocked)} language={language}/>
         <CustomBackgroundSettings bridge={bridge} language={language} visible themePack={theme(blocked)}/>

@@ -285,9 +285,18 @@ provenance from English template wording or rewrite unmarked historical messages
 
 Summary MCP switches edit the same persistent per-server configuration as Settings.
 Live connection counts remain runtime-owned. Saved changes show Restart pending
-until an explicit idle-session restart applies them; running work and scheduled
+until an explicit session restart applies them; cancellation keeps them pending.
+Running work and scheduled
 hosts keep their existing restart guards. Switches have no tooltip, retain their
 compact footprint and expose a larger invisible hit target.
+
+If background shell commands are the only blocker to a manual runtime restart,
+show a localized native warning with Cancel as the default and Escape action.
+Name which work stops, what is preserved and any temporary Remote pause. Confirm
+only for the same session and worker; recheck state before replacing it. Unknown
+state never offers a force option. Plugin update, removal and idle recycling
+never inherit this confirmation. Plugin maintenance distinguishes a running
+background command from an active conversation turn in the affected-session list.
 
 Runtime tool startup never reserves a transcript banner or auto-opens details.
 Only failures or unconfirmed cleanup mark the existing sidebar Plugins entry

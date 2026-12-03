@@ -19,6 +19,7 @@ export const acceptanceGroups = {
     'verify-conversation-scroll.mjs',
     'verify-selection-inheritance.mjs',
     'verify-import-performance.mjs',
+    'verify-migrated-session-performance.mjs',
     'verify-task-progress.mjs',
     'verify-settings-dialog.mjs',
     'verify-capabilities.mjs',
@@ -102,6 +103,7 @@ export const acceptanceGroups = {
     'verify-session-import.mjs',
     'verify-migration-center.mjs',
     'verify-session-move.mjs',
+    'verify-project-source-folders.mjs',
     'verify-import-large-electron.mjs',
   ],
   runtime: [

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from 'playwright';
 import {
@@ -13,14 +13,16 @@ import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './ses
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
 const requested = process.env.DESKTOP_VERIFY_EXE;
-assert.ok(requested && isAbsolute(requested) && /\.exe$/i.test(requested),
-  'Set DESKTOP_VERIFY_EXE to the absolute path of the unpacked Windows candidate .exe');
+const verifyRestart = process.argv.slice(2).includes('--restart');
+assert.ok(requested ? isAbsolute(requested) && /\.exe$/i.test(requested) : verifyRestart,
+  'Set DESKTOP_VERIFY_EXE to an unpacked Windows candidate, or opt into the source restart check with --restart');
 assert.equal(process.platform, 'win32', 'This acceptance requires real Windows');
-const executablePath = await realpath(requested);
-const resources = join(dirname(executablePath), 'resources');
-const archive = join(resources, 'app.asar');
+const desktop = await realpath(resolve('.'));
+const executablePath = await realpath(requested ?? join(desktop, 'node_modules', 'electron', 'dist', 'electron.exe'));
+const resources = requested ? join(dirname(executablePath), 'resources') : desktop;
+const appPath = requested ? join(resources, 'app.asar') : desktop;
 const node = join(resources, 'runtime', 'node', 'node.exe');
-for (const file of [executablePath, archive, node]) {
+for (const file of [executablePath, requested ? appPath : join(desktop, 'dist', 'main.cjs'), node]) {
   assert.ok((await stat(file)).isFile(), `Candidate file required: ${file}`);
 }
 
@@ -204,8 +206,9 @@ try {
     api: 'openai-completions', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: key,
     models: [{ id: 'fixture', name: 'Process fixture', contextWindow: 32768, maxTokens: 2048 }],
   } } }));
-  progress('launching isolated packaged Electron');
-  app = await electron.launch({ executablePath, cwd: workspace, env, timeout: 60000 });
+  progress(`launching isolated ${requested ? 'packaged' : 'source'} Electron`);
+  app = await electron.launch({ executablePath, ...(requested ? {} : { args: [desktop] }),
+    cwd: requested ? workspace : desktop, env, timeout: 60000 });
   const electronProcess = app.process();
   const exit = new Promise(resolve => electronProcess.once('exit', (code, signal) => resolve({ code, signal })));
   const contextClosed = new Promise(resolve => app.context().once('close', resolve));
@@ -215,27 +218,50 @@ try {
   }));
   assert.equal(await realpath(identity.userData), profile, 'Electron must use the newly created profile');
   verifiedProfile = true;
-  assert.equal(identity.packaged, true);
+  assert.equal(identity.packaged, Boolean(requested));
   assert.equal(await realpath(identity.executable), executablePath);
-  assert.equal(await realpath(identity.appPath), await realpath(archive));
+  assert.equal(await realpath(identity.appPath), await realpath(appPath));
   const page = await app.firstWindow({ timeout: 60000 });
   await page.waitForFunction(() => Boolean(window.desktop), undefined, { timeout: 60000 });
   const initial = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(initial.preferences.autoCheckUpdates, false);
   for (const tree of trees) assert.equal(initial.sessions.find(session => session.id === tree.id)?.cwd, workspace);
 
-  await app.evaluate(({ dialog }) => {
+  await app.evaluate(({ BrowserWindow, dialog }, verifyRestart) => {
+    if (verifyRestart) {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.setOpacity(0);
+      window.setIgnoreMouseEvents(true);
+      window.showInactive();
+    }
     const original = dialog.showMessageBox.bind(dialog);
     globalThis.v018FixtureDeleteCount = 0;
+    globalThis.v018FixtureRestart = { prompts: [] };
     dialog.showMessageBox = async (...args) => {
+      if (args[1]?.message === 'Background commands are still running') {
+        if (args[0]?.isDestroyed?.() !== false) throw new Error('Restart confirmation requires a live owner window');
+        globalThis.v018FixtureRestart.prompts.push(args[1]);
+        return new Promise(resolve => {
+          globalThis.v018FixtureRestart.answer = response => {
+            delete globalThis.v018FixtureRestart.answer;
+            resolve({ response });
+          };
+        });
+      }
       if (args[1]?.message !== 'Move this session to the Recycle Bin?') return original(...args);
       globalThis.v018FixtureDeleteCount++;
       return { response: 1 };
     };
-  });
+  }, verifyRestart);
 
   const select = async tree => {
-    await page.evaluate(id => window.desktop.navigateSession(id), tree.id);
+    if (verifyRestart) {
+      const sidebar = page.locator('.window-sidebar-toggle');
+      if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
+      const row = page.locator(`.session-row[data-reorder-id="${tree.id}"] > button`).first();
+      await row.click();
+      await row.and(page.locator('[aria-current="page"]')).waitFor();
+    } else await page.evaluate(id => window.desktop.navigateSession(id), tree.id);
     const selected = await waitForSessionFixtureSnapshot(page, state =>
       state.status === 'connected' && state.state?.sessionId === tree.id, `${tree.id} selected`);
     assert.ok(selected.runtimeId);
@@ -306,17 +332,92 @@ try {
     await Promise.all(trees.map(assertAlive));
   }
 
-  progress('deleting inactive A while B stays active');
-  assert.equal(await page.evaluate(id => window.desktop.deleteSession(id), a.id), true);
-  assert.equal(await app.evaluate(() => globalThis.v018FixtureDeleteCount), 1);
-  await assert.rejects(stat(savedPath(a)), { code: 'ENOENT' });
-  await stat(savedPath(b));
-  const afterDelete = await page.evaluate(() => window.desktop.snapshot());
-  assert.equal(afterDelete.state.sessionId, b.id);
-  assert.equal(afterDelete.runtimeId, runtimeB);
-  assert.ok(!afterDelete.sessions.some(session => session.id === a.id));
-  await assertDead(a);
-  await assertAlive(b);
+  if (verifyRestart) {
+    const draft = 'Keep this unsent draft when restarting A.';
+    const input = page.locator('.composer > .composer-input');
+    const draftVisible = () => page.waitForFunction(wanted => document.querySelector('.composer > .composer-input')?.value === wanted, draft);
+    const promptAt = index => waitFor('the main-process restart confirmation', () => app.evaluate((_, index) => {
+      const state = globalThis.v018FixtureRestart;
+      return state.answer ? state.prompts[index] : undefined;
+    }, index));
+    const answer = response => app.evaluate((_, response) => globalThis.v018FixtureRestart.answer(response), response);
+    const promptCount = () => app.evaluate(() => globalThis.v018FixtureRestart.prompts.length);
+    const restartFromView = async () => {
+      await page.getByRole('button', { name: 'View', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Restart runtime', exact: true }).click();
+    };
+    const restartResult = oldId => waitForSessionFixtureSnapshot(page, async state => {
+      const errors = await page.locator('.app-error-banner .app-error-message').allTextContents();
+      assert.deepEqual(errors, [], 'The View menu must not report a restart error');
+      return state.state?.sessionId === a.id && state.runtimeId !== oldId && state.status === 'connected';
+    }, 'a new runtime restoring A');
+    const restartRequest = id => page.evaluate(id => window.desktop.restart(id), id)
+      .then(result => ({ result }), error => ({ error }));
+
+    progress('cancelling restart preserves both original process trees, A history and draft');
+    assert.equal(await select(a), runtimeA);
+    await waitForSessionFixtureTools(page, runtimeA);
+    await input.fill(draft);
+    await draftVisible();
+    const before = await page.evaluate(() => window.desktop.snapshot());
+    const cancelled = restartRequest(runtimeA);
+    const confirmation = await promptAt(0);
+    assert.equal(confirmation.type, 'warning');
+    assert.deepEqual(confirmation.buttons, ['Cancel', 'Stop commands and restart']);
+    assert.equal(confirmation.defaultId, 0);
+    assert.equal(confirmation.cancelId, 0);
+    assert.match(confirmation.detail, /One background command.*won't resume automatically.*Chat history and drafts are kept/u);
+    await answer(0);
+    assert.deepEqual(await cancelled, { result: null });
+    assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeId, runtimeA);
+    await draftVisible();
+    await Promise.all(trees.map(assertAlive));
+
+    progress('a change of selected session invalidates the open confirmation');
+    const stale = restartRequest(runtimeA);
+    await promptAt(1);
+    assert.equal(await select(b), runtimeB);
+    await answer(1);
+    assert.match((await stale).error?.message ?? '', /capability:restart-state-changed/u);
+    await Promise.all(trees.map(assertAlive));
+
+    progress('View > Restart runtime stops only A and reopens its saved conversation');
+    assert.equal(await select(a), runtimeA);
+    await draftVisible();
+    await restartFromView();
+    await promptAt(2);
+    await answer(1);
+    const restarted = await restartResult(runtimeA);
+    assert.deepEqual(restarted.messages.filter(message => message.role === 'user' || message.role === 'assistant')
+      .map(message => text(message.content)), before.messages.filter(message => message.role === 'user' || message.role === 'assistant')
+      .map(message => text(message.content)));
+    assert.equal(restarted.runtimes.find(runtime => runtime.sessionId === b.id)?.runtimeId, runtimeB);
+    await draftVisible();
+    await stat(savedPath(a));
+    await assertDead(a);
+    await assertAlive(b);
+
+    progress('an idle restart does not open a background-command confirmation');
+    await waitForSessionFixtureTools(page, restarted.runtimeId);
+    await restartFromView();
+    await restartResult(restarted.runtimeId);
+    assert.equal(await promptCount(), 3);
+    await draftVisible();
+    assert.equal(await select(b), runtimeB);
+    await assertAlive(b);
+  } else {
+    progress('deleting inactive A while B stays active');
+    assert.equal(await page.evaluate(id => window.desktop.deleteSession(id), a.id), true);
+    assert.equal(await app.evaluate(() => globalThis.v018FixtureDeleteCount), 1);
+    await assert.rejects(stat(savedPath(a)), { code: 'ENOENT' });
+    await stat(savedPath(b));
+    const afterDelete = await page.evaluate(() => window.desktop.snapshot());
+    assert.equal(afterDelete.state.sessionId, b.id);
+    assert.equal(afterDelete.runtimeId, runtimeB);
+    assert.ok(!afterDelete.sessions.some(session => session.id === a.id));
+    await assertDead(a);
+    await assertAlive(b);
+  }
 
   progress('requesting normal app quit with B still running');
   const activePort = await readOptional(join(profile, 'DevToolsActivePort'));
@@ -337,7 +438,7 @@ try {
   assert.deepEqual(trees.map(tree => tree.requests), [2, 2]);
   passed = true;
 } catch (error) {
-  console.error(`[v018-process] failed during ${phase ?? 'fixture setup'}`);
+  console.error(`[v018-process] failed during ${phase ?? 'fixture setup'}`, error);
   throw error;
 } finally {
   if (!passed) {
@@ -366,4 +467,6 @@ try {
   if (server.listening) await new Promise(resolve => server.close(resolve));
 }
 await removeTestProfile(profile);
-progress('passed: navigation preserved both process trees; deletion stopped A; normal quit stopped B');
+progress(verifyRestart
+  ? 'passed: cancel and stale approval kept both trees; confirmed restart stopped only A; history and draft survived; idle restart needed no confirmation; quit stopped B'
+  : 'passed: navigation preserved both process trees; deletion stopped A; normal quit stopped B');

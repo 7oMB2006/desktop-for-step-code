@@ -612,7 +612,7 @@ function Fixture() {
   const [message, setMessage] = useState('保留会话草稿');
   const [hostRuntime, setHostRuntime] = useState('fixture-runtime');
   const updateState = usePluginUpdatePreview({ readCatalog: () => catalog, replaceCatalog: value => { catalog = value; },
-    onRestart: async () => { restarts++; }, language });
+    onRestart: async () => { restarts++; return true; }, language });
   useEffect(() => {
     const change = (event: Event) => setLanguage((event as CustomEvent<'zh' | 'en'>).detail);
     addEventListener('plugin-center-language', change);
@@ -657,7 +657,8 @@ function Fixture() {
       updates={updatePreview ? updateState.updates : undefined} runtimeId={hostRuntime} settings={{ mcp: {} }}
       onOpenSession={async id => { openedSession = id; setActive(false); }}
       onChanged={async () => { if (preparationRefresh) { preparationRefreshes++; await preparationRefresh; } }}
-      onRestart={updatePreview ? updateState.restart : async () => { restarts++; if (hostPreview) hostConnected(); }} onManageMcp={() => {}} onBack={() => setActive(false)}/>
+      onRestart={updatePreview ? updateState.restart : async () => { restarts++; if (hostPreview) hostConnected(); return true; }}
+      onManageMcp={() => {}} onBack={() => setActive(false)}/>
       <section hidden={active}><textarea aria-label="会话草稿" value={message} onChange={event => setMessage(event.target.value)}/></section>
     </main>
   </div>;

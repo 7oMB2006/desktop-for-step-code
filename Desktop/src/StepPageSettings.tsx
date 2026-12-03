@@ -6,7 +6,7 @@ import './steppage-settings.css';
 
 export function StepPageSettings({ bridge, language, config, busy, onPrepared, onRestart }: {
   bridge: Pick<DesktopBridge, 'stepPageState' | 'prepareStepPage'>; language: string;
-  config?: McpServer; busy: boolean; onPrepared(): Promise<void>; onRestart(): Promise<void>;
+  config?: McpServer; busy: boolean; onPrepared(): Promise<void>; onRestart(): Promise<boolean>;
 }) {
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;

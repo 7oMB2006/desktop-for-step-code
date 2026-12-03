@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -391,6 +391,47 @@ test('background update restoration preserves navigation, unread state, recency 
   assert.equal(replacement.calls.some(call => call.type === 'set_thinking_level' && call.args?.level === 'high'), true);
   assert.equal(replacement.calls.some(call => call.type === 'prompt' && call.args?.message === '/permissions ask'), true);
   assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
+});
+
+test('release after a completed turn restores its saved reply even if the Desktop leaf is stale', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const transport = f.transports[0];
+  const question: Message = { role: 'user', content: 'New question', timestamp: 3 };
+  const answer: Message = { role: 'assistant', content: 'Just finished', timestamp: 4, stopReason: 'stop' };
+  const entries: HistoryEntry[] = [
+    { id: 'new-question', parentId: 'answer', type: 'message', message: question },
+    { id: 'new-answer', parentId: 'new-question', type: 'message', message: answer },
+  ];
+  await appendFile(transport.session.file, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  transport.session.entries.push(...entries);
+  transport.entries.push(...entries);
+  transport.session.leafId = transport.leafId = 'new-answer';
+  transport.receive({ type: 'message_end', message: question });
+  transport.receive({ type: 'message_end', message: answer });
+  await new Promise<void>(done => setImmediate(done));
+  assert.equal(worker.leafId, 'answer');
+
+  const lease = await release(f.pool, worker);
+  assert.equal(lease.leafId, 'new-answer');
+  assert.equal(lease.messages.at(-1)?.entryId, 'new-answer');
+  await f.restore(lease, { startupMetadata: 'trusted' });
+
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.messages.at(-1)?.content, 'Just finished');
+  assert.equal(worker.state?.sessionId, lease.sessionId);
+});
+
+test('release does not interrupt a runtime if its saved history cannot be read', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const transport = f.transports[0], request = transport.request.bind(transport);
+  transport.request = (type, args) => type === 'get_entries' ? Promise.reject(new Error('Fixture read failed')) : request(type, args);
+  const leases: RuntimeUpdateLease[] = [];
+  await assert.rejects(f.pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases), /capability:runtime-history-unavailable/);
+  assert.deepEqual(leases, []);
+  assert.equal(transport.updateStopCalls, 0);
+  assert.equal(worker.status, 'connected');
 });
 
 test('update accepts only native startup metadata extending the original history branch', async t => {

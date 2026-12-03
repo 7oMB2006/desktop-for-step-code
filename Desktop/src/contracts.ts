@@ -300,7 +300,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   retryMessage(entryId: string, message: string, runtimeId: string): Promise<void>;
   deleteSession(id: string): Promise<boolean>;
   deleteArchivedSessions(ids: string[]): Promise<boolean>;
-  restart(): Promise<Snapshot>;
+  restart(runtimeId?: string): Promise<Snapshot | null>;
   settings(): Promise<Settings>;
   compactionSettings(): Promise<import('./compaction-settings').CompactionSettings>;
   subagentRoleSettings(): Promise<import('./subagent-role-models').SubagentRoleSettings>;

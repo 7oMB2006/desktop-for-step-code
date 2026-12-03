@@ -14,7 +14,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
-import { SessionRuntimes, firstUserText, hookToolCategory, runtimeUpdateTarget, type DesktopHookRuntimeEvent, type SessionRuntime } from './session-runtimes';
+import { BackgroundCommandsRunningError, BackgroundCommandStateError, SessionRuntimes, firstUserText, hookToolCategory,
+  runtimeUpdateTarget, type DesktopHookRuntimeEvent, type RuntimeRestartApproval, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
@@ -233,6 +234,7 @@ function publishUpdate() {
 }
 let status = 'disconnected';
 let transition = false;
+let restartPending = false;
 let remotePreparation: (RemoteNavigationWait & { done: Promise<void> }) | undefined;
 let remotePreparationSequence = 0;
 let settingsMutation = false;
@@ -1234,6 +1236,9 @@ const pluginReloads = new PluginReloadCoordinator({
   external: worker => externallyOwned(worker),
 });
 setInterval(() => { void pluginReloads.tick().catch(() => {}); }, 1000).unref();
+setInterval(() => {
+  void pluginRemovals.tickRemovalWait().then(ran => ran ? pluginHosts.resumeDeferred() : undefined).catch(() => {});
+}, 2000).unref();
 const btw = new BtwRequests(runtimes, emit, record => btwUsageLedger.record(record));
 const pendingMessages = new PendingMessages(worker => {
   worker.revision++;
@@ -3422,44 +3427,106 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return connect(primaryWorkspace(project), undefined, true, false, surface, undefined, project);
     }
     case 'restart': {
-      if (transition) throw new Error('Workspace operation in progress');
       const worker = runtimes.active;
-      if (!worker) return snapshot();
-      const task = worker.state?.sessionId ? await verifyTaskSession(worker.state.sessionId, worker.cwd, true) : undefined;
-      if (transition || runtimes.active !== worker) throw new Error('Workspace operation in progress');
-      if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
-      if (worker.mutating || worker.operations || worker.stopping) throw new Error('Session operation in progress');
-      if (worker.remoteAttached) {
-        const target = runtimeUpdateTarget(worker);
-        transition = true;
-        let handoff: ReturnType<RemoteManager['pauseForMaintenance']> | undefined;
-        let restored = false, remoteRestored = false;
+      if (args[0] !== undefined && args[0] !== worker?.id) throw new Error('capability:restart-state-changed');
+      if (!worker) return null;
+      if (restartPending) throw new Error('Session operation in progress');
+      const owner = window, senderId = owner.webContents.id, generation = rendererGenerations.get(senderId);
+      const presentation = presentationRevisions.main;
+      const target = runtimeUpdateTarget(worker);
+      const { cwd, revision } = worker, sessionFile = worker.state?.sessionFile;
+      const wasRemote = Boolean(worker.remoteAttached);
+      let approval: RuntimeRestartApproval | undefined;
+      const validate = (remotePaused = false, locked = false) => {
+        if (window !== owner || owner.isDestroyed() || rendererGenerations.get(senderId) !== generation
+          || presentationRevisions.main !== presentation || runtimes.active !== worker || !runtimes.isUpdateTargetCurrent(target)
+          || worker.state?.sessionFile !== sessionFile || worker.cwd !== cwd
+          || Boolean(worker.remoteAttached) !== (wasRemote && !remotePaused)
+          || (approval && worker.revision !== approval.revision)) throw new Error('capability:restart-state-changed');
+        if (!locked && transition) throw new Error('Workspace operation in progress');
+        if (settingsMutation || undoBusy || deletingArchived || miniNavigation.busy || updateInstalling || quitting || quitPending
+          || worker.mutating || runtimes.hasNonSnapshotOperations(worker) || worker.stopping || worker.cronGated)
+          throw new Error('Session operation in progress');
+        if (target.sessionId) assertCronOwnerNotOpening(target.sessionId);
+        if (externallyOwned(worker)) throw new Error('Stop the external task before restarting');
+        if (worker.runActive || runtimes.isBusy(worker)) throw new Error('Stop this session task first');
+      };
+      restartPending = true;
+      try {
+        validate();
+        const task = target.sessionId ? await verifyTaskSession(target.sessionId, cwd, true) : undefined;
+        if (task && (!sessionFile || !existsSync(sessionFile))) throw new Error('Send a message to save this task before restarting');
+        validate();
         try {
-          await runtimes.assertIdle(worker, { stopHost: true, previewRemotePause: true, verifyState: true });
+          await runtimes.assertIdle(worker, { stopHost: true, previewRemotePause: wasRemote,
+            verifyState: wasRemote || worker.status === 'connected', stateTimeout: 5000 });
+        } catch (error) {
+          if (!(error instanceof BackgroundCommandsRunningError)) {
+            if (error instanceof BackgroundCommandStateError
+              || error instanceof Error && error.message === 'capability:runtime-state-unknown')
+              throw new Error('capability:restart-state-unknown');
+            throw error;
+          }
+          approval = { ...target, revision, count: error.count };
+          validate();
           runtimes.assertUpdateRestorable(worker);
-          if (!runtimes.isUpdateTargetCurrent(target) || externallyOwned(worker)) throw new Error('Session operation in progress');
-          handoff = remote.pauseForMaintenance(worker);
-          await handoff.ready;
-          await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
-            ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+          if (wasRemote && remote.maintenanceBlocker(worker)) throw new Error('capability:remote-maintenance-unavailable');
+          const zh = preferences.language === 'zh';
+          const detail = zh
+            ? `将停止此会话的 ${error.count} 个后台命令，再重启运行时。聊天记录和草稿会保留。这些命令不会自动恢复。`
+            : `${error.count === 1 ? 'One background command' : `${error.count} background commands`} in this session will stop and won't resume automatically. Chat history and drafts are kept.`;
+          const remoteDetail = zh
+            ? '远程回传将暂时暂停。暂停期间不接收此会话的远程消息，重启后会尝试恢复回传。'
+            : 'Remote forwarding will pause. No remote messages are accepted for this session until forwarding resumes.';
+          const answer = await dialog.showMessageBox(owner, {
+            type: 'warning', title: zh ? '重启运行时' : 'Restart runtime',
+            message: zh ? '此会话还有后台命令在运行' : 'Background commands are still running',
+            detail: wasRemote ? `${detail}\n\n${remoteDetail}` : detail,
+            buttons: zh ? ['取消', '停止后台命令并重启'] : ['Cancel', 'Stop commands and restart'],
+            defaultId: 0, cancelId: 0, noLink: true,
           });
-          restored = true;
-        } finally {
-          try {
-            if (handoff) remoteRestored = await handoff.finish(restored || runtimes.isUpdateTargetCurrent(target) ? worker : undefined);
-          } finally { transition = false; }
+          if (answer.response !== 1) return null;
         }
-        return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
-      }
-      const { cwd, state } = worker;
-      const project = task ? sessionProject(preferences, state?.sessionId, task.project) : workerProject(worker);
-      const sessionFile = state?.sessionFile && existsSync(state.sessionFile) ? state.sessionFile : undefined;
-      if (!sessionFile && isTaskWorktreePath(cwd)) throw new Error('Send a message to save this task before restarting');
-      transition = true;
-      try { await runtimes.assertIdle(worker, { stopHost: true }); await runtimes.remove(worker); }
-      finally { transition = false; }
-      return connect(cwd, sessionFile, false,
-        Boolean(state?.sessionId && preferences.workspaceSessionRedirects?.[state.sessionId]), surface, task ? state?.sessionId : undefined, project ?? null);
+        validate();
+        transition = true;
+        let project: string | undefined;
+        let savedFile: string | undefined;
+        try {
+          if (task && target.sessionId) await verifyTaskSession(target.sessionId, cwd, true);
+          if (approval) {
+            await workspaceDirectory(cwd);
+            await runtimes.assertConfirmedRestartIdle(approval, wasRemote);
+          } else await runtimes.assertIdle(worker, { stopHost: true, previewRemotePause: wasRemote,
+            verifyState: wasRemote || worker.status === 'connected', stateTimeout: 5000 });
+          validate(false, true);
+          if (approval || wasRemote) runtimes.assertUpdateRestorable(worker);
+          if (wasRemote) {
+            const handoff = remote.pauseForMaintenance(worker);
+            let restored = false, remoteRestored = false;
+            try {
+              await handoff.ready;
+              const validatePaused = () => { validate(true, true); runtimes.assertUpdateRestorable(worker); };
+              validatePaused();
+              await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
+                ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+              }, { manualRestart: { approval, validate: validatePaused } });
+              restored = true;
+            } finally {
+              remoteRestored = await handoff.finish(restored || runtimes.isUpdateTargetCurrent(target) ? worker : undefined);
+            }
+            return { ...await snapshot(worker), ...(remoteRestored ? {} : { restartRemoteNotRestored: true }) };
+          }
+          savedFile = sessionFile && existsSync(sessionFile) ? sessionFile : undefined;
+          if (!savedFile && (approval || task)) throw new Error('capability:runtime-history-unavailable');
+          project = task ? sessionProject(preferences, target.sessionId, task.project) : workerProject(worker);
+          await runtimes.remove(worker);
+        } finally { transition = false; }
+        const result = await connect(cwd, savedFile, false,
+          Boolean(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId]),
+          surface, task ? target.sessionId : undefined, project ?? null);
+        if (approval && result.state?.sessionId !== target.sessionId) throw new Error('capability:restart-session-unconfirmed');
+        return result;
+      } finally { restartPending = false; }
     }
     case 'moveSessionToProject': {
       if (transition || deletingArchived || sessionNavigation.busy || quitting || quitPending)
@@ -4500,6 +4567,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'pluginRemovalPreflight': return pluginRemovals.preflight(args[0]);
     case 'pluginRemovalOperation': return pluginRemovals.latest(args[0]?.pluginId);
     case 'pluginRemovalApply': return pluginRemovals.apply(args[0]);
+    case 'pluginRemovalWait': return pluginRemovals.waitForRemoval(args[0]);
+    case 'pluginRemovalCancelWait': return pluginRemovals.cancelRemovalWait(args[0]);
     case 'pluginReloadStart': return pluginReloads.start(args[0]);
     case 'pluginReloadPreview': return pluginReloads.preview(args[0]);
     case 'pluginReloadApply': return pluginReloads.apply(args[0]);
@@ -5303,6 +5372,7 @@ else app.whenReady().then(async () => {
       const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
+        'pluginRemovalWait', 'pluginRemovalCancelWait',
         'pluginReloadStart', 'pluginReloadPreview', 'pluginReloadApply', 'pluginReloadState', 'pluginReloadCancel',
         'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
         'pluginChoosePath', 'themeScene', 'themePoster', 'themeImage', 'customBackgroundState', 'customBackgroundImage',

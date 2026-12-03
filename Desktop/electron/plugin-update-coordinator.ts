@@ -4,7 +4,8 @@ import { optionalFile, writePrivateJson } from './plugin-files.mjs';
 import type { PluginUpdateCompatibility, PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateRequest,
   PluginUpdateSession } from '../src/plugin-update';
 import { pluginUpdateSessionReasons } from '../src/plugin-update';
-import { RuntimeIdleError, runtimeUpdateTarget, sameRuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes,
+import { BackgroundCommandsRunningError, BackgroundCommandStateError, RuntimeIdleError,
+  runtimeUpdateTarget, sameRuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes,
   type RuntimeUpdateLease, type RuntimeUpdateTarget } from './session-runtimes';
 import { assertPluginUnused, inspectPluginHolding } from './plugin-ownership';
 import type { CapabilityGuard } from './capability-policy';
@@ -12,9 +13,15 @@ import type { CapabilityGate } from './capability-gate';
 import type { RemoteMaintenanceLease, RemoteManager } from './remote-manager-core';
 
 type Checked = PluginUpdateCompatibility & { stamp: string; identity: string; version: string; scope: 'runtime' | 'theme' };
-type Observation = { sessions: PluginUpdateSession[]; affected: RuntimeUpdateTarget[]; blockers: string[] };
-type ObservationRow = { session?: PluginUpdateSession; target?: RuntimeUpdateTarget; blocker?: string };
-type Preview = { input: PluginUpdateRequest; checked: Checked; observation: Observation; expires: number };
+type Owner = { target: RuntimeUpdateTarget; remote: boolean };
+type Observation = { sessions: PluginUpdateSession[]; affected: RuntimeUpdateTarget[]; owners: Owner[]; blockers: string[] };
+type ObservationRow = { session?: PluginUpdateSession; target?: RuntimeUpdateTarget; owner?: Owner; blocker?: string };
+type Preview<Request> = { input: Request; checked: Checked; observation: Observation; expires: number };
+type Waiting<Request> = { preview: Preview<Request>; operation: PluginUpdateOperation; expires: number };
+const waitMs = 30 * 60_000;
+const idleBlockers = new Set(['session-busy', 'background-commands-running']);
+const waitingBlockers = new Set([...idleBlockers, 'runtime-changed', 'runtime-plugin-starting']);
+const retryBeforeRelease = new Set(['capability:busy', 'capability:session-busy', 'capability:background-commands-running', 'capability:scheduled-work']);
 const copy = <T>(value: T): T => structuredClone(value);
 const failure = (error: unknown) => /capability:[a-z-]+/u.exec(String(error))?.[0] ?? 'capability:operation-failed';
 const text = (value: unknown, max: number) => typeof value === 'string' && value.length > 0
@@ -46,9 +53,12 @@ const recordValid = (value: any): value is PluginUpdateOperation => {
 };
 
 export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpdateRequest> {
-  private previews = new Map<string, Omit<Preview, 'input'> & { input: Request }>();
+  private previews = new Map<string, Preview<Request>>();
   private operation?: PluginUpdateOperation;
   private running = false;
+  private waiting?: Waiting<Request>;
+  private waitingResult?: PluginUpdateOperation;
+  private checkingWait = false;
   constructor(private options: {
     root: string; pool: SessionRuntimes; gate: CapabilityGate;
     check(input: Request): Promise<Checked>;
@@ -63,21 +73,30 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     releaseSupported?: boolean;
     recordName?: 'update-operation.json' | 'removal-operation.json';
     mutationFailureUncertain?: boolean;
+    now?: () => number;
   }) {}
+  private now() { return this.options.now?.() ?? Date.now(); }
+  private get releaseSupported() { return this.options.releaseSupported ?? process.platform === 'win32'; }
+  private canWait(checked: Checked, observation: Observation) {
+    return this.options.recordName === 'removal-operation.json' && checked.status === 'compatible'
+      && observation.blockers.length > 0 && observation.blockers.every(code => idleBlockers.has(code))
+      && (this.releaseSupported || !observation.owners.length);
+  }
   private async observe(id: string, scope: Checked['scope']): Promise<Observation> {
-    if (scope === 'theme') return { sessions: [], affected: [], blockers: [] };
+    if (scope === 'theme') return { sessions: [], affected: [], owners: [], blockers: [] };
     const { pool } = this.options;
-    const releaseSupported = this.options.releaseSupported ?? process.platform === 'win32';
     const targets = [...pool.workers.values()].map(runtimeUpdateTarget);
     const draining = pool.hasUnreleasedTransports;
     const rows = await Promise.all(targets.map(async (target): Promise<ObservationRow> => {
       const { worker, sessionId } = target;
       const holding = await inspectPluginHolding(pool, target, id);
       const affected = holding === 'held' || holding === 'cleanup-unconfirmed';
+      const owner = affected ? { target, remote: worker.remoteAttached === true } : undefined;
       const name = displayText(String(worker.state?.sessionName || basename(worker.cwd) || sessionId || worker.id), 120);
       const row = { runtimeId: worker.id, sessionId, name: name || (sessionId || worker.id).slice(0, 120) };
       const issue = (status: PluginUpdateSession['status'], reason: PluginUpdateSession['reason'], blocker: string) =>
-        ({ session: { ...row, status, reason }, blocker });
+        ({ session: { ...row, status, reason, ...(owner?.remote && idleBlockers.has(blocker)
+          && this.options.recordName === 'removal-operation.json' ? { remotePause: true as const } : {}) }, owner, blocker });
       if (holding === 'unknown') return issue('unknown', 'ownership-unknown', 'runtime-ownership-unknown');
       if (holding === 'starting') return issue('unknown', 'plugin-starting', 'runtime-plugin-starting');
       if (this.options.external(worker)) return issue('busy', 'external', 'runtime-protected');
@@ -89,11 +108,15 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       try { await pool.assertIdle(worker, { stopHost: affected, allowRemote: !affected, previewRemotePause: remotePause,
         resources: true, verifyState: true }); }
       catch (error) {
-        return pool.isUpdateTargetCurrent(target) && worker.status === 'connected' && error instanceof RuntimeIdleError
-          ? busy() : issue('unknown', 'runtime-state-unknown', 'runtime-state-unknown');
+        if (pool.isUpdateTargetCurrent(target) && worker.status === 'connected') {
+          if (error instanceof BackgroundCommandsRunningError)
+            return issue('busy', 'background-commands-running', 'background-commands-running');
+          if (error instanceof RuntimeIdleError && !(error instanceof BackgroundCommandStateError)) return busy();
+        }
+        return issue('unknown', 'runtime-state-unknown', 'runtime-state-unknown');
       }
       if (!affected) return {};
-      if (!releaseSupported)
+      if (!this.releaseSupported)
         return issue('unknown', holding === 'cleanup-unconfirmed' ? 'cleanup-unconfirmed' : 'release-unsupported', 'release-unsupported');
       try { pool.assertUpdateRestorable(worker); }
       catch { return issue('unknown', 'history-unavailable', 'runtime-history-unavailable'); }
@@ -104,14 +127,15 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       const session: PluginUpdateSession = { ...row, status: 'idle',
         ...(remotePause ? { remotePause: true as const } : {}),
         ...(holding === 'cleanup-unconfirmed' ? { reason: 'cleanup-unconfirmed' } : {}) };
-      return { session, target };
+      return { session, target, owner };
     }));
     const sessions = rows.flatMap(row => row.session ? [row.session] : []);
     const affected = rows.flatMap(row => row.target ? [row.target] : []);
+    const owners = rows.flatMap(row => row.owner ? [row.owner] : []);
     const blockers = rows.flatMap(row => row.blocker ? [row.blocker] : []);
     if (draining || pool.hasUnreleasedTransports) blockers.push('runtime-cleanup-unconfirmed');
     if (targets.length !== pool.workers.size || targets.some(target => !pool.isUpdateTargetCurrent(target))) blockers.push('runtime-changed');
-    return { sessions, affected, blockers: [...new Set(blockers)] };
+    return { sessions, affected, owners, blockers: [...new Set(blockers)] };
   }
   async preflight(input: Request): Promise<PluginUpdatePreflight> {
     this.options.assertAvailable();
@@ -119,12 +143,95 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     const checked = await this.options.check(input);
     const observation = await this.observe(input.id, checked.scope);
     const token = randomUUID();
-    for (const [key, value] of this.previews) if (value.expires < Date.now()) this.previews.delete(key);
+    for (const [key, value] of this.previews) if (value.expires < this.now()) this.previews.delete(key);
     if (this.previews.size >= 32) this.previews.delete(this.previews.keys().next().value!);
-    this.previews.set(token, { input: { ...input }, checked, observation, expires: Date.now() + 120000 });
+    this.previews.set(token, { input: { ...input }, checked, observation, expires: this.now() + 120000 });
     return { token, pluginId: input.id, version: checked.version, status: checked.status, changes: checked.changes,
       readiness: checked.status !== 'compatible' || observation.blockers.length ? 'blocked'
-        : observation.affected.length ? 'needs-release' : 'ready', sessions: observation.sessions, blockers: observation.blockers };
+        : observation.affected.length ? 'needs-release' : 'ready', sessions: observation.sessions, blockers: observation.blockers,
+      ...(this.canWait(checked, observation) ? { canWaitForIdle: true } : {}) };
+  }
+  private waitToken(input: { token: string }) {
+    if (!input || Object.keys(input).some(key => key !== 'token') || !text(input.token, 128))
+      throw new Error('capability:invalid-input');
+    return input.token;
+  }
+  private acceptedWait(token: string) {
+    return this.waiting?.operation.id === token ? copy(this.waiting.operation) : undefined;
+  }
+  async waitForRemoval(input: { token: string }): Promise<PluginUpdateOperation> {
+    const token = this.waitToken(input);
+    const existing = this.acceptedWait(token);
+    if (existing) return existing;
+    this.options.assertAvailable();
+    if (this.waiting) throw new Error('capability:removal-already-waiting');
+    if (this.running || this.options.gate.active) throw new Error('capability:busy');
+    const preview = this.previews.get(token);
+    if (!preview || preview.expires < this.now()) throw new Error('capability:stale');
+    if (!this.canWait(preview.checked, preview.observation)) throw new Error('capability:operation-denied');
+    const previous = await this.latest(preview.input.id);
+    if (previous?.installation === 'unknown') throw new Error('capability:removal-review-required');
+    const concurrent = this.acceptedWait(token);
+    if (concurrent) return concurrent;
+    this.options.assertAvailable();
+    if (this.waiting) throw new Error('capability:removal-already-waiting');
+    if (this.running || this.options.gate.active) throw new Error('capability:busy');
+    if (this.previews.get(token) !== preview || preview.expires < this.now()) throw new Error('capability:stale');
+    this.previews.delete(token);
+    this.waiting = { preview, expires: this.now() + waitMs, operation: {
+      id: token, pluginId: preview.input.id, version: preview.checked.version, phase: 'waiting',
+      installation: 'unchanged', sessions: preview.observation.sessions.map(item => ({ ...item, restoration: 'pending' })), warnings: [],
+    } };
+    return copy(this.waiting.operation);
+  }
+  private finishWaiting(waiting: Waiting<Request>, error?: string): PluginUpdateOperation {
+    this.waiting = undefined;
+    return this.waitingResult = { ...waiting.operation, phase: error ? 'attention' : 'cancelled', error,
+      sessions: waiting.operation.sessions.map(item => ({ ...item, restoration: 'untouched' })) };
+  }
+  cancelRemovalWait(input: { token: string }): PluginUpdateOperation {
+    const token = this.waitToken(input);
+    if (this.waiting?.operation.id !== token) throw new Error('capability:removal-no-longer-waiting');
+    return copy(this.finishWaiting(this.waiting));
+  }
+  async tickRemovalWait(): Promise<boolean> {
+    const waiting = this.waiting;
+    if (!waiting || this.checkingWait) return false;
+    if (waiting.expires <= this.now()) { this.finishWaiting(waiting, 'capability:removal-wait-expired'); return false; }
+    if (this.running || this.options.gate.active) return false;
+    this.checkingWait = true;
+    const { preview } = waiting;
+    try {
+      this.options.assertAvailable();
+      const observation = await this.observe(preview.input.id, preview.checked.scope);
+      if (this.waiting !== waiting) return false;
+      if (observation.blockers.includes('runtime-changed')) return false;
+      const newOwner = observation.owners.some(owner => !preview.observation.owners.some(approved =>
+        sameRuntimeUpdateTarget(approved.target, owner.target) && approved.remote === owner.remote));
+      if (newOwner) { this.finishWaiting(waiting, 'capability:runtime-changed'); return false; }
+      waiting.operation.sessions = observation.sessions.map(item => ({ ...item, restoration: 'pending' }));
+      if (observation.blockers.length) {
+        const blocker = observation.blockers.find(code => !waitingBlockers.has(code));
+        if (blocker) this.finishWaiting(waiting, `capability:${blocker}`);
+        return false;
+      }
+      const checked = await this.options.check(preview.input);
+      if (this.waiting !== waiting) return false;
+      if (checked.status !== 'compatible' || checked.identity !== preview.checked.identity
+        || checked.stamp !== preview.checked.stamp || checked.scope !== preview.checked.scope
+        || checked.version !== preview.checked.version) {
+        this.finishWaiting(waiting, 'capability:stale'); return false;
+      }
+      if (waiting.expires <= this.now()) { this.finishWaiting(waiting, 'capability:removal-wait-expired'); return false; }
+      this.options.assertAvailable();
+      if (this.options.gate.active) return false;
+      this.waiting = undefined;
+      await this.execute({ token: waiting.operation.id, release: true }, { ...preview, observation }, waiting);
+      return true;
+    } catch (error) {
+      if (this.waiting === waiting && !retryBeforeRelease.has(failure(error))) this.finishWaiting(waiting, failure(error));
+      return false;
+    } finally { this.checkingWait = false; }
   }
   private async persist() {
     await writePrivateJson(this.options.root, this.options.recordName ?? 'update-operation.json', { version: 1, operation: this.operation });
@@ -140,6 +247,10 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
   }
   async latest(pluginId: string): Promise<PluginUpdateOperation | null> {
     if (typeof pluginId !== 'string' || pluginId.length > 128) throw new Error('capability:invalid-input');
+    const waiting = () => this.waiting?.operation.pluginId === pluginId ? this.waiting.operation
+      : this.waitingResult?.pluginId === pluginId ? this.waitingResult : undefined;
+    const pending = waiting();
+    if (pending) return copy(pending);
     if (!this.operation) {
       const bytes = await optionalFile(this.options.root, `desktop-plugins/${this.options.recordName ?? 'update-operation.json'}`, 65536);
       if (!this.operation && bytes) {
@@ -158,20 +269,27 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
             ? 'capability:removal-operation-interrupted' : 'capability:update-operation-interrupted' };
       }
     }
-    return this.operation?.pluginId === pluginId ? copy(this.operation) : null;
+    const current = waiting() ?? (this.operation?.pluginId === pluginId ? this.operation : undefined);
+    return current ? copy(current) : null;
   }
   async apply(input: { token: string; release: boolean }): Promise<PluginUpdateOperation> {
     if (!input || Object.keys(input).some(key => !['token', 'release'].includes(key)) || typeof input.token !== 'string'
       || typeof input.release !== 'boolean') throw new Error('capability:invalid-input');
+    if (this.waiting) throw new Error('capability:removal-already-waiting');
     if (this.running) throw new Error('capability:busy');
     const preview = this.previews.get(input.token);
     this.previews.delete(input.token);
-    if (!preview || preview.expires < Date.now()) throw new Error('capability:stale');
+    if (!preview || preview.expires < this.now()) throw new Error('capability:stale');
     if (preview.checked.status !== 'compatible' || preview.observation.blockers.length
       || preview.observation.affected.length && !input.release) throw new Error('capability:operation-denied');
+    return this.execute(input, preview);
+  }
+  private async execute(input: { token: string; release: boolean }, preview: Preview<Request>, waiting?: Waiting<Request>) {
     this.running = true;
+    if (this.waitingResult?.pluginId === preview.input.id) this.waitingResult = undefined;
     const leases: RuntimeUpdateLease[] = [];
     const remoteLeases = new Map<string, { target: RuntimeUpdateTarget; lease: RemoteMaintenanceLease }>();
+    let releaseStarted = false;
     this.operation = { id: input.token, pluginId: preview.input.id, version: preview.checked.version,
       phase: 'releasing', installation: 'unchanged', sessions: preview.observation.sessions.map(session =>
         ({ ...session, restoration: 'pending' })), warnings: [] };
@@ -216,6 +334,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
                 const item = this.operation!.sessions.find(row => row.runtimeId === target.worker.id)!;
                 if (Boolean(target.worker.remoteAttached) !== Boolean(item.remotePause))
                   throw new Error('capability:runtime-changed');
+                releaseStarted = true;
                 if (item.remotePause) {
                   const lease = this.options.remote!.pauseForMaintenance(target.worker);
                   remoteLeases.set(target.worker.id, { target, lease });
@@ -283,6 +402,9 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       }
       this.operation.phase = this.operation.error || this.operation.sessions.some(item => item.restoration !== 'restored' || item.remote === 'not-restored')
         ? 'attention' : 'done';
+      // Consent can keep waiting after a race only if no runtime or package was touched.
+      if (waiting && !releaseStarted && this.operation.installation === 'unchanged'
+        && this.operation.error && retryBeforeRelease.has(this.operation.error)) this.waiting = waiting;
       await this.persistProgress();
       this.running = false;
     }

@@ -2234,10 +2234,11 @@ function App() {
     closeMcpEdit(); setSettings(await bridge!.settings()); setCapabilityRevision(value => value + 1);
   });
   const restartCapabilitySession = async () => {
-    const next = await bridge!.restart();
+    const next = await bridge!.restart(viewId.current);
+    if (!next || !installSnapshot(next)) return false;
     setSelectedSubagent(null); setSelectedBackgroundLane(undefined); setSelectedBackgroundAgent(undefined);
     setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent');
-    installSnapshot(next);
+    return true;
   };
   const archived = new Set(data.preferences.archivedSessionIds ?? []);
   const archivedSessions = data.sessions.filter(session => archived.has(session.id));
@@ -2444,12 +2445,18 @@ function App() {
       { label: t('终端', 'Terminal'), shortcut: keyLabel('terminal'), action: toggleTerminal },
       { label: t('会话统计', 'Session statistics'), disabled: !data.runtimeId || Boolean(navigationTarget), action: () => void run(async () => setDetails(JSON.stringify(await bridge!.command('get_session_stats', undefined, viewId.current), null, 2))) },
       { label: t('重启运行时', 'Restart runtime'), disabled: !data.runtimeId || busy || loading || Boolean(navigationTarget),
-        action: () => void applySnapshot(async () => {
-          try { return await bridge!.restart(); } catch (error) {
-            if (/capability:(?:runtime-history-unavailable|remote-maintenance-unavailable)\b/u.test(String(error)))
+        action: () => void run(async () => {
+          if (switching.current) return;
+          switching.current = true; setLoading(true);
+          try {
+            if (!await restartCapabilitySession()) return;
+            setFulltextOpen(false); setSearchLocation(undefined);
+          } catch (error) {
+            if (/capability:[a-z-]+/u.test(String(error)))
               throw new Error(capabilityErrorText(error, data.preferences.language === 'zh'));
             throw error;
-          }
+          } finally { switching.current = false; setLoading(false); }
+          void refresh().catch(() => {});
         }) },
     ] },
     { id: 'help', label: t('帮助', 'Help'), items: [
@@ -2796,10 +2803,7 @@ function App() {
             });
           });
         }}
-        onRestart={async () => {
-          const next = await bridge.restart();
-          setSelectedSubagent(null); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); installSnapshot(next);
-        }}/>
+        onRestart={restartCapabilitySession}/>
     </main>}
     {bridge && pluginEntries.filter(entry => entry.desktop.surface === 'main-view' && desktopVisited.has(entry.id)).map(entry =>
       <main key={`${entry.id}:${entry.plugin.package!.ref}`} hidden={!pluginsOpen || desktopMainId !== entry.id}
@@ -3283,10 +3287,7 @@ function App() {
             onMcpChanged={async () => { setSettings(await bridge!.settings()); setCapabilityRevision(value => value + 1); }}
             onManageMcp={() => { setCapabilityTarget(undefined); setTab('mcp'); void openSettings(); }}
             onManageSkills={() => { selectSettingsTab('skills'); void openSettings(); }}
-            onRestart={async () => {
-              const next = await bridge!.restart();
-              setSelectedSubagent(null); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); installSnapshot(next);
-            }}
+            onRestart={restartCapabilitySession}
             language={data.preferences.language} onOpenChanges={openRepositoryChanges}/>
         </aside>
       </div>}

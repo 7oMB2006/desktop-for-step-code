@@ -58,7 +58,8 @@ import './auto-resume-message.css';
 import { incompleteResponse } from './incomplete-response';
 import { plainMarkdownParagraph, type PreparedMarkdown } from './markdown-parser';
 import { ConversationDisclosureFallback, useConversationDisclosure, type ConversationDisclosureState } from './ConversationDisclosureState';
-import { attachmentPresentation } from './attachment-references';
+import { attachmentPresentation, pastedTextReferenceId } from './attachment-references';
+import { PastedTextAttachment } from './PastedTextAttachment';
 import { ConversationDiagramQuote, ConversationImageScope, ConversationMarkdownImage, MermaidBlock, PreviewImage, type OpenConversationImage } from './ConversationMedia';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
 import { mermaidFence } from './conversation-media';
@@ -92,7 +93,8 @@ type Props = {
   readingAnchor?: ReadingPosition['anchor'];
   startAt?: 'start' | 'end';
 };
-type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'onProcessCollapse' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'> & { disclosureReset?: string };
+type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutChange' | 'onProcessCollapse' | 'awaitingToolCalls' | 'interfaceSettings' | 'searchTarget'>
+  & { disclosureReset?: string; pastedTextSessionId?: string };
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
 const MarkdownPreparation = createContext<PreparedMarkdown | undefined>(undefined);
@@ -264,9 +266,14 @@ function UserText({ text, ...props }: { text: string } & BodyProps) {
   return <>
     {attachments.draft && <UserProse text={attachments.draft} {...props}/>}
     <div className="sent-attachments" aria-label={props.language === 'zh' ? '附件' : 'Attachments'}>
-      {attachments.files.map((file, index) => <span className="sent-attachment" key={index} data-tooltip={file.path} tabIndex={0}>
-        <FileText size={14} aria-hidden="true"/><span>{file.name}</span>
-      </span>)}
+      {attachments.files.map((file, index) => {
+        const id = pastedTextReferenceId(file.path);
+        return id ? <PastedTextAttachment key={index} id={id} language={props.language}
+          owner={props.pastedTextSessionId ? { sessionId: props.pastedTextSessionId } : undefined}/>
+          : <span className="sent-attachment" key={index} data-tooltip={file.path} tabIndex={0}>
+            <FileText size={14} aria-hidden="true"/><span>{file.name}</span>
+          </span>;
+      })}
     </div>
   </>;
 }
@@ -809,7 +816,7 @@ export function ConversationMessages(props: Props) {
     onOpenWorkflow: (id: string) => handlers.current.onOpenWorkflow?.(id),
     onQuoteDiagram: (anchor: HTMLElement) => handlers.current.onQuoteDiagram?.(anchor),
   }), []);
-  const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError,
+  const body: BodyProps = { language: props.language, openImage: props.openImage, onError: props.onError, pastedTextSessionId: mediaSessionId,
     onLayoutChange: props.onLayoutChange, onProcessCollapse: props.onProcessCollapse, interfaceSettings, disclosureReset,
     awaitingToolCalls: props.awaitingToolCalls?.length ? props.awaitingToolCalls : undefined };
   const latestUser = useMemo(() => [...props.messages].reverse().find(isUserMessage), [props.messages]);

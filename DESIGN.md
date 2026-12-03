@@ -1027,6 +1027,17 @@ Steering immediately moves the selected draft out of the queue chip into a right
 
 The composer accepts file selection, pasted images and file drops. Dropping files over the active conversation transcript highlights the composer as the destination and adds them to the current draft without sending. PNG/JPEG/WebP images are inline model inputs; other regular files are explicit local path references for runtime tools, not natively parsed document inputs. The ten attachment slots are shared by images and files. Limits are 10 MiB per image, 20 MiB for all images in a message, and 50 MiB per other file. File paths remain behind opaque IDs in the main process.
 
+If a plain-text paste would exceed the prompt limit after replacing the
+selection and serializing existing quotes, stage just that paste as a UTF-8
+text attachment (up to 1 MiB). Do not insert it into the editor, replace the
+selection or send automatically. Reuse the existing attachment strip, remove
+action and read-only File Preview, including Copy. The file stays with the
+original composer across navigation. While saving, prevent that composer from
+sending or steering; Stop remains independent. On failure retain the original
+in the current window for explicit copy (or save for larger text), retry or discard. Do not substitute
+partial content or expand runtime file permissions. Existing draft lifetime
+rules still apply; a delivered attachment remains available from history.
+
 The `desktop_session_attachments` tool lets the main Agent list or export user images from its own conversation's saved active branch, including inputs before compaction. Export defaults to the latest image-bearing user message; explicit selection uses a stable message ID and optional one-based image index. It preserves the received bytes and order and returns only temporary paths and metadata. Hidden inputs, assistant images, tool screenshots, and other branches or conversations are excluded. A bounded Desktop-owned cache reuses paths for repeated exports and clears the files on worker disconnect or app quit. Normal file tool and output permissions still apply.
 
 Composer thumbnails and transcript images share an anchored image preview: cubic expansion from the thumbnail and return on close, drag panning, cursor-centered wheel zoom with or without Ctrl or Command, keyboard focus return and reduced-motion support. Wheel zoom is limited to the preview image area. Obvious preview controls and hover-only removal buttons have no tooltip. Image context menus follow the client language: Copy/Save As in the preview and composer; Add to chat/Copy image/Open in Explorer/Download a copy in the transcript. Explorer uses a reusable desktop-owned image cache under userData `cache/image-previews/`, with one replaceable file per image format, separate from configuration and runtime data. The cache is rebuildable, not a permanent image archive; explicit save actions use a native save dialog.

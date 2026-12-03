@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { imageBatchTooLarge, MAX_ATTACHMENTS } from '../src/attachment-limits';
 import { fencedSelection, MAX_ANNOTATION_LENGTH, MAX_PROMPT_LENGTH, MAX_QUOTES, MAX_QUOTE_LENGTH, restoreQuotes } from '../src/chat-quotes';
 import { isMermaidFailure, parseMermaidSyntaxDetail } from '../src/mermaid-diagnostics';
+import type { ComposerFileAttachment } from '../src/contracts';
 import { composerKey, emptyComposer, type ComposerOwner, type ComposerReceipt, type ComposerSnapshot, type ComposerUpdate, type ComposerValue, type ComposerWrite } from '../src/window-conversation';
 
 export function parseComposerOwner(value: unknown): ComposerOwner {
@@ -49,9 +50,11 @@ function parseValue(input: ComposerValue): ComposerValue {
       throw new Error('Invalid composer attachment');
     if (attachment.kind === 'file') {
       if (typeof attachment.id !== 'string' || attachment.id.length > 100
-        || !Number.isSafeInteger(attachment.size) || attachment.size < 0)
+        || !Number.isSafeInteger(attachment.size) || attachment.size < 0
+        || attachment.source !== undefined && attachment.source !== 'paste')
         throw new Error('Invalid composer file');
-      return { kind: 'file' as const, id: attachment.id, name: attachment.name, size: attachment.size };
+      return { kind: 'file' as const, id: attachment.id, name: attachment.name, size: attachment.size,
+        ...(attachment.source === 'paste' ? { source: attachment.source } : {}) };
     }
     if (attachment.kind !== 'image' || attachment.content?.type !== 'image'
       || !['image/png', 'image/jpeg', 'image/webp'].includes(attachment.content.mimeType ?? '')
@@ -71,7 +74,8 @@ export class ComposerStore {
   private records = new Map<string, ComposerSnapshot>();
   private aliases = new Map<string, ComposerOwner>();
   private receipts = new Map<string, { owner: ComposerOwner; value: ComposerValue; issuer?: number; submitting?: boolean }>();
-  constructor(private publish: (value: ComposerUpdate) => void) {}
+  constructor(private publish: (value: ComposerUpdate) => void,
+    private acceptsPaste: (owner: ComposerOwner, attachment: ComposerFileAttachment) => boolean = () => false) {}
   owner(input: ComposerOwner): ComposerOwner {
     const owner = parseComposerOwner(input);
     return this.aliases.get(composerKey(owner)) ?? owner;
@@ -90,6 +94,16 @@ export class ComposerStore {
     const value = this.records.get(composerKey(this.owner(input)))?.value;
     return Boolean(value && (value.text || value.quotes.length || value.attachments.length));
   }
+  hasPastedText(owner: ComposerOwner, id: string) {
+    const key = composerKey(this.owner(owner));
+    return containsPaste(this.records.get(key)?.value, id) || [...this.receipts.values()].some(receipt =>
+      composerKey(this.owner(receipt.owner)) === key && containsPaste(receipt.value, id));
+  }
+  submittingPastedText(token: string, owner: ComposerOwner, id: string) {
+    const receipt = this.receipts.get(token);
+    return Boolean(receipt?.submitting && composerKey(this.owner(receipt.owner)) === composerKey(this.owner(owner))
+      && containsPaste(receipt.value, id));
+  }
   private commit(owner: ComposerOwner, value: ComposerValue, patch?: Partial<ComposerValue>) {
     const previous = this.current(owner);
     const record = { owner: previous.owner, revision: previous.revision + 1, value };
@@ -105,6 +119,8 @@ export class ComposerStore {
       || Object.keys(input.value).some(key => !['text', 'quotes', 'attachments'].includes(key)))
       throw new Error('Invalid composer patch');
     const value = parseValue({ ...current.value, ...input.value });
+    if (value.attachments.some(item => item.kind === 'file' && item.source === 'paste' && !this.acceptsPaste(current.owner, item)))
+      throw new Error('Pasted text attachment is unavailable');
     const patch = Object.fromEntries(Object.keys(input.value).map(key => [key, value[key as keyof ComposerValue]]));
     const size = (value: ComposerValue) => value.text.length * 2 + JSON.stringify(value.quotes).length * 2
       + value.attachments.reduce((sum, item) => sum + (item.kind === 'image' ? item.content.data!.length * 2 : 512) + item.name.length * 2, 1024);
@@ -175,4 +191,8 @@ export class ComposerStore {
     this.records.set(composerKey(owner), record);
     this.publish(structuredClone(record));
   }
+}
+
+function containsPaste(value: ComposerValue | undefined, id: string) {
+  return Boolean(value?.attachments.some(item => item.kind === 'file' && item.source === 'paste' && item.id === id));
 }

@@ -4,7 +4,7 @@ import type { SkillMigrationBridge } from './skill-migration';
 import type { BtwBridge } from './btw';
 import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
-import type { WindowConversationBridge, WindowPresentation } from './window-conversation';
+import type { ComposerOwner, WindowConversationBridge, WindowPresentation } from './window-conversation';
 import type { RemoteBridge } from './remote';
 import type { ExternalConnectorBridge } from './external-connectors';
 import type { SpeechBridge } from './speech';
@@ -50,7 +50,9 @@ export interface NotificationPreferences { approvalNotifications: boolean; compl
 export interface Preferences extends Partial<NotificationPreferences> {}
 export interface Preferences { sessionLabels?: import('./session-labels').SessionLabelState }
 export interface Content { type: string; text?: string; thinking?: string; id?: string; name?: string; arguments?: unknown; data?: string; mimeType?: string }
-export type ComposerAttachment = { kind: 'image'; name: string; content: Content } | { kind: 'file'; id: string; name: string; size: number };
+export type ComposerFileAttachment = { kind: 'file'; id: string; name: string; size: number; source?: 'paste' };
+export type PastedTextAttachment = ComposerFileAttachment & { source: 'paste' };
+export type ComposerAttachment = { kind: 'image'; name: string; content: Content } | ComposerFileAttachment;
 export interface PendingMessage { id: string; message: string; attachmentCount: number; version: number; sending?: boolean; steered?: boolean }
 export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number; totalTokens?: number; cost?: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } }
 export interface SessionStats { toolCalls: number; assistantMessages: number; userMessages?: number; toolResults?: number; totalMessages?: number; cost?: number; tokens: Usage & { total: number }; contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null } }
@@ -328,6 +330,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   chooseAttachments(): Promise<ComposerAttachment[]>;
   importFile(file: File): Promise<ComposerAttachment>;
   importClipboardImage(data: string, mimeType: string, name: string): Promise<ComposerAttachment>;
+  importPastedText(owner: ComposerOwner, text: string): Promise<PastedTextAttachment>;
+  discardPastedText(owner: ComposerOwner, id: string): Promise<boolean>;
   imageAction(action: 'copy' | 'save' | 'reveal', src: string, name: string): Promise<boolean>;
   saveDiagramSvg(svg: string): Promise<boolean>;
   copyText(text: string): Promise<void>;
@@ -366,10 +370,10 @@ export interface AppUpdateState {
 export interface TurnUndoState { state: 'available' | 'unavailable' | 'conflict' | 'undone' | 'failed'; token?: string }
 export interface LinkPreview { url: string; title?: string; description?: string; icon?: string }
 export interface ArtifactFile { path: string; exists: boolean; canOpen: boolean; size?: number; kind: import('./turn-artifacts').ArtifactKind }
-export type FileTarget = { runtimeId: string; path: string } | { grantId: string };
+export type FileTarget = { runtimeId: string; path: string } | { grantId: string } | { pastedTextId: string; owner: ComposerOwner };
 export interface FileDestination { id: string; label: string; icon?: string }
 export interface FileOpeningOptions { choices: FileDestination[]; selected: string }
-export type FilePreviewContent = { path: string; name: string; size: number } & (
+export type FilePreviewContent = { path: string; name: string; size: number; pastedText?: true } & (
   { mode: 'markdown' | 'text'; text: string; language?: string }
   | { mode: 'table'; text: string; format: 'CSV' | 'TSV'; language?: never }
   | { mode: 'image'; image: string; format: string; text?: string; language?: string }

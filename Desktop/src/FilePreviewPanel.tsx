@@ -9,6 +9,7 @@ import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { FilePreviewTable } from './FilePreviewTable';
 import type { FilePreviewData } from './contracts';
+import { pastedTextName } from './PastedTextAttachment';
 import './file-preview-panel.css';
 
 const FilePreviewPdf = lazy(() => import('./FilePreviewPdf'));
@@ -35,7 +36,7 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
   }, [open, present]);
   const showSource = file?.mode === 'text' || (source && file?.text !== undefined);
   const sourceText = file?.text;
-  const sourceLanguage = file?.language;
+  const sourceLanguage = file?.pastedText ? undefined : file?.language;
   const highlighted = useMemo(() => showSource && sourceText !== undefined && sourceLanguage && hljs.getLanguage(sourceLanguage)
     ? hljs.highlight(sourceText, { language: sourceLanguage }).value : undefined, [showSource, sourceText, sourceLanguage]);
   const lineCount = useMemo(() => sourceText?.split('\n').length, [sourceText]);
@@ -51,7 +52,7 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
     if (value !== 'fullscreen') onWidthChange(value);
     if ((value === 'fullscreen') !== expanded) onToggleExpanded();
   };
-  const refresh = file && <button className="icon-button" {...label('刷新文件', 'Refresh file')} disabled={busy}
+  const refresh = file && !file.pastedText && <button className="icon-button" {...label('刷新文件', 'Refresh file')} disabled={busy}
     onClick={() => void run(() => openFile({ grantId: file.id }, 'preview', false))}><RefreshCw size={15}/></button>;
   const ModeIcon = file?.mode === 'image' ? ImageIcon : file?.mode === 'table' ? Table2 : FileText;
   return <div className={`file-preview-track${open ? ' is-open' : ''}${!open && present ? ' is-closing' : ''}${width === 'wide' ? ' is-wide' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}`}>
@@ -64,8 +65,9 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
         <button className="icon-button" {...label('关闭文件预览', 'Close file preview')} onClick={onClose}><X size={16}/></button>
       </header>
       {file ? <>
-        <div className="file-preview-identity"><ModeIcon size={17}/><div><strong title={file.name}>{file.name}</strong><span title={file.path}>{file.path}</span></div>
-          <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/></div>
+        <div className="file-preview-identity"><ModeIcon size={17}/><div><strong title={file.pastedText ? undefined : file.name}>
+          {file.pastedText ? pastedTextName(language) : file.name}</strong>{!file.pastedText && <span title={file.path}>{file.path}</span>}</div>
+          {!file.pastedText && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}</div>
         {file.mode === 'pdf' ? (present && !replaced && <Suspense fallback={<div className="file-preview-document-state" role="status">{t('正在读取 PDF…', 'Loading PDF\u2026')}</div>}>
           <FilePreviewPdf key={file.id} bytes={file.bytes} language={language} refresh={refresh}/>
         </Suspense>) : <>

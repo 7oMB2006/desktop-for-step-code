@@ -37,7 +37,7 @@ export const themePreviewFile: FilePreviewData = {
 export function openThemePreviewFile(target?: FileTarget, destination?: string): FileOpenResult {
   if (destination && destination !== 'preview') throw new Error('离线样例只支持内置预览');
   if (target && ('grantId' in target ? target.grantId !== themePreviewFile.id
-    : !['stellar-notes.md', themePreviewFile.path].includes(target.path))) {
+    : !('path' in target) || !['stellar-notes.md', themePreviewFile.path].includes(target.path))) {
     throw new Error('此文件不在离线样例中');
   }
   return { destination: 'preview', file: { ...themePreviewFile } };

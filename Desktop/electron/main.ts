@@ -31,6 +31,7 @@ import { reserveReview, reviewPayload } from './completion-review';
 import { isChildSession } from './session-visibility';
 import { SessionNavigation } from './session-navigation';
 import { ComposerStore, parseComposerOwner } from './composer-store';
+import { PastedTextAttachments } from './pasted-text-attachments';
 import { MiniChatWindow } from './mini-chat-window';
 import { PluginWindows } from './plugin-windows';
 import { PluginConnections } from './plugin-connection';
@@ -161,7 +162,10 @@ import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile }
 import { changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
-import { imageBatchTooLarge } from '../src/attachment-limits';
+import { imageBatchTooLarge, MAX_CLIPBOARD_TEXT_LENGTH } from '../src/attachment-limits';
+import { attachmentPresentation } from '../src/attachment-references';
+import { isUserMessage } from '../src/user-message';
+import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
 app.setName('Desktop for Step Code');
@@ -703,7 +707,9 @@ const emit = (event: unknown) => {
   if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', event);
   pluginWindows?.broadcast(event as { type: string; [key: string]: unknown });
 };
-const composers = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }));
+const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
+const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
+  (owner, attachment) => pastedText.accepts(owner, attachment));
 const rendererGenerations = new Map<number, number>();
 const historyReaders = new SessionHistoryReaders(historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot));
 const historyReadingOwners = new Map<string, { serial: number; revision?: number }>();
@@ -739,7 +745,7 @@ const miniMethods = new Set([
   'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore',
   'beginSession', 'chooseSessionProject', 'createDraftSession', 'sessionStartup', 'navigateSession', 'sessionReading', 'cancelSessionReading', 'renameSession',
   'command', 'projectInstructions', 'branchSession', 'retryMessage', 'preferences',
-  'chooseAttachments', 'importFile', 'importClipboardImage', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
+  'chooseAttachments', 'importFile', 'importClipboardImage', 'importPastedText', 'discardPastedText', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
   'fileOpen', 'fileOpenOptions', 'browserOpenLink', 'artifactFiles', 'conversationImage', 'artifactAction', 'backgroundAgents',
   'updateState', 'summary', 'workflows', 'themeScene', 'themePoster', 'themeImage',
   'customBackgroundState', 'customBackgroundImage',
@@ -2211,6 +2217,22 @@ async function sessionReading(id: string, owner: string, revision?: number): Pro
   try { assertReadingBudget(result); return result; }
   catch (error) { return { sessionId: id, unavailable: (error as { reason: 'response-limit' | 'node-limit' }).reason }; }
 }
+async function pastedTextInHistory(sessionId: string, path: string, windowOwner: string) {
+  // Copies and branches share the durable attachment only if their actual user transcript references it.
+  const reader = `${windowOwner}:pasted-text`, revision = ++historyReadingSerial;
+  try {
+    const reading = await sessionReading(sessionId, reader, revision);
+    return Boolean(reading && !('unavailable' in reading) && reading.messages.some(message =>
+      !message.desktopImported && isUserMessage(message) && visibleInputBlocks(message).some(block =>
+        block.type === 'text' && block.text?.includes('pasted-text.txt')
+        && attachmentPresentation(block.text)?.files.some(file => file.path === path))));
+  } finally {
+    if (historyReadingOwners.get(reader)?.revision === revision) {
+      cancelHistoryReading(reader, revision);
+      historyReaders.forget(reader);
+    }
+  }
+}
 async function navigationSnapshot(worker: SessionRuntime) {
   worker.operations++;
   try { return { worker, value: await snapshot(worker, false, true) }; }
@@ -2560,7 +2582,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'composerRead': return composers.read(requireComposerOwner(args[0]));
     case 'composerWrite': return composers.write({ ...args[0], owner: requireComposerOwner(args[0]?.owner) });
-    case 'composerTake': return composers.take(requireComposerOwner(args[0]), args[1], originWindow().webContents.id);
+    case 'composerTake': {
+      const owner = requireComposerOwner(args[0]);
+      if (pastedText.importing(owner)) throw new Error('Pasted text is still being attached');
+      return composers.take(owner, args[1], originWindow().webContents.id);
+    }
     case 'composerRestore': return composers.restore(args[0]);
     case 'importScan':
     case 'importPreview':
@@ -2723,8 +2749,27 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       browser!.assertContext(args[1]);
       return browser!.open(text(args[0], 4096));
     case 'fileOpen': {
-      const browserContext = browser!.assertContext();
       let target: FileTarget = args[0];
+      if (target && typeof target === 'object' && 'pastedTextId' in target) {
+        if (args[1] !== 'preview' || Object.keys(target).length !== 2)
+          throw new Error('Pasted text only supports the attachment preview');
+        const owner = requireComposerOwner(target.owner);
+        const windowOwner = readingOwner();
+        const assertSelection = () => {
+          const active = readingSelections.get(windowOwner)?.sessionId
+            ?? runtimes.workers.get(selectedRuntime(surface) ?? '')?.state?.sessionId;
+          const draft = selectedDraft(surface);
+          const selected = active ? { sessionId: active } : draft ? { draftId: draft.id } : undefined;
+          if (readingOwner() !== windowOwner || composerKey(selected) !== composerKey(composers.owner(owner)))
+            throw new Error('Open the selected conversation to preview its pasted text');
+        };
+        assertSelection();
+        const file = await pastedText.preview(owner, target.pastedTextId,
+          path => 'sessionId' in owner ? pastedTextInHistory(owner.sessionId, path, windowOwner) : Promise.resolve(false));
+        assertSelection();
+        return { destination: 'preview', file } satisfies FileOpenResult;
+      }
+      const browserContext = browser!.assertContext();
       const fromPicker = target === undefined;
       if (fromPicker) {
         const selected = await dialog.showOpenDialog(window, {
@@ -4139,18 +4184,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             restoreReview = reserveReview(worker, payload);
             if (restoreReview) runtimes.publishLaunch(worker);
           }
-          if (data.files !== undefined) {
-            if (!Array.isArray(data.files) || data.files.length > MAX_ATTACHMENTS || new Set(data.files).size !== data.files.length) throw new Error('Invalid attachments');
-            const paths = await Promise.all(data.files.map(async (id: unknown) => {
-              const path = attachedFiles.get(text(id, 80));
-              if (!path) throw new Error('Attachment has expired; add it again');
-              const info = await stat(path);
-              if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new Error('Attached file is unavailable or too large');
-              return path;
-            }));
-            filePaths = paths;
-            payload.message = fileReferenceMessage(payload.message as string, paths, preferences.language);
-          }
+          if (data.files !== undefined
+            && (!Array.isArray(data.files) || data.files.length > MAX_ATTACHMENTS || new Set(data.files).size !== data.files.length))
+            throw new Error('Invalid attachments');
           if (data.images) {
             if (!Array.isArray(data.images) || data.images.length > MAX_IMAGES || data.images.length + (data.files?.length ?? 0) > MAX_ATTACHMENTS) throw new Error('Too many attachments');
             const images = data.images.map((i: any) => {
@@ -4159,6 +4195,22 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             });
             if (imageBatchTooLarge(images)) throw new Error('Total image size exceeds 20 MiB');
             payload.images = images;
+          }
+          if (data.files !== undefined) {
+            const sessionId = worker.state?.sessionId;
+            const owned = sessionId ? { sessionId } : undefined;
+            filePaths = await Promise.all(data.files.map(async (value: unknown) => {
+              const id = text(value, 80), path = attachedFiles.get(id);
+              if (!path) {
+                if (owned && typeof data.composerReceipt === 'string' && composers.submittingPastedText(data.composerReceipt, owned, id))
+                  return pastedText.publish(owned, id);
+                throw new Error('Attachment has expired; add it again');
+              }
+              const info = await stat(path);
+              if (!info.isFile() || info.size > MAX_FILE_BYTES) throw new Error('Attached file is unavailable or too large');
+              return path;
+            }));
+            payload.message = fileReferenceMessage(payload.message as string, filePaths, preferences.language);
           }
           if (wasStreaming || worker.state?.isCompacting) {
             if (preparedEpoch !== undefined) throw new Error('STARTUP_NOT_READY: submission context changed');
@@ -4862,7 +4914,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return preferences;
     }
     case 'copyText': {
-      await clipboard.writeText(text(args[0], 2000000));
+      await clipboard.writeText(text(args[0], MAX_CLIPBOARD_TEXT_LENGTH));
       return null;
     }
     case 'images': {
@@ -4880,6 +4932,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return importSelectedAttachments(result.filePaths);
     }
     case 'importFile': return importAttachment(text(args[0], 4096));
+    case 'importPastedText': return pastedText.import(requireComposerOwner(args[0]), args[1]);
+    case 'discardPastedText': {
+      const owner = requireComposerOwner(args[0]), id = text(args[1], 80);
+      return pastedText.discard(owner, id, () => composers.hasPastedText(owner, id));
+    }
     case 'importClipboardImage': {
       const data = text(args[0], 14000000);
       if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new Error('Invalid image');
@@ -5090,6 +5147,7 @@ else app.whenReady().then(async () => {
   await firstRun.initialize();
   startupCheckpoint('storage');
   await mkdir(dataRoot, { recursive: true });
+  await pastedText.clearStaging();
   startupCheckpoint('storage');
   await mkdir(join(dataRoot, 'sessions'), { recursive: true });
   startupCheckpoint('capability-recovery');
@@ -5416,7 +5474,12 @@ else app.whenReady().then(async () => {
     }, (error, details) => crashLog.record('capability-operation', error, details));
     if (method === 'command' && args[0] === 'prompt' && args[1]?.composerReceipt !== undefined) {
       const worker = runtimes.workers.get(args[2] ?? selectedRuntime(surface)!);
-      return composers.submit(text(args[1].composerReceipt, 80), worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined, execute);
+      const owner = worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined;
+      const result = await composers.submit(text(args[1].composerReceipt, 80), owner, execute);
+      if (owner && Array.isArray(args[1].files)) for (const id of args[1].files) {
+        if (typeof id === 'string') pastedText.settle(owner, id, () => composers.hasPastedText(owner, id));
+      }
+      return result;
     }
     return execute();
   });

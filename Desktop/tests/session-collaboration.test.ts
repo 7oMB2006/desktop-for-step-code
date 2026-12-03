@@ -36,18 +36,22 @@ class Transport implements WorkerTransport {
 }
 async function fixture(beforePrompt?: (worker: import('../electron/session-runtimes').SessionRuntime, message: string) => Promise<void>,
   remote?: ConstructorParameters<typeof SessionCollaboration>[4], attachments?: SessionAttachmentExports,
-  openPreview?: ConstructorParameters<typeof SessionCollaboration>[6], assertSendAvailable?: () => void) {
+  openPreview?: ConstructorParameters<typeof SessionCollaboration>[6],
+  desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit'],
+  projectSources?: ConstructorParameters<typeof SessionCollaboration>[9], assertSendAvailable?: () => void) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const pool: SessionRuntimes = new SessionRuntimes(event => events.push(event), () => {
     const transport = new Transport(`session-${transports.length}`);
     transports.push(transport);
     return transport;
-  }, { beforePrompt, launch: worker => broker.attach(worker), dispose: worker => broker.detach(worker) });
-  const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message));
+  }, { beforePrompt, desktopHookBeforeSubmit, launch: worker => broker.attach(worker), dispose: worker => broker.detach(worker) });
+  const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message),
+    undefined, (worker, payload, valid, dispatched, source, attempt) =>
+      pool.submitPrompt(worker, payload, false, 600000, valid, dispatched, false, source, attempt));
   const broker: SessionCollaboration = new SessionCollaboration(pool, 'extension.mjs', () => 'zh',
     (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview,
-    undefined, undefined, assertSendAvailable);
+    undefined, undefined, projectSources, assertSendAvailable);
   await broker.start();
   const a = await pool.open('node', 'step', 'workspace-a', {});
   const b = await pool.open('node', 'step', 'workspace-b', {});
@@ -59,6 +63,38 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   };
   return { pool, broker, queue, events, transports, a, b, close, approve };
 }
+
+test('project source lookup is scoped to the authenticated conversation and drops revoked responses', async () => {
+  let release: (() => void) | undefined, entered: (() => void) | undefined;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  let blocked = false;
+  const f = await fixture(undefined, undefined, undefined, undefined, undefined, async (worker, current) => {
+    assert.ok(current());
+    if (blocked) { entered!(); await hold; }
+    return worker.cwd === 'workspace-a' ? ['shared-fixture-directory'] : [];
+  });
+  try {
+    const call = (index: number, sessionId: string) => {
+      const env = f.transports[index].env;
+      return fetch(env.DESKTOP_SESSION_URL!, {
+        method: 'POST', headers: { authorization: `Bearer ${env.DESKTOP_SESSION_TOKEN}` },
+        body: JSON.stringify({ action: 'project-source-folders', sessionId }),
+      });
+    };
+    assert.equal(f.transports[0].env.DESKTOP_PROJECT_SOURCE_FOLDERS, '1');
+    assert.equal((await call(1, 'session-0')).status, 400);
+    assert.deepEqual(await (await call(1, 'session-1')).json(), { paths: [] });
+    assert.deepEqual(await (await call(0, 'session-0')).json(), { paths: ['shared-fixture-directory'] });
+    blocked = true;
+    const pending = call(0, 'session-0');
+    await reading;
+    f.broker.detach(f.a);
+    release!();
+    assert.deepEqual(await (await pending).json(), { paths: [] });
+    assert.equal((await call(0, 'session-0')).status, 403);
+  } finally { release!(); await f.close(); }
+});
 
 test('prose snapshots exclude thinking, tool payloads and images and bound their output', () => {
   const snapshot = publicMessages([
@@ -227,7 +263,10 @@ test('read/list are snapshots and do not switch sessions, stop workers, or clear
 });
 
 test('each cross-session message requires source-scoped approval even with Full Access', async () => {
-  const f = await fixture();
+  const admissions: string[] = [];
+  const f = await fixture(undefined, undefined, undefined, undefined, async (worker, origin) => {
+    admissions.push(`${worker.state?.sessionId}:${origin}`);
+  });
   try {
     f.a.permissionPreset = 'full-access';
     f.b.busy = true;
@@ -243,8 +282,10 @@ test('each cross-session message requires source-scoped approval even with Full 
     assert.equal((await accepted as any).delivery, 'queued');
     assert.equal(f.transports[1].calls.some(call => call.type === 'prompt'), false, 'busy peer messages stay in the Desktop queue');
     assert.equal(f.queue.list(f.b).length, 1);
+    assert.deepEqual(admissions, [], 'a queued peer message is not admitted until drain');
     f.b.busy = false;
     await f.queue.drain(f.b);
+    assert.deepEqual(admissions, ['session-1:queue']);
     const prompt = f.transports[1].calls.find(call => call.type === 'prompt')!;
     assert.equal(prompt.args?.streamingBehavior, undefined);
     assert.ok(String(prompt.args?.message).includes('sourceSessionId'));
@@ -254,6 +295,85 @@ test('each cross-session message requires source-scoped approval even with Full 
     assert.ok(!f.transports[1].calls.some(call => ['abort', 'steer'].includes(call.type)));
   } finally { await f.close(); }
 });
+
+test('approved peer delivery to an idle session still needs the target hook admission', async () => {
+  const admissions: string[] = [];
+  let supported = false;
+  const f = await fixture(undefined, undefined, undefined, undefined, async (worker, origin) => {
+    admissions.push(`${worker.state?.sessionId}:${origin}`);
+    if (!supported) throw new Error('hooks:unsupported');
+  });
+  try {
+    const send = () => {
+      const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'Inspect your test fixture.' });
+      f.approve(true);
+      return pending;
+    };
+    await assert.rejects(send(), /hooks:unsupported/);
+    assert.equal(f.transports[1].calls.some(call => call.type === 'prompt'), false);
+    assert.equal(f.b.submissions, 0);
+    supported = true;
+    assert.deepEqual(await send(), { delivered: true, sessionId: 'session-1', delivery: 'started',
+      note: 'Delivery acknowledgement, not task completion' });
+    assert.deepEqual(admissions, ['session-1:local', 'session-1:local']);
+    assert.equal(f.transports[1].calls.filter(call => call.type === 'prompt').length, 1);
+  } finally { await f.close(); }
+});
+
+for (const [change, error] of [
+  ['source runtime replacement', /Source session connection expired/],
+  ['target runtime replacement', /Target session changed/],
+  ['shared settings mutation', /Shared settings operation in progress/],
+] as const) {
+  test(`peer send cannot survive ${change} during target Hook admission`, async () => {
+    let enter!: (sessionAndOrigin: string) => void;
+    let release!: () => void;
+    const entered = new Promise<string>(resolve => { enter = resolve; });
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    let mutating = false;
+    const f = await fixture(undefined, undefined, undefined, undefined, async (worker, origin) => {
+      enter(`${worker.state?.sessionId}:${origin}`);
+      await hold;
+    }, undefined, () => { if (mutating) throw new Error('Shared settings operation in progress'); });
+    const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'one message' });
+    try {
+      f.approve(true);
+      assert.equal(await Promise.race([entered, pending.then(() => assert.fail('Delivery bypassed target Hook admission'))]), 'session-1:local');
+      assert.equal(f.b.submissions, 1);
+      assert.equal(f.b.operations, 1);
+      if (change === 'shared settings mutation') {
+        mutating = true;
+      } else {
+        const worker = change === 'source runtime replacement' ? f.a : f.b;
+        const { id, rpc } = worker;
+        const sessionId = worker.state!.sessionId!;
+        if (worker === f.a) {
+          await f.pool.refresh(worker, 'node', 'step', {});
+        } else {
+          // Refresh normally refuses while a submission is active. Simulate a lost transport
+          // being replaced without changing the in-memory worker or its saved session identity.
+          const replacement = new Transport(sessionId);
+          f.transports.push(replacement);
+          worker.rpc = replacement;
+        }
+        assert.equal(f.pool.require(id), worker);
+        assert.equal(worker.state?.sessionId, sessionId);
+        assert.notEqual(worker.rpc, rpc);
+      }
+      const rejected = assert.rejects(pending, error);
+      release();
+      await rejected;
+      assert.ok(!f.transports.some(transport => transport.calls.some(call => call.type === 'prompt')));
+      assert.equal(f.queue.list(f.b).length, 0);
+      assert.equal(f.b.submissions, 0);
+      assert.equal(f.b.operations, 0);
+    } finally {
+      release();
+      await f.close();
+      await pending.catch(() => {});
+    }
+  });
+}
 
 test('queued peer turns prepare the next model before dispatch and retain FIFO order', async () => {
   const prepared: string[] = [];
@@ -361,7 +481,8 @@ for (const boundary of ['before approval', 'during approval', 'during prompt pre
   test(`peer send cannot cross a shared mutation starting ${boundary}`, async () => {
     let mutating = boundary === 'before approval';
     const f = await fixture(boundary === 'during prompt preparation' ? async () => { mutating = true; } : undefined,
-      undefined, undefined, undefined, () => { if (mutating) throw new Error('Shared settings operation in progress'); });
+      undefined, undefined, undefined, undefined, undefined,
+      () => { if (mutating) throw new Error('Shared settings operation in progress'); });
     try {
       f.b.busy = boundary !== 'during prompt preparation';
       const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'one message' });

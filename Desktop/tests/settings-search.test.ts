@@ -5,6 +5,7 @@ import { searchSettings, type SettingsCategory } from '../src/settings-search';
 const categories: readonly SettingsCategory[] = [
   ['general', '通用', 'General'], ['appearance', '外观', 'Appearance'],
   ['mcp', 'MCP', 'MCP'], ['account', '账户', 'Account'],
+  ['hooks', 'Hooks', 'Hooks'],
   ['about', '关于', 'About'],
 ];
 
@@ -22,6 +23,13 @@ test('finds About, update controls and build information in either language', ()
   assert.equal(searchSettings('版本更新', categories, 'en')[0]?.anchor, 'app-updates');
   assert.equal(searchSettings('下载更新', categories, 'zh')[0]?.anchor, 'app-updates');
   assert.equal(searchSettings('Step Code', categories, 'zh').find(result => result.category === 'about')?.anchor, 'build-info');
+});
+
+test('locates Hook rules, project import and activity across languages', () => {
+  assert.equal(searchSettings('Hooks', categories, 'en')[0]?.category, 'hooks');
+  assert.equal(searchSettings('工具进度', categories, 'en')[0]?.anchor, 'hook-rules');
+  assert.equal(searchSettings('导入项目 Hooks', categories, 'en')[0]?.anchor, 'hook-import');
+  assert.equal(searchSettings('Hook activity', categories, 'zh')[0]?.anchor, 'hook-runs');
 });
 
 test('matches categories without dumping every setting under that category', () => {

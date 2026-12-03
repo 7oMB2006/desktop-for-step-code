@@ -104,11 +104,15 @@ try {
     await tooltip.waitFor({ state: 'hidden' });
     await help.hover();
     await tooltip.waitFor();
+    const committed = state => titleSwitch.and(dialog.locator(`input:not([aria-disabled="true"]):${state}`));
+    const savedPreference = async () => JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles;
     await titleSwitch.uncheck();
-    await page.waitForFunction(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles === false);
-    assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, false);
+    // The switch stays pending until the preferences IPC has saved the file.
+    await committed('not(:checked)').waitFor();
+    assert.equal(await savedPreference(), false);
     await titleSwitch.check();
-    await page.waitForFunction(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles === true);
+    await committed('checked').waitFor();
+    assert.equal(await savedPreference(), true);
     const threshold = page.getByRole('spinbutton', { name: '触发比例百分比', exact: true });
     await threshold.waitFor();
     const before = await page.evaluate(() => window.desktop.compactionSettings());

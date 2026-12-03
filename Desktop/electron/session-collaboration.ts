@@ -32,6 +32,7 @@ export class SessionCollaboration {
     private openPreview?: (worker: SessionRuntime, url: string) => unknown,
     private playwrightPreview?: (worker: SessionRuntime, request: Record<string, unknown>, signal?: AbortSignal) => unknown,
     private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> },
+    private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>,
     private assertSendAvailable?: () => void) {}
 
   async start() {
@@ -79,6 +80,7 @@ export class SessionCollaboration {
     this.tokens.set(token, worker);
     return {
       env: { DESKTOP_SESSION_URL: this.url, DESKTOP_SESSION_TOKEN: token, DESKTOP_CRON_STATE: '1',
+        ...(this.projectSources ? { DESKTOP_PROJECT_SOURCE_FOLDERS: '1' } : {}),
         ...(this.attachments ? { DESKTOP_SESSION_ATTACHMENTS: '1' } : {}),
         ...(this.openPreview ? { DESKTOP_BROWSER_PREVIEW: '1' } : {}),
         ...(this.playwrightPreview ? { DESKTOP_PLAYWRIGHT_PREVIEW: '1' } : {}) },
@@ -108,6 +110,14 @@ export class SessionCollaboration {
     requireSource();
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid session request');
     const data = request as Record<string, unknown>;
+    if (data.action === 'project-source-folders') {
+      const binding = runtimeBinding(source), { sessionId } = binding;
+      if (!this.projectSources || Object.keys(data).length !== 2 || !sessionId || data.sessionId !== sessionId)
+        throw new Error('Project source folders are unavailable');
+      const current = () => !signal?.aborted && isAuthorized() && source.status === 'connected' && this.pool.isBindingCurrent(binding);
+      const paths = await this.projectSources(source, current);
+      return { paths: current() ? paths : [] };
+    }
     if (data.action === 'attachments') {
       const sessionId = source.state?.sessionId;
       const rpc = source.rpc;
@@ -209,6 +219,10 @@ ${url}`, signal))
       this.enqueue(target, message);
       return { delivered: true, sessionId, delivery: 'queued', note: 'Delivery acknowledgement, not task completion' };
     }
+    const deliveryCurrent = () => {
+      requireDelivery();
+      return true;
+    };
     target.submissions++;
     target.operations++;
     target.touched = Date.now();
@@ -216,7 +230,7 @@ ${url}`, signal))
     try {
       await this.pool.preparePrompt(target, message);
       requireDelivery();
-      await targetBinding.rpc.request('prompt', { message, streamingBehavior: 'followUp' }, 30000);
+      await this.pool.submitPrompt(target, { message, streamingBehavior: 'followUp' }, false, 30000, deliveryCurrent);
       return { delivered: true, sessionId, delivery: 'started', note: 'Delivery acknowledgement, not task completion' };
     } finally {
       target.submissions--;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RemoteManager, parseRemoteAction, remoteDecision, type RemoteHost } from '../electron/remote-manager';
-import type { SessionRuntime } from '../electron/session-runtimes';
+import { runtimeBinding, type SessionRuntime } from '../electron/session-runtimes';
 import type { RuntimeEvent, UIRequest } from '../src/contracts';
 import { remoteWorkspaceLimit, type RemoteSession, type RemoteSnapshot } from '../src/remote';
 import type { RemotePersistence, SavedRemote } from '../electron/remote-store';
@@ -208,7 +208,7 @@ test('maintenance persists an empty selection, rejects paused input and attaches
   f.receive('input', { bindingId, id: 'paused', text: 'Not queued' });
   await assert.rejects(f.manager.action({ type: 'select', sessionId: 'session-a' }));
   worker.rpc = { ...originalRpc };
-  assert.equal(await lease.finish(worker), true);
+  assert.equal(await lease.finish(runtimeBinding(worker)), true);
   f.receive('input', { bindingId, id: 'after', text: 'New runtime only' });
   await tick(); await tick();
   assert.deepEqual(f.inputs, [['a', 'New runtime only']]);
@@ -216,6 +216,19 @@ test('maintenance persists an empty selection, rejects paused input and attaches
   assert.equal(p.read()?.access?.sessionId, 'session-a');
   assert.ok(f.channels[0].calls.some(call => call.type === 'card' && /not accepted; resend/.test(call.args.text)));
   assert.deepEqual(f.channels[0].calls.filter(call => call.type === 'unbind'), []);
+});
+
+test('a failed account change cannot resume forwarding on a replaced transport', async t => {
+  const f = fixture();
+  t.after(() => f.manager.shutdown());
+  await f.connect(); await f.bind();
+  const worker = f.workers[0];
+  await assert.rejects(pauseRemoteForAccountChange([{ worker, name: 'Session A' }], f.manager, async () => {}, async () => {
+    worker.rpc = { ...worker.rpc };
+    throw new Error('Runtime changed');
+  }), /Runtime changed/);
+  assert.equal(worker.remoteAttached, false);
+  assert.equal(f.manager.retains(worker), false);
 });
 
 test('maintenance does not steal a different selection or send old input there', async t => {
@@ -227,7 +240,7 @@ test('maintenance does not steal a different selection or send old input there',
   f.receive('input', { bindingId, id: 'old-route', text: 'Do not send to B' });
   await f.manager.action({ type: 'select', sessionId: 'session-b' });
   f.workers[0].rpc = { ...f.workers[0].rpc };
-  assert.equal(await lease.finish(f.workers[0]), true);
+  assert.equal(await lease.finish(runtimeBinding(f.workers[0])), true);
   assert.equal(f.manager.snapshot().binding?.sessionId, 'session-b');
   f.receive('input', { bindingId, id: 'new-route', text: 'Send to B' });
   await tick(); await tick();
@@ -249,7 +262,7 @@ test('maintenance cannot overlap pending work or resurrect a revoked binding', a
   const lease = f.manager.pauseForMaintenance(worker);
   await lease.ready;
   await f.manager.action({ type: 'unbind' });
-  assert.equal(await lease.finish(worker), false);
+  assert.equal(await lease.finish(runtimeBinding(worker)), false);
   assert.equal(worker.remoteAttached, false);
   assert.equal(p.read()?.access, undefined);
 });
@@ -273,7 +286,7 @@ for (const failure of ['helper', 'storage']) {
     }
     const lease = f.manager.pauseForMaintenance(worker);
     const outcome = assert.rejects(lease.ready, /remote-maintenance-unavailable/);
-    const finished = lease.finish(worker);
+    const finished = lease.finish(runtimeBinding(worker));
     hold.reject(new Error('Fixture pause failure'));
     await outcome;
     assert.equal(await finished, false);
@@ -296,7 +309,7 @@ test('detaching during helper activation cancels restoration before a new select
     if (args.active) await activate.promise;
     else { cleaning.resolve(); await deactivate.promise; }
   });
-  const restoring = lease.finish(worker);
+  const restoring = lease.finish(runtimeBinding(worker));
   await tick();
   await f.manager.action({ type: 'detach', sessionId: 'session-a' });
   activate.resolve();
@@ -308,6 +321,45 @@ test('detaching during helper activation cancels restoration before a new select
   await f.manager.action({ type: 'select', sessionId: 'session-a' });
   assert.equal(worker.remoteAttached, true);
 });
+
+for (const during of ['activation', 'selection persistence'] as const) {
+  test(`Remote cannot restore to a different transport during ${during}`, { timeout: 10000 }, async t => {
+    const p = persistence(), f = fixture(p.store);
+    t.after(() => f.manager.shutdown());
+    await f.connect();
+    const bindingId = await f.bind();
+    const worker = f.workers[0], lease = f.manager.pauseForMaintenance(worker);
+    await lease.ready;
+    worker.rpc = { ...worker.rpc };
+    const owner = runtimeBinding(worker), entered = deferred(), unblock = deferred();
+    if (during === 'activation') {
+      f.operation(async (type, args) => {
+        if (type === 'sessionScope' && args.active) { entered.resolve(); await unblock.promise; }
+      });
+    } else {
+      const save = p.store.save;
+      p.store.save = async value => {
+        if (value?.access?.sessionId === owner.sessionId) { entered.resolve(); await unblock.promise; }
+        await save(value);
+      };
+    }
+    const finishing = lease.finish(owner);
+    try {
+      await Promise.race([entered.promise, finishing.then(() => assert.fail('Handoff did not wait'))]);
+      f.receive('input', { bindingId, id: 'during-handoff', text: 'Still paused' });
+      await tick();
+      assert.deepEqual(f.inputs, []);
+      worker.rpc = { ...owner.rpc };
+    } finally { unblock.resolve(); }
+    assert.equal(await finishing, false);
+    assert.equal(worker.remoteAttached, false);
+    assert.equal(f.manager.retains(worker), false);
+    assert.equal(f.manager.snapshot().binding, undefined);
+    assert.equal(p.read()?.access?.sessionId, undefined);
+    assert.deepEqual(f.channels[0].calls.filter(call => call.type === 'sessionScope').slice(-3)
+      .map(call => call.args.active), [false, true, false]);
+  });
+}
 
 test('degraded Feishu allows explicit per-session detach without revoking its authorization', async t => {
   const p = persistence(), f = fixture(p.store);

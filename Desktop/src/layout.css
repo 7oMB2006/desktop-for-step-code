@@ -619,6 +619,9 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 .sent-attachment { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; color: var(--primary); font-size: 13px; }
 .sent-attachment > svg { flex-shrink: 0; }
 .sent-attachment > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sent-paste { border: 0; background: transparent; padding: 3px 4px; border-radius: 4px; }
+.sent-paste:hover { background: var(--surface); text-decoration: underline; text-underline-offset: 3px; }
+.sent-paste:focus-visible { outline: 1px solid currentColor; }
 .menu-shortcut { margin-left: auto; padding-left: 20px; color: var(--muted); font: inherit; font-size: 11px; white-space: nowrap; }
 .elapsed-label { color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; }
 .thinking > summary > .elapsed-label { margin-left: 5px; }
@@ -717,11 +720,19 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 .attachment-file svg { color: var(--muted); }
 .attachment-file span { width: 100%; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-file small { font-size: 10px; white-space: nowrap; }
+.attachments button.attachment-file { padding: 10px; background: transparent; color: var(--ink); text-align: start; }
+.attachments button.attachment-file:focus-visible { outline: 1px solid var(--primary); outline-offset: -2px; }
 .attachments .attachment-open:hover:not(:disabled) { background: transparent; filter: brightness(.95); }
 .attachments .attachment-remove { position: absolute; right: -7px; top: -7px; width: 22px; height: 22px; min-height: 22px; padding: 0; background: var(--bg); color: var(--muted); border: 1px solid var(--border); border-radius: 50%; opacity: 0; pointer-events: none; transition: opacity .12s ease, background .12s ease; }
 .attachment-card:hover .attachment-remove, .attachment-card:focus-within .attachment-remove { opacity: 1; pointer-events: auto; }
 .attachments .attachment-remove:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
 .attachments .attachment-remove:focus-visible { outline: 1px solid var(--muted); outline-offset: 1px; }
+.composer-paste-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 8px 12px 0; padding: 4px; color: var(--muted); font-size: 12px; }
+.composer-paste-recovery > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.composer-paste-recovery button:not(.icon-button) { display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px; border: 0; border-radius: 4px; background: transparent; color: var(--primary); font: inherit; }
+.composer-paste-recovery button:not(.icon-button):hover:not(:disabled) { background: var(--surface); }
+.composer-paste-recovery button:disabled { opacity: .5; }
+.composer-paste-recovery button:focus-visible { outline: 1px solid var(--primary); outline-offset: 1px; }
 .attachment-preview-backdrop { position: fixed; z-index: 90; inset: 0; display: grid; place-items: center; padding: 30px; background: oklch(0 0 0 / .8); }
 .attachment-preview { display: flex; flex-direction: column; width: min(1100px, 100%); height: min(800px, 100%); min-height: 0; color: white; transform-origin: top left; }
 .previewable-image { cursor: zoom-in; }

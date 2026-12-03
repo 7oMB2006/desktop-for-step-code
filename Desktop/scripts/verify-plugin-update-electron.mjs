@@ -79,20 +79,49 @@ await writeFile(join(root, 'plugins/.stepcode-preinstalled'), '["steppage"]');
 await writeFile(join(root, 'config.toml'),
   'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n');
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
-  language: 'en', theme: 'light', workspaces: [], autoCheckUpdates: false,
+  language: 'en', theme: 'light', workspaces: [], autoCheckUpdates: false, autoGenerateSessionTitles: false,
 }));
 const providerRequests = [];
+const waitPrompt = 'Hold the isolated plugin-uninstall acceptance turn.';
+const waitReply = 'The isolated turn finished normally.';
+let waitStream, waitCalls = 0, allowWaitTurn = false;
+const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({
+  id: 'removal-wait-fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
+  choices: [{ index: 0, delta, finish_reason }],
+})}\n\n`;
+const messageText = message => typeof message?.content === 'string' ? message.content
+  : message?.content?.filter(part => part.type === 'text').map(part => part.text).join('') ?? '';
+const fixturePrompt = messages => messageText(messages?.findLast(message => message.role === 'user'
+  && !messageText(message).startsWith('<collaboration_mode>')
+  && !messageText(message).includes('This is runtime state, not an additional user message.')));
 let acceptLoopback, loopbackFailure;
 const transport = createServer(async (request, response) => {
   const accept = acceptLoopback;
-  if (accept && request.method === 'POST' && request.url === '/v1/chat/completions') {
+  let shape;
+  if ((allowWaitTurn || accept) && request.method === 'POST' && request.url === '/v1/chat/completions') {
     try {
       const chunks = [];
-      for await (const chunk of request) chunks.push(chunk);
-      if (accept(JSON.parse(Buffer.concat(chunks).toString('utf8')), response)) return;
+      let bytes = 0;
+      for await (const part of request) {
+        bytes += part.length;
+        assert.ok(bytes < 8 * 1024 * 1024, 'Fixture provider request is too large');
+        chunks.push(part);
+      }
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const prompt = fixturePrompt(payload.messages);
+      const expectedModel = payload.model === 'fixture' && payload.stream === true;
+      shape = { expectedModel, messageRoles: payload.messages?.map(message => message.role), removalPrompt: prompt === waitPrompt };
+      if (expectedModel && allowWaitTurn && !waitCalls && prompt === waitPrompt) {
+        waitCalls++;
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        response.write(chunk({ role: 'assistant', content: 'Fixture turn running. ' }));
+        waitStream = response;
+        return;
+      }
+      if (expectedModel && accept?.(payload, response)) return;
     } catch (error) { loopbackFailure = error; }
   } else request.resume();
-  providerRequests.push({ method: request.method, path: request.url });
+  providerRequests.push({ method: request.method, path: request.url, ...(shape && { shape }) });
   if (!response.headersSent) response.writeHead(503, { 'content-type': 'application/json' });
   response.end(JSON.stringify({ error: { message: 'Unexpected request to the isolated update fixture.' } }));
 });
@@ -367,8 +396,6 @@ async function verifyWindowsUpdateOwnership() {
   const probePrompt = 'Use the updated local note formatter.';
   const busyText = 'Unrelated fixture turn has finished.', probeText = 'Updated local configuration was consumed.';
   const toolName = `${service}__format_note`;
-  const messageText = message => typeof message?.content === 'string' ? message.content
-    : message?.content?.map(part => part.text ?? '').join('') ?? '';
   const frame = (delta, finish_reason = null) => `data: ${JSON.stringify({
     id: 'update-ownership-fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture',
     choices: [{ index: 0, delta, finish_reason }],
@@ -388,7 +415,7 @@ async function verifyWindowsUpdateOwnership() {
   let finishBusyTurn;
   acceptLoopback = (payload, response) => {
     const { messages, tools } = payload;
-    const prompt = messageText(messages?.findLast(message => message.role === 'user'));
+    const prompt = fixturePrompt(messages);
     const callNames = tools?.map(tool => tool.function.name) ?? [];
     if (local.loopbackRequests.length === 0 && prompt === busyPrompt) {
       assert.ok(callNames.includes(`${control}__format_note`) && !callNames.includes(toolName));
@@ -751,14 +778,59 @@ try {
   await assertConfiguration('0.3.0');
   checks.push('real uninstall confirmation lists both owners; navigation opens the exact session and cancel leaves processes and installation unchanged');
 
-  mark('uninstall through the real button releases and restores both sessions');
-  await page.getByRole('button', { name: `Uninstall ${name}`, exact: true }).click();
-  await uninstall.getByRole('button', { name: 'Release sessions and uninstall', exact: true }).click();
-  await uninstall.getByText('Plugin uninstalled', { exact: true }).waitFor({ timeout: 60000 });
-  const removed = await ipc('pluginRemovalOperation', { pluginId: id });
+  mark('real busy-and-idle owners: schedule, close, reopen and cancel without interrupting either worker');
+  allowWaitTurn = true;
+  await page.evaluate(({ message, runtimeId }) => window.desktop.command('prompt', { message }, runtimeId),
+    { message: waitPrompt, runtimeId: beforeRemoval.runtimeId });
+  await until(snapshot, value => waitCalls === 1 && value.state?.isStreaming === true,
+    'The isolated fixture did not enter a real streaming turn');
+  const waitConsent = async () => {
+    await page.getByRole('button', { name: `Uninstall ${name}`, exact: true }).click();
+    await uninstall.getByText('Sessions are still busy', { exact: true }).waitFor();
+    assert.equal(await uninstall.locator('.pc-update-sessions li').count(), 2);
+    assert.equal(await uninstall.getByRole('button', { name: 'Check again', exact: true }).count(), 0);
+    await uninstall.getByRole('button', { name: 'Uninstall when idle', exact: true }).click();
+    await uninstall.getByText('Waiting for sessions to be idle', { exact: true }).waitFor();
+  };
+  await waitConsent();
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 960));
+  await shot('uninstall-waiting-dark-640.png', 'Uninstall plugin');
+  await uninstall.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: `View removal progress for ${name}`, exact: true }).click();
+  await uninstall.getByRole('button', { name: 'Cancel uninstall', exact: true }).click();
+  await uninstall.getByText('Uninstall cancelled', { exact: true }).waitFor();
+  await uninstall.getByRole('button', { name: 'Close', exact: true }).click();
+  assert.deepEqual(pids(), restoredPids);
+  assert.ok((await snapshot()).state.isStreaming);
+  assert.equal((await plugin()).version, '0.3.0');
+  assert.equal((await ipc('pluginRemovalOperation', { pluginId: id })).phase, 'cancelled');
+  await assert.rejects(access(join(root, 'desktop-plugins/removal-operation.json')), { code: 'ENOENT' });
+  checks.push('known busy owner offers one scheduled uninstall, progress can be reopened, and cancellation changes neither workers nor plugin files');
+
+  mark('wait confirmation completes uninstall and restores both sessions after the real turn ends');
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 960));
+  await waitConsent();
+  const waiting = await ipc('pluginRemovalOperation', { pluginId: id });
+  assert.equal(waiting.phase, 'waiting');
+  await uninstall.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to conversation', exact: true }).click();
+  assert.deepEqual(pids(), restoredPids);
+  assert.equal((await plugin()).version, '0.3.0');
+  assert.ok(waitStream && !waitStream.destroyed, 'The model stream was not interrupted while waiting');
+  waitStream.end(chunk({ content: waitReply }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+  allowWaitTurn = false;
+  const removed = await until(() => ipc('pluginRemovalOperation', { pluginId: id }),
+    value => value?.id === waiting.id && ['done', 'attention'].includes(value.phase), 'The scheduled uninstall did not finish');
   removals.push(removed);
   assert.equal(removed.installation, 'committed', JSON.stringify(removed));
   assert.equal(removed.phase, 'done', JSON.stringify(removed));
+  const removalNotice = page.locator('.pc-reload-notice').getByText(`${name} uninstalled`, { exact: true });
+  await Promise.all([
+    removalNotice.waitFor(),
+    page.getByRole('button', { name: 'Plugin marketplace', exact: true }).click(),
+  ]);
+  await uninstall.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: `Uninstall ${name}`, exact: true }).waitFor({ state: 'hidden' });
   assert.equal(removed.sessions.length, 2);
   assert.ok(removed.sessions.every(session => session.restoration === 'restored'));
   assert.ok(!(await catalog()).plugins.some(plugin => plugin.id === id));
@@ -771,6 +843,7 @@ try {
   assert.equal(afterRemoval.runtimeId, beforeRemoval.runtimeId);
   assert.equal(afterRemoval.state.sessionId, beforeRemoval.state.sessionId);
   assert.deepEqual(identities(afterRemoval), beforeRemovalIdentities);
+  assert.ok(JSON.stringify(afterRemoval.messages).includes(waitReply), 'The model turn finished and its reply survived automatic removal');
   assert.equal(afterRemovalPids.length, 2);
   assert.ok(afterRemovalPids.every(pid => !restoredPids.includes(pid)));
   for (const [index, fixture] of historyFixtures.entries()) {
@@ -786,8 +859,7 @@ try {
     assert.ok(!summary.mcp?.some(server => server.name === service));
   }
   await assert.rejects(ipc('pluginRemovalApply', { token: removed.id, release: true }), /stale/);
-  await uninstall.getByRole('button', { name: 'Close', exact: true }).click();
-  checks.push('real uninstall deletes the receipt-backed plugin, terminates both old worker PIDs, restores original session identities and histories, and removes its MCP without replaying consent');
+  checks.push('after the fixture turn finishes, real scheduled uninstall commits without a second click, replaces both worker PIDs, preserves session history and removes its MCP');
 
   mark('no-owner uninstall commits without restarting unrelated runtimes');
   await installAvailable();
@@ -845,19 +917,21 @@ try {
   await page?.screenshot({ path: join(output, 'failure.png'), animations: 'disabled' }).catch(() => {});
   throw error;
 } finally {
+  waitStream?.destroy();
   if (app) await closeDesktopFixtureAndWait(app);
   transport.closeAllConnections();
   await new Promise(done => transport.close(done));
   await writeFile(join(output, 'acceptance.json'), JSON.stringify({
     complete, phase, entry: executablePath ?? entry ?? executionRoot, executionRoot, profile,
     realMainAndPreload: true, realRenderer: true, realRuntime: true,
-    providerRequests: providerRequests.length + (windowsOwnership?.loopbackRequests.length ?? 0),
+    providerRequests: providerRequests.length + waitCalls + (windowsOwnership?.loopbackRequests.length ?? 0),
     unexpectedProviderRequests: providerRequests.length, checks, screenshots, pageErrors: errors,
+    isolatedWaitFixtureRequests: waitCalls,
     operations, removals, runtimeTransition, windowsOwnership, historyTransitions,
     historyFixtures: historyFixtures.map(({ id, name }) => ({ id, name, kind: 'explicit-offline-jsonl-acceptance-fixture' })),
     scope: 'Isolated local Git marketplace and offline model fixture. No personal profile, real provider, public market or installer lifecycle acceptance.',
   }, null, 2) + '\n');
 }
 console.log(`Production Electron plugin update/removal acceptance passed: ${checks.length} checks; `
-  + `${windowsOwnership?.loopbackRequests.length ?? 0} expected loopback requests and zero unexpected provider requests.`);
+  + `${waitCalls + (windowsOwnership?.loopbackRequests.length ?? 0)} expected loopback requests and zero unexpected provider requests.`);
 console.log(output);

@@ -174,6 +174,17 @@ test('invalid plugin releases show bounded author guidance without file paths or
   }
 });
 
+test('invalid Hook packages guide authors to their declarations and managed WASM in both languages', () => {
+  const error = new Error('capability:invalid-hooks; C:\\private\\plugin\\hooks\\bad.wasm; diagnostic:012345abcdef');
+  const chinese = capabilityErrorText(error, true), english = capabilityErrorText(error, false);
+  assert.match(chinese, /Hooks 声明无效.*作者.*受管 WASM/);
+  assert.match(english, /Hooks declaration is invalid.*author.*managed WASM modules/);
+  for (const text of [chinese, english]) {
+    assert.match(text, /012345abcdef/);
+    assert.doesNotMatch(text, /private|bad\.wasm|data-only|非声明式资源/);
+  }
+});
+
 test('confirmed settings commits with a failed recheck tell users not to resubmit and reveal no raw details', () => {
   const error = new Error('capability:settings-committed-unverified; C:\\private\\plugin SECRET_VALUE=private-token; diagnostic:012345abcdef');
   const chinese = capabilityErrorText(error, true), english = capabilityErrorText(error, false);

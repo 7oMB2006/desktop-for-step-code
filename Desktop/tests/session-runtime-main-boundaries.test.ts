@@ -36,19 +36,21 @@ function readFixture(method: 'summary' | 'clm') {
   const code = mainCase(method);
   const response = deferred<{ value: string }>();
   const manifest = deferred<string>(), readingManifest = deferred<void>();
+  const folders = deferred<string[]>(), readingFolders = deferred<void>();
   const calls: string[] = [];
   const worker = { id: 'runtime', status: 'connected', mutating: false, state: { sessionId: 'same-session' }, startup: { startupEpoch: 'first' },
     rpc: { request: (command: string) => { calls.push(command); return response.promise; } } };
   const runtimes = new runtime.SessionRuntimes(() => {});
   runtimes.workers.set(worker.id, worker as unknown as runtime.SessionRuntime);
-  const invoke = new Function('runtimes', 'runtime', 'readFile', js(`
+  const invoke = new Function('runtimes', 'runtime', 'readFile', 'localSessionSources', js(`
     const { runtimeBinding } = runtime;
     const text = value => value, transition = false;
     const join = () => 'manifest.json', runtimeRoot = '', statusBuild = value => value;
     const sessionSummary = result => ({ result }), clmSnapshot = result => result;
     return async args => { switch (${JSON.stringify(method)}) { ${code} } };
-  `))(runtimes, runtime, () => { readingManifest.resolve(); return manifest.promise; });
-  return { invoke, calls, worker, response, manifest, readingManifest,
+  `))(runtimes, runtime, () => { readingManifest.resolve(); return manifest.promise; },
+    () => { readingFolders.resolve(); return folders.promise; });
+  return { invoke, calls, worker, response, manifest, readingManifest, folders, readingFolders,
     restart: () => { worker.rpc = { request: () => assert.fail('read must not be replayed') }; } };
 }
 
@@ -68,8 +70,9 @@ for (const [method, command] of [['summary', 'get_desktop_summary'], ['clm', 'ge
     const read = f.invoke(['runtime']);
     f.response.resolve({ value: 'current' });
     f.manifest.resolve('{"runtimeVersion":"fixture"}');
+    f.folders.resolve(['source-folder']);
     assert.deepEqual(await read, method === 'summary'
-      ? { result: { value: 'current' }, status: { runtimeVersion: 'fixture' } } : { value: 'current' });
+      ? { result: { value: 'current' }, status: { runtimeVersion: 'fixture', sourceFolders: ['source-folder'] } } : { value: 'current' });
     assert.deepEqual(f.calls, [command]);
   });
 
@@ -94,90 +97,235 @@ test('summary also checks its transport after manifest I/O', async () => {
   await assert.rejects(read, /Session changed/);
 });
 
-function restartFixture(remoteAttached = false) {
-  const task = deferred<{ path: string }>(), checking = deferred<void>();
+test('summary also checks its startup epoch after project source folder I/O', async () => {
+  const f = readFixture('summary');
+  const read = f.invoke(['runtime']);
+  f.response.resolve({ value: 'old' });
+  f.manifest.resolve('{}');
+  await f.readingFolders.promise;
+  f.worker.startup = { startupEpoch: 'second' };
+  f.folders.resolve(['stale-folder']);
+  await assert.rejects(read, /Session changed/);
+});
+
+function restartFixture({ remoteAttached = false, backgroundCommands = 0 } = {}) {
+  type Task = { path: string; project: string };
+  const validations = Array.from({ length: 2 }, () => ({
+    started: deferred<void>(), result: deferred<Task | Error>(),
+  }));
+  const confirmation = deferred<{ response: number }>(), waitingForConfirmation = deferred<void>();
   const remoteReady = deferred<void>(), waitingForRemote = deferred<void>();
-  const calls: string[] = [], restored: unknown[] = [];
-  const worker = { id: 'runtime', cwd: 'task-worktree', rpc: {}, remoteAttached,
+  const calls: string[] = [], restored: Array<runtime.RuntimeBinding | undefined> = [];
+  const completed: Array<{ binding: runtime.RuntimeBinding; announce: boolean }> = [];
+  const connectArgs: unknown[][] = [];
+  const worker = { id: 'runtime', cwd: 'task-worktree', rpc: {}, remoteAttached, revision: 1,
+    status: 'connected', pendingUI: new Map(), busy: false, operations: 0, submissions: 0,
     state: { sessionId: 'same-session', sessionFile: 'history.jsonl' }, startup: { startupEpoch: 'first' } };
+  const opened = { state: { sessionId: worker.state.sessionId } };
+  const fixtureWorker = worker as unknown as runtime.SessionRuntime;
+  const original = runtime.runtimeBinding(fixtureWorker);
+  let verification = 0;
   const runtimes = Object.assign(new runtime.SessionRuntimes(() => {}), {
-    assertIdle: async () => { calls.push('assertIdle'); },
+    assertIdle: async (owner: runtime.SessionRuntime) => {
+      assert.equal(owner, worker);
+      calls.push('assertIdle');
+      if (backgroundCommands) throw new runtime.BackgroundCommandsRunningError(backgroundCommands);
+    },
+    assertConfirmedRestartIdle: async (approval: runtime.RuntimeRestartApproval, previewRemotePause: boolean) => {
+      calls.push('assertConfirmedRestartIdle');
+      assert.deepEqual(approval, { ...original, revision: worker.revision, count: backgroundCommands });
+      assert.equal(previewRemotePause, remoteAttached);
+    },
     assertUpdateRestorable: () => { calls.push('assertUpdateRestorable'); },
     remove: async () => { calls.push('remove'); },
-    refresh: async () => { calls.push('refresh'); },
+    refresh: async (owner: runtime.SessionRuntime, _node: string, _entry: string, _env: unknown,
+      options: { deferHookOpen: boolean; manualRestart: { validate(): void } }) => {
+      assert.equal(owner, worker);
+      assert.equal(options.deferHookOpen, true);
+      options.manualRestart.validate();
+      calls.push('refresh');
+      worker.rpc = {};
+      worker.startup = { startupEpoch: 'replacement' };
+      return runtime.runtimeBinding(owner);
+    },
+    finishRuntimeReplacement: (binding: runtime.RuntimeBinding, announce: boolean) => {
+      calls.push('finishRuntimeReplacement');
+      completed.push({ binding, announce });
+    },
   });
   runtimes.activeId = worker.id;
-  runtimes.workers.set(worker.id, worker as unknown as runtime.SessionRuntime);
+  runtimes.workers.set(worker.id, fixtureWorker);
   const fixtures = {
-    verifyTaskSession: (...args: unknown[]) => {
+    verifyTaskSession: async (...args: unknown[]) => {
+      calls.push('verifyTaskSession');
       assert.deepEqual(args, ['same-session', 'task-worktree', true]);
-      checking.resolve();
-      return task.promise;
+      const validation = validations[verification++];
+      assert.ok(validation, 'Unexpected task workspace validation');
+      validation.started.resolve();
+      const result = await validation.result.promise;
+      if (result instanceof Error) throw result;
+      return result;
     },
-    connect: (...args: unknown[]) => { calls.push('connect'); return args; },
-    remote: { pauseForMaintenance: () => {
-      calls.push('pauseForMaintenance');
-      waitingForRemote.resolve();
-      return { ready: remoteReady.promise, finish: async (owner: unknown) => { restored.push(owner); return false; } };
+    connect: (...args: unknown[]) => { calls.push('connect'); connectArgs.push(args); return opened; },
+    snapshot: () => opened,
+    dialog: { showMessageBox: () => {
+      calls.push('confirm');
+      waitingForConfirmation.resolve();
+      return confirmation.promise;
     } },
+    remote: {
+      maintenanceBlocker: () => false,
+      pauseForMaintenance: (owner: runtime.SessionRuntime) => {
+        assert.equal(owner, worker);
+        calls.push('pauseForMaintenance');
+        worker.remoteAttached = false;
+        waitingForRemote.resolve();
+        return { ready: remoteReady.promise, finish: async (replacement?: runtime.RuntimeBinding) => {
+          calls.push('finishRemote');
+          restored.push(replacement);
+          worker.remoteAttached = Boolean(replacement);
+          return Boolean(replacement);
+        } };
+      },
+    },
   };
   const handler = new Function('runtimes', 'runtime', 'fixtures', js(`
-    const { runtimeBinding } = runtime;
-    const { verifyTaskSession, connect, remote } = fixtures;
-    const quitting = false, quitPending = false, updateInstalling = false;
+    const { runtimeBinding, BackgroundCommandsRunningError, BackgroundCommandStateError } = runtime;
+    const { verifyTaskSession, connect, remote, snapshot, dialog } = fixtures;
+    const quitting = false, quitPending = false, updateInstalling = false, undoBusy = false, deletingArchived = false;
+    const miniNavigation = { busy: false };
+    const window = { webContents: { id: 1 }, isDestroyed: () => false };
+    const rendererGenerations = new Map([[1, 0]]);
+    const presentationRevisions = { main: 0 };
     const nodePath = '', runtimeRoot = '', surface = 'main', preferences = {};
-    const externallyOwned = () => false, existsSync = () => true;
+    const externallyOwned = () => false, existsSync = () => true, assertCronOwnerNotOpening = () => {};
+    const workspaceDirectory = async cwd => cwd, sessionProject = (_prefs, _id, project) => project;
     const join = () => '', authEnvironment = () => ({});
-    let transition = false, settingsMutation = false;
+    let transition = false, settingsMutation = false, restartPending = false;
     return {
-      invoke: async () => { switch ('restart') { ${mainCase('restart')} } },
+      invoke: async (args = ['runtime']) => { switch ('restart') { ${mainCase('restart')} } },
       startWriter: () => { settingsMutation = true; },
+      reloadRenderer: () => { rendererGenerations.set(1, 1); },
+      changePresentation: () => { presentationRevisions.main++; },
     };
   `))(runtimes, runtime, fixtures);
-  return { ...handler, checking, remoteReady, waitingForRemote, calls, restored,
-    validate: () => task.resolve({ path: worker.cwd }),
+  return { ...handler, validations, waitingForConfirmation, confirmation, remoteReady, waitingForRemote,
+    calls, restored, completed, connectArgs, original, opened,
+    validate: (step: number) => validations[step].result.resolve({ path: worker.cwd, project: 'task-project' }),
     replaceTransport: () => { worker.rpc = {}; },
+    changeEpoch: () => { worker.startup = { startupEpoch: 'changed' }; },
+    changeRevision: () => { worker.revision++; },
+    binding: () => runtime.runtimeBinding(fixtureWorker),
   };
 }
+
+test('restart rejects an expected runtime ID that is no longer selected', async () => {
+  const f = restartFixture();
+  await assert.rejects(f.invoke(['previous-runtime']), /capability:restart-state-changed/);
+  assert.deepEqual(f.calls, []);
+});
 
 test('restart does not stop the task when a settings writer starts during workspace validation', async () => {
   const f = restartFixture();
   const request = f.invoke();
-  await f.checking.promise;
+  await f.validations[0].started.promise;
   f.startWriter();
-  f.validate();
-  await assert.rejects(request, /Workspace operation in progress/);
-  assert.deepEqual(f.calls, []);
+  f.validate(0);
+  await assert.rejects(request, /Session operation in progress/);
+  assert.deepEqual(f.calls, ['verifyTaskSession']);
 });
 
-test('restart cannot refresh the replacement transport after workspace validation', async () => {
-  const f = restartFixture(true);
+for (const [change, mutate] of [['transport', 'replaceTransport'], ['startup epoch', 'changeEpoch']] as const) {
+  test(`restart cannot act on a changed ${change} after workspace validation`, async () => {
+    const f = restartFixture({ remoteAttached: true });
+    const request = f.invoke();
+    await f.validations[0].started.promise;
+    f[mutate]();
+    f.validate(0);
+    await assert.rejects(request, /capability:restart-state-changed/);
+    assert.deepEqual(f.calls, ['verifyTaskSession']);
+  });
+}
+
+test('restart leaves the task running when the final workspace validation fails', async () => {
+  const f = restartFixture();
   const request = f.invoke();
-  await f.checking.promise;
-  f.replaceTransport();
-  f.validate();
-  await assert.rejects(request, /Workspace operation in progress/);
-  assert.deepEqual(f.calls, []);
+  f.validate(0);
+  await f.validations[1].started.promise;
+  f.validations[1].result.resolve(new Error('Task worktree changed'));
+  await assert.rejects(request, /Task worktree changed/);
+  assert.deepEqual(f.calls, ['verifyTaskSession', 'assertIdle', 'verifyTaskSession']);
 });
 
 test('restart does not refresh or restore Remote onto a replacement transport during handoff', async () => {
-  const f = restartFixture(true);
+  const f = restartFixture({ remoteAttached: true });
   const request = f.invoke();
-  f.validate();
+  f.validate(0);
+  f.validate(1);
   await f.waitingForRemote.promise;
   f.replaceTransport();
   f.remoteReady.resolve();
-  await assert.rejects(request, /Session operation in progress/);
-  assert.deepEqual(f.calls, ['assertIdle', 'assertUpdateRestorable', 'pauseForMaintenance']);
+  await assert.rejects(request, /capability:restart-state-changed/);
+  assert.deepEqual(f.calls, ['verifyTaskSession', 'assertIdle', 'verifyTaskSession', 'assertIdle', 'assertUpdateRestorable',
+    'pauseForMaintenance', 'finishRemote']);
   assert.deepEqual(f.restored, [undefined]);
+  assert.deepEqual(f.completed, []);
+});
+
+test('restart resumes Remote on the verified refreshed binding before announcing Hooks', async () => {
+  const f = restartFixture({ remoteAttached: true });
+  const request = f.invoke();
+  f.validate(0);
+  f.validate(1);
+  await f.waitingForRemote.promise;
+  f.remoteReady.resolve();
+  assert.deepEqual(await request, f.opened);
+  const replacement = f.binding();
+  assert.notEqual(replacement.rpc, f.original.rpc);
+  assert.equal(replacement.sessionId, f.original.sessionId);
+  const resumed = f.restored[0];
+  assert.ok(resumed && runtime.sameRuntimeBinding(resumed, replacement));
+  assert.deepEqual(f.completed, [{ binding: replacement, announce: true }]);
+  assert.deepEqual(f.calls.slice(-4), ['assertUpdateRestorable', 'refresh', 'finishRemote', 'finishRuntimeReplacement']);
 });
 
 test('restart reopens the validated task with its saved session identity', async () => {
   const f = restartFixture();
   const request = f.invoke();
-  f.validate();
-  assert.deepEqual(await request, ['task-worktree', 'history.jsonl', false, false, 'main', 'same-session']);
-  assert.deepEqual(f.calls, ['assertIdle', 'remove', 'connect']);
+  await f.validations[0].started.promise;
+  await assert.rejects(f.invoke(), /Session operation in progress/);
+  f.validate(0);
+  f.validate(1);
+  assert.deepEqual(await request, f.opened);
+  assert.deepEqual(f.connectArgs, [['task-worktree', 'history.jsonl', false, false, 'main', 'same-session', 'task-project']]);
+  assert.deepEqual(f.calls, ['verifyTaskSession', 'assertIdle', 'verifyTaskSession', 'assertIdle', 'remove', 'connect']);
+});
+
+for (const [change, mutate] of [
+  ['renderer generation', 'reloadRenderer'], ['conversation presentation', 'changePresentation'], ['runtime revision', 'changeRevision'],
+] as const) {
+  test(`restart cannot use background-command consent after the ${change} changes`, async () => {
+    const f = restartFixture({ backgroundCommands: 1 });
+    const request = f.invoke();
+    f.validate(0);
+    await f.waitingForConfirmation.promise;
+    f[mutate]();
+    f.confirmation.resolve({ response: 1 });
+    await assert.rejects(request, /capability:restart-state-changed/);
+    assert.deepEqual(f.calls, ['verifyTaskSession', 'assertIdle', 'assertUpdateRestorable', 'confirm']);
+  });
+}
+
+test('restart rechecks confirmed background commands before stopping the saved session', async () => {
+  const f = restartFixture({ backgroundCommands: 1 });
+  const request = f.invoke();
+  f.validate(0);
+  f.validate(1);
+  await f.waitingForConfirmation.promise;
+  f.confirmation.resolve({ response: 1 });
+  assert.deepEqual(await request, f.opened);
+  assert.deepEqual(f.calls, ['verifyTaskSession', 'assertIdle', 'assertUpdateRestorable', 'confirm', 'verifyTaskSession',
+    'assertConfirmedRestartIdle', 'assertUpdateRestorable', 'remove', 'connect']);
 });
 
 function browserFixture(signedIn = false) {

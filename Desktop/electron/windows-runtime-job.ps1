@@ -1,9 +1,12 @@
 param([string]$Spec, [string]$Verify, [string]$PreviewJob, [int]$PreviewPort, [long]$PreviewStartedAt,
-  [string]$CheckNoPayload, [int]$RootPid)
+  [string]$CheckNoPayload, [int]$RootPid, [string]$BuildHookJob)
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
+$source = @'
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -43,6 +46,14 @@ public static class DfscRuntimeJob {
     public Startup Info;
     public IntPtr Attributes;
   }
+  [StructLayout(LayoutKind.Sequential)] struct HookCompletionPort {
+    public IntPtr Key, Port;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct HookPipeSecurity {
+    public int Length;
+    public IntPtr Descriptor;
+    public bool Inherit;
+  }
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int type, ref ExtendedLimits info, uint length);
@@ -63,6 +74,11 @@ public static class DfscRuntimeJob {
   [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll", EntryPoint="SetInformationJobObject", SetLastError=true)] static extern bool SetHookCompletionPort(IntPtr job, int type, ref HookCompletionPort info, uint length);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr CreateIoCompletionPort(IntPtr file, IntPtr port, UIntPtr key, uint threads);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetQueuedCompletionStatus(IntPtr port, out uint message, out UIntPtr key, out IntPtr value, uint timeout);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CreatePipe(out IntPtr read, out IntPtr write, ref HookPipeSecurity security, uint size);
+  [DllImport("kernel32.dll", SetLastError=true)] static extern bool WriteFile(IntPtr handle, byte[] bytes, uint length, out uint written, IntPtr overlapped);
   static void Require(bool success) { if (!success) throw new Win32Exception(Marshal.GetLastWin32Error()); }
   static string Quote(string value) {
     var text = new StringBuilder("\""); int slashes = 0;
@@ -157,6 +173,9 @@ public static class DfscRuntimeJob {
     } finally { CloseHandle(job); }
   }
   public static int Run(string name, string executable, string[] args, string cwd) {
+    var command = new StringBuilder(Quote(executable));
+    foreach (string arg in args) command.Append(" ").Append(Quote(arg));
+    if (command.Length + 1 > 32767) throw new InvalidOperationException("Runtime command line exceeds Windows limit");
     IntPtr job = CreateJobObject(IntPtr.Zero, name);
     if (job == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
     ProcessInfo process = new ProcessInfo();
@@ -175,8 +194,6 @@ public static class DfscRuntimeJob {
       jobList = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobList, job);
       Require(UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x2000D), jobList, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero));
       startup.Attributes = attributes;
-      var command = new StringBuilder(Quote(executable));
-      foreach (string arg in args) command.Append(" ").Append(Quote(arg));
       // Atomic job assignment also covers cancellation during process creation.
       Require(CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080004, IntPtr.Zero, cwd, ref startup, out process));
       Console.Out.WriteLine("{\"type\":\"dfsc_runtime_job\",\"job\":\"" + name.Replace("\\", "\\\\") + "\",\"pid\":" + process.Pid + "}");
@@ -197,8 +214,206 @@ public static class DfscRuntimeJob {
       CloseHandle(job);
     }
   }
+
+  const int HookMemberLimit = 2048;
+  static Accounting HookAccounting(IntPtr job) {
+    Accounting info;
+    Require(QueryInformationJobObject(job, 1, out info, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero));
+    return info;
+  }
+  static void RememberHookMember(IntPtr job, Dictionary<int, IntPtr> members, int pid) {
+    if (pid <= 0 || members.ContainsKey(pid) || members.Count == HookMemberLimit) return;
+    IntPtr process = OpenProcess(0x101000, false, pid); // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if (process == IntPtr.Zero) return;
+    bool belongs;
+    if (IsProcessInJob(process, job, out belongs) && belongs) members.Add(pid, process);
+    else CloseHandle(process);
+  }
+  static bool ObserveHookMember(IntPtr job, IntPtr port, Dictionary<int, IntPtr> members, uint wait) {
+    uint message; UIntPtr key; IntPtr value;
+    if (!GetQueuedCompletionStatus(port, out message, out key, out value, wait)) {
+      if (Marshal.GetLastWin32Error() == 258) return false;
+      throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    if (message == 6) RememberHookMember(job, members, value.ToInt32()); // JOB_OBJECT_MSG_NEW_PROCESS
+    return true;
+  }
+  static void SnapshotHookMembers(IntPtr job, Dictionary<int, IntPtr> members) {
+    int bytes = 8 + IntPtr.Size * HookMemberLimit;
+    IntPtr list = Marshal.AllocHGlobal(bytes);
+    try {
+      // An incomplete list is not proof either way; the lifetime count below must still match.
+      if (!QueryJobList(job, 3, list, (uint)bytes, IntPtr.Zero)) return;
+      int count = Marshal.ReadInt32(list, 4);
+      if (count < 0 || count > HookMemberLimit) throw new InvalidDataException();
+      for (int i = 0; i < count; i++) RememberHookMember(job, members, Marshal.ReadIntPtr(list, 8 + IntPtr.Size * i).ToInt32());
+    } finally { Marshal.FreeHGlobal(list); }
+  }
+  static bool ReleaseHookJob(IntPtr job, IntPtr port, Dictionary<int, IntPtr> members) {
+    uint assigned = uint.MaxValue;
+    try {
+      assigned = HookAccounting(job).TotalProcesses;
+      for (int i = 0; i < HookMemberLimit && ObserveHookMember(job, port, members, 0); i++) {}
+      SnapshotHookMembers(job, members);
+    } finally {
+      Require(TerminateJobObject(job, 0));
+    }
+    var waiting = Stopwatch.StartNew();
+    foreach (IntPtr member in members.Values)
+      if (WaitForSingleObject(member, (uint)Math.Max(0, 5000 - waiting.ElapsedMilliseconds)) != 0) return false;
+    var after = HookAccounting(job);
+    // Job accounting can say "empty" before process handles signal. It is only a coverage check.
+    return assigned == members.Count && after.TotalProcesses == assigned && after.ActiveProcesses == 0;
+  }
+  public static int RunHook(string token, string executable, string[] args, string cwd, byte[] payload, BinaryReader control) {
+    var command = new StringBuilder(Quote(executable));
+    foreach (string arg in args) command.Append(" ").Append(Quote(arg));
+    if (command.Length + 1 > 32767) return DfscHookJob.NotStarted;
+    var cancelled = 0;
+    var payloadDelivered = payload.Length == 0 ? 1 : 0;
+    var watch = new Thread(() => {
+      try { control.ReadByte(); } catch (IOException) {}
+      Interlocked.Exchange(ref cancelled, 1);
+    });
+    watch.IsBackground = true;
+    watch.Start();
+    IntPtr job = IntPtr.Zero, port = IntPtr.Zero, attributes = IntPtr.Zero, list = IntPtr.Zero, inheritance = IntPtr.Zero;
+    IntPtr read = IntPtr.Zero, write = IntPtr.Zero;
+    var process = new ProcessInfo();
+    var members = new Dictionary<int, IntPtr>();
+    bool initialized = false, released = false;
+    int result = DfscHookJob.NotStarted;
+    try {
+      job = CreateJobObject(IntPtr.Zero, null);
+      Require(job != IntPtr.Zero);
+      var limits = new ExtendedLimits(); limits.Basic.Flags = 0x2000;
+      Require(SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(typeof(ExtendedLimits))));
+      port = CreateIoCompletionPort(new IntPtr(-1), IntPtr.Zero, UIntPtr.Zero, 1);
+      Require(port != IntPtr.Zero);
+      var completion = new HookCompletionPort { Key = job, Port = port };
+      Require(SetHookCompletionPort(job, 7, ref completion, (uint)Marshal.SizeOf(typeof(HookCompletionPort))));
+      var security = new HookPipeSecurity { Length = Marshal.SizeOf(typeof(HookPipeSecurity)), Inherit = true };
+      Require(CreatePipe(out read, out write, ref security, 0));
+      Require(SetHandleInformation(write, 1, 0));
+      var startup = new StartupEx(); startup.Info.Size = (uint)Marshal.SizeOf(typeof(StartupEx)); startup.Info.Flags = 0x100;
+      startup.Info.Input = read; startup.Info.Output = GetStdHandle(-11); startup.Info.Error = GetStdHandle(-12);
+      var inherited = new [] {startup.Info.Input, startup.Info.Output, startup.Info.Error};
+      inheritance = Marshal.AllocHGlobal(IntPtr.Size * inherited.Length);
+      for (int i = 0; i < inherited.Length; i++) {
+        Require(SetHandleInformation(inherited[i], 1, 1));
+        Marshal.WriteIntPtr(inheritance, i * IntPtr.Size, inherited[i]);
+      }
+      IntPtr size = IntPtr.Zero;
+      InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
+      attributes = Marshal.AllocHGlobal(size);
+      Require(InitializeProcThreadAttributeList(attributes, 2, 0, ref size)); initialized = true;
+      list = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(list, job);
+      Require(UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x2000D), list, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero));
+      Require(UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x20002), inheritance, new IntPtr(IntPtr.Size * inherited.Length), IntPtr.Zero, IntPtr.Zero));
+      startup.Attributes = attributes;
+      if (Thread.VolatileRead(ref cancelled) == 0) {
+        Require(CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08080004, IntPtr.Zero, cwd, ref startup, out process));
+        members.Add(unchecked((int)process.Pid), process.Process);
+        CloseHandle(read); read = IntPtr.Zero;
+        if (payload.Length == 0) { CloseHandle(write); write = IntPtr.Zero; }
+        else {
+          IntPtr send = write;
+          var writer = new Thread(() => {
+            try {
+              uint written;
+              if (WriteFile(send, payload, (uint)payload.Length, out written, IntPtr.Zero) && written == payload.Length)
+                Interlocked.Exchange(ref payloadDelivered, 1);
+            }
+            finally { CloseHandle(send); }
+          });
+          writer.IsBackground = true;
+          writer.Start(); write = IntPtr.Zero;
+        }
+        Console.Out.WriteLine("{\"type\":\"dfsc_hook_job\",\"token\":\"" + token + "\",\"pid\":" + process.Pid + "}");
+        Console.Out.Flush();
+        if (Thread.VolatileRead(ref cancelled) == 0) {
+          if (ResumeThread(process.Thread) == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+          while (Thread.VolatileRead(ref cancelled) == 0) {
+            uint state = WaitForSingleObject(process.Process, 0);
+            if (state == 0) {
+              uint code; Require(GetExitCodeProcess(process.Process, out code));
+              result = code == 0 && Thread.VolatileRead(ref payloadDelivered) != 0 ? DfscHookJob.Complete : DfscHookJob.Failed;
+              break;
+            }
+            if (state != 258) throw new InvalidOperationException();
+            ObserveHookMember(job, port, members, 10);
+          }
+        }
+        if (Thread.VolatileRead(ref cancelled) != 0) result = DfscHookJob.Cancelled;
+      }
+    } catch {
+      if (process.Process != IntPtr.Zero) result = DfscHookJob.Failed;
+    } finally {
+      if (process.Process != IntPtr.Zero) {
+        try { released = ReleaseHookJob(job, port, members); } catch {}
+      }
+      if (process.Thread != IntPtr.Zero) CloseHandle(process.Thread);
+      foreach (IntPtr member in members.Values) CloseHandle(member);
+      if (read != IntPtr.Zero) CloseHandle(read);
+      if (write != IntPtr.Zero) CloseHandle(write);
+      if (initialized) DeleteProcThreadAttributeList(attributes);
+      if (attributes != IntPtr.Zero) Marshal.FreeHGlobal(attributes);
+      if (list != IntPtr.Zero) Marshal.FreeHGlobal(list);
+      if (inheritance != IntPtr.Zero) Marshal.FreeHGlobal(inheritance);
+      if (port != IntPtr.Zero) CloseHandle(port);
+      if (job != IntPtr.Zero) CloseHandle(job);
+    }
+    return process.Process == IntPtr.Zero || released ? result : 1;
+  }
+}
+public static class DfscHookJob {
+  // These statuses are emitted only by the trusted supervisor, never copied from payload exit status.
+  public const int Complete = 41, Cancelled = 42, Failed = 43, NotStarted = 44;
+  static readonly Encoding StrictUtf16 = new UnicodeEncoding(false, false, true);
+  static byte[] ReadExact(BinaryReader reader, int size) {
+    byte[] data = reader.ReadBytes(size);
+    if (data.Length != size) throw new EndOfStreamException();
+    return data;
+  }
+  static string ReadText(BinaryReader reader) {
+    string value = StrictUtf16.GetString(ReadExact(reader, reader.ReadUInt16() * 2));
+    if (value.IndexOf('\0') >= 0) throw new InvalidDataException();
+    return value;
+  }
+  public static int Main() {
+    var control = new BinaryReader(Console.OpenStandardInput(0), Encoding.UTF8, true);
+    string token, executable, cwd;
+    string[] args;
+    byte[] payload;
+    try {
+      int size = control.ReadInt32();
+      if (size < 3 || size > 140 * 1024) throw new InvalidDataException();
+      using (var reader = new BinaryReader(new MemoryStream(ReadExact(control, size), false))) {
+        if (reader.ReadByte() != 2) throw new InvalidDataException();
+        int count = reader.ReadUInt16();
+        if (count > 24) throw new InvalidDataException();
+        token = ReadText(reader); executable = ReadText(reader); cwd = ReadText(reader);
+        Guid guid;
+        if (!Guid.TryParseExact(token, "D", out guid)) throw new InvalidDataException();
+        args = new string[count];
+        for (int i = 0; i < count; i++) args[i] = ReadText(reader);
+        if (reader.BaseStream.Position != reader.BaseStream.Length) throw new InvalidDataException();
+      }
+      int payloadSize = control.ReadInt32();
+      if (payloadSize < 0 || payloadSize > 4 + 144 * 1024) throw new InvalidDataException();
+      payload = ReadExact(control, payloadSize);
+    } catch {
+      return NotStarted;
+    }
+    return DfscRuntimeJob.RunHook(token, executable, args, cwd, payload, control);
+  }
 }
 '@
+if ($BuildHookJob) {
+  Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly $BuildHookJob
+  exit 0
+}
+Add-Type -TypeDefinition $source
 try {
   if ($CheckNoPayload) {
     if ($CheckNoPayload -notmatch '^Local\\DFSC-[a-f0-9-]{36}$' -or $RootPid -lt 1) { exit 2 }

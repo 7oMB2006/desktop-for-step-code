@@ -15,7 +15,7 @@ const initialUpdates = (): Record<string, PluginUpdateState> => ({
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 export function usePluginUpdatePreview({ readCatalog, replaceCatalog, onRestart, language }: {
-  readCatalog(): CapabilityCatalog; replaceCatalog(value: CapabilityCatalog): void; onRestart(): Promise<void>; language: string;
+  readCatalog(): CapabilityCatalog; replaceCatalog(value: CapabilityCatalog): void; onRestart(): Promise<boolean>; language: string;
 }) {
   const initial = useRef<CapabilityCatalog | undefined>(undefined);
   if (!initial.current) initial.current = structuredClone(readCatalog());
@@ -58,9 +58,10 @@ export function usePluginUpdatePreview({ readCatalog, replaceCatalog, onRestart,
     } finally { if (run === generation.current) working.current = false; }
   };
   const restart = async () => {
-    await onRestart();
+    if (!await onRestart()) return false;
     setItems(current => Object.fromEntries(Object.entries(current).map(([id, state]) =>
       [id, state.phase === 'updated' ? { ...state, restartRequired: false } : state])));
+    return true;
   };
   const reset = () => {
     generation.current++; working.current = false; failed.current = false; attempts.current = 0;

@@ -925,9 +925,9 @@ try {
   assert.equal(await page.getByRole('button', { name: '卸载插件', exact: true }).isEnabled(), true);
   await page.getByRole('button', { name: '卸载插件', exact: true }).click();
   const busyRemoval = page.getByRole('dialog', { name: '卸载插件', exact: true });
-  await busyRemoval.getByText('需要重新检查', { exact: true }).waitFor();
-  await busyRemoval.locator('.pc-update-reasons').getByText(/有会话仍有任务或受保护的运行状态/).waitFor();
-  assert.ok(await busyRemoval.locator('.pc-update-sessions li').count() > 0);
+  await busyRemoval.getByRole('button', { name: '空闲后自动卸载', exact: true }).waitFor();
+  const waitingPeer = busyRemoval.locator('.pc-update-sessions li').filter({ hasText: 'Relatum' });
+  await waitingPeer.getByText('等待会话空闲，非插件占用', { exact: true }).waitFor();
   assert.equal(await busyRemoval.getByRole('button', { name: /^(释放占用并卸载|卸载插件)$/ }).count(), 0);
   await busyRemoval.getByRole('button', { name: '取消', exact: true }).click();
   await busyRemoval.waitFor({ state: 'hidden' });
@@ -935,7 +935,7 @@ try {
   assert.deepEqual(await executableReceipt(), updatedExecutableReceipt);
   assert.deepEqual(JSON.parse(await readFile(join(executableRoot, 'step.plugin.json'), 'utf8')), nextExecutableManifest);
   await assertBusyRemoteRetained(peer.runtimeId);
-  checks.push('streaming-peer-blocks-executable-removal-in-read-only-preflight-and-backend-refuses-session-busy-with-receipt-intact');
+  checks.push('streaming-peer-offers-wait-but-blocks-direct-executable-removal-with-receipt-intact');
   await page.getByRole('button', { name: '全部插件', exact: true }).click();
   await page.getByRole('tab', { name: '市场来源', exact: true }).click();
   await page.getByRole('button', { name: '添加市场', exact: true }).click();

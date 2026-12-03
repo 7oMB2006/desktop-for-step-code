@@ -13,7 +13,8 @@ test('draft normalization restores preset values and bounds custom data', () => 
   assert.deepEqual(normalizeInterfaceSettings({ preset: 'custom', thinkingExpanded: true, toolsExpanded: 'yes', performanceVisible: false }), {
     preset: 'custom', hideProcess: false, thinkingExpanded: true, toolsExpanded: false, performanceVisible: false, groupTools: true, compactProcess: false,
   });
-  for (const value of [null, [], 42, { preset: 'invalid' }]) assert.deepEqual(normalizeInterfaceSettings(value), selectInterfacePreset('standard'));
+  for (const value of [undefined, null, {}, [], 42, { preset: 'invalid' }]) assert.deepEqual(normalizeInterfaceSettings(value), selectInterfacePreset('simple'));
+  for (const preset of ['standard', 'detailed'] as const) assert.deepEqual(normalizeInterfaceSettings({ preset }), selectInterfacePreset(preset));
 });
 
 test('IPC validation rejects invalid interface patches and drops unrelated fields', () => {

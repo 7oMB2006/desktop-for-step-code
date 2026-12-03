@@ -66,6 +66,24 @@ and themed hover and keyboard focus. Keep the selection underline separate from
 the hover surface; browser and terminal close buttons remain separate targets.
 Compact inspectors can reduce horizontal padding without removing the focus ring.
 
+## Desktop Hooks
+
+Settings > Hooks lists project-scoped event handlers and required protections,
+trusted local scripts, action resources and metadata-only activity. An
+unavailable required protection remains visible and retains an explicit disable
+action. Declarative rules and project import remain separate. Plugin Center
+shows a handler's event, origins, extra fields, amendments and actions before
+project authorization. A required protection is opt-in for before-execution
+handlers; upgrading does not silently remove it. Action bindings select an
+existing resource of the correct type in the selected project.
+Local script review shows the selected file, interpreter, digest and exact
+arguments, and states that the script runs with the user's permissions outside
+a sandbox. Commands and HTTP destinations use host-owned selection and native
+confirmation, with cancel as the default. The plugin workspace presents
+authorized structured output as text without executing a plugin frontend or
+showing results from another project. Reuse native form controls, the shared
+disclosure motion and chevron, the four-pixel focus gutter and reduced motion.
+
 ## Form Focus Visibility
 
 The #262 softened focus ring is the default for ordinary form fields across
@@ -267,9 +285,18 @@ provenance from English template wording or rewrite unmarked historical messages
 
 Summary MCP switches edit the same persistent per-server configuration as Settings.
 Live connection counts remain runtime-owned. Saved changes show Restart pending
-until an explicit idle-session restart applies them; running work and scheduled
+until an explicit session restart applies them; cancellation keeps them pending.
+Running work and scheduled
 hosts keep their existing restart guards. Switches have no tooltip, retain their
 compact footprint and expose a larger invisible hit target.
+
+If background shell commands are the only blocker to a manual runtime restart,
+show a localized native warning with Cancel as the default and Escape action.
+Name which work stops, what is preserved and any temporary Remote pause. Confirm
+only for the same session and worker; recheck state before replacing it. Unknown
+state never offers a force option. Plugin update, removal and idle recycling
+never inherit this confirmation. Plugin maintenance distinguishes a running
+background command from an active conversation turn in the affected-session list.
 
 Runtime tool startup never reserves a transcript banner or auto-opens details.
 Only failures or unconfirmed cleanup mark the existing sidebar Plugins entry
@@ -828,6 +855,30 @@ Session context menus provide Copy session reference through the existing main-p
 
 Sidebar navigation follows Codex-style grouping: independent sessions appear in their own collapsible section, followed by remembered project directories with indented history rows and per-directory new-session actions. A session's history cannot create a project entry by itself. Session dates and message counts live in tooltips. Session names use the explicit name, then the first user message, in both the sidebar and title bar. Project context menus open the directory in Explorer and rename its displayed label without moving the folder. Session context menus rename, archive, copy references and branch sessions. Sidebar Branch copies the selected saved, idle session's complete persisted history through the upstream SessionManager API before loading it in a new worker, so restoring a cold source cannot append metadata to the original. It does not open/read-mark the source. The new session inherits effective permissions, keeps the same workspace, uses a unique branch name and leaves drafts and other active tasks intact. Empty, running and approval-waiting targets cannot be branched. This does not create a Git branch or isolate project files.
 
+Edit project in the project menu opens a native dialog with a primary source and
+optional additional folders. Use the native directory picker and keep changes
+in the dialog until Save; Cancel and Escape discard the draft and restore
+trigger focus. A conversation belongs to at most one sidebar project even when
+multiple projects reference the same folder. Changing the primary affects the
+default working directory for new local conversations, not existing working
+directories, grouping, or running processes. Context > Status shows the working
+directory and available additional sources separately.
+
+Source paths are context for subsequent local turns, not extra tool permissions,
+project trust, instructions loaded from additional folders, or copies in an
+isolated worktree. Remote sessions, external tasks, and Cron turns retain their
+own execution scope. Removing a source does not delete files or move history.
+Changing the primary retires the old directory's Desktop Hook grants; extra
+folders never grant Hook authority. If isolated worktree conversations still
+depend on the original primary, keep it registered and show an inline error
+on Save. Additional folders remain editable.
+
+When the unfiltered Independent sessions section is empty, its heading opens an
+independent proposal via the same action as File > New independent session.
+This does not create a worker or saved history. The icon and zero count stay in
+place; the tooltip and accessible description name the action. A search or label
+filter never turns the heading into a new-session action.
+
 Independent sessions always remain the first sidebar section, followed by pinned projects and ordinary projects. Archived sessions live only in Settings > Archived, grouped by project with an independent-session group, search and project filtering. Opening an archived title does not restore it; Unarchive returns it to its saved sidebar group and manual order. Single-session and all-archive permanent deletion execute directly without a secondary confirmation. The current session, active tasks and non-archived IDs are protected; deletion unlinks validated Desktop-profile JSONL history only, never project files. Project context menus pin/unpin whole projects; the pinned heading has no add-project button. Projects always have a persisted fixed order, and reopening a project cannot promote it. Sessions default to persisted manual order; General offers manual or recently updated first without discarding the saved manual order. New sessions enter at the top of their own group without reordering older rows. Primary-button long press drags sessions within their group and projects within their pinned/ordinary section, with a compact label preview, insertion line and edge scrolling. Drag completion never activates the row. Escape cancels; Alt+Up/Down provides keyboard reordering. Switching sessions or receiving output does not disturb manual positions.
 
 Session-operation notices occupy the second row below the window bar and center within the main conversation view, not the whole window. Content-sized neutral bubbles enter with cubic easing and follow sidebar/right-panel layout changes. Archive includes View and Undo; Undo restores the session and replaces the same bubble with normal text and a small green check, removing its actions and smoothly reducing its width without repeating the entrance. Success expires after three seconds, with hover/focus pausing. Copy and branch use the same surface. MCP warnings use an amber icon, retain the original diagnostic and provide View MCP; full diagnostic history stays in Settings. Reduced-motion skips the entrance, resize and content fade.
@@ -855,6 +906,12 @@ The diff inspector's source and base pickers use Electron native radio menus, wi
 Context, Changes and Conversation navigation share the `right-panel-header` visual primitive: 52px height, 20px left/12px right padding, 13px semibold title and 26px close/action buttons. Navigation follows Context's 344px full-height neutral inspector surface and divided, unframed rows; code diffs retain their wider reading surface. Wide layouts consume the existing right gutter before reserving space. Narrow inspectors are nonmodal, leaving visible transcript and composer controls interactive. Navigation retains cubic enter/exit, its right-rail anchor, trackless scrolling and original per-turn timestamps. Summary retains its separate hanging-board treatment.
 
 Conversation navigation lists the newest saved turn first, retaining the original chronological numbers. The transcript and ruler remain oldest-first. Compaction only changes the model's working context, shown in the Context panel; the transcript and navigation follow the saved history of the active branch instead.
+
+Long transcripts keep lightweight, chronological message anchors. Message content
+mounts around the viewport, including in saved-reading and search previews.
+The current tail and explicit restore, search, navigation, focus and selection
+targets remain available. Replacing offscreen content with its measured space
+does not discard messages, change copied prose or change the model's context.
 
 Inspection-oriented right panels share a header expand/restore control. Context and Changes expand leftward across the main view while retaining the window bar, sidebar and right rail; this is not native window fullscreen. Both directions use 260ms cubic width transitions, disabled during native window resizing and under reduced motion. Expansion preserves the mounted content, filters, disclosures and reading position where the resized scroll range permits. Context uses a centered, bounded reading surface and two-column statistics when space permits. Covered conversation controls are inert. Escape first restores the inspector and returns focus to its expand control; closing or switching tools clears expansion. Future inspection tools should reuse this convention. Conversation navigation deliberately has no expand control, and its row backgrounds and pointer targets span the full panel width with padding inside each row. Summary remains outside this convention.
 
@@ -971,6 +1028,20 @@ Queues are worker-scoped and held in memory in the main process, not in the mode
 Steering immediately moves the selected draft out of the queue chip into a right-aligned transcript receipt below the ongoing response and its working indicator. The receipt preserves the normal user-message/quote presentation and adds a small pulsing "Sent / Awaiting agent" status. RPC acknowledgement alone does not remove it: the matching upstream user-message event replaces it with authoritative history, after which subsequent agent output follows that user message. Receipts survive renderer reload and session switching without inventing model history. Stopping or disconnecting displays a static waiting/unconfirmed status rather than claiming delivery. While the queue docks the live-diff trigger at the right, its popover right-aligns with that trigger and opens leftward into the main view; the centered mode remains centered. Open popovers follow the trigger through its cubic relocation.
 
 The composer accepts file selection, pasted images and file drops. Dropping files over the active conversation transcript highlights the composer as the destination and adds them to the current draft without sending. PNG/JPEG/WebP images are inline model inputs; other regular files are explicit local path references for runtime tools, not natively parsed document inputs. The ten attachment slots are shared by images and files. Limits are 10 MiB per image, 20 MiB for all images in a message, and 50 MiB per other file. File paths remain behind opaque IDs in the main process.
+
+If a plain-text paste would exceed the prompt limit after replacing the
+selection and serializing existing quotes, stage just that paste as a UTF-8
+text attachment (up to 1 MiB). Do not insert it into the editor, replace the
+selection or send automatically. Reuse the existing attachment strip, remove
+action and read-only File Preview, including Copy. The file stays with the
+original composer across navigation. While saving, prevent that composer from
+sending or steering; Stop remains independent. On failure retain the original
+in the originating window for explicit copy (or save for larger text), retry or
+discard. An unresolved paste keeps its draft available across conversation
+switches in that window, even when the composer is otherwise empty. It does not
+copy the original to another window or save it separately. Do not send partial
+content or expand runtime file permissions. Pasted text previews are scoped to
+their conversation, and a delivered attachment remains available from history.
 
 The `desktop_session_attachments` tool lets the main Agent list or export user images from its own conversation's saved active branch, including inputs before compaction. Export defaults to the latest image-bearing user message; explicit selection uses a stable message ID and optional one-based image index. It preserves the received bytes and order and returns only temporary paths and metadata. Hidden inputs, assistant images, tool screenshots, and other branches or conversations are excluded. A bounded Desktop-owned cache reuses paths for repeated exports and clears the files on worker disconnect or app quit. Normal file tool and output permissions still apply.
 
@@ -1119,14 +1190,16 @@ Detailed keeps thinking on separate rows and groups adjacent ordinary tools.
 All presets fold tool details and enable the performance strip. Custom can
 disable the strip, show individual tool rows or expand thinking while it streams.
 Thinking expansion and grouping options are inactive while process rows are hidden.
-The default for missing preferences is Standard. Settings are stored in the
-Desktop profile, not browser localStorage or the personal Step Code profile.
+Missing preferences and explicit reset use Simple. Existing saved selections
+are preserved. Settings are stored in the Desktop profile, not browser
+localStorage or the personal Step Code profile.
 
 Main conversations and saved-reading previews use the same presentation.
 Manual disclosure choices survive subsequent streaming/snapshot updates.
 Choosing any preset (including the active one), resetting or changing a custom
-option reapplies the current defaults to already mounted historical records.
-Only disclosure state is reset; prose and runtime state are not remounted.
+option reapplies the current defaults to ordinary records. Manual disclosures
+for imported tools and their groups do not reset. Prose and runtime state are
+not remounted for a preset change.
 Ordinary tool groups never cross thinking boundaries; compact process groups
 can contain both thinking and tools. Neither crosses prose, image or turn
 boundaries. Approval, missing-result, Subagent, Workflow, Plan, structured
@@ -1134,8 +1207,21 @@ questions and peer-delivery records remain separate. Errors remain separate
 except for ordinary tool failures in Simple. Group
 summaries count actual operations without model-generated narration or inferred
 validation success. Partial tool output remains pending until the final event.
-Expanding a group retains its trigger and uses cubic motion with a reduced-motion
-fallback. Dedicated right-panel inspectors retain their existing detailed view.
+Adjacent imported calls with matching saved results use a separate, neutral
+Historical tools disclosure in all presets and Custom, independent of ordinary
+tool grouping or expansion defaults. It is initially closed. It never joins
+live groups, crosses the original boundaries or implies a successful outcome.
+Prose, failures, missing records and dedicated interactions stay separate.
+Imported tool group contents unmount after closing. Very large tool and compact
+process groups mount a bounded page of records on expansion, preserving
+individual outcomes, original order and manual disclosures.
+Expanding a group retains its trigger. Expanded multi-record tool and process
+groups add a secondary, theme-accented Collapse process action at the end. The
+action closes only that group with the same cubic motion as the header and
+returns keyboard focus to the header. Keep the following prose in place when
+visible, otherwise keep the header in view. Explicit scrolling takes priority,
+and reduced motion applies the same position correction without animation.
+Dedicated right-panel inspectors retain their existing detailed view.
 Single-line thinking previews use the latest nonempty paragraph's first line
 while live and the first paragraph's first line when settled. Markdown emphasis
 markers are omitted only from previews. Automatic completion folding never

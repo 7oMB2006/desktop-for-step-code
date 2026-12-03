@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileReferenceMessage } from '../electron/attachment-utils';
-import { attachmentPresentation } from '../src/attachment-references';
+import { attachmentPresentation, pastedTextReferenceId } from '../src/attachment-references';
 
 test('generated bilingual attachments map to names while preserving the exact draft and raw prompt', () => {
   const files = process.platform === 'win32'
@@ -28,4 +28,12 @@ test('ordinary prose, incomplete blocks and unmatched filenames stay visible', (
   for (const text of ['hello a.doc', raw + '\nMore prose', raw.slice(0, -1), raw.replace('("a.doc")', '("b.doc")'),
     raw.replace(JSON.stringify(path), '"relative/a.doc"'), '```\n' + raw + '\n```'])
     assert.equal(attachmentPresentation(text), undefined);
+});
+test('pasted text history identifies the generated file layout on both platforms', () => {
+  const id = '01234567-2222-4333-8444-abcdeffedcba';
+  assert.equal(pastedTextReferenceId(`C:\\profile\\attachments\\pasted-text\\${id}\\pasted-text.txt`), id);
+  assert.equal(pastedTextReferenceId(`/profile/attachments/pasted-text/${id}/pasted-text.txt`), id);
+  for (const path of ['/tmp/pasted-text.txt', `/attachments/pasted-text/staging/${id}/pasted-text.txt`,
+    `/attachments/pasted-text/${id}/pasted-text.txt.exe`, '/attachments/pasted-text/../pasted-text.txt'])
+    assert.equal(pastedTextReferenceId(path), undefined);
 });

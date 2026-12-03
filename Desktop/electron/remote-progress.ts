@@ -16,7 +16,7 @@ export interface RemoteWorkerStatus {
 }
 
 function waitingLabel(request: UIRequest, worker: RemoteWorkerState): string {
-  if (request.runtimeId !== undefined && request.runtimeId !== worker.id) return '待本机输入 / Local input';
+  if (request.desktopLocalOnly || request.runtimeId !== undefined && request.runtimeId !== worker.id) return '待本机输入 / Local input';
   const approval = permissionApprovalPresentation(request, worker.messages, 'en', worker.id);
   if (approval) return approval.operation === 'project' ? '待项目授权 / Project trust'
     : approval.operation === 'question' ? '待允许提问 / Question permission' : '待审批 / Approval';

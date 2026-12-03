@@ -1,7 +1,7 @@
 import type { Message, RuntimeEvent, UIRequest } from '../src/contracts';
 import { remoteCommands, remoteWorkspaceLimit, type RemoteAction, type RemoteImage, type RemoteProject, type RemoteSession, type RemoteSnapshot } from '../src/remote';
 import { remoteSessionList, type RemoteListProject, type RemoteListSession } from '../src/remote-session-list';
-import type { SessionRuntime, WorkerTransport } from './session-runtimes';
+import { runtimeBinding, sameRuntimeBinding, type RuntimeBinding, type SessionRuntime, type WorkerTransport } from './session-runtimes';
 import { uniquePendingApprovalCall } from './approval-call-identity';
 import { taskOutcome } from './task-outcome';
 import { permissionApprovalPresentation, redactApprovalText } from '../src/approval-presentation';
@@ -41,6 +41,7 @@ export interface RemoteHost {
   loadImages?(channel: RemoteChannel, bindingId: string, messageId: string, keys: string[], valid: () => boolean): Promise<RemoteImage[]>;
   sendImage?(channel: RemoteChannel, bindingId: string, sessionId: string, worker: SessionRuntime, path: string, valid: () => boolean, signal?: AbortSignal): Promise<{ messageId: string }>;
   stop(worker: SessionRuntime): Promise<void>;
+  ownershipChanged?(worker: SessionRuntime): void;
   respond(worker: SessionRuntime, answer: Record<string, unknown>): void;
   open(url: string): Promise<void>;
 }
@@ -67,7 +68,7 @@ interface Binding {
 }
 export interface RemoteMaintenanceLease {
   ready: Promise<void>;
-  finish(worker?: SessionRuntime): Promise<boolean>;
+  finish(replacement?: RuntimeBinding): Promise<boolean>;
 }
 class RemoteMaintenanceError extends Error {}
 interface Decision { target: Target; id: string; request: UIRequest; signature: string; key: string; expiresAt: number; expired?: boolean; timer?: NodeJS.Timeout }
@@ -118,7 +119,7 @@ function assistantText(message?: Message) {
 export function remoteDecision(request: UIRequest, worker: SessionRuntime): {
   title: string; text: string; options: string[]; signature: string; form?: RemoteFormField[];
 } | undefined {
-  if (request.runtimeId !== worker.id || request.projectTrust || request.messageStyle || (request.message?.length ?? 0) > 8000) return;
+  if (request.runtimeId !== worker.id || request.desktopLocalOnly || request.projectTrust || request.messageStyle || (request.message?.length ?? 0) > 8000) return;
   const question = questionnaire(request), plan = planReview(request);
   const refinements = request.method === 'input' && request.title === 'Desktop Plan refinements';
   if (question || plan || refinements) {
@@ -364,6 +365,7 @@ export class RemoteManager {
       && target.worker.launch?.goal?.status !== 'active');
     if (!idle) throw new Error('Eight sessions are already attached. Finish a task before opening another.');
     binding.targets.delete(idle.session.sessionId); idle.worker.remoteAttached = false;
+    this.host.ownershipChanged?.(idle.worker);
     void this.channel?.request('sessionScope', { bindingId: binding.id, sessionKey: idle.session.sessionId, active: false }).catch(() => {});
     for (const [token, decision] of this.decisions) if (decision.target === idle) {
       clearTimeout(decision.timer);
@@ -379,6 +381,7 @@ export class RemoteManager {
     this.makeRoom(binding);
     const target = this.target(worker, session);
     worker.remoteAttached = true; binding.targets.set(session.sessionId, target); this.ref(binding, session.sessionId);
+    this.host.ownershipChanged?.(worker);
     void this.channel?.request('sessionScope', { bindingId: binding.id, sessionKey: session.sessionId, active: true }).catch(() => {});
     return target;
   }
@@ -456,6 +459,7 @@ export class RemoteManager {
     clearTimeout(target.timer);
     this.clearReceipts(target, true);
     target.worker.remoteAttached = false;
+    this.host.ownershipChanged?.(target.worker);
     binding.targets.delete(target.session.sessionId);
     for (const [key, card] of this.cards) if (card.sessionKey === target.session.sessionId) this.cards.delete(key);
     for (const [token, decision] of this.decisions) if (decision.target === target) {
@@ -542,31 +546,42 @@ export class RemoteManager {
     return { ready, finish: async replacement => {
       if (finished) return false;
       finished = true;
-      let activated = false;
+      let activated = false, restored = false;
+      let fresh: Target | undefined;
       try {
         await ready;
-        if (!replacement || binding.accountReselection || !active() || !binding.workspaces.includes(workspace)) return false;
-        const validReplacement = () => replacement.status === 'connected' && !replacement.failed && !replacement.interrupted
-          && !replacement.pendingUI.size && this.host.worker(replacement.id, sessionId) === replacement
+        if (!replacement || replacement.sessionId !== sessionId) return false;
+        const worker = replacement.worker;
+        const validReplacement = () => active() && !binding.accountReselection && binding.workspaces.includes(workspace)
+          && sameRuntimeBinding(replacement, runtimeBinding(worker)) && worker.status === 'connected'
+          && !worker.failed && !worker.interrupted && !worker.pendingUI.size && this.host.worker(worker.id, sessionId) === worker
           && this.host.sessions().some(session => session.sessionId === sessionId && session.workspace === workspace
-            && session.runtimeId === replacement.id);
+            && session.runtimeId === worker.id);
         if (!validReplacement()) return false;
         activated = true;
         await channel.request('sessionScope', { ...scope, active: true });
-        if (!active() || !validReplacement()) return false;
-        const fresh = this.target(replacement, target.session);
-        binding.targets.set(sessionId, fresh); replacement.remoteAttached = true;
-        if (wasCurrent && this.routing === route && !binding.current && !binding.selecting) {
-          binding.current = fresh; this.routing = Promise.resolve(fresh);
-        }
+        if (!validReplacement()) return false;
+        fresh = this.target(worker, target.session);
+        binding.targets.set(sessionId, fresh); worker.remoteAttached = true;
+        this.host.ownershipChanged?.(worker);
+        if (wasCurrent && this.routing === route && !binding.current && !binding.selecting) binding.current = fresh;
         this.publish();
-        activated = false;
-        if (binding.current === fresh) await this.saveSelection(binding);
-        return this.binding === binding && binding.targets.get(sessionId) === fresh;
+        if (binding.current === fresh && !await this.saveSelection(binding)) return false;
+        if (!validReplacement() || binding.targets.get(sessionId) !== fresh) return false;
+        if (binding.current === fresh && this.routing === route && !binding.selecting) this.routing = Promise.resolve(fresh);
+        restored = true;
+        return true;
       } catch { return false; }
       finally {
         // Keep this session fenced until cleanup has been sent to the same helper.
-        if (activated && this.binding === binding && this.channel === channel)
+        if (!restored && fresh && this.binding === binding && binding.targets.get(sessionId) === fresh) {
+          this.retiredTargets.add(fresh);
+          this.dropTarget(binding, fresh);
+          if (binding.current === fresh) { binding.current = undefined; binding.unconfirmed = true; }
+          this.publish();
+          await this.saveSelection(binding);
+        }
+        if (!restored && activated && this.binding === binding && this.channel === channel)
           await channel.request('sessionScope', { ...scope, active: false }).catch(() => {});
         if (this.maintenance.get(sessionId) === entry) this.maintenance.delete(sessionId);
         if (this.binding === binding && this.routing === route && !binding.current) {
@@ -611,6 +626,7 @@ export class RemoteManager {
     const cleanup: Promise<void>[] = [];
     for (const target of this.binding?.targets.values() ?? []) {
       target.worker.remoteAttached = false; clearTimeout(target.timer);
+      this.host.ownershipChanged?.(target.worker);
       for (const messageId of target.receipts.keys()) cleanup.push(this.reaction(messageId, false, this.binding, channel));
       target.receipts.clear();
     }
@@ -1218,11 +1234,14 @@ export class RemoteManager {
   }
   queueEvent(worker: SessionRuntime, queueId: string, event: QueueReceiptEvent) {
     for (const [messageId, receipt] of this.receipts) if (receipt.target.worker === worker && receipt.queueId === queueId) {
-      receipt.state = event === 'removed' ? 'removed' : event === 'delivered' ? 'delivered' : event;
+      receipt.state = event === 'rejected' ? 'unknown' : event;
       if (event === 'removed') this.receipts.delete(messageId);
-      if ((event === 'dispatching' || event === 'delivered' || event === 'unknown')
-        && this.binding?.targets.get(receipt.target.session.sessionId) === receipt.target)
-        void this.reaction(messageId, true, this.binding, this.channel, event === 'unknown' ? 'unknown' : 'running');
+      if (this.binding?.targets.get(receipt.target.session.sessionId) === receipt.target) {
+        if (event === 'dispatching' || event === 'delivered' || event === 'unknown' || event === 'rejected')
+          void this.reaction(messageId, true, this.binding, this.channel, receipt.state === 'unknown' ? 'unknown' : 'running');
+        if (event === 'rejected') this.send({ key: this.platform.uuid(), title: 'Input blocked / 输入被拦截',
+          text: 'Hook 拦截了这条排队消息。草稿保留在 Desktop，请在那里检查后再手动发送。 / A Hook blocked this queued input. The draft is held in Desktop for manual review and resend.' });
+      }
     }
     const target = [...this.binding?.targets.values() ?? []].find(item => item.worker === worker);
     if (!target) return;
@@ -1392,6 +1411,7 @@ export class RemoteManager {
     this.clearReceipts(target, true);
     if (target.runId) this.finish(target, 'interrupted');
     clearTimeout(target.timer); worker.remoteAttached = false;
+    this.host.ownershipChanged?.(worker);
     binding.targets.delete(target.session.sessionId);
     void this.channel?.request('sessionScope', { bindingId: binding.id, sessionKey: target.session.sessionId, active: false }).catch(() => {});
     for (const [token, decision] of this.decisions) if (decision.target === target) {

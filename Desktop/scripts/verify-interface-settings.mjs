@@ -20,6 +20,8 @@ try {
   await page.goto(url);
   const modes = page.getByRole('region', { name: '界面复杂度', exact: true });
   await modes.waitFor();
+  assert.equal(await modes.getByRole('button', { name: '简洁', exact: true }).getAttribute('aria-pressed'), 'true');
+  await modes.getByRole('button', { name: '标准', exact: true }).click();
   await page.waitForTimeout(400);
   const proseGap = () => modes.locator('.response-text').evaluateAll(elements => elements[1].getBoundingClientRect().top - elements[0].getBoundingClientRect().bottom);
   const standardGap = await proseGap();
@@ -48,7 +50,7 @@ try {
   await page.screenshot({ path: 'test-results/interface-simple-light.png' });
   await modes.getByRole('button', { name: '详细', exact: true }).click();
   assert.equal(await modes.getByRole('switch', { name: '思考时展开，结束后收起' }).isChecked(), false);
-  assert.equal(await modes.getByRole('switch', { name: '工具详情默认展开' }).isChecked(), false);
+  assert.equal(await modes.getByRole('switch', { name: '普通工具详情默认展开' }).isChecked(), false);
   assert.equal(await modes.getByRole('switch', { name: '显示性能与用量统计' }).isChecked(), true);
   assert.equal(await modes.locator('.process-tool[open]').count(), 0);
   assert.equal(await modes.locator('.compact-process').count(), 0);
@@ -84,10 +86,10 @@ try {
   await page.reload();
   await modes.waitFor();
   assert.equal(await modes.locator('.interface-custom.is-active').count(), 1);
-  assert.equal(await modes.getByRole('switch', { name: '工具详情默认展开' }).isChecked(), false);
+  assert.equal(await modes.getByRole('switch', { name: '普通工具详情默认展开' }).isChecked(), false);
   assert.equal(await modes.getByRole('switch', { name: '显示性能与用量统计' }).isChecked(), false);
-  await modes.getByRole('button', { name: '恢复标准预设' }).click();
-  assert.equal(await modes.getByRole('button', { name: '标准', exact: true }).getAttribute('aria-pressed'), 'true');
+  await modes.getByRole('button', { name: '恢复默认预设' }).click();
+  assert.equal(await modes.getByRole('button', { name: '简洁', exact: true }).getAttribute('aria-pressed'), 'true');
   // Typography reset must not overwrite the separate interface draft.
   await modes.getByRole('button', { name: '详细', exact: true }).click();
   const navigation = page.getByRole('navigation', { name: '设置分类' });

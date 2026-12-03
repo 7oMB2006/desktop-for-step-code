@@ -23,6 +23,7 @@ await mkdir(sessions, { recursive: true });
 await mkdir(output, { recursive: true });
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   language: 'zh', theme: 'light', workspaces: [project, failureProject], workspace: project,
+  interfaceSettings: { preset: 'standard' },
 }));
 await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: {

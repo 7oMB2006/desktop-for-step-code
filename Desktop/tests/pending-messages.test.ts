@@ -355,6 +355,157 @@ test('RPC acknowledgement retains the sent receipt until an authoritative matchi
   assert.deepEqual(queue.list(worker).map(item => item.message), ['next']);
   assert.equal(worker.queued, true);
 });
+test('private queue rejection is scoped to the dispatch transport, session and exact attempt', async () => {
+  const sent: Record<string, unknown>[] = [];
+  const transports: { receive: (event: RuntimeEvent) => void; rpc: WorkerTransport }[] = [];
+  const emitted: RuntimeEvent[] = [], pluginPackets: RuntimeEvent[] = [];
+  const events: [string, string][] = [];
+  const pool = new SessionRuntimes(event => { emitted.push(event); }, receive => {
+    const sessionId = `queue-session-${transports.length}`;
+    const rpc: WorkerTransport = {
+      start() {}, stop: async () => {}, respond() {},
+      request: async (type, args) => {
+        if (type === 'get_state') return { sessionId, isStreaming: false };
+        if (type === 'get_messages') return { messages: [] };
+        if (type === 'get_available_models') return { models: [] };
+        if (type === 'prompt') sent.push(args!);
+        return {};
+      },
+    };
+    transports.push({ receive, rpc });
+    return rpc;
+  }, {
+    desktopHookPacket: (_worker, _rpc, event) => { pluginPackets.push(event); return false; },
+    desktopHookQueueRejected: (worker, receipt) => { queue.rejected(worker, receipt); },
+  });
+  const queue = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)), undefined, undefined,
+    (_worker, id, event) => events.push([id, event]),
+    (worker, payload, valid, dispatched, source, attempt) =>
+      pool.submitPrompt(worker, payload, false, undefined, valid, dispatched, false, source, attempt));
+  const packet = (worker: SessionRuntime, receipt: unknown, change: Partial<RuntimeEvent> = {}) => ({
+    type: 'desktop_hook_queue_rejected', version: 1, sessionId: worker.state?.sessionId, receipt, ...change,
+  });
+  try {
+    const worker = await pool.open('node', 'step', 'queue-workspace', {});
+    const peer = await pool.open('node', 'step', 'peer-workspace', {});
+    const [owner, other] = transports;
+    await pool.submitPrompt(worker, { message: 'direct', desktopHookQueueReceipt: 'injected' });
+    assert.equal(sent[0].desktopHookQueueReceipt, undefined);
+    sent.length = 0;
+    worker.busy = true;
+    const first = queue.enqueue(worker, 'same', { message: 'same', desktopHookQueueReceipt: 'injected' });
+    const second = queue.enqueue(worker, 'same', { message: 'same' });
+    await queue.steer(worker, first, 0);
+    await queue.steer(worker, second, 0);
+    const [firstAttempt, secondAttempt] = sent.map(args => args.desktopHookQueueReceipt);
+    assert.notEqual(firstAttempt, secondAttempt);
+    assert.notEqual(firstAttempt, 'injected');
+
+    other.receive(packet(peer, firstAttempt));
+    owner.receive(packet(peer, firstAttempt));
+    owner.receive(packet(worker, firstAttempt, { version: 2 }));
+    owner.receive(packet(worker, 'injected'));
+    worker.rpc = other.rpc;
+    owner.receive(packet(worker, firstAttempt));
+    worker.rpc = owner.rpc;
+    assert.deepEqual(queue.list(worker).map(row => row.sending), [true, true]);
+
+    owner.receive(packet(worker, firstAttempt));
+    owner.receive(packet(worker, firstAttempt));
+    assert.deepEqual(queue.list(worker).map(({ id, version, sending }) => [id, version, sending]),
+      [[first, 1, false], [second, 0, true]]);
+    assert.deepEqual(events, [[first, 'dispatching'], [second, 'dispatching'], [first, 'rejected']]);
+    assert.equal(queue.delivered(worker, 'same'), true, 'Successful identical input must consume only the still-sending draft');
+    assert.deepEqual(queue.list(worker).map(row => row.id), [first]);
+    assert.ok(![...emitted, ...pluginPackets].some(event => event.type === 'desktop_hook_queue_rejected'),
+      'The private receipt must never reach renderer events or the plugin bridge');
+  } finally {
+    await pool.stopAll();
+  }
+});
+
+test('rejection before acknowledgement keeps FIFO and preserves a fresh explicit retry across a late RPC error', async () => {
+  const { worker } = fixture();
+  worker.state = { ...worker.state, isStreaming: true, sessionId: 'queue-session' };
+  const errors: unknown[] = [], events: [string, string][] = [];
+  const attempts: { payload: Record<string, unknown>; id: string; ack: () => void; fail: (error: Error) => void }[] = [];
+  const queue = new PendingMessages(() => {}, (_worker, error) => errors.push(error),
+    (message, files) => `${message}\nfiles:${files.join(',')}`, undefined,
+    (_worker, id, event) => events.push([id, event]), (_worker, payload, valid, dispatched, _source, id) => {
+      assert.equal(valid(), true);
+      dispatched();
+      return new Promise<void>((ack, fail) => { attempts.push({ payload, id, ack, fail }); });
+    });
+  const first = queue.enqueue(worker, 'held', { message: 'held', images: [{ data: 'retained-image' }] }, ['retained-path']);
+  const second = queue.enqueue(worker, 'next', { message: 'next' });
+  const third = queue.enqueue(worker, 'last', { message: 'last' });
+  const initial = queue.steer(worker, first, 0);
+  assert.equal(queue.rejected(worker, attempts[0].id), true);
+  assert.equal(queue.rejected(worker, attempts[0].id), false);
+  assert.deepEqual(queue.list(worker).map(({ id, version, attachmentCount }) => [id, version, attachmentCount]),
+    [[first, 1, 2], [second, 0, 0], [third, 0, 0]]);
+  assert.throws(() => queue.edit(worker, first, 0, 'stale'), /changed/);
+  queue.edit(worker, first, 1, 'explicit retry');
+  const retry = queue.steer(worker, first, 2);
+  assert.notEqual(attempts[0].id, attempts[1].id);
+  assert.equal(queue.rejected(worker, attempts[0].id), false);
+  assert.equal(attempts[1].payload.message, 'explicit retry\nfiles:retained-path');
+  assert.deepEqual(attempts[1].payload.images, [{ data: 'retained-image' }]);
+  attempts[0].fail(new Error('late initial RPC error'));
+  await initial;
+  assert.equal(queue.list(worker)[0].sending, true, 'Older settlement cannot overwrite the retry');
+  attempts[1].ack();
+  await retry;
+  assert.equal(queue.rejected(worker, attempts[1].id), true);
+  worker.busy = false;
+  await tick();
+  assert.deepEqual(attempts.map(item => item.payload.message), ['held', 'explicit retry\nfiles:retained-path', 'next']);
+  queue.delivered(worker, 'next');
+  attempts[2].ack();
+  await tick();
+  assert.deepEqual(attempts.map(item => item.payload.message), ['held', 'explicit retry\nfiles:retained-path', 'next', 'last']);
+  queue.delivered(worker, 'last');
+  attempts[3].ack();
+  await tick();
+  queue.resumed(worker);
+  await queue.drain(worker);
+  assert.equal(attempts.length, 4, 'Running or explicitly resuming the queue never retries a rejected draft');
+  assert.deepEqual(queue.list(worker).map(({ id, version, sending, attachmentCount }) => [id, version, sending, attachmentCount]),
+    [[first, 3, false, 2]]);
+  assert.deepEqual(events.filter(([, event]) => event !== 'dispatching'),
+    [[first, 'rejected'], [first, 'rejected'], [second, 'delivered'], [third, 'delivered']]);
+  assert.deepEqual(errors, []);
+  assert.equal(worker.operations, 0);
+  assert.equal(worker.submissions, 0);
+});
+
+test('a rejected idle drain stays editable and is not retried when ordinary activity resumes the queue', async () => {
+  const { worker } = fixture();
+  worker.busy = false;
+  worker.state = { ...worker.state, isStreaming: false, sessionId: 'queue-session' };
+  const sent: string[] = [];
+  const queue = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)),
+    undefined, undefined, undefined, async (_worker, payload, valid, dispatched, _source, attempt) => {
+      assert.ok(valid());
+      dispatched();
+      sent.push(String(payload.message));
+      if (payload.message === 'blocked at initial admission') {
+        assert.equal(queue.rejected(worker, attempt), true);
+        throw new Error('Desktop Hook blocked this prompt');
+      }
+    });
+  const rejected = queue.enqueue(worker, 'blocked at initial admission', { message: 'blocked at initial admission' });
+  await queue.drain(worker);
+  const later = queue.enqueue(worker, 'another draft', { message: 'another draft' });
+  queue.resumed(worker);
+  await queue.drain(worker);
+  assert.deepEqual(sent, ['blocked at initial admission', 'another draft']);
+  assert.deepEqual(queue.list(worker).map(({ id, version, sending }) => [id, version, sending]),
+    [[rejected, 1, false], [later, 0, true]]);
+  queue.edit(worker, rejected, 1, 'still editable');
+  assert.equal(queue.list(worker)[0].message, 'still editable');
+});
+
 test('only steering an active response marks the consumed user message, scoped to its worker and timestamp', async () => {
   const { worker, queue } = fixture({ consume: false });
   const id = queue.enqueue(worker, 'same', { message: 'same' });

@@ -1,0 +1,45 @@
+.project-sources-dialog { width: min(520px, calc(100vw - 32px)); }
+.project-sources-dialog .project-sources-name { color: var(--muted); }
+.project-sources-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 20px 0 7px;
+}
+.project-sources-heading h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.project-sources-heading button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12px;
+}
+.project-sources-heading button:hover:not(:disabled) { background: var(--surface); }
+.project-source-list {
+  margin: 0;
+  padding: 4px;
+  max-height: min(280px, 42dvh);
+  overflow: auto;
+  scroll-padding-block: 5px;
+  overscroll-behavior: contain;
+  border-block: 1px solid var(--border);
+  list-style: none;
+}
+.project-source-list li { display: flex; align-items: center; gap: 9px; padding: 9px 4px; }
+.project-source-list li + li { border-top: 1px solid var(--border); }
+.project-source-list li > svg { flex-shrink: 0; color: var(--muted); }
+.project-source-location { flex: 1; min-width: 0; }
+.project-source-location strong { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; font-weight: 600; }
+.project-source-location small { color: var(--danger, #ba2828); font-size: 11px; font-weight: 500; }
+.project-source-location code { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.project-source-actions { display: flex; gap: 6px; }
+.project-source-actions .icon-button { flex: 0 0 26px; width: 26px; height: 26px; min-height: 26px; }
+.project-sources-dialog .project-sources-note { margin-top: 14px; font-size: 12px; }
+.project-sources-dialog footer { margin-top: 20px; }

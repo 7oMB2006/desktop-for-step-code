@@ -2,12 +2,13 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { RotateCcw, Settings2 } from 'lucide-react';
 import type { CapabilityCatalog } from './capabilities';
 import type { DesktopBridge, SessionSummary } from './contracts';
+import { capabilityErrorText } from './capability-errors';
 import { DisclosureChevron } from './DisclosureChevron';
 import { McpIcon } from './McpIcon';
 
 export function SummaryMcp({ servers, language, busy, revision, onChanged, onRestart, onManage }: {
   servers?: SessionSummary['mcp']; language: 'zh' | 'en'; busy: boolean; revision?: number;
-  onChanged?: () => Promise<void>; onRestart?: () => Promise<void>; onManage?: () => void;
+  onChanged?: () => Promise<void>; onRestart?: () => Promise<boolean>; onManage?: () => void;
 }) {
   const bridge: Pick<DesktopBridge, 'capabilityCatalog' | 'capabilityMutate'> | undefined = window.desktop;
   const [open, setOpen] = useState(false);
@@ -48,8 +49,9 @@ export function SummaryMcp({ servers, language, busy, revision, onChanged, onRes
     if (operation.current || busy || !onRestart) return;
     operation.current = true; setPending(true); setError('');
     try { await onRestart(); }
-    catch {
-      if (alive.current) setError(t('未能重启，请先结束运行任务；定时宿主需在定时任务中处理。', 'Could not restart. Finish running work; manage scheduled hosts in Schedules first.'));
+    catch (error) {
+      if (alive.current) setError(/capability:[a-z-]+/u.test(String(error)) ? capabilityErrorText(error, language === 'zh')
+        : t('未能重启，请先结束运行任务；定时宿主需在定时任务中处理。', 'Could not restart. Finish running work; manage scheduled hosts in Schedules first.'));
     } finally { operation.current = false; if (alive.current) setPending(false); }
   };
   const changed = servers?.some(server => {

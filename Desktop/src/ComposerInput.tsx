@@ -17,6 +17,7 @@ interface Props {
   value: string; disabled: boolean; placeholder: string; label: string; language: 'zh' | 'en';
   onChange: (value: string) => void;
   onPaste: (event: ClipboardEvent<HTMLDivElement>) => void;
+  onTextPaste?: (text: string, draft: string, selection: ReturnType<typeof composerSelection>) => boolean;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
 }
 export function ComposerInput(props: Props) {
@@ -98,6 +99,17 @@ export function ComposerInput(props: Props) {
           if (references.current.length) updateReferenceSelection(editor.state);
           element.dispatchEvent(new Event('select', { bubbles: true }));
         }
+      },
+      handleDOMEvents: {
+        paste(editor, event) {
+          const handler = latest.current.onTextPaste;
+          if (!handler || !editor.editable || event.clipboardData?.files.length) return false;
+          const text = event.clipboardData?.getData('text/plain');
+          // Decide before ProseMirror parses the clipboard or constructs a document.
+          if (!text || !handler(text, editor.state.doc.textContent, composerSelection(editor.state))) return false;
+          event.preventDefault();
+          return true;
+        },
       },
       handlePaste(editor, event) {
         if (event.clipboardData?.files.length) return true;

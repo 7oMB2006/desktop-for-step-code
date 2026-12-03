@@ -42,7 +42,7 @@ function Harness() {
     summary: (value: SessionSummary) => { currentSummary = value; setRevision(value => value + 1); },
     remount: () => setMountRevision(value => value + 1),
     resetDisclosures: () => setDisclosureRevision(value => value + 1),
-    disclosures: () => [...(disclosures ?? [])],
+    disclosures: () => disclosures && [...disclosures],
     restoreDisclosures: (entries: [string, { revision: string; expanded: boolean }][]) => setDisclosures(new Map(entries)),
     thought, command, result,
   } });
@@ -73,14 +73,16 @@ function Harness() {
       <button onClick={() => { document.documentElement.dataset.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; }}>亮 / 暗</button>
     </nav>
     <div className="disclosure-fixture-layout">
-      <div className="messages">
+      <div className={params.has('collapse') ? 'conversation fixture-collapse-scroll' : undefined}>
+        <div className="messages">
         <ConversationDisclosureMemory.Provider value={disclosures}>
           <ConversationMessages key={mountRevision} messages={messages} language={language} busy={busy} canEdit={false}
             interfaceSettings={selectInterfacePreset(preset)} interfaceRevision={disclosureRevision}
             openImage={() => {}} edit={async () => {}} branch={() => {}}
             onError={setTarget} onOpenSubagent={task => setTarget(task.task)}/>
         </ConversationDisclosureMemory.Provider>
-        {target && <p role="status">{target}</p>}
+          {target && <p role="status">{target}</p>}
+        </div>
       </div>
       <aside className="summary-board" aria-label={language === 'zh' ? '摘要' : 'Summary'}>
         <SummaryBoard key={revision} runtimeId="fixture" sessionId="fixture" language={language}

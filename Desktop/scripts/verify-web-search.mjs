@@ -69,7 +69,9 @@ try {
   await mkdir(root);
   await mkdir(evidence, { recursive: true });
   const address = `http://127.0.0.1:${server.address().port}`;
-  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [], autoSessionTitle: false }));
+  await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+    language: 'zh', theme: 'light', workspaces: [], autoSessionTitle: false, interfaceSettings: { preset: 'standard' },
+  }));
   await writeFile(join(root, 'config.toml'), [
     'defaultProvider = "fixture"', 'defaultModel = "fixture"', '[telemetry]', 'enabled = false',
     '[mcp_servers."steppage__steppage"]', 'enabled = false',
@@ -190,6 +192,7 @@ try {
 
   phase = 'reordering, fallback, and terminal auth failure';
   await openSearch();
+  const beforeEnablingTavily = await snapshot();
   await page.getByRole('button', { name: '配置 Tavily', exact: true }).click();
   await page.getByRole('switch', { name: '加入搜索顺序', exact: true }).click();
   await page.getByRole('button', { name: '保存', exact: true }).click();
@@ -205,6 +208,7 @@ try {
     const saved = await snapshot();
     assert.deepEqual(saved.order, [first, second]);
     assert.equal(saved.revision, revision);
+    return saved;
   };
   const dragTavilyUp = async () => {
     const grip = await tavily.locator('[data-order-grip]').boundingBox();
@@ -213,7 +217,7 @@ try {
     await page.mouse.down();
     await page.mouse.move(grip.x + grip.width / 2, target.y + target.height / 4, { steps: 6 });
   };
-  const before = await snapshot();
+  const before = await waitForOrder('searxng', 'tavily', beforeEnablingTavily.revision + 1);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await dialog.evaluate(element => Promise.all(element.getAnimations({ subtree: true })
     .filter(animation => Number.isFinite(animation.effect.getComputedTiming().endTime))
@@ -275,7 +279,9 @@ try {
   await page.screenshot({ path: join(evidence, 'catalog-narrow-dark.png') });
   await page.getByRole('button', { name: /^搜索顺序/ }).click();
   await page.locator('.web-search-pane').getByRole('switch', { name: '联网搜索', exact: true }).click();
-  await page.waitForFunction(async () => !(await window.desktop.webSearchSettings()).enabled);
+  await page.locator('.web-search-pane[aria-busy="false"]')
+    .getByRole('switch', { name: '联网搜索', exact: true, checked: false }).waitFor();
+  assert.equal((await snapshot()).enabled, false);
   await close();
   await submit('Search disabled fixture');
   assert.equal(searchTool(modelTurn('Search disabled fixture')), false);

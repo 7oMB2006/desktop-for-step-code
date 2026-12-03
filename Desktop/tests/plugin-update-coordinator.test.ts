@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
 import { PluginUpdateCoordinator } from '../electron/plugin-update-coordinator';
-import { RuntimeIdleError, runtimeBinding, sameRuntimeBinding,
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, RuntimeIdleError, runtimeBinding, sameRuntimeBinding,
   type RuntimeBinding, type RuntimeUpdateLease, type SessionRuntime, type SessionRuntimes } from '../electron/session-runtimes';
 import type { PluginUpdateOperation, PluginUpdateRequest } from '../src/plugin-update';
 import type { ToolStartup } from '../src/runtime-startup';
@@ -31,6 +31,7 @@ function fixture(config: {
   root?: string;
   scope?: 'runtime' | 'theme';
   workers?: { used?: boolean; busy?: boolean; disconnected?: boolean; unknownSummary?: boolean; missingHistory?: boolean;
+    backgroundCommands?: number | 'unknown';
     mcpStatus?: ToolStartup['status']; jobEmpty?: boolean; remote?: boolean }[];
   failReleaseAt?: number;
   failRestoreAt?: number;
@@ -41,6 +42,9 @@ function fixture(config: {
   failMutation?: boolean;
   remoteHandoff?: boolean;
   failForwarding?: boolean;
+  duringForwarding?: (owner: RuntimeBinding) => void;
+  releaseSupported?: boolean;
+  now?: () => number;
 } = {}) {
   const events: Event[] = [], restored: string[] = [], released: string[] = [];
   const enteredMutation = deferred(), finishMutation = deferred();
@@ -75,10 +79,15 @@ function fixture(config: {
     hasUnreleasedTransports: false,
     isBindingCurrent,
     readStartup(worker: SessionRuntime) { return worker.rpc.request('desktop_startup'); },
-    async assertIdle(worker: SessionRuntime) {
+    async assertIdle(worker: SessionRuntime, options: { stopHost?: boolean }) {
       record('idle', { runtimeId: worker.id });
       if (worker.status !== 'connected' || worker.busy || worker.operations || worker.stopping)
         throw new RuntimeIdleError('Session operation in progress');
+      if (options.stopHost) {
+        const backgroundCommands = config.workers?.[workers.indexOf(worker)]?.backgroundCommands;
+        if (backgroundCommands === 'unknown') throw new BackgroundCommandStateError('Unverified command count');
+        if (backgroundCommands) throw new BackgroundCommandsRunningError(backgroundCommands);
+      }
     },
     assertUpdateRestorable(worker: SessionRuntime) {
       if (config.workers?.[workers.indexOf(worker)]?.missingHistory)
@@ -112,6 +121,11 @@ function fixture(config: {
     isReleasedForUpdate(lease: RuntimeUpdateLease) {
       return confirmed.has(lease) && isBindingCurrent(lease) && lease.worker.status === 'disconnected' && lease.worker.mutating;
     },
+    finishRuntimeReplacement(binding: RuntimeBinding, announce: boolean) {
+      assert.ok(isBindingCurrent(binding));
+      record(announce ? `hook-open-${binding.worker.remoteAttached ? 'remote' : 'local'}` : 'hook-open-suppressed',
+        { runtimeId: binding.worker.id });
+    },
   } as unknown as SessionRuntimes;
   const checked: Checked = {
     scope: config.scope ?? 'runtime', status: 'compatible', stamp: 'configuration-stamp',
@@ -119,7 +133,7 @@ function fixture(config: {
   };
   const coordinator = new PluginUpdateCoordinator({
     root: config.root ?? 'C:/unused-coordinator-fixture',
-    pool, gate, releaseSupported: true,
+    pool, gate, releaseSupported: config.releaseSupported ?? true, now: config.now,
     recordName: config.removal ? 'removal-operation.json' : 'update-operation.json',
     mutationFailureUncertain: config.removal,
     async check() { checks++; return { ...checked }; },
@@ -138,10 +152,13 @@ function fixture(config: {
       pauseForMaintenance(worker: SessionRuntime) {
         record('remote-pause', { runtimeId: worker.id });
         worker.remoteAttached = false;
-        return { ready: Promise.resolve(), async finish(replacement?: SessionRuntime) {
+        return { ready: Promise.resolve(), async finish(replacement?: RuntimeBinding) {
           record('remote-finish', { runtimeId: worker.id });
           if (!replacement || config.failForwarding) return false;
-          replacement.remoteAttached = true;
+          assert.equal(replacement.worker, worker);
+          config.duringForwarding?.(replacement);
+          if (!isBindingCurrent(replacement)) return false;
+          worker.remoteAttached = true;
           return true;
         } };
       },
@@ -154,6 +171,8 @@ function fixture(config: {
       if (restores++ === config.failRestoreAt) throw new Error('Restoration failed');
       lease.worker.status = 'connected';
       confirmed.delete(lease);
+      lease.worker.rpc = { ...lease.rpc };
+      return runtimeBinding(lease.worker);
     },
     async refreshed() { refreshes++; record('refresh'); },
     async mutate(input, guard, proof) {
@@ -176,7 +195,7 @@ function fixture(config: {
   const state = coordinator as unknown as PrivateState;
   if (!config.realPersistence) state.persist = async () => { record('persist', { phase: state.operation?.phase }); };
   return {
-    coordinator, state, pool, gate, workers, events, restored, released, enteredMutation, finishMutation,
+    coordinator, state, pool, gate, workers, checked, events, restored, released, enteredMutation, finishMutation,
     record, locked: () => locked,
     counts: () => ({ queries, mutations, checks, refreshes }),
   };
@@ -284,11 +303,165 @@ for (const worker of [{ busy: true }, { disconnected: true }]) {
     const f = fixture({ removal: true, workers: [worker] });
     const preview = await f.coordinator.preflight(request);
     assert.equal(preview.readiness, 'blocked');
+    assert.equal(preview.canWaitForIdle, worker.busy ? true : undefined);
     await assert.rejects(f.coordinator.apply({ token: preview.token, release: true }), /operation-denied/);
     assert.equal(f.released.length, 0);
     assert.equal(f.counts().mutations, 0);
   });
 }
+
+async function removalWaitFixture(t: TestContext, config: Parameters<typeof fixture>[0] = {}) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-removal-wait-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, ...fixture({ removal: true, workers: [{ busy: true }], ...config, root }) };
+}
+
+test('removal names live background commands and waits for a confirmed natural exit', async t => {
+  const owner = { backgroundCommands: 2 };
+  const f = await removalWaitFixture(t, { workers: [owner, { used: false, backgroundCommands: 1 }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.readiness, 'blocked');
+  assert.equal(preview.canWaitForIdle, true);
+  assert.deepEqual(preview.blockers, ['background-commands-running']);
+  assert.equal(preview.sessions[0].reason, 'background-commands-running');
+  assert.equal(preview.sessions.length, 1, 'Unrelated background commands do not need to stop');
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  assert.deepEqual(f.released, []);
+  assert.equal(f.counts().mutations, 0);
+  owner.backgroundCommands = 0;
+  assert.equal(await f.coordinator.tickRemovalWait(), true);
+  assert.deepEqual(f.released, [f.workers[0].id]);
+  assert.equal((await f.coordinator.latest(request.id))?.installation, 'committed');
+});
+
+test('unverified background commands never offer unattended removal, even on a connected owner', async () => {
+  const f = fixture({ removal: true, workers: [{ backgroundCommands: 'unknown' }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.readiness, 'blocked');
+  assert.equal(preview.canWaitForIdle, undefined);
+  assert.deepEqual(preview.blockers, ['runtime-state-unknown']);
+  assert.equal(preview.sessions[0].status, 'unknown');
+  await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token }), /operation-denied/);
+});
+
+test('manual restart does not carry queued uninstall consent to a replacement transport in the same session', async t => {
+  const owner = { backgroundCommands: 1 };
+  const f = await removalWaitFixture(t, { workers: [owner] });
+  const preview = await f.coordinator.preflight(request);
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  owner.backgroundCommands = 0;
+  f.workers[0].rpc = { ...f.workers[0].rpc };
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  const current = await f.coordinator.latest(request.id);
+  assert.equal(current?.error, 'capability:runtime-changed');
+  assert.equal(current?.installation, 'unchanged');
+  assert.deepEqual(f.released, []);
+});
+
+test('one queued confirmation waits without locking, then releases and restores only owners', async t => {
+  const f = await removalWaitFixture(t, { workers: [{ busy: true }, {}, { used: false, busy: true }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.canWaitForIdle, true);
+  const [queued, duplicate] = await Promise.all([
+    f.coordinator.waitForRemoval({ token: preview.token }), f.coordinator.waitForRemoval({ token: preview.token }),
+  ]);
+  assert.equal(queued.phase, 'waiting');
+  assert.deepEqual(queued, duplicate);
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  assert.equal(f.gate.active, false);
+  assert.equal(f.events.some(event => ['persist', 'acquire', 'release', 'mutation'].includes(event.kind)), false);
+  f.workers[0].busy = false;
+  assert.equal(await f.coordinator.tickRemovalWait(), false, 'A busy non-owner still protects the shared write');
+  f.workers[2].busy = false;
+  assert.equal(await f.coordinator.tickRemovalWait(), true);
+  const result = await f.coordinator.latest(request.id);
+  assert.equal(result?.id, queued.id);
+  assert.equal(result?.phase, 'done');
+  assert.deepEqual([...f.released].sort(), [f.workers[0].id, f.workers[1].id].sort());
+  assert.deepEqual(f.restored, f.released);
+  assert.equal(f.counts().mutations, 1);
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token }), /stale/);
+});
+
+test('cancellation during a probe prevents automatic removal and is not replayed on restart', async t => {
+  const f = await removalWaitFixture(t);
+  const preview = await f.coordinator.preflight(request);
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  assert.equal(await fixture({ removal: true, root: f.root }).coordinator.latest(request.id), null);
+  f.workers[0].busy = false;
+  const readStartup = f.pool.readStartup.bind(f.pool), suspended = deferred();
+  f.pool.readStartup = async worker => { await suspended.promise; return readStartup(worker); };
+  const tick = f.coordinator.tickRemovalWait();
+  assert.equal(f.coordinator.cancelRemovalWait({ token: preview.token }).phase, 'cancelled');
+  suspended.resolve();
+  assert.equal(await tick, false);
+  assert.equal((await f.coordinator.latest(request.id))?.phase, 'cancelled');
+  assert.equal(f.counts().mutations, 0);
+  assert.deepEqual(f.released, []);
+});
+
+for (const scenario of ['new-owner', 'package-changed', 'ownership-unknown', 'expired'] as const) {
+  test(`a pending uninstall does not change anything when ${scenario}`, async t => {
+    let now = 1_000;
+    const f = await removalWaitFixture(t, { now: () => now });
+    const preview = await f.coordinator.preflight(request);
+    await f.coordinator.waitForRemoval({ token: preview.token });
+    f.workers[0].busy = false;
+    if (scenario === 'new-owner') f.workers[0].state!.sessionId = randomUUID();
+    if (scenario === 'package-changed') f.checked.identity = 'replacement-package';
+    if (scenario === 'ownership-unknown') f.workers[0].status = 'disconnected';
+    if (scenario === 'expired') now += 30 * 60_000;
+    assert.equal(await f.coordinator.tickRemovalWait(), false);
+    const result = await f.coordinator.latest(request.id);
+    assert.equal(result?.phase, 'attention');
+    assert.equal(result.installation, 'unchanged');
+    assert.equal(result.error, `capability:${({
+      'new-owner': 'runtime-changed', 'package-changed': 'stale',
+      'ownership-unknown': 'runtime-ownership-unknown', expired: 'removal-wait-expired',
+    })[scenario]}`);
+    assert.deepEqual(f.released, []);
+    assert.equal(f.counts().mutations, 0);
+  });
+}
+
+test('a new turn before the first release returns to waiting without exposing a terminal result', { timeout: 5000 }, async t => {
+  const f = await removalWaitFixture(t);
+  const preview = await f.coordinator.preflight(request);
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  f.workers[0].busy = false;
+  const assertIdle = f.pool.assertUpdateIdle.bind(f.pool);
+  f.pool.assertUpdateIdle = async () => { throw new RuntimeIdleError('Another turn started'); };
+  const persist = f.state.persist.bind(f.state), settling = deferred(), resume = deferred();
+  f.state.persist = async () => {
+    if (f.state.operation?.phase === 'attention') { settling.resolve(); await resume.promise; }
+    await persist();
+  };
+  const tick = f.coordinator.tickRemovalWait();
+  await settling.promise;
+  try { assert.equal((await f.coordinator.latest(request.id))?.phase, 'waiting'); }
+  finally { resume.resolve(); await tick; }
+  assert.deepEqual(f.released, []);
+  assert.equal(f.counts().mutations, 0);
+  f.pool.assertUpdateIdle = assertIdle;
+  await f.coordinator.tickRemovalWait();
+  assert.equal((await f.coordinator.latest(request.id))?.phase, 'done');
+});
+
+test('waiting for an unsupported release or an unknown owner is never offered or accepted', async () => {
+  const peers = [
+    fixture({ removal: true, releaseSupported: false, workers: [{ busy: true }] }),
+    fixture({ removal: true, workers: [{ disconnected: true }] }),
+    fixture({ workers: [{ busy: true }] }),
+  ];
+  for (const f of peers) {
+    const preview = await f.coordinator.preflight(request);
+    assert.equal(preview.canWaitForIdle, undefined);
+    await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token }), /operation-denied/);
+    assert.deepEqual(f.released, []);
+  }
+});
 
 test('preflight blocks an unsaved consumer without releasing any session', async () => {
   const f = fixture({ workers: [{ used: true, missingHistory: true }, { used: true }] });
@@ -331,6 +504,8 @@ for (const removal of [false, true]) {
     assert.deepEqual(f.events.filter(event => ['remote-pause', 'release', 'restore', 'remote-finish'].includes(event.kind))
       .map(event => [event.kind, event.runtimeId, event.locked]), ['remote-pause', 'release', 'restore', 'remote-finish']
       .map(kind => [kind, f.workers[0].id, true]));
+    assert.deepEqual(f.events.filter(event => event.kind.startsWith('hook-open')),
+      [{ kind: 'hook-open-remote', runtimeId: f.workers[0].id, locked: false }]);
     assert.equal(f.workers[1].remoteAttached, true);
   });
 }
@@ -341,6 +516,19 @@ test('Remote forwarding failure does not make a committed plugin operation retry
   const result = await f.coordinator.apply({ token: preview.token, release: true });
   assert.deepEqual([result.phase, result.installation, result.sessions[0].restoration, result.sessions[0].remote],
     ['attention', 'committed', 'restored', 'not-restored']);
+  assert.deepEqual(f.events.filter(event => event.kind.startsWith('hook-open')),
+    [{ kind: 'hook-open-suppressed', runtimeId: f.workers[0].id, locked: false }]);
+});
+
+test('transport replacement during Remote handoff cannot inherit restoration', async () => {
+  const f = fixture({ remoteHandoff: true, workers: [{ remote: true }],
+    duringForwarding: owner => { owner.worker.rpc = { ...owner.rpc }; } });
+  const preview = await f.coordinator.preflight(request);
+  const result = await f.coordinator.apply({ token: preview.token, release: true });
+  assert.deepEqual([result.phase, result.installation, result.sessions[0].restoration, result.sessions[0].remote],
+    ['attention', 'committed', 'unknown', 'not-restored']);
+  assert.equal(f.workers[0].remoteAttached, false);
+  assert.equal(f.events.some(event => event.kind.startsWith('hook-open')), false);
 });
 
 test('a new Remote attachment cannot extend previously confirmed restart scope', async () => {
@@ -464,6 +652,8 @@ test('a failed restoration does not prevent later leases from being restored', a
   const result = await f.coordinator.apply({ token: preview.token, release: true });
   assert.deepEqual(f.restored, f.workers.map(worker => worker.id));
   assert.deepEqual(result.sessions.map(session => session.restoration), ['failed', 'restored', 'restored']);
+  assert.deepEqual(f.events.filter(event => event.kind.startsWith('hook-open')).map(event => [event.kind, event.runtimeId]),
+    f.workers.slice(1).map(worker => ['hook-open-local', worker.id]));
   assert.equal(result.installation, 'committed');
   assert.equal(result.phase, 'attention');
   assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package update');

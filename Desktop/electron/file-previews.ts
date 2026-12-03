@@ -110,6 +110,7 @@ export class FilePreviews {
   }
   async resolve(target: FileTarget) {
     if (!target || typeof target !== 'object') throw new Error('Invalid file target');
+    if ('pastedTextId' in target) throw new Error('Pasted text only supports the attachment preview');
     if ('grantId' in target) {
       const grant = typeof target.grantId === 'string' && this.grants.get(target.grantId);
       if (!grant) throw new Error('Unknown file permission');

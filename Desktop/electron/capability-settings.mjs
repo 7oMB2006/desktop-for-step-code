@@ -12,6 +12,7 @@ import { compareConfigurationSchemas, compareHostedConfigurationSchemas, migrate
   validateConfigurationSnapshot } from './plugin-schema-update.mjs';
 import { capabilityFailureCode, capabilityFailureDetails, marketplaceFailureCode } from './capability-failure.mjs';
 import { auditPluginRelease } from './plugin-release.mjs';
+import { hasPluginHooks, readPluginHooks } from './plugin-hooks.mjs';
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -213,8 +214,13 @@ export function createCapabilitySettings(upstream, options) {
     if (await optionalFile(root, 'desktop-plugins/update-transaction.json', 65536))
       throw new CapabilityError('update-recovery-required');
   }
-  async function assertRelease(directory) {
+  async function assertRelease(directory, requireHooks = false) {
     if (!(await auditPluginRelease(directory)).ok) throw new CapabilityError('invalid-release');
+    const hooks = await readPluginHooks(directory);
+    // Retain the data-only contract across same-source updates, even if the
+    // candidate removes the marker. A different extension type needs reinstall.
+    if (requireHooks && !hooks) throw new CapabilityError('invalid-hooks');
+    return Boolean(hooks);
   }
   async function initialize() {
     await assertNoPendingUpdate();
@@ -924,7 +930,7 @@ export function createCapabilitySettings(upstream, options) {
         if (available.conflicts.has(requested)) throw new CapabilityError('plugin-conflict');
         await plainPath(entry.sourcePath, marketplacesDir);
         await rejectLinks(entry.sourcePath);
-        await assertRelease(entry.sourcePath);
+        const hookRelease = await assertRelease(entry.sourcePath, await hasPluginHooks(target));
         const stagingRoot = await plainPath(join(root, 'desktop-plugins'));
         const transaction = randomUUID(), transactionRoot = join(stagingRoot, `update-${transaction}`);
         await mkdir(transactionRoot);
@@ -932,7 +938,7 @@ export function createCapabilitySettings(upstream, options) {
         try {
           const result = await upstream.installMarketplacePlugin(entry, transactionRoot, { provision: false });
           const snapshot = join(transactionRoot, requested);
-          await assertRelease(snapshot);
+          await assertRelease(snapshot, hookRelease);
           const checked = await upstream.readStepPluginManifest(snapshot);
           const old = await upstream.readStepPluginManifest(target);
           if (!checked.manifest || checked.errors.length || !old.manifest || checked.manifest.id !== id
@@ -1049,7 +1055,7 @@ export function createCapabilitySettings(upstream, options) {
         if (available.conflicts.has(requested)) throw new CapabilityError('plugin-conflict');
         await plainPath(entry.sourcePath, marketplacesDir);
         await rejectLinks(entry.sourcePath);
-        await assertRelease(entry.sourcePath);
+        const hookRelease = await assertRelease(entry.sourcePath);
         const stagingRoot = await plainPath(join(root, 'desktop-plugins'));
         await mkdir(stagingRoot, { recursive: true });
         await plainPath(stagingRoot);
@@ -1060,7 +1066,7 @@ export function createCapabilitySettings(upstream, options) {
           const result = await upstream.installMarketplacePlugin(entry, staging, { provision: false });
           const snapshot = join(staging, requested);
           await rejectLinks(snapshot);
-          await assertRelease(snapshot);
+          await assertRelease(snapshot, hookRelease);
           const checked = await upstream.readStepPluginManifest(snapshot);
           if (!checked.manifest || checked.errors.length) throw new CapabilityError('invalid-input');
           const fingerprint = await packageFingerprint(snapshot);

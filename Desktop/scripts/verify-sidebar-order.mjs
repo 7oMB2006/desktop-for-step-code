@@ -244,6 +244,18 @@ try {
   assert.deepEqual(await projectOrder(page), [key(projects[1]), key(projects[2]), key(projects[0])]);
   await assert.rejects(page.evaluate(() => window.desktop.preferences({ workspaces: ['C:/not-remembered'] })), /Invalid workspace order/);
   mark('persisted project disclosure');
+  // Only an independent group with history can be folded.
+  const independentCwd = join(profile, 'workspaces', 'independent', 'sidebar-fixture');
+  const independentId = 'sidebar-independent';
+  const independentTimestamp = new Date().toISOString();
+  await mkdir(independentCwd, { recursive: true });
+  await writeFile(join(sessionsDir, `${independentId}.jsonl`), [
+    { type: 'session', version: 3, id: independentId, cwd: independentCwd, timestamp: independentTimestamp },
+    { type: 'message', id: 'user-1', parentId: null, timestamp: independentTimestamp,
+      message: { role: 'user', content: [{ type: 'text', text: 'Independent task' }], timestamp: Date.parse(independentTimestamp) } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_sessions_changed' }));
+  await page.locator(`.independent-group [data-reorder-id="${independentId}"]`).waitFor();
   await project(page, 1).locator('.workspace-toggle').click();
   await project(page, 2).locator('.workspace-toggle').click();
   const independentToggle = page.locator('.independent-group .workspace-toggle');

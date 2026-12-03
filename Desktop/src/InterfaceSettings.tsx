@@ -4,7 +4,7 @@ import { ConversationMessages } from './ConversationMessages';
 import { PerformanceBar } from './PerformanceBar';
 import type { Message } from './contracts';
 import type { RunMetrics } from './performance';
-import { normalizeInterfaceSettings, selectInterfacePreset, type InterfacePreferences, type InterfaceOptions, type InterfacePreset } from './interface-presets';
+import { defaultInterfacePreset, normalizeInterfaceSettings, selectInterfacePreset, type InterfacePreferences, type InterfaceOptions, type InterfacePreset } from './interface-presets';
 import './interface-settings.css';
 
 const previewRun: RunMetrics = {
@@ -18,6 +18,7 @@ export function InterfaceSettings({ language, value, onChange }: {
 }) {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const draft = normalizeInterfaceSettings(value);
+  const resetLabel = t('恢复默认预设', 'Reset interface preset');
   const [saving, setSaving] = useState(false);
   const [revision, setRevision] = useState(0);
   const update = async (next: InterfacePreferences) => {
@@ -29,9 +30,9 @@ export function InterfaceSettings({ language, value, onChange }: {
   const options: [keyof InterfaceOptions, string][] = [
     ['hideProcess', t('隐藏思考与普通工具过程', 'Hide thinking and ordinary tool activity')],
     ['thinkingExpanded', t('思考时展开，结束后收起', 'Expand while thinking, fold when finished')],
-    ['toolsExpanded', t('工具详情默认展开', 'Expand tool details by default')],
-    ['groupTools', t('合并连续工具记录', 'Group consecutive tool records')],
-    ['compactProcess', t('单行汇总思考与工具', 'Summarize thinking and tools in one row')],
+    ['toolsExpanded', t('普通工具详情默认展开', 'Expand ordinary tool details by default')],
+    ['groupTools', t('合并连续普通工具记录', 'Group consecutive ordinary tool records')],
+    ['compactProcess', t('单行汇总思考与普通工具', 'Summarize thinking and ordinary tools in one row')],
     ['performanceVisible', t('显示性能与用量统计', 'Show performance and usage')],
   ];
   const messages: Message[] = [
@@ -49,7 +50,7 @@ export function InterfaceSettings({ language, value, onChange }: {
   return <section className="interface-settings" aria-label={t('界面复杂度', 'Interface complexity')}>
     <div className="interface-heading">
       <h3>{t('界面复杂度', 'Interface complexity')}</h3>
-      <button type="button" className="icon-button" disabled={saving} aria-label={t('恢复标准预设', 'Reset interface preset')} data-tooltip={t('恢复标准预设', 'Reset interface preset')} onClick={() => void update(selectInterfacePreset('standard'))}><RotateCcw size={16}/></button>
+      <button type="button" className="icon-button" disabled={saving} aria-label={resetLabel} data-tooltip={resetLabel} onClick={() => void update(selectInterfacePreset(defaultInterfacePreset))}><RotateCcw size={16}/></button>
     </div>
     <div className="interface-grid">
       <div className="interface-controls">

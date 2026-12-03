@@ -36,9 +36,13 @@ async function fixture(t: test.TestContext, guardRecovery?: (id: string, recover
   let catalog: any = { plugins: [], available: [], mcp: [], skills: [], marketplaces: [], warnings: [] };
   let requestHook = async (_type: string, _args: any): Promise<any> => undefined;
   let stopHook = async () => {};
+  let beforeHookChange = async (_id?: string) => {};
+  let afterHookChange = () => {};
   const service = new CapabilityService({
     root, node: 'never-spawn', runtime: root, environment: () => ({}), guardRecovery,
     beforePluginMutation: () => { invalidations++; },
+    beforeHookPluginChange: id => beforeHookChange(id),
+    afterHookPluginChange: () => afterHookChange(),
     createWorker: () => {
       workers++;
       return {
@@ -65,6 +69,9 @@ async function fixture(t: test.TestContext, guardRecovery?: (id: string, recover
     setCatalog(value: any) { catalog = value; },
     setRequest(hook: typeof requestHook) { requestHook = hook; },
     setStop(hook: typeof stopHook) { stopHook = hook; },
+    setHookChange(before: typeof beforeHookChange, after: typeof afterHookChange) {
+      beforeHookChange = before; afterHookChange = after;
+    },
   };
 }
 
@@ -159,6 +166,36 @@ test('admitted executable writes revoke host leases only after ownership checks 
   await f.service.catalog();
   assert.equal(f.invalidations(), 1, 'passive catalog reads do not revoke leases');
 });
+
+for (const proof of ['released', 'unknown'] as const) {
+  test(`plugin removal does not start its writer until Hook release is confirmed (${proof})`, { timeout: 10000 }, async t => {
+    const f = await fixture(t);
+    const events: string[] = [];
+    let entered!: () => void, unblock!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const barrier = new Promise<void>(resolve => { unblock = resolve; });
+    f.setHookChange(async id => {
+      assert.equal(id, 'example');
+      events.push('drain');
+      entered();
+      await barrier;
+      if (proof === 'unknown') throw new Error('capability:release-unconfirmed');
+    }, () => { events.push('refresh-hooks'); });
+    f.setRequest(async type => { if (type === 'mutate') events.push('write'); });
+    const operation = f.service.mutate({ action: 'plugin-remove', id: 'example' }, async () => {
+      events.push('guard');
+      return () => { events.push('unlock'); };
+    });
+    const result = proof === 'released' ? operation : assert.rejects(operation, /release-unconfirmed/);
+    try {
+      await Promise.race([waiting, operation.then(() => assert.fail('Writer skipped the drain'))]);
+      assert.deepEqual(events, ['guard', 'drain']);
+      assert.equal(f.calls.some(call => call.type === 'mutate'), false);
+    } finally { unblock(); }
+    await result;
+    assert.deepEqual(events, ['guard', 'drain', ...(proof === 'released' ? ['write'] : []), 'unlock', 'refresh-hooks']);
+  });
+}
 
 test('next-start service switches preserve host leases and are not renderer scope exemptions', async t => {
   const f = await fixture(t);

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { SessionRuntimes, runtimeBinding, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { HistoryEntry } from '../electron/session-branching';
+import type { TaskWorkspace } from '../electron/task-workspaces';
 import type { Message, Model, PermissionPreset, RuntimeEvent, RuntimeState, SessionStats } from '../src/contracts';
 
 const original: Model = { provider: 'fixture', id: 'original', name: 'Original' };
@@ -144,7 +145,7 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
 
   return {
     pool, transports, events,
-    async open(name = `session-${sessions.size}`) {
+    async open(name = `session-${sessions.size}`, task?: TaskWorkspace, options?: RestoreOptions) {
       const messages: Message[] = [
         { role: 'user', content: `Question for ${name}`, timestamp: 1 },
         { role: 'assistant', content: `Saved answer for ${name}`, timestamp: 2, stopReason: 'stop' },
@@ -156,16 +157,17 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
         ...session.entries.map(entry => JSON.stringify(entry)),
       ].join('\n') + '\n', 'utf8');
       sessions.set(name, session);
-      next = { session, restoring: false };
-      const worker = await pool.open('node', 'step', root, {}, session.file);
+      next = { session, restoring: false, options };
+      const worker = task ? await pool.prepare('node', 'step', root, {}, session.file, undefined, true, { sessionId: name, workspace: task })
+        : await pool.open('node', 'step', root, {}, session.file);
       transports.at(-1)!.receive({ type: 'extension_ui_request', method: 'setStatus',
         statusKey: 'step-permission', statusText: 'Mode: Ask' });
       return worker;
     },
-    refresh(worker: SessionRuntime) {
+    refresh(worker: SessionRuntime, options?: RestoreOptions) {
       const session = sessions.get(worker.state!.sessionId!);
       assert.ok(session);
-      next = { session, restoring: true };
+      next = { session, restoring: true, options };
       return pool.refresh(worker, 'node', 'step', {});
     },
     restore(lease: RuntimeUpdateLease, options: RestoreOptions = {}) {
@@ -176,6 +178,42 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
     },
   };
 }
+
+const hookTask: TaskWorkspace = {
+  path: '/task', branch: 'task-branch', project: '/project', gitDirectory: '/project/.git/worktrees/task',
+  directoryIdentity: '1:2', gitDirectoryIdentity: '3:4', projectGitIdentity: '5:6',
+};
+
+test('cold task open and refresh only announce the verified session on the new transport', async t => {
+  const restored: WorkerTransport[] = [], opened: WorkerTransport[] = [];
+  const f = await fixture(t, {
+    validateWorkspace: async () => hookTask,
+    taskWorkspaceRestored: async (worker, verified, pending) => {
+      assert.equal(verified, hookTask);
+      assert.equal(pending, false);
+      restored.push(worker.rpc);
+    },
+    desktopHookOpened: worker => {
+      assert.equal(restored.at(-1), worker.rpc);
+      opened.push(worker.rpc);
+    },
+  });
+  await assert.rejects(f.open('wrong-session', hookTask, { changedSession: true }), /identity changed during startup/);
+  assert.equal(restored.length, 0);
+  const worker = await f.open('bound-session', hookTask);
+  assert.deepEqual(opened, [f.transports[1]]);
+  await f.refresh(worker);
+  assert.deepEqual(opened, [f.transports[1], f.transports[2]]);
+  await assert.rejects(f.refresh(worker, { changedSession: true }), /identity changed during startup/);
+  assert.deepEqual(restored, opened);
+  assert.equal(worker.status, 'disconnected');
+});
+
+test('cold task open refuses altered binding metadata before starting the transport', async t => {
+  const f = await fixture(t, { validateWorkspace: async () => ({ ...hookTask, gitDirectoryIdentity: '7:8' }) });
+  await assert.rejects(f.open('bound-session', hookTask), /association changed during startup/);
+  assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), []);
+});
 
 async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   const leases: RuntimeUpdateLease[] = [];
@@ -374,6 +412,75 @@ test('background update restoration preserves navigation, unread state, recency 
   assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
 });
 
+for (const outcome of ['local', 'remote', 'remote-failed', 'history-failed'] as const) {
+  test(`replacement Hook ownership follows confirmed restoration (${outcome})`, async t => {
+    const opened: { rpc: WorkerTransport; origin: string }[] = [];
+    const f = await fixture(t, { desktopHookOpened: worker => {
+      opened.push({ rpc: worker.rpc, origin: worker.remoteAttached ? 'remote' : 'local' });
+    } });
+    const worker = await f.open();
+    const initial = opened[0];
+    const lease = await release(f.pool, worker);
+    if (outcome === 'history-failed') {
+      await assert.rejects(f.restore(lease, { changedLeaf: true }), /history restoration is unconfirmed/);
+      assert.deepEqual(opened, [initial]);
+      assert.equal(worker.status, 'disconnected');
+      return;
+    }
+    const replacement = await f.restore(lease);
+    assert.notEqual(replacement.rpc, initial.rpc);
+    assert.ok(f.pool.isBindingCurrent(replacement));
+    assert.deepEqual(opened, [initial]);
+    await assert.rejects(f.pool.assertDesktopHookAdmission(worker, 'goal'), /restoration is not confirmed/);
+    worker.remoteAttached = outcome === 'remote';
+    f.pool.finishRuntimeReplacement(replacement, outcome !== 'remote-failed');
+    f.pool.finishRuntimeReplacement(replacement);
+    assert.deepEqual(opened, outcome === 'remote-failed' ? [initial] : [initial, { rpc: replacement.rpc, origin: outcome }]);
+    await f.pool.assertDesktopHookAdmission(worker, 'local');
+  });
+}
+
+test('release after a completed turn restores its saved reply even if the Desktop leaf is stale', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const transport = f.transports[0];
+  const question: Message = { role: 'user', content: 'New question', timestamp: 3 };
+  const answer: Message = { role: 'assistant', content: 'Just finished', timestamp: 4, stopReason: 'stop' };
+  const entries: HistoryEntry[] = [
+    { id: 'new-question', parentId: 'answer', type: 'message', message: question },
+    { id: 'new-answer', parentId: 'new-question', type: 'message', message: answer },
+  ];
+  await appendFile(transport.session.file, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  transport.session.entries.push(...entries);
+  transport.entries.push(...entries);
+  transport.session.leafId = transport.leafId = 'new-answer';
+  transport.receive({ type: 'message_end', message: question });
+  transport.receive({ type: 'message_end', message: answer });
+  await new Promise<void>(done => setImmediate(done));
+  assert.equal(worker.leafId, 'answer');
+
+  const lease = await release(f.pool, worker);
+  assert.equal(lease.leafId, 'new-answer');
+  assert.equal(lease.messages.at(-1)?.entryId, 'new-answer');
+  await f.restore(lease, { startupMetadata: 'trusted' });
+
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.messages.at(-1)?.content, 'Just finished');
+  assert.equal(worker.state?.sessionId, lease.sessionId);
+});
+
+test('release does not interrupt a runtime if its saved history cannot be read', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const transport = f.transports[0], request = transport.request.bind(transport);
+  transport.request = (type, args) => type === 'get_entries' ? Promise.reject(new Error('Fixture read failed')) : request(type, args);
+  const leases: RuntimeUpdateLease[] = [];
+  await assert.rejects(f.pool.releaseForUpdate([runtimeBinding(worker)], leases), /capability:runtime-history-unavailable/);
+  assert.deepEqual(leases, []);
+  assert.equal(transport.updateStopCalls, 0);
+  assert.equal(worker.status, 'connected');
+});
+
 test('update accepts only native startup metadata extending the original history branch', async t => {
   const f = await fixture(t);
   const worker = await f.open();
@@ -398,6 +505,11 @@ for (const startupMetadata of ['foreign-session', 'invocation'] as const) {
 }
 
 const failedRestorations: { name: string; options: RestoreOptions; error: RegExp }[] = [
+  { name: 'failed startup', options: { configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = (type, args) => type === 'switch_session'
+      ? Promise.reject(new Error('Fixture startup failed')) : request(type, args);
+  } }, error: /Fixture startup failed/ },
   { name: 'model false success', options: { modelFalseSuccess: true }, error: /Model fixture\/original is unavailable/ },
   { name: 'effort false success', options: { effortFalseSuccess: true }, error: /restoration is unconfirmed/ },
   { name: 'permission false success', options: { permissionFalseSuccess: true }, error: /restoration is unconfirmed/ },
@@ -437,10 +549,86 @@ for (const failure of failedRestorations) {
     assert.equal(worker.touched, lease.touched);
     assert.equal(f.pool.isReleasedForUpdate(lease), false);
     assert.equal(f.transports.at(-1)!.stopCalls, 1);
-      assert.notEqual(worker.permissionPreset, 'full-access');
+    assert.notEqual(worker.permissionPreset, 'full-access');
     assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
   });
 }
+
+test('update startup cannot register a runtime again after removal', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const lease = await release(f.pool, worker);
+  const entered = deferred<void>(), resume = deferred<void>();
+  const restoration = f.restore(lease, { configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'switch_session') { entered.resolve(); await resume.promise; }
+      return request(type, args);
+    };
+  } });
+  const rejected = assert.rejects(restoration, /Session runtime stopped during startup/);
+
+  try {
+    await Promise.race([entered.promise, rejected.then(() => assert.fail('Startup did not reach its session switch'))]);
+    const laterPendingModel = { model: fallback, thinkingLevel: 'low' };
+    worker.pendingModel = laterPendingModel;
+    worker.touched = 456;
+    await f.pool.remove(worker);
+    resume.resolve();
+    await rejected;
+
+    assert.equal(f.pool.workers.has(worker.id), false);
+    assert.equal(f.pool.activeId, undefined);
+    assert.equal(worker.pendingModel, laterPendingModel);
+    assert.equal(worker.touched, 456);
+  } finally {
+    resume.resolve();
+    await rejected;
+  }
+});
+
+test('an obsolete update restore cannot roll back a later transport', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const lease = await release(f.pool, worker);
+  const entered = deferred<void>(), resume = deferred<void>();
+  const restoration = f.restore(lease, { configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'set_thinking_level') { entered.resolve(); await resume.promise; }
+      return request(type, args);
+    };
+  } });
+  const rejected = assert.rejects(restoration, /Runtime state restoration is unconfirmed/);
+
+  try {
+    await Promise.race([entered.promise, rejected.then(() => assert.fail('Restoration did not reach its effort request'))]);
+    // Simulate a higher-level lock handoff while the old request is still pending.
+    worker.mutating = false;
+    const later = await f.refresh(worker);
+    assert.ok(later);
+    const laterState = worker.state, laterMessages = worker.messages;
+    const laterPendingModel = { model: fallback, thinkingLevel: 'low' };
+    worker.pendingModel = laterPendingModel;
+    worker.touched = 456;
+    worker.mutating = true;
+    resume.resolve();
+    await rejected;
+
+    assert.ok(f.pool.isBindingCurrent(later));
+    assert.equal(f.transports[1].stopCalls, 1);
+    assert.equal(f.transports[2].stopCalls, 0);
+    assert.equal(worker.status, 'connected');
+    assert.equal(worker.state, laterState);
+    assert.equal(worker.messages, laterMessages);
+    assert.equal(worker.pendingModel, laterPendingModel);
+    assert.equal(worker.touched, 456);
+    assert.equal(worker.mutating, true);
+  } finally {
+    resume.resolve();
+    await rejected;
+  }
+});
 
 test('a process-local Full Access grant is not replayed after update', async t => {
   const f = await fixture(t);

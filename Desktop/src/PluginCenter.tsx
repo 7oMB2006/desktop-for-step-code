@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowLeft, BookOpen, Check, ExternalLink, Globe, LoaderCircle, Plug, Plus, RefreshCw, RotateCcw, Save, Search, Settings, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, Globe, LoaderCircle, Plug, Plus, RefreshCw, RotateCcw, Save, Search, Settings, Trash2, X } from 'lucide-react';
 import type { McpServer, SessionSummary } from './contracts';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, PluginPackage, PluginStarSnapshot } from './capabilities';
 import type { CapabilityTarget, PluginTab } from './capability-command';
@@ -20,8 +20,10 @@ import type { RuntimeStartup } from './runtime-startup';
 import { pluginCategoryLabel, pluginClassificationText, pluginPresentation, pluginSourceLabel } from './plugin-presentation';
 import { PluginUpdateAction, PluginUpdateBadge, PluginUpdateRow, pluginUpdatePending, type PluginUpdatesPresentation, type PluginUpdateState } from './PluginUpdatePresentation';
 import { PluginUpdateDialog, pluginUpdateChangeText, type PluginUpdatePanel } from './PluginUpdateDialog';
-import type { PluginRemovalBridge, PluginUpdateBridge, PluginUpdateOperation, PluginUpdatePreflight } from './plugin-update';
+import { pluginRemovalInProgress, type PluginRemovalBridge, type PluginUpdateBridge, type PluginUpdateOperation, type PluginUpdatePreflight } from './plugin-update';
 import { PluginReloadControl } from './PluginReloadControl';
+import { canConfigurePluginHooks, PluginHooksSettings, type PluginHooksSettingsBridge } from './PluginHooks';
+import { canConfigurePluginRuntime, PluginRuntimeHooks, type PluginRuntimeSettingsBridge } from './PluginRuntimeHooks';
 import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import type { PluginReloadBridge } from './plugin-reload';
 import './capability-settings.css';
@@ -36,7 +38,8 @@ function isCommunityMarketplace(market: CapabilityCatalog['marketplaces'][number
 
 export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<import('./contracts').DesktopBridge,
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
-  | 'pluginHostSettings' | 'pluginSaveHostSettings'> & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge>;
+  | 'pluginHostSettings' | 'pluginSaveHostSettings'>
+  & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function PluginCategoryTags({ pkg, language, compact = false }: { pkg?: PluginPackage; language: string; compact?: boolean }) {
@@ -64,7 +67,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   updates?: PluginUpdatesPresentation;
   startup?: RuntimeStartup; startupDisabled?: boolean;
   customBackgroundState?: CustomBackgroundState; onAppearance?(): void;
-  onChanged(): Promise<void>; onRestart(): Promise<void>; onManageMcp(name?: string): void; onBack(): void;
+  onChanged(): Promise<void>; onRestart(): Promise<boolean>; onManageMcp(name?: string): void; onBack(): void;
   onOpenDesktop?(plugin: CapabilityPlugin): void;
   onOpenSession?(id: string): Promise<void>;
   onOpenRemote?(sessionId?: string): void;
@@ -82,7 +85,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [selected, setSelected] = useState<string>();
   const [detailTab, setDetailTab] = useState('config');
   const [changed, setChanged] = useState(false);
-  const [reloadNotice, setReloadNotice] = useState<NoticeToastItem | null>(null);
+  const [pluginNotice, setPluginNotice] = useState<NoticeToastItem | null>(null);
   const [observationRevision, setObservationRevision] = useState(0);
   const [configurationRevision, setConfigurationRevision] = useState(0);
   const [mcpRevision, setMcpRevision] = useState(0);
@@ -102,6 +105,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [removalPanel, setRemovalPanel] = useState<PluginUpdatePanel>();
   const [removalOpen, setRemovalOpen] = useState(false);
   const nativeRemovals = Boolean(bridge.pluginRemovalPreflight && bridge.pluginRemovalApply && bridge.pluginRemovalOperation);
+  const canWaitForRemoval = Boolean(bridge.pluginRemovalWait && bridge.pluginRemovalCancelWait);
+  const watchingRemoval = removalPanel?.automatic && pluginRemovalInProgress(removalPanel.operation) ? removalPanel.operation : undefined;
   const nativeUpdates = Boolean(bridge.pluginUpdatePreflight && bridge.pluginUpdateApply && bridge.pluginUpdateOperation);
   const operation = useRef(false);
   const activationRefresh = useRef<Promise<void> | undefined>(undefined);
@@ -179,6 +184,11 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   };
   const requestRemoval = async (plugin: CapabilityPlugin) => {
     if (operation.current || updateOperation.current || bvrState.pending) return;
+    if (removalPanel?.automatic && pluginRemovalInProgress(removalPanel.operation)) {
+      if (removalPanel.pluginId === plugin.id) setRemovalOpen(true);
+      else setError(capabilityErrorText('capability:removal-already-waiting', language === 'zh'));
+      return;
+    }
     if (removalPanel?.pluginId === plugin.id && removalPanel.operation?.installation === 'unknown') {
       setRemovalOpen(true);
       return;
@@ -192,9 +202,10 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     try {
       if (!plugin.package?.ref) throw new Error('capability:stale');
       const previous = await bridge.pluginRemovalOperation!({ pluginId: plugin.id });
-      if (previous?.installation === 'unknown') {
+      if (previous && (previous.installation === 'unknown' || pluginRemovalInProgress(previous))) {
         if (alive.current) {
-          setRemovalPanel({ intent: 'remove', pluginId: plugin.id, name: plugin.name, operation: previous, running: false });
+          setRemovalPanel({ intent: 'remove', pluginId: plugin.id, name: plugin.name, operation: previous, running: false,
+            automatic: pluginRemovalInProgress(previous) });
           setRemovalOpen(true);
         }
         return;
@@ -226,7 +237,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         let result: PluginUpdateOperation | null | undefined;
         try { result = await bridge.pluginRemovalOperation?.({ pluginId: panel.pluginId }); } catch {}
         if (result?.id === preflight.token) accept(result);
-        else if (/capability:(?:stale|operation-denied|busy)(?![a-z-])/u.test(String(error))) {
+        else if (/capability:(?:stale|operation-denied|busy|removal-already-waiting)(?![a-z-])/u.test(String(error))) {
           if (alive.current) setRemovalPanel({ ...panel, preflight: undefined, running: false,
             error: capabilityErrorText(error, language === 'zh') });
         } else if (alive.current) {
@@ -244,6 +255,70 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     } catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
     finally { operation.current = false; if (alive.current) setPending(false); }
   };
+  const waitForRemoval = async () => {
+    const panel = removalPanel, preflight = panel?.preflight;
+    if (!panel || !preflight?.canWaitForIdle || operation.current || updateOperation.current || !bridge.pluginRemovalWait) return;
+    operation.current = true; setPending(true);
+    setRemovalPanel({ ...panel, running: true, error: undefined });
+    const accept = (result: PluginUpdateOperation) => {
+      if (alive.current) setRemovalPanel({ ...panel, preflight: undefined, running: false, operation: result, automatic: true });
+    };
+    try { accept(await bridge.pluginRemovalWait({ token: preflight.token })); }
+    catch (error) {
+      try {
+        const result = await bridge.pluginRemovalOperation?.({ pluginId: panel.pluginId });
+        if (result?.id === preflight.token) { accept(result); return; }
+      } catch {}
+      if (alive.current) setRemovalPanel({ ...panel, preflight: undefined, running: false,
+        error: capabilityErrorText(error, language === 'zh') });
+    } finally { operation.current = false; if (alive.current) setPending(false); }
+  };
+  const cancelRemovalWait = async () => {
+    const current = removalPanel?.operation;
+    if (current?.phase !== 'waiting' || operation.current || !bridge.pluginRemovalCancelWait) return;
+    operation.current = true;
+    try {
+      const result = await bridge.pluginRemovalCancelWait({ token: current.id });
+      if (alive.current) setRemovalPanel(panel => panel?.operation?.id === current.id ? { ...panel, operation: result } : panel);
+    } catch (error) {
+      if (alive.current) setRemovalPanel(panel => panel?.operation?.id === current.id
+        ? { ...panel, error: capabilityErrorText(error, language === 'zh') } : panel);
+    } finally { operation.current = false; }
+  };
+  const watchRemovalId = watchingRemoval?.id, watchPluginId = watchingRemoval?.pluginId, watchPluginName = removalPanel?.name;
+  useEffect(() => {
+    if (!watchRemovalId || !watchPluginId || !bridge.pluginRemovalOperation) return;
+    let listening = true, reading = false;
+    const refresh = async () => {
+      if (reading) return;
+      reading = true;
+      try {
+        const result = await bridge.pluginRemovalOperation!({ pluginId: watchPluginId });
+        if (!listening || result?.id !== watchRemovalId) return;
+        setRemovalPanel(panel => panel?.operation?.id === watchRemovalId
+          ? { ...panel, operation: result, error: result.phase === 'waiting' ? panel.error : undefined } : panel);
+        if (pluginRemovalInProgress(result) || result.phase === 'cancelled') return;
+        listening = false;
+        setWarnings(result.warnings);
+        if (result.installation === 'committed') {
+          setSelected(key => key === `i:${watchPluginId}` ? undefined : key);
+        }
+        const review = result.phase === 'attention';
+        setPluginNotice({ id: Date.now(), type: review ? 'warning' : 'success',
+          message: review ? t(`${watchPluginName} 的卸载需要检查`, `Review removal of ${watchPluginName}`)
+            : t(`已卸载 ${watchPluginName}`, `${watchPluginName} uninstalled`),
+          ...(review ? { actions: [{ label: t('查看', 'View'), onClick: () => { setPluginNotice(null); setRemovalOpen(true); } }] } : {}),
+        });
+        if (result.installation !== 'unchanged') {
+          try { const next = await bridge.capabilityCatalog(); if (alive.current) acceptCatalog(next); await onChanged(); }
+          catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
+        }
+      } catch {} finally { reading = false; }
+    };
+    const timer = window.setInterval(() => { if (listening) void refresh(); }, 1000);
+    void refresh();
+    return () => { listening = false; window.clearInterval(timer); };
+  }, [bridge, watchRemovalId, watchPluginId, watchPluginName, language]);
   const applyPreflight = async (pluginId: string, name: string, preflight: PluginUpdatePreflight) => {
     if (!bridge.pluginUpdateApply) return false;
     if (alive.current) {
@@ -536,9 +611,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const restart = async () => {
     if (operation.current || locked || !runtimeId) throw new Error('Session restart unavailable');
     operation.current = true; setPending(true); setError('');
-    setObservationRevision(value => value + 1);
-    try { await onRestart(); if (alive.current) { setChanged(false); setLive(undefined); setUpdateStates({}); } }
-    finally { operation.current = false; if (alive.current) { setPending(false); setObservationRevision(value => value + 1); } }
+    try {
+      const restarted = await onRestart();
+      if (restarted && alive.current) {
+        setChanged(false); setLive(undefined); setUpdateStates({}); setObservationRevision(value => value + 1);
+      }
+      return restarted;
+    } finally { operation.current = false; if (alive.current) setPending(false); }
   };
   const stepPagePrepared = async () => {
     setChanged(true); await onChanged();
@@ -560,16 +639,16 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         const loaded = state.sessions.filter(item => item.phase === 'applied').length;
         const skipped = state.sessions.filter(item => item.phase === 'cancelled'
           && (item.reason === 'external' || item.reason === 'remote-attached')).length;
-        if (failed) setReloadNotice({ id: Date.now(), type: 'warning',
+        if (failed) setPluginNotice({ id: Date.now(), type: 'warning',
           message: t(`${plugin.name} 有 ${failed} 个实例重载失败`, `${plugin.name}: ${failed} instance${failed === 1 ? '' : 's'} failed to reload`) });
-        else if (skipped) setReloadNotice({ id: Date.now(), type: 'warning',
+        else if (skipped) setPluginNotice({ id: Date.now(), type: 'warning',
           message: t(`${plugin.name} 已跳过 ${skipped} 个受保护的会话`, `${plugin.name}: skipped ${skipped} protected session${skipped === 1 ? '' : 's'}`) });
         else if (loaded && loaded === state.sessions.length)
-          setReloadNotice({ id: Date.now(), type: 'success', message: t(`${plugin.name} 已重载`, `${plugin.name} reloaded`) });
+          setPluginNotice({ id: Date.now(), type: 'success', message: t(`${plugin.name} 已重载`, `${plugin.name} reloaded`) });
         if (!failed && !loaded) return;
         setLive(undefined); setObservationRevision(value => value + 1);
         void onChanged().catch(error => setError(capabilityErrorText(error, language === 'zh')));
-      }} onError={message => setReloadNotice({ id: Date.now(), type: 'warning', message })}
+      }} onError={message => setPluginNotice({ id: Date.now(), type: 'warning', message })}
       onSession={onOpenSession ? sessionId => navigate(() => { void onOpenSession(sessionId); }) : undefined}
       onRemote={onOpenRemote ? () => navigate(onOpenRemote) : undefined}/>
     : null;
@@ -716,13 +795,17 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     ...(catalog?.marketplaces ?? [])
       .filter(market => market !== communityMarketplace && `${market.name} ${market.origin ?? ''}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
       .map(market => ({ market, community: false }))];
+  const hooksPackage = entry?.installed?.package;
+  const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksRuntimeAvailable || hooksPackage?.hooksIssue);
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
+    ...(showHooksTab ? [['hooks', 'Hooks']] : []),
     ...(entry?.package?.documentation.changelog ? [['updates', t('更新记录', 'Changelog')]] : [])];
   useEffect(() => {
     if (detailTab === 'updates' && !entry?.package?.documentation.changelog) setDetailTab('about');
     if (detailTab === 'capabilities' && isCustomBackground) setDetailTab('config');
-  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground]);
+    if (detailTab === 'hooks' && !showHooksTab) setDetailTab('config');
+  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab]);
   const tabKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]'));
@@ -805,9 +888,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                     onRestart={runtimeId && !locked ? () => void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))) : undefined}/>}
                   {item.installed && reloadControl(item.installed)}
                   <ProjectLink entry={item} language={language}/>
-                  {item.installed && <button className="icon-button pc-danger-button" disabled={nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: item.installed.id })}
-                    aria-label={t(`卸载 ${item.name}`, `Uninstall ${item.name}`)} data-tooltip={t('卸载插件', 'Uninstall plugin')}
-                    onClick={() => navigate(() => void requestRemoval(item.installed!))}><Trash2 size={15}/></button>}
+                  {item.installed && <button className={`icon-button${watchPluginId === item.installed.id ? '' : ' pc-danger-button'}`}
+                    disabled={nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: item.installed.id })}
+                    aria-label={watchPluginId === item.installed.id ? t(`查看 ${item.name} 的卸载进度`, `View removal progress for ${item.name}`)
+                      : t(`卸载 ${item.name}`, `Uninstall ${item.name}`)}
+                    data-tooltip={watchPluginId === item.installed.id ? t('查看卸载进度', 'View removal progress') : t('卸载插件', 'Uninstall plugin')}
+                    onClick={() => navigate(() => void requestRemoval(item.installed!))}>
+                    {watchPluginId === item.installed.id ? <Clock size={15}/> : <Trash2 size={15}/>}</button>}
                   <button className="icon-button pc-card-settings" aria-label={t(`配置 ${item.name}`, `Configure ${item.name}`)} onClick={event => choose(item, event.currentTarget)}><Settings size={16}/></button></div></footer>
             </article>)}</div>
             {!shown.length && <div className="pc-list-empty">{t('没有匹配的插件', 'No matching plugins')}{tab === 'installed' && <button onClick={() => { setTab('discover'); setQuery(''); }}>{t('浏览插件', 'Browse plugins')}</button>}</div>}
@@ -836,8 +923,11 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             {onOpenDesktop && entry.installed.package?.provenance === 'recorded' && entry.installed.package.desktop &&
               <button type="button" disabled={operationLocked} onClick={() => navigate(() => onOpenDesktop(entry.installed!))}>
                 <ExternalLink size={15}/>{t('打开', 'Open')} {entry.installed.package.desktop.title}</button>}
-            {toggle(entry.installed)}{reloadControl(entry.installed)}<button className="icon-button pc-danger-button" disabled={nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: entry.installed.id })} aria-label={t('卸载插件', 'Uninstall plugin')}
-              onClick={() => navigate(() => void requestRemoval(entry.installed!))}><Trash2 size={16}/></button></>
+            {toggle(entry.installed)}{reloadControl(entry.installed)}<button className={`icon-button${watchPluginId === entry.installed.id ? '' : ' pc-danger-button'}`}
+              disabled={nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: entry.installed.id })}
+              aria-label={watchPluginId === entry.installed.id ? t('查看卸载进度', 'View removal progress') : t('卸载插件', 'Uninstall plugin')}
+              onClick={() => navigate(() => void requestRemoval(entry.installed!))}>
+              {watchPluginId === entry.installed.id ? <Clock size={16}/> : <Trash2 size={16}/>}</button></>
             : <button className="primary" disabled={installLocked(entry) || entry.available?.installed || entry.available?.blocked} onClick={() => confirmInstall(entry)}>
               <ArrowDownToLine size={15}/>{entry.available?.installed ? t('已安装', 'Installed') : t('安装', 'Install')}</button>}</div></header>
         {entry.installed && <PluginUpdateRow state={updates?.items[entry.installed.id]} name={entry.name} currentVersion={entry.installed.version}
@@ -905,6 +995,21 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               <div><dt>{t('配置范围', 'Configuration scope')}</dt><dd>{t('本机 Desktop 独立配置', 'Local Desktop profile')}</dd></div></dl>}
             {!!entry.installed?.warnings.length && <ul className="cap-notes">{entry.installed.warnings.map((value, index) => <li key={index}>{value}</li>)}</ul>}
           </div>
+          {showHooksTab && <div id={`${id}-hooks-panel`} role="tabpanel" aria-labelledby={`${id}-detail-hooks`} hidden={detailTab !== 'hooks'}>
+            {active && detailTab === 'hooks' && hooksPackage && <div className="hooks-config-stack">
+              {hooksPackage.hooksIssue && <p className="pc-body-copy" role="status">{hooksPackage.hooksIssue === 'unsupported'
+                ? t('此插件声明的 Hooks API 版本不受支持。', 'This plugin declares an unsupported Hooks API version.')
+                : t('此插件的 Hook 声明无效。', 'This plugin’s Hook declaration is invalid.')}</p>}
+              {hooksPackage.hooksRuntimeAvailable && (canConfigurePluginRuntime(bridge)
+                ? <PluginRuntimeHooks key={hooksPackage.ref} bridge={bridge} packageRef={hooksPackage.ref}
+                  language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
+                : <p className="pc-body-copy" role="status">{t('当前视图无法配置处理器。', 'Event handlers cannot be configured from this view.')}</p>)}
+              {hooksPackage.hooksAvailable && (canConfigurePluginHooks(bridge)
+                ? <PluginHooksSettings key={`${hooksPackage.ref}/legacy`} bridge={bridge} packageRef={hooksPackage.ref}
+                  language={language === 'zh' ? 'zh' : 'en'} busy={operationLocked}/>
+                : <p className="pc-body-copy" role="status">{t('当前视图无法配置声明式规则。', 'Declarative rules cannot be configured from this view.')}</p>)}
+            </div>}
+          </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>
             {active && !pending && !checkingUpdates && detailTab === 'updates' && <PluginDocumentReader key={`${entry.package.ref}-${entry.package.documentation.changelog}`} bridge={bridge} pkg={entry.package} kind="changelog" language={language}/>}
@@ -912,7 +1017,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
       </div></div><ScrollThumb scrollRef={scroll} language={language === 'zh' ? 'zh' : 'en'} sessionId={`${entry.key}-${detailTab}`} messageCount={1}
         scrollId={`${id}-scroll`} label={t('插件详情滚动', 'Scroll plugin details')} className="pc-detail-scroll-track" contentSelector=".pc-detail-document" compact/></div>
-      <footer className="pc-detail-footer" hidden={isCustomBackground || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
+      <footer className="pc-detail-footer" hidden={isCustomBackground || detailTab === 'hooks' || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
         : changed ? t('已保存，运行实例待应用', 'Saved; live instances await application') : t('Desktop 独立配置', 'Desktop profile')}</span>
         <div>{hasConfigurationForm && detailTab === 'config' && <button className="primary" type="submit" form={formId}
           disabled={!canEditBvr || !bvrState.dirty || configurationLocked}
@@ -921,10 +1026,12 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           {(changed || !(entry.installed && canReload(entry.installed))) &&
             <button disabled={locked || !runtimeId || bvrState.dirty} onClick={() => void restart().catch(error => setError(capabilityErrorText(error, language === 'zh')))}><RotateCcw size={14}/>{t('重启当前会话', 'Restart current session')}</button>}</div></footer>
     </section>}
-    {active && reloadNotice && <div className="pc-reload-notice"><NoticeToast notice={reloadNotice}
-      language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setReloadNotice(null)} onDetails={() => {}}/></div>}
+    {active && pluginNotice && <div className="pc-reload-notice"><NoticeToast notice={pluginNotice}
+      language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setPluginNotice(null)} onDetails={() => {}}/></div>}
     <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language}
       onClose={() => setRemovalOpen(false)} onApply={() => void applyRemoval()}
+      onWait={canWaitForRemoval ? () => void waitForRemoval() : undefined}
+      onCancelWait={canWaitForRemoval ? () => void cancelRemovalWait() : undefined}
       onRemote={onOpenRemote ? sessionId => navigate(() => { if (!sessionId) setRemovalOpen(false); onOpenRemote(sessionId); }) : undefined}
       onCheck={() => {
         const plugin = catalog?.plugins.find(item => item.id === removalPanel?.pluginId);

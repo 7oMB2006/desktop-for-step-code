@@ -59,7 +59,7 @@ export function CapabilityDisclosure({ className, label, children }: {
 export function CapabilitySettings({ page, bridge, language, busy, runtimeId, settings, target, onEditMcp, onRestart, onChanged }: {
   page: Exclude<CapabilityPage, 'skills'>; bridge: CapabilityBridge; language: string; busy: boolean; runtimeId?: string;
   settings: { mcp: Record<string, McpServer> }; target?: CapabilityTarget;
-  onEditMcp(name?: string): void; onRestart(): Promise<void>; onChanged(): Promise<void>;
+  onEditMcp(name?: string): void; onRestart(): Promise<boolean>; onChanged(): Promise<void>;
 }) {
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
@@ -128,7 +128,7 @@ export function CapabilitySettings({ page, bridge, language, busy, runtimeId, se
   const restart = async () => {
     if (operation.current || busy) return;
     operation.current = true; setPending(true); setError('');
-    try { await onRestart(); if (alive.current) { setChanged(false); setLive(undefined); } }
+    try { if (await onRestart() && alive.current) { setChanged(false); setLive(undefined); } }
     catch (error) { if (alive.current) setError(capabilityErrorText(error, zh)); }
     finally { operation.current = false; if (alive.current) setPending(false); }
   };
@@ -148,7 +148,11 @@ export function CapabilitySettings({ page, bridge, language, busy, runtimeId, se
   };
   const stepPage = <StepPageSettings bridge={bridge} language={language} config={settings.mcp.steppage__steppage}
     busy={locked} onPrepared={async () => { await onChanged(); await refresh(); setChanged(true); }}
-    onRestart={async () => { await onRestart(); if (alive.current) { setChanged(false); setLive(undefined); } }}/>;
+    onRestart={async () => {
+      const restarted = await onRestart();
+      if (restarted && alive.current) { setChanged(false); setLive(undefined); }
+      return restarted;
+    }}/>;
   return <section className="capability-settings" aria-label={heading}>
     <header className="cap-heading"><h3>{heading}</h3><div>
       <IconButton title={t('刷新', 'Refresh')} disabled={loading || pending} onClick={() => void refresh()}><RefreshCw size={16} className={loading ? 'cap-spin' : undefined}/></IconButton>

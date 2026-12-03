@@ -106,7 +106,11 @@ const pageErrors = [];
 let app, page, phase;
 async function launch() {
   const desktop = resolve(import.meta.dirname, '..');
-  app = await electron.launch({ args: [desktop], cwd: desktop, env, timeout: 60000 });
+  const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  app = await electron.launch({
+    ...(executablePath ? { executablePath } : { args: [desktop] }),
+    cwd: process.env.DESKTOP_VERIFY_CWD ?? desktop, env, timeout: 60000,
+  });
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile);
   page = await app.firstWindow();
   page.on('pageerror', error => pageErrors.push(error.message));

@@ -649,7 +649,7 @@ try {
   assert.equal(oldReceipt.folder, guard.id);
   assert.equal(JSON.parse(await readFile(guardManifest, 'utf8')).version, '1.0.0');
   if (powerShell) {
-    await grant(oldRef, guardRecipe, { bindings: { recipe: recipe.id } });
+    await grant(previous.package.ref, guardRecipe, { bindings: { recipe: recipe.id } });
     await writeFile(guardLockRequest, '', { flag: 'wx' });
   }
   await turn(primary, 'guard-control');
@@ -675,6 +675,11 @@ try {
   assert.deepEqual(replacement.handlers[0].scope, originalGuard.scope);
   assert.notEqual(replacement.handlers[0].revision, originalGuard.revision);
   assert.ok(replacement.grants.some(row => row.protection && !row.available));
+  if (powerShell) {
+    const staleRecipe = replacement.grants.find(row => row.scope.id === guardRecipe.handler);
+    assert.ok(staleRecipe && !staleRecipe.available);
+    await disable(staleRecipe);
+  }
   await assert.rejects(ipc('hookRuntimeAuthorize', { ref: newRef, projectRef, protection: true,
     handlerId: guard.handler, revision: originalGuard.revision, bindings: {} }), /hooks:stale/u);
   await turn(primary, 'guard-stale');

@@ -1669,10 +1669,10 @@ index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..ca0fa159d5eb16b57bbab0357bbf4ce7
  		// Read once per user prompt and persist a snapshot beside it only when the
 diff --git a/packages/coding-agent/src/features/step-runtime-git-observation.ts b/packages/coding-agent/src/features/step-runtime-git-observation.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..b86d45276b074d3760a7f251d6ea2c1675c6869e
+index 0000000000000000000000000000000000000000..836c9b23ae8393d79909792fb489250d1203b8b0
 --- /dev/null
 +++ b/packages/coding-agent/src/features/step-runtime-git-observation.ts
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,451 @@
 +import { createHash } from "node:crypto";
 +import type { BigIntStats } from "node:fs";
 +import { lstat, open, realpath } from "node:fs/promises";
@@ -2031,32 +2031,38 @@ index 0000000000000000000000000000000000000000..b86d45276b074d3760a7f251d6ea2c16
 +	readBranch: (cwd: string, signal?: AbortSignal) => Promise<GitBranch | undefined>,
 +) {
 +	let cache: { owner: object; cwd: string; observation: Observation } | undefined;
-+	let priming: { owner: object; cwd: string; env: NodeJS.ProcessEnv; done: Promise<void> } | undefined;
++	type StartupCheck = {
++		owner: object;
++		cwd: string;
++		env: NodeJS.ProcessEnv;
++		signal: AbortSignal;
++		pending?: { before: Observation; result: Promise<GitBranch | undefined> };
++	};
++	let startup: StartupCheck | undefined;
 +	let lifetime = 0;
 +	let latest = 0;
 +
-+	async function verify(
++	async function rememberIfCurrent(
 +		cwd: string,
 +		owner: object,
 +		env: NodeJS.ProcessEnv,
 +		before: Observation | undefined,
++		branch: GitBranch | undefined,
 +		revision: number,
 +		signal?: AbortSignal,
-+	): Promise<GitBranch | undefined> {
-+		if (signal?.aborted) return undefined;
-+		const branch = await readBranch(cwd, signal);
-+		if (before && branch === before.expected && revision === latest && !signal?.aborted) {
-+			const after = await observe(cwd, env);
-+			if (
-+				!signal?.aborted &&
-+				revision === latest &&
-+				after?.fingerprint === before.fingerprint &&
-+				after.expected === branch
-+			) {
-+				cache = { owner, cwd, observation: after };
-+			}
++	): Promise<boolean> {
++		if (!before || branch !== before.expected || revision !== latest || signal?.aborted) return false;
++		const after = await observe(cwd, env);
++		if (
++			signal?.aborted ||
++			revision !== latest ||
++			after?.fingerprint !== before.fingerprint ||
++			after.expected !== branch
++		) {
++			return false;
 +		}
-+		return branch;
++		cache = { owner, cwd, observation: after };
++		return true;
 +	}
 +
 +	return {
@@ -2064,35 +2070,57 @@ index 0000000000000000000000000000000000000000..b86d45276b074d3760a7f251d6ea2c16
 +			lifetime++;
 +			latest++;
 +			cache = undefined;
-+			priming = undefined;
++			startup = undefined;
 +		},
 +		prime(cwd: string, owner: object, signal: AbortSignal, env = process.env): void {
 +			const revision = ++latest;
-+			const done = (async () => {
++			const check: StartupCheck = { owner, cwd, env, signal };
++			startup = check;
++			void (async () => {
 +				if (signal.aborted) return;
 +				const before = await observe(cwd, env);
 +				// Only a recognized linked worktree merits this extra Job activity.
-+				if (before?.linked && revision === latest) await verify(cwd, owner, env, before, revision, signal);
++				if (!before?.linked || revision !== latest || signal.aborted) return;
++				const result = readBranch(cwd, signal).catch(() => undefined);
++				check.pending = { before, result };
++				try {
++					await rememberIfCurrent(cwd, owner, env, before, await result, revision, signal);
++				} finally {
++					check.pending = undefined;
++				}
 +			})().catch(() => {});
-+			const pending = { owner, cwd, env, done };
-+			priming = pending;
-+			void done.then(() => {
-+				if (priming === pending) priming = undefined;
-+			});
 +		},
 +		async read(cwd: string, owner: object, env = process.env): Promise<GitBranch | undefined> {
 +			const currentLifetime = lifetime;
-+			if (priming?.owner === owner && priming.cwd === cwd && priming.env === env) await priming.done;
-+			if (lifetime !== currentLifetime) return undefined;
-+			const revision = ++latest;
-+			if (cache && (cache.owner !== owner || cache.cwd !== cwd)) cache = undefined;
++			const check = startup?.owner === owner && startup.cwd === cwd && startup.env === env ? startup : undefined;
++			const signal = check?.signal;
++			const inactive = () => lifetime !== currentLifetime || signal?.aborted;
++			if (inactive()) return undefined;
 +			const before = await observe(cwd, env);
-+			if (lifetime !== currentLifetime) return undefined;
-+			if (revision === latest && before && cache?.observation.fingerprint === before.fingerprint) {
++			if (inactive()) return undefined;
++			const revision = ++latest;
++			if (
++				before &&
++				cache?.owner === owner &&
++				cache.cwd === cwd &&
++				cache.observation.fingerprint === before.fingerprint
++			) {
 +				return cache.observation.expected;
 +			}
-+			if (revision === latest) cache = undefined;
-+			return verify(cwd, owner, env, before, revision);
++			cache = undefined;
++			// Only join the bounded Git call, never the speculative filesystem scan.
++			const pending = check?.pending;
++			if (before && pending?.before.fingerprint === before.fingerprint) {
++				const branch = await pending.result;
++				if (inactive()) return undefined;
++				if (await rememberIfCurrent(cwd, owner, env, before, branch, revision, signal)) {
++					return inactive() ? undefined : branch;
++				}
++			}
++			if (inactive()) return undefined;
++			const branch = await readBranch(cwd, signal);
++			await rememberIfCurrent(cwd, owner, env, before, branch, revision, signal);
++			return inactive() ? undefined : branch;
 +		},
 +	};
 +}
@@ -6969,10 +6997,10 @@ index 7aec3a6fd003eca6bf59b668af6522139f793b3d..5f4a7ef4478ecce449d90d6173304d5f
  		"https://api.stepfun.com",
 diff --git a/packages/coding-agent/test/step-runtime-git-observation.test.ts b/packages/coding-agent/test/step-runtime-git-observation.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d5c8442c1e0ac67d0b495a9256addc6ed650485d
+index 0000000000000000000000000000000000000000..58652c449c33cf2a83d90027d49f973b2a9e955f
 --- /dev/null
 +++ b/packages/coding-agent/test/step-runtime-git-observation.test.ts
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,400 @@
 +import { spawnSync } from "node:child_process";
 +import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 +import { tmpdir } from "node:os";
@@ -7203,7 +7231,8 @@ index 0000000000000000000000000000000000000000..d5c8442c1e0ac67d0b495a9256addc6e
 +			const startup = new AbortController();
 +			const cacheA = createResidentGitBranchCache(async (dir, signal) => {
 +				readsA.push(dir);
-+				if (signal === startup.signal) {
++				if (readsA.length === 1) {
++					expect(signal).toBe(startup.signal);
 +					started.resolve();
 +					await resume.promise;
 +				}
@@ -7263,9 +7292,10 @@ index 0000000000000000000000000000000000000000..d5c8442c1e0ac67d0b495a9256addc6e
 +			await started.promise;
 +			const pending = cache.read(linked, f.owner, f.env);
 +			startup.abort();
-+			cache.clear();
 +			finished.resolve();
 +			expect(await pending).toBeUndefined();
++			expect(await cache.read(linked, f.owner, f.env)).toBeUndefined();
++			cache.clear();
 +			expect(await cache.read(linked, {}, f.env)).toBe("task");
 +			expect(calls).toEqual([startup.signal, undefined]);
 +		});

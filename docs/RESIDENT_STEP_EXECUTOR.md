@@ -56,10 +56,12 @@ From the same Desktop checkout:
    resident execution enabled and disabled; use the printed receipt, not
    window title or timing, to identify the active backend.
 3. Run `verify-resident-switch-performance.mjs <new-evidence-dir> <main-Desktop> <resident-Desktop>`.
+   Run separately for a regular directory, `--git`, and `--linked-worktree`.
    Compare serial alternating pairs on the same machine and same pinned Node.
-   Report first host startup separately. The cold gate is the P95 from click
-   to **native prompt ACK**, not generated-token latency. Compare warm ACK,
-   history readability and process-tree working sets on the same session set.
+   Report first host startup and fixture dispatch separately. The cold gate
+   is the P95 from click to **native prompt ACK**, not generated-token latency.
+   Compare warm ACK, saved history in the viewport, and process-tree working
+   sets on the same session set.
 
 For a local package, build from a committed Desktop head, point
 `DESKTOP_VERIFY_RUNTIME` at the staged overlay, and run
@@ -68,8 +70,8 @@ Run its `launch-resident-verification.ps1` next to the package to start the
 preview with a persistent, separate `test-profile`. The new test profile keeps
 Ask and starts with the managed StepPage service off so it does not hide the
 resident path. Enabling features that need the dedicated CLI still works
-through fallback. Use an empty test project first. Close the preview before
-using `-Legacy` to compare on that same profile. Opening the EXE without an
+through fallback. Use an empty test project first. Quit from the preview's
+tray menu before using `-Legacy` to compare on that same profile. Opening the EXE without an
 explicit separate profile is refused even when resident execution is off.
 Do not reuse a daily Desktop or personal Step Code profile. This is an
 unpacked, unsigned preview, not installation, release, macOS, or account

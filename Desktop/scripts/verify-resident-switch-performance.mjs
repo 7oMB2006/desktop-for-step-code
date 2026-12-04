@@ -294,8 +294,6 @@ async function run(build, pair) {
   const sandbox = await realpath(await mkdtemp(join(evidence, `pair-${pair}-${build.variant}-`)));
   const profile = join(sandbox, 'electron-profile');
   const home = join(sandbox, 'git-home');
-  const appData = join(home, 'AppData', 'Roaming');
-  const localAppData = join(home, 'AppData', 'Local');
   const chromium = join(sandbox, 'chromium');
   const storage = join(profile, 'step-runtime');
   const sessions = join(storage, 'sessions');
@@ -304,7 +302,7 @@ async function run(build, pair) {
   report.runs.push(record);
   let app, model;
   try {
-    await Promise.all([sessions, cwd, appData, localAppData, chromium, join(storage, 'plugins')]
+    await Promise.all([sessions, cwd, home, chromium, join(storage, 'plugins')]
       .map(path => mkdir(path, { recursive: true })));
     await writeJson(join(profile, 'preferences.json'), {
       language: 'en', theme: 'light', workspaces: [cwd], workspace: cwd,
@@ -323,11 +321,11 @@ async function run(build, pair) {
       DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-steppage-bundle.mjs'),
       DFSC_RESIDENT_EXECUTOR: build.variant === 'resident' ? '1' : '0',
     };
-    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT|GIT_|HOME(?:PATH|DRIVE)?$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|XDG_CONFIG_HOME$)/i.test(key)
+    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT|GIT_|HOME$|XDG_CONFIG_HOME$)/i.test(key)
       || /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|COOKIE)$/i.test(key)) delete env[key];
-    // Git and Electron probe the simulated Windows home before selecting the test profile.
-    Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: appData, LOCALAPPDATA: localAppData,
-      XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
+    // HOME isolates Git config. Redirecting Windows' shell/IME directories can
+    // leave those shared services holding the disposable fixture open.
+    Object.assign(env, { HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
     if (gitProject) {
       const repository = linkedProject ? join(sandbox, 'source-repository') : cwd;
       if (linkedProject) await mkdir(repository);

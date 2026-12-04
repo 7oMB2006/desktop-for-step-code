@@ -11,7 +11,8 @@ export function summaryTasks(summary: SessionSummary | undefined, messages: Mess
     isUserMessage(message) || cronMessage(message)?.kind === 'fire' ? index : last, -1);
   const input = messages[lastTurn];
   const turnTime = typeof input?.timestamp === 'number' && Number.isFinite(input.timestamp) && input.timestamp > 0 ? input.timestamp : undefined;
-  const turnKey = JSON.stringify([input?.entryId, input?.timestamp, lastTurn]);
+  // Persisting a live turn adds an entry ID without changing its timestamp or position.
+  const turnKey = JSON.stringify([turnTime ?? input?.entryId, lastTurn]);
   const lastMutation = new Map<string, number>();
   const calls = new Map<string, { name: string; args: Record<string, unknown> }>();
   // Old task snapshots may lack timestamps. Use successful structured tool results

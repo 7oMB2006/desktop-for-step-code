@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "8721e5638a7153bb802c3c9c57dd09998e530e71",
+  "patch": "83abaf4fef9e659776563dafbb8b739bf1376d1b",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -18,8 +18,8 @@
     "packages/coding-agent/src/core/tools/find.ts": "f88c9d13d92d6446faa657e461c96c74f6f8520c",
     "packages/coding-agent/src/core/tools/grep.ts": "7a8a50b792d9e65b195a554626b2226d356867c4",
     "packages/coding-agent/src/features/step-provider/index.ts": "089917b569b71c6c27e71074c759dafaf565a3dc",
-    "packages/coding-agent/src/features/step-runtime-context.ts": "33a1d1e411f70c0c2d4897f118cf0f7defaedd72",
-    "packages/coding-agent/src/features/step-runtime-git-observation.ts": "0b483b40f7878db4ec821e1550a382eea2b33cac",
+    "packages/coding-agent/src/features/step-runtime-context.ts": "ca0fa159d5eb16b57bbab0357bbf4ce758be2dd3",
+    "packages/coding-agent/src/features/step-runtime-git-observation.ts": "b86d45276b074d3760a7f251d6ea2c1675c6869e",
     "packages/coding-agent/src/features/step-schedule.ts": "a87dd28c905c67ec97f358344152fae85141d0b9",
     "packages/coding-agent/src/features/step-subagent.ts": "ac14ea670cdd81d5137c61e05b115fb84e012c42",
     "packages/coding-agent/src/features/subagent/execute.ts": "f19265a975d60dd40a0dde0bdba94fe99eff3f7a",
@@ -30,7 +30,7 @@
     "packages/coding-agent/src/main.ts": "de1aad158a68e07ccd1c6c1cc17a0410508aad14",
     "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "7550aca2a23160201e7ca1c3e1a1f4e22b94553a",
     "packages/coding-agent/src/modes/rpc/rpc-types.ts": "78c3a48a9055c82367af83c489074cc20138ad6c",
-    "packages/coding-agent/src/server/desktop-resident.ts": "da29478090dfd48129d8c19477410f983486dfae",
+    "packages/coding-agent/src/server/desktop-resident.ts": "821bde8807d1abc80a81065e89ab821c23def590",
     "packages/coding-agent/src/step/desktop-startup.ts": "d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4",
     "packages/coding-agent/src/step/mcp-startup.test.ts": "8a664c37c1f94708aeba3cdc3a090d717176bbfc",
     "packages/coding-agent/src/step/mcp.ts": "d0444a201b388166ab90d7bcaa36db9f110b9ed2",
@@ -49,7 +49,7 @@
     "packages/coding-agent/test/resident-processes.test.ts": "b8dc9c204c963e574d3b6a1398ff13d54bf197e8",
     "packages/coding-agent/test/resident-subagent-hooks.test.ts": "56b0b822feb0ea297d3293e999ea80d7d36abd69",
     "packages/coding-agent/test/session-manager/file-operations.test.ts": "ddded3c620ecb4a8cc622461a943afc3648adfca",
-    "packages/coding-agent/test/step-runtime-git-observation.test.ts": "2beb7249af0b58ae8d398311417a3cc1fe681f9c",
+    "packages/coding-agent/test/step-runtime-git-observation.test.ts": "d5c8442c1e0ac67d0b495a9256addc6ed650485d",
     "packages/coding-agent/test/step-plugins.test.ts": "e71b0704852f81cc8c3bd6b4a75d776c975a085a",
     "packages/coding-agent/test/step-provider.test.ts": "5f4a7ef4478ecce449d90d6173304d5fe587427a",
     "packages/coding-agent/test/step-session-wrapper.test.ts": "d02f780ce5561ec18c1cb323d763a00472620e11"

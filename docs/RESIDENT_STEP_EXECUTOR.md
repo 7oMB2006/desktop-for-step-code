@@ -41,6 +41,11 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   retirement is confirmed, users can explicitly reopen history. An in-flight
   request is not automatically replayed, and a crash is not a plugin-update
   authorization. A separate legacy session is not part of the shared process.
+- After a generation is admitted, a recognized Windows linked worktree can
+  start its advisory branch lookup in that same Job while Desktop binds.
+  The first prompt still verifies current metadata before reusing the result.
+  No lookup, process, or verdict is shared across sessions or generations.
+  Closing cancels the optional lookup and still requires native Job release.
 
 ## Reproduce
 
@@ -74,7 +79,10 @@ From the same Desktop checkout:
    The runner bounds the renderer and fixture clock offsets against Electron
    main outside each run's measured samples, and rejects unstable alignment.
    Compare warm ACK, saved history in the viewport, and process-tree working
-   sets on the same session set.
+   sets on the same session set. For linked worktrees, keep two independent
+   runs. Both runs and their pooled raw samples must pass the same gates.
+   Do not include other builds or verification jobs in the timed workload,
+   drop tail samples, or count a diagnostic trace as a passing run.
 
 For a local package, build from a committed Desktop head, point
 `DESKTOP_VERIFY_RUNTIME` at the staged overlay, and run

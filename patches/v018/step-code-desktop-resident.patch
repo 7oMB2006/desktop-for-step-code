@@ -1559,19 +1559,31 @@ index d6f3b07c7368bbc464446bcbf4ab4506debe91cf..089917b569b71c6c27e71074c759dafa
  			name: "Step Plan",
  			isSubscription: true,
 diff --git a/packages/coding-agent/src/features/step-runtime-context.ts b/packages/coding-agent/src/features/step-runtime-context.ts
-index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..33a1d1e411f70c0c2d4897f118cf0f7defaedd72 100644
+index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..ca0fa159d5eb16b57bbab0357bbf4ce758be2dd3 100644
 --- a/packages/coding-agent/src/features/step-runtime-context.ts
 +++ b/packages/coding-agent/src/features/step-runtime-context.ts
-@@ -21,6 +21,8 @@ import { execFile } from "node:child_process";
+@@ -20,7 +20,10 @@
+ import { execFile } from "node:child_process";
  import type { AgentMessage } from "@step-harness/agent-core";
  import type { ExtensionAPI, ExtensionFactory } from "../core/extensions/types.ts";
++import type { ReadonlySessionManager } from "../core/session-manager.ts";
  import { encodeEnvironmentValue } from "../step/system-prompt.ts";
 +import { getResidentProcessOwner, planOwnedSpawn } from "../utils/resident-processes.ts";
 +import { createResidentGitBranchCache } from "./step-runtime-git-observation.ts";
  
  export const STEP_RUNTIME_CONTEXT_TYPE = "step-runtime-context";
  
-@@ -46,24 +48,26 @@ const GIT_TIMEOUT_MS = 1500;
+@@ -43,27 +46,37 @@ export interface StepRuntimeContextExtensionOptions {
+ }
+ 
+ const GIT_TIMEOUT_MS = 1500;
++const initialGitChecks = new WeakMap<ReadonlySessionManager, (signal: AbortSignal) => void>();
++
++export function primeResidentRuntimeContext(sessionManager: ReadonlySessionManager, signal: AbortSignal): void {
++	const check = initialGitChecks.get(sessionManager);
++	initialGitChecks.delete(sessionManager);
++	check?.(signal);
++}
  
  /**
   * One `git symbolic-ref` call distinguishes all three states: exit 0 prints the
@@ -1583,7 +1595,8 @@ index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..33a1d1e411f70c0c2d4897f118cf0f7d
 + * independent evidence that there is no repository before reusing that result.
 + * Other failures are undefined so the caller announces nothing.
   */
- export function readGitBranch(cwd: string): Promise<GitBranch | undefined> {
+-export function readGitBranch(cwd: string): Promise<GitBranch | undefined> {
++export function readGitBranch(cwd: string, signal?: AbortSignal): Promise<GitBranch | undefined> {
  	return new Promise((resolve) => {
  		try {
 -			execFile(
@@ -1602,6 +1615,7 @@ index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..33a1d1e411f70c0c2d4897f118cf0f7d
 +				encoding: "utf8" as const,
 +				timeout: GIT_TIMEOUT_MS,
 +				windowsHide: true,
++				signal,
 +			});
 +			execFile(plan.command, plan.args, plan.options, (error, stdout) => {
 +				if (!error) return resolve(stdout.trim() || undefined);
@@ -1612,7 +1626,7 @@ index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..33a1d1e411f70c0c2d4897f118cf0f7d
  		} catch {
  			resolve(undefined);
  		}
-@@ -111,8 +115,16 @@ function snapshotMessage(branch: GitBranch) {
+@@ -111,8 +124,16 @@ function snapshotMessage(branch: GitBranch) {
  }
  
  export function createStepRuntimeContextExtension(options: StepRuntimeContextExtensionOptions = {}): ExtensionFactory {
@@ -1630,20 +1644,35 @@ index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..33a1d1e411f70c0c2d4897f118cf0f7d
  		// The branch the model should currently see; undefined while there is nothing to state.
  		let current: GitBranch | undefined;
  		// The branch may have moved since the last read: a step ran tools (the agent
-@@ -122,6 +134,7 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
+@@ -121,10 +142,21 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
+ 		// before_agent_start already read git for the run that is about to start.
  		let readForPrompt = false;
  
- 		pi.on("session_start", () => {
+-		pi.on("session_start", () => {
++		pi.on("session_start", (event, ctx) => {
 +			residentGit.clear();
  			current = undefined;
  			stale = false;
  			readForPrompt = false;
++			if (event.reason !== "startup" || options.readBranch) return;
++			const owner = getResidentProcessOwner();
++			if (!owner) return;
++			const cwd = ctx.cwd;
++			initialGitChecks.set(ctx.sessionManager, (signal) => residentGit.prime(cwd, owner, signal));
++		});
++
++		pi.on("session_shutdown", (_event, ctx) => {
++			initialGitChecks.delete(ctx.sessionManager);
++			residentGit.clear();
+ 		});
+ 
+ 		// Read once per user prompt and persist a snapshot beside it only when the
 diff --git a/packages/coding-agent/src/features/step-runtime-git-observation.ts b/packages/coding-agent/src/features/step-runtime-git-observation.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382eea2b33cac
+index 0000000000000000000000000000000000000000..b86d45276b074d3760a7f251d6ea2c1675c6869e
 --- /dev/null
 +++ b/packages/coding-agent/src/features/step-runtime-git-observation.ts
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,423 @@
 +import { createHash } from "node:crypto";
 +import type { BigIntStats } from "node:fs";
 +import { lstat, open, realpath } from "node:fs/promises";
@@ -1664,6 +1693,7 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +interface Observation {
 +	expected: GitBranch;
 +	fingerprint: string;
++	linked?: true;
 +}
 +
 +interface GitLayout {
@@ -1710,6 +1740,14 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +	}
 +}
 +
++async function collectEvidence<T>(reads: readonly Promise<T>[]): Promise<T[]> {
++	// Drain sibling reads before falling back. Fold receipts in path order, not completion order.
++	return (await Promise.allSettled(reads)).map((result) => {
++		if (result.status === "rejected") throw result.reason;
++		return result.value;
++	});
++}
++
 +async function observeLayout(
 +	marker: string,
 +	stat: BigIntStats,
@@ -1727,8 +1765,7 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +		const match = /^([^\r\n\0\ufffd]+)\r?\n?$/.exec(bytes.toString("utf8"))?.[1];
 +		if (!match) throw UNSUPPORTED;
 +		// Accessing a worktree can touch this metadata without changing its meaning.
-+		hash.update(JSON.stringify([file, identity(stat), match]));
-+		return match;
++		return { value: match, receipt: [file, identity(stat), match] };
 +	};
 +	const localPath = (value: string) => {
 +		const normalized = value.replaceAll("/", "\\");
@@ -1736,8 +1773,9 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +		return normalized;
 +	};
 +	const pointer = await readLine(marker, stat);
-+	if (!pointer.startsWith("gitdir: ")) throw UNSUPPORTED;
-+	const headDir = localPath(pointer.slice("gitdir: ".length));
++	if (!pointer.value.startsWith("gitdir: ")) throw UNSUPPORTED;
++	hash.update(JSON.stringify(pointer.receipt));
++	const headDir = localPath(pointer.value.slice("gitdir: ".length));
 +	const worktreesDir = path.dirname(headDir);
 +	const commonDir = path.dirname(worktreesDir);
 +	if (
@@ -1753,14 +1791,17 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +		if (!directory?.isDirectory() || directory.isSymbolicLink()) throw UNSUPPORTED;
 +		hash.update(JSON.stringify([dir, identity(directory)]));
 +	}
-+	const commondir = path.join(headDir, "commondir");
-+	const backlink = path.join(headDir, "gitdir");
-+	if (
-+		(await readLine(commondir, await inspect(commondir))).replaceAll("\\", "/") !== "../.." ||
-+		!samePath(localPath(await readLine(backlink, await inspect(backlink))), marker)
-+	) {
++	const links = await collectEvidence(
++		["commondir", "gitdir"].map(async (name) => {
++			const file = path.join(headDir, name);
++			return readLine(file, await inspect(file));
++		}),
++	);
++	const [common, backlink] = links;
++	if (common?.value.replaceAll("\\", "/") !== "../.." || !backlink || !samePath(localPath(backlink.value), marker)) {
 +		throw UNSUPPORTED;
 +	}
++	for (const link of links) hash.update(JSON.stringify(link.receipt));
 +	return { headDir, commonDir };
 +}
 +
@@ -1827,18 +1868,19 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +	};
 +
 +	const requireAbsent = async (root: string, ...names: string[]) => {
-+		for (const stat of await Promise.all(names.map((name) => probe(root, name)))) {
++		for (const stat of await collectEvidence(names.map((name) => probe(root, name)))) {
 +			if (stat) throw UNSUPPORTED;
 +		}
 +	};
-+	const observeFile = async (file: string, stat: BigIntStats | undefined, limit: number) => {
-+		if (!stat) {
-+			hash.update(JSON.stringify([file, null]));
-+			return undefined;
-+		}
++	const readEvidence = async (file: string, stat: BigIntStats | undefined, limit: number) => {
++		if (!stat) return { receipt: [file, null] };
 +		const bytes = await readBounded(file, stat, limit);
-+		hash.update(JSON.stringify([file, stamp(stat), createHash("sha256").update(bytes).digest("hex")]));
-+		return bytes.toString("utf8");
++		return { receipt: [file, stamp(stat), createHash("sha256").update(bytes).digest("hex")], text: bytes.toString("utf8") };
++	};
++	const observeFile = async (file: string, stat: BigIntStats | undefined, limit: number) => {
++		const observation = await readEvidence(file, stat, limit);
++		hash.update(JSON.stringify(observation.receipt));
++		return observation.text;
 +	};
 +
 +	const [objects, refs, head] = await Promise.all([
@@ -1847,8 +1889,10 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +		probe(headDir, "HEAD"),
 +	]);
 +	if (!objects?.isDirectory() || !refs?.isDirectory() || !head?.isFile()) throw UNSUPPORTED;
-+	await requireAbsent(commonDir, "commondir", "config.worktree", "reftable");
-+	if (headDir !== commonDir) await requireAbsent(headDir, "config", "config.worktree", "reftable");
++	await collectEvidence([
++		requireAbsent(commonDir, "commondir", "config.worktree", "reftable"),
++		...(headDir !== commonDir ? [requireAbsent(headDir, "config", "config.worktree", "reftable")] : []),
++	]);
 +
 +	// Git for Windows' standard wrapper and native installation also read
 +	// protected config. Includes and alternate ref/worktree layouts are not tracked.
@@ -1897,11 +1941,18 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +		...(xdg ? [path.join(xdg, "git", "config")] : homes.map((home) => path.join(home, ".config", "git", "config"))),
 +		path.join(commonDir, "config"),
 +	];
-+	for (const file of configFiles) {
++	const readConfig = async (file: string) => {
 +		const stat = await entry(file);
 +		if (stat && (!stat.isFile() || !samePath(file, await realpath(file)))) throw UNSUPPORTED;
-+		const config = await observeFile(file, stat, MAX_CONFIG_BYTES);
-+		if (config && /\[\s*(?:include(?:if)?|extensions)[.\s\]"]|^\s*worktree\s*=/im.test(config)) throw UNSUPPORTED;
++		const config = await readEvidence(file, stat, MAX_CONFIG_BYTES);
++		if (config.text && /\[\s*(?:include(?:if)?|extensions)[.\s\]"]|^\s*worktree\s*=/im.test(config.text)) {
++			throw UNSUPPORTED;
++		}
++		return config.receipt;
++	};
++	for (let offset = 0; offset < configFiles.length; offset += 3) {
++		const configs = await collectEvidence(configFiles.slice(offset, offset + 3).map(readConfig));
++		for (const config of configs) hash.update(JSON.stringify(config));
 +	}
 +	hash.update(JSON.stringify([cwd, headDir, commonDir, stamp(objects), stamp(refs)]));
 +
@@ -1960,7 +2011,11 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +			if (git) {
 +				const layout = await observeLayout(marker, git, hash);
 +				const expected = await observeRepository(cwd, layout, executable, normalizedEnv, hash);
-+				return { expected, fingerprint: hash.digest("hex") };
++				return {
++					expected,
++					fingerprint: hash.digest("hex"),
++					...(layout.headDir !== layout.commonDir && { linked: true }),
++				};
 +			}
 +			// A potentially bare repository takes precedence over more distant ancestors.
 +			if (await inspect(path.join(dir, "HEAD"))) return undefined;
@@ -1972,36 +2027,72 @@ index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382ee
 +	return undefined;
 +}
 +
-+export function createResidentGitBranchCache(readBranch: (cwd: string) => Promise<GitBranch | undefined>) {
++export function createResidentGitBranchCache(
++	readBranch: (cwd: string, signal?: AbortSignal) => Promise<GitBranch | undefined>,
++) {
 +	let cache: { owner: object; cwd: string; observation: Observation } | undefined;
++	let priming: { owner: object; cwd: string; env: NodeJS.ProcessEnv; done: Promise<void> } | undefined;
++	let lifetime = 0;
 +	let latest = 0;
++
++	async function verify(
++		cwd: string,
++		owner: object,
++		env: NodeJS.ProcessEnv,
++		before: Observation | undefined,
++		revision: number,
++		signal?: AbortSignal,
++	): Promise<GitBranch | undefined> {
++		if (signal?.aborted) return undefined;
++		const branch = await readBranch(cwd, signal);
++		if (before && branch === before.expected && revision === latest && !signal?.aborted) {
++			const after = await observe(cwd, env);
++			if (
++				!signal?.aborted &&
++				revision === latest &&
++				after?.fingerprint === before.fingerprint &&
++				after.expected === branch
++			) {
++				cache = { owner, cwd, observation: after };
++			}
++		}
++		return branch;
++	}
++
 +	return {
 +		clear() {
++			lifetime++;
 +			latest++;
 +			cache = undefined;
++			priming = undefined;
++		},
++		prime(cwd: string, owner: object, signal: AbortSignal, env = process.env): void {
++			const revision = ++latest;
++			const done = (async () => {
++				if (signal.aborted) return;
++				const before = await observe(cwd, env);
++				// Only a recognized linked worktree merits this extra Job activity.
++				if (before?.linked && revision === latest) await verify(cwd, owner, env, before, revision, signal);
++			})().catch(() => {});
++			const pending = { owner, cwd, env, done };
++			priming = pending;
++			void done.then(() => {
++				if (priming === pending) priming = undefined;
++			});
 +		},
 +		async read(cwd: string, owner: object, env = process.env): Promise<GitBranch | undefined> {
++			const currentLifetime = lifetime;
++			if (priming?.owner === owner && priming.cwd === cwd && priming.env === env) await priming.done;
++			if (lifetime !== currentLifetime) return undefined;
 +			const revision = ++latest;
 +			if (cache && (cache.owner !== owner || cache.cwd !== cwd)) cache = undefined;
 +			const before = await observe(cwd, env);
-+			if (
-+				revision === latest &&
-+				before &&
-+				cache?.owner === owner &&
-+				cache.cwd === cwd &&
-+				cache.observation.fingerprint === before.fingerprint
-+			) {
++			if (lifetime !== currentLifetime) return undefined;
++			if (revision === latest && before && cache?.observation.fingerprint === before.fingerprint) {
 +				return cache.observation.expected;
 +			}
 +			if (revision === latest) cache = undefined;
-+			const branch = await readBranch(cwd);
-+			if (before && branch === before.expected) {
-+				const after = await observe(cwd, env);
-+				if (revision === latest && after?.fingerprint === before.fingerprint && after.expected === branch) {
-+					cache = { owner, cwd, observation: after };
-+				}
-+			}
-+			return branch;
++			return verify(cwd, owner, env, before, revision);
 +		},
 +	};
 +}
@@ -3243,10 +3334,10 @@ index bacbe736a7df0784eb38b364f8812c11d013e6ae..78c3a48a9055c82367af83c489074cc2
  	| { id?: string; type: "set_session_name"; name: string }
 diff --git a/packages/coding-agent/src/server/desktop-resident.ts b/packages/coding-agent/src/server/desktop-resident.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..da29478090dfd48129d8c19477410f983486dfae
+index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c23def590
 --- /dev/null
 +++ b/packages/coding-agent/src/server/desktop-resident.ts
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,390 @@
 +import { realpathSync, statSync } from "node:fs";
 +import { isAbsolute, relative, sep } from "node:path";
 +import type { Readable } from "node:stream";
@@ -3255,6 +3346,7 @@ index 0000000000000000000000000000000000000000..da29478090dfd48129d8c19477410f98
 +import { type ResidentAdmission, withResidentAdmission } from "../core/resident-admission.ts";
 +import { assertValidSessionId, type SessionManager } from "../core/session-manager.ts";
 +import type { SessionManagerFactory } from "../core/session-manager-factory.ts";
++import { primeResidentRuntimeContext } from "../features/step-runtime-context.ts";
 +import { attachJsonlLineReader } from "../modes/rpc/jsonl.ts";
 +import { createRpcEndpoint } from "../modes/rpc/rpc-mode.ts";
 +import type { DesktopStartupIdentity } from "../step/desktop-startup.ts";
@@ -3325,6 +3417,7 @@ index 0000000000000000000000000000000000000000..da29478090dfd48129d8c19477410f98
 +	endpoint?: ReturnType<typeof createRpcEndpoint>;
 +	owner?: ResidentProcessOwner;
 +	ready?: boolean;
++	gitCheck: AbortController;
 +	claims: string[];
 +	requests: Set<Promise<unknown>>;
 +}
@@ -3359,6 +3452,7 @@ index 0000000000000000000000000000000000000000..da29478090dfd48129d8c19477410f98
 +		options.send({ op: "result", id, ok: false, code, message, data });
 +
 +	async function close(lane: Lane): Promise<CloseReceipt> {
++		lane.gitCheck.abort();
 +		lane.closing ??= Promise.resolve().then(async () => {
 +			lane.endpoint?.quiesce();
 +			await lane.opening?.catch(() => {});
@@ -3573,6 +3667,7 @@ index 0000000000000000000000000000000000000000..da29478090dfd48129d8c19477410f98
 +			generation,
 +			job,
 +			admission: {},
++			gitCheck: new AbortController(),
 +			claims: [],
 +			requests: new Set(),
 +			startup: startup
@@ -3593,6 +3688,13 @@ index 0000000000000000000000000000000000000000..da29478090dfd48129d8c19477410f98
 +				sessionId: manager.getSessionId(),
 +				sessionFile: manager.getSessionFile(),
 +			});
++			// After admission, overlap advisory Git discovery with Desktop binding.
++			// A failed optional read must not change this lane's fallback decision.
++			if (!next.closing) {
++				next.owner?.run(() =>
++					withResidentAdmission({}, () => primeResidentRuntimeContext(manager, next.gitCheck.signal)),
++				);
++			}
 +		} catch (cause) {
 +			try {
 +				await close(next);
@@ -6867,10 +6969,10 @@ index 7aec3a6fd003eca6bf59b668af6522139f793b3d..5f4a7ef4478ecce449d90d6173304d5f
  		"https://api.stepfun.com",
 diff --git a/packages/coding-agent/test/step-runtime-git-observation.test.ts b/packages/coding-agent/test/step-runtime-git-observation.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..2beb7249af0b58ae8d398311417a3cc1fe681f9c
+index 0000000000000000000000000000000000000000..d5c8442c1e0ac67d0b495a9256addc6ed650485d
 --- /dev/null
 +++ b/packages/coding-agent/test/step-runtime-git-observation.test.ts
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,398 @@
 +import { spawnSync } from "node:child_process";
 +import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 +import { tmpdir } from "node:os";
@@ -7082,6 +7184,90 @@ index 0000000000000000000000000000000000000000..2beb7249af0b58ae8d398311417a3cc1
 +			expect(await readA()).toBe(DETACHED_HEAD);
 +			expect(await readB()).toBe("task-two");
 +			expect(f.reads()).toBe(verified);
++		});
++	}, 10_000);
++
++	it("overlaps a linked-worktree read only with a prompt in the same generation", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			f.commit();
++			const a = path.join(f.root, "linked-one");
++			const b = path.join(f.root, "linked-two");
++			f.git("worktree", "add", "--quiet", "-b", "task-one", a);
++			f.git("worktree", "add", "--quiet", "-b", "task-two", b);
++
++			const readsA: string[] = [];
++			const readsB: string[] = [];
++			const started = Promise.withResolvers<void>();
++			const resume = Promise.withResolvers<void>();
++			const startup = new AbortController();
++			const cacheA = createResidentGitBranchCache(async (dir, signal) => {
++				readsA.push(dir);
++				if (signal === startup.signal) {
++					started.resolve();
++					await resume.promise;
++				}
++				return f.readBranch(dir);
++			});
++			const cacheB = createResidentGitBranchCache(async (dir) => {
++				readsB.push(dir);
++				return f.readBranch(dir);
++			});
++			const peer = {};
++			const readA = () => cacheA.read(a, f.owner, f.env);
++			const readB = (dir: string) => cacheB.read(dir, peer, f.env);
++
++			cacheA.prime(a, f.owner, startup.signal, f.env);
++			await started.promise;
++			const promptA = readA();
++			try {
++				expect(await readB(a)).toBe("task-one");
++				expect(await readB(b)).toBe("task-two");
++				expect(await readB(b)).toBe("task-two");
++				expect(readsA).toEqual([a]);
++			} finally {
++				resume.resolve();
++				await promptA;
++			}
++			expect(await promptA).toBe("task-one");
++			expect(readsB).toEqual([a, b]);
++
++			f.git("-C", a, "config", "core.warnAmbiguousRefs", "false");
++			expect(await readA()).toBe("task-one");
++			expect(readsA).toEqual([a, a]);
++		});
++	}, 10_000);
++
++	it("does not reuse Git results from a cancelled generation", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			f.commit();
++			const linked = path.join(f.root, "linked");
++			f.git("worktree", "add", "--quiet", "-b", "task", linked);
++
++			const startup = new AbortController();
++			const started = Promise.withResolvers<void>();
++			const finished = Promise.withResolvers<void>();
++			const calls: Array<AbortSignal | undefined> = [];
++			const cache = createResidentGitBranchCache(async (dir, signal) => {
++				calls.push(signal);
++				if (signal === startup.signal) {
++					started.resolve();
++					await finished.promise;
++					return "task";
++				}
++				return f.readBranch(dir);
++			});
++
++			cache.prime(linked, f.owner, startup.signal, f.env);
++			await started.promise;
++			const pending = cache.read(linked, f.owner, f.env);
++			startup.abort();
++			cache.clear();
++			finished.resolve();
++			expect(await pending).toBeUndefined();
++			expect(await cache.read(linked, {}, f.env)).toBe("task");
++			expect(calls).toEqual([startup.signal, undefined]);
 +		});
 +	}, 10_000);
 +

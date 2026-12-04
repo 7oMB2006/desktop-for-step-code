@@ -43,6 +43,13 @@ async function bounded(path: string, limit: number) {
   } finally { await file.close(); }
 }
 
+export async function bvrFollowsSessionAccount(root: string): Promise<boolean> {
+  try {
+    const config = JSON.parse(await bounded(join(root, 'bvr', 'config.json'), 65536));
+    return config?.schemaVersion === 2 && config.mode === 'dfsc' && config.hostAccess === 'confirm';
+  } catch { return false; }
+}
+
 export class BvrSettings {
   private directory: string;
   private file: string;

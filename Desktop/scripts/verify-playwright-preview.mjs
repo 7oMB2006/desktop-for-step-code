@@ -8,6 +8,7 @@ import { createServer as createViteServer } from 'vite';
 import { prepareAgentPreviewFixture } from './agent-preview-fixture.mjs';
 import { waitForBrowserFixtureSnapshot } from './browser-fixture.mjs';
 import { submitSessionFixture } from './session-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 import { mkdtemp } from './test-profile.mjs';
 import { outsideSite, publicBrowserFixture, publicHome } from './public-browser-fixture.mjs';
 
@@ -468,6 +469,7 @@ try {
   await activity.waitFor({ state: 'detached' });
   assert.equal(await title.getAttribute('aria-description'), null, 'stopping returns the tab to ordinary chrome');
   assert.equal(await title.getAttribute('aria-selected'), 'true');
+  await settleLayout(panel);
   const [retained] = await nativeTab();
   assert.equal(retained.id, original.id);
   assert.equal(retained.attached, false);
@@ -502,6 +504,7 @@ try {
   assert.equal(await page.evaluate(() => window.previewFixture.confirmations.length), 3);
   assert.deepEqual(await reveals(), ['session:playwright-a', 'session:playwright-a'], 'the next turn can reveal after new approval');
   await panel.waitFor();
+  await settleLayout(panel);
   assert.deepEqual(await nativeTab(), [retained]);
   await input.fill('Verify denied approval in a later local turn.');
   await submitSessionFixture(page, () => input.press('Enter'));
@@ -511,6 +514,7 @@ try {
   assert.match(resultByOperation.get('invalid:start'), /loopback|localhost|local HTTP/i);
   assert.equal(await page.evaluate(() => window.previewFixture.confirmations.length), 4);
   assert.equal((await reveals()).length, 2, 'denial must not reveal another panel');
+  await settleLayout(panel);
   assert.deepEqual(await nativeTab(), [retained]);
 
   await panel.getByRole('button', { name: 'Close browser panel' }).click();

@@ -37,7 +37,7 @@ The BVR MCP declaration supplies a nonsecret `STEPFUN_API_KEY` placeholder so
 the upstream MCP environment resolver does not auto-inject the host's real key
 into the launcher. Independent mode replaces it only from its private file.
 
-`POST /context` reads `get_state` from that resident runtime and returns only
+`POST /context` reads `get_state` from that live dedicated CLI and returns only
 the active model, channel, region, capabilities and an opaque revision.
 `POST /complete` accepts text/video/ASR operations bound to that revision.
 Main owns the endpoint, credential and model in every request; caller-supplied
@@ -45,7 +45,7 @@ URLs, keys, model IDs or headers are not forwarded.
 
 The first paid request requires native confirmation for that session, account
 and model, including under Full Access. The prompt names the channel and the
-quota cost. Invalid tokens, browser origins, nonresident PIDs, absent opt-in
+quota cost. Invalid tokens, browser origins, unknown or shared-host PIDs, absent opt-in
 and stale revisions fail closed. This is a same-OS-user capability, not a
 sandbox against malicious native plugins that can read the user's files.
 

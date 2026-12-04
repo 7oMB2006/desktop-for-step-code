@@ -137,8 +137,9 @@ try {
     window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 950);
   });
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile);
-  assert.equal(await page.evaluate(() => typeof window.require), 'undefined');
-  await page.locator(`[data-reorder-kind="session"][data-reorder-id="${sessionId}"] > button`).first().click();
+  const savedSession = page.locator(`[data-reorder-kind="session"][data-reorder-id="${sessionId}"] > button`).first();
+  assert.equal(await savedSession.evaluate(() => typeof window.require), 'undefined');
+  await savedSession.click();
   const initial = await waitForSessionFixtureSnapshot(page, value => value.status === 'connected'
     && value.state?.sessionId === sessionId, 'the persisted fixture conversation');
   const submit = async value => {

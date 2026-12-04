@@ -168,6 +168,14 @@ export const localOnly = [
   'verify-cron-management.mjs',
   // Requires an unpacked Windows installer build, not the Windows source runner.
   'verify-v018-process-electron.mjs',
+  // The opt-in resident overlay and its Job helper are intentionally not in
+  // the regular candidate. These runners take explicit preview/control paths.
+  'verify-resident-desktop-update.mjs',
+  'verify-resident-launcher.mjs',
+  'verify-resident-profile-guard.mjs',
+  'verify-resident-step-executor.mjs',
+  'verify-resident-switch-performance.mjs',
+  'verify-windows-resident-job.mjs',
   // Cross-repository/native fixtures require explicit isolated paths and/or a prepared BVR checkout.
   // Native plugin protocol and consumer coverage also run in plugin-skeleton-native.test.ts.
   'verify-bvr-electron.mjs',

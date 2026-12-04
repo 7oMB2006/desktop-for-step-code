@@ -36,8 +36,10 @@ async function fixture(action: (value: Fixture) => Promise<void>, missing?: stri
   };
   try {
     const script = join(desktop, 'scripts/package-verification.mjs');
-    await file(script, await readFile(new URL('../scripts/package-verification.mjs', import.meta.url)));
-    await file(join(desktop, 'scripts/runtime-baseline.mjs'), await readFile(new URL('../scripts/runtime-baseline.mjs', import.meta.url)));
+    for (const name of ['package-verification.mjs', 'runtime-baseline.mjs', 'verification-artifacts.mjs']) {
+      const path = `scripts/${name}`;
+      await file(join(desktop, path), await readFile(new URL(`../${path}`, import.meta.url)));
+    }
     for (const path of [runtime, terminal, electron, join(desktop, 'node_modules/electron')])
       await mkdir(path, { recursive: true });
     await symlink(runtime, join(desktop, 'runtime'), 'junction');

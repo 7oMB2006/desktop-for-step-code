@@ -22,6 +22,84 @@ const javascript = (source: string) => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
+test('startup protects preview profiles even with a missing overlay and keeps normal manifest failures logged', () => {
+  const start = main.text.indexOf('const runtimeRoot =');
+  const end = main.text.indexOf('const workflowBindings =', start);
+  assert.ok(start >= 0 && end > start);
+  const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
+    'residentPreviewProfile', 'homedir', 'installCrashLog',
+    javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
+  const launch = (resident: boolean, staged?: string, requested?: string) => {
+    const events: string[] = [];
+    const result = () => run({
+      isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
+      setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
+      setAppUserModelId: (id: string) => events.push(`shell:${id}`),
+    }, {
+      platform: 'win32', resourcesPath: 'resources', env: { DESKTOP_TEST_USER_DATA: requested },
+      stderr: { write: (message: string) => events.push(message) },
+      exit: (code: number) => { throw new Error(`exit ${code}`); },
+    }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
+      if (path.endsWith('package.json')) return JSON.stringify({ dfscResidentPreview: resident });
+      if (staged === undefined) throw new Error('manifest missing');
+      return staged;
+    }, { native: (path: string) => path }, (profile?: string) => {
+      if (!profile || profile === 'daily') throw new Error('separate profile required');
+      return profile;
+    }, () => 'home', () => {
+      events.push('install crash log');
+      return { setPhase: (phase: string) => events.push(phase) };
+    });
+    return { events, result };
+  };
+  for (const staged of [undefined, '{invalid', '{"patches":[]}']) {
+    for (const requested of [undefined, 'daily']) {
+      const protectedPreview = launch(true, staged, requested);
+      assert.throws(protectedPreview.result, /exit 1/);
+      assert.deepEqual(protectedPreview.events, ['separate profile required\n']);
+    }
+    const isolatedPreview = launch(true, staged, 'test');
+    assert.throws(isolatedPreview.result, /manifest missing|JSON|missing its staged Step Code overlay/);
+    assert.deepEqual(isolatedPreview.events, [
+      'profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log', 'reading runtime manifest',
+    ]);
+  }
+  const stock = launch(false, undefined);
+  assert.throws(stock.result, /manifest missing/);
+  assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
+});
+
+test('both Windows preview routes skip the system toast probe; ordinary builds still request notifications', () => {
+  const expression = find(main, node => ts.isNewExpression(node)
+    && node.expression.getText(main) === 'DesktopNotifications') as ts.NewExpression;
+  const factory = (expression.arguments![0] as ts.ObjectLiteralExpression).properties.find(
+    node => ts.isPropertyAssignment(node) && node.name.getText(main) === 'create') as ts.PropertyAssignment;
+  assert.ok(factory);
+  const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
+    && node.name.getText(main) === name).getText(main);
+  const create = new Function('residentPreview', 'residentRequested', 'process', 'Notification', 'app', 'join', 'resolve',
+    javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
+      return (${factory.initializer.getText(main)});`));
+  const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
+  for (const { platform, preview, request, expected } of [
+    { platform: 'win32', preview: true, request: false, expected: [] },
+    { platform: 'win32', preview: true, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: false, expected: ['probe', options] },
+    { platform: 'darwin', preview: false, request: false, expected: ['probe', { ...options, icon: 'resources/icon.png' }] },
+  ]) {
+    const calls: unknown[] = [];
+    class NativeNotification {
+      static isSupported() { calls.push('probe'); return true; }
+      constructor(received: unknown) { calls.push(received); }
+    }
+    const result = create(preview, request, { platform, resourcesPath: 'resources' }, NativeNotification,
+      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path)(options);
+    assert.equal(Boolean(result), expected.length > 0);
+    assert.deepEqual(calls, expected);
+  }
+});
+
 for (const method of ['cloneSession', 'branchSession']) {
   test(`actual main ${method} copies Workflow bindings from authoritative history even when the UI snapshot is empty`, async () => {
     const clause = find(main, node => ts.isCaseClause(node)
@@ -68,6 +146,26 @@ for (const method of ['cloneSession', 'branchSession']) {
     assert.deepEqual(order, ['model', 'history', 'bindings', 'hydrate']);
   });
 }
+
+test('failed session-copy startup removes history only after the copy no longer owns a runtime', async () => {
+  const clause = find(main, node => ts.isCaseClause(node) && node.expression.getText(main) === "'cloneSession'");
+  const cleanup = find(main, node => ts.isCatchClause(node) && node.parent.pos > clause.pos && node.end < clause.end);
+  const execute = new Function('copyPath', 'runtimes', 'deleteManagedSessionFile', javascript(`
+    const dataRoot = 'data', copyOpened = false, join = (...parts) => parts.join('/');
+    return (async () => {
+      try { throw new Error('copy startup failed'); } ${cleanup.getText(main)}
+    })();
+  `));
+  for (const retiring of [true, false]) {
+    const copies: string[] = [];
+    await assert.rejects(execute('copy.jsonl', { hasSessionRetirement(id: unknown, path: string) {
+      assert.equal(id, undefined);
+      assert.equal(path, 'copy.jsonl');
+      return retiring;
+    } }, async (root: string, path: string) => copies.push(`${root}/${path}`)), /copy startup failed/);
+    assert.deepEqual(copies, retiring ? [] : ['data/sessions/copy.jsonl']);
+  }
+});
 
 function submitCallback(constructor: 'RemoteManager' | 'ExternalConnectorTasks') {
   const expression = find(main, node => ts.isNewExpression(node)

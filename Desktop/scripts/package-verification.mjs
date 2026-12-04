@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { cp, lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
+import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
+import { inventoryFiles, sha256 as hash, sha256Tree } from './verification-artifacts.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = dirname(desktop);
@@ -21,8 +21,13 @@ const contains = (parent, child) => {
 assert.ok(!contains(repository, output) && !contains(output, repository), 'Output must be outside the source checkout');
 assert.equal(await realpath(dirname(output)), dirname(output), 'Output parent must be canonical and already exist');
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
+const resident = baseline === residentRuntimeBaseline;
+const git = (...args) => execFileSync('git', args, { cwd: repository, encoding: 'utf8' }).trim();
+if (resident) {
+  assert.ok(dirOnly, 'The resident preview must be packaged as an unpacked app, not an installer');
+  assert.equal(git('status', '--porcelain', '--untracked-files=no'), '', 'Build the resident preview from a committed source tree');
+}
 const requestedRuntime = process.env.DESKTOP_VERIFY_RUNTIME;
 if (baseline !== defaultRuntimeBaseline) assert.ok(requestedRuntime, 'Pass DESKTOP_VERIFY_RUNTIME for the non-default staged runtime');
 if (requestedRuntime) assert.ok(isAbsolute(requestedRuntime), 'Pass an absolute DESKTOP_VERIFY_RUNTIME directory');
@@ -64,6 +69,11 @@ const windowsHookJob = 'windows-hook-job.exe';
 const hookJobHash = hash(await readFile(join(runtime, windowsHookJob)));
 assert.equal(hookJobHash, manifest.windowsHookJobSha256, 'Staged Windows hook job must match its runtime manifest');
 helpers[windowsHookJob] = hookJobHash;
+if (resident) {
+  const helper = 'windows-resident-job.exe';
+  helpers[helper] = hash(await readFile(join(runtime, helper)));
+  assert.equal(helpers[helper], manifest.windowsResidentJobSha256, 'Staged resident Job helper must match its runtime manifest');
+}
 
 await mkdir(output);
 const stage = join(output, 'build-app');
@@ -74,27 +84,20 @@ for (const [name, source] of [['runtime', runtime], ['terminal-runtime', termina
   await symlink(source, join(stage, name), 'junction');
 const sourcePackage = await json(join(desktop, 'package.json'));
 const { dependencies, devDependencies, pnpm, packageManager, scripts, build: config, ...metadata } = sourcePackage;
-await writeFile(join(stage, 'package.json'), JSON.stringify(metadata, null, 2) + '\n');
+await writeFile(join(stage, 'package.json'), JSON.stringify({
+  ...metadata, ...(resident ? { dfscResidentPreview: true } : {}),
+}, null, 2) + '\n');
 
-async function inventory(directory, prefix = '') {
-  const result = {};
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    const path = join(directory, entry.name), key = prefix ? `${prefix}/${entry.name}` : entry.name;
-    assert.equal((await lstat(path)).isSymbolicLink(), false, `Unexpected linked artifact: ${key}`);
-    if (entry.isDirectory()) Object.assign(result, await inventory(path, key));
-    else if (entry.isFile()) result[key] = hash(await readFile(path));
-  }
-  return result;
-}
-const built = await inventory(join(stage, 'dist'));
-const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z', 'Desktop'],
+const built = await inventoryFiles(join(stage, 'dist'));
+const stepBundleTreeSha256 = resident ? await sha256Tree(dirname(join(runtime, manifest.entry))) : undefined;
+const files = execFileSync('git', ['ls-files', '--cached', ...(resident ? [] : ['--others', '--exclude-standard']), '-z', 'Desktop'],
   { cwd: repository, encoding: 'utf8' }).split('\0').filter(Boolean);
 const sourceHashes = {};
 for (const path of [...new Set(files)]) sourceHashes[path] = hash(await readFile(join(repository, path)));
 const receipt = {
   kind: 'local-unpublished-unsigned-verification', builtAt: new Date().toISOString(),
-  desktopBase: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim(),
-  includesUncommittedChanges: true, runtime: manifest, desktopRuntimeHelpers: helpers,
+  desktopBase: git('rev-parse', 'HEAD'), includesUncommittedChanges: !resident,
+  runtime: manifest, desktopRuntimeHelpers: helpers, stepBundleTreeSha256,
   sourceHashes, distHashes: built,
   scope: 'Pinned staged runtime with current Desktop helpers. No real-account acceptance.',
 };
@@ -106,25 +109,42 @@ await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(dirOnly 
   config: { ...config, npmRebuild: false, electronVersion: devDependencies.electron,
     electronDist, directories: { output: packageOutput } } });
 const resources = join(packageOutput, 'win-unpacked/resources');
+const appAsar = join(resources, 'app.asar');
 const { extractFile } = require('@electron/asar');
+assert.equal(JSON.parse(extractFile(appAsar, 'package.json').toString()).dfscResidentPreview === true, resident,
+  'Packaged preview profile guard must not depend on the staged runtime');
 for (const [key, expected] of Object.entries(built)) {
   const resource = config.extraResources.find(item =>
     `dist/${key}` === item.from || `dist/${key}`.startsWith(`${item.from}/`));
   const bytes = resource
     ? await readFile(join(resources, resource.to, relative(resource.from, `dist/${key}`)))
-    : extractFile(join(resources, 'app.asar'), join('dist', ...key.split('/')));
+    : extractFile(appAsar, join('dist', ...key.split('/')));
   assert.equal(hash(bytes), expected, `Packaged Desktop artifact: ${key}`);
 }
 for (const [name, expected] of Object.entries(helpers))
   assert.equal(hash(await readFile(join(resources, 'runtime', name))), expected, `Packaged helper: ${name}`);
 assert.deepEqual(await json(join(resources, 'runtime/manifest.json')), manifest);
 assert.equal(hash(await readFile(join(resources, 'runtime/node/node.exe'))), manifest.nodeSha256);
-assert.equal(hash(await readFile(join(resources, 'runtime', manifest.entry))), hash(await readFile(join(runtime, manifest.entry))));
+const stepBundleSha256 = hash(await readFile(join(resources, 'runtime', manifest.entry)));
+assert.equal(stepBundleSha256, hash(await readFile(join(runtime, manifest.entry))));
+if (resident) assert.equal(await sha256Tree(dirname(join(resources, 'runtime', manifest.entry))), stepBundleTreeSha256);
 const artifact = dirOnly ? 'win-unpacked/Desktop for Step Code.exe' : `Desktop.for.Step.Code.Setup.${metadata.version}.exe`;
 const sha256 = hash(await readFile(join(packageOutput, artifact)));
 const artifactRecord = dirOnly ? { executable: artifact } : { installer: artifact };
+const launcherFiles = {};
+if (resident) {
+  for (const name of ['launch-resident-verification.ps1', 'allocate-resident-verification-profile.mjs', 'test-profile.mjs']) {
+    const source = join(stage, 'scripts', name);
+    const target = join(output, name);
+    await cp(source, target);
+    launcherFiles[name] = hash(await readFile(target));
+    assert.equal(launcherFiles[name], sourceHashes[`Desktop/scripts/${name}`], `Packaged launcher must match tracked source: ${name}`);
+  }
+}
 await writeFile(join(output, 'package-integrity.json'), JSON.stringify({
-  ...artifactRecord, sha256, desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
+  ...artifactRecord, sha256, appAsarSha256: hash(await readFile(appAsar)), stepBundleSha256, stepBundleTreeSha256,
+  desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
+  ...(resident ? { launcherFiles } : {}),
   runtimePin: manifest.commit, scope: 'File integrity only; application behavior is verified separately.',
 }, null, 2) + '\n');
 await writeFile(join(output, 'SHA256SUMS.txt'), `${sha256}  package/${artifact}\n`);

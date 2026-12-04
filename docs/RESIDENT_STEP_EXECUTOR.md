@@ -51,10 +51,14 @@ From the same Desktop checkout:
 1. Run `verify-windows-resident-job.mjs` and `verify-resident-step-executor.mjs`
    against the staged helper and bundle. The latter runs overlapping real RPC
    prompts through both projects with a local model fixture and native tools.
-2. Run `verify-resident-desktop-update.mjs` on both `same` and `different` from
-   an isolated profile. Run `verify-v018-process-electron.mjs --restart` with
-   resident execution enabled and disabled; use the printed receipt, not
-   window title or timing, to identify the active backend.
+2. Run `verify-resident-desktop-update.mjs` on both `same` and `different`
+   with `--crash`. For package acceptance, pass the exact unpacked EXE to
+   these checks and `verify-resident-profile-guard.mjs`. Point
+   `DESKTOP_VERIFY_EXE` at that EXE and run `verify-v018-process-electron.mjs`
+   with `--restart --resident` and `--restart --legacy`. These runs verify
+   the native execution route and normal quit. Run `verify-resident-launcher.mjs`
+   against the delivered launcher to check separate profile and mode selection;
+   the launcher's simulated Windows session-end is not a normal quit test.
 3. Run `verify-resident-switch-performance.mjs <new-evidence-dir> <main-Desktop> <resident-Desktop>`.
    Run separately for a regular directory, `--git`, and `--linked-worktree`.
    Compare serial alternating pairs on the same machine and same pinned Node.

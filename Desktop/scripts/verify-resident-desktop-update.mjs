@@ -880,10 +880,12 @@ try {
     });
   }
   if (!receipt.cleanupErrors) await clean('remove disposable profile', () => removeTestProfile(profile));
-  receipt.passed = !receipt.error && !receipt.cleanupErrors && receipt.checks.length === (verifyCrash ? 6 : 5);
   receipt.pageErrors = errors;
+  receipt.passed = !receipt.error && !receipt.cleanupErrors && !receipt.pageErrors.length
+    && receipt.checks.length === (verifyCrash ? 6 : 5);
   await writeJson(join(evidence, 'acceptance.json'), receipt);
-  if (!receipt.passed) console.error(receipt.error ?? receipt.cleanupErrors);
+  if (!receipt.passed) console.error(receipt.error ?? receipt.cleanupErrors
+    ?? (receipt.pageErrors.length ? receipt.pageErrors : 'Not all Desktop acceptance checks completed'));
   console.log(`Evidence: ${evidence}`);
   process.exitCode = receipt.passed ? 0 : 1;
 }

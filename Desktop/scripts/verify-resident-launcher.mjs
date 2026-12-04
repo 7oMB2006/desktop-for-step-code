@@ -80,7 +80,9 @@ $mode = @{ NoFocus = $true; PassThru = $true; Legacy = ($env:DFSC_LAUNCHER_SMOKE
 $profile = Join-Path (Split-Path -Parent $env:DFSC_LAUNCHER_SMOKE_SCRIPT) 'test-profile'
 $bridge = Join-Path $profile 'step-runtime\bvr\host.json'
 $config = Join-Path $profile 'step-runtime\config.toml'
-if (Test-Path -LiteralPath $bridge) { throw 'Previous fixture bridge is still present' }
+$previousBridgeHash = if (Test-Path -LiteralPath $bridge -PathType Leaf) {
+    (Get-FileHash -LiteralPath $bridge -Algorithm SHA256).Hash
+} else { $null }
 $process = & $env:DFSC_LAUNCHER_SMOKE_SCRIPT @mode
 if ($process -isnot [Diagnostics.Process]) { throw 'Launcher did not return one owned process' }
 [Console]::Error.WriteLine("Owned launcher process $($process.Id)")
@@ -104,13 +106,27 @@ try {
             $window = $windows[0]
             if ([DfscLauncherSmoke]::IsWindowVisible($window)) { $record.stayedHidden = $false }
             if ((Test-Path -LiteralPath $config -PathType Leaf) -and (Test-Path -LiteralPath $bridge -PathType Leaf)) {
-                $record.profileInitialized = $true
-                break
+                $bridgeHash = (Get-FileHash -LiteralPath $bridge -Algorithm SHA256).Hash
+                if ($bridgeHash -ne $previousBridgeHash) {
+                    try {
+                        $descriptor = Get-Content -LiteralPath $bridge -Raw | ConvertFrom-Json
+                        $address = [regex]::Match([string]$descriptor.url, '\Ahttp://127[.]0[.]0[.]1:([1-9][0-9]{0,4})\z')
+                        if ($descriptor.version -ne 1 -or [string]$descriptor.token -cnotmatch '\A[a-f0-9]{64}\z' -or
+                            -not $address.Success -or [int]$address.Groups[1].Value -gt 65535) { throw 'Invalid bridge descriptor' }
+                        $port = [int]$address.Groups[1].Value
+                    } catch { throw 'Fresh fixture bridge descriptor is invalid' }
+                    $listenerQuery = @{ LocalAddress = '127.0.0.1'; LocalPort = $port; State = 'Listen'; OwningProcess = $process.Id }
+                    $listeners = @(Get-NetTCPConnection @listenerQuery -ErrorAction SilentlyContinue)
+                    if ($listeners.Count -ne 1) { throw 'Fresh fixture bridge must belong to the launcher-owned process' }
+                    $record.bridgeListenerOwned = $true
+                    $record.profileInitialized = $true
+                    break
+                }
             }
         } else { $window = [IntPtr]::Zero }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (-not $record.profileInitialized) { throw 'The isolated profile and hidden main window did not become ready' }
+    if (-not $record.profileInitialized) { throw 'The isolated profile, fresh bridge and hidden main window did not become ready' }
     if (-not $record.stayedHidden) { throw 'The background launch exposed or focused the fixture window' }
     $launchEnv = $process.StartInfo.EnvironmentVariables
     $record.environmentMatches = $launchEnv['DESKTOP_TEST_USER_DATA'] -eq $profile -and
@@ -123,6 +139,7 @@ finally {
         try {
             $children = @(Descendants $process.Id)
             if (-not [DfscLauncherSmoke]::EndFixtureSession($process.Id, $window)) { throw 'Cannot confirm the owned window for exit' }
+            $record.sessionEndMessagePosted = $true
             if (-not $process.WaitForExit(30000)) { throw 'Fixture did not exit after the directed session-end message' }
             $record.exitCode = $process.ExitCode
             $record.childProcesses = $children.Count
@@ -131,7 +148,8 @@ finally {
                 $children | Where-Object { $_.ProcessId -eq $row.ProcessId -and $_.CreationDate -eq $row.CreationDate }
             })
             $record.exited = $remaining.Count -eq 0
-            $record.bridgeRetired = -not (Test-Path -LiteralPath $bridge)
+            # Session-end is not the normal app quit path; observe file retirement separately.
+            $record.bridgeDescriptorLeftAfterSessionEnd = Test-Path -LiteralPath $bridge -PathType Leaf
         } catch { $record.cleanupError = $_.Exception.Message }
     }
     $record | ConvertTo-Json -Compress
@@ -190,8 +208,10 @@ async function verify() {
       receipt.cases.push(result);
       uncertain = !result.exited;
       assert.ok(result.exited && !result.cleanupError, result.cleanupError ?? stderr.trim());
-      assert.ok(!result.error && result.stayedHidden && result.profileInitialized && result.environmentMatches && result.bridgeRetired
-        && result.exitCode === 0, result.error ?? 'Fixture did not demonstrate clean background startup and quit');
+      assert.ok(!result.error && result.legacy === legacy && result.stayedHidden && result.profileInitialized
+        && result.environmentMatches && result.bridgeListenerOwned && result.sessionEndMessagePosted
+        && typeof result.bridgeDescriptorLeftAfterSessionEnd === 'boolean' && result.exitCode === 0,
+        result.error ?? 'Fixture did not demonstrate hidden startup and owned Windows session-end');
     }
     assert.equal(await hash(exe), integrity.sha256);
     assert.equal(await hash(asar), integrity.appAsarSha256);

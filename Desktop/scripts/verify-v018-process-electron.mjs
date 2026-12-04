@@ -506,6 +506,8 @@ try {
   }
 
   progress('requesting normal app quit with B still running');
+  const bridgeDescriptor = join(root, 'bvr', 'host.json');
+  if (verifyRestart) assert.ok((await stat(bridgeDescriptor)).isFile(), 'Expected a BVR bridge descriptor before normal quit');
   const activePort = await readOptional(join(profile, 'DevToolsActivePort'));
   releasePipes = releaseExitedFixturePipes(app);
   releaseInspector = releaseExitedFixtureInspector(app, { ...identity, browserPort: fixtureBrowserPort(activePort) });
@@ -520,6 +522,10 @@ try {
   assert.equal(alive(identity.pid), false, 'Electron main process must be gone');
   await assertDead(b);
   await bounded('Playwright shutdown', contextClosed);
+  if (verifyRestart) {
+    await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'Normal quit must retire the BVR bridge descriptor');
+    progress('normal quit removed the BVR bridge descriptor');
+  }
   assert.deepEqual(providerErrors, []);
   assert.deepEqual(trees.map(tree => tree.requests), [2, 2]);
   passed = true;

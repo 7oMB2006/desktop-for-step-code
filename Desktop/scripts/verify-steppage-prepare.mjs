@@ -5,7 +5,7 @@ import { mkdir, writeFile, readFile, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { join, resolve } from 'node:path';
-import { closeDesktopFixture } from './close-desktop-fixture.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 if (!['win32', 'darwin'].includes(process.platform)) throw new Error('StepPage acceptance requires Windows or macOS');
 const output = resolve('test-results');
@@ -179,7 +179,7 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.settings())).mcp.steppage__steppage.enabled, false);
   const disabled = await waitForStepPage(await page.evaluate(async () => (await window.desktop.restart()).runtimeId));
   assert.deepEqual(disabled, [{ name: 'steppage__steppage', status: 'disabled', toolCount: 0 }]);
-  await closeDesktopFixture(app); app = undefined;
+  await closeDesktopFixtureAndWait(app); app = undefined;
   page = await launch();
   assert.equal((await page.evaluate(() => window.desktop.stepPageState())).status, 'ready');
   assert.equal((await page.evaluate(() => window.desktop.settings())).mcp.steppage__steppage.enabled, false);
@@ -190,7 +190,7 @@ try {
     const s = await window.desktop.settings();
     await window.desktop.saveMcp('steppage__steppage', { ...s.mcp.steppage__steppage, enabled: true });
   });
-  await closeDesktopFixture(app); app = undefined;
+  await closeDesktopFixtureAndWait(app); app = undefined;
   const marker = join(profile, 'unverified-bundle-executed');
   await writeFile(join(root, 'steppage/bin/steppage-mcp.mjs'),
     `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'must-not-run');\n`);
@@ -219,10 +219,7 @@ try {
   }
   throw error;
 } finally {
-  if (app) {
-    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
-    await closeDesktopFixture(app);
-  }
+  if (app) await closeDesktopFixtureAndWait(app);
   // This script owns the exact mkdtemp profile and all its children.
   assert.ok(profile.startsWith(join(output, 'steppage-prepare-profile-')));
   await removeTestProfile(profile);

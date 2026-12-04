@@ -34,6 +34,7 @@ test('startup protects preview profiles even with a missing overlay and keeps no
     const result = () => run({
       isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
       setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
+      setAppUserModelId: (id: string) => events.push(`shell:${id}`),
     }, {
       platform: 'win32', resourcesPath: 'resources', env: { DESKTOP_TEST_USER_DATA: requested },
       stderr: { write: (message: string) => events.push(message) },
@@ -59,11 +60,44 @@ test('startup protects preview profiles even with a missing overlay and keeps no
     }
     const isolatedPreview = launch(true, staged, 'test');
     assert.throws(isolatedPreview.result, /manifest missing|JSON|missing its staged Step Code overlay/);
-    assert.deepEqual(isolatedPreview.events, ['profile:test', 'install crash log', 'reading runtime manifest']);
+    assert.deepEqual(isolatedPreview.events, [
+      'profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log', 'reading runtime manifest',
+    ]);
   }
   const stock = launch(false, undefined);
   assert.throws(stock.result, /manifest missing/);
-  assert.deepEqual(stock.events, ['install crash log', 'reading runtime manifest']);
+  assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
+});
+
+test('both Windows preview routes skip the system toast probe; ordinary builds still request notifications', () => {
+  const expression = find(main, node => ts.isNewExpression(node)
+    && node.expression.getText(main) === 'DesktopNotifications') as ts.NewExpression;
+  const factory = (expression.arguments![0] as ts.ObjectLiteralExpression).properties.find(
+    node => ts.isPropertyAssignment(node) && node.name.getText(main) === 'create') as ts.PropertyAssignment;
+  assert.ok(factory);
+  const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
+    && node.name.getText(main) === name).getText(main);
+  const create = new Function('residentPreview', 'residentRequested', 'process', 'Notification', 'app', 'join', 'resolve',
+    javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
+      return (${factory.initializer.getText(main)});`));
+  const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
+  for (const { platform, preview, request, expected } of [
+    { platform: 'win32', preview: true, request: false, expected: [] },
+    { platform: 'win32', preview: true, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: false, expected: ['probe', options] },
+    { platform: 'darwin', preview: false, request: false, expected: ['probe', { ...options, icon: 'resources/icon.png' }] },
+  ]) {
+    const calls: unknown[] = [];
+    class NativeNotification {
+      static isSupported() { calls.push('probe'); return true; }
+      constructor(received: unknown) { calls.push(received); }
+    }
+    const result = create(preview, request, { platform, resourcesPath: 'resources' }, NativeNotification,
+      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path)(options);
+    assert.equal(Boolean(result), expected.length > 0);
+    assert.deepEqual(calls, expected);
+  }
 });
 
 for (const method of ['cloneSession', 'branchSession']) {

@@ -31,6 +31,12 @@ neither the upstream pin nor the common `v018` manifest is replaced.
 - Plugin Center is still the guarded Desktop write path. Resident `/plugin`
   supports inspection but refers mutations to Plugin Center. The fallback and
   regular CLI retain their existing commands. No new plugin API is opened.
+- Both Windows preview routes use a separate taskbar identity and do not invoke
+  the system toast presenter, which would register the real Start Menu shortcut
+  and COM activator even with a separate profile. Approvals still appear in the
+  app; Hooks retain their existing notification outcomes, including
+  `unsupported` when no system presenter is available. Ordinary builds keep
+  their Windows notifications.
 - Death of the shared process interrupts its resident sessions. After OS Job
   retirement is confirmed, users can explicitly reopen history. An in-flight
   request is not automatically replayed, and a crash is not a plugin-update
@@ -56,7 +62,8 @@ From the same Desktop checkout:
    these checks and `verify-resident-profile-guard.mjs`. Point
    `DESKTOP_VERIFY_EXE` at that EXE and run `verify-v018-process-electron.mjs`
    with `--restart --resident` and `--restart --legacy`. These runs verify
-   the native execution route and normal quit. Run `verify-resident-launcher.mjs`
+   the native execution route, normal quit, and the unchanged Windows shortcuts
+   and toast registration across a background approval. Run `verify-resident-launcher.mjs`
    against the delivered launcher to check separate profile and mode selection;
    the launcher's simulated Windows session-end is not a normal quit test.
 3. Run `verify-resident-switch-performance.mjs <new-evidence-dir> <main-Desktop> <resident-Desktop>`.

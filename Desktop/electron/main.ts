@@ -171,7 +171,6 @@ import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
 app.setName('Desktop for Step Code');
-app.setAppUserModelId('community.stepcode.desktop');
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
   { role: 'appMenu' }, { role: 'editMenu' },
   { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
@@ -207,6 +206,8 @@ const testUserData = (() => {
   } catch (error) { return refuseResidentPreview((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
+const isolatedWindowsShell = process.platform === 'win32' && isolatedPreview;
+app.setAppUserModelId(isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 const backgroundAcceptance = process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA);
 const crashLog = installCrashLog();
 if (!runtimeSetup.manifest || packagedResidentPreview && !residentPatch) {
@@ -1084,10 +1085,13 @@ const notifications = new DesktopNotifications({
   preferences: () => preferences,
   workers: () => runtimes.workers,
   foreground: isForegroundSession,
-  // On Windows a supplied icon becomes an appLogoOverride in the toast.
-  create: options => Notification.isSupported() ? new Notification(process.platform === 'win32' ? options : {
-    ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
-  }) : undefined,
+  create: options => {
+    // Even probing Electron's Windows toast presenter registers its real Start Menu shortcut and COM activator.
+    if (isolatedWindowsShell || !Notification.isSupported()) return undefined;
+    return new Notification(process.platform === 'win32' ? options : {
+      ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
+    });
+  },
   open: (sessionId, kind) => {
     if (quitting || quitPending) return;
     showMainWindow();

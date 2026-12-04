@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -29,6 +29,8 @@ const resources = requested ? join(dirname(executablePath), 'resources') : deskt
 const appPath = requested ? join(resources, 'app.asar') : desktop;
 const node = await realpath(join(resources, 'runtime', 'node', 'node.exe'));
 const residentHelper = verifyResident ? await realpath(join(resources, 'runtime', 'windows-resident-job.exe')) : undefined;
+const manifest = JSON.parse(await readFile(join(resources, 'runtime', 'manifest.json'), 'utf8'));
+const verifyShellIsolation = (verifyResident || verifyLegacy) && manifest.patches?.includes('desktop-resident-executor-v1');
 for (const file of [executablePath, requested ? appPath : join(desktop, 'dist', 'main.cjs'), node]) {
   assert.ok((await stat(file)).isFile(), `Candidate file required: ${file}`);
 }
@@ -268,6 +270,40 @@ async function assertExecutionRoutes(ownerPid) {
   console.log(`[v018-process] verified ${verifyResident ? 'resident' : 'default legacy'} execution routes: ${JSON.stringify(routes)}`);
 }
 
+async function shellRegistrationFingerprint() {
+  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const { stdout } = await promisify(execFile)(powershell, ['-NoProfile', '-NonInteractive', '-Command', [
+    "$ErrorActionPreference = 'Stop'",
+    '$programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)',
+    '$desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory)',
+    "if (!$programs -or !$desktop) { throw 'Cannot resolve the Windows shell folders' }",
+    "$name = 'Desktop for Step Code.lnk'",
+    '$record = [ordered]@{ programs = $null; desktop = $null; activator = $null }',
+    "foreach ($kind in @('programs', 'desktop')) {",
+    '  $file = Join-Path (Get-Variable -Name $kind -ValueOnly) $name',
+    '  if (Test-Path -LiteralPath $file -PathType Leaf) {',
+    '    $record[$kind] = @((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash, (Get-Item -LiteralPath $file).LastWriteTimeUtc.Ticks)',
+    '  }',
+    '}',
+    'if ($record.programs) {',
+    '  $shell = New-Object -ComObject Shell.Application',
+    "  $id = $shell.Namespace($programs).ParseName($name).ExtendedProperty('System.AppUserModel.ToastActivatorCLSID')",
+    '  if ($id) {',
+    "    $path = 'Software\\Classes\\CLSID\\' + ([Guid]::Parse($id)).ToString('B')",
+    '    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path)',
+    '    if ($key) {',
+    "      $server = $key.OpenSubKey('LocalServer32')",
+    "      try { $record.activator = @($id, $key.GetValue(''), $key.GetValue('CustomActivator'), $(if ($server) { $server.GetValue('') })) }",
+    '      finally { if ($server) { $server.Dispose() }; $key.Dispose() }',
+    '    }',
+    '  }',
+    '}',
+    '$record | ConvertTo-Json -Compress',
+  ].join('\n')], { windowsHide: true, timeout: 15000, maxBuffer: 32 * 1024 });
+  assert.ok(stdout.trim(), 'Expected a read-only Windows shell registration snapshot');
+  return createHash('sha256').update(stdout.trim()).digest('hex');
+}
+
 let app;
 let verifiedProfile = false;
 let passed = false;
@@ -276,6 +312,7 @@ const progress = label => { phase = label; console.log(`[v018-process] ${label}`
 let releasePipes = () => {};
 let releaseInspector = () => {};
 try {
+  const shellBefore = verifyShellIsolation ? await shellRegistrationFingerprint() : undefined;
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: key,
@@ -328,6 +365,11 @@ try {
       return { response: 1 };
     };
   }, verifyRestart);
+  if (verifyShellIsolation) {
+    assert.notEqual(initial.preferences.approvalNotifications, false, 'Exercise approvals with external notifications enabled');
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(window => window.isFocused())),
+      false, 'Exercise approvals while the preview is not in the foreground');
+  }
 
   const select = async tree => {
     if (verifyRestart) {
@@ -525,6 +567,11 @@ try {
   if (verifyRestart) {
     await assert.rejects(stat(bridgeDescriptor), { code: 'ENOENT' }, 'Normal quit must retire the BVR bridge descriptor');
     progress('normal quit removed the BVR bridge descriptor');
+  }
+  if (verifyShellIsolation) {
+    assert.equal(await shellRegistrationFingerprint(), shellBefore,
+      'Preview approvals and normal quit must not alter the production Start Menu shortcut, desktop link or toast registration');
+    progress('Start Menu, desktop link and toast registration were unchanged during preview approvals and quit');
   }
   assert.deepEqual(providerErrors, []);
   assert.deepEqual(trees.map(tree => tree.requests), [2, 2]);

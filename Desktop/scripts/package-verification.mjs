@@ -131,11 +131,21 @@ if (resident) assert.equal(await sha256Tree(dirname(join(resources, 'runtime', m
 const artifact = dirOnly ? 'win-unpacked/Desktop for Step Code.exe' : `Desktop.for.Step.Code.Setup.${metadata.version}.exe`;
 const sha256 = hash(await readFile(join(packageOutput, artifact)));
 const artifactRecord = dirOnly ? { executable: artifact } : { installer: artifact };
+const launcherFiles = {};
+if (resident) {
+  for (const name of ['launch-resident-verification.ps1', 'allocate-resident-verification-profile.mjs', 'test-profile.mjs']) {
+    const source = join(stage, 'scripts', name);
+    const target = join(output, name);
+    await cp(source, target);
+    launcherFiles[name] = hash(await readFile(target));
+    assert.equal(launcherFiles[name], sourceHashes[`Desktop/scripts/${name}`], `Packaged launcher must match tracked source: ${name}`);
+  }
+}
 await writeFile(join(output, 'package-integrity.json'), JSON.stringify({
   ...artifactRecord, sha256, appAsarSha256: hash(await readFile(appAsar)), stepBundleSha256, stepBundleTreeSha256,
   desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
+  ...(resident ? { launcherFiles } : {}),
   runtimePin: manifest.commit, scope: 'File integrity only; application behavior is verified separately.',
 }, null, 2) + '\n');
 await writeFile(join(output, 'SHA256SUMS.txt'), `${sha256}  package/${artifact}\n`);
-if (resident) await cp(join(desktop, 'scripts', 'launch-resident-verification.ps1'), join(output, 'launch-resident-verification.ps1'));
 console.log(JSON.stringify({ output, ...artifactRecord, sha256 }));

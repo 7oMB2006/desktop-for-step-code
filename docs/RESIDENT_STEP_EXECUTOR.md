@@ -78,7 +78,13 @@ For a local package, build from a committed Desktop head, point
 `DESKTOP_VERIFY_RUNTIME` at the staged overlay, and run
 `node scripts/package-verification.mjs <new-output-dir> --dir` from `Desktop/`.
 Run its `launch-resident-verification.ps1` next to the package to start the
-preview with a persistent, separate `test-profile`. The new test profile keeps
+preview. On its first run the shared test-profile helper creates a separate
+`test-profile-XXXXXX` beside the launcher. The package records and reports
+that retained path, and both modes reuse it. The launcher never deletes it
+or adopts a directory from another package. Keep the
+`resident-verification-profile/profile.json` receipt with the package. If the
+receipt points to missing or redirected data, use a fresh copy of the package.
+The new test profile keeps
 Ask and starts with the managed StepPage service off so it does not hide the
 resident path. Enabling features that need the dedicated CLI still works
 through fallback. Use an empty test project first. Quit from the preview's

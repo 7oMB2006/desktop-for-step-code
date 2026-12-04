@@ -18,6 +18,7 @@ assert.ok(checkOnly || (isAbsolute(evidenceArg ?? '') && isAbsolute(launcherArg 
 
 const controller = String.raw`
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type @'
 using System;
 using System.Collections.Generic;
@@ -77,12 +78,24 @@ function Descendants([int]$pidOfApp) {
 }
 
 $mode = @{ NoFocus = $true; PassThru = $true; Legacy = ($env:DFSC_LAUNCHER_SMOKE_LEGACY -eq '1') }
-$profile = Join-Path (Split-Path -Parent $env:DFSC_LAUNCHER_SMOKE_SCRIPT) 'test-profile'
-$bridge = Join-Path $profile 'step-runtime\bvr\host.json'
-$config = Join-Path $profile 'step-runtime\config.toml'
-$previousBridgeHash = if (Test-Path -LiteralPath $bridge -PathType Leaf) {
-    (Get-FileHash -LiteralPath $bridge -Algorithm SHA256).Hash
-} else { $null }
+$root = Split-Path -Parent $env:DFSC_LAUNCHER_SMOKE_SCRIPT
+$receipt = Join-Path $root 'resident-verification-profile\profile.json'
+function RegisteredProfile {
+    $registration = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+    if ($registration.version -ne 1 -or $registration.name -notmatch '\Atest-profile-[a-zA-Z0-9]{6}\z') {
+        throw 'The launcher did not register a profile under its fixture root'
+    }
+    Join-Path $root $registration.name
+}
+$previousProfile = $null
+$previousBridgeHash = $null
+if ([IO.File]::Exists($receipt)) {
+    $previousProfile = RegisteredProfile
+    $previousBridge = Join-Path $previousProfile 'step-runtime\bvr\host.json'
+    if ([IO.File]::Exists($previousBridge)) {
+        $previousBridgeHash = (Get-FileHash -LiteralPath $previousBridge -Algorithm SHA256).Hash
+    }
+}
 $process = & $env:DFSC_LAUNCHER_SMOKE_SCRIPT @mode
 if ($process -isnot [Diagnostics.Process]) { throw 'Launcher did not return one owned process' }
 [Console]::Error.WriteLine("Owned launcher process $($process.Id)")
@@ -96,6 +109,11 @@ try {
         throw 'Launcher child did not match the packaged executable'
     }
     $trusted = $true
+    $profile = RegisteredProfile
+    $bridge = Join-Path $profile 'step-runtime\bvr\host.json'
+    $config = Join-Path $profile 'step-runtime\config.toml'
+    $record.profileName = Split-Path -Leaf $profile
+    if ($previousProfile -and $profile -ne $previousProfile) { throw 'The launcher did not reuse its registered profile' }
     $deadline = [DateTime]::UtcNow.AddSeconds(45)
     do {
         if ($process.HasExited) { throw "Preview exited during startup ($($process.ExitCode))" }
@@ -169,7 +187,8 @@ async function verify() {
   const asar = join(dirname(exe), 'resources', 'app.asar');
   assert.equal(await hash(exe), integrity.sha256);
   assert.equal(await hash(asar), integrity.appAsarSha256);
-  const launcherSha256 = await hash(launcher);
+  const launcherFiles = [launcherName, 'allocate-resident-verification-profile.mjs', 'test-profile.mjs'];
+  for (const name of launcherFiles) assert.equal(await hash(join(output, name)), integrity.launcherFiles[name], name);
   await mkdir(evidenceArg);
   const evidence = await realpath(evidenceArg);
   // An uncertain window must leave its profile intact. Create the fixture with
@@ -183,11 +202,15 @@ async function verify() {
   assert.match(relative(evidence, fixture), /^fixture-[a-z0-9]+$/i);
   const linkedPackage = join(fixture, 'package');
   const fixtureLauncher = join(fixture, launcherName);
-  const receipt = { exe, exeSha256: integrity.sha256, appAsarSha256: integrity.appAsarSha256, launcherSha256, cases: [] };
+  const receipt = { exe, exeSha256: integrity.sha256, appAsarSha256: integrity.appAsarSha256,
+    launcherFiles: integrity.launcherFiles, cases: [] };
   let uncertain = false, linked = false;
   try {
-    await copyFile(launcher, fixtureLauncher);
-    assert.equal(await hash(fixtureLauncher), launcherSha256);
+    for (const name of launcherFiles) {
+      const target = join(fixture, name);
+      await copyFile(join(output, name), target);
+      assert.equal(await hash(target), integrity.launcherFiles[name]);
+    }
     await symlink(pkg, linkedPackage, 'junction');
     linked = true;
     const alias = join(linkedPackage, 'win-unpacked', executableName);
@@ -212,7 +235,11 @@ async function verify() {
         && result.environmentMatches && result.bridgeListenerOwned && result.sessionEndMessagePosted
         && typeof result.bridgeDescriptorLeftAfterSessionEnd === 'boolean' && result.exitCode === 0,
         result.error ?? 'Fixture did not demonstrate hidden startup and owned Windows session-end');
+      const registration = JSON.parse(await readFile(join(fixture, 'resident-verification-profile', 'profile.json'), 'utf8'));
+      assert.equal(result.profileName, registration.name);
+      assert.ok(stderr.includes(`Retained verification profile: ${join(fixture, registration.name)}`));
     }
+    assert.equal(receipt.cases[0].profileName, receipt.cases[1].profileName);
     assert.equal(await hash(exe), integrity.sha256);
     assert.equal(await hash(asar), integrity.appAsarSha256);
   } catch (error) {

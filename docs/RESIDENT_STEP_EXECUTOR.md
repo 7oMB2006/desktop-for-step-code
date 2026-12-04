@@ -71,6 +71,8 @@ From the same Desktop checkout:
    Compare serial alternating pairs on the same machine and same pinned Node.
    Report first host startup and fixture dispatch separately. The cold gate
    is the P95 from click to **native prompt ACK**, not generated-token latency.
+   The runner bounds the renderer and fixture clock offsets against Electron
+   main outside each run's measured samples, and rejects unstable alignment.
    Compare warm ACK, saved history in the viewport, and process-tree working
    sets on the same session set.
 

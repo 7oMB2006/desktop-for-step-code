@@ -23,6 +23,7 @@ const targetsPerPair = 3;
 const linkedProject = projectOptions[0] === '--linked-worktree';
 const gitProject = projectOptions.length > 0;
 const gitBranch = 'dfsc-switch-fixture';
+const clockToleranceMs = 3;
 const execute = promisify(execFile);
 const electronPath = await realpath(fileURLToPath(new URL('../node_modules/electron/dist/electron.exe', import.meta.url)));
 const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, index) => {
@@ -54,6 +55,7 @@ await mkdir(evidence);
 const report = { builds, pairs, targetsPerPair, project: linkedProject ? 'linked-worktree' : gitProject ? 'git' : 'directory',
   machine: { arch: process.arch, totalBytes: totalmem(), freeAtStartBytes: freemem() },
   electronSha256: await sha256(electronPath),
+  harnessSha256: await sha256(fileURLToPath(import.meta.url)),
   runs: [], gates: {}, measurements: {
     cold: 'Click to successful native prompt ACK for an unbound session after priming another session',
     warm: 'Click to successful native prompt ACK on the same open execution route',
@@ -64,6 +66,7 @@ const report = { builds, pairs, targetsPerPair, project: linkedProject ? 'linked
     dispatch: 'Time from the renderer observing enabled Send to the fixture dispatching Enter',
     model: 'Send to fixture receiving the first matching model request',
     memory: 'Sum of Windows working sets of Electron main and all descendants, not unique physical memory',
+    clock: 'Renderer and loopback model timestamps mapped to the main clock with bounded causal round trips outside timed samples',
   } };
 const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -183,9 +186,39 @@ async function observeNative(app, sessionIds) {
   }, sessionIds);
 }
 
-const setSample = (app, id, prompt) => app.evaluate((_, sample) => {
-  globalThis.residentPerformanceTrace.sample = sample;
-}, { id, prompt });
+async function calibrateClocks(app) {
+  const intervals = { renderer: [], fixture: [] };
+  const now = () => performance.timeOrigin + performance.now();
+  for (let i = 0; i < 9; i++) {
+    const fixtureBefore = now();
+    const clocks = await app.evaluate(async ({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      const now = () => performance.timeOrigin + performance.now();
+      const before = now();
+      const renderer = await window.webContents.executeJavaScript('performance.timeOrigin + performance.now()');
+      return { before, renderer, after: now() };
+    });
+    const fixtureAfter = now();
+    intervals.renderer.push([clocks.before - clocks.renderer, clocks.after - clocks.renderer]);
+    intervals.fixture.push([clocks.after - fixtureAfter, clocks.before - fixtureBefore]);
+  }
+  return Object.fromEntries(Object.entries(intervals).map(([name, samples]) => {
+    // Causality bounds the offset on each round trip. Intersect the bounds,
+    // allowing for rounding in the browser's timestamp.
+    const roundingMs = 0.2;
+    const lowerMs = Math.max(...samples.map(([lower]) => lower - roundingMs));
+    const upperMs = Math.min(...samples.map(([, upper]) => upper + roundingMs));
+    assert.ok(lowerMs <= upperMs && upperMs - lowerMs <= clockToleranceMs,
+      `Uncertain ${name} clock offset: ${lowerMs} to ${upperMs} ms`);
+    return [name, { lowerMs, upperMs, offsetMs: (lowerMs + upperMs) / 2 }];
+  }));
+}
+
+const setSample = (app, id, prompt, sessionId) => app.evaluate((_, { id, prompt, sessionId }) => {
+  const trace = globalThis.residentPerformanceTrace;
+  trace.sample = { id, prompt };
+  return trace.bindings.some(binding => binding.sessionId === sessionId);
+}, { id, prompt, sessionId });
 const snapshot = page => page.evaluate(() => window.desktop.snapshot());
 const active = (page, lane, plan) => wait(async () => {
   const state = await snapshot(page);
@@ -195,9 +228,10 @@ const active = (page, lane, plan) => wait(async () => {
   return state;
 }, 'selected conversation connected and idle', 60_000);
 
-async function measure(app, page, model, lane, peer, variant, phase) {
+async function measure(app, page, model, lane, peer, variant, phase, clocks) {
   const plan = model.plan(lane, peer, phase, { gitBranch: gitProject ? gitBranch : undefined });
-  await setSample(app, plan.id, plan.prompt);
+  assert.equal(await setSample(app, plan.id, plan.prompt, lane.sessionId), phase === 'warm',
+    'Target attachment did not match the requested warm or cold state before the click');
   await page.evaluate(({ sessionId, seed }) => {
     const selector = `.session-row[data-reorder-id="${CSS.escape(sessionId)}"]`;
     const input = '.composer > .composer-input';
@@ -251,7 +285,9 @@ async function measure(app, page, model, lane, peer, variant, phase) {
   await composer.press('Enter');
   await page.waitForFunction(() => window.residentSwitchTiming?.sendAt && window.residentSwitchTiming?.historyAt,
     undefined, { timeout: 60_000 });
-  const timing = await page.evaluate(() => window.residentSwitchTiming);
+  const rendererTiming = await page.evaluate(() => window.residentSwitchTiming);
+  const timing = Object.fromEntries(Object.entries(rendererTiming)
+    .map(([key, stamp]) => [key, stamp + clocks.renderer.offsetMs]));
   const observed = await wait(async () => {
     assert.deepEqual(model.errors, []);
     return app.evaluate((_, sample) => {
@@ -266,12 +302,14 @@ async function measure(app, page, model, lane, peer, variant, phase) {
   assert.ok(binding, 'Native ACK did not originate from the requested conversation');
   assert.equal(ack.type, variant, `Unexpected transport on ${variant}`);
   assert.equal(ack.success, true);
-  assert.ok(ack.ackAt >= ack.sentAt && ack.sentAt >= timing.sendAt - 3 && timing.sendAt >= timing.clickAt,
-    'Inconsistent renderer and native receipt clocks');
+  assert.ok(ack.ackAt >= ack.sentAt && ack.sentAt >= timing.sendAt - clockToleranceMs && timing.sendAt >= timing.clickAt,
+    `Inconsistent renderer and native receipt clocks: send to native ${ack.sentAt - timing.sendAt} ms `
+    + `(${ack.sentAt - rendererTiming.sendAt} ms unaligned), native RPC ${ack.ackAt - ack.sentAt} ms, `
+    + `click to send ${timing.sendAt - timing.clickAt} ms`);
   assert.ok(timing.sendAt >= timing.sendEnabledAt && timing.sendEnabledAt >= timing.draftEditableAt,
     'Enter was dispatched before the filled draft became sendable');
   if (phase === 'warm') assert.ok(binding.at < timing.clickAt, 'Warm target was reopened');
-  else assert.ok(bindings.every(row => row.sessionId !== lane.sessionId || row.at >= timing.clickAt - 3),
+  else assert.ok(bindings.every(row => row.sessionId !== lane.sessionId || row.at >= timing.clickAt - clockToleranceMs),
     'Cold target was bound before the measured click');
   await wait(() => {
     assert.deepEqual(model.errors, []);
@@ -279,7 +317,8 @@ async function measure(app, page, model, lane, peer, variant, phase) {
   }, 'loopback model saw exactly the selected session');
   const state = await active(page, lane, plan);
   assert.equal(state.state.sessionId, lane.sessionId);
-  assert.ok(plan.firstRequestAt >= ack.sentAt - 3, 'Fixture model receipt preceded the native prompt');
+  const modelAt = plan.firstRequestAt + clocks.fixture.offsetMs;
+  assert.ok(modelAt >= ack.sentAt - clockToleranceMs, 'Fixture model receipt preceded the native prompt');
   assert.ok(ack.beforeHookAt === undefined || ack.beforeHookAt >= ack.sentAt && ack.beforeHookAt <= ack.ackAt);
   return { phase, sessionId: lane.sessionId, route: ack.route,
     clickToBindingMs: binding.at - timing.clickAt, clickToDraftEditableMs: timing.draftEditableAt - timing.clickAt,
@@ -287,7 +326,7 @@ async function measure(app, page, model, lane, peer, variant, phase) {
     clickToAckMs: ack.ackAt - timing.clickAt, sendToAckMs: ack.ackAt - timing.sendAt, nativeRpcMs: ack.ackAt - ack.sentAt,
     ...(ack.beforeHookAt === undefined ? {} : { nativeBeforeHookMs: ack.beforeHookAt - ack.sentAt,
       nativeHookToAckMs: ack.ackAt - ack.beforeHookAt }),
-    sendToModelMs: plan.firstRequestAt - timing.sendAt, clickToReadableMs: timing.historyAt - timing.clickAt };
+    sendToModelMs: modelAt - timing.sendAt, clickToReadableMs: timing.historyAt - timing.clickAt };
 }
 
 async function run(build, pair) {
@@ -346,20 +385,29 @@ async function run(build, pair) {
     await page.waitForFunction(count => document.querySelectorAll('.session-row').length === count,
       lanes.length, { timeout: 60_000 });
     assert.equal((await snapshot(page)).runtimes.length, 0, 'Auto-opened runtime invalidates the first session sample');
-    record.samples.push(await measure(app, page, model, anchor, targets[0], build.variant, 'first'));
+    record.clocks = { start: await calibrateClocks(app) };
+    const clocks = record.clocks.start;
+    record.samples.push(await measure(app, page, model, anchor, targets[0], build.variant, 'first', clocks));
     const selectAnchor = async () => {
       await page.evaluate(sessionId => document.querySelector(`[data-reorder-id="${CSS.escape(sessionId)}"] > button`).click(),
         anchor.sessionId);
       await active(page, anchor);
     };
     for (const target of targets) {
-      const cold = await measure(app, page, model, target, anchor, build.variant, 'cold');
+      const cold = await measure(app, page, model, target, anchor, build.variant, 'cold', clocks);
       record.samples.push(cold);
       await selectAnchor();
-      const warm = await measure(app, page, model, target, anchor, build.variant, 'warm');
+      const warm = await measure(app, page, model, target, anchor, build.variant, 'warm', clocks);
       assert.equal(warm.route, cold.route, 'Warm sample used a different execution lane');
       record.samples.push(warm);
       await selectAnchor();
+    }
+    record.clocks.end = await calibrateClocks(app);
+    for (const [name, { lowerMs, upperMs }] of Object.entries(record.clocks.end)) {
+      const start = clocks[name];
+      assert.ok(lowerMs <= start.upperMs && upperMs >= start.lowerMs
+        && lowerMs >= start.offsetMs - clockToleranceMs && upperMs <= start.offsetMs + clockToleranceMs,
+      `Unstable ${name} clock offset: ${start.lowerMs} to ${start.upperMs} ms at start, ${lowerMs} to ${upperMs} ms at end`);
     }
     const native = await app.evaluate(() => globalThis.residentPerformanceTrace.spawns);
     if (build.variant === 'resident') assert.equal(native.filter(row => row.type === 'resident').length, 1,

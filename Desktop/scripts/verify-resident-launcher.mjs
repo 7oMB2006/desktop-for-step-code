@@ -18,6 +18,7 @@ assert.ok(checkOnly || (isAbsolute(evidenceArg ?? '') && isAbsolute(launcherArg 
 
 const controller = String.raw`
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type @'
 using System;
@@ -66,6 +67,15 @@ if ($env:DFSC_LAUNCHER_SMOKE_CHECK -eq '1') {
     return
 }
 
+function Sha256File([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $digest = [Security.Cryptography.SHA256]::Create()
+        try { [BitConverter]::ToString($digest.ComputeHash($stream)).Replace('-', '') }
+        finally { $digest.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Descendants([int]$pidOfApp) {
     $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate)
     $frontier = @($pidOfApp)
@@ -93,7 +103,7 @@ if ([IO.File]::Exists($receipt)) {
     $previousProfile = RegisteredProfile
     $previousBridge = Join-Path $previousProfile 'step-runtime\bvr\host.json'
     if ([IO.File]::Exists($previousBridge)) {
-        $previousBridgeHash = (Get-FileHash -LiteralPath $previousBridge -Algorithm SHA256).Hash
+        $previousBridgeHash = Sha256File $previousBridge
     }
 }
 $process = & $env:DFSC_LAUNCHER_SMOKE_SCRIPT @mode
@@ -105,7 +115,7 @@ $record = @{ pid = $process.Id; legacy = $mode.Legacy; stayedHidden = $true; exi
 try {
     $actual = $process.MainModule.FileName
     if ($actual -notin @($env:DFSC_LAUNCHER_SMOKE_EXE, $env:DFSC_LAUNCHER_SMOKE_ALIAS) -or
-        (Get-FileHash -LiteralPath $actual -Algorithm SHA256).Hash -ne $env:DFSC_LAUNCHER_SMOKE_HASH) {
+        (Sha256File $actual) -ne $env:DFSC_LAUNCHER_SMOKE_HASH) {
         throw 'Launcher child did not match the packaged executable'
     }
     $trusted = $true
@@ -124,7 +134,7 @@ try {
             $window = $windows[0]
             if ([DfscLauncherSmoke]::IsWindowVisible($window)) { $record.stayedHidden = $false }
             if ((Test-Path -LiteralPath $config -PathType Leaf) -and (Test-Path -LiteralPath $bridge -PathType Leaf)) {
-                $bridgeHash = (Get-FileHash -LiteralPath $bridge -Algorithm SHA256).Hash
+                $bridgeHash = Sha256File $bridge
                 if ($bridgeHash -ne $previousBridgeHash) {
                     try {
                         $descriptor = Get-Content -LiteralPath $bridge -Raw | ConvertFrom-Json
@@ -161,11 +171,21 @@ finally {
             if (-not $process.WaitForExit(30000)) { throw 'Fixture did not exit after the directed session-end message' }
             $record.exitCode = $process.ExitCode
             $record.childProcesses = $children.Count
-            $remaining = @(Get-CimInstance Win32_Process -Property ProcessId,CreationDate | Where-Object {
-                $row = $_
-                $children | Where-Object { $_.ProcessId -eq $row.ProcessId -and $_.CreationDate -eq $row.CreationDate }
-            })
-            $record.exited = $remaining.Count -eq 0
+            # A signaled app process does not mean its renderer and utility processes have exited yet.
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            do {
+                $remaining = @(Get-CimInstance Win32_Process -Property ProcessId,CreationDate | Where-Object {
+                    $row = $_
+                    $children | Where-Object { $_.ProcessId -eq $row.ProcessId -and $_.CreationDate -eq $row.CreationDate }
+                })
+                if (!$remaining.Count) { break }
+                if ([DateTime]::UtcNow -ge $deadline) {
+                    $record.remainingChildPids = @($remaining.ProcessId)
+                    throw 'Owned child processes remained after the session-end deadline'
+                }
+                Start-Sleep -Milliseconds 100
+            } while ($true)
+            $record.exited = $true
             # Session-end is not the normal app quit path; observe file retirement separately.
             $record.bridgeDescriptorLeftAfterSessionEnd = Test-Path -LiteralPath $bridge -PathType Leaf
         } catch { $record.cleanupError = $_.Exception.Message }

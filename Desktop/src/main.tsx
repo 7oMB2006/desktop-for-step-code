@@ -183,6 +183,8 @@ import './settings-dialog.css';
 import { AccountAllowancePanel } from './AccountAllowancePanel';
 import { CronManager } from './CronManager';
 import { SidebarTaskActions } from './ScheduledTasks';
+import { SitesWorkbench } from './SitesWorkbench';
+import { IconButton } from './IconButton';
 import { SessionLabelContext } from './SessionLabelContext';
 import { allSessionLabels, EMPTY_SESSION_LABELS, sessionLabelIds } from './session-labels';
 import { EstimateRules } from './EstimateRules';
@@ -201,7 +203,6 @@ const basename = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
 const workspaceKey = (path: string) => normalizedWorkspaceKey(path, window.desktop?.platform ?? 'win32');
 const sessionTitle = (session: Pick<Session, 'name' | 'firstMessage'> | undefined, fallback: string) => session?.name || session?.firstMessage || fallback;
 const mcpFailureName = (message: string) => /^MCP server '([^']+)' could not start:/u.exec(message)?.[1];
-function IconButton({ title, tooltip = true, children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { title: string; tooltip?: boolean }) { return <button type="button" className="icon-button" data-tooltip={tooltip ? title : undefined} aria-label={title} {...props}>{children}</button>; }
 function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel }: {
   message: string; path?: string; error?: string; actions: React.ReactNode; onDismiss: () => void; dismissLabel: string;
 }) {
@@ -407,6 +408,7 @@ function App() {
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [settingsClosing, setSettingsClosing] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
   const [pluginsOpen, setPluginsOpen] = useState(false);
@@ -860,15 +862,15 @@ function App() {
   useLayoutEffect(followLayout, [navigationTarget, followLayout]);
   const sidebarVisible = compactSidebar ? compactSidebarOpen : sidebar;
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
-    && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
+    && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
     (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
   const terminalOpen = !isMini && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
-    ? bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
+    ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
   useEffect(() => {
     if (workflowCatalogRequest && (workflowCatalogRequest.runtimeId !== data.runtimeId
@@ -1175,6 +1177,7 @@ function App() {
     setNavigationTarget(null);
   };
   const applySnapshot = async (action: () => Promise<Snapshot | null>) => {
+    setSitesOpen(false);
     setFulltextOpen(false);
     setSearchLocation(undefined);
     // A subagent record belongs to the session that spawned it; switching must not leave it open.
@@ -1194,6 +1197,7 @@ function App() {
     if (succeeded) void run(refresh);
   };
   const navigateSession = async (session: Session, cronRuntimeId?: string) => {
+    setSitesOpen(false);
     setRemoteOpen(false);
     setPluginsOpen(false);
     setFulltextOpen(false);
@@ -1335,7 +1339,7 @@ function App() {
         if (event.restorePresentation) pendingPresentationRestores.current++;
         if (!isMini && event.restorePresentation) {
           finishSettingsClose();
-          setRemoteOpen(false); setUsageOpen(false); setScheduledOpen(false);
+          setSitesOpen(false); setRemoteOpen(false); setUsageOpen(false); setScheduledOpen(false);
           setPluginsOpen(false); setFulltextOpen(false); setDetails(''); setExpandedRightPanel(null);
         }
         void run(async () => {
@@ -1715,6 +1719,7 @@ function App() {
   const openUsage = () => {
     if (isMini) { void run(() => handoff('usage')); return; }
     setRemoteOpen(false);
+    setSitesOpen(false);
     setFulltextOpen(false);
     finishSettingsClose();
     setPluginsOpen(false);
@@ -1722,20 +1727,27 @@ function App() {
     setUsageOpen(true);
     setCompactSidebarOpen(false);
   };
+  const openSites = () => {
+    if (!bridge || isMini || navigationPending.current || switching.current) return;
+    finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false); setRemoteOpen(false);
+    setExpandedRightPanel(null); setCompactSidebarOpen(false); setSitesOpen(true);
+  };
   const openScheduled = () => {
     if (isMini) { void run(() => handoff('cron')); return; }
     if (!bridge) return;
-    setRemoteOpen(false);
+    setRemoteOpen(false); setSitesOpen(false);
     setFulltextOpen(false); setUsageOpen(false); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
     setScheduledOpen(true); setCompactSidebarOpen(false);
   };
   const openRemote = (pluginSessionId?: string) => {
+    setSitesOpen(false);
     finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemotePluginSession(pluginSessionId); setRemoteOpen(true);
   };
   const openPlugins = (target?: CapabilityTarget) => {
     if (isMini) { void run(() => handoff('plugins', target)); return; }
     if (!bridge) return;
+    setSitesOpen(false);
     finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     setDesktopMainId(undefined); setDesktopSideId(undefined);
@@ -1781,6 +1793,7 @@ function App() {
     }
     setDesktopVisited(ids => new Set([...ids, entry.id]));
     setPluginsVisited(true);
+    setSitesOpen(false);
     finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     if (entry.desktop.surface === 'side-panel') {
@@ -1831,6 +1844,21 @@ function App() {
     setSettings(next);
     if (selection === loginProfileRevision.current && next.account.profile && next.profiles.some(profile => profile.id === next.account.profile)) setLoginProfile(next.account.profile);
   }); };
+  const openSiteDraft = async (id: string | undefined, choice: { workspace?: string; chooseFolder?: boolean }) => {
+    if (!bridge || switching.current || navigationPending.current || preparingFirstSend || pendingFirstSend.current) return false;
+    switching.current = true; setLoading(true);
+    try {
+      await composer.client.flush();
+      if (composer.client.active?.conflict) throw new Error('Resolve draft conflict first');
+      const next = await bridge.beginSiteDraft(id, choice.workspace, choice.chooseFolder);
+      if (!next) return false;
+      leaveReading();
+      if (!installSnapshot(next)) throw new Error('Could not open the draft');
+      setDetails(''); setSitesOpen(false);
+      requestAnimationFrame(() => document.querySelector<HTMLElement>('.composer-contenteditable, [contenteditable="true"][aria-label]')?.focus());
+      return true;
+    } finally { switching.current = false; setLoading(false); }
+  };
   const addAttachments = (added: ComposerAttachment[], id = view.current.sessionId ?? view.current.draftId) => {
     const background = id && id !== (view.current.sessionId ?? view.current.draftId);
     if (background && !latestData.current.sessions.some(session => session.id === id)) return;
@@ -2421,6 +2449,7 @@ function App() {
   const confirmRemoveProject = (path: string) => { setError(''); setRemoveProject(path); };
   const toggleSidebar = () => compactSidebar ? setCompactSidebarOpen(open => !open) : setSidebar(open => !open);
   const toggleTerminal = () => {
+    setSitesOpen(false);
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); setFulltextOpen(false);
     setDetails('');
     if (terminalDock === 'bottom') {
@@ -2429,6 +2458,7 @@ function App() {
     } else setRightPanel(!details && visibleRightPanel === 'terminal' ? null : 'terminal');
   };
   const openSearch = (text = '', anchor?: HTMLButtonElement) => {
+    setSitesOpen(false);
     fulltextAnchor.current = anchor ?? document.querySelector<HTMLButtonElement>('.window-sidebar-toggle');
     setFulltextRequest(previous => ({ id: (previous?.id ?? 0) + 1, text }));
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
@@ -2775,12 +2805,13 @@ function App() {
         fulltextOpen={fulltextOpen}
         onFulltextSearch={openSearch}
         usageSelected={usageOpen}
+        sitesSelected={sitesOpen} onSites={() => { if (sitesOpen) { setSitesOpen(false); setCompactSidebarOpen(false); } else openSites(); }}
         onUsage={() => { if (usageOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
-        selected={scheduledOpen || pluginsOpen || remoteOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
+        selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
@@ -2799,6 +2830,14 @@ function App() {
         <small>{appUpdate?.currentVersion ? `v${appUpdate.currentVersion}` : ''}</small></div></div>
     </aside>}
     {sessionDrag && <div className="session-drag-preview" aria-hidden="true" style={{ left: sessionDrag.x + 12, top: sessionDrag.y + 10 }}>{sessionDrag.title}</div>}
+    {sitesOpen && bridge && <main inert={settingsOpen || Boolean(removeProject)}>
+      <SitesWorkbench bridge={bridge} language={data.preferences.language} busy={anyBusy || busy || loading}
+        blocked={settingsOpen || Boolean(removeProject || editProject || sessionMove || preview || renaming || contextMenu || imageMenu
+          || quitReview.request || mcpEdit || feedbackTarget) || windowMenuOpen || compactSidebar && compactSidebarOpen || approvalOpen && requests.length > 0}
+        workspaces={data.preferences.workspaces.map(path => ({ path, label: workspaceTitle(path) }))}
+        onClose={() => setSitesOpen(false)} onMcp={() => { setTab('mcp'); void openSettings(); }} onDraft={openSiteDraft}
+        onReview={requests.length ? () => { setSitesOpen(false); setApprovalOpen(true); } : undefined}/>
+    </main>}
     {scheduledOpen && bridge && <main inert={settingsOpen || Boolean(removeProject)}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
         <button onClick={() => { setScheduledOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
@@ -2868,7 +2907,7 @@ function App() {
         onBack={() => { setRemoteOpen(false); if (remotePluginSession) setPluginsOpen(true); }}/>
     </main>}
     <ConversationDisclosureMemory.Provider value={navigationTarget ? undefined : disclosures}>
-    <main hidden={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen} inert={scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen || settingsOpen || Boolean(removeProject)}
+    <main hidden={sitesOpen || scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen} inert={sitesOpen || scheduledOpen || pluginsOpen || fulltextOpen || remoteOpen || settingsOpen || Boolean(removeProject)}
       onPointerDownCapture={() => { readingRestore.current = undefined; }}
       onWheelCapture={() => { readingRestore.current = undefined; }}
       onKeyDownCapture={() => { readingRestore.current = undefined; }}>
@@ -2892,7 +2931,7 @@ function App() {
           setError(''); setWorkspaceAttemptIssue(null);
           if (unavailableWorkspace === data.startupWorkspaceIssue) setDismissedStartupIssue(data.startupWorkspaceIssue);
         }}/>}
-      <ConversationSearchLocation active={!navigationTarget && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
+      <ConversationSearchLocation active={!navigationTarget && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
         location={searchLocation} requestId={searchLocateRequest} sessionId={data.state?.sessionId}
         messages={data.messages} root={transcript} language={data.preferences.language}
         onLocate={locateSearchMessage} onRetry={() => setSearchLocateRequest(value => value + 1)}
@@ -3371,7 +3410,7 @@ function App() {
         <PluginWorkspace entry={entry} bridge={bridge} language={data.preferences.language} active={desktopSideOpen && desktopSideId === entry.id}
           onClose={closePluginSide} onConfigure={() => configurePluginDesktop(entry)}/>
       </aside>)}
-    <nav hidden={scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen} ref={rightRail} className="right-tool-rail" style={usageOpen || remoteOpen || pluginsOpen || fulltextOpen ? { display: 'none' } : undefined} aria-label={t('右侧工具', 'Right tools')} inert={usageOpen || remoteOpen || pluginsOpen || fulltextOpen || Boolean(navigationTarget) || Boolean(removeProject)}
+    <nav hidden={sitesOpen || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen} ref={rightRail} className="right-tool-rail" style={sitesOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen ? { display: 'none' } : undefined} aria-label={t('右侧工具', 'Right tools')} inert={sitesOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen || Boolean(navigationTarget) || Boolean(removeProject)}
       onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
       <IconButton title={t('摘要', 'Summary')} data-tooltip-side="left" aria-controls="summary-board" aria-pressed={!details && visibleRightPanel === 'summary'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'summary' ? null : 'summary'); }}><Layers3 size={18}/></IconButton>
       <IconButton title={t('上下文', 'Context')} data-tooltip-side="left" aria-controls="context-panel" aria-pressed={!details && visibleRightPanel === 'context'} onClick={() => {

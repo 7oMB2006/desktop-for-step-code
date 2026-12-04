@@ -8,6 +8,12 @@ Desktop verifies the official artifact and runs it with bundled Node in a
 dedicated profile. It does not silently provision it, copy a personal StepPage
 sign-in, or treat a successful MCP handshake as proof of publishing.
 
+When the bundled StepPage manifest is present but the runtime files are not,
+the plugin catalog offers **Configure StepPage** instead of another install.
+A failed StepPage startup can also link to that setup; other MCP failures
+continue to use the ordinary MCP settings. Setup requires an explicit action.
+For standalone site browsing and previews, see the [Sites Workbench](SITES_WORKBENCH.md).
+
 ## Historical macOS 0.6.0 preparation
 
 The Mac candidate now includes the Desktop preparation UI and the same pinned

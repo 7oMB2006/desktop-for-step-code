@@ -254,6 +254,9 @@ export const localOnly = [
   // Requires a separately obtained official bundle; deterministic protocol coverage is in unit tests.
   'verify-steppage-bundle.mjs',
   'verify-steppage-prepare.mjs',
+  // Native preview loads a public HTTPS page; official modes use Step's CDN
+  // and may require a dedicated test account. Protocol tests run in CI.
+  'verify-sites-workbench.mjs',
   // Status RPC coverage runs in verify-summary-runtime; this is the visual fixture.
   'verify-session-status-view.mjs',
   // CLM visual fixtures; protocol tests and verify-command-dispatch cover the integration in CI.

@@ -5,9 +5,10 @@ import { DisclosureChevron } from './DisclosureChevron';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import './capability-settings.css';
 
-export function RuntimeStartupStatus({ state, language, disabled, reconnect, settings }: {
+export function RuntimeStartupStatus({ state, language, disabled, reconnect, settings, onStepPageSetup }: {
   state?: RuntimeStartup; language: string; disabled: boolean;
   reconnect?: () => void; settings(): void;
+  onStepPageSetup?(trigger: HTMLButtonElement): void;
 }) {
   const [, tick] = useState(0);
   const [expanded, setExpanded] = useState(false);
@@ -45,6 +46,10 @@ export function RuntimeStartupStatus({ state, language, disabled, reconnect, set
       <time>{Math.max(0, Math.floor(((tool.settledAt ?? Date.now()) - tool.startedAt) / 1000))}s</time>
     </li>)}</ul>}
     <div className="runtime-startup-actions">
+      {onStepPageSetup && state.cleanupConfirmed && tools.some(tool => tool.name === 'steppage__steppage'
+        && tool.status === 'failed' && tool.cleanupConfirmed !== false) &&
+        <button type="button" onClick={event => onStepPageSetup(event.currentTarget)}>
+          <Settings size={15}/>{zh ? '配置 StepPage' : 'Configure StepPage'}</button>}
       <button type="button" className="icon-button" aria-label={zh ? 'MCP 设置' : 'MCP settings'}
         data-tooltip={zh ? 'MCP 设置' : 'MCP settings'} onClick={settings}><Settings size={15}/></button>
       {reconnect && <button type="button" className="icon-button" aria-label={zh ? '重新连接运行时' : 'Reconnect runtime'}

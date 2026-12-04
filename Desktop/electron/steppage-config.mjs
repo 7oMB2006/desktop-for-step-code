@@ -16,6 +16,19 @@ export function desktopManaged(server, bundlePath, platform) {
     || path.isAbsolute(bundle) && /(?:[\\/]\.steppage-mcp|[\\/]step-runtime[\\/]steppage)[\\/]bin[\\/]steppage-mcp\.mjs$/i.test(bundle);
 }
 
+// Internal admin-to-main result only. No account credential or inherited environment is used.
+export const validStepPageKey = key => typeof key === 'string' && key.length <= 8192
+  && /^[^\s${}\x00-\x1f\x7f]+$/.test(key.trim());
+export function stepPageWorkbenchAccess(servers, bundlePath, platform = process.platform) {
+  const server = servers[STEPPAGE_SERVER];
+  if (server?.enabled === false || servers[LEGACY_STEPPAGE_SERVER]?.enabled === false) return { issue: 'disabled' };
+  if (!server) return { issue: 'setup' };
+  if (!desktopManaged(server, bundlePath, platform) || Object.hasOwn(servers, LEGACY_STEPPAGE_SERVER))
+    return { issue: 'configuration' };
+  const key = server.env?.STEPFUN_API_KEY;
+  return validStepPageKey(key) ? { key: key.trim() } : { issue: 'authorization' };
+}
+
 /** Runs inside the upstream settings lock, with the full config (never its UI projection). */
 export function reconcileStepPageServers(servers, { nodePath, bundlePath, bundleExists, homePath, rejectedBundlePath, desktopOnly = false, platform = process.platform }) {
   const next = { ...servers };

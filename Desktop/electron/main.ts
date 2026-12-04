@@ -122,6 +122,9 @@ import { readWorkflowCatalog } from './workflow-catalog';
 import { workflowsFromMessages, workflowIsActive } from '../src/workflow-state';
 import { TerminalSessions } from './terminal-sessions';
 import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
+import { SiteService, siteId, withSiteMcp } from './site-service';
+import { SitePreview } from './site-preview';
+import { publicBrowserEndpoint } from './public-browser-proxy';
 import { browserProfile, profileSite } from './browser-profiles';
 import { browserAutomationTarget } from './browser-policy';
 import { previewInput } from './playwright-preview';
@@ -635,6 +638,10 @@ const sessionImports = new SessionImports(nodePath, join(runtimeRoot, 'session-i
     });
   });
 const stepPage = new StepPagePreparer(dataRoot, nodePath, (url, options) => net.fetch(url, options));
+const sites = new SiteService(async () => (await stepPage.snapshot()).installed,
+  () => admin.request('steppage_workbench_access', { bundlePath: stepPage.bundlePath }),
+  (key, work) => withSiteMcp({ node: nodePath, bundle: stepPage.bundlePath, home: stepPage.homePath, key }, work));
+let sitePreview: SitePreview | undefined;
 const terminals = new TerminalSessions(nodePath,
   app.isPackaged ? join(process.resourcesPath, 'terminal-runtime/host.cjs') : resolve('terminal-runtime/host.cjs'),
   event => { if (window && !window.isDestroyed()) window.webContents.send('terminal-event', event); });
@@ -2400,14 +2407,15 @@ async function newIndependentSession(surface: Surface = 'main') {
   await mkdir(cwd, { recursive: true });
   return connect(cwd, undefined, false, false, surface);
 }
-async function beginSession(workspace?: string, surface: Surface = 'main', resume = false) {
+async function beginSession(workspace?: string, surface: Surface = 'main', resume = false, freshPrompt?: string) {
   if (transition || deletingArchived) throw new Error('Workspace operation in progress');
   const active = selectedDraft(surface);
-  const parked = active ? undefined : [...parkedDrafts.values()].reverse().find(({ surfaces, draft }) =>
+  const parked = active || freshPrompt ? undefined : [...parkedDrafts.values()].reverse().find(({ surfaces, draft }) =>
     surfaces.has(surface) && draftHasContent(draft.id)
     && (resume || pathKey(draft.workspace ?? '') === pathKey(workspace ?? ''))
     && (!draft.workspace || preferences.workspaces.some(path => pathKey(path) === pathKey(draft.workspace!))));
-  const previous = active ?? parked?.draft;
+  if (active && creatingDrafts.has(active.id)) throw new Error('This draft is being created; wait before changing its project');
+  const previous = freshPrompt ? undefined : active ?? parked?.draft;
   if (previous && creatingDrafts.has(previous.id)) throw new Error('This draft is being created; wait before changing its project');
   if (parked) workspace = parked.draft.workspace;
   const selected = workspace === undefined ? undefined
@@ -2441,13 +2449,41 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
     }
     if (previous?.thinkingChanged && next.model?.thinkingLevels?.includes(previous.thinkingLevel!))
       Object.assign(next, { thinkingLevel: previous.thinkingLevel, thinkingChanged: true });
+    if (freshPrompt) composers.write({ owner: { draftId: next.id }, revision: 0, value: { text: freshPrompt } });
     selectDraft(surface, next);
     emit({ type: 'desktop_draft_changed', draftId: next.id });
     // Keep existing workers running, but none is being viewed on the draft page.
     runtimes.publish();
-    await runtimes.recycle();
+    if (!freshPrompt) await runtimes.recycle();
     return await snapshot(undefined, false, false, surface);
   } finally { transition = false; }
+}
+async function chooseSessionProject(owner: BrowserWindow, surface: Surface, freshPrompt?: string) {
+  if (transition || deletingArchived) throw new Error('Workspace operation in progress');
+  const result = await dialog.showOpenDialog(owner, { properties: ['openDirectory'] });
+  if (result.canceled) return null;
+  if (transition || deletingArchived) throw new Error('Workspace operation in progress');
+  const canonical = await realpath(result.filePaths[0]);
+  if (isTaskWorktreePath(canonical)) throw new Error('Open this worktree from its original task');
+  if (!(await stat(canonical)).isDirectory()) throw new Error('Workspace is not a directory');
+  const selected = await editWorkspaceMembership(async () => {
+    if (transition || deletingArchived) throw new Error('Workspace operation in progress');
+    transition = true;
+    try {
+      const existing = await projectForDirectory(canonical);
+      if (!existing) await withHookWorkspaceChange([canonical], publish => saveWorkspaceList([...preferences.workspaces, canonical], publish));
+      return existing ?? canonical;
+    } finally { transition = false; }
+  });
+  return beginSession(selected, surface, false, freshPrompt);
+}
+function requestedSiteId(value: unknown) {
+  if (typeof value !== 'string' || !siteId(value)) throw new Error('Invalid StepPage identifier');
+  return value;
+}
+function sitePreviewKey(value: unknown) {
+  if (typeof value !== 'string' || !/^[0-9a-f-]{36}$/.test(value)) throw new Error('Invalid preview request');
+  return value;
 }
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
@@ -2917,6 +2953,20 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return;
     }
     case 'beginSession': return beginSession(args[0] === undefined ? undefined : text(args[0], 2048), surface, args[1] === true);
+    case 'beginSiteDraft': {
+      if (surface !== 'main' || quitting || quitPending || updateInstalling) throw new Error('Site workbench unavailable');
+      const id = args[0] === undefined ? undefined : requestedSiteId(args[0]);
+      const workspace = args[1] === undefined ? undefined : text(args[1], 2048);
+      const choose = args[2] === true;
+      if (id && !workspace && !choose) throw new Error('Choose the project containing this site');
+      const zh = preferences.language === 'zh';
+      const prompt = id ? zh
+        ? `请修改现有 StepPage 站点 ID ${id}。先核对站点 ID 和此项目中的源文件；如果无法确认，请停下来问我，不要新建替代站点。先在本地修改，不要发布或更改线上版本。\n\n修改需求：`
+        : `Update the existing StepPage site ID ${id}. Verify the ID and the source files in this project first. If you cannot verify them, stop and ask me; do not create a replacement site. Make changes locally without publishing or changing the live version.\n\nChanges:`
+        : zh ? '请先在本地构建一个新的 StepPage 站点，暂不发布。\n\n站点需求：'
+          : 'Build a new StepPage site locally without publishing it yet.\n\nSite requirements:';
+      return choose ? chooseSessionProject(window, surface, prompt) : beginSession(workspace, surface, false, prompt);
+    }
     case 'setDraftTaskWorkspace': {
       const id = text(args[0], 80), isolated = args[1];
       const draft = selectedDraft(surface);
@@ -2927,25 +2977,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       draft.isolatedTask = isolated;
       return viewSnapshot(undefined, false);
     }
-    case 'chooseSessionProject': {
-      if (transition || deletingArchived) throw new Error('Workspace operation in progress');
-      const result = await dialog.showOpenDialog(originWindow(), { properties: ['openDirectory'] });
-      if (result.canceled) return null;
-      if (transition || deletingArchived) throw new Error('Workspace operation in progress');
-      const canonical = await realpath(result.filePaths[0]);
-      if (isTaskWorktreePath(canonical)) throw new Error('Open this worktree from its original task');
-      if (!(await stat(canonical)).isDirectory()) throw new Error('Workspace is not a directory');
-      const selected = await editWorkspaceMembership(async () => {
-        if (transition || deletingArchived) throw new Error('Workspace operation in progress');
-        transition = true;
-        try {
-          const existing = await projectForDirectory(canonical);
-          if (!existing) await withHookWorkspaceChange([canonical], publish => saveWorkspaceList([...preferences.workspaces, canonical], publish));
-          return existing ?? canonical;
-        } finally { transition = false; }
-      });
-      return beginSession(selected, surface);
-    }
+    case 'chooseSessionProject': return chooseSessionProject(originWindow(), surface);
     case 'editProjectSources': {
       const project = registeredWorkspace(preferences, text(args[0], 2048));
       if (!project) throw new Error('project-folders:changed');
@@ -5372,6 +5404,7 @@ else app.whenReady().then(async () => {
   browser = new BrowserTabs(window, event => {
     if (!window.isDestroyed()) window.webContents.send('browser-event', event);
   }, () => preferences.language, () => browserOwner(sessionDraft, runtimes.active));
+  sitePreview = new SitePreview(window);
   const windowState = () => window.webContents.send('runtime-event', { type: 'desktop_window_state', maximized: window.isMaximized(), fullscreen: window.isFullScreen(), focused: window.isFocused() });
   window.on('maximize', windowState);
   window.on('unmaximize', windowState);
@@ -5437,6 +5470,48 @@ else app.whenReady().then(async () => {
     if (surface === 'main' && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) throw new Error('Untrusted sender');
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
+    if (['siteList', 'siteFavicon', 'siteDetail', 'sitePreview', 'sitePreviewLayout', 'sitePreviewClose', 'siteOpenExternal'].includes(method)) {
+      if (surface !== 'main' || quitting || quitPending || generation === undefined) throw new Error('Site workbench unavailable');
+      const preview = sitePreview!;
+      if (method === 'sitePreviewLayout') return preview.layout(sitePreviewKey(args[0]), args[1]);
+      if (method === 'sitePreviewClose') return preview.close(sitePreviewKey(args[0]));
+      const key = method === 'sitePreview' ? sitePreviewKey(args[0]) : undefined;
+      const id = method === 'siteList' ? undefined : requestedSiteId(args[key ? 1 : 0]);
+      const version = key && args[2] !== undefined ? requestedSiteId(args[2]) : undefined;
+      if (key) preview.select(key);
+      await startup;
+      const current = () => !quitting && !event.sender.isDestroyed() && rendererGenerations.get(senderId) === generation;
+      if (method === 'siteFavicon') {
+        const icon = current() ? await sites.favicon(id!) : undefined;
+        return current() ? icon : undefined;
+      }
+      if (!current()) return { ok: false, issue: 'unavailable' };
+      if (method === 'siteList') return sites.list();
+      if (method === 'siteDetail') return sites.detail(id!);
+      const address = await sites.address(id!, version);
+      if (!current() || !address.ok) return address.ok ? { ok: false, issue: 'unavailable' } : address;
+      if (key) return await preview.load(key, address.value) ? { ok: true, value: null } : { ok: false, issue: 'preview' };
+      try {
+        if (!await publicBrowserEndpoint(`${new URL(address.value).hostname}:443`) || !current()) throw new Error();
+        await shell.openExternal(address.value);
+        return { ok: true, value: null };
+      } catch { return { ok: false, issue: 'preview' }; }
+    }
+    if (method === 'siteSaveKey') {
+      if (surface !== 'main' || generation === undefined) throw new Error('Site workbench unavailable');
+      const key = text(args[0], 8192);
+      await startup;
+      if (rendererGenerations.get(senderId) !== generation || quitting || quitPending || updateInstalling || settingsMutation || capabilityGate.active)
+        return { ok: false, issue: 'unavailable' };
+      if (!(await stepPage.snapshot()).installed) return { ok: false, issue: 'setup' };
+      if (rendererGenerations.get(senderId) !== generation || quitting || quitPending || updateInstalling || settingsMutation || capabilityGate.active)
+        return { ok: false, issue: 'unavailable' };
+      // Only updates the global StepPage declaration; does not hot reload existing runtimes.
+      settingsMutation = true;
+      try { return await admin.request('steppage_workbench_key', { bundlePath: stepPage.bundlePath, key }); }
+      catch { return { ok: false, issue: 'unavailable' }; }
+      finally { settingsMutation = !capabilityService.runtimeAvailable; await pluginHosts.resumeDeferred(); }
+    }
     if (method === 'setPasteRecovery') {
       // Keep the draft alive before navigation can park it, without moving the original text.
       if (generation === undefined || typeof args[1] !== 'boolean') throw new Error('Invalid paste recovery');
@@ -5510,7 +5585,8 @@ else app.whenReady().then(async () => {
         throw new Error('Undo in progress');
       if (settingsMutation && ['moveSessionToProject', 'prepareStepPage', 'removeWorkspace', 'relocateWorkspace', 'beginSession', 'chooseSessionProject', 'createDraftSession', 'command', 'branchSession', 'cloneSession', 'retryMessage', 'restart', 'workspace', 'chooseWorkspace', 'switchSession', 'navigateSession', 'newIndependentSession', 'deleteSession', 'deleteArchivedSessions', 'login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'discoverProviderModels', 'testProvider', 'testNetwork', 'finishFirstRun'].includes(method)) throw new Error('Shared settings operation in progress');
       const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech'].includes(method);
-      if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
+      if (method === 'beginSiteDraft' && (settingsMutation || undoBusy || providerApplication)) throw new Error('Shared settings operation in progress');
+      if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
         await applyProviderSettings();
       }
       if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');

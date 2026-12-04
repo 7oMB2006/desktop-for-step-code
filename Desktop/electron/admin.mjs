@@ -6,7 +6,7 @@ import { scanDesktopUsage } from './usage-overview.mjs';
 import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.mjs';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { reconcileStepPageServers, prepareStepPageServers } from './steppage-config.mjs';
+import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
 import { assertHistoryUnchanged, readHistorySource, readSessionHistory } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
@@ -50,6 +50,22 @@ async function dispatch(message) {
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
     case 'session_search': return sessionSearch.query(message.query);
     case 'cancel_session_search': sessionSearch.cancel(message.queryId); return null;
+    case 'steppage_workbench_access':
+      return stepPageWorkbenchAccess(upstream.readGlobalStepConfig().mcp_servers ?? {}, message.bundlePath);
+    case 'steppage_workbench_key': {
+      if (!agentDir || !validStepPageKey(message.key)) return { ok: false, issue: 'authorization' };
+      let issue;
+      upstream.updateGlobalMcpConfig(process.env, servers => {
+        const access = stepPageWorkbenchAccess(servers, message.bundlePath);
+        if (access.issue && access.issue !== 'authorization') {
+          issue = access.issue;
+          return servers;
+        }
+        const server = servers[STEPPAGE_SERVER];
+        return { ...servers, [STEPPAGE_SERVER]: { ...server, env: { ...server.env, STEPFUN_API_KEY: message.key.trim() } } };
+      });
+      return issue ? { ok: false, issue } : { ok: true, value: null };
+    }
     case 'prepare_steppage':
     case 'reconcile_steppage': {
       if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || typeof message.bundlePath !== 'string')

@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises';
+import type { LookupAddress } from 'node:dns';
 import { isIP } from 'node:net';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -29,9 +30,13 @@ async function resolvePublic(url: URL) {
   if (!addresses.length || addresses.some(item => !publicAddress(item.address))) throw new Error('Non-public destination');
   return addresses[0];
 }
+type PublicRoute = { origin: string; resolve(url: URL): Promise<LookupAddress | null> };
 async function readPreviewResource(url: URL, signal: AbortSignal, limit: number, redirects = 0,
-  localOrigin?: string): Promise<{ bytes: Buffer; type: string; url: URL }> {
-  const selected = localOrigin ? await resolveLoopback(url, localOrigin) : await resolvePublic(url);
+  localOrigin?: string, publicRoute?: PublicRoute): Promise<{ bytes: Buffer; type: string; url: URL }> {
+  if (publicRoute && url.origin !== publicRoute.origin) throw new Error('Cross-origin preview resource');
+  const selected = publicRoute ? await publicRoute.resolve(url)
+    : localOrigin ? await resolveLoopback(url, localOrigin) : await resolvePublic(url);
+  if (!selected) throw new Error('Non-public destination');
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     // Pin the validated DNS answer to the request, including every redirect.
@@ -44,7 +49,7 @@ async function readPreviewResource(url: URL, signal: AbortSignal, limit: number,
       if (code >= 300 && code < 400 && response.headers.location) {
         response.resume();
         if (localOrigin || redirects >= 3) { reject(new Error('Redirect unavailable')); return; }
-        try { resolve(readPreviewResource(previewUrl(new URL(response.headers.location, url).href), signal, limit, redirects + 1)); }
+        try { resolve(readPreviewResource(previewUrl(new URL(response.headers.location, url).href), signal, limit, redirects + 1, undefined, publicRoute)); }
         catch (error) { reject(error); }
         return;
       }
@@ -120,6 +125,43 @@ export async function fetchFavicon(address: string, signal: AbortSignal, page?: 
   const type = faviconType(image.type);
   if (type) return `data:${type};base64,${image.bytes.toString('base64')}`;
 }
+
+export async function fetchSiteFavicon(page: URL, signal: AbortSignal, resolve: (authority: string) => Promise<LookupAddress | null>,
+  read = readPreviewResource) {
+  if (page.protocol !== 'https:' || page.port || page.username || page.password) return;
+  const address = new URL(page);
+  address.search = address.hash = '';
+  const route: PublicRoute = { origin: page.origin, resolve: url => resolve(`${url.hostname}:443`) };
+  const candidates = new Set<string>();
+  try {
+    const html = await read(address, AbortSignal.any([signal, AbortSignal.timeout(3000)]), 768 * 1024, 0, undefined, route);
+    if (['text/html', 'application/xhtml+xml'].includes(html.type.toLowerCase())) {
+      const { document } = parseHTML(html.bytes.toString('utf8'));
+      const base = URL.parse(document.querySelector('base[href]')?.getAttribute('href') ?? '', html.url);
+      for (const link of document.querySelectorAll('link[rel][href]')) {
+        if (!link.getAttribute('rel')!.toLowerCase().split(/\s+/).includes('icon')) continue;
+        const href = link.getAttribute('href')!.trim();
+        if (inlineFavicon(href)) candidates.add(href);
+        else if (href && href.length <= 4096) {
+          const icon = URL.parse(href, base ?? html.url);
+          if (icon?.origin === page.origin && !icon.username && !icon.password) candidates.add(icon.href);
+        }
+        if (candidates.size >= 4) break;
+      }
+    }
+  } catch { /* Fall back to the conventional icon path even if the document cannot be read. */ }
+  candidates.add(new URL('/favicon.ico', page).href);
+  for (const candidate of candidates) {
+    if (signal.aborted) return;
+    if (inlineFavicon(candidate)) return candidate;
+    try {
+      const image = await read(new URL(candidate), signal, iconLimit, 0, undefined, route);
+      const type = faviconType(image.type);
+      if (type && image.bytes.length) return `data:${type};base64,${image.bytes.toString('base64')}`;
+    } catch { /* Try the next same-origin icon. */ }
+  }
+}
+
 export function previewMetadata(html: string, url: URL): Pick<LinkPreview, 'title' | 'description'> & { iconUrl: string } {
   const { document } = parseHTML(html);
   const meta = (key: string) => document.querySelector(`meta[property="${key}"],meta[name="${key}"]`)?.getAttribute('content') ?? '';

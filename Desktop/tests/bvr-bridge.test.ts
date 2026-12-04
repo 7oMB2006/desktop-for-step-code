@@ -69,7 +69,7 @@ test('BVR rejects missing, expired, ambiguous and non-Step accounts rather than 
   assert.throws(() => bvrSelection({ step: credential() }, source), /official Step/);
 });
 
-test('BVR requires explicit opt-in, valid loopback token and a resident runtime', async t => {
+test('BVR requires explicit opt-in, valid loopback token and a live dedicated runtime', async t => {
   const { post, config } = await fixture(t);
   assert.equal((await post('/context', {}, { Authorization: 'Bearer wrong' })).status, 403);
   assert.equal((await post('/context', {}, { Origin: 'https://example.invalid' })).status, 403);
@@ -77,6 +77,16 @@ test('BVR requires explicit opt-in, valid loopback token and a resident runtime'
   assert.equal((await post('/other')).status, 403);
   await writeFile(config, JSON.stringify({ schemaVersion: 2, mode: 'independent' }));
   assert.equal((await post('/context')).status, 403);
+});
+
+test('BVR refuses PID-only pairing with a shared host before reading any session state', async t => {
+  const { pool, post, source } = await fixture(t);
+  let reads = 0;
+  const sharedRpc = { isResident: true, pid: 34567, request: async () => { reads++; return source.state; } };
+  for (const id of ['lane-a', 'lane-b']) pool.workers.set(id, { ...source, id, rpc: { ...source.rpc, ...sharedRpc } });
+  assert.equal((await post('/context', { runtimePid: sharedRpc.pid })).status, 403);
+  assert.equal(reads, 0);
+  assert.equal((await post('/context')).status, 200, 'PID pairing still works for the dedicated CLI');
 });
 
 test('BVR context is credential-free; approved completions remain on Plan and selected model', async t => {

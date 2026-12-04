@@ -560,7 +560,9 @@ function deleteSessionFixture() {
       workspaceSessionProjects: { saved: '/shop', other: '/another-project' },
       workspaceSessionRedirects: { saved: '/shop-client', other: '/another-folder' } };
     const worker = { id: 'background', state: { sessionId: 'saved' }, mutating: false, operations: 0 };
+    let retiring = false;
     const runtimes = { workers: new Map([[worker.id, worker]]),
+      assertSessionReleased() { if (retiring) throw new Error('capability:runtime-cleanup-unconfirmed'); },
       async assertIdle() {}, async remove() { state.removes++; } };
     const text = value => value, listSessions = async () => [{ id: 'saved', path: 'saved.jsonl' }];
     let sessionCatalog = [{ id: 'saved' }], savedPreferences;
@@ -587,6 +589,7 @@ function deleteSessionFixture() {
     } };
     const workflowBindings = { async remove() {} }, usageEstimates = { evict(id) { state.usageEvicted.push(id); } };
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
+      retire: () => { runtimes.workers.delete(worker.id); retiring = true; },
       reserveCronOwner: () => cronWakeLaunches.add('saved'),
       failUsage: () => { usageError = true; },
       savedLabels: () => savedPreferences?.sessionLabels,
@@ -656,6 +659,21 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   await assert.rejects(pending, /preparing a scheduled task/);
   assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [],
     usagePrepared: false, usageEvicted: [] });
+});
+
+test('actual deletion cannot trash history while a hidden runtime is retiring', async () => {
+  const initial = deleteSessionFixture();
+  initial.retire();
+  await assert.rejects(initial.invoke(), /runtime-cleanup-unconfirmed/);
+  assert.equal(initial.state.dialogs, 0);
+
+  const during = deleteSessionFixture();
+  const pending = during.invoke();
+  await during.dialogEntered;
+  during.retire();
+  during.confirm();
+  await assert.rejects(pending, /runtime-cleanup-unconfirmed/);
+  assert.equal(during.state.trashed, 0);
 });
 
 test('actual snapshot does not query a transport while an update owns its mutation', async () => {

@@ -401,10 +401,14 @@ try {
   }
   await reopenMini();
   const subagentArticle = mini.locator('article.message.assistant').filter({ hasText: 'Answer 6' });
-  await subagentArticle.locator('.historical-agents > summary').click();
+  const subagentDisclosure = subagentArticle.locator('.historical-agents');
+  await subagentDisclosure.locator(':scope > summary').click();
+  const subagentRow = subagentDisclosure.locator('.lane-row[data-lane-agent="review"]');
   for (let repeat = 0; repeat < 2; repeat++) {
     if (repeat) await reopenMini();
-    await subagentArticle.locator('.lane-row[data-lane-agent="review"]').click();
+    await subagentRow.scrollIntoViewIfNeeded();
+    await settleLayout(subagentDisclosure);
+    await subagentRow.click();
     await waitForHandoff();
     const description = main.locator('#subagent-panel[aria-hidden="false"] .subagent-task');
     await description.waitFor();

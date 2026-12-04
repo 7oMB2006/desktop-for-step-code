@@ -28,6 +28,7 @@ export { taskOutcome } from './task-outcome';
 import { completionReview, reviewActive } from '../src/completion-review';
 import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runtime-startup';
 import type { HookOrigin } from '../src/hook-runtime-contract';
+import { normalizedWorkspaceKey } from '../src/workspace-key';
 import type { TaskWorkspace } from './task-workspaces';
 
 export interface BoundRuntimeStart {
@@ -43,6 +44,7 @@ export interface BoundRuntimeStart {
 }
 
 export interface WorkerTransport {
+  // Only a process dedicated to this session can expose its PID here.
   readonly pid?: number;
   readonly isResident?: boolean;
   readonly residentRetired?: Promise<void>;
@@ -214,6 +216,8 @@ export class BackgroundCommandsRunningError extends BackgroundCommandStateError 
 }
 const backgroundCommandsUnverified = () => new BackgroundCommandStateError(
   'Cannot verify background commands for this session; try again once the session is connected');
+const sessionFileKey = (path?: string) => path ? normalizedWorkspaceKey(resolve(path), process.platform) : undefined;
+type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string; startupFile?: string; pending?: Promise<void> };
 function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
   if (!sessionId || !state || typeof state !== 'object' || !('sessionId' in state) || state.sessionId !== sessionId
     || !('desktopBackgroundCommands' in state)) return;
@@ -233,7 +237,8 @@ function cronBlocksResourceWrite(state: CronState | undefined, options: RuntimeI
 // A worker owns one session identity until disposal; edits move its history leaf.
 export class SessionRuntimes {
   private updateLeases = new WeakSet<RuntimeUpdateLease>();
-  private drainingTransports = new Map<WorkerTransport, Promise<void> | undefined>();
+  private drainingTransports = new Map<WorkerTransport, TransportRetirement>();
+  private startupFiles = new WeakMap<WorkerTransport, string>();
   readonly workers = new Map<string, SessionRuntime>();
   readonly unreadSessionIds = new Set<string>();
   private hookSubmissions = new WeakMap<SessionRuntime, HookSubmission>();
@@ -290,14 +295,40 @@ export class SessionRuntimes {
   ) {}
   get active() { return this.activeId ? this.workers.get(this.activeId) : undefined; }
   get hasUnreleasedTransports() { return this.drainingTransports.size > 0; }
-  private stopTracked(transport: WorkerTransport, stopTransport = () => transport.stop()) {
+  private sessionRetirement(sessionId?: string, sessionFile?: string) {
+    const file = sessionFileKey(sessionFile);
+    for (const entry of this.drainingTransports) {
+      const [, retiring] = entry;
+      if (sessionId && retiring.sessionId === sessionId || file && (retiring.file === file || retiring.startupFile === file)) return entry;
+    }
+  }
+  hasSessionRetirement(sessionId?: string, sessionFile?: string) {
+    return Boolean(this.sessionRetirement(sessionId, sessionFile));
+  }
+  assertSessionReleased(sessionId?: string, sessionFile?: string) {
+    if (this.hasSessionRetirement(sessionId, sessionFile)) throw new Error('capability:runtime-cleanup-unconfirmed');
+  }
+  finishSessionRetirement(sessionId: string, sessionFile?: string) {
+    const entry = this.sessionRetirement(sessionId, sessionFile);
+    if (!entry) return;
+    const [transport, { worker, pending }] = entry;
+    if (pending) return pending;
+    // An explicit local reopen may retry a failed exact transport. Do not
+    // detach a worker that has already changed transport.
+    return worker.rpc === transport && this.workers.get(worker.id) === worker
+      ? this.remove(worker) : this.stopTracked(worker, transport);
+  }
+  private stopTracked(worker: SessionRuntime, transport = worker.rpc, stopTransport = () => transport.stop()) {
     const previous = this.drainingTransports.get(transport);
-    if (previous) return previous;
+    if (previous?.pending) return previous.pending;
+    const retiring: TransportRetirement = previous ?? { worker, sessionId: worker.state?.sessionId,
+      file: sessionFileKey(worker.state?.sessionFile), startupFile: this.startupFiles.get(transport) };
     const stop = Promise.resolve().then(stopTransport).then(
       () => { this.drainingTransports.delete(transport); },
-      error => { this.drainingTransports.set(transport, undefined); throw error; },
+      error => { retiring.pending = undefined; throw error; },
     );
-    this.drainingTransports.set(transport, stop);
+    retiring.pending = stop;
+    this.drainingTransports.set(transport, retiring);
     return stop;
   }
   isUpdateTargetCurrent(target: RuntimeUpdateTarget) {
@@ -386,6 +417,7 @@ export class SessionRuntimes {
       || state && (worker.startup?.startupEpoch !== state.startupEpoch
         || worker.startup.catalogRevision !== state.catalogRevision || startupBlocked(worker.startup)))
       throw new Error('STARTUP_NOT_READY: submission context changed');
+    this.assertSessionReleased(sessionId, worker.state?.sessionFile);
     dispatched();
     const previous = this.hookSubmissions.get(worker);
     this.hookSubmissions.delete(worker);
@@ -625,6 +657,7 @@ export class SessionRuntimes {
   require(id = this.activeId) {
     const worker = id && this.workers.get(id);
     if (!worker || worker.status !== 'connected' || worker.cronGated) throw new Error('This session runtime is not connected');
+    this.assertSessionReleased(worker.state?.sessionId, worker.state?.sessionFile);
     return worker;
   }
   async open(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
@@ -670,6 +703,9 @@ export class SessionRuntimes {
   }
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
     activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart) {
+    const targetSessionId = task?.sessionId ?? existing?.state?.sessionId ?? (branch?.kind === 'open-copy' ? branch.sessionId : undefined);
+    const assertTargetReleased = () => this.assertSessionReleased(targetSessionId, sessionPath);
+    assertTargetReleased();
     const worker: SessionRuntime = existing ?? {
       id: randomUUID(), cwd, rpc: undefined!, status: 'connecting', busy: false,
       submissions: 0, operations: 0, mutating: false, messages: [], models: [], pendingUI: new Map(), uiTimers: new Map(), fullAccessCancellationRevision: 0, failed: false, interrupted: false, runActive: false, revision: 0, touched: Date.now(), createdAt: Date.now(),
@@ -916,6 +952,8 @@ export class SessionRuntimes {
     };
     worker.rpc = transport;
     this.workers.set(worker.id, worker);
+    const startupFile = sessionFileKey(sessionPath);
+    if (startupFile) this.startupFiles.set(transport, startupFile);
     const startedAt = performance.now();
     let phase: RuntimeStartupDiagnostic['phase'] = 'launch', phaseStartedAt = startedAt;
     const progress = (next: RuntimeStartupDiagnostic['phase'], status: RuntimeStartupDiagnostic['status'] = 'starting') => {
@@ -951,19 +989,24 @@ export class SessionRuntimes {
         STEPCODE_DESKTOP_BRANCH_SOURCE: branch && branch.kind !== 'open-copy' && sessionPath ? resolve(sessionPath) : undefined,
       };
       const systemPolicy = desktopSystemPolicy(cwd);
+      assertTargetReleased();
       const bound = !branch && transport.openBound && await transport.openBound({
         node, entry, cwd, env: startupEnv, runtimeId: worker.id, sessionFile: sessionPath,
         sessionId: existing?.state?.sessionId, systemPolicy,
         remote: launch?.args.some(value => /[\\/]desktop-remote\.mjs$/.test(value)) ?? false,
       });
       this.assertStartupOwner(worker, transport);
-      if (!bound) worker.rpc.start(node, entry, cwd, startupEnv, ['--include-live-events', '--append-system-prompt', systemPolicy,
-        ...(existing && !sessionPath && worker.state?.sessionId ? ['--session-id', worker.state.sessionId] : []), ...(launch?.args ?? [])]);
+      if (!bound) {
+        assertTargetReleased();
+        worker.rpc.start(node, entry, cwd, startupEnv, ['--include-live-events', '--append-system-prompt', systemPolicy,
+          ...(existing && !sessionPath && worker.state?.sessionId ? ['--session-id', worker.state.sessionId] : []), ...(launch?.args ?? [])]);
+      }
       progress('process');
       const core = await request('get_state', {}, 60000);
       const asynchronous = runtimeStartup(core.desktopStartup, worker.id);
       const processReadyAt = performance.now();
       progress('session');
+      if (!bound) assertTargetReleased();
       const result = bound || existing && !sessionPath ? { cancelled: false }
         : await request(sessionPath ? 'switch_session' : 'new_session', sessionPath ? { sessionPath, cwdOverride: cwd } : {}, 60000);
       if (result.cancelled) throw new Error('Session operation cancelled');
@@ -1073,13 +1116,13 @@ export class SessionRuntimes {
         this.hooks.dispose?.(worker);
         for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
       }
-      try { await this.stopTracked(transport); }
+      try { await this.stopTracked(worker, transport); }
       catch (stopError) {
         this.retainFailedStop(worker, transport);
         // An unbound failed start has no session row to retry. Keep the drain
         // until its exact generation retires without creating an update lease.
         if (!worker.state?.sessionId) void transport.residentRetired?.then(() => {
-          if (!this.drainingTransports.get(transport)) this.drainingTransports.delete(transport);
+          if (!this.drainingTransports.get(transport)?.pending) this.drainingTransports.delete(transport);
           if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.state?.sessionId) return;
           this.workers.delete(worker.id);
           if (this.activeId === worker.id) this.activeId = undefined;
@@ -1089,7 +1132,7 @@ export class SessionRuntimes {
       }
       if (this.workers.get(worker.id) === worker && worker.rpc === transport) this.workers.delete(worker.id);
       throw error;
-    }
+    } finally { this.startupFiles.delete(transport); }
   }
   private async bindStartup(worker: SessionRuntime) {
     const rpc = worker.rpc;
@@ -1475,10 +1518,11 @@ export class SessionRuntimes {
     worker.modelUnavailable = undefined;
     worker.mutating = true;
     // Ignore late exit events from the old transport without changing the UI identity.
+    const stop = this.stopTracked(worker);
     this.workers.delete(worker.id);
     try {
       this.hooks.dispose?.(worker);
-      await this.stopTracked(worker.rpc);
+      await stop;
       await this.openWorker(node, entry, worker.cwd, env, sessionFile, undefined, false, worker);
       if (worker.state?.sessionId !== sessionId) throw new Error('Runtime changed session identity');
       try { await restoreSelectedModel(worker, model); }
@@ -1587,7 +1631,7 @@ export class SessionRuntimes {
       worker.status = 'disconnected';
       this.hooks.dispose?.(worker);
       try {
-        await this.stopTracked(lease.rpc, () => lease.rpc.stopForUpdate!());
+        await this.stopTracked(worker, lease.rpc, () => lease.rpc.stopForUpdate!());
         this.updateLeases.add(lease);
         released.push(lease);
       } catch (error) {
@@ -1678,7 +1722,7 @@ export class SessionRuntimes {
       this.hooks.dispose?.(worker);
       for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
     }
-    const stopped = await Promise.allSettled(workers.map(worker => this.stopTracked(worker.rpc)));
+    const stopped = await Promise.allSettled(workers.map(worker => this.stopTracked(worker)));
     this.publish();
     const failed = stopped.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;
@@ -1730,12 +1774,15 @@ export class SessionRuntimes {
   }
   async remove(worker: SessionRuntime) {
     const transport = worker.rpc;
+    if (this.workers.get(worker.id) !== worker) return this.drainingTransports.get(transport)?.pending;
+    // The previous writer stays reserved while it is absent from the worker list.
+    const stop = this.stopTracked(worker, transport);
     this.clearHookState(worker);
     this.hooks.dispose?.(worker);
     this.workers.delete(worker.id);
     if (this.activeId === worker.id) this.activeId = undefined;
     for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
-    try { await this.stopTracked(transport); }
+    try { await stop; }
     catch (error) { this.retainFailedStop(worker, transport); throw error; }
     finally { this.publish(); }
   }
@@ -1770,20 +1817,21 @@ export class SessionRuntimes {
   }
   async stopAll() {
     const workers = [...this.workers.values()];
-    const transports = workers.map(worker => worker.rpc);
+    const transports = new Map(workers.map(worker => [worker.rpc, worker]));
+    for (const [transport, { worker }] of this.drainingTransports) if (!transports.has(transport)) transports.set(transport, worker);
+    const stopping = [...transports].map(([transport, worker]) => this.stopTracked(worker, transport));
     this.workers.clear(); this.activeId = undefined;
     for (const worker of workers) {
       this.clearHookState(worker);
       this.hooks.dispose?.(worker);
       for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
     }
-    const allTransports = [...new Set([...transports, ...this.drainingTransports.keys()])];
-    const stopped = await Promise.allSettled(allTransports.map(transport => this.stopTracked(transport)));
+    const owners = [...transports];
+    const stopped = await Promise.allSettled(stopping);
     stopped.forEach((result, index) => {
       if (result.status !== 'rejected') return;
-      const transport = allTransports[index];
-      const worker = workers[transports.indexOf(transport)];
-      if (worker) this.retainFailedStop(worker, transport);
+      const [transport, worker] = owners[index];
+      this.retainFailedStop(worker, transport);
     });
     const failed = stopped.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;

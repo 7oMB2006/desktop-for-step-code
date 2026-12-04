@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { cp, lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
+import { inventoryFiles, sha256 as hash, sha256Tree } from './verification-artifacts.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = dirname(desktop);
@@ -21,7 +21,6 @@ const contains = (parent, child) => {
 assert.ok(!contains(repository, output) && !contains(output, repository), 'Output must be outside the source checkout');
 assert.equal(await realpath(dirname(output)), dirname(output), 'Output parent must be canonical and already exist');
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
 const resident = baseline === residentRuntimeBaseline;
 const git = (...args) => execFileSync('git', args, { cwd: repository, encoding: 'utf8' }).trim();
@@ -85,19 +84,12 @@ for (const [name, source] of [['runtime', runtime], ['terminal-runtime', termina
   await symlink(source, join(stage, name), 'junction');
 const sourcePackage = await json(join(desktop, 'package.json'));
 const { dependencies, devDependencies, pnpm, packageManager, scripts, build: config, ...metadata } = sourcePackage;
-await writeFile(join(stage, 'package.json'), JSON.stringify(metadata, null, 2) + '\n');
+await writeFile(join(stage, 'package.json'), JSON.stringify({
+  ...metadata, ...(resident ? { dfscResidentPreview: true } : {}),
+}, null, 2) + '\n');
 
-async function inventory(directory, prefix = '') {
-  const result = {};
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    const path = join(directory, entry.name), key = prefix ? `${prefix}/${entry.name}` : entry.name;
-    assert.equal((await lstat(path)).isSymbolicLink(), false, `Unexpected linked artifact: ${key}`);
-    if (entry.isDirectory()) Object.assign(result, await inventory(path, key));
-    else if (entry.isFile()) result[key] = hash(await readFile(path));
-  }
-  return result;
-}
-const built = await inventory(join(stage, 'dist'));
+const built = await inventoryFiles(join(stage, 'dist'));
+const stepBundleTreeSha256 = resident ? await sha256Tree(dirname(join(runtime, manifest.entry))) : undefined;
 const files = execFileSync('git', ['ls-files', '--cached', ...(resident ? [] : ['--others', '--exclude-standard']), '-z', 'Desktop'],
   { cwd: repository, encoding: 'utf8' }).split('\0').filter(Boolean);
 const sourceHashes = {};
@@ -105,7 +97,7 @@ for (const path of [...new Set(files)]) sourceHashes[path] = hash(await readFile
 const receipt = {
   kind: 'local-unpublished-unsigned-verification', builtAt: new Date().toISOString(),
   desktopBase: git('rev-parse', 'HEAD'), includesUncommittedChanges: !resident,
-  runtime: manifest, desktopRuntimeHelpers: helpers,
+  runtime: manifest, desktopRuntimeHelpers: helpers, stepBundleTreeSha256,
   sourceHashes, distHashes: built,
   scope: 'Pinned staged runtime with current Desktop helpers. No real-account acceptance.',
 };
@@ -119,6 +111,8 @@ await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(dirOnly 
 const resources = join(packageOutput, 'win-unpacked/resources');
 const appAsar = join(resources, 'app.asar');
 const { extractFile } = require('@electron/asar');
+assert.equal(JSON.parse(extractFile(appAsar, 'package.json').toString()).dfscResidentPreview === true, resident,
+  'Packaged preview profile guard must not depend on the staged runtime');
 for (const [key, expected] of Object.entries(built)) {
   const resource = config.extraResources.find(item =>
     `dist/${key}` === item.from || `dist/${key}`.startsWith(`${item.from}/`));
@@ -133,11 +127,12 @@ assert.deepEqual(await json(join(resources, 'runtime/manifest.json')), manifest)
 assert.equal(hash(await readFile(join(resources, 'runtime/node/node.exe'))), manifest.nodeSha256);
 const stepBundleSha256 = hash(await readFile(join(resources, 'runtime', manifest.entry)));
 assert.equal(stepBundleSha256, hash(await readFile(join(runtime, manifest.entry))));
+if (resident) assert.equal(await sha256Tree(dirname(join(resources, 'runtime', manifest.entry))), stepBundleTreeSha256);
 const artifact = dirOnly ? 'win-unpacked/Desktop for Step Code.exe' : `Desktop.for.Step.Code.Setup.${metadata.version}.exe`;
 const sha256 = hash(await readFile(join(packageOutput, artifact)));
 const artifactRecord = dirOnly ? { executable: artifact } : { installer: artifact };
 await writeFile(join(output, 'package-integrity.json'), JSON.stringify({
-  ...artifactRecord, sha256, appAsarSha256: hash(await readFile(appAsar)), stepBundleSha256,
+  ...artifactRecord, sha256, appAsarSha256: hash(await readFile(appAsar)), stepBundleSha256, stepBundleTreeSha256,
   desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
   runtimePin: manifest.commit, scope: 'File integrity only; application behavior is verified separately.',
 }, null, 2) + '\n');

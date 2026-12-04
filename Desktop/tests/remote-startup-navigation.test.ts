@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import { SessionNavigation } from '../electron/session-navigation';
+import { SessionRuntimes } from '../electron/session-runtimes';
 import { remoteNavigationTitle, remoteNavigationWait, type RemotePreparationSource } from '../src/remote-navigation';
 
 const file = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
@@ -35,7 +36,7 @@ function deferred() {
   const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
-function fixture(withFailedResident = false) {
+function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
   const gate = deferred(), initialized = deferred(), release = deferred();
   const calls: string[] = [];
   const events: any[] = [];
@@ -47,24 +48,38 @@ function fixture(withFailedResident = false) {
     let startup = Promise.resolve(), active = 'home';
     const readingSelections = new Map(), readingOwner = () => 'fixture-owner';
     const runtimeRoot = 'runtime', nodePath = 'node', dataRoot = 'data';
-    const workers = new Map();
+    const pool = new SessionRuntimes(() => {}, undefined, { idleLimit: () => 0 });
+    const { workers } = pool;
     const openingSessions = new Map();
     const cronWakeLaunches = new Set();
     ${cronGuard}
     const sessions = ['remote', 'local-a', 'local-b'].map(id => ({
       sessionId: id, id, workspace: 'project', cwd: 'project', path: id + '.jsonl'
     }));
-    const failed = { id: 'failed-worker', status: 'disconnected', state: { sessionId: 'local-a' }, rpc: { isResident: true } };
-    if (withFailedResident) workers.set(failed.id, failed);
     let stops = 0, miniActive;
+    const failed = {
+      id: 'original-worker', cwd: 'project', status: resident === 'idle' ? 'connected' : 'disconnected',
+      state: { sessionId: 'local-a', sessionFile: 'local-a.jsonl' }, touched: Date.now(),
+      pendingUI: new Map(), uiTimers: new Map(), messages: [{ role: 'user', content: 'saved history' }],
+      rpc: { isResident: true, async stop() {
+        calls.push('remove:local-a');
+        if (++stops === 1) await release.promise;
+      } }
+    };
+    if (resident !== 'none') workers.set(failed.id, failed);
     const runtimes = {
       workers, require: id => workers.get(id),
+      hasSessionRetirement: pool.hasSessionRetirement.bind(pool),
+      finishSessionRetirement: pool.finishSessionRetirement.bind(pool),
+      remove: pool.remove.bind(pool),
       async prepare(_node, _entry, cwd, env, path) {
-        if (withFailedResident) {
+        if (resident !== 'none') {
           assert.equal(env.remote, undefined, 'Remote must not start another writer for this session');
           const id = sessions.find(session => session.path === path).id;
+          pool.assertSessionReleased(id, path);
           calls.push('open:' + id);
-          const worker = { id: id + '-worker', status: 'connected', cwd, state: { sessionId: id } };
+          const worker = { id: id + '-worker', status: 'connected', cwd, state: { sessionId: id },
+            messages: [], pendingUI: new Map() };
           workers.set(worker.id, worker);
           return worker;
         }
@@ -78,14 +93,6 @@ function fixture(withFailedResident = false) {
         workers.set(worker.id, worker);
         return worker;
       },
-      async remove(worker) {
-        workers.delete(worker.id);
-        if (worker !== failed) return;
-        calls.push('remove:local-a');
-        if (++stops !== 1) return;
-        try { await release.promise; }
-        catch (error) { workers.set(failed.id, failed); throw error; }
-      }
     };
     const remoteSessions = () => sessions, cachedSessions = () => sessions;
     const remoteProjects = () => [{ workspace: 'project' }];
@@ -100,11 +107,11 @@ function fixture(withFailedResident = false) {
     const preferences = {}, capabilityService = { recover: async () => {} };
     const delay = async (_ms, _value, { signal }) => signal.throwIfAborted();
     ${prepareLocal}
-    const sessionNavigation = new SessionNavigation(withFailedResident ? prepareSession : async id => {
+    const sessionNavigation = new SessionNavigation(resident !== 'none' ? prepareSession : async id => {
       calls.push(id);
       return id;
     }, id => active = id, busy => { transition = busy; });
-    const miniNavigation = withFailedResident ? new SessionNavigation(prepareSession, id => miniActive = id) : sessionNavigation;
+    const miniNavigation = resident !== 'none' ? new SessionNavigation(prepareSession, id => miniActive = id) : sessionNavigation;
     ${prepare}
     async function invoke(id, surface = 'main') {
       const args = [id, ++requests], method = 'navigateSession', senderId = 1, generation = 0;
@@ -117,6 +124,7 @@ function fixture(withFailedResident = false) {
     return {
       prepare: (source = 'feishu-recovery', preset = 'ask', id = 'remote') => prepareRemoteSession(id, undefined, source, preset),
       invoke, active: () => active, miniActive: () => miniActive,
+      recycle: () => pool.recycle(), originalVisible: () => workers.has(failed.id),
       busy: () => transition, setTransition: value => { transition = value; },
       reserveCronOwner: id => cronWakeLaunches.add(id),
       setDeleting: value => { deletingArchived = value; },
@@ -125,11 +133,12 @@ function fixture(withFailedResident = false) {
       setStartup: value => { startup = value; }
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const create = new Function('SessionNavigation', 'gate', 'initialized', 'release', 'calls', 'events', 'assert', 'withFailedResident', javascript);
-  const host = create(SessionNavigation, gate, initialized, release, calls, events, assert, withFailedResident) as {
+  const create = new Function('SessionNavigation', 'SessionRuntimes', 'gate', 'initialized', 'release', 'calls', 'events', 'assert', 'resident', javascript);
+  const host = create(SessionNavigation, SessionRuntimes, gate, initialized, release, calls, events, assert, resident) as {
     prepare(source?: RemotePreparationSource, preset?: 'ask' | 'approve-for-me', id?: string): Promise<{ permissionPreset: string }>;
     invoke(id: string, surface?: string): Promise<string | null>;
     active(): string; miniActive(): string | undefined; busy(): boolean; setTransition(value: boolean): void;
+    recycle(): Promise<void>; originalVisible(): boolean;
     reserveCronOwner(id: string): void;
     setDeleting(value: boolean): void; setStartup(value: Promise<void>): void;
     setSettings(value: boolean): void; setUndo(value: boolean): void;
@@ -138,7 +147,7 @@ function fixture(withFailedResident = false) {
 }
 
 test('Main and MiniChat share retirement before starting exactly one replacement', async () => {
-  const f = fixture(true);
+  const f = fixture('disconnected');
   await assert.rejects(f.host.prepare('feishu-session', 'ask', 'local-a'), /Reopen this session locally/);
   const mini = f.host.invoke('local-a', 'mini');
   try {
@@ -157,7 +166,7 @@ test('Main and MiniChat share retirement before starting exactly one replacement
 });
 
 test('unconfirmed retirement rejects both windows and allows an explicit retry', async () => {
-  const f = fixture(true);
+  const f = fixture('disconnected');
   const attempts = Promise.allSettled([f.host.invoke('local-a'), f.host.invoke('local-a', 'mini')]);
   await tick();
   const failure = new Error('Release is unconfirmed');
@@ -171,7 +180,7 @@ test('unconfirmed retirement rejects both windows and allows an explicit retry',
 });
 
 test('a superseded window does not cancel another window waiting on retirement', async () => {
-  const f = fixture(true);
+  const f = fixture('disconnected');
   const main = f.host.invoke('local-a');
   const mini = f.host.invoke('local-a', 'mini');
   try {
@@ -183,6 +192,24 @@ test('a superseded window does not cancel another window waiting on retirement',
   assert.equal(await mini, 'local-a');
   assert.deepEqual(f.calls, ['remove:local-a', 'open:local-b', 'open:local-a']);
   assert.equal(f.host.active(), 'local-b');
+});
+
+test('an idle recycle blocks Remote and coalesces Main and MiniChat reopen until the close receipt', async () => {
+  const f = fixture('idle');
+  const recycling = f.host.recycle();
+  try {
+    await tick();
+    assert.equal(f.host.originalVisible(), false);
+    assert.deepEqual(f.calls, ['remove:local-a']);
+    await assert.rejects(f.host.prepare('feishu-session', 'ask', 'local-a'), /Reopen this session locally/);
+    const mini = f.host.invoke('local-a', 'mini');
+    const main = f.host.invoke('local-a');
+    await tick();
+    assert.deepEqual(f.calls, ['remove:local-a']);
+    f.release.resolve();
+    assert.deepEqual(await Promise.all([main, mini]), ['local-a', 'local-a']);
+    assert.deepEqual(f.calls, ['remove:local-a', 'open:local-a']);
+  } finally { f.release.resolve(); await recycling; }
 });
 
 test('Remote cold preparation cannot also open a session reserved for Cron wake', async () => {

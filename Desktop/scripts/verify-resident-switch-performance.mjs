@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { freemem, totalmem } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,14 +9,20 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { fixtureModel, readJson, seedFixtureSession, wait, writeJson } from './resident-executor-fixture.mjs';
+import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
-const [evidenceArg, baselineArg, candidateArg, pairArg, ...unexpected] = process.argv.slice(2);
+const [evidenceArg, baselineArg, candidateArg, ...options] = process.argv.slice(2);
+const projectOptions = options.filter(option => option === '--git' || option === '--linked-worktree');
+const [pairArg, ...unexpected] = options.filter(option => !projectOptions.includes(option));
 const pairs = Number(pairArg ?? 8);
-assert.ok(evidenceArg && baselineArg && candidateArg && !unexpected.length && Number.isInteger(pairs) && pairs >= 7 && pairs <= 20,
-  'Usage: node verify-resident-switch-performance.mjs <new evidence dir> <main Desktop build> <resident Desktop build> [7-20 matched pairs]');
+assert.ok(evidenceArg && baselineArg && candidateArg && !unexpected.length && projectOptions.length <= 1
+  && Number.isInteger(pairs) && pairs >= 7 && pairs <= 20,
+  'Usage: node verify-resident-switch-performance.mjs <new evidence dir> <main Desktop build> <resident Desktop build> [7-20 pairs] [--git | --linked-worktree]');
 assert.equal(process.platform, 'win32');
 const targetsPerPair = 3;
-const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
+const linkedProject = projectOptions[0] === '--linked-worktree';
+const gitProject = projectOptions.length > 0;
+const gitBranch = 'dfsc-switch-fixture';
 const execute = promisify(execFile);
 const electronPath = await realpath(fileURLToPath(new URL('../node_modules/electron/dist/electron.exe', import.meta.url)));
 const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, index) => {
@@ -30,7 +35,9 @@ const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, ind
     trackedChanges: Boolean(await git('status', '--porcelain', '--untracked-files=no')),
     nodeSha256: await sha256(join(runtime, 'node', 'node.exe')),
     mainSha256: await sha256(join(root, 'dist', 'main.cjs')),
+    runtimeManifestSha256: await sha256(join(runtime, 'manifest.json')),
     bundleSha256: await sha256(join(runtime, 'step', 'dist', 'bundle', 'step.js')),
+    stepBundleTreeSha256: await sha256Tree(join(runtime, 'step', 'dist', 'bundle')),
   };
 }));
 assert.ok(builds[0].pin && builds[0].pin === builds[1].pin, 'The upstream Step Code pin must match');
@@ -39,12 +46,16 @@ assert.equal(builds[0].desktopHead, (await execute('git', ['merge-base', builds[
   { cwd: builds[1].root, windowsHide: true })).stdout.trim(), 'Worker build must be an ancestor of the candidate');
 const evidence = resolve(evidenceArg);
 await mkdir(evidence);
-const report = { builds, pairs, targetsPerPair, machine: { arch: process.arch, totalBytes: totalmem(), freeAtStartBytes: freemem() },
+const report = { builds, pairs, targetsPerPair, project: linkedProject ? 'linked-worktree' : gitProject ? 'git' : 'directory',
+  machine: { arch: process.arch, totalBytes: totalmem(), freeAtStartBytes: freemem() },
   electronSha256: await sha256(electronPath),
   runs: [], gates: {}, measurements: {
     cold: 'Click to successful native prompt ACK for an unbound session after priming another session',
     warm: 'Click to successful native prompt ACK on the same open execution route',
     first: 'First session click to successful native prompt ACK (app already showing the session list)',
+    history: 'Click to saved message in the visible transcript viewport',
+    draftEditable: 'Click to editable draft; it can precede runtime binding and Send enablement',
+    model: 'Send to fixture receiving the first matching model request',
     memory: 'Sum of Windows working sets of Electron main and all descendants, not unique physical memory',
   } };
 const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -132,6 +143,12 @@ async function observeNative(app, sessionIds) {
           try {
             const frame = JSON.parse(line);
             const native = frame.op === 'rpc' ? frame.message : frame;
+            const route = type === 'worker' ? `worker:${processId}` : `${processId}:${frame.key}:${frame.generation}`;
+            if (native?.type === 'desktop_hook_request' && native.phase === 'before-prompt') {
+              const prompt = [...pending.values()].find(request => request.route === route && request.op === 'prompt');
+              if (prompt) prompt.beforeHookAt ??= clock();
+              continue;
+            }
             if (frame.op !== 'result' && native?.type !== 'response') continue;
             const request = pending.get(native?.id);
             if (!request) continue;
@@ -140,7 +157,6 @@ async function observeNative(app, sessionIds) {
               bind(frame.data?.sessionId, request.route, request.at);
               continue;
             }
-            const route = type === 'worker' ? `worker:${processId}` : `${processId}:${frame.key}:${frame.generation}`;
             if (request.route !== route || native.command !== request.op) {
               trace.invalidRoute = true;
               continue;
@@ -148,6 +164,7 @@ async function observeNative(app, sessionIds) {
             if (request.op === 'get_state' && native.success) bind(native.data?.sessionId, route, request.at);
             if (request.op === 'prompt') trace.acknowledgements.push({
               sample: request.sample, route, type, success: native.success, sentAt: request.at, ackAt: clock(),
+              beforeHookAt: request.beforeHookAt,
             });
           } catch { /* Other process output is not a receipt. */ }
         }
@@ -163,13 +180,16 @@ const setSample = (app, id, prompt) => app.evaluate((_, sample) => {
   globalThis.residentPerformanceTrace.sample = sample;
 }, { id, prompt });
 const snapshot = page => page.evaluate(() => window.desktop.snapshot());
-const active = (page, lane) => wait(async () => {
+const active = (page, lane, plan) => wait(async () => {
   const state = await snapshot(page);
-  return state.state?.sessionId === lane.sessionId && state.status === 'connected' && !state.state.isStreaming && state;
+  if (state.state?.sessionId !== lane.sessionId || state.status !== 'connected' || state.state.isStreaming) return;
+  if (plan && !state.messages.some(message => message.role === 'assistant' && (typeof message.content === 'string'
+    ? message.content : (message.content ?? []).map(part => part.text ?? '').join('')).includes(plan.token.trim()))) return;
+  return state;
 }, 'selected conversation connected and idle', 60_000);
 
 async function measure(app, page, model, lane, peer, variant, phase) {
-  const plan = model.plan(lane, peer, phase, {});
+  const plan = model.plan(lane, peer, phase, { gitBranch: gitProject ? gitBranch : undefined });
   await setSample(app, plan.id, plan.prompt);
   await page.evaluate(({ sessionId, seed }) => {
     const selector = `.session-row[data-reorder-id="${CSS.escape(sessionId)}"]`;
@@ -181,11 +201,21 @@ async function measure(app, page, model, lane, peer, variant, phase) {
     const timing = window.residentSwitchTiming = {};
     const observeReadiness = () => {
       if (window.residentSwitchTiming !== timing) return;
-      if (!timing.historyAt && document.querySelector('#conversation-scroll .messages')?.textContent.includes(seed))
-        timing.historyAt = now();
-      if (!timing.composerReadyAt && document.querySelector(selector).classList.contains('selected')
-        && document.querySelector(`${input}:enabled`)) timing.composerReadyAt = now();
-      if (!timing.historyAt || !timing.composerReadyAt) requestAnimationFrame(observeReadiness);
+      if (!timing.historyAt) {
+        const scroll = document.querySelector('#conversation-scroll');
+        const message = [...(scroll?.querySelectorAll('.messages .message-body') ?? [])]
+          .find(element => element.textContent.includes(seed));
+        if (message?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+          const box = message.getBoundingClientRect(), viewport = scroll.getBoundingClientRect();
+          if (box.height > 0 && box.width > 0 && box.bottom > viewport.top && box.top < viewport.bottom
+            && box.right > viewport.left && box.left < viewport.right) timing.historyAt = now();
+        }
+      }
+      const composer = document.querySelector(input);
+      if (!timing.draftEditableAt && document.querySelector(selector)?.classList.contains('selected')
+        && composer instanceof HTMLElement && composer.isContentEditable
+        && composer.getAttribute('aria-disabled') === 'false') timing.draftEditableAt = now();
+      if (!timing.historyAt || !timing.draftEditableAt) requestAnimationFrame(observeReadiness);
     };
     const observeSend = event => {
       if (window.residentSwitchTiming !== timing || timing.sendAt !== undefined) return;
@@ -199,7 +229,7 @@ async function measure(app, page, model, lane, peer, variant, phase) {
     target.click();
     observeReadiness();
   }, lane);
-  await page.waitForFunction(() => Boolean(window.residentSwitchTiming?.composerReadyAt),
+  await page.waitForFunction(() => Boolean(window.residentSwitchTiming?.draftEditableAt),
     undefined, { timeout: 60_000, polling: 'raf' });
   const composer = page.locator('.composer > .composer-input');
   await composer.fill(plan.prompt);
@@ -227,17 +257,26 @@ async function measure(app, page, model, lane, peer, variant, phase) {
   if (phase === 'warm') assert.ok(binding.at < timing.clickAt, 'Warm target was reopened');
   else assert.ok(bindings.every(row => row.sessionId !== lane.sessionId || row.at >= timing.clickAt - 3),
     'Cold target was bound before the measured click');
-  await wait(() => plan.requests === 1, 'loopback model saw exactly the selected session');
-  const state = await active(page, lane);
+  await wait(() => {
+    assert.deepEqual(model.errors, []);
+    return plan.requests === 1;
+  }, 'loopback model saw exactly the selected session');
+  const state = await active(page, lane, plan);
   assert.equal(state.state.sessionId, lane.sessionId);
+  assert.ok(plan.firstRequestAt >= ack.sentAt - 3, 'Fixture model receipt preceded the native prompt');
+  assert.ok(ack.beforeHookAt === undefined || ack.beforeHookAt >= ack.sentAt && ack.beforeHookAt <= ack.ackAt);
   return { phase, sessionId: lane.sessionId, route: ack.route,
-    clickToBindingMs: binding.at - timing.clickAt, clickToComposerReadyMs: timing.composerReadyAt - timing.clickAt,
+    clickToBindingMs: binding.at - timing.clickAt, clickToDraftEditableMs: timing.draftEditableAt - timing.clickAt,
     clickToAckMs: ack.ackAt - timing.clickAt, sendToAckMs: ack.ackAt - timing.sendAt, nativeRpcMs: ack.ackAt - ack.sentAt,
-    clickToReadableMs: timing.historyAt - timing.clickAt };
+    ...(ack.beforeHookAt === undefined ? {} : { nativeBeforeHookMs: ack.beforeHookAt - ack.sentAt,
+      nativeHookToAckMs: ack.ackAt - ack.beforeHookAt }),
+    sendToModelMs: plan.firstRequestAt - timing.sendAt, clickToReadableMs: timing.historyAt - timing.clickAt };
 }
 
 async function run(build, pair) {
-  const profile = await realpath(await mkdtemp(join(evidence, `pair-${pair}-${build.variant}-`)));
+  const sandbox = await realpath(await mkdtemp(join(evidence, `pair-${pair}-${build.variant}-`)));
+  const profile = join(sandbox, 'electron-profile');
+  const home = join(sandbox, 'git-home');
   const storage = join(profile, 'step-runtime');
   const sessions = join(storage, 'sessions');
   const cwd = join(profile, 'project');
@@ -245,7 +284,7 @@ async function run(build, pair) {
   report.runs.push(record);
   let app, model;
   try {
-    await Promise.all([sessions, cwd, join(storage, 'plugins')].map(path => mkdir(path, { recursive: true })));
+    await Promise.all([sessions, cwd, home, join(storage, 'plugins')].map(path => mkdir(path, { recursive: true })));
     await writeJson(join(profile, 'preferences.json'), {
       language: 'en', theme: 'light', workspaces: [cwd], workspace: cwd,
       autoCheckUpdates: false, autoGenerateSessionTitles: false,
@@ -263,8 +302,20 @@ async function run(build, pair) {
       DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-steppage-bundle.mjs'),
       DFSC_RESIDENT_EXECUTOR: build.variant === 'resident' ? '1' : '0',
     };
-    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT)/i.test(key)
+    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT|GIT_|HOME(?:PATH|DRIVE)?$|USERPROFILE$|XDG_CONFIG_HOME$)/i.test(key)
       || /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|COOKIE)$/i.test(key)) delete env[key];
+    // Isolate Git's normal discovery without pointing it at the operator's home.
+    Object.assign(env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
+    if (gitProject) {
+      const repository = linkedProject ? join(sandbox, 'source-repository') : cwd;
+      if (linkedProject) await mkdir(repository);
+      const git = args => execute('git', args, { env, cwd: repository, windowsHide: true, timeout: 15_000 });
+      await git(['init', '--quiet', '--template=', `--initial-branch=${linkedProject ? 'dfsc-fixture-base' : gitBranch}`]);
+      await git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '--quiet', '--allow-empty', '-m', 'Fixture']);
+      if (linkedProject)
+        await git(['worktree', 'add', '--quiet', '--no-checkout', '--no-guess-remote', '--no-track', '-b', gitBranch, cwd, 'HEAD']);
+    }
     app = await electron.launch({ executablePath: electronPath, args: [build.root], cwd: build.root, env, timeout: 60_000 });
     const page = await app.firstWindow();
     const pageErrors = [];
@@ -306,7 +357,7 @@ async function run(build, pair) {
       }
     } finally {
       await model?.close();
-      await removeTestProfile(profile);
+      await removeTestProfile(sandbox);
     }
   }
 }
@@ -322,10 +373,15 @@ try {
   // Reverse each adjacent pair to balance filesystem/JIT conditions and background load drift.
   for (let pair = 1; pair <= pairs; pair++)
     for (const build of pair % 2 ? builds : [...builds].reverse()) await run(build, pair);
-  const metric = (variant, phase, name) => distribution(report.runs.filter(row => row.variant === variant)
-    .flatMap(row => row.samples.filter(row => row.phase === phase).map(row => row[name])));
+  const metric = (variant, phase, name) => {
+    const values = report.runs.filter(row => row.variant === variant)
+      .flatMap(row => row.samples.filter(row => row.phase === phase).map(row => row[name]))
+      .filter(Number.isFinite);
+    return values.length ? distribution(values) : { n: 0 };
+  };
   report.metrics = Object.fromEntries(builds.map(({ variant }) => [variant, Object.fromEntries(['first', 'cold', 'warm']
-    .map(phase => [phase, Object.fromEntries(['clickToAckMs', 'sendToAckMs', 'nativeRpcMs', 'clickToReadableMs', 'clickToComposerReadyMs']
+    .map(phase => [phase, Object.fromEntries(['clickToAckMs', 'sendToAckMs', 'nativeRpcMs', 'nativeBeforeHookMs', 'nativeHookToAckMs',
+      'sendToModelMs', 'clickToReadableMs', 'clickToDraftEditableMs']
       .map(name => [name, metric(variant, phase, name)]))]))]));
   const { worker, resident } = report.metrics;
   report.processTreeMemory = Object.fromEntries(builds.map(({ variant }) => {

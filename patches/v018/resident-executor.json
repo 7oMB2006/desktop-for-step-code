@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "893cdcb4b831b1b0a93c940a22390b4d87ca4ade",
+  "patch": "8721e5638a7153bb802c3c9c57dd09998e530e71",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -18,7 +18,8 @@
     "packages/coding-agent/src/core/tools/find.ts": "f88c9d13d92d6446faa657e461c96c74f6f8520c",
     "packages/coding-agent/src/core/tools/grep.ts": "7a8a50b792d9e65b195a554626b2226d356867c4",
     "packages/coding-agent/src/features/step-provider/index.ts": "089917b569b71c6c27e71074c759dafaf565a3dc",
-    "packages/coding-agent/src/features/step-runtime-context.ts": "867a6acb3a4f2531ce0498480e394fb8342654f2",
+    "packages/coding-agent/src/features/step-runtime-context.ts": "33a1d1e411f70c0c2d4897f118cf0f7defaedd72",
+    "packages/coding-agent/src/features/step-runtime-git-observation.ts": "0b483b40f7878db4ec821e1550a382eea2b33cac",
     "packages/coding-agent/src/features/step-schedule.ts": "a87dd28c905c67ec97f358344152fae85141d0b9",
     "packages/coding-agent/src/features/step-subagent.ts": "ac14ea670cdd81d5137c61e05b115fb84e012c42",
     "packages/coding-agent/src/features/subagent/execute.ts": "f19265a975d60dd40a0dde0bdba94fe99eff3f7a",
@@ -48,6 +49,7 @@
     "packages/coding-agent/test/resident-processes.test.ts": "b8dc9c204c963e574d3b6a1398ff13d54bf197e8",
     "packages/coding-agent/test/resident-subagent-hooks.test.ts": "56b0b822feb0ea297d3293e999ea80d7d36abd69",
     "packages/coding-agent/test/session-manager/file-operations.test.ts": "ddded3c620ecb4a8cc622461a943afc3648adfca",
+    "packages/coding-agent/test/step-runtime-git-observation.test.ts": "2beb7249af0b58ae8d398311417a3cc1fe681f9c",
     "packages/coding-agent/test/step-plugins.test.ts": "e71b0704852f81cc8c3bd6b4a75d776c975a085a",
     "packages/coding-agent/test/step-provider.test.ts": "5f4a7ef4478ecce449d90d6173304d5fe587427a",
     "packages/coding-agent/test/step-session-wrapper.test.ts": "d02f780ce5561ec18c1cb323d763a00472620e11"

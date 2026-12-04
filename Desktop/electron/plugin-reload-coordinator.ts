@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import type { PluginReloadReason, PluginReloadRequest, PluginReloadSession, PluginReloadState } from '../src/plugin-reload';
+import { bvrFollowsSessionAccount } from './bvr-settings';
 import type { CapabilityGate } from './capability-gate';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import { markPluginReloadUnconfirmed } from './plugin-ownership';
@@ -30,6 +31,7 @@ export class PluginReloadCoordinator {
     check(input: PluginReloadRequest): Promise<{ name: string; stamp: string; root: string }>;
     assertAvailable(): void;
     external(worker: SessionRuntime): boolean;
+    profileRoot?: string;
     now?: () => number;
   }) {}
   private now() { return this.options.now?.() ?? Date.now(); }
@@ -42,6 +44,10 @@ export class PluginReloadCoordinator {
     if (this.options.external(worker)) return 'external';
     if (worker.remoteAttached) return 'remote-attached';
     if (worker.mutating || worker.stopping) return 'operation';
+  }
+  private legacyBvrFollowMode(target: Target) {
+    if (target.rpc.isResident && target.pluginId === 'bilibili-video-research' && this.options.profileRoot)
+      return bvrFollowsSessionAccount(this.options.profileRoot);
   }
   private async request(target: Target, action: 'inspect' | 'reload') {
     const result: unknown = await target.rpc.request('desktop_plugin_reload', {
@@ -61,7 +67,11 @@ export class PluginReloadCoordinator {
       if (!this.current(target)) return 'changed';
       if (status === 'absent') return status;
       if (status !== 'ready' && status !== 'busy' && status !== 'unsupported') return 'unavailable';
-      return this.reason(target.worker) ?? (status === 'busy' ? 'occupied' : status === 'unsupported' ? status : undefined);
+      const followMode = this.legacyBvrFollowMode(target);
+      const needsDedicated = followMode && await followMode;
+      if (!this.current(target)) return 'changed';
+      return this.reason(target.worker) ?? (needsDedicated || status === 'unsupported' ? 'unsupported'
+        : status === 'busy' ? 'occupied' : undefined);
     } catch { return this.current(target) ? 'unavailable' : 'changed'; }
   }
   private wait(target: Target, reason: PluginReloadReason | 'absent', whenIdle: boolean) {
@@ -205,7 +215,10 @@ export class PluginReloadCoordinator {
               target.view.phase = 'cancelled'; target.view.reason = plan.expires <= this.now() ? 'expired' : 'changed'; return;
             }
             if (latest) { this.wait(target, latest, Boolean(plan.whenIdle)); return; }
-            if ((await this.options.check(plan.request)).stamp !== plan.stamp || !this.current(target)) {
+            const checked = await this.options.check(plan.request);
+            const followMode = this.legacyBvrFollowMode(target);
+            const needsDedicated = followMode && await followMode;
+            if (checked.stamp !== plan.stamp || !this.current(target)) {
               target.view.phase = 'cancelled'; target.view.reason = 'changed'; return;
             }
             if (!pending(target) || this.closed) return;
@@ -213,7 +226,7 @@ export class PluginReloadCoordinator {
             if (plan.expires <= this.now()) {
               target.view.phase = 'cancelled'; target.view.reason = 'expired'; return;
             }
-            const finalReason = this.reason(target.worker);
+            const finalReason = this.reason(target.worker) ?? (needsDedicated ? 'unsupported' : undefined);
             if (finalReason) { this.wait(target, finalReason, Boolean(plan.whenIdle)); return; }
             target.view.phase = 'applying'; delete target.view.reason;
             const status = await this.request(target, 'reload');

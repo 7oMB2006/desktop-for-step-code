@@ -10,6 +10,7 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, seedFixtureSession, text, wait, writeJson } from './resident-executor-fixture.mjs';
+import { sha256Tree } from './verification-artifacts.mjs';
 
 const [evidenceArg, buildArg, layout, crashArg, ...unexpected] = process.argv.slice(2);
 const verifyCrash = crashArg === '--crash';
@@ -29,6 +30,7 @@ const main = packaged ? join(root, 'resources', 'app.asar') : join(root, 'dist',
 const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
 const receipt = { layout, packaged, checks: [], source: {
   mainSha256: await sha256(main), nodeSha256: await sha256(node), bundleSha256: await sha256(bundle),
+  stepBundleTreeSha256: await sha256Tree(dirname(bundle)),
   helperSha256: await sha256(helper), verifierSha256: await sha256(verifier),
 } };
 const evidence = resolve(evidenceArg);
@@ -651,13 +653,15 @@ try {
   receipt.applied = { operation: applied, a: newA, b: bAfter };
   done();
 
-  mark('keep B streaming through explicit A restart and unsupported C fallback');
+  mark('keep B streaming through explicit A restart, /clear and unsupported C fallback');
   await navigate(b);
   const surviving = model.plan(b, a, 'B survives A restart and C fallback', { hold: true });
   await ipc('command', 'prompt', { message: surviving.prompt }, bId);
   const streamDelta = frame => frame.runtimeId === bId && frame.type === 'message_update'
     && frame.assistantMessageEvent?.delta?.includes(surviving.token.trim());
   await event(streamDelta, 'original B stream before A restart');
+  await assert.rejects(ipc('command', 'prompt', { message: '/clear' }, bId), /Stop this session task first/);
+  assert.equal((await snapshot()).runtimeId, bId, 'A busy /clear must not change the selected session');
   // Use the sidebar so the renderer owns the selected A and its draft.
   const aRow = page.locator(`.session-row[data-reorder-id="${a.sessionId}"] > button`).first();
   await aRow.click();
@@ -713,6 +717,38 @@ try {
   assert.ok((await readFile(a.sessionFile, 'utf8')).includes(latest.entryId), 'Retry must not delete the old branch');
   await proveMembers(restartedA);
   receipt.retry = { rejectedAckAndRestored: true, sameRuntime: true, successfulNativeEdit: true };
+
+  const { commands } = await ipc('command', 'get_commands', {}, restartedId);
+  assert.ok(commands.some(({ name, source }) => name === 'clear' && source === 'extension'), 'The native alias remains discoverable');
+  await composer.fill('/clear');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const fresh = await wait(async () => {
+    const data = await snapshot();
+    return data.status === 'connected' && data.state?.sessionId && data.runtimeId !== restartedId && data;
+  }, 'plain /clear opens a fresh session', 60_000);
+  assert.ok(![a.sessionId, b.sessionId].includes(fresh.state.sessionId));
+  assert.equal(fresh.projectPath, afterRetry.projectPath, 'The fresh conversation stays in the same project');
+  assert.deepEqual(fresh.messages, []);
+  await aRow.and(page.locator('[aria-current="page"]')).waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => {
+    const input = document.querySelector('.composer > .composer-input');
+    return input && !input.disabled && input.value === '' && !document.querySelector('main .messages');
+  });
+  await assert.rejects(ipc('command', 'prompt', { message: '/clear' }, restartedId), /Session selection changed/);
+  assert.equal((await snapshot()).runtimeId, fresh.runtimeId, 'An inactive /clear must not retarget the selected conversation');
+  await aRow.click();
+  await aRow.and(page.locator('[aria-current="page"]')).waitFor();
+  const restoredAfterClear = await wait(async () => {
+    const data = await snapshot();
+    return data.runtimeId === restartedId && data.state?.sessionId === a.sessionId && data;
+  }, 'the original A session remains reopenable');
+  assert.match(JSON.stringify(restoredAfterClear.messages), new RegExp(a.seed));
+  assert.ok(restoredAfterClear.messages.some(message => text(message.content) === acceptedRetry.prompt));
+  await proveMembers(originalB);
+  assert.equal(surviving.closed, undefined, '/clear disconnected B');
+  await page.evaluate(() => { window.residentFixtureEvents.length = 0; });
+  await event(streamDelta, 'new B delta after /clear');
+  receipt.clear = { sessionId: fresh.state.sessionId, busyRejected: true, staleRejected: true, originalReopened: true };
 
   await assert.rejects(readFile(extensionMarker), { code: 'ENOENT' });
   const { runtimeId: fallbackId } = await navigate(fallbackLane);

@@ -22,6 +22,12 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   An open that cannot prove release does not fall back. Configurations that
   change after preflight may require restarting that session; an unsafe reload
   does not replace the current MCP process.
+- The legacy BVR Follow DFSC opt-in is profile-wide and pairs by dedicated CLI
+  PID. While that opt-in is active, new executions use the dedicated CLI;
+  independent BVR does not require this additional fallback. The shared host's
+  PID is not exposed as a session PID. Changing BVR's mode does not restart
+  existing sessions. A resident session must restart to adopt Follow DFSC,
+  and hot reload leaves its current BVR connection untouched.
 - Plugin Center is still the guarded Desktop write path. Resident `/plugin`
   supports inspection but refers mutations to Plugin Center. The fallback and
   regular CLI retain their existing commands. No new plugin API is opened.

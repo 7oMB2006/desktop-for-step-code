@@ -179,8 +179,18 @@ if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplat
   { role: 'windowMenu' },
 ]));
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
-const runtimeManifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
-const residentPreview = runtimeManifest.patches?.includes('desktop-resident-executor-v1') === true;
+const packagedResidentPreview = app.isPackaged
+  && JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).dfscResidentPreview === true;
+const runtimeSetup = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)
+      || manifest.patches !== undefined && !Array.isArray(manifest.patches)) throw new Error('Invalid Step Code runtime manifest');
+    return { manifest };
+  } catch (error) { return { error }; }
+})();
+const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+const residentPreview = packagedResidentPreview || residentPatch;
 const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
 const isolatedPreview = residentPreview || residentRequested;
 const refuseResidentPreview = (message: string): never => {
@@ -199,6 +209,11 @@ const testUserData = (() => {
 if (testUserData) app.setPath('userData', testUserData);
 const backgroundAcceptance = process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA);
 const crashLog = installCrashLog();
+if (!runtimeSetup.manifest || packagedResidentPreview && !residentPatch) {
+  crashLog.setPhase('reading runtime manifest');
+  throw runtimeSetup.error ?? new Error('The resident preview is missing its staged Step Code overlay');
+}
+const runtimeManifest = runtimeSetup.manifest;
 const workflowBindings = new WorkflowBindings(join(app.getPath('userData'), 'workflow-bindings'));
 const cronHistory = new CronHistory(join(app.getPath('userData'), 'cron-history'));
 let cronHistoryFailed = false;
@@ -1267,7 +1282,7 @@ const pluginHosts = new PluginHostLauncher({ root: dataRoot, pool: runtimes, cap
     && capabilityService.available && capabilityService.runtimeAvailable
     && !settingsMutation && !providerSettingsPending && !providerApplyFailed && !quitting && !quitPending });
 const pluginReloads = new PluginReloadCoordinator({
-  pool: runtimes, gate: capabilityGate,
+  pool: runtimes, gate: capabilityGate, profileRoot: dataRoot,
   check: input => capabilityService.reloadTarget(input),
   assertAvailable: () => {
     if (settingsMutation || speechSaving || undoBusy || transition || updateInstalling || quitting || quitPending
@@ -2038,7 +2053,7 @@ async function prepareRemoteSession(sessionId: string | undefined, workspace: st
     const target = sessionId ? remoteSessions().find(session => session.sessionId === sessionId) : undefined;
     if (sessionId && !target) throw new Error('Session is unavailable');
     const pending = sessionId ? openingSessions.get(sessionId) : undefined;
-    if (pending?.kind === 'retiring') throw new Error('Reopen this session locally before connecting Remote');
+    if (sessionId && runtimes.hasSessionRetirement(sessionId)) throw new Error('Reopen this session locally before connecting Remote');
     if (target?.runtimeId) {
       const worker = runtimes.require(target.runtimeId);
       if (externalTasks.retains(worker)) throw new Error('This session belongs to an external task');
@@ -2057,6 +2072,7 @@ async function prepareRemoteSession(sessionId: string | undefined, workspace: st
     const canonical = await workspaceDirectory(cwd);
     if (pathKey(canonical) !== pathKey(cwd)) throw new Error('Open the canonical project locally before authorizing Remote');
     const sessionPath = saved?.path ? await managedSessionFile(join(dataRoot, 'sessions'), saved.path) : undefined;
+    if (runtimes.hasSessionRetirement(sessionId, sessionPath)) throw new Error('Reopen this session locally before connecting Remote');
     // Preparing never activates the worker or consumes the local composer draft.
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
@@ -2315,29 +2331,26 @@ async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file
     throw error;
   }
 }
-type SessionOpening = { kind: 'opening'; result: Promise<SessionRuntime> } | { kind: 'retiring'; result: Promise<void> };
-const openingSessions = new Map<string, SessionOpening>();
-function trackSessionOpening(id: string, pending: SessionOpening) {
+const openingSessions = new Map<string, Promise<SessionRuntime>>();
+function trackSessionOpening(id: string, pending: Promise<SessionRuntime>) {
   openingSessions.set(id, pending);
-  void pending.result.finally(() => { if (openingSessions.get(id) === pending) openingSessions.delete(id); }).catch(() => {});
+  void pending.finally(() => { if (openingSessions.get(id) === pending) openingSessions.delete(id); }).catch(() => {});
 }
 async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeof navigationSnapshot> {
   assertCronOwnerNotOpening(id);
-  const pending = openingSessions.get(id);
-  if (pending?.kind === 'opening') return navigationSnapshot(await pending.result);
-  if (pending?.kind === 'retiring') {
-    await pending.result;
+  const retiring = runtimes.finishSessionRetirement(id);
+  if (retiring) {
+    await retiring;
     signal.throwIfAborted();
     return prepareSession(id, signal);
   }
+  const pending = openingSessions.get(id);
+  if (pending) return navigationSnapshot(await pending);
   let worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id);
   if (worker?.status === 'disconnected') {
-    const disconnected = worker;
-    // remove() hides the old worker before its transport proves release.
-    trackSessionOpening(id, { kind: 'retiring', result: Promise.resolve().then(async () => {
-      if (runtimes.workers.get(disconnected.id) === disconnected && disconnected.status === 'disconnected')
-        await runtimes.remove(disconnected);
-    }) });
+    if (worker.mutating || worker.stopping) throw new Error('Session operation in progress');
+    await runtimes.remove(worker);
+    signal.throwIfAborted();
     return prepareSession(id, signal);
   }
   if (!worker) {
@@ -2352,9 +2365,13 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     if (!task) await capabilityService.recover();
     signal.throwIfAborted();
     assertCronOwnerNotOpening(id);
-    const pending = openingSessions.get(id);
-    if (pending?.kind === 'retiring') return prepareSession(id, signal);
-    let opening = pending?.result;
+    const retiring = runtimes.finishSessionRetirement(id, target.path);
+    if (retiring) {
+      await retiring;
+      signal.throwIfAborted();
+      return prepareSession(id, signal);
+    }
+    let opening = openingSessions.get(id);
     const resident = [...runtimes.workers.values()].find(item => item.state?.sessionId === id);
     if (!opening && resident?.status === 'disconnected') return prepareSession(id, signal);
     if (!opening && resident?.status === 'connected') {
@@ -2369,7 +2386,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
         });
-      trackSessionOpening(id, { kind: 'opening', result: opening });
+      trackSessionOpening(id, opening);
     }
     worker = await opening;
     if (worker.state?.sessionId !== id) {
@@ -2383,7 +2400,7 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
   transition = busy;
 }, {
   reuse: id => {
-    if (cronWakeLaunches.has(id)) return;
+    if (cronWakeLaunches.has(id) || runtimes.hasSessionRetirement(id)) return;
     const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id && worker.status === 'connected');
     return worker ? verifyTaskSession(id, worker.cwd, true).then(() => navigationSnapshot(worker)) : undefined;
   },
@@ -3801,6 +3818,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const id = text(args[0], 200);
       const name = text(args[1], 200).replace(/[\r\n]+/g, ' ').trim();
       if (!name || !id || isChildSession(id)) throw new Error('Invalid session name or identity');
+      runtimes.assertSessionReleased(id);
       const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id);
       if (worker) {
         if (worker.status !== 'connected' || worker.mutating || worker.stopping) throw new Error('Session operation in progress');
@@ -3815,6 +3833,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           if (!target?.path || [...runtimes.workers.values()].some(value => value.state?.sessionId === id))
             throw new Error('Conversation is unavailable or opening');
           const sessionPath = await managedSessionFile(join(dataRoot, 'sessions'), target.path);
+          runtimes.assertSessionReleased(id, sessionPath);
           const result = await admin.request('rename_session', { sessionPath, sessionId: id, name });
           if (result.name !== name) throw new Error('Could not verify the saved session name');
           sessionCatalog = sessionCatalog.map(session => session.id === id ? { ...session, name } : session);
@@ -3858,6 +3877,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const target = (await listSessions()).find(session => session.id === sessionId);
         if (!target?.path || !target.messageCount) throw new Error('Only saved, nonempty sessions can be branched');
         if (isTaskWorktreePath(target.cwd)) throw new Error('Create a new task from the project to get a separate worktree');
+        runtimes.assertSessionReleased(sessionId, target.path);
         source = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === sessionId);
         if (source && externallyOwned(source)) throw new Error('Stop the external task before copying its session');
         if (source) {
@@ -3873,6 +3893,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         let name = stem;
         for (let number = 2; names.has(name); number++) name = `${stem} ${number}`;
         const cwd = source?.cwd ?? await realpath(target.cwd);
+        runtimes.assertSessionReleased(sessionId, path);
         const copy = await admin.request('copy_session', { sessionPath: path, cwd });
         copyPath = await managedSessionFile(join(dataRoot, 'sessions'), copy.path);
         if (!copy.id || copy.id === target.id || source?.leafId && copy.sourceLeafId !== source.leafId) throw new Error('Session history changed; try again');
@@ -3890,7 +3911,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await savePreferences();
         return await snapshot(worker);
       } catch (error) {
-        if (copyPath && !copyOpened) await deleteManagedSessionFile(join(dataRoot, 'sessions'), copyPath);
+        if (copyPath && !copyOpened && !runtimes.hasSessionRetirement(undefined, copyPath))
+          await deleteManagedSessionFile(join(dataRoot, 'sessions'), copyPath);
         throw error;
       } finally { if (source && sourceLocked) source.mutating = false; transition = false; }
     }
@@ -3978,6 +4000,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const targets = archivedDeletionTargets(args[0], await listSessions(), preferences.archivedSessionIds ?? []);
         const assertTargetsIdle = () => {
           for (const target of targets) {
+            runtimes.assertSessionReleased(target.id, target.path);
             if (target.id === runtimes.active?.state?.sessionId || target.id === miniView.worker?.state?.sessionId)
               throw new Error(preferences.language === 'zh' ? '请先在主窗口和小窗切换到其他会话，再删除当前会话' : 'Open a different session in both windows before deleting this one');
             const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === target.id);
@@ -4005,6 +4028,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           for (const target of targets) {
             const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === target.id);
             if (worker) await runtimes.remove(worker);
+            runtimes.assertSessionReleased(target.id, target.path);
             await deleteManagedSessionFile(join(dataRoot, 'sessions'), target.path);
             browser?.discard(composerKey({ sessionId: target.id }));
             await conversationTiming.remove(target.id);
@@ -4034,6 +4058,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const target = (await listSessions()).find(s => s.id === text(args[0]));
       if (!target) throw new Error('Unknown session');
       assertCronOwnerNotOpening(target.id);
+      runtimes.assertSessionReleased(target.id, target.path);
       if (target.id === runtimes.active?.state?.sessionId || target.id === miniView.worker?.state?.sessionId)
         throw new Error(preferences.language === 'zh' ? '请先在主窗口和小窗切换到其他会话，再删除当前会话' : 'Open a different session in both windows before deleting this one');
       const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === target.id);
@@ -4043,6 +4068,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const response = await dialog.showMessageBox(window, { type: 'question', message: preferences.language === 'zh' ? '将此会话移到回收站？' : 'Move this session to the Recycle Bin?', buttons: ['Cancel', 'Move to Recycle Bin'], defaultId: 0, cancelId: 0 });
       if (response.response !== 1) return false;
       assertCronOwnerNotOpening(target.id);
+      runtimes.assertSessionReleased(target.id, target.path);
       if (transition || settingsMutation || deletingArchived || worker?.mutating || worker?.operations || worker?.stopping
         || [...runtimes.workers.values()].find(item => item.state?.sessionId === target.id) !== worker)
         throw new Error('Session operation in progress');
@@ -4056,6 +4082,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           await runtimes.assertIdle(worker, { stopHost: true, allowStoppingBackgroundCommands: true });
           await runtimes.remove(worker);
         }
+        runtimes.assertSessionReleased(target.id, target.path);
         if (target.path) await shell.trashItem(target.path);
         browser?.discard(composerKey({ sessionId: target.id }));
         await workflowBindings.remove(target.id);
@@ -4154,6 +4181,36 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             : 'Project trust saved. Restart the runtime to apply; existing sessions were not restarted.' });
         return result;
       }
+      const clearsResident = type === 'prompt' && worker.rpc.isResident && typeof data.message === 'string'
+        && data.message.trim() === '/clear'
+        && (data.files === undefined || Array.isArray(data.files) && !data.files.length)
+        && (data.images === undefined || Array.isArray(data.images) && !data.images.length);
+      if (type === 'new_session' || clearsResident) {
+        const openFresh = () => {
+          const project = workerProject(worker);
+          return connect(project ? primaryWorkspace(project) : worker.cwd, undefined, false, false, surface, undefined, project ?? null);
+        };
+        if (!clearsResident) return openFresh();
+        // A resident lane cannot replace its bound session. Only the local
+        // composer may turn this alias into navigation on its own surface.
+        const owner = readingOwner();
+        const sessionId = worker.state?.sessionId, rpc = worker.rpc;
+        const assertSelected = () => {
+          if (readingOwner() !== owner || readingSelections.has(owner) || selectedRuntime(surface) !== worker.id
+            || !sessionId || worker.state?.sessionId !== sessionId || worker.rpc !== rpc
+            || runtimes.require(worker.id) !== worker || !preparationCurrent())
+            throw new Error('Session selection changed');
+          if (transition || settingsMutation || undoBusy || deletingArchived || quitting || quitPending || updateInstalling)
+            throw new Error('Workspace operation in progress');
+        };
+        assertSelected();
+        worker.mutating = true;
+        try {
+          await runtimes.assertIdle(worker, { verifyState: true });
+          assertSelected();
+          return { freshSession: await openFresh() };
+        } finally { worker.mutating = false; }
+      }
       const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover'].includes(type);
       if (mutating) worker.mutating = true;
       let submitted = false;
@@ -4199,10 +4256,6 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           if (configured?.thinkingServiceDefault) return { levels: [] };
           if (worker.pendingModel) return { levels: modelThinkingLevels(worker.pendingModel.model) };
         }
-        if (type === 'new_session') {
-          const project = workerProject(worker);
-          return connect(project ? primaryWorkspace(project) : worker.cwd, undefined, false, false, surface, undefined, project ?? null);
-        }
         if (type === 'extension_ui_response') {
           const request = pendingUI.get(text(data.id));
           if (!request) throw new Error('This request has expired');
@@ -4220,7 +4273,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           externalTasks.event(worker, { type: 'desktop_ui_expired', runtimeId: worker.id });
           return null;
         }
-        const allowed = ['prompt', 'abort', 'clear_queue', 'new_session', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
+        const allowed = ['prompt', 'abort', 'clear_queue', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
         if (type === 'queue_recover') {
           if (worker.busy || worker.submissions || worker.stopping || worker.state?.isCompacting || worker.pendingUI.size)
             throw new Error('Wait for this session to stop');

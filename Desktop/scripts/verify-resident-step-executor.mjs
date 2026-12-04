@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, readOptional, seedFixtureSession, text, wait, within, writeJson } from './resident-executor-fixture.mjs';
+import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
 const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] = process.argv.slice(2);
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
@@ -18,7 +19,6 @@ const bundle = await realpath(bundleArg);
 const jobExecutable = await realpath(jobArg);
 const verifier = await realpath(verifierArg ?? fileURLToPath(new URL('../electron/windows-runtime-job.ps1', import.meta.url)));
 for (const file of [bundle, jobExecutable, verifier]) assert.ok((await stat(file)).isFile(), `Candidate file required: ${file}`);
-const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
 const evidence = resolve(evidenceArg);
 await mkdir(evidence);
 const profile = await realpath(await mkdtemp(join(evidence, 'disposable-')));
@@ -36,6 +36,7 @@ const checkJob = (...args) => command(powershell, [
 const jobName = /^Local\\DFSC-[a-f0-9-]{36}$/;
 const report = { windows: { platform: process.platform, arch: process.arch }, source: {
   bundleSha256: await sha256(bundle), nodeSha256: await sha256(process.execPath), node: process.version,
+  stepBundleTreeSha256: await sha256Tree(dirname(bundle)),
   residentJobSha256: await sha256(jobExecutable), verifierSha256: await sha256(verifier),
 }, scenarios: [] };
 

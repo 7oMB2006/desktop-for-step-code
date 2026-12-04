@@ -1559,18 +1559,30 @@ index d6f3b07c7368bbc464446bcbf4ab4506debe91cf..089917b569b71c6c27e71074c759dafa
  			name: "Step Plan",
  			isSubscription: true,
 diff --git a/packages/coding-agent/src/features/step-runtime-context.ts b/packages/coding-agent/src/features/step-runtime-context.ts
-index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..867a6acb3a4f2531ce0498480e394fb8342654f2 100644
+index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..33a1d1e411f70c0c2d4897f118cf0f7defaedd72 100644
 --- a/packages/coding-agent/src/features/step-runtime-context.ts
 +++ b/packages/coding-agent/src/features/step-runtime-context.ts
-@@ -21,6 +21,7 @@ import { execFile } from "node:child_process";
+@@ -21,6 +21,8 @@ import { execFile } from "node:child_process";
  import type { AgentMessage } from "@step-harness/agent-core";
  import type { ExtensionAPI, ExtensionFactory } from "../core/extensions/types.ts";
  import { encodeEnvironmentValue } from "../step/system-prompt.ts";
-+import { planOwnedSpawn } from "../utils/resident-processes.ts";
++import { getResidentProcessOwner, planOwnedSpawn } from "../utils/resident-processes.ts";
++import { createResidentGitBranchCache } from "./step-runtime-git-observation.ts";
  
  export const STEP_RUNTIME_CONTEXT_TYPE = "step-runtime-context";
  
-@@ -53,17 +54,18 @@ const GIT_TIMEOUT_MS = 1500;
+@@ -46,24 +48,26 @@ const GIT_TIMEOUT_MS = 1500;
+ 
+ /**
+  * One `git symbolic-ref` call distinguishes all three states: exit 0 prints the
+- * branch (also before the first commit), exit 1 means a detached HEAD, and exit
+- * 128 means no repository. Any other failure (no git binary, timeout) is
+- * undefined so the caller announces nothing rather than a wrong fact.
++ * branch (also before the first commit) and exit 1 means a detached HEAD. The
++ * legacy reader maps exit 128 to no repository; the resident cache requires
++ * independent evidence that there is no repository before reusing that result.
++ * Other failures are undefined so the caller announces nothing.
+  */
  export function readGitBranch(cwd: string): Promise<GitBranch | undefined> {
  	return new Promise((resolve) => {
  		try {
@@ -1600,6 +1612,399 @@ index 5d7b59cbd59f7e4560edf64491bc1e722183bc34..867a6acb3a4f2531ce0498480e394fb8
  		} catch {
  			resolve(undefined);
  		}
+@@ -111,8 +115,16 @@ function snapshotMessage(branch: GitBranch) {
+ }
+ 
+ export function createStepRuntimeContextExtension(options: StepRuntimeContextExtensionOptions = {}): ExtensionFactory {
+-	const readBranch = options.readBranch ?? readGitBranch;
+ 	return (pi: ExtensionAPI): void => {
++		const residentGit = createResidentGitBranchCache(readGitBranch);
++		const readBranch =
++			options.readBranch ??
++			((cwd: string) => {
++				const owner = getResidentProcessOwner();
++				if (owner) return residentGit.read(cwd, owner);
++				residentGit.clear();
++				return readGitBranch(cwd);
++			});
+ 		// The branch the model should currently see; undefined while there is nothing to state.
+ 		let current: GitBranch | undefined;
+ 		// The branch may have moved since the last read: a step ran tools (the agent
+@@ -122,6 +134,7 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
+ 		let readForPrompt = false;
+ 
+ 		pi.on("session_start", () => {
++			residentGit.clear();
+ 			current = undefined;
+ 			stale = false;
+ 			readForPrompt = false;
+diff --git a/packages/coding-agent/src/features/step-runtime-git-observation.ts b/packages/coding-agent/src/features/step-runtime-git-observation.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b483b40f7878db4ec821e1550a382eea2b33cac
+--- /dev/null
++++ b/packages/coding-agent/src/features/step-runtime-git-observation.ts
+@@ -0,0 +1,361 @@
++import { createHash } from "node:crypto";
++import type { BigIntStats } from "node:fs";
++import { lstat, open, realpath } from "node:fs/promises";
++import { win32 as path } from "node:path";
++import { findNativeWindowsExecutable } from "../utils/resident-processes.ts";
++import type { GitBranch } from "./step-runtime-context.ts";
++
++const MAX_ANCESTORS = 32;
++const MAX_CONFIG_BYTES = 64 * 1024;
++const MAX_LAYOUT_BYTES = 4 * 1024;
++const MAX_PACKED_REFS_BYTES = 256 * 1024;
++const MAX_REF_BYTES = 1024;
++const OID = /^[0-9a-f]{40}\r?\n?$/;
++const GIT_FOR_WINDOWS = /^(.+)\\(?:(cmd)|((?:mingw64|mingw32|clangarm64))\\bin)\\git\.exe$/i;
++const GIT_PREFIXES = ["mingw64", "mingw32", "clangarm64"];
++const UNSUPPORTED = new Error("Git observation requires an authoritative read");
++
++interface Observation {
++	expected: GitBranch;
++	fingerprint: string;
++}
++
++interface GitLayout {
++	headDir: string;
++	commonDir: string;
++}
++
++function isDrivePath(value: string): boolean {
++	return /^[a-z]:[\\/]/i.test(value);
++}
++
++function samePath(a: string, b: string): boolean {
++	return path.normalize(a).toUpperCase() === path.normalize(b).toUpperCase();
++}
++
++function stamp(stat: BigIntStats): string {
++	return `${identity(stat)}:${stat.size}:${stat.ctimeNs ?? stat.ctimeMs}:${stat.mtimeNs ?? stat.mtimeMs}`;
++}
++
++function identity(stat: BigIntStats): string {
++	return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.uid}:${stat.gid}`;
++}
++
++async function inspect(filePath: string): Promise<BigIntStats | undefined> {
++	try {
++		return await lstat(filePath, { bigint: true });
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
++		throw error;
++	}
++}
++
++async function readBounded(filePath: string, stat: BigIntStats, limit: number): Promise<Buffer> {
++	if (!stat.isFile() || stat.size > limit) throw UNSUPPORTED;
++	const file = await open(filePath, "r");
++	try {
++		if (stamp(await file.stat({ bigint: true })) !== stamp(stat)) throw UNSUPPORTED;
++		const bytes = Buffer.alloc(Number(stat.size) + 1);
++		const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
++		if (bytesRead !== bytes.length - 1) throw UNSUPPORTED;
++		return bytes.subarray(0, bytesRead);
++	} finally {
++		await file.close();
++	}
++}
++
++async function observeLayout(
++	marker: string,
++	stat: BigIntStats,
++	hash: ReturnType<typeof createHash>,
++): Promise<GitLayout> {
++	if (stat.isSymbolicLink() || !samePath(marker, await realpath(marker))) throw UNSUPPORTED;
++	if (stat.isDirectory()) {
++		hash.update(JSON.stringify([marker, identity(stat)]));
++		return { headDir: marker, commonDir: marker };
++	}
++
++	const readLine = async (file: string, stat: BigIntStats | undefined) => {
++		if (!stat || stat.isSymbolicLink()) throw UNSUPPORTED;
++		const bytes = await readBounded(file, stat, MAX_LAYOUT_BYTES);
++		const match = /^([^\r\n\0\ufffd]+)\r?\n?$/.exec(bytes.toString("utf8"))?.[1];
++		if (!match) throw UNSUPPORTED;
++		// Accessing a worktree can touch this metadata without changing its meaning.
++		hash.update(JSON.stringify([file, identity(stat), match]));
++		return match;
++	};
++	const localPath = (value: string) => {
++		const normalized = value.replaceAll("/", "\\");
++		if (!isDrivePath(normalized) || normalized !== path.normalize(normalized)) throw UNSUPPORTED;
++		return normalized;
++	};
++	const pointer = await readLine(marker, stat);
++	if (!pointer.startsWith("gitdir: ")) throw UNSUPPORTED;
++	const headDir = localPath(pointer.slice("gitdir: ".length));
++	const worktreesDir = path.dirname(headDir);
++	const commonDir = path.dirname(worktreesDir);
++	if (
++		!/^[a-z0-9][a-z0-9._-]{0,119}$/i.test(path.basename(headDir)) ||
++		path.basename(worktreesDir).toLowerCase() !== "worktrees" ||
++		path.basename(commonDir).toLowerCase() !== ".git" ||
++		!samePath(headDir, await realpath(headDir))
++	) {
++		throw UNSUPPORTED;
++	}
++	for (const dir of [commonDir, worktreesDir, headDir]) {
++		const directory = await inspect(dir);
++		if (!directory?.isDirectory() || directory.isSymbolicLink()) throw UNSUPPORTED;
++		hash.update(JSON.stringify([dir, identity(directory)]));
++	}
++	const commondir = path.join(headDir, "commondir");
++	const backlink = path.join(headDir, "gitdir");
++	if (
++		(await readLine(commondir, await inspect(commondir))).replaceAll("\\", "/") !== "../.." ||
++		!samePath(localPath(await readLine(backlink, await inspect(backlink))), marker)
++	) {
++		throw UNSUPPORTED;
++	}
++	return { headDir, commonDir };
++}
++
++function gitEnvironment(env: NodeJS.ProcessEnv): Map<string, string> {
++	const normalized = new Map<string, string>();
++	for (const [key, value] of Object.entries(env)) {
++		if (value === undefined) continue;
++		const name = key.toUpperCase();
++		if (normalized.has(name) && normalized.get(name) !== value) throw UNSUPPORTED;
++		normalized.set(name, value);
++	}
++
++	// Discovery overrides, arbitrary command-line config, tracing, and alternate
++	// Git installs stay on the authoritative path. Normal credential/HTTP config
++	// cannot change local symbolic-ref and is common in managed environments.
++	const countText = normalized.get("GIT_CONFIG_COUNT") ?? "0";
++	if (!/^(0|[1-9]\d?)$/.test(countText)) throw UNSUPPORTED;
++	const count = Number(countText);
++	const noSystemConfig = normalized.get("GIT_CONFIG_NOSYSTEM");
++	if (noSystemConfig !== undefined && noSystemConfig !== "0" && noSystemConfig !== "1") throw UNSUPPORTED;
++	const allowed = new Set(["GIT_CONFIG_COUNT", "GIT_CONFIG_NOSYSTEM", "GIT_PAGER"]);
++	for (let n = 0; n < count; n++) {
++		const key = `GIT_CONFIG_KEY_${n}`;
++		const value = `GIT_CONFIG_VALUE_${n}`;
++		const name = normalized.get(key);
++		if (!name || !/^(credential|http)\.(?:[^\r\n\0]+\.)?[a-z][a-z0-9-]*$/i.test(name) || !normalized.has(value)) {
++			throw UNSUPPORTED;
++		}
++		allowed.add(key).add(value);
++	}
++	for (const key of normalized.keys()) {
++		if (key.startsWith("GIT_") && !allowed.has(key)) throw UNSUPPORTED;
++	}
++	return normalized;
++}
++
++async function observeRepository(
++	cwd: string,
++	{ headDir, commonDir }: GitLayout,
++	executable: string,
++	env: Map<string, string>,
++	hash: ReturnType<typeof createHash>,
++): Promise<GitBranch> {
++	const inspectCache = new Map<string, Promise<BigIntStats | undefined>>();
++	const entry = (file: string) => {
++		let stat = inspectCache.get(file);
++		if (!stat) {
++			stat = inspect(file);
++			inspectCache.set(file, stat);
++		}
++		return stat;
++	};
++
++	const probe = async (root: string, relative: string): Promise<BigIntStats | undefined> => {
++		const parts = relative.split("/");
++		let file = root;
++		for (const [index, part] of parts.entries()) {
++			file = path.join(file, part);
++			const stat = await entry(file);
++			if (!stat) return undefined;
++			if (stat.isSymbolicLink() || (index < parts.length - 1 && !stat.isDirectory())) throw UNSUPPORTED;
++		}
++		return entry(file);
++	};
++
++	const requireAbsent = async (root: string, ...names: string[]) => {
++		for (const stat of await Promise.all(names.map((name) => probe(root, name)))) {
++			if (stat) throw UNSUPPORTED;
++		}
++	};
++	const observeFile = async (file: string, stat: BigIntStats | undefined, limit: number) => {
++		if (!stat) {
++			hash.update(JSON.stringify([file, null]));
++			return undefined;
++		}
++		const bytes = await readBounded(file, stat, limit);
++		hash.update(JSON.stringify([file, stamp(stat), createHash("sha256").update(bytes).digest("hex")]));
++		return bytes.toString("utf8");
++	};
++
++	const [objects, refs, head] = await Promise.all([
++		probe(commonDir, "objects"),
++		probe(commonDir, "refs"),
++		probe(headDir, "HEAD"),
++	]);
++	if (!objects?.isDirectory() || !refs?.isDirectory() || !head?.isFile()) throw UNSUPPORTED;
++	await requireAbsent(commonDir, "commondir", "config.worktree", "reftable");
++	if (headDir !== commonDir) await requireAbsent(headDir, "config", "config.worktree", "reftable");
++
++	// Git for Windows' standard wrapper and native installation also read
++	// protected config. Includes and alternate ref/worktree layouts are not tracked.
++	const install = GIT_FOR_WINDOWS.exec(executable);
++	if (!install) throw UNSUPPORTED;
++	const gitRoot = install[1]!;
++	const wrapper = install[2];
++	let prefix = install[3];
++	if (wrapper) {
++		const nativeBins = GIT_PREFIXES.map((prefix) => path.join(gitRoot, prefix, "bin", "git.exe"));
++		const bins = await Promise.all(nativeBins.map(entry));
++		const found = bins.flatMap((stat, index) => (stat ? [{ index, stat }] : []));
++		const [native] = found;
++		if (!native || found.length !== 1) throw UNSUPPORTED;
++		const { index, stat } = native;
++		const executable = nativeBins[index]!;
++		if (!stat.isFile() || !samePath(executable, await realpath(executable))) {
++			throw UNSUPPORTED;
++		}
++		prefix = GIT_PREFIXES[index]!;
++		hash.update(stamp(stat));
++	}
++	const home = env.get("HOME");
++	if (home === "") throw UNSUPPORTED;
++	const homeDrive = env.get("HOMEDRIVE");
++	const homePath = env.get("HOMEPATH");
++	const homeCandidates = home
++		? [home]
++		: [homeDrive && homePath ? homeDrive + homePath : undefined, env.get("USERPROFILE")];
++	const homes = [...new Set(homeCandidates.filter((home): home is string => Boolean(home)).map(path.normalize))];
++	if (homes.length === 0 || homes.some((home) => !isDrivePath(home))) throw UNSUPPORTED;
++	const xdg = env.get("XDG_CONFIG_HOME");
++	const programData = env.get("PROGRAMDATA");
++	if ((xdg && !isDrivePath(xdg)) || (programData && !isDrivePath(programData))) throw UNSUPPORTED;
++	const systemConfigs =
++		env.get("GIT_CONFIG_NOSYSTEM") === "1"
++			? []
++			: [
++					path.join(gitRoot, "etc", "gitconfig"),
++					...(prefix ? [path.join(gitRoot, prefix, "etc", "gitconfig")] : []),
++					...(programData ? [path.join(programData, "Git", "config")] : []),
++				];
++	const configFiles = [
++		...systemConfigs,
++		...homes.map((home) => path.join(home, ".gitconfig")),
++		...(xdg ? [path.join(xdg, "git", "config")] : homes.map((home) => path.join(home, ".config", "git", "config"))),
++		path.join(commonDir, "config"),
++	];
++	for (const file of configFiles) {
++		const stat = await entry(file);
++		if (stat && (!stat.isFile() || !samePath(file, await realpath(file)))) throw UNSUPPORTED;
++		const config = await observeFile(file, stat, MAX_CONFIG_BYTES);
++		if (config && /\[\s*(?:include(?:if)?|extensions)[.\s\]"]|^\s*worktree\s*=/im.test(config)) throw UNSUPPORTED;
++	}
++	hash.update(JSON.stringify([cwd, headDir, commonDir, stamp(objects), stamp(refs)]));
++
++	const headText = await observeFile(path.join(headDir, "HEAD"), head, MAX_REF_BYTES);
++	if (headText && OID.test(headText)) return "HEAD";
++	const branch = /^ref: refs\/heads\/([a-z0-9][a-z0-9._/-]{0,159})\r?\n?$/i.exec(headText ?? "")?.[1];
++	if (
++		!branch ||
++		branch.toUpperCase() === "HEAD" ||
++		/^(?:refs|main-worktree|worktrees)(?:\/|$)/i.test(branch) ||
++		branch.includes("..") ||
++		branch
++			.split("/")
++			.some(
++				(part) =>
++					!part ||
++					part.startsWith(".") ||
++					part.endsWith(".") ||
++					part.toLowerCase().endsWith(".lock") ||
++					/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(part),
++			)
++	) {
++		throw UNSUPPORTED;
++	}
++
++	// Do not implement Git's ref recursion or name disambiguation. Track the
++	// ordinary leaf and packed-refs; competing loose names go back to Git.
++	await requireAbsent(commonDir, branch, `refs/${branch}`, `refs/tags/${branch}`, `refs/remotes/${branch}`);
++	if (headDir !== commonDir) await requireAbsent(headDir, branch, `refs/${branch}`);
++	const leafName = `refs/heads/${branch}`;
++	const leaf = await observeFile(path.join(commonDir, leafName), await probe(commonDir, leafName), MAX_REF_BYTES);
++	if (leaf !== undefined && !OID.test(leaf)) throw UNSUPPORTED;
++	await observeFile(path.join(commonDir, "packed-refs"), await probe(commonDir, "packed-refs"), MAX_PACKED_REFS_BYTES);
++	return branch;
++}
++
++async function observe(cwd: string, env: NodeJS.ProcessEnv): Promise<Observation | undefined> {
++	if (process.platform !== "win32" || !isDrivePath(cwd)) return undefined;
++	try {
++		const normalizedEnv = gitEnvironment(env);
++		const canonical = await realpath(cwd);
++		if (!samePath(canonical, cwd)) return undefined;
++		const executable = findNativeWindowsExecutable("git", canonical, env);
++		if (!executable || !GIT_FOR_WINDOWS.test(executable)) return undefined;
++		const exeStat = await inspect(executable);
++		if (!exeStat?.isFile()) return undefined;
++		const hash = createHash("sha256").update(JSON.stringify([cwd, executable, stamp(exeStat)]));
++		let device: bigint | undefined;
++		for (let depth = 0, dir = canonical; depth < MAX_ANCESTORS; depth++, dir = path.dirname(dir)) {
++			const directory = await inspect(dir);
++			if (!directory?.isDirectory() || (device !== undefined && device !== directory.dev)) return undefined;
++			device = directory.dev;
++			hash.update(JSON.stringify([dir, identity(directory)]));
++			const marker = path.join(dir, ".git");
++			const git = await inspect(marker);
++			if (git) {
++				const layout = await observeLayout(marker, git, hash);
++				const expected = await observeRepository(cwd, layout, executable, normalizedEnv, hash);
++				return { expected, fingerprint: hash.digest("hex") };
++			}
++			// A potentially bare repository takes precedence over more distant ancestors.
++			if (await inspect(path.join(dir, "HEAD"))) return undefined;
++			if (path.dirname(dir) === dir) return { expected: null, fingerprint: hash.digest("hex") };
++		}
++	} catch {
++		// Inaccessible/changing/unsupported metadata must not yield a cached claim.
++	}
++	return undefined;
++}
++
++export function createResidentGitBranchCache(readBranch: (cwd: string) => Promise<GitBranch | undefined>) {
++	let cache: { owner: object; cwd: string; observation: Observation } | undefined;
++	let latest = 0;
++	return {
++		clear() {
++			latest++;
++			cache = undefined;
++		},
++		async read(cwd: string, owner: object, env = process.env): Promise<GitBranch | undefined> {
++			const revision = ++latest;
++			if (cache && (cache.owner !== owner || cache.cwd !== cwd)) cache = undefined;
++			const before = await observe(cwd, env);
++			if (
++				revision === latest &&
++				before &&
++				cache?.owner === owner &&
++				cache.cwd === cwd &&
++				cache.observation.fingerprint === before.fingerprint
++			) {
++				return cache.observation.expected;
++			}
++			if (revision === latest) cache = undefined;
++			const branch = await readBranch(cwd);
++			if (before && branch === before.expected) {
++				const after = await observe(cwd, env);
++				if (revision === latest && after?.fingerprint === before.fingerprint && after.expected === branch) {
++					cache = { owner, cwd, observation: after };
++				}
++			}
++			return branch;
++		},
++	};
++}
 diff --git a/packages/coding-agent/src/features/step-schedule.ts b/packages/coding-agent/src/features/step-schedule.ts
 index b6d72ab6db4149579201ce027e4433b37fbdc81c..a87dd28c905c67ec97f358344152fae85141d0b9 100644
 --- a/packages/coding-agent/src/features/step-schedule.ts
@@ -6460,6 +6865,326 @@ index 7aec3a6fd003eca6bf59b668af6522139f793b3d..5f4a7ef4478ecce449d90d6173304d5f
  	it.each([
  		"https://api.stepfun.com/step_plan",
  		"https://api.stepfun.com",
+diff --git a/packages/coding-agent/test/step-runtime-git-observation.test.ts b/packages/coding-agent/test/step-runtime-git-observation.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2beb7249af0b58ae8d398311417a3cc1fe681f9c
+--- /dev/null
++++ b/packages/coding-agent/test/step-runtime-git-observation.test.ts
+@@ -0,0 +1,314 @@
++import { spawnSync } from "node:child_process";
++import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import path from "node:path";
++import { describe, expect, it } from "vitest";
++import { DETACHED_HEAD, type GitBranch } from "../src/features/step-runtime-context.ts";
++import { createResidentGitBranchCache } from "../src/features/step-runtime-git-observation.ts";
++import { findNativeWindowsExecutable } from "../src/utils/resident-processes.ts";
++
++const installedGit = process.platform === "win32" ? findNativeWindowsExecutable("git", tmpdir()) : undefined;
++const standardGit = installedGit && /\\(?:cmd|(?:mingw64|mingw32|clangarm64)\\bin)\\git\.exe$/i.test(installedGit);
++
++async function withFixture(run: (fixture: Awaited<ReturnType<typeof createFixture>>) => Promise<void>) {
++	const temp = await realpath(tmpdir());
++	const created = await mkdtemp(path.join(temp, "step-git-observation-"));
++	const root = await realpath(created);
++	expect(path.relative(temp, root)).toBe(path.basename(created));
++	try {
++		await run(await createFixture(root));
++	} finally {
++		expect(await realpath(created)).toBe(root);
++		await rm(root, { recursive: true, force: true });
++	}
++}
++
++async function createFixture(root: string) {
++	const home = path.join(root, "home");
++	const cwd = path.join(root, "project");
++	await Promise.all([mkdir(home), mkdir(cwd)]);
++	const env: NodeJS.ProcessEnv = {
++		...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_"))),
++		HOME: home,
++		XDG_CONFIG_HOME: path.join(home, ".config"),
++		GIT_CONFIG_NOSYSTEM: "1",
++		GIT_CONFIG_COUNT: "2",
++		GIT_CONFIG_KEY_0: "credential.https://example.invalid.helper",
++		GIT_CONFIG_VALUE_0: "",
++		GIT_CONFIG_KEY_1: "http.https://example.invalid.followredirects",
++		GIT_CONFIG_VALUE_1: "false",
++	};
++	const owner = {};
++	let reads = 0;
++	const readBranch = (cwd: string): GitBranch | undefined => {
++		reads++;
++		const result = spawnSync(installedGit!, ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"], {
++			cwd,
++			env,
++			encoding: "utf8",
++		});
++		if (result.status === 0) return result.stdout.trim() || undefined;
++		if (result.status === 1) return DETACHED_HEAD;
++		if (result.status === 128) return null;
++		return undefined;
++	};
++	const cache = createResidentGitBranchCache(async (dir) => readBranch(dir));
++	const git = (...args: string[]) => {
++		const result = spawnSync(installedGit!, args, { cwd, env, encoding: "utf8" });
++		expect(result.status, result.stderr).toBe(0);
++	};
++	return {
++		root,
++		home,
++		cwd,
++		env,
++		owner,
++		cache,
++		git,
++		readBranch,
++		read: () => cache.read(cwd, owner, env),
++		reads: () => reads,
++		commit: () =>
++			git(
++				"-c",
++				"user.email=t@example.invalid",
++				"-c",
++				"user.name=t",
++				"commit",
++				"-q",
++				"--allow-empty",
++				"-m",
++				"initial",
++			),
++	};
++}
++
++describe.skipIf(!standardGit)("resident Windows Git branch observation", () => {
++	it("rechecks Git-free ancestor discovery, init, checkout, detach, and repository removal", async () => {
++		await withFixture(async (f) => {
++			const subdir = path.join(f.cwd, "nested");
++			await mkdir(subdir);
++			const read = () => f.cache.read(subdir, f.owner, f.env);
++			expect(await read()).toBeNull();
++			expect(await read()).toBeNull();
++			expect(f.reads()).toBe(1);
++
++			f.git("init", "-q", "-b", "initial");
++			expect(await read()).toBe("initial");
++			expect(await read()).toBe("initial");
++			expect(f.reads()).toBe(2);
++
++			f.commit();
++			f.git("checkout", "-q", "-b", "feature/nested");
++			expect(await read()).toBe("feature/nested");
++			expect(await read()).toBe("feature/nested");
++			expect(f.reads()).toBe(3);
++
++			f.git("checkout", "-q", "--detach");
++			expect(await read()).toBe(DETACHED_HEAD);
++			expect(await read()).toBe(DETACHED_HEAD);
++			expect(f.reads()).toBe(4);
++
++			await rename(path.join(f.cwd, ".git"), path.join(f.cwd, "inactive-git"));
++			expect(await read()).toBeNull();
++			expect(await read()).toBeNull();
++			expect(f.reads()).toBe(5);
++
++			f.git("init", "-q", "--bare", "-b", "bare", subdir);
++			expect(await read()).toBe("bare");
++			expect(await read()).toBe("bare");
++			expect(f.reads()).toBe(7);
++		});
++	}, 10_000);
++
++	it("keeps a single observation per cache, owner, and working directory", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			const child = path.join(f.cwd, "nested");
++			const other = path.join(f.root, "other");
++			await Promise.all([mkdir(child), mkdir(other)]);
++			f.git("init", "-q", "-b", "other", other);
++			const otherOwner = {};
++			expect(await f.read()).toBe("initial");
++			expect(await f.read()).toBe("initial");
++			expect(f.reads()).toBe(1);
++			expect(await f.cache.read(f.cwd, otherOwner, f.env)).toBe("initial");
++			expect(await f.cache.read(f.cwd, otherOwner, f.env)).toBe("initial");
++			expect(f.reads()).toBe(2);
++			expect(await f.cache.read(child, otherOwner, f.env)).toBe("initial");
++			expect(await f.cache.read(other, otherOwner, f.env)).toBe("other");
++			expect(await f.cache.read(other, otherOwner, f.env)).toBe("other");
++			expect(f.reads()).toBe(4);
++
++			f.cache.clear();
++			expect(await f.cache.read(other, otherOwner, f.env)).toBe("other");
++			const second = createResidentGitBranchCache(async (dir) => f.readBranch(dir));
++			expect(await second.read(other, otherOwner, f.env)).toBe("other");
++			expect(f.reads()).toBe(6);
++		});
++	}, 10_000);
++
++	it("uses Git for loose and packed ambiguity even when HEAD has not changed", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "topic");
++			f.commit();
++			expect(await f.read()).toBe("topic");
++			expect(await f.read()).toBe("topic");
++			expect(f.reads()).toBe(1);
++
++			f.git("tag", "topic");
++			expect(await f.read()).toBe("heads/topic");
++			expect(await f.read()).toBe("heads/topic");
++			expect(f.reads()).toBe(3);
++			f.git("pack-refs", "--all");
++			expect(await f.read()).toBe("heads/topic");
++			expect(await f.read()).toBe("heads/topic");
++			expect(f.reads()).toBe(5);
++
++			f.git("tag", "-d", "topic");
++			expect(await f.read()).toBe("topic");
++			expect(await f.read()).toBe("topic");
++			expect(f.reads()).toBe(6);
++		});
++	}, 10_000);
++
++	it("observes linked worktree HEADs separately with shared refs and config", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			f.commit();
++			const a = path.join(f.root, "linked-one");
++			const b = path.join(f.root, "linked-two");
++			f.git("worktree", "add", "--quiet", "-b", "task-one", a);
++			f.git("worktree", "add", "--quiet", "-b", "task-two", b);
++			const peerCache = createResidentGitBranchCache(async (dir) => f.readBranch(dir));
++			const peer = {};
++			const readA = () => f.cache.read(a, f.owner, f.env);
++			const readB = () => peerCache.read(b, peer, f.env);
++			expect(await readA()).toBe("task-one");
++			expect(await readB()).toBe("task-two");
++			expect(await readA()).toBe("task-one");
++			expect(await readB()).toBe("task-two");
++			expect(f.reads()).toBe(2);
++
++			f.git("tag", "task-one");
++			expect(await readA()).toBe("heads/task-one");
++			expect(await readA()).toBe("heads/task-one");
++			expect(await readB()).toBe("task-two");
++			expect(f.reads()).toBe(4);
++			f.git("pack-refs", "--all");
++			expect(await readA()).toBe("heads/task-one");
++			f.git("tag", "-d", "task-one");
++			expect(await readA()).toBe("task-one");
++			expect(await readA()).toBe("task-one");
++			expect(f.reads()).toBe(6);
++
++			f.git("-C", a, "checkout", "--quiet", "--detach");
++			expect(await readA()).toBe(DETACHED_HEAD);
++			expect(await readB()).toBe("task-two");
++			const verified = f.reads();
++			expect(await readA()).toBe(DETACHED_HEAD);
++			expect(await readB()).toBe("task-two");
++			expect(f.reads()).toBe(verified);
++		});
++	}, 10_000);
++
++	it("requires live reciprocal metadata for fast linked observations", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			f.commit();
++			const linked = path.join(f.root, "linked");
++			f.git("worktree", "add", "--quiet", "-b", "task", linked);
++			const registration = path.join("project", ".git", "worktrees", "linked");
++			const headDir = await realpath(path.join(f.root, registration));
++			expect(path.relative(f.root, headDir)).toBe(registration);
++			const backlink = path.join(headDir, "gitdir");
++			const read = () => f.cache.read(linked, f.owner, f.env);
++			expect(await read()).toBe("task");
++			expect(await read()).toBe("task");
++			expect(f.reads()).toBe(1);
++
++			const correct = await readFile(backlink, "utf8");
++			await writeFile(backlink, `${path.join(f.root, "foreign", ".git")}\n`);
++			expect(await read()).toBe(await read());
++			expect(f.reads()).toBe(3);
++			await writeFile(backlink, correct);
++			expect(await read()).toBe("task");
++			expect(await read()).toBe("task");
++			expect(f.reads()).toBe(4);
++
++			const localConfig = path.join(headDir, "config.worktree");
++			await writeFile(localConfig, "[core]\n\twarnAmbiguousRefs = false\n");
++			expect(await read()).toBe("task");
++			expect(await read()).toBe("task");
++			expect(f.reads()).toBe(6);
++			await rm(localConfig);
++
++			const moved = path.join(f.root, "moved-registration");
++			await rename(headDir, moved);
++			await symlink(moved, headDir, "junction");
++			expect(await read()).toBe(await read());
++			expect(f.reads()).toBe(8);
++		});
++	}, 10_000);
++
++	it("falls back for config includes, explicit discovery, and junctions", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			f.commit();
++			expect(await f.read()).toBe("initial");
++			expect(await f.read()).toBe("initial");
++			expect(f.reads()).toBe(1);
++
++			await writeFile(path.join(f.home, "included"), "[core]\n\twarnAmbiguousRefs = false\n");
++			await writeFile(path.join(f.home, ".gitconfig"), "[include]\n\tpath = included\n");
++			expect(await f.read()).toBe("initial");
++			expect(await f.read()).toBe("initial");
++			expect(f.reads()).toBe(3);
++			await rm(path.join(f.home, ".gitconfig"));
++
++			const overrideDir = path.join(f.root, "alternate.git");
++			f.git("init", "-q", "--bare", "-b", "override", overrideDir);
++			f.env.GIT_DIR = overrideDir;
++			expect(await f.read()).toBe("override");
++			expect(await f.read()).toBe("override");
++			expect(f.reads()).toBe(5);
++			delete f.env.GIT_DIR;
++
++			const junction = path.join(f.root, "junction");
++			await mkdir(junction);
++			await symlink(path.join(f.cwd, ".git"), path.join(junction, ".git"), "junction");
++			expect(await f.cache.read(junction, f.owner, f.env)).toBe("initial");
++			expect(await f.cache.read(junction, f.owner, f.env)).toBe("initial");
++			expect(f.reads()).toBe(7);
++		});
++	}, 10_000);
++
++	it("does not cache undefined, fatal results for candidates, or a read that raced a checkout", async () => {
++		await withFixture(async (f) => {
++			f.git("init", "-q", "-b", "initial");
++			let outcome: GitBranch | undefined;
++			let calls = 0;
++			const cache = createResidentGitBranchCache(async () => {
++				calls++;
++				return outcome;
++			});
++			const read = () => cache.read(f.cwd, f.owner, f.env);
++			expect(await read()).toBeUndefined();
++			expect(await read()).toBeUndefined();
++			outcome = null;
++			expect(await read()).toBeNull();
++			expect(await read()).toBeNull();
++			expect(calls).toBe(4);
++
++			const racing = createResidentGitBranchCache(async (dir) => {
++				const result = f.readBranch(dir);
++				if (f.reads() === 1) f.git("symbolic-ref", "HEAD", "refs/heads/raced");
++				return result;
++			});
++			expect(await racing.read(f.cwd, f.owner, f.env)).toBe("initial");
++			expect(await racing.read(f.cwd, f.owner, f.env)).toBe("raced");
++			expect(await racing.read(f.cwd, f.owner, f.env)).toBe("raced");
++			expect(f.reads()).toBe(2);
++		});
++	}, 10_000);
++});
 diff --git a/packages/coding-agent/test/step-session-wrapper.test.ts b/packages/coding-agent/test/step-session-wrapper.test.ts
 index d553cff452e6a3bd5af306c332e80408e9a19db6..d02f780ce5561ec18c1cb323d763a00472620e11 100644
 --- a/packages/coding-agent/test/step-session-wrapper.test.ts

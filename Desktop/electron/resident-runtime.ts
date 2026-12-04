@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { bvrFollowsSessionAccount } from './bvr-settings';
 import { JsonLines, RpcCommandError, RpcProcess } from './runtime';
 import type { BoundRuntimeStart, WorkerTransport } from './session-runtimes';
 import type { RuntimeEvent } from '../src/contracts';
@@ -123,7 +124,7 @@ class ResidentLane {
   constructor(private host: ResidentEngine, readonly key: string, readonly generation: number,
     private emit: (event: RuntimeEvent) => void, private helper: string, private previewVerifier: string) {}
 
-  get pid() { return this.opened && this.host.live && !this.released && !this.unavailable ? this.host.child.pid : undefined; }
+  private get live() { return this.opened && this.host.live && !this.closing && !this.released && !this.unavailable; }
   private get addressing() { return { key: this.key, generation: this.generation }; }
 
   async open(input: BoundRuntimeStart) {
@@ -275,22 +276,22 @@ class ResidentLane {
 
   async hasNoJobPayload() {
     const job = this.job;
-    if (!this.pid || this.closing) return false;
+    if (!this.live) return false;
     try {
       await execute(this.helper, ['verify-empty', job], { windowsHide: true, timeout: 5000 });
-      return Boolean(this.pid && !this.closing);
+      return this.live;
     } catch { return false; }
   }
 
   async ownsPreviewListener(port: number, startedAt: number, signal?: AbortSignal) {
     const job = this.job;
-    if (!this.pid || this.closing || signal?.aborted || !Number.isInteger(port) || port < 1 || port > 65535
+    if (!this.live || signal?.aborted || !Number.isInteger(port) || port < 1 || port > 65535
       || !Number.isSafeInteger(startedAt) || startedAt <= 0) return false;
     try {
       await execute(powershell(), ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
         '-File', this.previewVerifier, '-PreviewJob', job, '-PreviewPort', String(port), '-PreviewStartedAt', String(startedAt)],
       { windowsHide: true, timeout: 4500, maxBuffer: 256 * 1024, signal });
-      return Boolean(this.pid && !this.closing && !signal?.aborted);
+      return this.live && !signal?.aborted;
     } catch { return false; }
   }
 }
@@ -305,7 +306,7 @@ export class ResidentRuntime {
     let lane: ResidentLane | undefined;
     let stopped = false;
     return {
-      get pid() { return lane?.pid ?? legacy.pid; },
+      get pid() { return lane ? undefined : legacy.pid; },
       get isResident() { return Boolean(lane); },
       get residentRetired() { return lane?.retired; },
       start: (...args) => { if (stopped || lane) throw offline(); legacy.start(...args); },
@@ -313,6 +314,10 @@ export class ResidentRuntime {
         if (stopped || lane) throw offline();
         if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET
           || input.env.DESKTOP_CRON_SCOPE_DIR || !input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN) return false;
+        // Legacy BVR Follow DFSC identifies the session by its dedicated CLI's PID.
+        const dedicated = await bvrFollowsSessionAccount(this.profileRoot);
+        if (stopped || lane) throw offline();
+        if (dedicated) return false;
         const env = Object.fromEntries(Object.entries(input.env).filter(([key, value]) =>
           value !== undefined && !generationEnv.has(key),
         ));

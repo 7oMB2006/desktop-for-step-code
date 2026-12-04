@@ -2117,13 +2117,33 @@ function App() {
         if (attempt) cancelFirstSend();
         readingRestore.current = undefined;
         attachmentsRef.current = []; scrollIntent.current = undefined; follow.current = true; setAwayFromBottom(false);
-        submittedReceipt = Boolean(receipt);
-        const submission = bridge!.command('prompt', { message: prompt, composerReceipt: receipt?.token, preparedStartupEpoch,
-          images: attached.filter(item => item.kind === 'image').map(item => item.content), files: attached.filter(item => item.kind === 'file').map(item => item.id) }, id);
-        if (composerBusy) queueSend.current = submission;
+        const clears = !attached.length && !sentQuotes.length && prompt.trim() === '/clear';
+        if (clears) {
+          if (switching.current || navigationPending.current || id !== viewId.current)
+            throw new Error(t('会话状态已变化，请重试', 'Conversation state changed; try again'));
+          switching.current = true;
+          setLoading(true);
+        }
         try {
-          await submission;
-        } finally { if (queueSend.current === submission) queueSend.current = null; }
+          submittedReceipt = Boolean(receipt);
+          const submission = bridge!.command('prompt', { message: prompt, composerReceipt: receipt?.token, preparedStartupEpoch,
+            images: attached.filter(item => item.kind === 'image').map(item => item.content), files: attached.filter(item => item.kind === 'file').map(item => item.id) }, id);
+          if (composerBusy) queueSend.current = submission;
+          try {
+            const result = await submission;
+            const freshSession: Snapshot | undefined = clears ? result?.freshSession : undefined;
+            if (freshSession && id === viewId.current && !installSnapshot(freshSession)) {
+              const current = await bridge!.snapshot();
+              if (id === viewId.current && current.runtimeId === freshSession.runtimeId) installSnapshot(current);
+            }
+          } finally { if (queueSend.current === submission) queueSend.current = null; }
+        } finally {
+          if (clears) {
+            switching.current = false;
+            setLoading(false);
+            void refresh().catch(() => {});
+          }
+        }
       } catch (e) {
         const showError = !attempt || inputTaken || pendingFirstSend.current === attempt;
         if (await restoreInput(e) && showError) throw e;

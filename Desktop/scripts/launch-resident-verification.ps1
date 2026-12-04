@@ -1,4 +1,4 @@
-param([switch]$Legacy)
+param([switch]$Legacy, [switch]$NoFocus, [switch]$PassThru)
 
 $ErrorActionPreference = 'Stop'
 $package = Join-Path $PSScriptRoot 'package\win-unpacked'
@@ -24,7 +24,12 @@ $start.WorkingDirectory = $package
 $start.UseShellExecute = $false
 $start.EnvironmentVariables['DESKTOP_TEST_USER_DATA'] = $profileItem.FullName
 $start.EnvironmentVariables['DFSC_RESIDENT_EXECUTOR'] = $(if ($Legacy) { '0' } else { '1' })
-$start.EnvironmentVariables.Remove('DESKTOP_TEST_NO_FOCUS')
+if ($NoFocus) {
+    $start.EnvironmentVariables['DESKTOP_TEST_NO_FOCUS'] = '1'
+} else {
+    $start.EnvironmentVariables.Remove('DESKTOP_TEST_NO_FOCUS')
+}
 $start.EnvironmentVariables.Remove('DESKTOP_STEPPAGE_BUNDLE')
 $start.EnvironmentVariables.Remove('ELECTRON_RUN_AS_NODE')
-[Diagnostics.Process]::Start($start) | Out-Null
+$process = [Diagnostics.Process]::Start($start)
+if ($PassThru) { $process }

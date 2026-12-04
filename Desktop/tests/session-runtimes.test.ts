@@ -55,6 +55,7 @@ function hookFinish(transport: Transport) {
 }
 
 test('a failed unbound start keeps blocking writes until its resident generation is proven retired', async () => {
+  const sessionFile = resolve('resident-recovery.jsonl');
   let retired!: () => void;
   const residentRetired = new Promise<void>(resolve => { retired = resolve; });
   let sequence = 0;
@@ -69,17 +70,47 @@ test('a failed unbound start keeps blocking writes until its resident generation
     return transport;
   });
   try {
-    await assert.rejects(pool.open('node', 'step', 'unbound', {}), /Release unconfirmed/);
+    await assert.rejects(pool.prepare('node', 'step', 'unbound', {}, sessionFile), /Release unconfirmed/);
     assert.equal(pool.hasUnreleasedTransports, true);
+    assert.equal(pool.hasSessionRetirement(undefined, sessionFile), true, 'Keep the file reserved before session identity is read');
     assert.equal(pool.workers.size, 1);
+    await assert.rejects(pool.prepare('node', 'step', 'dedicated', { STEP_PERMISSION_PRESET: 'ask' }, sessionFile),
+      /capability:runtime-cleanup-unconfirmed/);
+    assert.equal(sequence, 1, 'An unknown opening result must not permit a second writer');
     const peer = await pool.open('node', 'step', 'other', {});
     assert.equal(pool.hasUnreleasedTransports, true);
     retired();
     await residentRetired;
     assert.equal(pool.hasUnreleasedTransports, false);
+    assert.equal(pool.hasSessionRetirement(undefined, sessionFile), false);
     assert.deepEqual([...pool.workers.values()], [peer]);
     assert.equal(pool.active, peer);
   } finally { await pool.stopAll(); }
+});
+
+test('release of an idle session excludes every same-history launch but does not delay an unrelated session', async () => {
+  const { pool, transports } = fixture({ idleLimit: () => 0 });
+  const worker = await pool.prepare('node', 'step', 'project', {});
+  const { sessionId, sessionFile } = worker.state!;
+  worker.messages = [{ role: 'user', content: 'saved' }];
+  let release!: () => void;
+  const receipt = new Promise<void>(resolve => { release = resolve; });
+  transports[0].stop = () => receipt;
+  const recycling = pool.recycle();
+  try {
+    assert.equal(pool.workers.has(worker.id), false);
+    assert.equal(pool.hasSessionRetirement(sessionId), true);
+    assert.equal(pool.hasSessionRetirement(undefined, resolve(sessionFile!)), true);
+    for (const env of [{}, { STEP_PERMISSION_PRESET: 'ask' }, { DESKTOP_CRON_RECOVERY: '1' }])
+      await assert.rejects(pool.prepare('node', 'step', 'destination', env, sessionFile), /capability:runtime-cleanup-unconfirmed/);
+    assert.equal(transports.length, 1);
+    const peer = await pool.prepare('node', 'step', 'other', {}, 'other.jsonl');
+    assert.equal(peer.status, 'connected');
+    release();
+    await recycling;
+    assert.equal(pool.hasSessionRetirement(sessionId, sessionFile), false);
+    assert.equal((await pool.prepare('node', 'step', 'destination', {}, sessionFile)).status, 'connected');
+  } finally { release(); await recycling; await pool.stopAll(); }
 });
 
 test('Hooks correlate accepted local input and sanitize tool phases while backgrounded', async () => {

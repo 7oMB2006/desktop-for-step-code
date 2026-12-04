@@ -80,7 +80,8 @@ export async function fixtureModel(root) {
       }
       const { messages, model, tools } = JSON.parse(raw);
       assert.equal(model, 'fixture');
-      const user = messages.findLastIndex(entry => entry.role === 'user');
+      // Hidden runtime context also reaches this provider as user-role content.
+      const user = messages.findLastIndex(entry => entry.role === 'user' && requests.has(text(entry.content).trim()));
       const plan = requests.get(text(messages[user]?.content).trim());
       assert.ok(plan, 'Unexpected non-fixture turn');
       const history = messages.slice(0, user).filter(entry => entry.role === 'user').map(entry => text(entry.content));
@@ -89,6 +90,13 @@ export async function fixtureModel(root) {
       const results = messages.slice(user + 1).filter(entry => entry.role === 'tool');
       assert.equal(++plan.requests, results.length + 1, 'Unexpected model retry or repeated tool call');
       assert.ok(plan.requests <= (plan.tool ? 2 : 1));
+      plan.firstRequestAt ??= performance.timeOrigin + performance.now();
+      if (plan.gitBranch) {
+        const latest = messages.map(message => text(message.content))
+          .findLast(content => content.includes('Current runtime context. This snapshot supersedes'));
+        assert.ok(latest?.split(/\r?\n/).includes(`Git branch: ${plan.gitBranch}`),
+          'Model did not get the current Git branch');
+      }
       if (results.length) assert.equal(results[0].tool_call_id, plan.id);
       const stream = sse(response, plan.id);
       if (plan.tool && !results.length) {

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { _electron as electron } from 'playwright';
 import {
   closeDesktopFixtureAndWait, fixtureBrowserPort, releaseExitedFixtureInspector, releaseExitedFixturePipes,
@@ -14,14 +17,18 @@ import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
 const requested = process.env.DESKTOP_VERIFY_EXE;
 const verifyRestart = process.argv.slice(2).includes('--restart');
+const verifyResident = process.argv.slice(2).includes('--resident');
+const verifyLegacy = process.argv.slice(2).includes('--legacy');
+assert.ok(!verifyResident || !verifyLegacy, 'Choose only one expected execution route');
 assert.ok(requested ? isAbsolute(requested) && /\.exe$/i.test(requested) : verifyRestart,
   'Set DESKTOP_VERIFY_EXE to an unpacked Windows candidate, or opt into the source restart check with --restart');
 assert.equal(process.platform, 'win32', 'This acceptance requires real Windows');
 const desktop = await realpath(resolve('.'));
-const executablePath = await realpath(requested ?? join(desktop, 'node_modules', 'electron', 'dist', 'electron.exe'));
+const executablePath = await realpath(requested ?? fileURLToPath(new URL('../node_modules/electron/dist/electron.exe', import.meta.url)));
 const resources = requested ? join(dirname(executablePath), 'resources') : desktop;
 const appPath = requested ? join(resources, 'app.asar') : desktop;
-const node = join(resources, 'runtime', 'node', 'node.exe');
+const node = await realpath(join(resources, 'runtime', 'node', 'node.exe'));
+const residentHelper = verifyResident ? await realpath(join(resources, 'runtime', 'windows-resident-job.exe')) : undefined;
 for (const file of [executablePath, requested ? appPath : join(desktop, 'dist', 'main.cjs'), node]) {
   assert.ok((await stat(file)).isFile(), `Candidate file required: ${file}`);
 }
@@ -148,6 +155,11 @@ Object.assign(env, {
   HOME: home, APPDATA: appData, LOCALAPPDATA: localAppData,
   TEMP: temporary, TMP: temporary, TMPDIR: temporary,
 });
+if (verifyResident) {
+  env.DFSC_RESIDENT_EXECUTOR = '1';
+  // Use the real Windows protected path for the preview profile boundary test.
+  delete env.APPDATA;
+}
 
 const pidValid = pid => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid;
 const alive = pid => {
@@ -192,6 +204,69 @@ const assertDead = async tree => {
   await waitFor(`${tree.id} processes (${tree.pids.join(', ')}) to exit`, () => tree.pids.every(pid => !alive(pid)));
   assert.ok(Date.now() < tree.expiresAt, `${tree.id} must be stopped before any fixture can self-expire`);
 };
+
+async function assertExecutionRoutes(ownerPid) {
+  const execute = promisify(execFile);
+  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const options = { windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024 };
+  const roots = trees.map(tree => tree.pids[1]);
+  assert.ok(roots.every(pidValid) && pidValid(ownerPid));
+  const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', [
+    `$roots = @(${roots.join(',')}); $owner = ${ownerPid}`,
+    '$parents = @{}; $selected = @{}',
+    'Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | ForEach-Object {',
+    '  $parents[[int]$_.ProcessId] = [int]$_.ParentProcessId',
+    '}',
+    'foreach ($root in $roots) {',
+    '  $id = $root',
+    '  for ($i = 0; $i -lt 16 -and $parents.ContainsKey($id) -and $id -ne $owner; $i++) {',
+    '    $selected[$id] = $true; $id = $parents[$id]',
+    '  }',
+    '  if ($id -ne $owner) { throw "Fixture tree did not reach its Electron owner" }',
+    '}',
+    // The owner's presence was verified in the chain; do not collect its or unrelated command lines.
+    '$filter = ($selected.Keys | ForEach-Object { "ProcessId = $_" }) -join " OR "',
+    '$rows = @(Get-CimInstance Win32_Process -Filter $filter -Property ProcessId,ParentProcessId,ExecutablePath,CommandLine)',
+    "if ($parents.ContainsKey($owner)) { $rows += [pscustomobject]@{ ProcessId = $owner } }",
+    '@($rows | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine) | ConvertTo-Json -Compress',
+  ].join('\n')], options);
+  const processes = new Map([JSON.parse(stdout)].flat().map(row => [row.ProcessId, row]));
+  const ancestors = pid => {
+    const results = [];
+    while (processes.has(pid) && !results.some(row => row.ProcessId === pid)) {
+      const row = processes.get(pid);
+      results.push(row);
+      if (pid === ownerPid) break;
+      pid = row.ParentProcessId;
+    }
+    assert.equal(results.at(-1)?.ProcessId, ownerPid, 'Process must descend from this Electron instance');
+    return results;
+  };
+  const routes = await Promise.all(trees.map(async tree => {
+    const lineage = ancestors(tree.pids[1]);
+    // The legacy native launcher quotes each command argument independently.
+    const runtime = lineage.find(row => /(?:^|\s)(?:"?--desktop-resident-stdio"?|"?--mode"?\s+"?rpc"?)(?=\s|$)/.test(row.CommandLine ?? '')
+      && row.ExecutablePath?.toLowerCase().endsWith('\\node.exe'));
+    assert.ok(runtime, 'Missing Step Code execution process');
+    assert.equal(relative(node, await realpath(runtime.ExecutablePath)), '');
+    const resident = runtime.CommandLine.includes('--desktop-resident-stdio');
+    assert.equal(resident, verifyResident, 'Unexpected execution route');
+    if (!resident) return { pid: runtime.ProcessId };
+    const launcher = lineage.find(row => row.ExecutablePath?.toLowerCase().endsWith('\\windows-resident-job.exe'));
+    assert.ok(launcher, 'Missing native Job launcher for run_command');
+    assert.equal(relative(residentHelper, await realpath(launcher.ExecutablePath)), '');
+    const job = launcher.CommandLine?.match(/(?:^|\s)"?launch"?\s+"?(Local\\DFSC-[a-f0-9-]{36})(?="|\s)/)?.[1];
+    assert.ok(job, 'Missing native Job for run_command');
+    assert.equal(launcher.ParentProcessId, runtime.ProcessId);
+    await execute(residentHelper, ['members', job, ...tree.pids.slice(1).map(String)], options);
+    return { pid: runtime.ProcessId, job };
+  }));
+  if (verifyResident) {
+    assert.equal(routes[0].pid, routes[1].pid, 'Both commands must execute through one resident host');
+    assert.notEqual(routes[0].job, routes[1].job, 'The native command trees must be separately owned');
+  } else assert.notEqual(routes[0].pid, routes[1].pid, 'Default Desktop must keep separate execution workers');
+  console.log(`[v018-process] verified ${verifyResident ? 'resident' : 'default legacy'} execution routes: ${JSON.stringify(routes)}`);
+}
 
 let app;
 let verifiedProfile = false;
@@ -268,11 +343,13 @@ try {
     assert.equal(selected.runtimes.find(runtime => runtime.runtimeId === selected.runtimeId)?.cwd, workspace);
     return selected.runtimeId;
   };
-  const start = async (tree, runtimeId) => {
+  const start = async (tree, runtimeId, otherRuntimeId) => {
     progress(`starting nested background command in ${tree.id}`);
     const ready = await waitForSessionFixtureTools(page, runtimeId);
     assert.ok(ready.state.desktopStartup?.tools.every(tool => tool.status === 'disabled') ?? true,
       'No optional MCP tools should start');
+    if (verifyResident || verifyLegacy) await page.evaluate(id =>
+      window.desktop.command('set_permission_preset', { preset: 'ask' }, id), runtimeId);
     await page.evaluate(({ prompt, runtimeId }) => window.desktop.command('prompt', { message: prompt }, runtimeId),
       { prompt: tree.prompt, runtimeId });
     const seen = new Set();
@@ -285,6 +362,13 @@ try {
         assert.equal(request.method, 'confirm');
         assert.match(request.title ?? '', /^Approve run_command\b/i);
         assert.ok(request.message?.includes(tree.token), 'Do not approve any command other than this fixture');
+        if (otherRuntimeId && (verifyResident || verifyLegacy)) {
+          await assert.rejects(page.evaluate(({ id, runtimeId }) =>
+            window.desktop.command('extension_ui_response', { id, confirmed: true }, runtimeId),
+          { id: request.id, runtimeId: otherRuntimeId }), /request has expired|runtime.*changed|different session/i);
+          assert.ok((await page.evaluate(() => window.desktop.snapshot())).requests.some(item => item.id === request.id),
+            'A response routed to the peer affected the current approval');
+        }
         await page.evaluate(({ id, runtimeId }) =>
           window.desktop.command('extension_ui_response', { id, confirmed: true }, runtimeId),
         { id: request.id, runtimeId });
@@ -293,6 +377,7 @@ try {
       return !state.state?.isStreaming && state.messages.some(message =>
         message.role === 'assistant' && text(message.content) === tree.done);
     }, `${tree.id} tool result and settled turn`, 45000);
+    if (verifyResident || verifyLegacy) assert.ok(seen.size > 0, 'The explicit ask preset must require the native approval');
     const result = final.messages.find(message => message.role === 'toolResult' && message.toolCallId === tree.callId);
     assert.ok(result && result.toolName === 'run_command' && result.isError === false,
       `Expected a successful background tool result for ${tree.id}: ${text(result?.content)}`);
@@ -324,8 +409,9 @@ try {
   const runtimeB = await select(b);
   assert.notEqual(runtimeA, runtimeB, 'The same workspace must not share the two workers');
   await assertAlive(a);
-  await start(b, runtimeB);
+  await start(b, runtimeB, runtimeA);
   assert.equal(new Set([...a.pids, ...b.pids]).size, 6);
+  if (verifyResident || verifyLegacy) await assertExecutionRoutes(identity.pid);
   for (const [tree, runtimeId] of [[a, runtimeA], [b, runtimeB]]) {
     progress(`switching back to ${tree.id}; both original trees must still run`);
     assert.equal(await select(tree), runtimeId);

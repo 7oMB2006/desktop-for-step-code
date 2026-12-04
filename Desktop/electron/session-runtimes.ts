@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { RpcProcess } from './runtime';
+import { RpcCommandError, RpcProcess } from './runtime';
 import { permissionFromStatus } from './permission-status';
 import { projectLaunch, ultracodeNotification } from './launch-state';
 import { emptyLaunch, type LaunchState } from '../src/launch-state';
@@ -30,10 +30,25 @@ import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runt
 import type { HookOrigin } from '../src/hook-runtime-contract';
 import type { TaskWorkspace } from './task-workspaces';
 
+export interface BoundRuntimeStart {
+  node: string;
+  entry: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  runtimeId: string;
+  sessionFile?: string;
+  sessionId?: string;
+  systemPolicy: string;
+  remote: boolean;
+}
+
 export interface WorkerTransport {
   readonly pid?: number;
+  readonly isResident?: boolean;
+  readonly residentRetired?: Promise<void>;
   ownsPreviewListener?(port: number, startedAt: number, signal?: AbortSignal, darwinHelper?: string): Promise<boolean>;
   start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args?: string[]): void;
+  openBound?(input: BoundRuntimeStart): Promise<boolean>;
   request(type: string, args?: Record<string, unknown>, timeout?: number): Promise<any>;
   respond(value: Record<string, unknown>): void;
   hookDecision?(id: string, decision: object): void;
@@ -270,7 +285,8 @@ export class SessionRuntimes {
       desktopHookLocalGoalApproval?: (worker: SessionRuntime, rpc: WorkerTransport) => string | undefined;
       idleLimit?: () => number; backgroundAvailable?: () => boolean; backgroundCommandsAvailable?: () => boolean;
       retain?: (worker: SessionRuntime) => boolean;
-      beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void> } = {},
+      beforePrompt?: (worker: SessionRuntime, message: string) => Promise<void>;
+      stopResident?: () => Promise<void> } = {},
   ) {}
   get active() { return this.activeId ? this.workers.get(this.activeId) : undefined; }
   get hasUnreleasedTransports() { return this.drainingTransports.size > 0; }
@@ -930,17 +946,25 @@ export class SessionRuntimes {
         return result;
       };
       this.assertStartupOwner(worker, transport);
-      worker.rpc.start(node, entry, cwd, { ...env, ...launch?.env, DESKTOP_CRON_SCOPE_DIR: worker.cronScopeDirectory,
+      const startupEnv = { ...env, ...launch?.env, DESKTOP_CRON_SCOPE_DIR: worker.cronScopeDirectory,
         DFSC_RUNTIME_ID: worker.id, DFSC_CONFIGURATION_REVISION: worker.startupConfigurationRevision,
         STEPCODE_DESKTOP_BRANCH_SOURCE: branch && branch.kind !== 'open-copy' && sessionPath ? resolve(sessionPath) : undefined,
-      }, ['--include-live-events', '--append-system-prompt', desktopSystemPolicy(cwd),
+      };
+      const systemPolicy = desktopSystemPolicy(cwd);
+      const bound = !branch && transport.openBound && await transport.openBound({
+        node, entry, cwd, env: startupEnv, runtimeId: worker.id, sessionFile: sessionPath,
+        sessionId: existing?.state?.sessionId, systemPolicy,
+        remote: launch?.args.some(value => /[\\/]desktop-remote\.mjs$/.test(value)) ?? false,
+      });
+      this.assertStartupOwner(worker, transport);
+      if (!bound) worker.rpc.start(node, entry, cwd, startupEnv, ['--include-live-events', '--append-system-prompt', systemPolicy,
         ...(existing && !sessionPath && worker.state?.sessionId ? ['--session-id', worker.state.sessionId] : []), ...(launch?.args ?? [])]);
       progress('process');
       const core = await request('get_state', {}, 60000);
       const asynchronous = runtimeStartup(core.desktopStartup, worker.id);
       const processReadyAt = performance.now();
       progress('session');
-      const result = existing && !sessionPath ? { cancelled: false }
+      const result = bound || existing && !sessionPath ? { cancelled: false }
         : await request(sessionPath ? 'switch_session' : 'new_session', sessionPath ? { sessionPath, cwdOverride: cwd } : {}, 60000);
       if (result.cancelled) throw new Error('Session operation cancelled');
       if (branch) {
@@ -1050,7 +1074,19 @@ export class SessionRuntimes {
         for (const id of worker.pendingUI.keys()) this.clearRequest(worker, id);
       }
       try { await this.stopTracked(transport); }
-      catch (stopError) { this.retainFailedStop(worker, transport); throw stopError; }
+      catch (stopError) {
+        this.retainFailedStop(worker, transport);
+        // An unbound failed start has no session row to retry. Keep the drain
+        // until its exact generation retires without creating an update lease.
+        if (!worker.state?.sessionId) void transport.residentRetired?.then(() => {
+          if (!this.drainingTransports.get(transport)) this.drainingTransports.delete(transport);
+          if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.state?.sessionId) return;
+          this.workers.delete(worker.id);
+          if (this.activeId === worker.id) this.activeId = undefined;
+          this.publish();
+        });
+        throw stopError;
+      }
       if (this.workers.get(worker.id) === worker && worker.rpc === transport) this.workers.delete(worker.id);
       throw error;
     }
@@ -1346,11 +1382,12 @@ export class SessionRuntimes {
     if (!latest?.entryId || latest.entryId !== entryId) throw new Error('Only the most recent saved message can be edited');
     const images = typeof latest.content === 'string' ? [] : latest.content.filter(block => block.type === 'image');
     if (!message.trim() && !images.length) throw new Error('Message is empty');
-    const { commands } = await worker.rpc.request('get_commands');
+    const rpc = worker.rpc;
+    const { commands } = await rpc.request('get_commands');
     if (!commands?.some((command: { name: string; source: string }) => command.name === '_desktop_retry' && command.source === 'extension')) {
       throw new Error('This runtime does not support editing messages');
     }
-    const history = await worker.rpc.request('get_entries');
+    const history = await rpc.request('get_entries');
     if (history.leafId !== worker.leafId) throw new Error('Session history changed; try again');
     const selected = activeHistory(history.entries, history.leafId).find(item => item.id === entryId);
     if (!selected || selected.type !== 'message' || selected.message?.role !== 'user') throw new Error('Invalid edit point');
@@ -1358,7 +1395,7 @@ export class SessionRuntimes {
     const sessionFile = worker.state?.sessionFile;
     const permissionPreset = worker.permissionPreset;
     this.feedbackHistories.delete(worker);
-    await worker.rpc.request('prompt', { message: `/_desktop_retry ${entryId}` }, 60000);
+    await rpc.request('prompt', { message: `/_desktop_retry ${entryId}` }, 60000);
     await this.read(worker);
     if (worker.state?.sessionId !== sessionId || (worker.leafId ?? null) !== selected.parentId) {
       throw new Error('Runtime did not restore the edit point');
@@ -1366,26 +1403,36 @@ export class SessionRuntimes {
     this.emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
     worker.submissions++;
     this.publish();
+    let dispatched = false;
     try {
       await this.preparePrompt(worker, message);
       await this.submitPrompt(worker, { message: await projectInstructionsMessage(worker.cwd, message, images.length),
-        ...(images.length ? { images } : {}) }, true);
+        ...(images.length ? { images } : {}) }, true, undefined, undefined, () => { dispatched = true; });
     } catch (error) {
-      const current = await worker.rpc.request('get_entries');
+      // A missing reply cannot prove the edited prompt never ran.
+      if (rpc.isResident && dispatched && !(error instanceof RpcCommandError)) throw error;
+      if (worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw error;
+      const current = await rpc.request('get_entries');
       // A rejected submission may not append anything. Restore the saved leaf
       // so the original question remains editable instead of stranding its draft.
       if ((current.leafId ?? null) === selected.parentId && sessionFile) {
-        this.hooks.pluginsReset?.(worker);
         this.feedbackHistories.delete(worker);
-        const restored = await worker.rpc.request('switch_session', { sessionPath: sessionFile, cwdOverride: worker.cwd }, 60000);
-        if (restored.cancelled) throw new Error('Submission failed and history restoration was cancelled');
-        if (permissionPreset && permissionPreset !== 'full-access') await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
-        if (worker.startup) await this.bindStartup(worker);
+        if (rpc.isResident) {
+          await rpc.request('desktop_restore_retry', { sessionId, expectedLeaf: selected.parentId, leafId: history.leafId });
+        } else {
+          this.hooks.pluginsReset?.(worker);
+          const restored = await rpc.request('switch_session', { sessionPath: sessionFile, cwdOverride: worker.cwd }, 60000);
+          if (restored.cancelled) throw new Error('Submission failed and history restoration was cancelled');
+          if (permissionPreset && permissionPreset !== 'full-access') await rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
+          if (worker.startup) await this.bindStartup(worker);
+        }
         await this.read(worker);
         if (worker.state?.sessionId !== sessionId || worker.leafId !== history.leafId) throw new Error('Submission failed and history could not be restored');
-        await this.modelReady(worker);
-        if (worker.startup) void this.hooks.pluginsReady?.(worker).catch(() => {});
-        else await this.hooks.pluginsReady?.(worker);
+        if (!rpc.isResident) {
+          await this.modelReady(worker);
+          if (worker.startup) void this.hooks.pluginsReady?.(worker).catch(() => {});
+          else await this.hooks.pluginsReady?.(worker);
+        }
         this.emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
       }
       throw error;
@@ -1740,5 +1787,6 @@ export class SessionRuntimes {
     });
     const failed = stopped.find(result => result.status === 'rejected');
     if (failed?.status === 'rejected') throw failed.reason;
+    await this.hooks.stopResident?.();
   }
 }

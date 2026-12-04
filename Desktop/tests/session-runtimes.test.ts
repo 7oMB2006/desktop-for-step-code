@@ -12,6 +12,7 @@ import { applyToolResult } from '../src/message-events';
 import { quitReasons } from '../electron/quit-review';
 import type { RuntimeStartup } from '../src/runtime-startup';
 import { restoreSelectedModel } from '../electron/model-preference';
+import { RpcCommandError } from '../electron/runtime';
 
 class Transport implements WorkerTransport {
   stopped = false;
@@ -52,6 +53,34 @@ function hookFinish(transport: Transport) {
   transport.receive({ type: 'agent_end' });
   transport.receive({ type: 'agent_settled' });
 }
+
+test('a failed unbound start keeps blocking writes until its resident generation is proven retired', async () => {
+  let retired!: () => void;
+  const residentRetired = new Promise<void>(resolve => { retired = resolve; });
+  let sequence = 0;
+  const pool = new SessionRuntimes(() => {}, receive => {
+    const index = ++sequence;
+    const transport = new Transport(receive, `session-${index}`);
+    if (index === 1) return Object.assign(transport, {
+      isResident: true, residentRetired,
+      openBound: async () => { throw new Error('Open reply lost'); },
+      stop: async () => { throw new Error('Release unconfirmed'); },
+    });
+    return transport;
+  });
+  try {
+    await assert.rejects(pool.open('node', 'step', 'unbound', {}), /Release unconfirmed/);
+    assert.equal(pool.hasUnreleasedTransports, true);
+    assert.equal(pool.workers.size, 1);
+    const peer = await pool.open('node', 'step', 'other', {});
+    assert.equal(pool.hasUnreleasedTransports, true);
+    retired();
+    await residentRetired;
+    assert.equal(pool.hasUnreleasedTransports, false);
+    assert.deepEqual([...pool.workers.values()], [peer]);
+    assert.equal(pool.active, peer);
+  } finally { await pool.stopAll(); }
+});
 
 test('Hooks correlate accepted local input and sanitize tool phases while backgrounded', async () => {
   const signals: DesktopHookRuntimeEvent[] = [];
@@ -2237,8 +2266,8 @@ function branchFixture(outcome: 'success' | 'cancelled' | 'changed' = 'success')
   return { pool, transports, events };
 }
 
-function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'rejected' = 'success', withImages = true,
-  hooks: ConstructorParameters<typeof SessionRuntimes>[2] = {}) {
+function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'rejected' | 'uncertain' = 'success', withImages = true,
+  hooks: ConstructorParameters<typeof SessionRuntimes>[2] = {}, resident = false) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const image = { type: 'image', mimeType: 'image/png', data: 'fixture' };
@@ -2252,18 +2281,26 @@ function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'reject
   const submitted: Record<string, unknown>[] = [];
   const pool = new SessionRuntimes(event => events.push(event), receive => {
     const transport = new Transport(receive, 'source');
+    Object.defineProperty(transport, 'isResident', { value: resident });
     transport.request = async (type, args) => {
+      transport.calls.push(type);
       if (type === 'get_state') return { sessionId: 'source', sessionFile: 'source.jsonl', isStreaming: false };
       if (type === 'get_entries') return { entries, leafId };
       if (type === 'get_available_models') return { models: [] };
       if (type === 'get_commands') return { commands: outcome === 'unsupported' ? [] : [{ name: '_desktop_retry', source: 'extension' }] };
       if (type === 'switch_session') { leafId = 'a2'; return {}; }
+      if (type === 'desktop_restore_retry') {
+        assert.deepEqual(args, { sessionId: 'source', expectedLeaf: 'a1', leafId: 'a2' });
+        leafId = 'a2';
+        return {};
+      }
       if (type === 'prompt') {
         if (args?.message === '/_desktop_retry u2') {
           if (outcome !== 'cancelled') leafId = 'a1';
         } else if (args?.message !== '/permissions approve-for-me') {
           submitted.push(args!);
-          if (outcome === 'rejected') throw new Error('Submission rejected');
+          if (outcome === 'rejected') throw new RpcCommandError('Submission rejected');
+          if (outcome === 'uncertain') throw new Error('Runtime timed out');
           assert.equal(events.some(event => event.type === 'desktop_history'), true);
         }
       }
@@ -2332,6 +2369,24 @@ test('rejected submission without a persisted user turn restores history and per
   assert.equal(worker.messages.length, 4);
   assert.equal(events.filter(event => event.type === 'desktop_history').length, 2);
   assert.equal(worker.submissions, 0);
+});
+test('resident retry restores the same generation only after a confirmed rejection', async () => {
+  for (const outcome of ['rejected', 'uncertain'] as const) {
+    const { pool, events, transports, submitted } = retryFixture(outcome, false, {
+      pluginsReset: () => assert.fail('Resident history restore must not reset plugin leases'),
+    }, true);
+    const worker = await pool.open('node', 'step', 'cwd', {});
+    worker.permissionPreset = 'approve-for-me';
+    const calls = transports[0].calls;
+    const previousSwitches = calls.filter(type => type === 'switch_session').length;
+    await assert.rejects(pool.retryLatest(worker, 'u2', 'edited'), /Submission rejected|Runtime timed out/);
+    assert.equal(worker.leafId, outcome === 'rejected' ? 'a2' : 'a1');
+    assert.equal(calls.includes('desktop_restore_retry'), outcome === 'rejected');
+    assert.equal(calls.filter(type => type === 'switch_session').length, previousSwitches);
+    assert.equal(events.filter(event => event.type === 'desktop_history').length, outcome === 'rejected' ? 2 : 1);
+    assert.deepEqual(submitted, [{ message: 'edited' }]);
+    assert.equal(worker.submissions, 0);
+  }
 });
 test('rejected retry resets hosted leases and rebinds the restored startup epoch before model and host readiness', { timeout: 10000 }, async t => {
   const steps: string[] = [];

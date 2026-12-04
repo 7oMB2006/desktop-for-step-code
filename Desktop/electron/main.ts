@@ -12,6 +12,8 @@ import { mkdir, readFile, writeFile, rename, realpath, stat } from 'node:fs/prom
 import { freemem, homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
+import { residentPreviewProfile } from './resident-preview-profile';
+import { ResidentRuntime } from './resident-runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
 import { BackgroundCommandsRunningError, BackgroundCommandStateError, SessionRuntimes, firstUserText, hookToolCategory,
@@ -176,8 +178,25 @@ if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplat
     { type: 'separator' }, { role: 'togglefullscreen' }] },
   { role: 'windowMenu' },
 ]));
-// Native resolution also expands Windows 8.3 names, unlike the JS realpathSync implementation.
-if (process.env.DESKTOP_TEST_USER_DATA) app.setPath('userData', realpathSync.native(resolve(process.env.DESKTOP_TEST_USER_DATA)));
+const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
+const runtimeManifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
+const residentPreview = runtimeManifest.patches?.includes('desktop-resident-executor-v1') === true;
+const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
+const isolatedPreview = residentPreview || residentRequested;
+const refuseResidentPreview = (message: string): never => {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+};
+const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
+const testUserData = (() => {
+  if (!isolatedPreview) return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
+  try {
+    return residentPreviewProfile(requestedProfile, [
+      app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
+    ]);
+  } catch (error) { return refuseResidentPreview((error as Error).message); }
+})();
+if (testUserData) app.setPath('userData', testUserData);
 const backgroundAcceptance = process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA);
 const crashLog = installCrashLog();
 const workflowBindings = new WorkflowBindings(join(app.getPath('userData'), 'workflow-bindings'));
@@ -227,7 +246,7 @@ function maintainUpdateCache() {
     .catch(error => { void crashLog.record('update-cache', error); });
 }
 const macAppTarget = () => resolve(app.getPath('exe'), '../../..');
-const installer = new UpdateInstaller(updateVersion, app.isPackaged && (process.platform === 'darwin'
+const installer = new UpdateInstaller(updateVersion, !residentPreview && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
   () => process.platform === 'darwin' ? new MacUpdateDriver(updateRoot, { resources: process.resourcesPath, target: macAppTarget(),
@@ -386,10 +405,15 @@ async function importSelectedAttachments(paths: string[]) {
   }
   return items;
 }
-const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
-const runtimeManifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
 const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
+const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
+if (residentRequested && (!residentPreview
+  || !hookHash(runtimeManifest.windowsResidentJobSha256) || !existsSync(residentJobPath)
+  || createHash('sha256').update(readFileSync(residentJobPath)).digest('hex') !== runtimeManifest.windowsResidentJobSha256))
+  refuseResidentPreview('Resident preview requires the matching staged runtime and Windows Job helper');
+const residentRuntime = residentRequested
+  ? new ResidentRuntime(dataRoot, residentJobPath, join(runtimeRoot, 'windows-runtime-job.ps1')) : undefined;
 const subagentRoleStore = new SubagentRoleStore(join(dataRoot, 'desktop-subagent-models.json'));
 const pluginConnections = new PluginConnections(dataRoot);
 const externalPreparing = new Set<SessionRuntime>();
@@ -923,7 +947,8 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // Deliver the authoritative message before publishing the newer queue revision.
   if (consumed) pendingMessages.publish(queueWorker!);
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
-}, undefined, {
+}, residentRuntime ? receive => residentRuntime.create(receive) : undefined, {
+  stopResident: residentRuntime ? () => residentRuntime.stopEmpty() : undefined,
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
   desktopHookEvent: runtimeHookEvent,
@@ -2012,13 +2037,19 @@ async function prepareRemoteSession(sessionId: string | undefined, workspace: st
   try {
     const target = sessionId ? remoteSessions().find(session => session.sessionId === sessionId) : undefined;
     if (sessionId && !target) throw new Error('Session is unavailable');
+    const pending = sessionId ? openingSessions.get(sessionId) : undefined;
+    if (pending?.kind === 'retiring') throw new Error('Reopen this session locally before connecting Remote');
     if (target?.runtimeId) {
       const worker = runtimes.require(target.runtimeId);
       if (externalTasks.retains(worker)) throw new Error('This session belongs to an external task');
       return worker;
     }
-    if (sessionId && [...runtimes.workers.values()].some(worker => worker.state?.sessionId === sessionId && worker.status === 'connecting'))
-      throw new Error('Session is opening');
+    if (sessionId) {
+      const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === sessionId);
+      if (worker?.rpc.isResident && worker.status === 'disconnected')
+        throw new Error('Reopen this session locally before connecting Remote');
+      if (pending || miniNavigation.pending(sessionId) || worker?.status === 'connecting') throw new Error('Session is opening');
+    }
     const saved = sessionId ? cachedSessions().find(session => session.id === sessionId) : undefined;
     if (sessionId && !saved?.path) throw new Error('Session history is unavailable');
     const cwd = target?.workspace ?? workspace;
@@ -2284,15 +2315,30 @@ async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file
     throw error;
   }
 }
-const openingSessions = new Map<string, Promise<SessionRuntime>>();
-async function prepareSession(id: string, signal: AbortSignal) {
+type SessionOpening = { kind: 'opening'; result: Promise<SessionRuntime> } | { kind: 'retiring'; result: Promise<void> };
+const openingSessions = new Map<string, SessionOpening>();
+function trackSessionOpening(id: string, pending: SessionOpening) {
+  openingSessions.set(id, pending);
+  void pending.result.finally(() => { if (openingSessions.get(id) === pending) openingSessions.delete(id); }).catch(() => {});
+}
+async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeof navigationSnapshot> {
   assertCronOwnerNotOpening(id);
   const pending = openingSessions.get(id);
-  if (pending) return navigationSnapshot(await pending);
+  if (pending?.kind === 'opening') return navigationSnapshot(await pending.result);
+  if (pending?.kind === 'retiring') {
+    await pending.result;
+    signal.throwIfAborted();
+    return prepareSession(id, signal);
+  }
   let worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id);
   if (worker?.status === 'disconnected') {
-    await runtimes.remove(worker);
-    worker = undefined;
+    const disconnected = worker;
+    // remove() hides the old worker before its transport proves release.
+    trackSessionOpening(id, { kind: 'retiring', result: Promise.resolve().then(async () => {
+      if (runtimes.workers.get(disconnected.id) === disconnected && disconnected.status === 'disconnected')
+        await runtimes.remove(disconnected);
+    }) });
+    return prepareSession(id, signal);
   }
   if (!worker) {
     const target = cachedSessions().find(session => session.id === id) ?? (await listSessions()).find(session => session.id === id);
@@ -2306,9 +2352,12 @@ async function prepareSession(id: string, signal: AbortSignal) {
     if (!task) await capabilityService.recover();
     signal.throwIfAborted();
     assertCronOwnerNotOpening(id);
-    let opening = openingSessions.get(id);
-    const resident = [...runtimes.workers.values()].find(item => item.state?.sessionId === id && item.status === 'connected');
-    if (!opening && resident) {
+    const pending = openingSessions.get(id);
+    if (pending?.kind === 'retiring') return prepareSession(id, signal);
+    let opening = pending?.result;
+    const resident = [...runtimes.workers.values()].find(item => item.state?.sessionId === id);
+    if (!opening && resident?.status === 'disconnected') return prepareSession(id, signal);
+    if (!opening && resident?.status === 'connected') {
       if (task) await verifyTaskSession(id, resident.cwd, true);
       return navigationSnapshot(resident);
     }
@@ -2320,8 +2369,7 @@ async function prepareSession(id: string, signal: AbortSignal) {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
         });
-      openingSessions.set(id, opening);
-      void opening.finally(() => { if (openingSessions.get(id) === opening) openingSessions.delete(id); }).catch(() => {});
+      trackSessionOpening(id, { kind: 'opening', result: opening });
     }
     worker = await opening;
     if (worker.state?.sessionId !== id) {
@@ -3623,6 +3671,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error('Wait for the current workspace operation to finish');
       const id = text(args[0], 200), destination = registeredWorkspace(preferences, text(args[1], 4096));
       assertCronOwnerNotOpening(id);
+      if (openingSessions.has(id) || miniNavigation.pending(id)) throw new Error('Session is opening');
       if (isChildSession(id)) throw new Error('Child sessions belong to their parent task');
       if (!destination) throw new Error('Unknown destination project');
       transition = true;
@@ -3779,6 +3828,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const id = text(args[0], 300);
       if (isChildSession(id)) throw new Error('Child sessions belong to their parent task');
       assertCronOwnerNotOpening(id);
+      if (openingSessions.has(id) || miniNavigation.pending(id)) throw new Error('Session is opening');
       const resident = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id);
       if (resident) {
         const task = await verifyTaskSession(id, resident.cwd, true);
@@ -3792,6 +3842,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (!target) throw new Error('Unknown session');
       if (!target.path) throw new Error('This empty session runtime is unavailable');
       const task = await verifyTaskSession(id, target.cwd, true);
+      if (openingSessions.has(id) || miniNavigation.pending(id)) throw new Error('Session is opening');
       return connect(target.cwd, target.path, false, Boolean(preferences.workspaceSessionRedirects?.[target.id]), surface,
         task ? id : undefined, target.workspacePath ?? null);
     }
@@ -5258,7 +5309,11 @@ else app.whenReady().then(async () => {
   preferences.updateChannel = preferences.updateChannel === 'stable' ? 'stable' : 'preview';
   preferences.autoCheckUpdates = preferences.autoCheckUpdates !== false;
   updates.setChannel(preferences.updateChannel);
-  try { await writeFile(join(dataRoot, 'config.toml'), 'permissionPreset = "ask"\n[telemetry]\nenabled = false\n', { flag: 'wx' }); } catch (e: any) { if (e.code !== 'EEXIST') throw e; }
+  const defaultRuntimeConfig = 'permissionPreset = "ask"\n[telemetry]\nenabled = false\n';
+  // Allow the first verification turn to use the resident path with Ask unchanged.
+  const verificationMcp = residentPreview ? '[mcp_servers.steppage__steppage]\nenabled = false\n' : '';
+  try { await writeFile(join(dataRoot, 'config.toml'), defaultRuntimeConfig + verificationMcp, { flag: 'wx' }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
   startupCheckpoint('admin');
   admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
   void prepareUsageHistory().catch(() => { void crashLog.record('usage-ledger', new Error('Usage migration did not finish')); });
@@ -5276,7 +5331,8 @@ else app.whenReady().then(async () => {
     const desktopBundle = (await stepPage.snapshot()).installed;
     const rejectedBundlePath = !desktopBundle && existsSync(stepPage.bundlePath) ? stepPage.bundlePath : undefined;
     const steppageBundle = process.env.DESKTOP_STEPPAGE_BUNDLE?.trim()
-      || (desktopBundle || rejectedBundlePath || process.platform !== 'win32' ? stepPage.bundlePath : join(homedir(), '.steppage-mcp', 'bin', 'steppage-mcp.mjs'));
+      || (residentPreview || desktopBundle || rejectedBundlePath || process.platform !== 'win32'
+        ? stepPage.bundlePath : join(homedir(), '.steppage-mcp', 'bin', 'steppage-mcp.mjs'));
     await admin.request('reconcile_steppage', { bundlePath: steppageBundle, rejectedBundlePath,
       ...(steppageBundle === stepPage.bundlePath ? { homePath: stepPage.homePath } : {}) });
   } catch {
@@ -5585,7 +5641,7 @@ else app.whenReady().then(async () => {
   }
 
   // Update checks are independent of runtime/model startup and never block first paint.
-  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !backgroundAcceptance) {
+  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !backgroundAcceptance && !residentPreview) {
     const check = () => { if (!quitting && preferences.autoCheckUpdates !== false) void updates.check(); };
     setTimeout(check, 10_000).unref();
     setInterval(check, 6 * 60 * 60 * 1000).unref();

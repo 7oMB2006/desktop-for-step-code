@@ -5,7 +5,7 @@ import { cp, lstat, mkdir, readFile, readdir, realpath, symlink, writeFile } fro
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
+import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = dirname(desktop);
@@ -23,6 +23,12 @@ assert.equal(await realpath(dirname(output)), dirname(output), 'Output parent mu
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
+const resident = baseline === residentRuntimeBaseline;
+const git = (...args) => execFileSync('git', args, { cwd: repository, encoding: 'utf8' }).trim();
+if (resident) {
+  assert.ok(dirOnly, 'The resident preview must be packaged as an unpacked app, not an installer');
+  assert.equal(git('status', '--porcelain', '--untracked-files=no'), '', 'Build the resident preview from a committed source tree');
+}
 const requestedRuntime = process.env.DESKTOP_VERIFY_RUNTIME;
 if (baseline !== defaultRuntimeBaseline) assert.ok(requestedRuntime, 'Pass DESKTOP_VERIFY_RUNTIME for the non-default staged runtime');
 if (requestedRuntime) assert.ok(isAbsolute(requestedRuntime), 'Pass an absolute DESKTOP_VERIFY_RUNTIME directory');
@@ -64,6 +70,11 @@ const windowsHookJob = 'windows-hook-job.exe';
 const hookJobHash = hash(await readFile(join(runtime, windowsHookJob)));
 assert.equal(hookJobHash, manifest.windowsHookJobSha256, 'Staged Windows hook job must match its runtime manifest');
 helpers[windowsHookJob] = hookJobHash;
+if (resident) {
+  const helper = 'windows-resident-job.exe';
+  helpers[helper] = hash(await readFile(join(runtime, helper)));
+  assert.equal(helpers[helper], manifest.windowsResidentJobSha256, 'Staged resident Job helper must match its runtime manifest');
+}
 
 await mkdir(output);
 const stage = join(output, 'build-app');
@@ -87,14 +98,14 @@ async function inventory(directory, prefix = '') {
   return result;
 }
 const built = await inventory(join(stage, 'dist'));
-const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '-z', 'Desktop'],
+const files = execFileSync('git', ['ls-files', '--cached', ...(resident ? [] : ['--others', '--exclude-standard']), '-z', 'Desktop'],
   { cwd: repository, encoding: 'utf8' }).split('\0').filter(Boolean);
 const sourceHashes = {};
 for (const path of [...new Set(files)]) sourceHashes[path] = hash(await readFile(join(repository, path)));
 const receipt = {
   kind: 'local-unpublished-unsigned-verification', builtAt: new Date().toISOString(),
-  desktopBase: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim(),
-  includesUncommittedChanges: true, runtime: manifest, desktopRuntimeHelpers: helpers,
+  desktopBase: git('rev-parse', 'HEAD'), includesUncommittedChanges: !resident,
+  runtime: manifest, desktopRuntimeHelpers: helpers,
   sourceHashes, distHashes: built,
   scope: 'Pinned staged runtime with current Desktop helpers. No real-account acceptance.',
 };
@@ -106,26 +117,30 @@ await build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(dirOnly 
   config: { ...config, npmRebuild: false, electronVersion: devDependencies.electron,
     electronDist, directories: { output: packageOutput } } });
 const resources = join(packageOutput, 'win-unpacked/resources');
+const appAsar = join(resources, 'app.asar');
 const { extractFile } = require('@electron/asar');
 for (const [key, expected] of Object.entries(built)) {
   const resource = config.extraResources.find(item =>
     `dist/${key}` === item.from || `dist/${key}`.startsWith(`${item.from}/`));
   const bytes = resource
     ? await readFile(join(resources, resource.to, relative(resource.from, `dist/${key}`)))
-    : extractFile(join(resources, 'app.asar'), join('dist', ...key.split('/')));
+    : extractFile(appAsar, join('dist', ...key.split('/')));
   assert.equal(hash(bytes), expected, `Packaged Desktop artifact: ${key}`);
 }
 for (const [name, expected] of Object.entries(helpers))
   assert.equal(hash(await readFile(join(resources, 'runtime', name))), expected, `Packaged helper: ${name}`);
 assert.deepEqual(await json(join(resources, 'runtime/manifest.json')), manifest);
 assert.equal(hash(await readFile(join(resources, 'runtime/node/node.exe'))), manifest.nodeSha256);
-assert.equal(hash(await readFile(join(resources, 'runtime', manifest.entry))), hash(await readFile(join(runtime, manifest.entry))));
+const stepBundleSha256 = hash(await readFile(join(resources, 'runtime', manifest.entry)));
+assert.equal(stepBundleSha256, hash(await readFile(join(runtime, manifest.entry))));
 const artifact = dirOnly ? 'win-unpacked/Desktop for Step Code.exe' : `Desktop.for.Step.Code.Setup.${metadata.version}.exe`;
 const sha256 = hash(await readFile(join(packageOutput, artifact)));
 const artifactRecord = dirOnly ? { executable: artifact } : { installer: artifact };
 await writeFile(join(output, 'package-integrity.json'), JSON.stringify({
-  ...artifactRecord, sha256, desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
+  ...artifactRecord, sha256, appAsarSha256: hash(await readFile(appAsar)), stepBundleSha256,
+  desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
   runtimePin: manifest.commit, scope: 'File integrity only; application behavior is verified separately.',
 }, null, 2) + '\n');
 await writeFile(join(output, 'SHA256SUMS.txt'), `${sha256}  package/${artifact}\n`);
+if (resident) await cp(join(desktop, 'scripts', 'launch-resident-verification.ps1'), join(output, 'launch-resident-verification.ps1'));
 console.log(JSON.stringify({ output, ...artifactRecord, sha256 }));

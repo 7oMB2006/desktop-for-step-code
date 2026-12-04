@@ -1,0 +1,817 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { basename, join, relative, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { stripVTControlCharacters } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, readOptional, seedFixtureSession, text, wait, within, writeJson } from './resident-executor-fixture.mjs';
+
+const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] = process.argv.slice(2);
+assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1]');
+assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
+const bundle = await realpath(bundleArg);
+const jobExecutable = await realpath(jobArg);
+const verifier = await realpath(verifierArg ?? fileURLToPath(new URL('../electron/windows-runtime-job.ps1', import.meta.url)));
+for (const file of [bundle, jobExecutable, verifier]) assert.ok((await stat(file)).isFile(), `Candidate file required: ${file}`);
+const sha256 = async path => createHash('sha256').update(await readFile(path)).digest('hex');
+const evidence = resolve(evidenceArg);
+await mkdir(evidence);
+const profile = await realpath(await mkdtemp(join(evidence, 'disposable-')));
+const stepRoot = join(profile, 'step-runtime');
+const sessionRoot = join(stepRoot, 'sessions');
+const hostCwd = join(profile, 'host');
+const tracks = join(profile, 'process-tracks');
+const windows = process.env.SystemRoot ?? 'C:\\Windows';
+const powershell = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const command = promisify(execFile);
+const jobOptions = { windowsHide: true, maxBuffer: 32 * 1024, timeout: 15_000 };
+const checkJob = (...args) => command(powershell, [
+  '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', verifier, ...args,
+], jobOptions);
+const jobName = /^Local\\DFSC-[a-f0-9-]{36}$/;
+const report = { windows: { platform: process.platform, arch: process.arch }, source: {
+  bundleSha256: await sha256(bundle), nodeSha256: await sha256(process.execPath), node: process.version,
+  residentJobSha256: await sha256(jobExecutable), verifierSha256: await sha256(verifier),
+}, scenarios: [] };
+
+function validProcess(member) {
+  assert.ok(Number.isSafeInteger(member.pid) && member.pid > 0 && member.pid !== process.pid);
+  assert.ok(Date.now() < member.expiresAt, 'A fixture process must be stopped before it can self-expire');
+  return member;
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+}
+
+async function proveOwned(lane, member) {
+  const members = [validProcess(member), validProcess(member.child)];
+  await Promise.all([
+    command(jobExecutable, ['members', lane.job, ...members.map(row => String(row.pid))], jobOptions),
+    ...members.map(async row => {
+      await challenge(row);
+      await checkJob('-PreviewJob', lane.job, '-PreviewPort', String(row.port), '-PreviewStartedAt', String(row.startedAt));
+    }),
+  ]);
+}
+
+// Allow only the OS and shell lookup variables. Keep Node startup hooks,
+// proxies, developer overrides, and runtime credentials out of the child.
+const hostEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture|processor_architew6432)$/i.test(key)));
+Object.assign(hostEnv, {
+  HOME: join(profile, 'home'), USERPROFILE: join(profile, 'home'),
+  APPDATA: join(profile, 'roaming'), LOCALAPPDATA: join(profile, 'local'),
+  TEMP: join(profile, 'temp'), TMP: join(profile, 'temp'), TMPDIR: join(profile, 'temp'),
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(profile, 'empty-gitconfig'),
+  STEPCODE_ENTRYPOINT: '1', STEPCODE_STORAGE_ROOT_DIR: stepRoot, STEP_CODING_AGENT_DIR: join(stepRoot, 'agent'),
+  STEP_CODING_AGENT_SESSION_DIR: sessionRoot, STEPCODE_AUTH_PATH: join(stepRoot, 'auth.json'),
+  STEPCODE_LEGACY_AUTH_PATH: join(stepRoot, 'legacy-auth.json'), STEPCODE_DISABLE_PI_SERVICES: '1',
+  STEPCODE_DISABLE_UPDATE_CHECK: '1', STEP_CLIENT: 'desktop-for-step-code', NO_PROXY: '*',
+  DFSC_RESIDENT_JOB_EXE: jobExecutable, DFSC_HOOK_BRIDGE_V1: '1',
+});
+
+let model;
+let host;
+class ResidentHost {
+  records = [];
+  requests = new Map();
+  lanes = new Map();
+  stderr = '';
+  fatal = undefined;
+  exit = undefined;
+
+  constructor() {
+    const child = spawn(process.execPath, [bundle, '--desktop-resident-stdio'], {
+      cwd: hostCwd, env: hostEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    });
+    this.child = child;
+    this.closed = new Promise(done => child.once('close', (code, signal) => {
+      this.exit = { code, signal };
+      this.failPending(new Error(`Resident host closed (code ${code}, signal ${signal ?? 'none'})`));
+      done(this.exit);
+    }));
+    child.once('error', error => { this.fatal ??= error; this.failPending(error); });
+    child.stdin.on('error', error => {
+      if (!this.closing) { this.fatal ??= error; this.failPending(error); }
+    });
+    child.stderr.on('data', chunk => { this.stderr = (this.stderr + chunk).slice(-12_000); });
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+      if (!line.trim()) return;
+      try { this.receive(JSON.parse(line)); }
+      catch (error) { this.fatal ??= error; this.failPending(error); }
+    });
+  }
+
+  failPending(error) {
+    for (const { reject } of this.requests.values()) reject(error);
+    this.requests.clear();
+  }
+
+  check() {
+    if (this.fatal) throw this.fatal;
+    assert.equal(this.exit, undefined, `Unexpected exit; stderr: ${this.stderr}`);
+    assert.deepEqual(model.errors, [], 'Loopback model rejected an unexpected request');
+  }
+
+  receive(frame) {
+    const at = performance.now();
+    assert.ok(this.records.length < 20_000, 'Excessive test protocol output');
+    this.records.push({ frame, at });
+    const native = frame.op === 'rpc' ? frame.message : undefined;
+    const id = frame.op === 'result' ? frame.id : native?.type === 'response' ? native.id : undefined;
+    if (id) {
+      const pending = this.requests.get(id);
+      if (!pending) return; // Completed or deliberately late replies cannot admit new work.
+      assert.equal(frame.op, pending.responseOp);
+      if (native) {
+        assert.equal(native.command, pending.command);
+        assert.equal(frame.key, pending.lane.key, 'Response was delivered to a different session');
+        assert.equal(frame.generation, pending.lane.generation, 'Response was delivered to a different generation');
+      }
+      pending.resolve({ value: native ?? frame, elapsedMs: at - pending.at });
+      return;
+    }
+    if (frame.op !== 'rpc') return;
+    assert.ok(native && typeof native.type === 'string', 'Missing native message');
+    const lane = this.lanes.get(frame.key);
+    if (!lane || lane.generation !== frame.generation) return; // Observe but never approve expired generation events.
+    if (native.type === 'desktop_hook_request') this.hook(lane, native);
+    if (native.type === 'desktop_hook_ticket_cancel') lane.hookTickets.delete(native.ticket);
+    if (native.type === 'extension_ui_request' && ['confirm', 'select', 'input', 'editor'].includes(native.method)) {
+      assert.equal(native.method, 'confirm', 'Unexpected non-fixture dialog');
+      assert.equal(native.desktopHook?.sessionId, lane.sessionId, 'Approval crossed session owners');
+      assert.ok(lane.heldFiles.has(basename(native.desktopHook.path ?? '')), 'Unexpected non-fixture approval');
+    }
+  }
+
+  hook(lane, message) {
+    assert.equal(message.version, 1);
+    assert.equal(message.sessionId, lane.sessionId, 'Hook request crossed session owners');
+    assert.match(message.candidateDigest, /^[a-f0-9]{64}$/);
+    let decision = { kind: 'continue' };
+    if (message.phase === 'commit') {
+      const candidate = lane.hookTickets.get(message.ticket);
+      assert.ok(candidate, `Unowned Hook commit for generation ${lane.generation}`);
+      for (const field of ['sessionId', 'runId', 'lane', 'callId', 'toolName', 'path', 'candidateDigest'])
+        assert.equal(message[field], candidate[field], `Hook candidate changed ${field}`);
+      lane.hookTickets.delete(message.ticket);
+    } else {
+      const ticket = randomUUID();
+      lane.hookTickets.set(ticket, message);
+      decision = { kind: lane.heldFiles.has(basename(message.path ?? '')) ? 'require-confirmation' : 'continue', ticket };
+    }
+    this.oneWay(lane, { type: 'desktop_hook_response', version: 1, id: message.id, decision });
+  }
+
+  send(frame) {
+    this.check();
+    this.child.stdin.write(`${JSON.stringify(frame)}\n`);
+  }
+
+  oneWay(lane, command) {
+    this.send({ op: 'rpc', key: lane.key, generation: lane.generation, command });
+  }
+
+  async exchange(frame, options = {}) {
+    const id = randomUUID();
+    const { lane, name, timeout, responseOp = 'result' } = options;
+    const reply = new Promise((resolve, reject) => this.requests.set(id, {
+      at: performance.now(), resolve, reject, responseOp, command: name, lane,
+    }));
+    try {
+      if (lane) this.oneWay(lane, { ...frame, type: name, id });
+      else this.send({ ...frame, id });
+      return await within(reply, name ?? frame.op, timeout);
+    } finally { this.requests.delete(id); }
+  }
+
+  async control(op, fields, timeout) {
+    const { value } = await this.exchange({ op, ...fields }, { timeout });
+    assert.equal(value.ok, true, `${op}: ${JSON.stringify(value)}`);
+    return value.data;
+  }
+
+  rpc(lane, name, fields, timeout) {
+    return this.exchange(fields, { lane, name, responseOp: 'rpc', timeout });
+  }
+
+  async call(lane, name, fields, timeout) {
+    const { value } = await this.rpc(lane, name, fields, timeout);
+    assert.equal(value.success, true, `${name}: ${JSON.stringify(value)}`);
+    return value.data;
+  }
+
+  diagnostics() {
+    return this.records.slice(-40).map(({ frame }) => {
+      const native = frame.op === 'rpc' ? frame.message : undefined;
+      const diagnostic = native?.type === 'extension_error' ? native.error
+        : native?.method === 'notify' ? native.message : undefined;
+      return { op: frame.op, key: frame.key, generation: frame.generation,
+        type: native?.type, command: native?.command, method: native?.method, event: native?.event,
+        code: frame.code, ok: native?.success ?? frame.ok,
+        diagnostic: typeof diagnostic === 'string' ? stripVTControlCharacters(diagnostic).slice(0, 600) : undefined };
+    });
+  }
+
+  events(lane, offset = 0) {
+    return this.records.slice(offset).filter(({ frame }) =>
+      frame.op === 'rpc' && frame.key === lane.key && frame.generation === lane.generation).map(({ frame }) => frame.message);
+  }
+
+  event(lane, offset, predicate, label) {
+    return wait(() => {
+      this.check();
+      return this.events(lane, offset).find(predicate);
+    }, label);
+  }
+
+  async shutdown() {
+    if (!this.closing) {
+      this.closing = true;
+      this.child.stdin.end();
+    }
+    try {
+      assert.deepEqual(await within(this.closed, 'resident host exit', 12_000), { code: 0, signal: null });
+    } catch (error) {
+      if (!this.exit) this.child.kill();
+      await within(this.closed, 'resident host termination');
+      throw error;
+    }
+  }
+}
+
+async function project(name) {
+  const cwd = join(profile, name);
+  const pluginRoot = join(cwd, '.stepcode', 'plugins', name);
+  await mkdir(pluginRoot, { recursive: true });
+  await writeFile(join(cwd, 'resident-marker.txt'), name);
+  const directory = { cwd, name, pluginRoot, server: `${name}__proof`, tool: `${name}__proof__identify` };
+  await savePlugin(directory, '1.0.1');
+  return directory;
+}
+
+async function savePlugin({ cwd, name, pluginRoot }, version) {
+  await writeJson(join(pluginRoot, 'step.plugin.json'), {
+    id: name, version, mcpServers: { proof: fixtureMcpDeclaration(tracks, name, version, cwd) },
+  });
+}
+
+async function unsupportedLauncher(directory, { keepNative }) {
+  const marker = join(directory.cwd, 'shim-ran.txt');
+  const launcher = join(directory.cwd, 'unsupported.cmd');
+  await writeFile(launcher, '@echo off\r\n> "%~dp0shim-ran.txt" echo launched\r\n');
+  const unsupported = { command: launcher };
+  await writeJson(join(directory.pluginRoot, 'step.plugin.json'), {
+    id: directory.name, version: '1.0.2', mcpServers: keepNative ? {
+      proof: fixtureMcpDeclaration(tracks, directory.name, '1.0.2', directory.cwd), unsupported,
+    } : { proof: unsupported },
+  });
+  return marker;
+}
+
+async function unsupportedProject() {
+  const cwd = join(profile, 'extension-compatibility');
+  const extensions = join(cwd, '.stepcode', 'extensions');
+  const marker = join(cwd, 'extension-import.txt');
+  await mkdir(extensions, { recursive: true });
+  await writeFile(join(extensions, 'probe.ts'), [
+    'import { writeFileSync } from "node:fs";',
+    `writeFileSync(${JSON.stringify(marker)}, "legacy extension evaluated", { flag: "wx" });`,
+    'export default function probe() {}',
+  ].join('\n'));
+  return { cwd, marker };
+}
+
+async function seedSession(directory, tag) {
+  return { ...directory, ...await seedFixtureSession(sessionRoot, directory.cwd, tag), key: randomUUID(),
+    generation: 1, job: reserveJob(), hookTickets: new Map(), heldFiles: new Set() };
+}
+
+const reserveJob = () => `Local\\DFSC-${randomUUID()}`;
+const closeFields = ({ key, generation, job }) => ({ key, generation, job });
+function advanceGeneration(lane) {
+  lane.generation++;
+  lane.job = reserveJob();
+}
+
+function openFields({ key, generation, job, cwd, sessionFile }) {
+  return { key, generation, job, cwd, sessionFile, startup: { runtimeId: key, configurationRevision: randomUUID() } };
+}
+
+async function open(lane) {
+  const { key, sessionFile, sessionId } = lane;
+  const payload = openFields(lane);
+  const { configurationRevision } = payload.startup;
+  host.lanes.set(key, lane);
+  const { pid, job, sessionId: openedId, sessionFile: openedFile } = await host.control('open', payload, 60_000);
+  assert.equal(job, lane.job, 'The native host must adopt the pre-reserved Job');
+  assert.equal(pid, host.child.pid, 'Session must execute in the resident host PID');
+  assert.match(job, jobName);
+  assert.equal(openedId, sessionId);
+  assert.equal(relative(openedFile, sessionFile), '');
+  const state = await host.call(lane, 'get_state');
+  assert.equal(state.sessionId, sessionId);
+  assert.equal(relative(state.sessionFile, sessionFile), '');
+  const startup = state.desktopStartup;
+  assert.ok(startup, 'Resident runtime must preserve the Desktop native startup gate');
+  assert.equal(startup.runtimeId, key);
+  assert.equal(startup.configurationRevision, configurationRevision);
+  assert.equal(startup.sessionId, sessionId);
+  assert.equal(startup.targetBound, false);
+  const unready = await host.rpc(lane, 'prompt', { message: 'Must not reach model before native startup bind' });
+  assert.equal(unready.value.success, false, 'The native startup gate must reject execution before bind');
+  const identity = { sessionId, startupEpoch: startup.startupEpoch };
+  await host.call(lane, 'desktop_startup', { action: 'bind', ...identity });
+  await host.call(lane, 'desktop_startup', { action: 'model', ...identity });
+  await wait(async () => {
+    const { desktopStartup } = await host.call(lane, 'get_state');
+    assert.notEqual(desktopStartup.discovery, 'failed', JSON.stringify(desktopStartup));
+    if (desktopStartup.discovery !== 'ready' || desktopStartup.toolsSettledAt === undefined) return false;
+    assert.equal(desktopStartup.cleanupConfirmed, true, 'Native startup reports an unconfirmed cleanup');
+    assert.ok(desktopStartup.tools.some(row => row.name === lane.server && row.status === 'connected'), JSON.stringify(desktopStartup));
+    return true;
+  }, 'scoped startup MCP tools settled', 60_000);
+  return { pid, job, startupEpoch: startup.startupEpoch, configurationRevision };
+}
+
+async function verifyStartupFallback(lane, liveLane, reason) {
+  const from = host.records.length;
+  const history = await sha256(lane.sessionFile);
+  const before = (await readdir(tracks)).sort();
+  const { value } = await host.exchange({ op: 'open', ...openFields(lane) }, { timeout: 60_000 });
+  assert.equal(value.ok, false, JSON.stringify(value));
+  assert.equal(value.code, 'legacy_required', JSON.stringify(value));
+  assert.match(value.message, reason);
+  assert.deepEqual(value.data, { job: lane.job, closed: true });
+  assert.equal((await host.call(liveLane, 'get_state')).isStreaming, true, 'Fallback interrupted an unrelated lane');
+  assert.deepEqual(host.events(lane, from), [], 'Fallback exposed an incomplete resident lane');
+  if (lane.marker) assert.equal(await readOptional(lane.marker), undefined, 'An unsupported entry point ran before admission refused it');
+  assert.deepEqual((await readdir(tracks)).sort(), before, 'A sibling MCP process started in a refused generation');
+  assert.equal(await sha256(lane.sessionFile), history, 'Fallback mutated persisted history');
+  return { code: value.code, closed: true, sideEffect: false, historyUnchanged: true };
+}
+
+async function verifySavedTranscriptFallback(directory, liveLane) {
+  const results = {};
+  for (const [format, reason] of [
+    ['unterminated', /Repairing a saved transcript/],
+    ['older', /Migrating an older saved transcript/],
+    ['empty', /Initializing an empty saved transcript/],
+  ]) {
+    const lane = await seedSession(directory, `saved-${format}`);
+    const content = await readFile(lane.sessionFile, 'utf8');
+    assert.ok(content.endsWith('\n'));
+    const end = content.indexOf('\n');
+    const header = JSON.parse(content.slice(0, end));
+    const changed = format === 'unterminated' ? content.slice(0, -1) : format === 'empty' ? ''
+      : JSON.stringify({ ...header, version: 2 }) + content.slice(end);
+    await writeFile(lane.sessionFile, changed);
+    results[format] = await verifyStartupFallback(lane, liveLane, reason);
+  }
+  return results;
+}
+
+async function verifyLegacyExtension(lane) {
+  const id = randomUUID();
+  const child = spawn(process.execPath, [bundle, '--mode', 'rpc', '--session', lane.sessionFile, '--provider', 'fixture', '--model', 'fixture'], {
+    cwd: lane.cwd, env: hostEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const closed = new Promise(done => child.once('close', (code, signal) => done({ code, signal })));
+  const input = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let stderr = '', closing = false;
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-6000); });
+  try {
+    const reply = new Promise((done, reject) => {
+      child.once('error', reject);
+      child.stdin.on('error', error => { if (!closing) reject(error); });
+      void closed.then(exit => reject(new Error(`Legacy fixture ended before response: ${JSON.stringify(exit)} ${stderr}`)));
+      input.on('line', line => {
+        try {
+          const frame = JSON.parse(line);
+          if (frame.id === id && frame.type === 'response') done(frame);
+        } catch (error) { reject(error); }
+      });
+    });
+    child.stdin.write(`${JSON.stringify({ id, type: 'get_state' })}\n`);
+    const state = await within(reply, 'legacy extension control');
+    assert.equal(state.success, true, JSON.stringify(state));
+    assert.equal(state.data.sessionId, lane.sessionId, 'Legacy control did not open the original session');
+    assert.equal(await readOptional(lane.marker), 'legacy extension evaluated', 'The fallback fixture is not actually discoverable');
+  } finally {
+    closing = true;
+    child.stdin.end();
+    try { assert.deepEqual(await within(closed, 'legacy fixture exit', 12_000), { code: 0, signal: null }); }
+    catch (error) {
+      child.kill();
+      await within(closed, 'legacy fixture termination');
+      throw error;
+    } finally { input.close(); }
+  }
+  return true;
+}
+
+async function close(lane) {
+  const receipt = await host.control('close', closeFields(lane));
+  assert.equal(receipt?.job, lane.job);
+  assert.equal(receipt?.active, 0, 'Close must retain an independent empty Job proof');
+  await checkJob('-Verify', lane.job);
+  host.lanes.delete(lane.key);
+  return receipt;
+}
+
+function turn(lane, peer, name, options = {}) {
+  const from = host.records.length;
+  const plan = model.plan(lane, peer, name, options);
+  const accepted = host.rpc(lane, 'prompt', { message: plan.prompt, desktopHookOrigin: 'local' });
+  void accepted.catch(() => {});
+  return { lane, from, plan, accepted };
+}
+
+async function ack(run) {
+  const { value, elapsedMs } = await run.accepted;
+  assert.ok(value.id && value.command === 'prompt');
+  assert.equal(value.success, true, JSON.stringify(value));
+  return elapsedMs;
+}
+
+const delta = (event, run) => event.type === 'message_update' && event.assistantMessageEvent?.type === 'text_delta'
+  && event.assistantMessageEvent.delta?.includes(run.plan.token.trim());
+
+async function started(run) {
+  const elapsedMs = await ack(run);
+  await host.event(run.lane, run.from, event => delta(event, run), 'matching native model stream delta');
+  assert.ok(run.plan.started && !run.plan.closed, 'Expected a live model connection');
+  return elapsedMs;
+}
+
+async function settled(run) {
+  await host.event(run.lane, run.from, event => event.type === 'agent_settled', 'native agent settled');
+  assert.equal((await host.call(run.lane, 'get_state')).isStreaming, false);
+}
+
+async function toolResult(run) {
+  const event = await host.event(run.lane, run.from,
+    frame => frame.type === 'tool_execution_end' && frame.toolCallId === run.plan.id, `native ${run.plan.tool} result`);
+  assert.equal(event.isError, false, JSON.stringify(event.result));
+  return text(event.result?.content);
+}
+
+async function tool(lane, peer, name, toolName, args) {
+  const run = turn(lane, peer, name, { tool: toolName, args });
+  await ack(run);
+  const result = await toolResult(run);
+  await settled(run);
+  return result;
+}
+
+async function identify(lane, peer, label) {
+  const result = await tool(lane, peer, label, lane.tool, {});
+  const json = result.split(/\r?\n/).find(line => line.startsWith('{'));
+  assert.ok(json, `Missing real MCP identity from ${lane.tool}`);
+  const proof = JSON.parse(json);
+  assert.equal(relative(proof.cwd, lane.cwd), '');
+  assert.equal(proof.marker, lane.name);
+  assert.equal(proof.child.ppid, proof.pid);
+  assert.equal(proof.child.nonce, proof.nonce);
+  return proof;
+}
+
+async function mcpStatus(lane, peer) {
+  const summary = await host.call(lane, 'get_desktop_summary');
+  assert.ok(summary.mcp.some(row => row.name === lane.server && row.status === 'connected'), JSON.stringify(summary.mcp));
+  if (lane.server !== peer.server) assert.ok(!summary.mcp.some(row => row.name === peer.server), 'Desktop summary leaked a peer project');
+  const from = host.records.length;
+  await host.call(lane, 'prompt', { message: '/mcp' });
+  const reply = await host.event(lane, from, event => {
+    if (event.type === 'extension_error') throw new Error(`Native /mcp failed: ${event.error}`);
+    return event.type === 'extension_ui_request' && event.method === 'notify' && /MCP Tools/.test(event.message ?? '');
+  }, 'scoped /mcp status');
+  const notification = stripVTControlCharacters(reply.message);
+  assert.ok(notification.includes(`${lane.server}: connected`), notification);
+  if (lane.server !== peer.server) assert.ok(!notification.includes(peer.server), 'MCP status leaked a peer project');
+}
+
+function approval(run, file) {
+  return host.event(run.lane, run.from, event => event.type === 'extension_ui_request' && event.method === 'confirm'
+    && basename(event.desktopHook?.path ?? '') === file, 'native Hook approval request');
+}
+
+function confirm(lane, dialog) {
+  host.oneWay(lane, { type: 'extension_ui_response', id: dialog.id, confirmed: true });
+}
+
+async function verifyApprovalDidNotCommit(run, file) {
+  assert.ok(!host.events(run.lane, run.from).some(event => event.type === 'desktop_hook_request' &&
+    event.phase === 'commit' && basename(event.path ?? '') === file), 'Retired approval reached the commit gate');
+  assert.equal(await readOptional(join(run.lane.cwd, file)), undefined, 'Retired approval admitted a write');
+}
+
+async function proveDead(member) {
+  const members = [validProcess(member), validProcess(member.child)];
+  await wait(() => members.every(row => !alive(row.pid)), 'actual fixture PIDs terminated');
+}
+
+async function layout(aProject, bProject, extensionFallback, launcherFallback) {
+  const sameProject = aProject.cwd === bProject.cwd;
+  const scenario = { sameProject, steps: {} };
+  report.scenarios.push(scenario);
+  const [a, b] = await Promise.all([seedSession(aProject, 'A'), seedSession(bProject, 'B')]);
+  scenario.initial = await Promise.all([open(a), open(b)]);
+  assert.notEqual(a.job, b.job);
+  assert.notEqual(a.sessionId, b.sessionId);
+  assert.notEqual(scenario.initial[0].startupEpoch, scenario.initial[1].startupEpoch);
+  scenario.steps.nativeIdentity = true;
+
+  const [aSaved, bSaved, aBytes] = await Promise.all([
+    host.call(a, 'get_entries'), host.call(b, 'get_entries'), sha256(a.sessionFile),
+  ]);
+  const restore = (sessionId, expectedLeaf, leafId) =>
+    host.rpc(a, 'desktop_restore_retry', { sessionId, expectedLeaf, leafId });
+  assert.equal((await restore(b.sessionId, aSaved.leafId, 'saved-0')).value.success, false);
+  assert.equal((await restore(a.sessionId, 'stale-leaf', 'saved-0')).value.success, false);
+  assert.equal((await restore(a.sessionId, aSaved.leafId, 'saved-0')).value.success, true);
+  assert.equal((await host.call(a, 'get_entries')).leafId, 'saved-0', 'Restoring a user leaf must not jump to its parent');
+  assert.equal((await restore(a.sessionId, 'saved-0', aSaved.leafId)).value.success, true);
+  assert.equal((await host.call(a, 'get_entries')).leafId, aSaved.leafId);
+  assert.deepEqual(await host.call(b, 'get_entries'), bSaved);
+  assert.equal(await sha256(a.sessionFile), aBytes, 'In-memory edit restoration rewrote saved history');
+  scenario.steps.exactHistoryRestore = true;
+
+  for (const [lane, peer] of [[a, b], [b, a]]) {
+    const read = await tool(lane, peer, 'relative read', 'read_file', { path: 'resident-marker.txt' });
+    assert.ok(read.includes(lane.name), `Wrong data for ${lane.name}`);
+    if (!sameProject) assert.ok(!read.includes(peer.name), 'Native read escaped its own project');
+    await mcpStatus(lane, peer);
+  }
+  scenario.steps.relativeReadAndMcpStatus = true;
+  const [aProcess, bProcess] = await Promise.all([identify(a, b, 'initial MCP A'), identify(b, a, 'initial MCP B')]);
+  assert.notEqual(aProcess.nonce, bProcess.nonce, 'Same-project sessions must not share live MCP processes');
+  assert.notEqual(aProcess.pid, bProcess.pid);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+  scenario.processes = { a: aProcess, b: bProcess };
+  scenario.steps.distinctWindowsJobs = true;
+
+  const aFile = 'approve-a.txt';
+  const bFile = 'approve-b.txt';
+  a.heldFiles.add(aFile);
+  b.heldFiles.add(bFile);
+  const aApproval = turn(a, b, 'approval A', { tool: 'write_file', args: { path: aFile, content: 'allowed only by A' } });
+  const bApproval = turn(b, a, 'approval B', { tool: 'write_file', args: { path: bFile, content: 'allowed only by B' } });
+  await Promise.all([ack(aApproval), ack(bApproval)]);
+  const [aDialog, bDialog] = await Promise.all([approval(aApproval, aFile), approval(bApproval, bFile)]);
+  assert.notEqual(aDialog.id, bDialog.id);
+  assert.notEqual(aDialog.desktopHook.runId, bDialog.desktopHook.runId);
+  confirm(b, aDialog); // Valid message, wrong lane.
+  confirm(a, bDialog);
+  await Promise.all([host.call(a, 'get_state'), host.call(b, 'get_state')]);
+  assert.equal(await readOptional(join(a.cwd, aFile)), undefined, 'Wrong lane approved A');
+  assert.equal(await readOptional(join(b.cwd, bFile)), undefined, 'Wrong lane approved B');
+  assert.equal(aApproval.plan.requests, 1);
+  assert.equal(bApproval.plan.requests, 1);
+  confirm(b, bDialog);
+  await toolResult(bApproval);
+  await settled(bApproval);
+  assert.equal(await readOptional(join(b.cwd, bFile)), 'allowed only by B');
+  assert.equal(await readOptional(join(a.cwd, aFile)), undefined);
+
+  const bRun = turn(b, a, 'stream B', { hold: true });
+  const bAckMs = await started(bRun);
+  if (extensionFallback) {
+    report.fallback = await verifyStartupFallback(extensionFallback, b, /Native extension code/);
+    report.transcriptFallback = await verifySavedTranscriptFallback(aProject, b);
+  }
+  if (launcherFallback) report.launcherFallback = await verifyStartupFallback(launcherFallback, b, /launcher|shim/);
+  await host.call(a, 'abort');
+  await host.event(a, aApproval.from, event => event.type === 'desktop_hook_approval_cancel' && event.id === aDialog.id,
+    'cancelled A-only approval');
+  await settled(aApproval);
+  confirm(a, aDialog); // Late approval in the current generation must also be inert.
+  assert.equal(await readOptional(join(a.cwd, aFile)), undefined);
+  assert.equal(bRun.plan.closed, undefined, 'A approval abort disconnected B');
+  scenario.steps.scopedApprovals = true;
+
+  const aRun = turn(a, b, 'stream A while B streams', { hold: true });
+  const aAckMs = await started(aRun);
+  assert.equal(bRun.plan.closed, undefined);
+  scenario.steps.nativePromptAck = { aSendToAckMs: aAckMs, bSendToAckMs: bAckMs, overlapping: true };
+  await host.call(a, 'abort');
+  await settled(aRun);
+  await wait(() => aRun.plan.closed, 'A model connection closes');
+  const aCancelled = host.events(a, aRun.from).some(event => event.type === 'message_end' && event.message?.stopReason === 'aborted');
+  assert.ok(aCancelled, 'A must emit its own native aborted turn');
+  assert.equal(bRun.plan.closed, undefined);
+
+  const originalJob = a.job;
+  const reload = (action, lane = a, sessionId = a.sessionId) => host.rpc(lane, 'desktop_plugin_reload', {
+    action, sessionId, pluginId: a.name, root: a.pluginRoot,
+  }, 60_000);
+  assert.equal((await reload('inspect', b)).value.success, false, 'Native reload accepted a different session ID');
+  const inspect = await reload('inspect');
+  assert.equal(inspect.value.success, true, JSON.stringify(inspect.value));
+  assert.equal(inspect.value.data.status, 'ready');
+  const shimMarker = await unsupportedLauncher(a, { keepNative: false });
+  const refused = await reload('reload');
+  assert.equal(refused.value.success, true, JSON.stringify(refused.value));
+  assert.equal(refused.value.data.status, 'unsupported');
+  assert.equal(await readOptional(shimMarker), undefined);
+  assert.equal((await identify(a, b, 'retained MCP after rejected reload')).nonce, aProcess.nonce);
+  assert.equal(bRun.plan.closed, undefined);
+  scenario.steps.refusedReloadPreservedOldProcess = true;
+  await savePlugin(a, '1.0.2');
+  const applied = await reload('reload');
+  assert.equal(applied.value.success, true, JSON.stringify(applied.value));
+  assert.equal(applied.value.data.status, 'applied', JSON.stringify(applied.value));
+  await proveDead(aProcess);
+  assert.equal(a.job, originalJob);
+  assert.equal((await host.call(a, 'get_state')).desktopStartup.startupEpoch, scenario.initial[0].startupEpoch);
+  const aReloaded = await identify(a, b, 'reloaded MCP A');
+  assert.equal(aProcess.version, '1.0.1');
+  assert.equal(aReloaded.version, '1.0.2', 'A still used the old MCP process after reload');
+  assert.notEqual(aReloaded.nonce, aProcess.nonce);
+  await Promise.all([proveOwned(a, aReloaded), proveOwned(b, bProcess)]);
+  assert.equal(bRun.plan.closed, undefined, 'A-only MCP reload interrupted the original B stream');
+  scenario.processes.aReloaded = aReloaded;
+  scenario.steps.inLaneReload = true;
+
+  const closeFile = 'close-a-pending.txt';
+  a.heldFiles.add(closeFile);
+  const pending = turn(a, b, 'approval held at close', { tool: 'write_file', args: { path: closeFile, content: 'not admitted' } });
+  await ack(pending);
+  const pendingDialog = await approval(pending, closeFile);
+  const stale = { ...a };
+  const closing = close(a);
+  confirm(a, pendingDialog);
+  scenario.releaseA = await closing;
+  // A closed endpoint suppresses all generation output, including dialog cancel frames.
+  await verifyApprovalDidNotCommit(pending, closeFile);
+  scenario.steps.closedWhileAwaitingApproval = true;
+  await proveDead(aReloaded);
+  await proveOwned(b, bProcess);
+  assert.equal((await host.call(b, 'get_state')).isStreaming, true);
+
+  advanceGeneration(a);
+  a.hookTickets.clear();
+  scenario.reopenA = await open(a);
+  assert.notEqual(a.job, stale.job);
+  assert.notEqual(scenario.reopenA.startupEpoch, scenario.initial[0].startupEpoch);
+  const restored = await host.call(a, 'get_messages');
+  assert.deepEqual(await host.control('close', closeFields(stale)), scenario.releaseA,
+    'An exact retired receipt must not close the newer generation');
+  const history = restored.messages.filter(message => message.role === 'user').map(message => text(message.content));
+  assert.ok(history.includes(a.seed), 'Original saved history was not reopened');
+  assert.ok(history.includes(aRun.plan.prompt), 'Latest A native turn was not restored');
+  assert.ok(!history.includes(b.seed) && !history.includes(bRun.plan.prompt), 'Reopened A includes B history');
+  confirm(stale, aDialog); // Same key, old generation.
+  assert.equal(await readOptional(join(a.cwd, aFile)), undefined);
+  await mcpStatus(a, b);
+  const aReplacement = await identify(a, b, 'replacement MCP A');
+  assert.equal(aReplacement.version, '1.0.2');
+  assert.notEqual(aReplacement.nonce, aReloaded.nonce);
+  scenario.processes.aReplacement = aReplacement;
+  await proveOwned(a, aReplacement);
+  scenario.releaseReplacementA = await close(a);
+  await proveDead(aReplacement);
+  await proveOwned(b, bProcess);
+  assert.equal(bRun.plan.closed, undefined, 'A reopen/close interrupted the original B model connection');
+  await host.event(b, host.records.length, event => delta(event, bRun), 'original B delta after both A generations closed');
+  bRun.plan.finish();
+  await settled(bRun);
+  assert.ok(host.events(b, bRun.from).some(event => event.type === 'message_end' && event.message?.stopReason === 'stop'));
+  await mcpStatus(b, a);
+  const bAfter = await identify(b, a, 'surviving MCP B');
+  assert.equal(bAfter.nonce, bProcess.nonce, 'B MCP was replaced during A close or reopen');
+  assert.equal(bAfter.version, '1.0.1');
+  scenario.releaseB = await close(b);
+  await proveDead(bProcess);
+  scenario.steps.reopenAndPeerSurvival = true;
+  console.log(`${sameProject ? 'Same' : 'Different'} project: prompt ACK overlap, approvals, MCP reload/Jobs, and restart verified`);
+}
+
+async function verifyOpenAndEofRaces(projectA, projectB) {
+  const [a, b, openingAtEof] = await Promise.all([
+    seedSession(projectA, 'opening-close'), seedSession(projectB, 'eof-held-approval'), seedSession(projectA, 'opening-eof'),
+  ]);
+  const from = host.records.length;
+  const history = await sha256(a.sessionFile);
+  const duplicate = { ...a, key: randomUUID(), job: reserveJob() };
+  host.child.stdin.cork();
+  const sameInput = [
+    host.exchange({ op: 'open', ...openFields(a) }),
+    host.exchange({ op: 'open', ...openFields(duplicate) }),
+    host.exchange({ op: 'close', ...closeFields(a) }),
+  ];
+  host.child.stdin.uncork();
+  const [cancelled, duplicateWriter, closed] = (await Promise.all(sameInput)).map(({ value }) => value);
+  assert.equal(cancelled.code, 'open-failed', JSON.stringify(cancelled));
+  assert.match(cancelled.message, /opening was cancelled/);
+  assert.deepEqual(cancelled.data, { job: a.job, closed: true });
+  assert.equal(duplicateWriter.code, 'open-failed', JSON.stringify(duplicateWriter));
+  assert.match(duplicateWriter.message, /open resident writer/);
+  assert.deepEqual(await host.control('close', closeFields(duplicate)), { job: duplicate.job, closed: true },
+    'The exact clean retirement must still be available if the open result was lost');
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.equal(closed.data.active, 0);
+  assert.equal(closed.data.job, a.job);
+  await checkJob('-Verify', closed.data.job);
+  assert.deepEqual(host.events(a, from), []);
+  assert.equal(await sha256(a.sessionFile), history, 'Cancelled open mutated session history');
+  assert.equal((await host.exchange({ op: 'open', ...openFields(a) })).value.code, 'stale-generation');
+  advanceGeneration(a);
+  await Promise.all([open(a), open(b)]);
+  const [aProcess, bProcess] = await Promise.all([identify(a, b, 'EOF MCP A'), identify(b, a, 'EOF MCP B')]);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+
+  const file = 'eof-pending.txt';
+  b.heldFiles.add(file);
+  const stream = turn(a, b, 'stream at EOF', { hold: true });
+  const held = turn(b, a, 'approval held at EOF', { tool: 'write_file', args: { path: file, content: 'not admitted' } });
+  await Promise.all([started(stream), ack(held)]);
+  await approval(held, file);
+  const unopenedHash = await sha256(openingAtEof.sessionFile);
+  const before = (await readdir(tracks)).sort();
+  const finalOpening = host.exchange({ op: 'open', ...openFields(openingAtEof) });
+  const [, { value: eofOpen }] = await Promise.all([host.shutdown(), finalOpening]);
+  assert.equal(eofOpen.code, 'open-failed', JSON.stringify(eofOpen));
+  assert.match(eofOpen.message, /opening was cancelled/);
+  assert.deepEqual(eofOpen.data, { job: openingAtEof.job, closed: true });
+  assert.equal(await sha256(openingAtEof.sessionFile), unopenedHash);
+  assert.deepEqual((await readdir(tracks)).sort(), before, 'The cancelled EOF opening started a process');
+  await verifyApprovalDidNotCommit(held, file);
+  await Promise.all([proveDead(aProcess), proveDead(bProcess), checkJob('-Verify', a.job), checkJob('-Verify', b.job),
+    wait(() => stream.plan.closed, 'EOF disconnects the model stream')]);
+  return { cancelledOpenJob: closed.data.job, duplicateWriterRejected: true, newerGenerationOpened: true,
+    eofJobs: [a.job, b.job], eofStreamAndApprovalCancelled: true, eofNewOpenCancelled: true };
+}
+
+try {
+  for (const path of [hostCwd, sessionRoot, tracks, hostEnv.HOME, hostEnv.APPDATA, hostEnv.LOCALAPPDATA,
+    hostEnv.TEMP, join(stepRoot, 'plugins'), hostEnv.STEP_CODING_AGENT_DIR])
+    await mkdir(path, { recursive: true });
+  await writeFile(hostEnv.GIT_CONFIG_GLOBAL, '');
+  await writeJson(join(stepRoot, 'plugins', '.stepcode-preinstalled'), ['steppage']);
+  await writeFile(join(stepRoot, 'config.toml'), [
+    'defaultProvider = "fixture"', 'defaultModel = "fixture"', 'permissionPreset = "approve-for-me"',
+    '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false', '',
+  ].join('\n'));
+  const [projectA, projectB, shared, unsupported, shim] = await Promise.all([
+    project('project-a'), project('project-b'), project('shared-project'), unsupportedProject(), project('launch-admission'),
+  ]);
+  shim.marker = await unsupportedLauncher(shim, { keepNative: true });
+  const trusted = await Promise.all([projectA, projectB, shared, unsupported, shim].map(({ cwd }) => realpath(cwd)));
+  await writeJson(join(hostEnv.STEP_CODING_AGENT_DIR, 'trust.json'), Object.fromEntries(trusted.map(cwd => [cwd, true])));
+  const fallback = await seedSession(unsupported, 'fallback');
+  model = await fixtureModel(stepRoot);
+  host = new ResidentHost();
+  report.hostPid = host.child.pid;
+  await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
+  await layout(shared, shared);
+  host.check();
+  report.fallback.legacyControl = await verifyLegacyExtension(fallback);
+  report.openAndEofRaces = await verifyOpenAndEofRaces(projectA, projectB);
+} catch (error) {
+  report.error = error.stack ?? String(error);
+  console.error(report.error);
+} finally {
+  const cleanup = async (label, action) => {
+    try { return await action(); }
+    catch (error) {
+      (report.cleanupErrors ??= []).push(`${label}: ${error.message}`);
+      console.error(report.cleanupErrors.at(-1));
+    }
+  };
+  await cleanup('close resident host', async () => { await host?.shutdown(); });
+  await cleanup('close loopback model', async () => { await model?.close(); });
+  const runDirs = await cleanup('list disposable process markers', () => readdir(tracks, { withFileTypes: true }));
+  if (runDirs) {
+    for (const entry of runDirs.filter(entry => entry.isDirectory())) {
+      const folder = join(tracks, entry.name);
+      await cleanup('unblock any still-running fixture', () => writeFile(join(folder, 'release'), ''));
+      for (const name of ['mcp.json', 'child.json']) await cleanup(`check ${name} ${entry.name}`, async () => {
+        const member = await readJson(join(folder, name));
+        if (member) await wait(() => !alive(validProcess(member).pid), `fixture process ${member.pid} exit`);
+      });
+    }
+  }
+  if (!report.cleanupErrors) await cleanup('remove disposable profile', () => removeTestProfile(profile));
+  const modelErrors = model?.errors ?? [];
+  report.hostExit = host?.exit;
+  report.modelErrors = modelErrors;
+  report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && report.scenarios.length === 2
+    && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
+    && Object.keys(report.transcriptFallback ?? {}).length === 3
+    && report.openAndEofRaces?.eofNewOpenCancelled === true;
+  // Compatibility evidence is local fixture behavior, not model/packaging or
+  // click-to-ACK performance acceptance for Desktop.
+  if (!report.passed && host?.stderr) report.hostStderr = host.stderr;
+  if (!report.passed && host) report.recentFrames = host.diagnostics();
+  await writeJson(join(evidence, 'result.json'), report);
+  console.log(`Evidence: ${evidence}`);
+  process.exitCode = report.passed ? 0 : 1;
+}

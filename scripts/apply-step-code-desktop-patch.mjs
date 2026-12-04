@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { readRuntimeBaseline, residentRuntimeBaseline, residentRuntimePatchFile } from "../Desktop/scripts/runtime-baseline.mjs";
 
 const [upstreamDir, patchPath] = process.argv.slice(2);
 if (!upstreamDir || !patchPath) {
@@ -10,15 +11,17 @@ if (!upstreamDir || !patchPath) {
 const resolvedPatchPath = path.resolve(patchPath);
 const integrationPatches = ["v015", "v016", "v017", "v018"].map(version =>
 	path.resolve(import.meta.dirname, `../patches/${version}/step-code-desktop.patch`));
+const residentPatch = resolvedPatchPath === path.resolve(import.meta.dirname, "..", residentRuntimePatchFile);
 
 function gitBlobHash(bytes) {
 	return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
 // Preserve historical replay while checking the selected baseline and platform additions.
-if (integrationPatches.includes(resolvedPatchPath)) {
+if (residentPatch || integrationPatches.includes(resolvedPatchPath)) {
 	const directory = path.dirname(resolvedPatchPath);
-	const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));
+	const manifest = residentPatch ? (await readRuntimeBaseline(residentRuntimeBaseline)).manifest
+		: JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));
 	const commit = execFileSync("git", ["-C", upstreamDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
 	if (commit !== manifest.commit) throw new Error("Unexpected Step Code baseline");
 	const collect = async (entries, label, sink) => {

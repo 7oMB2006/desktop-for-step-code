@@ -42,7 +42,7 @@ test('preparation and capability edits retain idle checks without stopping Cron 
 test('StepPage setup supports both platforms and startup carries failed Desktop verification to the config lock', async () => {
   const main = await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8');
   assert.match(main, /const stepPage = new StepPagePreparer/);
-  assert.match(main, /desktopBundle \|\| rejectedBundlePath \|\| process\.platform !== 'win32' \? stepPage\.bundlePath/);
+  assert.match(main, /residentPreview \|\| desktopBundle \|\| rejectedBundlePath \|\| process\.platform !== 'win32'\s*\? stepPage\.bundlePath : join\(homedir\(\), '\.steppage-mcp'/);
   assert.match(main, /steppageBundle === stepPage\.bundlePath \? \{ homePath: stepPage\.homePath \}/);
   assert.doesNotMatch(main, /StepPage preparation is Windows-only/);
   assert.match(main, /const rejectedBundlePath = !desktopBundle && existsSync\(stepPage\.bundlePath\) \? stepPage\.bundlePath : undefined/);

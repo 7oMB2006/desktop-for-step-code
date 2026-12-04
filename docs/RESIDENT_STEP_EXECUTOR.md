@@ -1,0 +1,70 @@
+# Resident Step Code executor preview
+
+This is a Windows x64 verification build. The regular `v018` runtime and its
+default per-session CLI path are unchanged. The only upstream is Step Code at
+`5309624e5deff3d8fee031f0853fe7e07bc68801`. The additional `v018-resident`
+overlay applies on top of Desktop's existing `v018` integration patches;
+neither the upstream pin nor the common `v018` manifest is replaced.
+
+## Boundaries
+
+- The Electron main process owns one resident Step Code child. `open`, `rpc`,
+  and `close` use JSONL with a runtime key and generation. Each open constructs
+  a Step Code session and RPC endpoint in that child. Tools run with the
+  session cwd, and approvals and startup receipts are scoped to that session.
+  History-only reading remains independent of execution.
+- Each resident generation reserves one Windows Job name. A helper launches the
+  session's subprocesses directly into that Job. Cancel, reload, reopen and
+  plugin maintenance must prove release at the appropriate scope. This is
+  process ownership, not an operating system sandbox.
+- Unsupported executable extensions, hosted or OAuth MCP, unsafe launchers,
+  and saved sessions requiring normalization use the dedicated CLI path.
+  An open that cannot prove release does not fall back. Configurations that
+  change after preflight may require restarting that session; an unsafe reload
+  does not replace the current MCP process.
+- Plugin Center is still the guarded Desktop write path. Resident `/plugin`
+  supports inspection but refers mutations to Plugin Center. The fallback and
+  regular CLI retain their existing commands. No new plugin API is opened.
+- Death of the shared process interrupts its resident sessions. After OS Job
+  retirement is confirmed, users can explicitly reopen history. An in-flight
+  request is not automatically replayed, and a crash is not a plugin-update
+  authorization. A separate legacy session is not part of the shared process.
+
+## Reproduce
+
+Apply the overlay to a clean checkout of the official pin with
+`node scripts/apply-step-code-desktop-patch.mjs <step-code> patches/v018/step-code-desktop-resident.patch`.
+Build the pinned upstream as for the regular `v018` runtime. Set
+`DESKTOP_RUNTIME_BASELINE=v018-resident` and run
+`node scripts/stage-runtime.mjs <step-code> <new-runtime-dir>` from `Desktop/`
+with the staging script's pinned Windows Node version. It refuses an in-place
+replacement and checks the source hashes before building.
+
+From the same Desktop checkout:
+
+1. Run `verify-windows-resident-job.mjs` and `verify-resident-step-executor.mjs`
+   against the staged helper and bundle. The latter runs overlapping real RPC
+   prompts through both projects with a local model fixture and native tools.
+2. Run `verify-resident-desktop-update.mjs` on both `same` and `different` from
+   an isolated profile. Run `verify-v018-process-electron.mjs --restart` with
+   resident execution enabled and disabled; use the printed receipt, not
+   window title or timing, to identify the active backend.
+3. Run `verify-resident-switch-performance.mjs <new-evidence-dir> <main-Desktop> <resident-Desktop>`.
+   Compare serial alternating pairs on the same machine and same pinned Node.
+   Report first host startup separately. The cold gate is the P95 from click
+   to **native prompt ACK**, not generated-token latency. Compare warm ACK,
+   history readability and process-tree working sets on the same session set.
+
+For a local package, build from a committed Desktop head, point
+`DESKTOP_VERIFY_RUNTIME` at the staged overlay, and run
+`node scripts/package-verification.mjs <new-output-dir> --dir` from `Desktop/`.
+Run its `launch-resident-verification.ps1` next to the package to start the
+preview with a persistent, separate `test-profile`. The new test profile keeps
+Ask and starts with the managed StepPage service off so it does not hide the
+resident path. Enabling features that need the dedicated CLI still works
+through fallback. Use an empty test project first. Close the preview before
+using `-Legacy` to compare on that same profile. Opening the EXE without an
+explicit separate profile is refused even when resident execution is off.
+Do not reuse a daily Desktop or personal Step Code profile. This is an
+unpacked, unsigned preview, not installation, release, macOS, or account
+verification.

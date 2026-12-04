@@ -41,11 +41,18 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   retirement is confirmed, users can explicitly reopen history. An in-flight
   request is not automatically replayed, and a crash is not a plugin-update
   authorization. A separate legacy session is not part of the shared process.
+- If only a generation's Job keeper exits, use Restart Runtime or close and
+  reopen that session. Keeper loss is not detected automatically. Retirement
+  without restarting the shared host requires the endpoint to settle, the
+  keeper to exit, and the named Job to disappear.
+  An empty but still-present Job blocks recovery. This proof never authorizes
+  a plugin write, which still requires a normal keeper release and an
+  independent native verification.
 - After a generation is admitted, a recognized Windows linked worktree can
   start its advisory branch lookup in that same Job while Desktop binds.
   The first prompt still verifies current metadata before reusing the result.
   No lookup, process, or verdict is shared across sessions or generations.
-  Closing cancels the optional lookup and still requires native Job release.
+  Closing cancels the optional lookup and still requires proof of Job retirement.
 
 ## Reproduce
 
@@ -62,14 +69,18 @@ From the same Desktop checkout:
 1. Run `verify-windows-resident-job.mjs` and `verify-resident-step-executor.mjs`
    against the staged helper and bundle. The latter runs overlapping real RPC
    prompts through both projects with a local model fixture and native tools.
+   It also checks retry after keeper loss with a retained Job handle, blocked
+   duplicate writers, and reopening without interrupting the peer generation.
 2. Run `verify-resident-desktop-update.mjs` on both `same` and `different`
    with `--crash`. For package acceptance, pass the exact unpacked EXE to
    these checks and `verify-resident-profile-guard.mjs`. Point
    `DESKTOP_VERIFY_EXE` at that EXE and run `verify-v018-process-electron.mjs`
    with `--restart --resident` and `--restart --legacy`. These runs verify
    the native execution route, normal quit, and the unchanged Windows shortcuts
-   and toast registration across a background approval. Run `verify-resident-launcher.mjs`
-   against the delivered launcher to check separate profile and mode selection;
+   and toast registration across a background approval. The guarded plugin
+   update must reject a keeper-exit receipt and leave the installed files intact.
+   Run `verify-resident-launcher.mjs` against the delivered launcher to check
+   separate profile and mode selection;
    the launcher's simulated Windows session-end is not a normal quit test.
 3. Run `verify-resident-switch-performance.mjs <new-evidence-dir> <main-Desktop> <resident-Desktop>`.
    Run separately for a regular directory, `--git`, and `--linked-worktree`.

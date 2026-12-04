@@ -87,13 +87,14 @@ const proveMembers = async ({ job, process: member }) => {
 const identifyJob = async (member, ownerPid) => {
   const wrapper = await processInfo(member.ppid);
   assert.equal(relative(helper, await realpath(wrapper.ExecutablePath)), '', 'MCP was not launched by the candidate helper');
-  const job = wrapper.CommandLine.match(/(?:^|\s)"?launch"?\s+"?(Local\\DFSC-[a-f0-9-]{36})(?="|\s)/)?.[1];
-  assert.ok(job, 'Missing resident generation Job name');
+  const launch = wrapper.CommandLine.match(/(?:^|\s)"?launch"?\s+"?(Local\\DFSC-[a-f0-9-]{36})"?\s+"?([1-9]\d*)"?\s+"?([1-9]\d{0,18})"?(?=\s|$)/);
+  assert.ok(launch, 'Missing resident generation Job or keeper identity');
+  const [, job, pid, started] = launch;
   const host = await processInfo(wrapper.ParentProcessId);
   assert.equal(host.ParentProcessId, ownerPid, 'Fixture does not belong to this Electron main');
   assert.equal(relative(node, await realpath(host.ExecutablePath)), '');
   assert.match(host.CommandLine, /(?:^|\s)"?--desktop-resident-stdio"?(?:\s|$)/);
-  const result = { job, host: host.ProcessId, process: member };
+  const result = { job, host: host.ProcessId, keeper: { pid: Number(pid), started }, process: member };
   await proveMembers(result);
   return result;
 };
@@ -118,6 +119,51 @@ const proveGone = async old => {
   await proveReleased(old);
   await waitForGoneJob(old.job);
 };
+
+async function exitOwnedKeeper(lane, peer, ownerPid) {
+  const { keeper: { pid, started }, host, job } = lane;
+  assert.equal(host, peer.host);
+  assert.notEqual(job, peer.job);
+  assert.ok(![ownerPid, host, peer.keeper.pid, process.pid].includes(pid), 'Only the fixture A keeper may be stopped');
+  const row = await processInfo(pid);
+  assert.equal(row.ParentProcessId, host, 'Keeper is not a direct child of the fixture resident host');
+  assert.equal(relative(helper, await realpath(row.ExecutablePath)), '', 'Keeper is not the candidate helper');
+  assert.equal(row.CommandLine.match(/(?:^|\s)"?hold"?\s+"?(Local\\DFSC-[a-f0-9-]{36})"?\s*$/)?.[1], job);
+  // The wrapper records the keeper's exact birth FILETIME. Check it and
+  // terminate through a single native process handle, never a bare PID.
+  const code = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class FixtureKeeperExit {
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr process, out long birth, out long exit, out long kernel, out long user);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
+  public static void Stop(uint pid, long expectedBirth) {
+    var handle = OpenProcess(0x101001, false, pid);
+    if (handle == IntPtr.Zero) throw new Win32Exception();
+    try {
+      long birth, exit, kernel, user;
+      if (!GetProcessTimes(handle, out birth, out exit, out kernel, out user)) throw new Win32Exception();
+      if (birth != expectedBirth || WaitForSingleObject(handle, 0) != 258)
+        throw new InvalidOperationException("Fixture keeper identity is no longer live");
+      if (!TerminateProcess(handle, 1)) throw new Win32Exception();
+      if (WaitForSingleObject(handle, 5000) != 0) throw new InvalidOperationException("Fixture keeper did not exit");
+    } finally { CloseHandle(handle); }
+  }
+}
+'@
+[FixtureKeeperExit]::Stop([uint32]$env:DFSC_VERIFY_KEEPER_PID, [long]$env:DFSC_VERIFY_KEEPER_START)
+`;
+  await exec(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(code, 'utf16le').toString('base64')], {
+    ...process.env, DFSC_VERIFY_KEEPER_PID: String(pid), DFSC_VERIFY_KEEPER_START: started,
+  });
+}
 
 // Keep a query-only handle alive across a real host exit. An empty named Job
 // is distinguishable from a released one, even without any live payload.
@@ -253,7 +299,7 @@ const observeRetryWire = () => app.evaluate(() => {
     rejectedPrompts: 0, restoredLeaves: [], hostPids: [], ambiguousSends: 0, lostAcks: 0,
     openWrites: [], closeWrites: [], shortenedCloseWaits: 0,
   };
-  let deliverClose;
+  let deliverClose, forwardKeeperClose;
   globalThis.setTimeout = function (fn, ms, ...args) {
     if (trace.holdCloseJob && ms === 75_000) {
       trace.shortenedCloseWaits++;
@@ -267,7 +313,7 @@ const observeRetryWire = () => app.evaluate(() => {
     hosts.set(child.pid, child);
     child.once('close', () => { hosts.delete(child.pid); });
     trace.hostPids.push(child.pid);
-    let lostAckId, lostOpen, heldClose;
+    let lostAckId, lostOpen, heldClose, keeperClose;
     const write = child.stdin.write;
     child.stdin.write = function (...values) {
       try {
@@ -276,6 +322,13 @@ const observeRetryWire = () => app.evaluate(() => {
         if (frame.op === 'close') {
           trace.closeWrites.push({ id: frame.id, job: frame.job });
           if (frame.job === trace.holdCloseJob) heldClose = { id: frame.id, job: frame.job };
+          if (frame.job === trace.keeperExitJob) {
+            if (!forwardKeeperClose) {
+              keeperClose = trace.keeperExitClose = { id: frame.id, job: frame.job };
+              forwardKeeperClose = () => write.apply(this, values);
+            }
+            return true;
+          }
         } else if (frame.op === 'open') {
           const sessionId = frame.sessionFile ? basename(frame.sessionFile, '.jsonl') : frame.sessionId;
           trace.openWrites.push({ id: frame.id, sessionId, job: frame.job });
@@ -305,7 +358,7 @@ const observeRetryWire = () => app.evaluate(() => {
       while ((newline = buffered.indexOf(10)) >= 0) {
         const line = buffered.subarray(0, newline + 1);
         buffered = buffered.subarray(newline + 1);
-        if (lostAckId || lostOpen || heldClose) {
+        if (lostAckId || lostOpen || heldClose || keeperClose) {
           try {
             const frame = JSON.parse(line.toString('utf8'));
             if (frame.op === 'rpc' && frame.message?.type === 'response' && frame.message?.id === lostAckId) {
@@ -320,6 +373,10 @@ const observeRetryWire = () => app.evaluate(() => {
               trace.heldClose = { ...heldClose, ok: frame.ok, proof: frame.data };
               deliverClose = () => emit.call(this, event, line, ...rest);
               continue;
+            }
+            if (frame.op === 'result' && frame.id === keeperClose?.id) {
+              trace.keeperExitResult = { ...keeperClose, ok: frame.ok, proof: frame.data };
+              keeperClose = undefined;
             }
           } catch { /* Forward all unrelated output. */ }
         }
@@ -343,12 +400,21 @@ const observeRetryWire = () => app.evaluate(() => {
     }
   };
   globalThis.deliverResidentClose = resumeClose;
+  const resumeKeeperClose = () => {
+    delete trace.keeperExitJob;
+    const send = forwardKeeperClose;
+    forwardKeeperClose = undefined;
+    send?.();
+  };
+  globalThis.forwardResidentKeeperClose = resumeKeeperClose;
   globalThis.restoreResidentRetrySpawn = () => {
     resumeClose();
+    resumeKeeperClose();
     childProcess.spawn = spawn;
     globalThis.setTimeout = setTimeout;
     delete globalThis.crashOwnedResidentHost;
     delete globalThis.deliverResidentClose;
+    delete globalThis.forwardResidentKeeperClose;
   };
 });
 
@@ -505,7 +571,8 @@ try {
   done();
 
   mark('refuse both fresh and stale update consent while B streams');
-  const installation = await readJson(join(storage, 'desktop-plugins', 'installations.json'));
+  const installationsPath = join(storage, 'desktop-plugins', 'installations.json');
+  const installation = await readJson(installationsPath);
   const record = installation.installations.find(row => row.id === id);
   assert.ok(record?.folder && !/[\\/]/.test(record.folder));
   const installedManifest = join(storage, 'plugins', record.folder, 'step.plugin.json');
@@ -610,6 +677,67 @@ try {
   assert.equal(oldA.process.version, '1.0.1');
   assert.equal((await trace()).closeDelivered, true);
   await navigate(b);
+  done();
+
+  mark('deny publication if A keeper exits after update admission and recover A explicitly');
+  const armed = await preflight();
+  assert.equal(armed.readiness, 'needs-release', JSON.stringify(armed));
+  assert.deepEqual(armed.sessions.map(row => row.sessionId), [a.sessionId]);
+  const failedA = oldA;
+  const targetDirectory = dirname(installedManifest);
+  const packageBeforeKeeperExit = await sha256Tree(targetDirectory);
+  const installationsBeforeKeeperExit = await readFile(installationsPath);
+  const opensBeforeKeeperExit = await openWritesForA();
+  const keeperPublication = await watchPublication(targetDirectory, failedA, originalB, 'keeper-exit-publication');
+  let keeperResult, keeperFrame;
+  try {
+    await app.evaluate((_, job) => { globalThis.residentRetryTrace.keeperExitJob = job; }, failedA.job);
+    const applying = apply(armed.token).then(value => ({ value }), error => ({ error }));
+    // The selected release must reach the real close pipe after guarded preflight.
+    // Hold only that send until Windows confirms the exact keeper has exited.
+    try {
+      keeperFrame = await wait(async () => (await trace()).keeperExitClose, 'guarded update reached A close');
+      assert.equal(keeperFrame.job, failedA.job);
+      await exitOwnedKeeper(failedA, originalB, owner.pid);
+    } finally {
+      await app.evaluate(() => globalThis.forwardResidentKeeperClose());
+      keeperResult = await applying;
+    }
+  } finally { receipt.keeperExitPublication = await keeperPublication(); }
+  if (keeperResult.error) throw keeperResult.error;
+  const refusedKeeper = keeperResult.value;
+  assert.equal(refusedKeeper.installation, 'unchanged', JSON.stringify(refusedKeeper));
+  assert.equal(refusedKeeper.phase, 'attention', JSON.stringify(refusedKeeper));
+  assert.equal(refusedKeeper.error, 'capability:release-unconfirmed', JSON.stringify(refusedKeeper));
+  assert.deepEqual(refusedKeeper.sessions.map(({ sessionId, restoration }) => ({ sessionId, restoration })),
+    [{ sessionId: a.sessionId, restoration: 'unknown' }], 'An abnormal close must not produce an update restoration lease');
+  const keeperTrace = await trace();
+  assert.deepEqual(keeperTrace.closeWrites.filter(row => row.job === failedA.job), [keeperFrame]);
+  assert.deepEqual(keeperTrace.keeperExitResult, { ...keeperFrame, ok: true, proof: { job: failedA.job, retired: 'keeper-exit' } });
+  assert.deepEqual(receipt.keeperExitPublication, [], 'No live package rename may follow abnormal cleanup');
+  assert.equal(await sha256Tree(targetDirectory), packageBeforeKeeperExit, 'A keeper exit changed installed package files');
+  assert.deepEqual(await readFile(installationsPath), installationsBeforeKeeperExit, 'A keeper exit changed the installation receipt');
+  assert.deepEqual(await openWritesForA(), opensBeforeKeeperExit, 'Abnormal cleanup must not automatically reopen A');
+  const afterKeeperExit = await snapshot();
+  assert.equal(afterKeeperExit.runtimeId, bId);
+  assert.equal(afterKeeperExit.runtimes.find(row => row.runtimeId === aId)?.status, 'failed');
+  await proveGone(failedA);
+  const bAfterKeeperExit = await identifyJob(await useTool(b, a, bId, controlTool, 'B control after A keeper exit'), owner.pid);
+  assert.deepEqual(bAfterKeeperExit, originalB, 'A keeper exit changed B process tree, generation Job or resident PID');
+  const recoveredAfterKeeperExit = await navigate(a);
+  assert.notEqual(recoveredAfterKeeperExit.runtimeId, aId);
+  assert.match(JSON.stringify(recoveredAfterKeeperExit.messages), new RegExp(a.seed));
+  assert.equal((await openWritesForA()).length, opensBeforeKeeperExit.length + 1, 'Exactly one replacement A may open');
+  aId = recoveredAfterKeeperExit.runtimeId;
+  await loaded(aId, targetService);
+  oldA = await identifyJob(await useTool(a, b, aId, targetTool, 'P1 after abnormal close and explicit reopen'), owner.pid);
+  assert.equal(oldA.host, failedA.host);
+  assert.notEqual(oldA.job, failedA.job);
+  assert.equal(oldA.process.version, '1.0.1');
+  assert.deepEqual((await trace()).hostPids, [originalB.host], 'Abnormal lane retirement must not restart the host');
+  await navigate(b);
+  receipt.keeperExit = { refused: refusedKeeper.error, oldJob: failedA.job, newJob: oldA.job,
+    sameHost: oldA.host, peerUnchanged: true, explicitReopen: true, noPublication: true };
   done();
 
   mark('commit P2 after target-only release and preserve B generation');
@@ -882,7 +1010,7 @@ try {
   if (!receipt.cleanupErrors) await clean('remove disposable profile', () => removeTestProfile(profile));
   receipt.pageErrors = errors;
   receipt.passed = !receipt.error && !receipt.cleanupErrors && !receipt.pageErrors.length
-    && receipt.checks.length === (verifyCrash ? 6 : 5);
+    && receipt.checks.length === (verifyCrash ? 7 : 6);
   await writeJson(join(evidence, 'acceptance.json'), receipt);
   if (!receipt.passed) console.error(receipt.error ?? receipt.cleanupErrors
     ?? (receipt.pageErrors.length ? receipt.pageErrors : 'Not all Desktop acceptance checks completed'));

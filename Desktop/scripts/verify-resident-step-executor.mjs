@@ -519,6 +519,148 @@ async function proveDead(member) {
   await wait(() => members.every(row => !alive(row.pid)), 'actual fixture PIDs terminated');
 }
 
+function nativeJobStatus(job) {
+  return command(jobExecutable, ['verify-empty', job], jobOptions).then(() => 'empty', error => {
+    if (error.code === 1) return 'active';
+    if (error.code === 2) return 'missing';
+    throw error;
+  });
+}
+
+async function holdJobThroughKeeperExit(job) {
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+$name = $env:DFSC_FIXTURE_JOB
+$exe = $env:DFSC_FIXTURE_JOB_EXE
+$parent = [int]$env:DFSC_FIXTURE_HOST_PID
+$rows = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parent" | Where-Object {
+  $_.ExecutablePath -ieq $exe -and $_.CommandLine -match ('\s+hold\s+"?' + [regex]::Escape($name) + '"?$')
+})
+if ($rows.Count -ne 1) { throw 'Expected exactly one owned keeper for this generation' }
+$keeper = [Diagnostics.Process]::GetProcessById([int]$rows[0].ProcessId)
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class FixtureJobHandle {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
+  [DllImport("kernel32.dll")]
+  public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+$handle = [FixtureJobHandle]::OpenJobObject(4, $false, $name)
+if ($handle -eq [IntPtr]::Zero) { throw 'Could not retain the fixture generation Job' }
+try {
+  # Pin the OS handle used by Kill, and compare at CIM's microsecond precision.
+  $null = $keeper.Handle
+  if ($keeper.MainModule.FileName -ine $exe -or
+      [Math]::Abs(($keeper.StartTime.ToUniversalTime() - $rows[0].CreationDate.ToUniversalTime()).Ticks) -ge 10) {
+    throw 'Fixture keeper identity changed'
+  }
+  $keeper.Kill()
+  if (-not $keeper.WaitForExit(5000)) { throw 'Fixture keeper exit was not observed' }
+  [Console]::WriteLine('retained:' + $keeper.Id)
+  [Console]::Out.Flush()
+  $null = [Console]::ReadLine()
+} finally {
+  $keeper.Dispose()
+  if (-not [FixtureJobHandle]::CloseHandle($handle)) { throw 'Could not release the fixture query handle' }
+}`;
+  const child = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64')], {
+    env: { ...hostEnv, DFSC_FIXTURE_JOB: job, DFSC_FIXTURE_JOB_EXE: jobExecutable,
+      DFSC_FIXTURE_HOST_PID: String(host.child.pid) },
+    windowsHide: true, stdio: 'pipe',
+  });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
+  child.stdin.on('error', () => {});
+  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
+  const ready = new Promise((resolve, reject) => {
+    lines.once('line', resolve);
+    child.once('error', reject);
+    void closed.then(() => reject(new Error(`Fixture Job holder exited before ready: ${stderr}`)));
+  });
+  const release = async () => {
+    child.stdin.end();
+    try {
+      assert.deepEqual(await within(closed, 'fixture Job holder exit', 5000), { code: 0, signal: null }, stderr);
+    } catch (error) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await within(closed, 'fixture Job holder termination', 5000);
+      throw error;
+    } finally { lines.close(); }
+  };
+  try {
+    const receipt = await within(ready, 'exact fixture keeper exit with Job handle retained', 20000);
+    const match = /^retained:([1-9][0-9]*)$/.exec(receipt);
+    assert.ok(match, `Unexpected fixture Job holder response: ${receipt}`);
+    return { keeperPid: Number(match[1]), release };
+  } catch (error) {
+    await release().catch(() => {});
+    throw error;
+  }
+}
+
+async function verifyKeeperLoss(projectA, projectB) {
+  const [a, b] = await Promise.all([seedSession(projectA, 'keeper-loss-a'), seedSession(projectB, 'keeper-loss-peer')]);
+  const [original, peer] = await Promise.all([open(a), open(b)]);
+  const [aProcess, bProcess] = await Promise.all([identify(a, b, 'keeper-loss MCP'), identify(b, a, 'keeper-loss peer MCP')]);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+  const bRun = turn(b, a, 'peer stream across keeper loss', { hold: true });
+  await started(bRun);
+
+  const stale = { ...a };
+  const holder = await holdJobThroughKeeperExit(stale.job);
+  let retainedCloseMs;
+  try {
+    await proveDead(aProcess);
+    assert.equal(await nativeJobStatus(stale.job), 'empty', 'The old Job must exist with zero active processes');
+    const closing = host.exchange({ op: 'close', ...closeFields(stale) }, { timeout: 60000 });
+    const [closeAttempt, whileClosing] = await Promise.all([closing, host.rpc(stale, 'get_state')]);
+    assert.equal(whileClosing.value.success, false, 'Closing must fence the old generation immediately');
+    assert.equal(closeAttempt.value.ok, false, 'A retained zero-count Job is not evidence of retirement');
+    assert.equal(closeAttempt.value.code, 'release-unconfirmed', JSON.stringify(closeAttempt.value));
+    retainedCloseMs = closeAttempt.elapsedMs;
+    assert.equal(await nativeJobStatus(stale.job), 'empty');
+    assert.equal((await host.rpc(stale, 'get_state')).value.success, false, 'Failed close must not reenable old RPC');
+    const duplicate = { ...stale, key: randomUUID(), job: reserveJob() };
+    const { value: refused } = await host.exchange({ op: 'open', ...openFields(duplicate) });
+    assert.equal(refused.code, 'open-failed');
+    assert.match(refused.message, /open resident writer/);
+    assert.equal((await host.call(b, 'get_state')).isStreaming, true);
+  } finally {
+    await holder.release();
+  }
+
+  await wait(async () => await nativeJobStatus(stale.job) === 'missing', 'retained Job disappears');
+  const retirement = await host.control('close', closeFields(stale), 60000);
+  assert.deepEqual(retirement, { job: stale.job, retired: 'keeper-exit' });
+  advanceGeneration(a);
+  a.hookTickets.clear();
+  const reopened = await open(a);
+  assert.equal(reopened.pid, original.pid, 'Only the failed generation should be replaced');
+  assert.notEqual(reopened.startupEpoch, original.startupEpoch);
+  assert.notEqual(reopened.job, stale.job);
+  assert.deepEqual(await host.control('close', closeFields(stale)), retirement,
+    'A stale close can only return its own retirement proof');
+  assert.equal((await host.rpc(stale, 'get_state')).value.success, false);
+  const restored = await host.call(a, 'get_messages');
+  const history = restored.messages.filter(message => message.role === 'user').map(message => text(message.content));
+  assert.ok(history.includes(a.seed) && !history.includes(b.seed), 'The same A history reopens without peer history');
+  await close(a);
+  await proveOwned(b, bProcess);
+  assert.equal((await host.call(b, 'get_state')).desktopStartup.startupEpoch, peer.startupEpoch);
+  assert.equal(bRun.plan.closed, undefined, 'A keeper loss and recovery must not terminate B');
+  await host.event(b, host.records.length, event => delta(event, bRun), 'original B delta after A keeper loss and recovery');
+  bRun.plan.finish();
+  await settled(bRun);
+  const releaseB = await close(b);
+  await proveDead(bProcess);
+  return { keeperPid: holder.keeperPid, retainedCloseMs, retirement, reopened, releaseB, peerContinued: true };
+}
+
 async function layout(aProject, bProject, extensionFallback, launcherFallback) {
   const sameProject = aProject.cwd === bProject.cwd;
   const scenario = { sameProject, steps: {} };
@@ -775,6 +917,7 @@ try {
   await layout(shared, shared);
   host.check();
   report.fallback.legacyControl = await verifyLegacyExtension(fallback);
+  report.keeperLoss = await verifyKeeperLoss(projectA, projectB);
   report.openAndEofRaces = await verifyOpenAndEofRaces(projectA, projectB);
 } catch (error) {
   report.error = error.stack ?? String(error);
@@ -807,6 +950,7 @@ try {
   report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3
+    && report.keeperLoss?.peerContinued === true
     && report.openAndEofRaces?.eofNewOpenCancelled === true;
   // Compatibility evidence is local fixture behavior, not model/packaging or
   // click-to-ACK performance acceptance for Desktop.

@@ -22,6 +22,7 @@ const generationEnv = new Set([
 ]);
 type Pending = { receive: (message: any) => void; fail: (error: Error) => void };
 type Control = { ok: boolean; code?: string; message?: string; data?: any };
+type ReleaseKind = 'native' | 'keeper-exit' | 'unopened';
 
 class ResidentEngine {
   readonly lanes = new Map<string, ResidentLane>();
@@ -115,7 +116,8 @@ class ResidentLane {
   private pending = new Map<string, Pending>();
   private released = false;
   private unavailable = false;
-  private closing?: Promise<void>;
+  private closeRequested = false;
+  private closing?: Promise<ReleaseKind>;
   private exitRecovery?: Promise<void>;
   private readonly job = `Local\\DFSC-${randomUUID()}`;
   private opened = false;
@@ -124,7 +126,7 @@ class ResidentLane {
   constructor(private host: ResidentEngine, readonly key: string, readonly generation: number,
     private emit: (event: RuntimeEvent) => void, private helper: string, private previewVerifier: string) {}
 
-  private get live() { return this.opened && this.host.live && !this.closing && !this.released && !this.unavailable; }
+  private get live() { return this.opened && this.host.live && !this.closeRequested && !this.released && !this.unavailable; }
   private get addressing() { return { key: this.key, generation: this.generation }; }
 
   async open(input: BoundRuntimeStart) {
@@ -141,9 +143,9 @@ class ResidentLane {
       },
     }, 60000);
     if (!ack.ok) {
-      const closed = ack.data?.closed === true && ack.data?.job === this.job;
-      if (closed) this.retire();
-      if (closed && ack.code === 'legacy_required' && !this.closing) return false;
+      const release = this.releaseKind(ack.data);
+      if (release) this.retire();
+      if (release === 'unopened' && ack.code === 'legacy_required' && !this.closeRequested) return false;
       throw new RpcCommandError(ack.message ?? 'Resident execution failed to open the session', { code: ack.code });
     }
     const data = ack.data;
@@ -152,28 +154,35 @@ class ResidentLane {
       throw new Error('Resident session identity was not confirmed');
     }
     this.opened = true;
-    if (this.closing || !this.host.live || this.released || this.unavailable) throw offline();
+    if (this.closeRequested || !this.host.live || this.released || this.unavailable) throw offline();
     return true;
   }
 
   receive(event: RuntimeEvent) {
-    if (this.released || this.unavailable) return;
+    if (this.released) return;
     if (event.type === 'desktop_exit') {
-      if (this.validRelease(event.release)) this.retire();
+      const release = this.releaseKind(event.release);
+      if (release === 'native' || release === 'keeper-exit') this.retire();
       this.disconnected();
       return;
     }
-    if (this.closing) return;
+    if (this.closeRequested || this.unavailable) return;
     if (event.type === 'response') this.pending.get(event.id)?.receive(event);
     else this.emit(event);
   }
 
-  private validRelease(proof: any) {
-    return proof?.active === 0 && proof.job === this.job;
+  private releaseKind(proof: unknown): ReleaseKind | undefined {
+    if (!proof || typeof proof !== 'object' || !('job' in proof) || proof.job !== this.job) return;
+    if ('retired' in proof) {
+      if (proof.retired === 'keeper-exit' && !('active' in proof) && !('closed' in proof)) return 'keeper-exit';
+      return;
+    }
+    if ('active' in proof) return proof.active === 0 && !('closed' in proof) ? 'native' : undefined;
+    if (!this.opened && 'closed' in proof && proof.closed === true) return 'unopened';
   }
 
   request(type: string, args: Record<string, unknown> = {}, timeout = 30000): Promise<any> {
-    if (!this.opened || this.closing || this.released || this.unavailable) return Promise.reject(offline());
+    if (!this.opened || this.closeRequested || this.released || this.unavailable) return Promise.reject(offline());
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const fail = (error: Error) => { this.pending.delete(id); clearTimeout(timer); reject(error); };
@@ -192,7 +201,7 @@ class ResidentLane {
   }
 
   send(command: Record<string, unknown>, reject?: (error: Error) => void) {
-    if (this.closing || this.released || this.unavailable) throw offline();
+    if (this.closeRequested || this.released || this.unavailable) throw offline();
     this.host.write({ op: 'rpc', ...this.addressing, command }, reject);
   }
 
@@ -206,7 +215,7 @@ class ResidentLane {
     if (this.unavailable) return;
     this.unavailable = true;
     for (const pending of this.pending.values()) pending.fail(offline());
-    if (!this.closing) this.emit({ type: 'desktop_exit', details: { kind: 'resident-exit' } });
+    if (!this.closeRequested) this.emit({ type: 'desktop_exit', details: { kind: 'resident-exit' } });
   }
 
   async stop() {
@@ -222,12 +231,17 @@ class ResidentLane {
   }
 
   private closeWithReceipt() {
+    this.closeRequested = true;
     const closing = this.closing ??= Promise.resolve().then(async () => {
       for (const pending of this.pending.values()) pending.fail(offline());
       const ack = await this.host.control({ op: 'close', ...this.addressing, job: this.job });
-      const unopened = !this.opened && ack.data?.closed === true && ack.data?.job === this.job;
-      if (!ack.ok || !(this.validRelease(ack.data) || unopened)) throw releaseUnconfirmed();
+      const release = ack.ok ? this.releaseKind(ack.data) : undefined;
+      if (!release) throw releaseUnconfirmed();
       this.retire();
+      return release;
+    }).catch(error => {
+      this.closing = undefined;
+      throw error;
     });
     // A caller can time out without losing the one correlated release receipt.
     return bounded(closing, 75000, 'Resident close request timed out');
@@ -267,8 +281,8 @@ class ResidentLane {
 
   async stopForUpdate() {
     const job = this.job;
-    if (!this.opened || this.closing || this.released || this.unavailable || !this.host.live) throw releaseUnconfirmed();
-    await this.closeWithReceipt();
+    if (!this.opened || this.closeRequested || this.released || this.unavailable || !this.host.live) throw releaseUnconfirmed();
+    if (await this.closeWithReceipt() !== 'native') throw releaseUnconfirmed();
     // A transport receipt does not authorize a file write until the existing
     // native verifier independently confirms that this named Job drained.
     await this.verifyRelease(job);

@@ -501,8 +501,8 @@ internal static class DfscResidentJob
         finally { Close(ref generation); }
     }
 
-    // Return 2 separately from a live zero-count Job. Only a retired invocation may be absent;
-    // a generation must remain live until its keeper produces an explicit release receipt.
+    // Return 2 separately from a live zero-count Job. After the keeper exits,
+    // the caller may prove retirement this way, but it is not a clean release receipt.
     static int VerifyEmpty(string name)
     {
         IntPtr job = OpenJobObject(JobQuery, false, name);

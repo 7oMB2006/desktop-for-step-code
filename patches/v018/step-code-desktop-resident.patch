@@ -3362,10 +3362,10 @@ index bacbe736a7df0784eb38b364f8812c11d013e6ae..78c3a48a9055c82367af83c489074cc2
  	| { id?: string; type: "set_session_name"; name: string }
 diff --git a/packages/coding-agent/src/server/desktop-resident.ts b/packages/coding-agent/src/server/desktop-resident.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c23def590
+index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e14167cf5ec0a
 --- /dev/null
 +++ b/packages/coding-agent/src/server/desktop-resident.ts
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,408 @@
 +import { realpathSync, statSync } from "node:fs";
 +import { isAbsolute, relative, sep } from "node:path";
 +import type { Readable } from "node:stream";
@@ -3381,8 +3381,8 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +import {
 +	createResidentJobName,
 +	isResidentJobName,
++	type ResidentJobRetirement,
 +	ResidentProcessOwner,
-+	type ResidentReleaseReceipt,
 +} from "../utils/resident-processes.ts";
 +
 +export interface DesktopResidentHostOptions {
@@ -3441,6 +3441,7 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +	admission: ResidentAdmission;
 +	opening?: Promise<SessionManager>;
 +	closing?: Promise<CloseReceipt>;
++	retiring?: true;
 +	jobCreationAttempted?: true;
 +	endpoint?: ReturnType<typeof createRpcEndpoint>;
 +	owner?: ResidentProcessOwner;
@@ -3450,7 +3451,7 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +	requests: Set<Promise<unknown>>;
 +}
 +
-+type CloseReceipt = ResidentReleaseReceipt | { readonly job: string; readonly closed: true };
++type CloseReceipt = ResidentJobRetirement | { readonly job: string; readonly closed: true };
 +type JobReservation = Pick<Lane, "key" | "generation"> & { receipt?: CloseReceipt };
 +
 +function isToken(value: unknown): value is string {
@@ -3480,35 +3481,44 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +		options.send({ op: "result", id, ok: false, code, message, data });
 +
 +	async function close(lane: Lane): Promise<CloseReceipt> {
++		lane.retiring = true;
 +		lane.gitCheck.abort();
-+		lane.closing ??= Promise.resolve().then(async () => {
-+			lane.endpoint?.quiesce();
-+			await lane.opening?.catch(() => {});
-+			let release: ResidentReleaseReceipt | undefined;
-+			try {
-+				if (lane.endpoint && lane.owner) {
-+					await lane.owner.run(() => withResidentAdmission(lane.admission, () => lane.endpoint?.dispose(true)));
-+					await Promise.allSettled(lane.requests);
++		lane.closing ??= Promise.resolve()
++			.then(async () => {
++				lane.endpoint?.quiesce();
++				await lane.opening?.catch(() => {});
++				let release: ResidentJobRetirement | undefined;
++				try {
++					if (lane.endpoint && lane.owner) {
++						await lane.owner.run(() => withResidentAdmission(lane.admission, () => lane.endpoint?.dispose(true)));
++						await Promise.allSettled(lane.requests);
++					}
++				} finally {
++					// Ask the native owner to retire the Job even when logical teardown fails.
++					release = await lane.owner?.release();
 +				}
-+			} finally {
-+				// Always ask the retained native owner to terminate and prove zero active
-+				// processes, even when logical teardown reports a failure.
-+				release = await lane.owner?.release();
-+			}
-+			// Keeper startup can fail after spawning. An absent owner is only
-+			// proof when opening never attempted to create the Job.
-+			if (
-+				(!release && lane.jobCreationAttempted) ||
-+				(release && (release.job !== lane.job || release.active !== 0))
-+			) {
-+				throw new Error("Resident Job release was not confirmed");
-+			}
-+			const receipt: CloseReceipt = release ?? { job: lane.job, closed: true };
-+			reservedJobs.set(lane.job, { key: lane.key, generation: lane.generation, receipt });
-+			if (lanes.get(lane.key) === lane) lanes.delete(lane.key);
-+			for (const key of lane.claims) claimed.delete(key);
-+			return receipt;
-+		});
++				// Keeper startup can fail after spawning. An absent owner is only
++				// proof when opening never attempted to create the Job.
++				if (
++					(!release && lane.jobCreationAttempted) ||
++					(release &&
++						(release.job !== lane.job ||
++							("active" in release ? release.active !== 0 : release.retired !== "keeper-exit")))
++				) {
++					throw new Error("Resident Job release was not confirmed");
++				}
++				const receipt: CloseReceipt = release ?? { job: lane.job, closed: true };
++				reservedJobs.set(lane.job, { key: lane.key, generation: lane.generation, receipt });
++				if (lanes.get(lane.key) === lane) lanes.delete(lane.key);
++				for (const key of lane.claims) claimed.delete(key);
++				return receipt;
++			})
++			.catch((error) => {
++				// Keep the lane fenced and its history reserved; an explicit retry
++				// can recheck the exact Job without admitting new work.
++				lane.closing = undefined;
++				throw error;
++			});
 +		return lane.closing;
 +	}
 +
@@ -3561,7 +3571,7 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +		const owner = lane.owner;
 +		await owner.run(() =>
 +			withResidentAdmission(lane.admission, async () => {
-+				if (lane.closing) throw new Error("Session opening was cancelled");
++				if (lane.retiring) throw new Error("Session opening was cancelled");
 +				const runtime = await options.createRuntime(manager, launch);
 +				lane.endpoint = createRpcEndpoint(runtime, {
 +					includeLiveEvents: true,
@@ -3577,10 +3587,10 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +						);
 +					},
 +				});
-+				if (lane.closing || lane.admission.ineligible)
++				if (lane.retiring || lane.admission.ineligible)
 +					throw lane.admission.ineligible ?? new Error("Session opening was cancelled");
 +				await lane.endpoint.start();
-+				if (lane.closing || lane.admission.ineligible)
++				if (lane.retiring || lane.admission.ineligible)
 +					throw lane.admission.ineligible ?? new Error("Session opening was cancelled");
 +				lane.ready = true;
 +			}),
@@ -3613,7 +3623,13 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +				return;
 +			}
 +			const reply = command.type === "extension_ui_response" || command.type === "desktop_hook_response";
-+			if (lane?.generation === generation && !lane.closing && lane.owner && lane.endpoint && (lane.ready || reply)) {
++			if (
++				lane?.generation === generation &&
++				!lane.retiring &&
++				lane.owner &&
++				lane.endpoint &&
++				(lane.ready || reply)
++			) {
 +				const received = lane.owner.run(() =>
 +					withResidentAdmission(lane.admission, () => lane.endpoint!.receive(command)),
 +				);
@@ -3718,23 +3734,25 @@ index 0000000000000000000000000000000000000000..821bde8807d1abc80a81065e89ab821c
 +			});
 +			// After admission, overlap advisory Git discovery with Desktop binding.
 +			// A failed optional read must not change this lane's fallback decision.
-+			if (!next.closing) {
++			if (!next.retiring) {
 +				next.owner?.run(() =>
 +					withResidentAdmission({}, () => primeResidentRuntimeContext(manager, next.gitCheck.signal)),
 +				);
 +			}
 +		} catch (cause) {
++			let release: CloseReceipt;
 +			try {
-+				await close(next);
++				release = await close(next);
 +			} catch {
 +				error(id, "release-unconfirmed", "Could not confirm session release after startup failure");
 +				return;
 +			}
++			const recovered = "retired" in release;
 +			error(
 +				id,
-+				next.admission.ineligible ? "legacy_required" : "open-failed",
++				!recovered && next.admission.ineligible ? "legacy_required" : "open-failed",
 +				next.admission.ineligible?.message ?? (cause instanceof Error ? cause.message : "Could not open session"),
-+				{ job: next.job, closed: true },
++				recovered ? release : { job: next.job, closed: true },
 +			);
 +		}
 +	};
@@ -5047,10 +5065,10 @@ index 0000000000000000000000000000000000000000..f7c17dca0e13313050f6fdc27fd9adbe
 +}
 diff --git a/packages/coding-agent/src/utils/resident-processes.ts b/packages/coding-agent/src/utils/resident-processes.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..fafd1e746e3c5c2b25993a6e7aca60271c39b3a4
+index 0000000000000000000000000000000000000000..a5a988d3afb21704190aeb7b0fb79ff50227a962
 --- /dev/null
 +++ b/packages/coding-agent/src/utils/resident-processes.ts
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,544 @@
 +import { AsyncLocalStorage } from "node:async_hooks";
 +import {
 +	type ChildProcess,
@@ -5219,6 +5237,8 @@ index 0000000000000000000000000000000000000000..fafd1e746e3c5c2b25993a6e7aca6027
 +	readonly active: 0;
 +}
 +
++export type ResidentJobRetirement = ResidentReleaseReceipt | { readonly job: string; readonly retired: "keeper-exit" };
++
 +interface KeeperIdentity {
 +	readonly pid: number;
 +	readonly started: string;
@@ -5301,7 +5321,8 @@ index 0000000000000000000000000000000000000000..fafd1e746e3c5c2b25993a6e7aca6027
 +	private readonly keeper: ChildProcessWithoutNullStreams;
 +	private readonly identity: KeeperIdentity;
 +	private readonly closed: Promise<ResidentReleaseReceipt | undefined>;
-+	private releasePromise?: Promise<ResidentReleaseReceipt>;
++	private releaseRequested = false;
++	private releasePromise?: Promise<ResidentJobRetirement>;
 +
 +	private constructor(input: {
 +		executable: string;
@@ -5340,21 +5361,33 @@ index 0000000000000000000000000000000000000000..fafd1e746e3c5c2b25993a6e7aca6027
 +		return processOwner.run(this, operation);
 +	}
 +
-+	release(): Promise<ResidentReleaseReceipt> {
-+		this.releasePromise ??= this.finishRelease();
++	release(): Promise<ResidentJobRetirement> {
++		this.releaseRequested = true;
++		this.releasePromise ??= this.finishRelease().catch((error) => {
++			this.releasePromise = undefined;
++			throw error;
++		});
 +		return this.releasePromise;
 +	}
 +
-+	private async finishRelease(): Promise<ResidentReleaseReceipt> {
-+		if (isPresent(this.keeper)) this.keeper.stdin.end("release\n");
++	private async finishRelease(): Promise<ResidentJobRetirement> {
++		if (isPresent(this.keeper) && !this.keeper.stdin.writableEnded) this.keeper.stdin.end("release\n");
++		let receipt: ResidentReleaseReceipt | undefined;
 +		try {
-+			const receipt = await withDeadline(this.closed, RELEASE_TIMEOUT_MS, "Resident Job release timed out");
-+			if (!receipt) throw new Error("Resident Job release was not confirmed");
-+			return receipt;
++			receipt = await withDeadline(this.closed, RELEASE_TIMEOUT_MS, "Resident Job release timed out");
 +		} catch (error) {
 +			if (isPresent(this.keeper)) this.keeper.kill();
 +			throw error;
 +		}
++		if (receipt) return receipt;
++		// A dead keeper cannot admit new launches. Still require the reserved
++		// name to disappear; a live, zero-count Job is not a retirement proof.
++		const deadline = performance.now() + STOP_TIMEOUT_MS;
++		do {
++			if ((await this.inspectJob(this.job)) === "missing") return { job: this.job, retired: "keeper-exit" };
++			await delay(25);
++		} while (performance.now() < deadline);
++		throw new Error("Resident Job release was not confirmed");
 +	}
 +
 +	private inspectJob(name: string): Promise<"empty" | "active" | "missing"> {
@@ -5396,7 +5429,7 @@ index 0000000000000000000000000000000000000000..fafd1e746e3c5c2b25993a6e7aca6027
 +		options: T,
 +		reportName?: string,
 +	): OwnedSpawnPlan<T> & { invocation: string } {
-+		if (this.releasePromise || this.keeper.killed || !isPresent(this.keeper)) {
++		if (this.releaseRequested || this.keeper.killed || !isPresent(this.keeper)) {
 +			throw new Error("Resident process owner is not live");
 +		}
 +		if (
@@ -6182,19 +6215,28 @@ index 0000000000000000000000000000000000000000..e4ff831e45814c46e3063d1b23c85e65
 +});
 diff --git a/packages/coding-agent/test/resident-job-reservation.test.ts b/packages/coding-agent/test/resident-job-reservation.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3d9988cea41caebbc7ba844666aa4ccd3f115b1
+index 0000000000000000000000000000000000000000..47ebe27df5699c9305d6ac32b7f2e15e708f88ae
 --- /dev/null
 +++ b/packages/coding-agent/test/resident-job-reservation.test.ts
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,214 @@
 +import { PassThrough } from "node:stream";
 +import { afterEach, expect, it, vi } from "vitest";
++import { requireLegacyRuntime } from "../src/core/resident-admission.ts";
 +import { nativeSessionManagerFactory } from "../src/core/session-manager-factory.ts";
-+import { serveDesktopResidentHost } from "../src/server/desktop-resident.ts";
-+import { createResidentJobName, ResidentProcessOwner } from "../src/utils/resident-processes.ts";
++import { type DesktopResidentHostOptions, serveDesktopResidentHost } from "../src/server/desktop-resident.ts";
++import {
++	createResidentJobName,
++	type ResidentJobRetirement,
++	ResidentProcessOwner,
++} from "../src/utils/resident-processes.ts";
 +
 +afterEach(() => vi.restoreAllMocks());
 +
-+function residentHostFixture() {
++function residentHostFixture(
++	createRuntime: DesktopResidentHostOptions["createRuntime"] = async () => {
++		throw new Error("This fixture must not start a runtime");
++	},
++) {
 +	const input = new PassThrough();
 +	const replies = new Map<string, (value: object) => void>();
 +	const host = serveDesktopResidentHost({
@@ -6210,9 +6252,7 @@ index 0000000000000000000000000000000000000000..c3d9988cea41caebbc7ba844666aa4cc
 +			...nativeSessionManagerFactory,
 +			create: (cwd, _sessionDir, options) => nativeSessionManagerFactory.inMemory(cwd, options),
 +		},
-+		createRuntime: async () => {
-+			throw new Error("This fixture must not start a runtime");
-+		},
++		createRuntime,
 +	});
 +	let sequence = 0;
 +	function request(frame: object, loseResponse = false): Promise<object | undefined> {
@@ -6235,7 +6275,7 @@ index 0000000000000000000000000000000000000000..c3d9988cea41caebbc7ba844666aa4cc
 +}
 +
 +function ownedJob(job: string) {
-+	const release = vi.fn(async () => ({ job, active: 0 as const }));
++	const release = vi.fn(async (): Promise<ResidentJobRetirement> => ({ job, active: 0 }));
 +	const owner: ResidentProcessOwner = Object.assign(Object.create(ResidentProcessOwner.prototype), { job, release });
 +	return { owner, release };
 +}
@@ -6328,7 +6368,7 @@ index 0000000000000000000000000000000000000000..c3d9988cea41caebbc7ba844666aa4cc
 +	if (phase === "create") create.mockRejectedValueOnce(new Error("Keeper startup not confirmed"));
 +	else {
 +		create.mockResolvedValueOnce(owner);
-+		release.mockRejectedValueOnce(new Error("Job release not confirmed"));
++		release.mockRejectedValue(new Error("Job release not confirmed"));
 +	}
 +	const { request, finish } = residentHostFixture();
 +	const exact = { key: "one", generation: 1, job };
@@ -6341,6 +6381,56 @@ index 0000000000000000000000000000000000000000..c3d9988cea41caebbc7ba844666aa4cc
 +		expect(closing).not.toHaveProperty("data");
 +	} finally {
 +		await expect(finish()).rejects.toThrow("Resident release unconfirmed");
++	}
++});
++
++it("keeps an unconfirmed generation reserved and recovers only its exact retirement proof", async () => {
++	const job = createResidentJobName();
++	const { owner, release } = ownedJob(job);
++	const retirement = { job, retired: "keeper-exit" } as const;
++	vi.spyOn(ResidentProcessOwner, "create").mockResolvedValueOnce(owner);
++	release.mockRejectedValueOnce(new Error("Job still present")).mockResolvedValueOnce(retirement);
++	const { request, finish } = residentHostFixture();
++	const exact = { key: "one", generation: 1, job };
++	try {
++		const opening = await request({ op: "open", ...exact, cwd: process.cwd() });
++		expect(opening).toMatchObject({ ok: false, code: "release-unconfirmed" });
++		expect(opening).not.toHaveProperty("data");
++		expect(await request({ op: "open", ...exact, generation: 2 })).toMatchObject({
++			ok: false,
++			code: "stale-generation",
++		});
++		expect(await request({ op: "close", ...exact, job: createResidentJobName() })).toMatchObject({
++			ok: false,
++			code: "stale-job",
++		});
++		for (let attempt = 0; attempt < 2; attempt++) {
++			expect(await request({ op: "close", ...exact })).toMatchObject({ ok: true, data: retirement });
++		}
++		expect(release).toHaveBeenCalledTimes(2);
++	} finally {
++		await finish();
++	}
++});
++
++it("does not authorize legacy fallback after an abnormal keeper exit during admission", async () => {
++	const job = createResidentJobName();
++	const { owner, release } = ownedJob(job);
++	vi.spyOn(ResidentProcessOwner, "create").mockResolvedValueOnce(owner);
++	release.mockResolvedValueOnce({ job, retired: "keeper-exit" });
++	const { request, finish } = residentHostFixture(async () => {
++		requireLegacyRuntime("Fixture requires legacy execution");
++		throw new Error("Expected resident admission");
++	});
++	const exact = { key: "one", generation: 1, job };
++	try {
++		expect(await request({ op: "open", ...exact, cwd: process.cwd() })).toMatchObject({
++			ok: false,
++			code: "open-failed",
++			data: { job, retired: "keeper-exit" },
++		});
++	} finally {
++		await finish();
 +	}
 +});
 diff --git a/packages/coding-agent/test/resident-processes.test.ts b/packages/coding-agent/test/resident-processes.test.ts

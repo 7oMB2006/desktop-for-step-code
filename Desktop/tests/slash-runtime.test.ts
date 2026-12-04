@@ -43,7 +43,8 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
       ['--include-live-events']);
     const { commands } = await rpc.request('get_commands');
     const manifest = JSON.parse(await readFile(resolve('runtime/manifest.json'), 'utf8'));
-    const { name, manifest: baseline } = await readRuntimeBaseline();
+    const { manifest: baseline } = await readRuntimeBaseline();
+    const { manifest: v018 } = await readRuntimeBaseline('v018');
     assert.equal(manifest.commit, baseline.commit);
     assert.equal(commands.some((command: { name: string }) => command.name === 'usage'), true,
       'Native Usage registration matches the staged baseline; Desktop provides its own Usage mapping');
@@ -58,7 +59,7 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
     const notifications = (events: any[]) => events.filter(event => event.method === 'notify').map(event => event.message).join('\n');
     assert.match(notifications(await prompt('/todos')), /No tasks tracked/);
     assert.match(notifications(await prompt('/workflows')), /Saved workflows: none/);
-    assert.match(notifications(await prompt('/clm')), name === 'v018' ? /CLM is off/ : /CLM revision/);
+    assert.match(notifications(await prompt('/clm')), baseline.commit === v018.commit ? /CLM is off/ : /CLM revision/);
     assert.match(notifications(await prompt('/cron list')), /No cron jobs/);
     assert.match(notifications(await prompt('/goal status')), /No goal is currently set/);
     assert.match(notifications(await prompt('/ultracode status')), /Ultracode|Ultraloop|Ultra/);

@@ -35,7 +35,10 @@ const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, ind
     trackedChanges: Boolean(await git('status', '--porcelain', '--untracked-files=no')),
     nodeSha256: await sha256(join(runtime, 'node', 'node.exe')),
     mainSha256: await sha256(join(root, 'dist', 'main.cjs')),
+    desktopDistTreeSha256: await sha256Tree(join(root, 'dist')),
     runtimeManifestSha256: await sha256(join(runtime, 'manifest.json')),
+    windowsLegacyJobSha256: await sha256(join(runtime, 'windows-runtime-job.ps1')),
+    ...(index === 0 ? {} : { windowsResidentJobSha256: await sha256(join(runtime, 'windows-resident-job.exe')) }),
     bundleSha256: await sha256(join(runtime, 'step', 'dist', 'bundle', 'step.js')),
     stepBundleTreeSha256: await sha256Tree(join(runtime, 'step', 'dist', 'bundle')),
   };
@@ -43,6 +46,7 @@ const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, ind
 assert.ok(builds[0].pin && builds[0].pin === builds[1].pin, 'The upstream Step Code pin must match');
 assert.equal(builds[0].nodeSha256, builds[1].nodeSha256, 'Both runs need the same staged Node binary');
 assert.ok(builds.every(build => !build.trackedChanges), 'Benchmark both committed Desktop builds');
+assert.notEqual(builds[0].desktopHead, builds[1].desktopHead, 'The main build is the independent worker control');
 assert.equal(builds[0].desktopHead, (await execute('git', ['merge-base', builds[0].desktopHead, builds[1].desktopHead],
   { cwd: builds[1].root, windowsHide: true })).stdout.trim(), 'Worker build must be an ancestor of the candidate');
 const evidence = resolve(evidenceArg);
@@ -290,6 +294,9 @@ async function run(build, pair) {
   const sandbox = await realpath(await mkdtemp(join(evidence, `pair-${pair}-${build.variant}-`)));
   const profile = join(sandbox, 'electron-profile');
   const home = join(sandbox, 'git-home');
+  const appData = join(home, 'AppData', 'Roaming');
+  const localAppData = join(home, 'AppData', 'Local');
+  const chromium = join(sandbox, 'chromium');
   const storage = join(profile, 'step-runtime');
   const sessions = join(storage, 'sessions');
   const cwd = join(profile, 'project');
@@ -297,7 +304,8 @@ async function run(build, pair) {
   report.runs.push(record);
   let app, model;
   try {
-    await Promise.all([sessions, cwd, home, join(storage, 'plugins')].map(path => mkdir(path, { recursive: true })));
+    await Promise.all([sessions, cwd, appData, localAppData, chromium, join(storage, 'plugins')]
+      .map(path => mkdir(path, { recursive: true })));
     await writeJson(join(profile, 'preferences.json'), {
       language: 'en', theme: 'light', workspaces: [cwd], workspace: cwd,
       autoCheckUpdates: false, autoGenerateSessionTitles: false,
@@ -315,10 +323,11 @@ async function run(build, pair) {
       DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-steppage-bundle.mjs'),
       DFSC_RESIDENT_EXECUTOR: build.variant === 'resident' ? '1' : '0',
     };
-    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT|GIT_|HOME(?:PATH|DRIVE)?$|USERPROFILE$|XDG_CONFIG_HOME$)/i.test(key)
+    for (const key of Object.keys(env)) if (/^(ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|NODE_OPTIONS|STEP|PI_|AI_AGENT|GIT_|HOME(?:PATH|DRIVE)?$|USERPROFILE$|APPDATA$|LOCALAPPDATA$|XDG_CONFIG_HOME$)/i.test(key)
       || /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|COOKIE)$/i.test(key)) delete env[key];
-    // Isolate Git's normal discovery without pointing it at the operator's home.
-    Object.assign(env, { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
+    // Git and Electron probe the simulated Windows home before selecting the test profile.
+    Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: appData, LOCALAPPDATA: localAppData,
+      XDG_CONFIG_HOME: home, GIT_CONFIG_NOSYSTEM: '1' });
     if (gitProject) {
       const repository = linkedProject ? join(sandbox, 'source-repository') : cwd;
       if (linkedProject) await mkdir(repository);
@@ -329,7 +338,8 @@ async function run(build, pair) {
       if (linkedProject)
         await git(['worktree', 'add', '--quiet', '--no-checkout', '--no-guess-remote', '--no-track', '-b', gitBranch, cwd, 'HEAD']);
     }
-    app = await electron.launch({ executablePath: electronPath, args: [build.root], cwd: build.root, env, timeout: 60_000 });
+    app = await electron.launch({ executablePath: electronPath, args: [build.root, `--user-data-dir=${chromium}`],
+      cwd: build.root, env, timeout: 60_000 });
     const page = await app.firstWindow();
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));

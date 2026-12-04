@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -23,7 +23,8 @@ test('only an explicit key on the canonical managed StepPage declaration can aut
 });
 
 test('the pinned stdio client receives only a dedicated environment and projects bounded fixed-operation results', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'dfsc-sites-'));
+  const root = await mkdtemp(join(tmpdir(), 'dfsc-sites-'));
+  const storage = join(root, 'storage'), home = join(root, 'home');
   const faviconRequests: string[] = [];
   const connect = (key: string) => new SiteService(async () => true, async () => ({ key }),
     (key, work) => withSiteMcp({ node: process.execPath, bundle, home, key, timeout: 5000 }, work), async url => {
@@ -31,6 +32,8 @@ test('the pinned stdio client receives only a dedicated environment and projects
       return 'data:image/svg+xml;base64,PHN2Zy8+';
     });
   try {
+    await mkdir(storage);
+    await symlink(storage, home, process.platform === 'win32' ? 'junction' : 'dir');
     const env = siteMcpEnvironment(home, 'fixture-site-access', { NODE_OPTIONS: 'untrusted', HTTP_PROXY: 'untrusted',
       STEPFUN_API_KEY: 'untrusted', USERPROFILE: 'untrusted', OPENAI_API_KEY: 'untrusted' });
     assert.equal(env.STEPFUN_API_KEY, 'fixture-site-access');
@@ -39,7 +42,7 @@ test('the pinned stdio client receives only a dedicated environment and projects
     const service = connect('fixture-site-access');
     assert.equal(await service.favicon(id), undefined);
     const list = await service.list();
-    assert.ok(list.ok);
+    assert.ok(list.ok, list.ok ? undefined : `Site list failed: ${list.issue}`);
     assert.deepEqual(list.value.map(site => site.id), [id, '92', '93']);
     assert.equal(list.value[2].liveUrl, undefined);
     assert.deepEqual(await Promise.all([service.favicon(id), service.favicon(id), service.favicon('92'), service.favicon('93')]),
@@ -61,7 +64,7 @@ test('the pinned stdio client receives only a dedicated environment and projects
     const timeout = new SiteService(async () => true, async () => ({ key: 'fixture-hang' }),
       (key, work) => withSiteMcp({ node: process.execPath, bundle, home, key, timeout: 350 }, work));
     assert.deepEqual(await timeout.list(), { ok: false, issue: 'unavailable' });
-  } finally { await rm(home, { recursive: true, force: true }); }
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('rejects invalid identities and non-public preview URLs before invoking the browser', () => {

@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 
 if (process.argv.includes('--version')) { console.log('1.0.0'); process.exit(0); }
@@ -28,7 +28,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     send(id, { isError: true, content: [{ type: 'text', text: 'Unauthorized: STEPFUN_API_KEY' }] });
     continue;
   }
-  if (process.cwd() !== home || process.env.OPENAI_API_KEY || process.env.NODE_OPTIONS || process.env.HTTP_PROXY
+  // macOS may expose a symlinked temp path in HOME and its resolved path in cwd.
+  if (realpathSync(process.cwd()) !== realpathSync(home) || process.env.OPENAI_API_KEY || process.env.NODE_OPTIONS || process.env.HTTP_PROXY
     || process.env.APPDATA !== home || process.env.TMP !== home || process.env.USERPROFILE !== home) process.exit(3);
   const args = params.arguments;
   let value;

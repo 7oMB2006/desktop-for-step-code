@@ -42,6 +42,7 @@ const builds = await Promise.all([baselineArg, candidateArg].map(async (arg, ind
 }));
 assert.ok(builds[0].pin && builds[0].pin === builds[1].pin, 'The upstream Step Code pin must match');
 assert.equal(builds[0].nodeSha256, builds[1].nodeSha256, 'Both runs need the same staged Node binary');
+assert.ok(builds.every(build => !build.trackedChanges), 'Benchmark both committed Desktop builds');
 assert.equal(builds[0].desktopHead, (await execute('git', ['merge-base', builds[0].desktopHead, builds[1].desktopHead],
   { cwd: builds[1].root, windowsHide: true })).stdout.trim(), 'Worker build must be an ancestor of the candidate');
 const evidence = resolve(evidenceArg);
@@ -55,6 +56,8 @@ const report = { builds, pairs, targetsPerPair, project: linkedProject ? 'linked
     first: 'First session click to successful native prompt ACK (app already showing the session list)',
     history: 'Click to saved message in the visible transcript viewport',
     draftEditable: 'Click to editable draft; it can precede runtime binding and Send enablement',
+    sendEnabled: 'Click to a controlled, filled composer with Send enabled, observed on a rendering frame',
+    dispatch: 'Time from the renderer observing enabled Send to the fixture dispatching Enter',
     model: 'Send to fixture receiving the first matching model request',
     memory: 'Sum of Windows working sets of Electron main and all descendants, not unique physical memory',
   } };
@@ -233,7 +236,14 @@ async function measure(app, page, model, lane, peer, variant, phase) {
     undefined, { timeout: 60_000, polling: 'raf' });
   const composer = page.locator('.composer > .composer-input');
   await composer.fill(plan.prompt);
-  await page.locator('.composer .composer-action-button[data-action="send"]:enabled').waitFor();
+  await page.waitForFunction(prompt => {
+    const timing = window.residentSwitchTiming;
+    const composer = document.querySelector('.composer > .composer-input');
+    const send = document.querySelector('.composer .composer-action-button[data-action="send"]:enabled');
+    if (!timing?.draftEditableAt || !send || composer?.textContent !== prompt) return false;
+    timing.sendEnabledAt ??= performance.timeOrigin + performance.now();
+    return true;
+  }, plan.prompt, { timeout: 60_000, polling: 'raf' });
   await composer.press('Enter');
   await page.waitForFunction(() => window.residentSwitchTiming?.sendAt && window.residentSwitchTiming?.historyAt,
     undefined, { timeout: 60_000 });
@@ -254,6 +264,8 @@ async function measure(app, page, model, lane, peer, variant, phase) {
   assert.equal(ack.success, true);
   assert.ok(ack.ackAt >= ack.sentAt && ack.sentAt >= timing.sendAt - 3 && timing.sendAt >= timing.clickAt,
     'Inconsistent renderer and native receipt clocks');
+  assert.ok(timing.sendAt >= timing.sendEnabledAt && timing.sendEnabledAt >= timing.draftEditableAt,
+    'Enter was dispatched before the filled draft became sendable');
   if (phase === 'warm') assert.ok(binding.at < timing.clickAt, 'Warm target was reopened');
   else assert.ok(bindings.every(row => row.sessionId !== lane.sessionId || row.at >= timing.clickAt - 3),
     'Cold target was bound before the measured click');
@@ -267,6 +279,7 @@ async function measure(app, page, model, lane, peer, variant, phase) {
   assert.ok(ack.beforeHookAt === undefined || ack.beforeHookAt >= ack.sentAt && ack.beforeHookAt <= ack.ackAt);
   return { phase, sessionId: lane.sessionId, route: ack.route,
     clickToBindingMs: binding.at - timing.clickAt, clickToDraftEditableMs: timing.draftEditableAt - timing.clickAt,
+    clickToSendEnabledMs: timing.sendEnabledAt - timing.clickAt, dispatchMs: timing.sendAt - timing.sendEnabledAt,
     clickToAckMs: ack.ackAt - timing.clickAt, sendToAckMs: ack.ackAt - timing.sendAt, nativeRpcMs: ack.ackAt - ack.sentAt,
     ...(ack.beforeHookAt === undefined ? {} : { nativeBeforeHookMs: ack.beforeHookAt - ack.sentAt,
       nativeHookToAckMs: ack.ackAt - ack.beforeHookAt }),
@@ -381,7 +394,7 @@ try {
   };
   report.metrics = Object.fromEntries(builds.map(({ variant }) => [variant, Object.fromEntries(['first', 'cold', 'warm']
     .map(phase => [phase, Object.fromEntries(['clickToAckMs', 'sendToAckMs', 'nativeRpcMs', 'nativeBeforeHookMs', 'nativeHookToAckMs',
-      'sendToModelMs', 'clickToReadableMs', 'clickToDraftEditableMs']
+      'sendToModelMs', 'clickToReadableMs', 'clickToDraftEditableMs', 'clickToSendEnabledMs', 'dispatchMs']
       .map(name => [name, metric(variant, phase, name)]))]))]));
   const { worker, resident } = report.metrics;
   report.processTreeMemory = Object.fromEntries(builds.map(({ variant }) => {

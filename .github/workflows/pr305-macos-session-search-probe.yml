@@ -33,7 +33,10 @@ jobs:
           CI_MACOS_CANDIDATE_SHA256: c7ce5673d627127bfa26b33f3d50112ef5b056225a9948c00e571ff50d465771
         run: |
           test "$(uname -m)" = arm64
-          node scripts/ci-macos-policy.mjs candidate candidate
+          node --input-type=module <<'JS'
+          import { verifyCandidate } from './scripts/ci-macos-policy.mjs';
+          console.log(await verifyCandidate('candidate', process.env.CI_MACOS_COMMIT, process.env.CI_MACOS_CANDIDATE_SHA256));
+          JS
           mkdir -p Desktop/release/mac-arm64
           ditto -x -k candidate/Desktop.for.Step.Code.macos-arm64.preview.zip Desktop/release/mac-arm64
       - name: Reproduce the isolated packaged check

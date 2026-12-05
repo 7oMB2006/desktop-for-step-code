@@ -1,5 +1,6 @@
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { RpcManagementStopError, RpcProcess } from './runtime';
 import { PluginLibrary, type PluginReferenceSnapshot } from './plugin-library.mjs';
 import { withVerifiedPackage, type PackageReadScope } from './plugin-read-scope.mjs';
@@ -8,8 +9,9 @@ import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import { PluginHostBindingStore, parseHostIndependent, parseHostModels, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
-import { dataOnlyThemeFingerprint, digest, optionalFile, scanInstalled } from './plugin-files.mjs';
+import { dataOnlyThemeFingerprint, digest, optionalFile, PluginFileError, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
+import { readFrontendPackage } from './plugin-frontend-package.mjs';
 import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
 import type { PluginConfigurationInput, PluginHostRuntime, PluginHostSettings, PluginHostSettingsInput } from '../src/capabilities';
@@ -49,6 +51,7 @@ export class CapabilityService {
     validateImage?(bytes: Buffer, maxDimension?: number): boolean;
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
+    beforeFrontendReplacement?(id: string): void;
     beforeHookPluginChange?(pluginId?: string): void;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
@@ -151,6 +154,7 @@ export class CapabilityService {
       this.invalidateHookInstallations(pending.id);
       try {
         this.options.beforePluginMutation?.();
+        this.options.beforeFrontendReplacement?.(pending.id);
         await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
       }
       catch (error) { this.runtimeQuarantined = true; throw error; }
@@ -342,6 +346,26 @@ export class CapabilityService {
   desktop(ref: string) { return this.enqueue(() => this.withTarget(ref, false, async ({ plugin, descriptor }) => {
     this.assertDesktop(plugin, descriptor);
     return plugin;
+  })); }
+  frontendOwner(ref: string) {
+    const { descriptor } = this.library.referenceSnapshot(ref);
+    if (descriptor.kind !== 'installed' || descriptor.provenance !== 'recorded' || !descriptor.instance)
+      throw new Error('capability:stale');
+    return { pluginId: descriptor.id, instance: descriptor.instance, fingerprint: descriptor.fingerprint };
+  }
+  frontendTarget(ref: string, id: string) { return this.enqueue(() => this.withTarget(ref, false, async ({ plugin, descriptor }) => {
+    const owner = this.frontendOwner(ref);
+    const projected = plugin.package?.frontends?.find(candidate => candidate.id === id);
+    if (!projected) throw new Error('capability:not-found');
+    if (await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
+      throw new Error('capability:update-recovery-required');
+    const captured = await readFrontendPackage(descriptor.root, descriptor.fingerprint, id).catch(error => {
+      if (error instanceof PluginFileError && ['invalid-presentation', 'not-found', 'stale'].includes(error.code))
+        throw new Error('capability:stale');
+      throw error;
+    });
+    if (!isDeepStrictEqual(projected, captured.entry)) throw new Error('capability:stale');
+    return { ...owner, plugin: plugin.name, ...captured };
   })); }
   confirmationPlugins() { return this.enqueue(async () => {
     const catalog = await this.readCatalog();
@@ -667,7 +691,10 @@ export class CapabilityService {
         if (policy.scope === 'runtime') this.options.beforePluginMutation?.(expected?.expectedInstance);
         if (input.action === 'plugin-install' || input.action === 'plugin-remove' || input.action === 'plugin-update') {
           hookInstallationsChanged = true;
-          if (input.action !== 'plugin-install') this.invalidateHookInstallations(input.id);
+          if (input.action !== 'plugin-install') {
+            this.invalidateHookInstallations(input.id);
+            this.options.beforeFrontendReplacement?.(input.id);
+          }
         }
         return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
           policy.scope === 'runtime');

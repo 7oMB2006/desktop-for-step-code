@@ -708,11 +708,12 @@ export class BrowserTabs {
     this.render(); this.changed();
     return this.snapshot();
   }
-  layout(bounds: BrowserBounds | null, expected?: unknown) {
+  layout(bounds: BrowserBounds | null, expected?: unknown, beforeShow?: () => void) {
     const context = this.assertContext();
     if (expected !== undefined && context !== expected) return;
     const [width, height] = this.window.getContentSize();
     this.bounds = browserBounds(bounds, width, height);
+    if (this.bounds) beforeShow?.();
     if (this.bounds && this.canCreate() && !this.conversations.has(this.owner)) this.create();
     this.render();
   }
@@ -724,8 +725,12 @@ export class BrowserTabs {
     for (const tab of this.tabs.values()) {
       if (tab.view.webContents.isDestroyed()) continue;
       const visible = tab === active && !!bounds && tab.info.url !== 'about:blank' && !tab.info.error;
-      if (visible) tab.view.setBounds(bounds!);
-      tab.view.setVisible(visible);
+      if (visible && bounds) {
+        const previous = tab.view.getBounds();
+        if (bounds.x !== previous.x || bounds.y !== previous.y || bounds.width !== previous.width || bounds.height !== previous.height)
+          tab.view.setBounds(bounds);
+      }
+      if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
       const playwright = tab.playwright;
       if (playwright) void playwright.layout(this.playwrightViewport(tab)).catch(() => playwright.close());
     }

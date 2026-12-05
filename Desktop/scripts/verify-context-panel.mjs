@@ -80,7 +80,7 @@ try {
   await page.locator('.response-text').last().waitFor();
   const panel = page.getByRole('complementary', { name: '上下文', exact: true });
   const toggle = page.locator('.right-tool-rail').getByRole('button', { name: '上下文', exact: true });
-  assert.equal(await page.locator('.right-tool-rail > button').nth(1).getAttribute('aria-label'), '上下文');
+  assert.equal(await page.locator('.right-tool-rail-list > button').nth(1).getAttribute('aria-label'), '上下文');
   await toggle.click();
   await panel.waitFor();
   const motion = await panel.evaluate(element => {

@@ -53,7 +53,7 @@ export async function optionalFile(root, path, limit) {
   catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
 }
 async function readPackage(root, { entryLimit = 10000, byteLimit = 128 * 1024 * 1024,
-  fileLimit = () => byteLimit } = {}, snapshot) {
+  fileLimit = () => byteLimit } = {}, snapshot, onFile) {
   const hash = createHash('sha256');
   const files = [];
   let entries = 0, bytes = 0;
@@ -88,12 +88,13 @@ async function readPackage(root, { entryLimit = 10000, byteLimit = 128 * 1024 * 
       const { path } = batch[offset];
       hash.update(JSON.stringify([path, result.value.length])).update(result.value);
       snapshot?.files.set(path, result.value);
+      onFile?.(path, result.value);
     }
   }
   return hash.digest('hex');
 }
-export async function packageFingerprint(root) {
-  return readPackage(root);
+export async function packageFingerprint(root, onFile) {
+  return readPackage(root, undefined, undefined, onFile);
 }
 export async function packageSnapshot(root, limits) {
   const snapshot = { directories: [], files: new Map() };
@@ -105,6 +106,8 @@ export async function dataOnlyThemeFingerprint(root, id) {
     const fingerprint = await packageFingerprint(root);
     const manifest = JSON.parse((await plainFile(root, 'step.plugin.json', 32768)).toString('utf8'));
     const theme = JSON.parse((await plainFile(root, 'dfsc.theme.json', 32768)).toString('utf8'));
+    const presentation = await optionalFile(root, 'dfsc.plugin.json', 65536);
+    if (presentation && Object.hasOwn(JSON.parse(presentation.toString('utf8')), 'frontends')) return;
     let recognizedTheme = false;
     // Preserve the legacy header proof; rendering validity is checked separately.
     if (object(theme) && theme.schemaVersion === 1) recognizedTheme = theme.renderer === 'stellar-v1';

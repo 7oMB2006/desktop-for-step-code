@@ -10,5 +10,13 @@
     "changelog": "CHANGELOG.md"
   },
   "tutorials": [],
-  "links": []
+  "links": [],
+  "frontends": [
+    {
+      "id": "workbench",
+      "title": "文本整理台",
+      "entry": "frontend/index.html",
+      "surfaces": ["sidebar", "window"]
+    }
+  ]
 }

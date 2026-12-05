@@ -1,5 +1,41 @@
 # Verification
 
+## 包内插件前端与自定义右栏（2026-12-05，Windows x64）
+
+基于 `main` 的 `3fdd03e2`，沿用 v018；隔离构建比对运行时清单的全部
+97 项补丁哈希。未改 WebUI、Broker、运行时 pin 或正式用户配置。
+
+- 最终源码生产构建、类型检查、313 项插件与浏览器定向测试通过。
+  两个样例分别通过 15 和 3 项测试；CI 清单及运行器测试 40 通过、1 平台跳过。
+  初次扩大测试的 5 项失败已查明：4 项旧测试夹具未接入右栏状态，1 项缺少
+  固定运行时。补齐夹具并使用正确运行时后整组复跑通过。
+- Windows 原生验收覆盖离线页面实际安装、会话右栏与普通独窗、原 Browser
+  与 Context 面板、跨会话状态隔离、退出清理。右栏覆盖内置项显隐、拖动和
+  键盘排序、重启保序、独立固定同包两个入口，以及包图标解码、回退和拖动预览。
+  更新保留有效固定项并换图标，结束旧页面且不自动打开新页面；卸载移除入口。
+- 文本整理台在两处前端与已安装 stdio MCP 产生逐字一致的 Markdown，Skill
+  与命令仍可用。桌面巡游员原生浮窗验证透明像素、置顶、原生形状设置、位置
+  改变和找回原窗；未验证系统级点击穿透、实际跨屏操作、从宿主 Tab 进入
+  插件页面或系统剪贴板。未执行 macOS 本地验收、安装器或公开市场发布。
+
+从 `Desktop/` 复跑。先将 `DESKTOP_TEST_RUNTIME` 指向有当前 pin 的隔离运行时
+目录，再选择尚不存在的输出目录。每个验收模式在独立输出及临时 profile 中运行。
+
+```powershell
+$build = 'D:\DFSC Builds\plugin-frontends-source'
+node scripts/build-plugin-center-verification.mjs $build
+$env:DESKTOP_VERIFY_MAIN = $build
+$env:DESKTOP_VERIFY_CWD = $build
+$env:DESKTOP_VERIFY_OUTPUT = Join-Path $build 'acceptance-right-rail'
+node scripts/verify-plugin-frontends.mjs --right-rail
+```
+
+设置新的输出后可分别运行默认模式、`--right-rail-update`、`--text-workbench`
+及 Windows 的 `--with-update`（含独立浮窗）；单独检查浮窗可用 `--floating`。
+MCP/Skill 复跑见[文本整理台验收记录](../examples/community/text-workbench/VERIFICATION.md)。
+本机源码证据在 `D:/DFSC Builds/plugin-frontends-right-rail-20261205-source-r3/` 的
+`acceptance-final-*`；原 Browser、Context 回归和定向 TAP 日志另存于同名 `-r2` 目录。
+
 ## 星辰巡航客户端增强对齐 DFSC 1.0.0（2026-11-25，Windows x64）
 
 基线为 [v1.0.0 正式 Release](https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.0)

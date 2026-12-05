@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { CapabilityCatalog, PluginPackage } from '../src/capabilities';
+import { moveRightRailItem, normalizeRightRailLayout, rightRailBuiltins, rightRailPluginEntries, rightRailPluginKey,
+  toggleRightRailItem, validateRightRailLayout } from '../src/right-rail-preferences';
+
+const first = '12345678-1234-1234-1234-123456789abc';
+const replacement = '98765432-1234-1234-1234-123456789abc';
+const workbench = rightRailPluginKey(first, 'workbench');
+
+test('right rail keeps existing defaults and never selects discovered plugin entries by default', () => {
+  assert.deepEqual(normalizeRightRailLayout(), { order: rightRailBuiltins, hidden: [] });
+  assert.deepEqual(normalizeRightRailLayout({ order: ['browser', workbench, 'browser', '/wrong'], hidden: ['summary', 'summary', workbench] }),
+    { order: ['browser', workbench, ...rightRailBuiltins.filter(id => id !== 'browser')], hidden: ['summary'] });
+  assert.deepEqual(normalizeRightRailLayout({ order: '/wrong', hidden: true }), normalizeRightRailLayout());
+});
+
+test('right rail patch rejects invalid ids, non-boolean intent encoded as fields, and oversized arrays', () => {
+  for (const value of [null, [], {}, { order: ['browser'], hidden: [], open: true },
+    { order: ['127.0.0.1:8000'], hidden: [] }, { order: Array(1), hidden: [] },
+    { order: [workbench], hidden: [workbench] }, { order: Array(4097).fill('browser'), hidden: [] }])
+    assert.throws(() => validateRightRailLayout(value), /Invalid right rail layout/);
+  const valid = { order: [workbench, 'summary'], hidden: ['browser'] };
+  assert.deepEqual(validateRightRailLayout(valid), normalizeRightRailLayout(valid));
+});
+
+test('hiding, unpinning and resetting retain distinct intent', () => {
+  const defaultLayout = normalizeRightRailLayout();
+  let layout = toggleRightRailItem(defaultLayout, 'context');
+  layout = toggleRightRailItem(layout, workbench);
+  assert.ok(layout.order.includes(workbench));
+  assert.deepEqual(layout.hidden, ['context']);
+  assert.deepEqual(toggleRightRailItem(layout, 'context').hidden, []);
+  assert.ok(!toggleRightRailItem(layout, workbench).order.includes(workbench));
+  assert.ok(!defaultLayout.order.includes(workbench));
+});
+
+test('dropping after or before a distant target moves once and preserves relative order', () => {
+  const layout = toggleRightRailItem(normalizeRightRailLayout(), workbench);
+  const original = [...layout.order];
+  const moved = moveRightRailItem(layout, 'summary', layout.order, 'file', true);
+  assert.deepEqual(moved.order, ['context', 'btw', 'review', 'terminal', 'browser', 'file', 'summary', 'subagent', 'turns', workbench]);
+  assert.deepEqual(moveRightRailItem(moved, 'summary', moved.order, 'context', false), layout);
+  assert.deepEqual(layout.order, original);
+});
+
+test('moving a pin preserves hidden built-in and unavailable plugin slots', () => {
+  const unavailable = rightRailPluginKey(replacement, 'unavailable');
+  const layout = normalizeRightRailLayout({
+    order: ['summary', 'context', 'btw', unavailable, 'review', workbench, 'terminal', 'browser', 'file', 'subagent', 'turns'],
+    hidden: ['context', 'terminal'],
+  });
+  const visible = ['summary', 'btw', 'review', workbench, 'browser', 'file', 'subagent', 'turns'];
+  const moved = moveRightRailItem(layout, workbench, visible, 'summary', false);
+  assert.deepEqual(moved.order, [workbench, 'context', 'summary', unavailable, 'btw', 'review', 'terminal', 'browser', 'file', 'subagent', 'turns']);
+  assert.equal(moved.hidden, layout.hidden);
+  assert.equal(moveRightRailItem(layout, unavailable, visible, 'summary', false), layout);
+  assert.equal(moveRightRailItem(layout, workbench, visible, unavailable, true), layout);
+});
+
+test('a cancelled, unchanged, hidden or stale drop leaves the original layout object', () => {
+  const layout = toggleRightRailItem(normalizeRightRailLayout(), 'context');
+  const stale = [...layout.order, workbench];
+  assert.equal(moveRightRailItem(layout, 'summary', stale, 'summary', true), layout);
+  assert.equal(moveRightRailItem(layout, 'summary', stale, 'btw', false), layout);
+  assert.equal(moveRightRailItem(layout, 'btw', stale, 'summary', true), layout);
+  assert.equal(moveRightRailItem(layout, 'context', stale, 'btw', true), layout);
+  assert.equal(moveRightRailItem(layout, 'btw', stale, 'context', true), layout);
+  assert.equal(moveRightRailItem(layout, workbench, stale, 'btw', true), layout);
+  assert.equal(moveRightRailItem(layout, 'btw', stale, workbench, true), layout);
+});
+
+test('right rail resolves only recorded sidebar declarations, preserving pins on update but not reinstall', () => {
+  const icon = { kind: 'png', dataUrl: 'data:image/png;base64,cGx1Z2lu' } as const;
+  const catalog = (patch: Partial<PluginPackage> = {}): CapabilityCatalog => ({
+    available: [], marketplaces: [], mcp: [], skills: [], warnings: [],
+    plugins: [{ id: 'workbench-plugin', name: 'Text Tools', mcpServers: [], warnings: [], icon, package: {
+      ref: 'old-ref', installationId: first, provenance: 'recorded', documentation: {}, tutorials: [], links: [], warnings: [],
+      frontends: [{ id: 'workbench', title: 'Text Workbench', entry: 'main.html', surfaces: ['sidebar', 'window'] },
+        { id: 'other', title: 'Other', entry: 'other.html', surfaces: ['window'] }],
+      ...patch,
+    } }],
+  });
+  assert.deepEqual(rightRailPluginEntries(catalog()), [{
+    id: workbench, title: 'Text Workbench', ref: 'old-ref', entry: 'workbench', pluginName: 'Text Tools', icon,
+  }]);
+  assert.equal(rightRailPluginEntries(catalog({ ref: 'new-ref' }))[0].id, workbench);
+  assert.equal(rightRailPluginEntries(catalog({ ref: 'new-ref' }))[0].ref, 'new-ref');
+  assert.notEqual(rightRailPluginEntries(catalog({ installationId: replacement }))[0].id, workbench);
+  for (const patch of [{ installationId: undefined }, { provenance: 'unknown' }, { provenance: 'conflict' }] as const)
+    assert.deepEqual(rightRailPluginEntries(catalog(patch)), []);
+});

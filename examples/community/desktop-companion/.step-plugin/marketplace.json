@@ -1,0 +1,10 @@
+{
+  "name": "desktop-companion-demo-local",
+  "plugins": [
+    {
+      "name": "desktop-companion",
+      "source": "./plugins/desktop-companion",
+      "description": "桌面巡游员：同一套插件前端声明下的工作台与可移动桌面浮窗。本地示例。"
+    }
+  ]
+}

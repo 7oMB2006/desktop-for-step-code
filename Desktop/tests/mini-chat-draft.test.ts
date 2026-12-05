@@ -15,6 +15,7 @@ import { registeredWorkspace, sessionProject } from '../electron/workspace-manag
 import type { Model, Preferences, Snapshot } from '../src/contracts';
 import { draftLaunchChanges, emptyLaunch } from '../src/launch-state';
 import { projectSourceFolders } from '../src/project-source-folders';
+import { composerKey } from '../src/window-conversation';
 
 type Surface = 'main' | 'mini';
 const projectA = 'C:/mini-chat-fixture/project-A';
@@ -116,7 +117,8 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const context = {
     readingSelections: new Map<string, { sessionId: string }>(),
     rendererGenerations: new Map([[1, 0], [2, 0]]),
-    window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } }, browser: undefined,
+    window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } },
+    browser: undefined, pluginSidebar: undefined, composerKey,
     sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences, process,
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
     updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },

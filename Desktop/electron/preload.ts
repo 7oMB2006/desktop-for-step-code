@@ -47,6 +47,19 @@ const bridge: DesktopBridge = {
   cancelSpeech: id => invoke('cancelSpeech', id),
   surface: process.argv.includes('--desktop-plugin-window') ? 'plugin' : process.argv.includes('--desktop-mini-chat') ? 'mini' : 'main',
   pluginWindowOpen: input => invoke('pluginWindowOpen', input),
+  pluginFrontend: input => invoke('pluginFrontend', input),
+  pluginSidebarList: () => invoke('pluginSidebarList'),
+  pluginSidebarLayout: (bounds, context) => invoke('pluginSidebarLayout', bounds, context),
+  onPluginSidebarChanged: callback => {
+    const listener = (_event: unknown, snapshot: import('../src/contracts').PluginSidebarSnapshot) => callback(snapshot);
+    ipcRenderer.on('plugin-sidebar-changed', listener);
+    return () => ipcRenderer.removeListener('plugin-sidebar-changed', listener);
+  },
+  onPluginFrontendsChanged: callback => {
+    const listener = () => callback();
+    ipcRenderer.on('plugin-frontends-changed', listener);
+    return () => ipcRenderer.removeListener('plugin-frontends-changed', listener);
+  },
   pluginWindowState: () => invoke('pluginWindowState'),
   pluginWindowConfigure: () => invoke('pluginWindowConfigure'),
   hookSettings: () => invoke('hookSettings'),

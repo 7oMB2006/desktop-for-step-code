@@ -73,6 +73,7 @@ import { CronHistory } from './cron-history';
 import { PendingMessages, promptNeedsQueue } from './pending-messages';
 import { normalizeAppearance } from '../src/appearance';
 import { normalizePanelPreferences, panelPreferencePatch } from '../src/panel-preferences';
+import { normalizeRightRailLayout, validateRightRailLayout } from '../src/right-rail-preferences';
 import { normalizeInterfaceSettings, validateInterfaceSettings } from '../src/interface-presets';
 import { normalizeAccent, normalizeTheme, resolveTheme, themePreferencePatch, registerPluginThemes } from '../src/theme';
 import { ThemePacks } from './theme-packs';
@@ -124,6 +125,9 @@ import { readWorkflowCatalog } from './workflow-catalog';
 import { workflowsFromMessages, workflowIsActive } from '../src/workflow-state';
 import { TerminalSessions } from './terminal-sessions';
 import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
+import { PluginFrontends, registerPluginFrontendScheme } from './plugin-frontends';
+import { PluginSidebarDock } from './plugin-sidebar-dock';
+import type { PluginFrontendAction } from '../src/capabilities';
 import { SiteService, siteId, withSiteMcp } from './site-service';
 import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
@@ -174,6 +178,7 @@ import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
 app.setName('Desktop for Step Code');
+registerPluginFrontendScheme();
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
   { role: 'appMenu' }, { role: 'editMenu' },
   { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
@@ -233,6 +238,8 @@ const modelSelections = new ModelSelections(join(app.getPath('userData'), 'model
 let window: BrowserWindow;
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
+let pluginFrontends: PluginFrontends | undefined;
+let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
   startedAt: number; playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
@@ -329,7 +336,8 @@ const presentationRevisions = { main: 0, mini: 0 };
 const selectedDraft = (surface: Surface) => surface === 'mini' ? miniView.draft : sessionDraft;
 const draftHasContent = (id: string) => {
   const owner = { draftId: id };
-  return composers.hasInput(owner) || composers.hasPasteRecovery(owner) || browser?.hasTabs(composerKey(owner));
+  const key = composerKey(owner);
+  return composers.hasInput(owner) || composers.hasPasteRecovery(owner) || browser?.hasTabs(key) || pluginSidebar?.hasTabs(key);
 };
 const parkDraft = (surface: Surface, draft: NonNullable<typeof sessionDraft>) => {
   if (creatingDrafts.has(draft.id) || createdDrafts.has(draft.id)) return;
@@ -339,6 +347,7 @@ const parkDraft = (surface: Surface, draft: NonNullable<typeof sessionDraft>) =>
     if (parked.surfaces.size) continue;
     parkedDrafts.delete(id);
     browser?.discard(composerKey({ draftId: id }));
+    pluginSidebar?.discard(composerKey({ draftId: id }));
   }
   const parked = parkedDrafts.get(draft.id);
   if (parked) {
@@ -360,6 +369,7 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
   if (surface === 'mini') { miniView.draft = draft; miniView.runtimeId = undefined; miniView.worker = undefined; }
   else { sessionDraft = draft; runtimes.activeId = undefined; startupWorkspaceIssue = undefined; }
   browser?.sync();
+  pluginSidebar?.sync();
 };
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
 function replaceMiniRuntime(worker: SessionRuntime) {
@@ -587,6 +597,7 @@ async function refreshThemePacks() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
+  beforeFrontendReplacement: id => pluginFrontends?.invalidate(id),
   beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
   afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
@@ -910,7 +921,7 @@ function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent
   }).catch(() => {});
 }
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
-  if (event.type === 'desktop_runtimes') browser?.sync();
+  if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); }
   notifications.handle(event);
   if (event.desktopHookRunId) {
     const { desktopHookRunId: _runId, ...publicEvent } = event;
@@ -2884,6 +2895,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           await remote.shutdown();
           await externalConnectors.shutdown();
           await pluginReloads.close();
+          pluginFrontends?.invalidate();
           await Promise.all([runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), pluginHosts.close()]);
           await btwUsageLedger.flush();
           await externalTasks.flush().catch(() => crashLog.record('external-connectors', new Error('External task state could not be saved')));
@@ -3191,6 +3203,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           if (!current()) throw new Error('Task session changed during startup');
         }
         browser?.promoteDraft(browserOwner(draft), browserOwner(undefined, worker));
+        pluginSidebar?.promoteDraft(browserOwner(draft), browserOwner(undefined, worker));
         createdDrafts.set(draftId, worker.id);
         sessionTitles.register(worker);
         parkedDrafts.delete(draftId);
@@ -3286,7 +3299,16 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       }
       return browser!.action(id, action, args[2] === undefined ? undefined : text(args[2], 8192));
     }
-    case 'browserLayout': browser!.layout(args[0], args[1]); return;
+    case 'browserLayout': browser!.layout(args[0], args[1], () => pluginSidebar?.hide()); return;
+    case 'pluginSidebarList':
+      if (surface !== 'main' || !pluginSidebar) throw new Error('capability:frontend-context');
+      pluginSidebar.sync();
+      return pluginSidebar.snapshot();
+    case 'pluginSidebarLayout':
+      if (surface !== 'main' || !pluginSidebar || !Number.isSafeInteger(args[1]))
+        throw new Error('capability:frontend-context');
+      pluginSidebar.layout(args[0], args[1], () => browser?.layout(null));
+      return;
     case 'terminalList': return args[0] === undefined ? terminals.list() : terminals.list(runtimes.require(text(args[0], 80)).cwd);
     case 'terminalCreate': return terminals.create(runtimes.require(text(args[0], 80)).cwd);
     case 'terminalWrite': terminals.write(text(args[0], 80), args[1]); return;
@@ -4067,6 +4089,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             runtimes.assertSessionReleased(target.id, target.path);
             await deleteManagedSessionFile(join(dataRoot, 'sessions'), target.path);
             browser?.discard(composerKey({ sessionId: target.id }));
+            pluginSidebar?.discard(composerKey({ sessionId: target.id }));
             await conversationTiming.remove(target.id);
             usageEstimates.evict(target.id);
             await modelSelections.remove(target.id);
@@ -4121,6 +4144,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         runtimes.assertSessionReleased(target.id, target.path);
         if (target.path) await shell.trashItem(target.path);
         browser?.discard(composerKey({ sessionId: target.id }));
+        pluginSidebar?.discard(composerKey({ sessionId: target.id }));
         await workflowBindings.remove(target.id);
         usageEstimates.evict(target.id);
         sessionCatalog = sessionCatalog.filter(session => session.id !== target.id);
@@ -4820,6 +4844,48 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       await pluginWindows!.open(plugin);
       return;
     }
+    case 'pluginFrontend': {
+      if (surface !== 'main' || !pluginFrontends) throw new Error('capability:invalid-input');
+      const input = args[0] as PluginFrontendAction | undefined;
+      if (!input || typeof input !== 'object' || Array.isArray(input)
+        || typeof input.ref !== 'string' || !input.ref || input.ref.length > 80)
+        throw new Error('capability:invalid-input');
+      const only = (...keys: string[]) => Object.keys(input).every(key => key === 'ref' || key === 'action' || keys.includes(key));
+      const frontends = pluginFrontends;
+      try {
+        if (input.action === 'list' && only()) return frontends.list(capabilityService.frontendOwner(input.ref));
+        if (input.action === 'close-all' && only()) return frontends.close(capabilityService.frontendOwner(input.ref));
+        if (input.action === 'close' && only('id') && typeof input.id === 'string' && input.id.length <= 80)
+          return frontends.close(capabilityService.frontendOwner(input.ref), input.id);
+        if (input.action !== 'open' || !only('entry', 'surface', 'context')
+          || typeof input.entry !== 'string' || !input.entry || input.entry.length > 64
+          || !['sidebar', 'window', 'floating'].includes(input.surface)
+          || (input.surface === 'sidebar' ? !Number.isSafeInteger(input.context) : input.context !== undefined))
+          throw new Error('capability:invalid-input');
+        const blocked = () => quitting || quitPending || settingsMutation || updateInstalling || capabilityGate.active;
+        if (blocked()) throw new Error('capability:busy');
+        const parent = window, generation = rendererGenerations.get(parent.webContents.id);
+        const revision = frontends.revision;
+        const context = input.context;
+        const dock = pluginSidebar;
+        const assertContext = () => {
+          if (context === undefined) return;
+          if (!dock) throw new Error('capability:frontend-context');
+          dock.assertContext(context);
+        };
+        assertContext();
+        const target = await capabilityService.frontendTarget(input.ref, input.entry);
+        const current = () => {
+          if (blocked() || parent.isDestroyed() || frontends.revision !== revision
+            || rendererGenerations.get(parent.webContents.id) !== generation) return false;
+          assertContext();
+          return true;
+        };
+        if (!current()) throw new Error('capability:stale');
+        const sidebar = context === undefined ? undefined : dock!.sidebar(context);
+        return await frontends.open(target, input.surface, parent, current, sidebar);
+      } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
+    }
     case 'pluginDocument': {
       if (settingsMutation) throw new Error('capability:busy');
       try { return await capabilityService.document(args[0]); }
@@ -5025,6 +5091,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error('Session title model unavailable');
       const notificationPatch = notificationPreferencePatch(patch);
       const panelPatch = panelPreferencePatch(patch);
+      const rightRail = patch.rightRail === undefined ? undefined : validateRightRailLayout(patch.rightRail);
       const interfaceSettings = patch.interfaceSettings === undefined ? undefined : validateInterfaceSettings(patch.interfaceSettings);
       const colorPatch = themePreferencePatch(patch);
       const favoriteModels = patch.modelFavorite === undefined ? undefined
@@ -5066,6 +5133,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (interfaceSettings) preferences.interfaceSettings = interfaceSettings;
       const previousFavorites = preferences.favoriteModels;
       const previousNotifications = notificationPreferences(preferences);
+      const previousRightRail = preferences.rightRail;
       const previousAutoTitles = preferences.autoGenerateSessionTitles;
       const previousTitleModel = preferences.sessionTitleModel;
       if (patch.autoGenerateSessionTitles !== undefined) {
@@ -5078,9 +5146,11 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           sessionTitles.cancelPending();
       }
       Object.assign(preferences, notificationPatch);
+      if (rightRail) preferences.rightRail = rightRail;
       if (favoriteModels) preferences.favoriteModels = favoriteModels;
       try { await savePreferences(); } catch (error) {
         if (favoriteModels && preferences.favoriteModels === favoriteModels) preferences.favoriteModels = previousFavorites;
+        if (rightRail && preferences.rightRail === rightRail) preferences.rightRail = previousRightRail;
         if (patch.stellarTaskMap !== undefined && preferences.stellarTaskMap === patch.stellarTaskMap)
           preferences.stellarTaskMap = previousTaskMap;
         if (patch.autoGenerateSessionTitles !== undefined && preferences.autoGenerateSessionTitles === patch.autoGenerateSessionTitles)
@@ -5285,6 +5355,7 @@ app.on('before-quit', event => {
       quitStage = 'windows';
       await miniChat?.dispose();
       pluginWindows?.dispose();
+      pluginFrontends?.invalidate();
       quitStage = 'session-imports';
       await sessionImports.close();
       quitStage = 'remote';
@@ -5304,6 +5375,7 @@ app.on('before-quit', event => {
       await workflowBindings.flush();
       await browser?.finishPlaywright();
       browser?.dispose();
+      pluginSidebar?.dispose();
       await Promise.all([hooks.dispose(), hookRuntime.dispose()]);
       quitting = true;
       app.quit();
@@ -5381,6 +5453,7 @@ else app.whenReady().then(async () => {
   startupCheckpoint('appearance');
   preferences = migrateWorkspaceIdentity(preferences);
   Object.assign(preferences, normalizePanelPreferences(preferences));
+  if (preferences.rightRail !== undefined) preferences.rightRail = normalizeRightRailLayout(preferences.rightRail);
   Object.assign(preferences, notificationPreferences(preferences));
   preferences.preferredModel = modelPreference(preferences.preferredModel);
   preferences.favoriteModels = normalizeFavoriteModels(preferences.favoriteModels);
@@ -5517,6 +5590,12 @@ else app.whenReady().then(async () => {
   browser = new BrowserTabs(window, event => {
     if (!window.isDestroyed()) window.webContents.send('browser-event', event);
   }, () => preferences.language, () => browserOwner(sessionDraft, runtimes.active));
+  pluginSidebar = new PluginSidebarDock(window, () => browserOwner(sessionDraft, runtimes.active), snapshot => {
+    if (!window.isDestroyed()) window.webContents.send('plugin-sidebar-changed', snapshot);
+  });
+  pluginFrontends = new PluginFrontends(join(__dirname, 'plugin-frontend-preload.cjs'), () => {
+    if (!window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
+  }, backgroundAcceptance);
   sitePreview = new SitePreview(window);
   const windowState = () => window.webContents.send('runtime-event', { type: 'desktop_window_state', maximized: window.isMaximized(), fullscreen: window.isFullScreen(), focused: window.isFocused() });
   window.on('maximize', windowState);
@@ -5637,6 +5716,7 @@ else app.whenReady().then(async () => {
     }
     const execute = () => diagnoseCapabilityMutation(method, args[0], async markCapabilityPhase => {
       if (method === 'quitRespond' || method === 'windowControl' || method === 'appBuildInfo'
+        || method === 'browserLayout' || method === 'pluginSidebarList' || method === 'pluginSidebarLayout'
         || method === 'listFeedbackTurns' || method === 'previewFeedback' || method === 'saveFeedback') return handle(method, args, surface);
       if (['changeSessionLabel', 'editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources'].includes(method)) {
         // Project sources and labels are Desktop metadata, independent of provider restarts.
@@ -5673,7 +5753,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen',
+      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen', 'pluginFrontend',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
         'pluginRemovalWait', 'pluginRemovalCancelWait',
@@ -5784,5 +5864,6 @@ else app.whenReady().then(async () => {
   await crashLog.record('startup-failure', error, (error as { details?: Record<string, unknown> }).details ?? {});
   if (startupWindow?.active) { startupWindow.fail('INIT_FAILED'); return; }
   if (!backgroundAcceptance) dialog.showErrorBox('Desktop for Step Code', String(error));
+  pluginFrontends?.invalidate();
   quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
 });

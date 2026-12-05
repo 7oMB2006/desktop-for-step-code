@@ -31,10 +31,10 @@ const bundle = await build({
     setup(builder) {
       builder.onLoad({ filter: /[\\/]plugin-files\.mjs$/ }, async ({ path }) => {
         const source = await readFile(path, 'utf8');
-        const signature = 'export async function packageFingerprint(root) {';
+        const signature = 'export async function packageFingerprint(';
         if (!source.includes(signature)) throw new Error('Unexpected fingerprint implementation');
-        return { contents: source.replace(signature, 'async function calculatePackageFingerprint(root) {') +
-          '\nexport async function packageFingerprint(root) { return globalThis.__dfscFingerprintDiagnostic(root, () => calculatePackageFingerprint(root)); }\n',
+        return { contents: source.replace(signature, 'async function calculatePackageFingerprint(') +
+          '\nexport async function packageFingerprint(root, ...args) { return globalThis.__dfscFingerprintDiagnostic(root, () => calculatePackageFingerprint(root, ...args)); }\n',
         loader: 'js' };
       });
     },

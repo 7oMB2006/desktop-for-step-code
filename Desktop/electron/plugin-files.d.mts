@@ -12,7 +12,7 @@ export function object(value: unknown): value is Record<string, unknown>;
 export function packagePath(value: unknown): string;
 export function plainFile(root: string, path: string, limit?: number): Promise<Buffer>;
 export function optionalFile(root: string, path: string, limit?: number): Promise<Buffer | undefined>;
-export function packageFingerprint(root: string): Promise<string>;
+export function packageFingerprint(root: string, onFile?: (path: string, bytes: Buffer) => void): Promise<string>;
 export function packageSnapshot(root: string, limits: {
   entryLimit: number; byteLimit: number; fileLimit: (path: string) => number;
 }): Promise<{ fingerprint: string; directories: string[]; files: Map<string, Buffer> }>;

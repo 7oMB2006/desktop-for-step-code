@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>文本整理台</title>
+  <link rel="stylesheet" href="./workbench.css">
+  <script type="module" src="./workbench.mjs"></script>
+</head>
+<body>
+  <main class="workbench">
+    <header class="workbench-header">
+      <img src="./icon.png" alt="" width="28" height="28">
+      <h1 data-text="title">文本整理台</h1>
+      <select id="language" aria-label="语言 / Language">
+        <option value="zh" lang="zh-CN">中文</option>
+        <option value="en" lang="en">English</option>
+      </select>
+    </header>
+    <div class="workspace">
+      <form id="editor" class="editor" autocomplete="off">
+        <div class="section-heading">
+          <label class="section-title" for="input" data-text="input">原文</label>
+          <span id="input-count" class="counter"></span>
+        </div>
+        <textarea id="input" spellcheck="false" aria-describedby="input-count editor-error" placeholder="每行一条待整理文本"></textarea>
+        <fieldset id="operations">
+          <legend data-text="options">整理参数</legend>
+          <div class="options">
+            <label class="field heading-field"><span data-text="heading">清单标题</span><input id="heading" type="text" maxlength="60"></label>
+            <label class="field"><span data-text="style">清单格式</span>
+              <select id="style">
+                <option value="bullet" data-text="bullet">项目符号</option>
+                <option value="numbered" data-text="numbered">编号清单</option>
+                <option value="checklist" data-text="checklist">待办清单</option>
+              </select>
+            </label>
+            <label class="field"><span data-text="order">排列顺序</span>
+              <select id="order">
+                <option value="original" data-text="original">保持原顺序</option>
+                <option value="ascending" data-text="ascending">字符升序</option>
+                <option value="descending" data-text="descending">字符降序</option>
+              </select>
+            </label>
+            <label class="field limit-field"><span data-text="limit">最多条数</span><input id="max-items" type="number" min="1" max="200" step="1" required></label>
+            <label class="check-field"><input id="deduplicate" type="checkbox"><span data-text="deduplicate">合并重复行</span></label>
+          </div>
+        </fieldset>
+        <p id="editor-error" class="error" role="alert" hidden></p>
+        <div class="actions">
+          <button id="tidy" class="primary" type="submit" disabled>
+            <span class="icon icon-tidy" aria-hidden="true"></span><span data-text="tidy">整理</span>
+          </button>
+          <button id="clear" type="button" disabled>
+            <span class="icon icon-clear" aria-hidden="true"></span><span data-text="clear">清空</span>
+          </button>
+        </div>
+      </form>
+      <section class="result" aria-labelledby="result-title">
+        <div class="section-heading">
+          <h2 class="section-title" id="result-title" data-text="result">结果</h2>
+          <div class="segmented" role="group" aria-label="结果视图">
+            <button type="button" data-view="preview" data-text="preview" aria-pressed="true" aria-controls="result-markdown" disabled>预览</button>
+            <button type="button" data-view="source" data-text="source" aria-pressed="false" aria-controls="result-source" disabled>原文</button>
+          </div>
+        </div>
+        <p id="result-status" class="result-status" role="status"></p>
+        <div id="result-empty" class="result-empty" data-text="empty">暂无结果</div>
+        <article id="result-markdown" class="markdown" hidden></article>
+        <textarea id="result-source" class="source-text" readonly spellcheck="false" aria-label="Markdown 原文" hidden></textarea>
+        <div class="actions source-actions">
+          <button id="select-source" type="button" hidden>
+            <span class="icon icon-select" aria-hidden="true"></span><span data-text="selectSource">选中原文</span>
+          </button>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

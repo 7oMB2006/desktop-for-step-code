@@ -351,6 +351,14 @@
 .pc-capability-row > div { flex: 1; min-width: 0; }
 .pc-capability-row strong { font-size: 12px; font-weight: 500; }
 .pc-capability-row p { font-size: 11px; line-height: 1.7; color: var(--muted); margin: 5px 0 0; }
+.pc-frontend-list > header { flex-wrap: wrap; }
+.pc-frontend-row { padding: 12px 0; border-block-start: 1px solid var(--border); }
+.pc-frontend-row h4 { margin: 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.pc-frontend-placement { flex-wrap: wrap; }
+.pc-frontend-placement > div:first-of-type { min-width: min(100%, 132px); }
+.pc-frontend-placement > .pc-frontend-actions { flex: 0 1 auto; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.pc-frontend-actions > button { max-width: 100%; }
+.pc-frontend-actions > button > span { min-width: 0; overflow-wrap: anywhere; text-align: start; }
 .pc-body-copy { font-size: 12px; line-height: 1.9; max-width: 75ch; color: var(--muted); }
 .pc-documentation { min-width: 0; }
 .pc-tutorials { display: flex; flex-direction: column; margin: 0 0 24px; border-block: 1px solid var(--border); }

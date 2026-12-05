@@ -1,4 +1,4 @@
-import type { DesktopBridge, Message, Model, Preferences, Session, Snapshot } from '../../src/contracts';
+import type { DesktopBridge, Message, Model, Preferences, Session, Snapshot, StepSite } from '../../src/contracts';
 import type { ThemePack } from '../../src/theme-packs';
 import { applyTheme, normalizeTheme, registerPluginThemes, resolveTheme } from '../../src/theme';
 import { createPatch } from 'diff';
@@ -11,6 +11,7 @@ import { themeControlModels, themeControlCommands, selectThemeControlModel } fro
 import { themePackSurfaces } from './theme-pack-surfaces';
 import { changeFavoriteModel, normalizeFavoriteModels } from '../../src/model-favorites';
 import { createThemePreviewComposer } from './theme-pack-composer';
+import { workbenchCronSample, workbenchUsageSample } from './theme-pack-workbench-data';
 
 const manifest = await fetch(new URL('../../../theme-marketplace/plugins/stellar-cruise/dfsc.theme.json', import.meta.url)).then(r => r.json());
 const pluginManifest = await fetch(new URL('../../../theme-marketplace/plugins/stellar-cruise/step.plugin.json', import.meta.url)).then(r => r.json());
@@ -23,7 +24,20 @@ const pack: ThemePack = {
 registerPluginThemes([pack]);
 const project = 'D:\\Preview\\Stellar';
 const website = 'D:\\Preview\\Release';
-const samples = approvalSamples(project, new URLSearchParams(location.search).get('stress') === 'decisions');
+const params = new URLSearchParams(location.search);
+const view = params.get('view');
+const workbenchPreview = view === 'sites' || view === 'cron' || view === 'usage';
+const workbenchTheme = workbenchPreview ? params.get('theme') : null;
+const previewProjects = workbenchPreview ? ['Design System', 'Field Notes', 'Studio', 'Documentation', 'Lab', 'Portfolio', 'Client Portal']
+  .map(name => `D:\\Preview\\${name}`) : [];
+const previewSites: StepSite[] = [
+  'Northwind Field Notes', 'Stellar Studio', 'Design System', 'Documentation', 'Pattern Lab', 'Release Notes',
+].map((name, index) => {
+  const slug = name.toLowerCase().replaceAll(' ', '-');
+  return { id: String(index + 1), name, slug, liveUrl: `https://${slug}.example.com`,
+    state: 'published', updatedAt: Date.UTC(2026, 10, 30 - index, 9, 15) };
+});
+const samples = approvalSamples(project, params.get('stress') === 'decisions');
 const approvals = new Map(samples.map(sample => [sample.id, sample.request]));
 const model: Model = { provider: 'fixture', id: 'offline', name: 'Step · 离线样例',
   reasoning: true, contextWindow: 256000, thinkingLevels: ['low', 'medium', 'high'] };
@@ -38,13 +52,14 @@ try {
   if (value && typeof value === 'object' && !Array.isArray(value)) saved = value;
 } catch { /* Preview storage is optional. */ }
 const preferences: Preferences = {
-  theme: saved.theme ? normalizeTheme(saved.theme) : pack.id, language: 'zh',
-  themeMotion: saved.themeMotion !== false,
+  theme: workbenchTheme === 'light' || workbenchTheme === 'dark' ? workbenchTheme : saved.theme ? normalizeTheme(saved.theme) : pack.id,
+  language: workbenchPreview && params.get('lang') === 'en' ? 'en' : 'zh',
+  themeMotion: !workbenchPreview && saved.themeMotion !== false,
   themeBrightness: Number.isInteger(saved.themeBrightness) && saved.themeBrightness! >= 40 && saved.themeBrightness! <= 120 ? saved.themeBrightness : 90,
   stellarTaskMap: saved.stellarTaskMap,
   accentColor: saved.accentColor,
   favoriteModels: normalizeFavoriteModels(saved.favoriteModels),
-  workspaces: [project, website], workspace: project,
+  workspaces: [project, website, ...previewProjects], workspace: project,
   workspaceNames: { 'd:/preview/stellar': '星辰巡航', 'd:/preview/release': '发布页' },
 };
 let serial = 0;
@@ -149,13 +164,23 @@ function finish(id: string, aborted = false) {
   emit({ type: 'desktop_history', messages: structuredClone(messages) }, id);
   emit({ type: 'agent_end' }, id);
 }
-const view = new URLSearchParams(location.search).get('view');
 const bridge: Partial<DesktopBridge> = {
   surface: view === 'mini' || new URLSearchParams(location.search).get('surface') === 'mini'
     ? 'mini' : view === 'plugin' ? 'plugin' : 'main',
   platform: 'win32', snapshot: async () => clone(), navigateSession: open, switchSession: open,
   ...composers.bridge,
   ...themePackSurfaces(pack, () => snapshot.preferences, emit),
+  ...(workbenchPreview ? {
+    siteList: async () => ({ ok: true as const, value: previewSites }),
+    siteDetail: async (id: string) => {
+      const site = previewSites.find(item => item.id === id);
+      return site ? { ok: true as const, value: { site, versions: [] } } : { ok: false as const, issue: 'not-found' as const };
+    },
+    siteFavicon: async () => undefined,
+    sitePreview: async () => ({ ok: false as const, issue: 'preview' as const }),
+    sitePreviewClose: async () => {}, sitePreviewLayout: async () => {},
+    usageOverview: async () => workbenchUsageSample(),
+  } : {}),
   sessions: async () => structuredClone(sessions),
   sessionReading: async id => ({ sessionId: id, messages: structuredClone(histories.get(id) ?? []) }),
   beginSession: welcome, newIndependentSession: () => welcome(), createDraftSession: create,
@@ -314,7 +339,7 @@ const bridge: Partial<DesktopBridge> = {
     { kind: 'add', text: '  "accent": "#74d9d0"', newLine: 3 },
     { kind: 'context', text: '}', oldLine: 4, newLine: 4 },
   ] }),
-  cronList: async () => ({ tasks: [], hosts: [], issues: [] }),
+  cronList: async () => workbenchPreview ? workbenchCronSample(sessions, previewProjects) : { tasks: [], hosts: [], issues: [] },
   clm: async () => ({ sessionId: snapshot.state?.sessionId ?? '', leafId: null, enabled: true,
     total: 0, revisions: [], tokens: 4466 }),
   rightPanelWidthMenu: async selected => selected === 'standard' ? 'wide' : 'standard',
@@ -343,3 +368,18 @@ else if (view && ['permission', 'plan', 'question'].includes(view)) await open(`
 // Hold the existing edit sample in flight without starting a model or a timer.
 if (view === 'fade' && snapshot.state) snapshot.state.isStreaming = true;
 await import('../../src/main');
+if (workbenchPreview) {
+  document.title = 'Desktop for Step Code | Workbenches (sample data)';
+  const selector = view === 'sites' ? '.sites-entry' : view === 'usage' ? '.usage-entry'
+    : `.sidebar-utility-links > button[aria-label="${preferences.language === 'zh' ? '定时任务' : 'Schedules'}"]`;
+  // Enter through the actual sidebar command once the fixture has loaded.
+  const openWorkbench = () => {
+    const entry = document.querySelector<HTMLButtonElement>(`${selector}:not(:disabled)`);
+    entry?.click();
+    return Boolean(entry);
+  };
+  if (!openWorkbench()) {
+    const ready = new MutationObserver(() => { if (openWorkbench()) ready.disconnect(); });
+    ready.observe(document.getElementById('root')!, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled'] });
+  }
+}

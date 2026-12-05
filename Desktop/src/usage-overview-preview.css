@@ -7,14 +7,5 @@
   flex: 1;
   overflow: hidden;
 }
-.usage-overview-preview .usage-preview-surface {
-  background: var(--bg);
-}
-.usage-overview-preview .usage-preview-surface.is-embedded .usage-page {
-  max-width: 1140px;
-  margin: 0 auto;
-  padding: 28px 36px;
-}
-@media (max-width: 760px) {
-  .usage-overview-preview .usage-preview-surface.is-embedded .usage-page { padding: 20px 16px; }
-}
+.usage-overview-preview .page-loading-scroll { display: flex; overflow: hidden; }
+.usage-overview-preview .page-loading-content { flex: 1; min-width: 0; min-height: 0; }

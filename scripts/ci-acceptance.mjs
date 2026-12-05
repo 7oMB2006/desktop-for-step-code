@@ -65,6 +65,7 @@ export const acceptanceGroups = {
     'verify-usage-account.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',
+    'verify-workbench-layout.mjs',
     'verify-theme-cascade.mjs',
     'verify-account-allowance.mjs',
     'verify-account-balance.mjs',
@@ -129,6 +130,7 @@ export const acceptanceGroups = {
     'verify-performance-runtime.mjs',
     'verify-subagent-status.mjs',
     'verify-subagent-role-models.mjs',
+    'verify-subagent-team-fixture.mjs',
     'verify-workflow.mjs',
     'verify-chain-runtime.mjs',
     'verify-windows-commands.mjs',
@@ -159,6 +161,8 @@ export const acceptanceGroups = {
 // Local-only checks are explicitly registered rather than silently skipped.
 // A new verify-*.mjs must be explicitly assigned; never silently default to local-only.
 export const localOnly = [
+  // Browser-only checks of the narrow recovery surface with a simulated preload.
+  'verify-startup-recovery-surface.mjs',
   // Menu state/copy preview; native creation/read-only enforcement also has runtime tests.
   'verify-project-instructions-preview.mjs',
   // Chromium renderer fixture; the sessions group covers native feedback IPC and disk output.
@@ -170,7 +174,9 @@ export const localOnly = [
   // Requires an unpacked Windows installer build, not the Windows source runner.
   'verify-v018-process-electron.mjs',
   // The opt-in resident overlay and its Job helper are intentionally not in
-  // the regular candidate. These runners take explicit preview/control paths.
+  // the regular candidate. These runners take explicit preview/control paths
+  // or the two recorded Windows packages for the daily opt-in and rollback.
+  'verify-resident-daily-opt-in.mjs',
   'verify-resident-desktop-update.mjs',
   'verify-resident-launcher.mjs',
   'verify-resident-profile-guard.mjs',

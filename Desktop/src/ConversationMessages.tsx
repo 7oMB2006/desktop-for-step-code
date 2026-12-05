@@ -523,14 +523,15 @@ function SubagentTaskRow({ task, onOpen, language }: {
   const state = task.status === 'completed' ? 'done' : task.status === 'running' ? 'running' : task.status === 'queued' ? 'pending' : task.status === 'skipped' ? 'skipped' : task.status === 'aborted' ? 'stopped' : task.status === 'unknown' ? 'unknown' : 'failed';
   const summary = redactSensitiveText(task.task).replace(/\s+/gu, ' ').trim();
   const agent = redactSensitiveText(task.agent);
+  const name = task.displayName || agent;
   const label = zh ? (state === 'pending' ? '待执行' : state === 'skipped' ? '已跳过' : state === 'running' ? '进行中' : state === 'done' ? '已完成' : state === 'unknown' ? '结果未知' : task.status === 'aborted' ? '已终止' : '已失败')
     : (state === 'pending' ? 'Pending' : state === 'skipped' ? 'Skipped' : state === 'running' ? 'Running' : state === 'done' ? 'Completed' : state === 'unknown' ? 'Outcome unknown' : task.status === 'aborted' ? 'Stopped' : 'Failed');
   return <button type="button" className="lane-row" data-tool-state={state} data-lane-agent={task.agent}
-    aria-label={language === 'zh' ? `查看子代理记录: ${label}，${summary}` : `Open subagent record: ${label}, ${summary}`}
+    aria-label={language === 'zh' ? `查看子代理记录: ${name}，${label}，${summary}` : `Open subagent record: ${name}, ${label}, ${summary}`}
     onClick={() => onOpen(task)}>
-    <AgentRoleIcon agent={agent || undefined} language={language}/>
+    <AgentRoleIcon agent={agent || undefined} displayName={task.displayName} language={language}/>
     <SubagentStatusIcon state={state} language={language}/>
-    <span className="lane-type">{agent || (zh ? '子代理' : 'Subagent')}</span>
+    <span className="lane-type" title={name}>{name || (zh ? '子代理' : 'Subagent')}</span>
     <span className="lane-chevron"><DisclosureChevron/></span>
     <span className="lane-summary-text">{summary.slice(0, 80) || (zh ? '无任务描述' : 'No task')}</span>
   </button>;

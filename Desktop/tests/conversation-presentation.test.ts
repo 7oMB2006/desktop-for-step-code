@@ -331,10 +331,11 @@ const subagentResult = (details: unknown, isError = false): Message => ({
   ...(details === undefined ? {} : { details: details as { patch?: string; diff?: string } }),
 });
 
-test('subagent tasks come from the result records, falling back to the planned call args', () => {
+test('subagent tasks wait for records and retain legacy result fallback', () => {
   const call = subagentCall({ tasks: [{ agent: 'explore', task: 'List dirs' }, { agent: 'general', task: 'Answer' }] });
   const planned = subagentTasks(call, undefined);
-  assert.deepEqual(planned.map(task => [task.agent, task.task, task.status]), [['explore', 'List dirs', 'running'], ['general', 'Answer', 'running']]);
+  assert.deepEqual(planned, []);
+  assert.deepEqual(subagentTasks(call, { ...subagentResult({}), desktopToolPending: true }), []);
   const running = subagentTasks(call, subagentResult({ results: [
     { agent: 'explore', task: 'List dirs', status: 'running', messages: [] },
     { agent: 'general', task: 'Answer', status: 'completed', messages: [{ role: 'assistant', content: [{ type: 'text', text: '34' }] }] },
@@ -366,7 +367,7 @@ test('subagent records tolerate missing fields and non-object junk', () => {
 });
 test('chain queued and skipped records survive projection and background settlement', () => {
   const call = subagentCall({ chain: [{ agent: 'general', task: 'A' }, { agent: 'general', task: 'B' }, { agent: 'general', task: 'C' }] });
-  assert.deepEqual(subagentTasks(call, undefined).map(task => task.status), ['running', 'queued', 'queued']);
+  assert.deepEqual(subagentTasks(call, undefined), []);
   const dispatch = subagentResult({ agentId: 'lane', status: 'running' });
   assert.deepEqual(subagentTasks(call, dispatch, new Map([['lane', 'running']])).map(task => task.status), ['running', 'queued', 'queued']);
   const progress = subagentResult({ agentId: 'lane', results: [{ status: 'completed' }, { status: 'running' }, { status: 'queued' }] });
@@ -383,17 +384,18 @@ test('bounded rosters backfill omitted tasks from the planned dispatch', () => {
     { agent: 'general', task: 'T1', status: 'completed', messages: [] },
   ], omittedResults: 1 }));
   assert.deepEqual(bounded.map(task => [task.task, task.status, task.omitted === true]), [
-    ['T0', 'completed', false], ['T1', 'completed', false], ['T2', 'running', true],
+    ['T0', 'completed', false], ['T1', 'completed', false], ['T2', 'unknown', true],
   ]);
+  assert.equal(bounded[2].agent, '', 'an omitted record cannot confirm the model-proposed role');
   const chain = subagentCall({ chain: [{ agent: 'general', task: 'A' }, { agent: 'general', task: 'B' }, { agent: 'general', task: 'C' }] });
   const boundedChain = subagentTasks(chain, subagentResult({ results: [{ agent: 'general', task: 'A', status: 'completed', messages: [] }], omittedResults: 2 }));
   assert.deepEqual(boundedChain.map(task => [task.task, task.status, task.omitted === true]), [
-    ['A', 'completed', false], ['B', 'queued', true], ['C', 'queued', true],
+    ['A', 'completed', false], ['B', 'unknown', true], ['C', 'unknown', true],
   ]);
   // Lane settlement reaches flagged rows through the same override as visible queued records.
   const settled = subagentTasks(chain, subagentResult({ agentId: 'lane', status: 'failed', results: [{ agent: 'general', task: 'A', status: 'completed', messages: [] }], omittedResults: 2 }), new Map([['lane', 'failed']]));
   assert.deepEqual(settled.map(task => [task.task, task.status, task.omitted === true]), [
-    ['A', 'completed', false], ['B', 'failed', true], ['C', 'failed', true],
+    ['A', 'completed', false], ['B', 'unknown', true], ['C', 'unknown', true],
   ]);
   // A count without a planned list cannot invent tasks.
   const unplanned = subagentTasks(undefined, subagentResult({ results: [{ agent: 'general', task: 'A', status: 'completed', messages: [] }], omittedResults: 3 }));

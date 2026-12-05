@@ -72,14 +72,17 @@ test('clean tool arguments survive untouched', () => {
   assert.deepEqual((messages[0].content as { arguments: unknown }[])[0].arguments, args);
 });
 
-test('a failed dispatch with no per-task records is not shown as running lanes', () => {
-  const block = { type: 'toolCall', id: 's1', name: 'subagent', arguments: { tasks: [{ agent: 'explore', task: 'Scan' }] } };
-  const failed = { role: 'toolResult', toolCallId: 's1', toolName: 'subagent', isError: true, content: 'spawn failed' };
-  const tasks = subagentTasks(block, failed);
-  assert.equal(tasks.length, 1);
-  assert.equal(tasks[0].status, 'running', 'the planned fallback still says running');
-  // This is the condition SubagentLane uses to fall back to the plain failed Tool view.
-  assert.ok(failed.isError && !tasks.some(task => task.status !== 'running'));
+test('a rejected dispatch never renders planned single, parallel or chain lanes', () => {
+  const rejected = { role: 'toolResult', toolCallId: 's1', toolName: 'subagent', isError: true,
+    content: 'Role name is ambiguous', details: { results: [] } };
+  for (const arguments_ of [
+    { agent: '审查员', task: 'Scan' },
+    { tasks: [{ agent: '审查员', task: 'Scan' }, { agent: 'general', task: 'Report' }] },
+    { chain: [{ agent: '审查员', task: 'Scan' }, { agent: 'general', task: 'Report' }] },
+  ]) {
+    const block = { type: 'toolCall', id: 's1', name: 'subagent', arguments: arguments_ };
+    assert.deepEqual(subagentTasks(block, rejected), []);
+  }
 });
 
 test('a record-level failure keeps the lane view and reports failure', () => {
@@ -96,8 +99,8 @@ test('a record-level failure keeps the lane view and reports failure', () => {
 test('the open panel tracks a subagent record across updates', () => {
   const key = { agent: 'explore', task: 'Scan' };
   const call = { role: 'assistant', content: [{ type: 'toolCall', id: 's1', name: 'subagent', arguments: { tasks: [key] } }] } as { role: string; content: { type: string; id: string; name: string; arguments: { tasks: { agent: string; task: string }[] } }[] };
-  // Nothing has landed yet: the planned entry is recovered from the call args.
-  assert.equal(findSubagentTask([call], key)?.status, 'running');
+  // A planned call is not evidence that a particular child has started.
+  assert.equal(findSubagentTask([call], key), null);
   assert.equal(findSubagentTask([], key), null);
   // A partial then a final result for the same call must both resolve to the same task.
   const partial = { role: 'toolResult', toolCallId: 's1', toolName: 'subagent', isError: false, content: 'running', details: { results: [{ ...key, status: 'running', messages: [] }] } };
@@ -106,4 +109,27 @@ test('the open panel tracks a subagent record across updates', () => {
   const found = findSubagentTask([call, final], key);
   assert.equal(found?.status, 'completed');
   assert.equal(found?.messages.length, 1);
+});
+
+test('recorded display names survive history reload and keep the stable task identity', () => {
+  const block = { type: 'toolCall', id: 'named', name: 'subagent',
+    arguments: { agent: 'custom:reviewer', task: 'Inspect' } };
+  const result = { role: 'toolResult', toolCallId: 'named', toolName: 'subagent', content: '', details: { results: [
+    { agent: 'custom:reviewer', displayName: '代码审查员', task: 'Inspect', status: 'completed', messages: [] },
+  ] } };
+  const messages = [{ role: 'assistant', content: [block] }, result];
+  const original = subagentTasks(block, result)[0];
+  const restored = findSubagentTask(JSON.parse(JSON.stringify(messages)), original);
+  assert.equal(restored?.agent, 'custom:reviewer');
+  assert.equal(restored?.displayName, '代码审查员');
+  const legacy = structuredClone(result);
+  delete (legacy.details.results[0] as { displayName?: string }).displayName;
+  assert.equal(subagentTasks(block, legacy)[0].displayName, undefined);
+  for (const displayName of ['api_key = synthetic-secret', 'a\nb', 'x'.repeat(81)]) {
+    const unsafe = structuredClone(result);
+    unsafe.details.results[0].displayName = displayName;
+    const projected = subagentTasks(block, unsafe)[0];
+    assert.doesNotMatch(JSON.stringify(projected), /synthetic-secret/);
+    assert.equal(projected.displayName, displayName.startsWith('api_key') ? '[redacted]' : undefined);
+  }
 });

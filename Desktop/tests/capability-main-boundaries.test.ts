@@ -1090,6 +1090,7 @@ for (const exitConfirmed of [true, false]) {
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
       const capabilityGate = { async whenIdle() {} };
+      const runtimeExecution = undefined;
       const btwUsageLedger = stop;
       const externalConnectors = { async shutdown() { state.externalShutdowns++; } };
       const externalTasks = { async flush() { state.externalFlushes++; } };
@@ -1130,13 +1131,22 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
   test(`actual before-quit ${duringStartup ? 'during startup' : 'in workspace'} waits for the capability writer before ${failExternalShutdown ? 'reporting external shutdown failure' : 'stopping services'}`, { timeout: 10000 }, async () => {
     const gate = new CapabilityGate(), events: string[] = [];
     let release!: () => void, finished!: () => void, disposeStarted!: () => void, finishDisposal!: () => void;
+    let startFlush!: () => void, finishFlush!: () => void;
     const writing = new Promise<void>(resolve => { release = resolve; });
     const settled = new Promise<void>(resolve => { finished = resolve; });
     const disposing = new Promise<void>(resolve => { disposeStarted = resolve; });
     const disposal = new Promise<void>(resolve => { finishDisposal = resolve; });
+    const flushStarted = new Promise<void>(resolve => { startFlush = resolve; });
+    const flushFinished = new Promise<void>(resolve => { finishFlush = resolve; });
+    const runtimeExecution = { async flush() {
+      events.push('runtime-execution-flushing');
+      startFlush();
+      await flushFinished;
+      events.push('runtime-execution-flushed');
+    } };
     const operation = gate.run(async () => { await writing; events.push('write-finished'); });
     const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
-      'disposeStarted', 'disposal', javascript(`
+      'disposeStarted', 'disposal', 'runtimeExecution', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
@@ -1170,13 +1180,18 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       return { start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
-    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal);
+    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution);
     f.start();
     assert.equal(f.pending(), true);
     await Promise.resolve();
     assert.equal(events.length, 0, 'No service may stop while a capability write is pending');
     release();
     if (!failExternalShutdown) {
+      try {
+        await Promise.race([flushStarted, disposing, settled]);
+        assert.ok(events.includes('runtime-execution-flushing'));
+        assert.equal(events.includes('external-flushed'), false, 'Persistence must wait for the runtime execution setting');
+      } finally { finishFlush(); }
       await Promise.race([disposing, settled]);
       assert.ok(events.includes('hook-runtime-disposing'));
       assert.equal(events.includes('quit'), false, 'Hook runtime disposal must finish before quit');
@@ -1186,7 +1201,8 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     assert.deepEqual(events, failExternalShutdown
       ? ['write-finished', 'frontends-closed', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
         'quit-failure:external-connectors', 'error']
-      : ['write-finished', 'frontends-closed', 'external-stopped', 'service-stopped', 'network-stopped', 'external-flushed', 'btw-usage-flushed',
+      : ['write-finished', 'frontends-closed', 'external-stopped', 'service-stopped', 'network-stopped', 'runtime-execution-flushing',
+        'runtime-execution-flushed', 'external-flushed', 'btw-usage-flushed',
         'hook-runtime-disposing', 'hooks-disposed', 'hook-runtime-disposed', 'quit']);
     assert.equal(f.pending(), !failExternalShutdown);
     assert.equal(f.quitting(), !failExternalShutdown);

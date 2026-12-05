@@ -12,6 +12,8 @@ export function capabilityErrorText(error: unknown, zh: boolean) {
     'frontend-load': ['无法加载插件前端。请核对插件安装后重试。', 'Could not load the plugin frontend. Check the plugin installation and try again.'],
     'frontend-unsupported': ['当前系统或显示区域不支持此打开方式。', 'This placement is unavailable on the current system or display.'],
     'plugin-conflict': ['插件名称或运行时 ID 冲突，请检查市场来源和已安装副本。', 'Plugin name or runtime ID conflict. Check marketplace sources and installed copies.'],
+    'plugin-state-preservation-required': ['此旧版插件可能在安装目录中保存状态，更新或卸载已暂停。请保留插件及其状态，等待安全迁移方案。',
+      'This older plugin may store state in its installation directory. Update or removal is paused; preserve the plugin and its state until a safe migration is available.'],
     'invalid-configuration': ['配置或字段声明无效，未应用更改。', 'Invalid configuration or field declaration. No changes were applied.'],
     'invalid-release': ['插件发布包含开发残留、敏感文件或未声明的运行依赖。请作者检查发布目录；本次未安装或替换。', 'The plugin release contains development artifacts, sensitive files or undeclared runtime dependencies. Ask its author to review the release directory; nothing was installed or replaced.'],
     'invalid-hooks': ['插件的 Hooks 声明无效，或发布目录包含不受支持的文件。请让作者检查声明和随包的受管 WASM。',

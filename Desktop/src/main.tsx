@@ -3,7 +3,7 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
-import { searchSettings } from './settings-search';
+import { runtimeExecutionSetting, searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
 import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-view';
 import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
@@ -13,13 +13,13 @@ import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
 import { BarChart3, MessageCircleQuestion, Plug, Zap } from 'lucide-react';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { Plus, Folder, FolderOpen, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Trash2, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, SunMoon, ExternalLink, FileCode2, Archive, GitBranch, MoreHorizontal, ListTree, Layers3, FileText, ZoomIn, ZoomOut, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
 import { McpIcon } from './McpIcon';
 import { WorldSearchIcon } from './WorldSearchIcon';
-import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate } from './contracts';
+import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState } from './contracts';
 import { fullAccessRiskPresentation } from './full-access-risk';
 import { pendingPlanReview, planReview } from './plan-review';
 import { conversationEntries } from './conversation-presentation';
@@ -207,6 +207,23 @@ const basename = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
 const workspaceKey = (path: string) => normalizedWorkspaceKey(path, window.desktop?.platform ?? 'win32');
 const sessionTitle = (session: Pick<Session, 'name' | 'firstMessage'> | undefined, fallback: string) => session?.name || session?.firstMessage || fallback;
 const mcpFailureName = (message: string) => /^MCP server '([^']+)' could not start:/u.exec(message)?.[1];
+function ExtensionSelectOptions({ options, labels, requestId, language, onSelect }: {
+  options: string[]; labels?: string[]; requestId: string; language: 'zh' | 'en'; onSelect(value: string): void;
+}) {
+  const scroll = useRef<HTMLDivElement>(null);
+  const id = useId();
+  return <div className="extension-select-wrap">
+    <div ref={scroll} id={id} className="extension-select-options">
+      <div className="extension-select-content">{options.map((option, index) =>
+        <button type="button" className="option" key={`${index}:${option}`} onClick={() => onSelect(option)}>
+          {labels?.[index] ?? option}
+        </button>)}</div>
+    </div>
+    <ConversationScrollThumb scrollRef={scroll} scrollId={id} sessionId={requestId}
+      language={language} messageCount={options.length} contentSelector=".extension-select-content"
+      label={language === 'zh' ? '滚动选项' : 'Scroll options'} className="extension-select-scroll-track" compact/>
+  </div>;
+}
 function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel }: {
   message: string; path?: string; error?: string; actions: React.ReactNode; onDismiss: () => void; dismissLabel: string;
 }) {
@@ -297,10 +314,55 @@ function Bootstrap() {
     </div>
   </div>;
 }
+function RuntimeExecutionSetting({ state, phase, language, onSave }: {
+  state: RuntimeExecutionState;
+  phase?: 'saving' | 'failed';
+  language: 'zh' | 'en';
+  onSave: (mode: RuntimeExecutionMode) => void;
+}) {
+  const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+  const name = (mode: RuntimeExecutionMode) => mode === 'resident'
+    ? t('常驻 Runtime', 'Resident runtime') : t('每会话独立 CLI', 'Per-session CLI');
+  return <>
+    <div className="settings-session-title-row">
+      <label id="settings-runtime-execution" className="checkbox" data-settings-anchor={runtimeExecutionSetting.anchor}>
+        <input type="checkbox" role="switch" checked={state.desired === 'resident'}
+          disabled={!state.available && state.desired === 'legacy'} aria-disabled={phase === 'saving' || undefined}
+          aria-describedby="settings-runtime-execution-status"
+          onChange={event => onSave(event.target.checked ? 'resident' : 'legacy')}/>
+        {runtimeExecutionSetting[language]}
+      </label>
+    </div>
+    <p id="settings-runtime-execution-status" className="muted" role="status">
+      {t(`本次启动：${name(state.active)}。`, `Current launch: ${name(state.active)}.`)}
+      {state.available && state.desired !== state.active && <><br/>
+        {t(`下次启动：${name(state.desired)}。`, `Next launch: ${name(state.desired)}.`)}
+      </>}
+      <br/>{state.available
+        ? t('常驻模式下，不兼容的会话仍使用各自的 CLI。', 'In resident mode, sessions that cannot share the host keep their own CLI.')
+        : t('当前安装无法使用常驻 Runtime。', 'Resident runtime is unavailable in this installation.')}
+      {phase === 'saving' && <><br/>{t('正在保存…', 'Saving…')}</>}
+    </p>
+    {phase === 'failed' && <small role="alert">{t('未能保存执行模式，请重试。', 'Could not save the execution mode. Try again.')}</small>}
+  </>;
+}
 function App() {
   const appUpdate = useAppUpdates(bridge);
   const updateAvailable = appUpdate?.updateAvailable === true;
   const [data, setData] = useState(initial);
+  // Conversation snapshots already in flight must not replace a confirmed setting write.
+  const [runtimeExecutionSave, setRuntimeExecutionSave] = useState<{
+    state?: RuntimeExecutionState;
+    phase?: 'saving' | 'failed';
+  }>({});
+  const runtimeExecution = bridge && !isMini ? runtimeExecutionSave.state ?? data.runtimeExecution : undefined;
+  const saveRuntimeExecution = (mode: RuntimeExecutionMode) => {
+    if (!bridge || !runtimeExecution || runtimeExecutionSave.phase === 'saving'
+      || mode === runtimeExecution.desired || mode === 'resident' && !runtimeExecution.available) return;
+    setRuntimeExecutionSave(current => ({ ...current, phase: 'saving' }));
+    void bridge.setRuntimeExecutionMode(mode).then(state => setRuntimeExecutionSave({ state }),
+      () => setRuntimeExecutionSave(current => ({ ...current, phase: 'failed' })));
+  };
   const [quitReview, setQuitReview] = useState<QuitReviewState>({ revision: -1 });
   const acceptQuitReview = (next: QuitReviewState | undefined) => {
     if (next) setQuitReview(previous => next.revision >= previous.revision ? next : previous);
@@ -1708,13 +1770,15 @@ function App() {
     if (quitReview.request) return;
     if (!settingsOpen && !mcpEdit && !(requests.length && approvalOpen && !questionnaire(requests[0]) && !planReview(requests[0]) && requests[0]?.title !== 'Desktop Plan refinements' && !permissionApprovalPresentation(requests[0], data.messages, data.preferences.language, data.runtimeId)) && !renaming) return;
     const previous = document.activeElement as HTMLElement | null;
-    const dialog = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1);
+    const dialog = document.querySelector<HTMLElement>('.extension-select-dialog')
+      ?? [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1);
     const controls = () => [...(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]') ?? [])];
     const risk = renaming ? undefined : fullAccessRiskPresentation(requests[0], data.preferences.language);
     const plan = renaming ? undefined : planReview(requests[0]);
     (plan ? dialog?.querySelector<HTMLElement>('button') : risk ? controls().at(-1) : controls()[0])?.focus();
     const handler = (e: KeyboardEvent) => {
-      if (risk && e.key === 'Escape') {
+      if ((risk || dialog?.classList.contains('extension-select-dialog')) && e.key === 'Escape'
+        && !e.isComposing && e.keyCode !== 229 && !e.repeat) {
         e.preventDefault();
         const request = requests[0];
         void run(async () => {
@@ -1828,7 +1892,8 @@ function App() {
   ] as const;
   const searchingSettings = Boolean(settingsQuery.trim());
   const settingsResults = searchingSettings ? searchSettings(settingsQuery,
-    settingsCategories.map(([id, , zh, en]) => [id, t(zh, en), t(en, zh)]), data.preferences.language) : [];
+    settingsCategories.map(([id, , zh, en]) => [id, t(zh, en), t(en, zh)]), data.preferences.language,
+    { runtimeExecution: Boolean(runtimeExecution) }) : [];
   const selectSettingsTab = (id: string, anchor?: string) => {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
@@ -3727,7 +3792,9 @@ function App() {
         onFocusCapture={revealFocusedTextField}>
       {tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
         : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
-        : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}/>
+        : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}
+          currentSession={!navigationTarget && !loading && !data.draftId && data.status === 'connected' && data.runtimeId && data.state?.sessionId
+            ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName } : undefined}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={openBrowserProfile}/>
         : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
         <ThemeSettings preferences={data.preferences} systemDark={systemDark} language={data.preferences.language} packs={data.themePacks}
@@ -3763,6 +3830,8 @@ function App() {
           const preferences = await bridge!.preferences(patch);
           setData(current => ({ ...current, preferences }));
         }}/>
+        {runtimeExecution && <RuntimeExecutionSetting state={runtimeExecution} phase={runtimeExecutionSave.phase}
+          language={data.preferences.language} onSave={saveRuntimeExecution}/>}
       </>}
       {tab === 'import' && bridge ? <MigrationSettings bridge={bridge} language={data.preferences.language}
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
@@ -3832,7 +3901,9 @@ function App() {
         </div>
       </form>
     </div>}
-    {!renaming && requests[0] && approvalOpen && !permissionApproval && !reviewPlan && !planFeedback && !reviewQuestion && <div className="modal-backdrop higher"><section className="small-dialog" role="dialog" aria-modal="true" aria-label={accessRisk?.title ?? requests[0].title ?? 'Approval'}><h2>{accessRisk?.title ?? requests[0].title}</h2>{accessRisk ? <p className="full-access-risk-message"><ShieldAlert size={20}/>{accessRisk.message}</p> : requests[0].message && <p className={requests[0].messageStyle === 'preformatted' || requests[0].message.includes('\n') ? 'request-message' : undefined}>{requests[0].messageStyle === 'preformatted' ? requests[0].message : requests[0].message.split('\n').filter(line => !/^Call: \S+$/.test(line)).join('\n')}</p>}{requests[0].method === 'select' ? requests[0].options?.map((o, index) => <button className="option" key={o} onClick={() => void respond({ value: o })}>{accessRisk?.labels[index] ?? o}</button>) : requests[0].method !== 'confirm' ? <textarea autoFocus placeholder={requests[0].placeholder} value={answer} onChange={e => setAnswer(e.target.value)}/> : null}<div className="button-row">{!accessRisk && <button onClick={() => setApprovalOpen(false)}>{t('稍后处理', 'Review later')}</button>}{!accessRisk && <button onClick={() => void respond({ cancelled: true })}>{t('取消', 'Cancel')}</button>}{requests[0].method !== 'select' && <button className="primary" onClick={() => void respond(requests[0].method === 'confirm' ? { confirmed: true } : { value: answer })}>{t('确认', 'Confirm')}</button>}</div></section></div>}
+    {!renaming && requests[0] && approvalOpen && !permissionApproval && !reviewPlan && !planFeedback && !reviewQuestion && <div className="modal-backdrop higher"><section className={`small-dialog${requests[0].method === 'select' ? ' extension-select-dialog' : ''}`} role="dialog" aria-modal="true" aria-label={accessRisk?.title ?? requests[0].title ?? 'Approval'}><h2>{accessRisk?.title ?? requests[0].title}</h2>{accessRisk ? <p className="full-access-risk-message"><ShieldAlert size={20}/>{accessRisk.message}</p> : requests[0].message && <p className={requests[0].messageStyle === 'preformatted' || requests[0].message.includes('\n') ? 'request-message' : undefined}>{requests[0].messageStyle === 'preformatted' ? requests[0].message : requests[0].message.split('\n').filter(line => !/^Call: \S+$/.test(line)).join('\n')}</p>}{requests[0].method === 'select' ? <ExtensionSelectOptions options={requests[0].options ?? []} labels={accessRisk?.labels}
+      requestId={requests[0].id} language={data.preferences.language} onSelect={value => void respond({ value })}/>
+      : requests[0].method !== 'confirm' ? <textarea autoFocus placeholder={requests[0].placeholder} value={answer} onChange={e => setAnswer(e.target.value)}/> : null}<div className="button-row">{!accessRisk && <button onClick={() => setApprovalOpen(false)}>{t('稍后处理', 'Review later')}</button>}{!accessRisk && <button onClick={() => void respond({ cancelled: true })}>{t('取消', 'Cancel')}</button>}{requests[0].method !== 'select' && <button className="primary" onClick={() => void respond(requests[0].method === 'confirm' ? { confirmed: true } : { value: answer })}>{t('确认', 'Confirm')}</button>}</div></section></div>}
   </div></FileOpeningContext.Provider></SessionReferenceTitles.Provider></CommandCatalog.Provider></CommandContextUsage.Provider>;
 }
 class RenderBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {

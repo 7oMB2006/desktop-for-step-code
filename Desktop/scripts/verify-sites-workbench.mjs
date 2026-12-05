@@ -21,10 +21,11 @@ await mkdir(output, { recursive: true });
 const run = await mkdtemp(join(output, 'isolated-'));
 const profile = join(run, 'profile'), runtime = join(run, 'runtime'), dist = join(run, 'dist');
 const home = join(run, 'home'), project = join(run, 'Fixture Project'), projectRuntime = join(profile, 'step-runtime');
+const workspaces = [project, ...(!official ? Array.from({ length: 8 }, (_, index) => join(run, `Sample Project ${index + 1}`)) : [])];
 const id = '7258884454554856789';
 let app, download;
 try {
-  await Promise.all([profile, runtime, dist, home, project, projectRuntime].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([profile, runtime, dist, home, ...workspaces, projectRuntime].map(dir => mkdir(dir, { recursive: true })));
   await Promise.all(['Documents', 'Desktop', 'Downloads', 'AppData', 'Temp'].map(dir => mkdir(join(home, dir))));
   if (!executablePath) {
     const staged = resolve(process.env.DESKTOP_VERIFY_RUNTIME ?? 'runtime');
@@ -70,7 +71,7 @@ try {
     await writeFile(join(dist, 'main.cjs'), production.replace(officialPin, fixturePin).replace(officialUrl, testTransport)
       .replace(faviconReader, () => `read = (${readIconFixture.toString()})) {`));
   }
-  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [project], workspace: project }));
+  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces, workspace: project }));
   await writeFile(join(projectRuntime, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\n[telemetry]\nenabled = false\n');
   await writeFile(join(projectRuntime, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'fixture-model',
@@ -237,8 +238,20 @@ async function verifyFixture(app, page) {
     assert.equal(await sites.locator(`[data-site-id="${siteId}"] .sites-mark svg`).count(), 1);
   await take('03-list');
   const search = sites.getByRole('searchbox', { name: '搜索站点' });
+  await search.focus();
+  assert.ok(await search.evaluate(element => {
+    const shell = element.parentElement;
+    const style = getComputedStyle(shell);
+    const ring = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+    const field = shell.getBoundingClientRect();
+    const header = element.closest('header').getBoundingClientRect();
+    return style.outlineStyle === 'solid' && getComputedStyle(element).outlineStyle === 'none'
+      && field.left - ring >= header.left && field.right + ring <= header.right
+      && field.top - ring >= header.top && field.bottom + ring <= header.bottom;
+  }), 'Search keeps one focus ring with room on all four sides in the toolbar');
   await search.fill('studio');
   await sites.getByText('Studio Draft', { exact: true }).waitFor();
+  assert.equal(await sites.locator('.workbench-count').textContent(), '1 个站点');
   assert.equal(await sites.getByText('Northwind Field Notes', { exact: true }).count(), 0);
   await search.fill('');
   await sites.getByText('Northwind Field Notes', { exact: true }).click();
@@ -269,7 +282,21 @@ async function verifyFixture(app, page) {
   if (await page.locator('.sidebar-backdrop').isVisible()) await page.locator('.sidebar-backdrop').click({ position: { x: 550, y: 120 } });
   await sites.getByRole('button', { name: '在会话中修改' }).click();
   await waitFor(async () => (await native())?.length === 0);
-  await sites.getByLabel('项目', { exact: true }).selectOption({ label: 'Fixture Project' });
+  const projectField = sites.locator('#sites-project');
+  const projectMenu = page.getByRole('menu', { name: '项目', exact: true });
+  await projectField.press('ArrowDown');
+  await projectMenu.waitFor();
+  await page.getByRole('scrollbar', { name: '滚动项目列表' }).waitFor();
+  assert.equal(await projectMenu.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none');
+  await projectMenu.hover();
+  await page.mouse.wheel(0, 140);
+  await waitFor(() => projectMenu.evaluate(element => element.scrollTop > 0));
+  await page.keyboard.press('Escape');
+  await projectMenu.waitFor({ state: 'hidden' });
+  assert.equal(await projectField.evaluate(element => document.activeElement === element), true);
+  await projectField.click();
+  await projectMenu.getByRole('menuitemradio', { name: 'Fixture Project', exact: true }).click();
+  assert.equal(await projectField.textContent(), 'Fixture Project');
   await sites.getByRole('button', { name: '打开会话草稿' }).click();
   await message.waitFor();
   const edit = await snapshot();
@@ -305,5 +332,5 @@ async function verifyFixture(app, page) {
   assert.deepEqual(pageErrors, []);
   const calls = await readFile(join(projectRuntime, 'steppage/home/fixture-calls.jsonl'), 'utf8');
   assert.doesNotMatch(calls, /page_(?:deploy|rollback|delete_site|update_site)/);
-  console.log('Sites Electron acceptance passed: setup, authorization, list, search, native live/history, narrow overlay, and separate drafts.');
+  console.log('Sites Electron acceptance passed: setup, authorization, toolbar search, project menu and scrolling, native live/history, narrow overlay, and separate drafts.');
 }

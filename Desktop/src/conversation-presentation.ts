@@ -3,7 +3,7 @@ import { visibleInputBlocks } from './ultracode-input';
 import { isUserMessage } from './user-message';
 import { cronMessage, type CronNotice } from './cron-message';
 import { isAutoResumeMessage } from './auto-resume-message';
-import { subagentDisplayCall, subagentDisplayMessage } from './subagent-redact';
+import { safeSubagentDisplayName, subagentDisplayCall, subagentDisplayMessage } from './subagent-redact';
 import { isReviewInput, reviewResult, type CompletionReview } from './completion-review';
 import { commandOutcomePresentation, readCommandOutcome } from './command-outcome';
 import { parseToolPatch } from './turn-changes';
@@ -145,6 +145,7 @@ export function toolSubject(call: Content | undefined): string {
 const SUBAGENT_STATUSES = ['queued', 'running', 'completed', 'failed', 'aborted', 'skipped'] as const;
 export type SubagentTask = {
   agent: string;
+  displayName?: string;
   task: string;
   status: typeof SUBAGENT_STATUSES[number];
   messages: Message[];
@@ -230,12 +231,18 @@ export function subagentTasks(call: Content | undefined, result: Message | undef
   activity?: BackgroundLaneActivity): SubagentDisplayTask[] {
   const details = (result as { details?: { results?: unknown; omittedResults?: unknown } } | undefined)?.details;
   const records = Array.isArray(details?.results) ? details.results.filter(record => record && typeof record === 'object') : [];
+  // A rejected preflight has no children, regardless of the planned execution mode.
+  if (result?.isError && records.length === 0) return [];
+  // The model's proposed identity is not a started role while host selection or authorization is pending.
+  if ((!result || result.desktopToolPending) && records.length === 0) return [];
   const tasks: SubagentTask[] = records.map(record => {
     const value = record as Record<string, unknown>;
     const usage = value.usage as { turns?: unknown } | undefined;
     const desktopModel = readSubagentModelEvidence(value.desktopModel);
+    const displayName = safeSubagentDisplayName(value.displayName);
     return {
       agent: typeof value.agent === 'string' ? value.agent : '',
+      ...(displayName ? { displayName } : {}),
       task: typeof value.task === 'string' ? value.task : '',
       status: SUBAGENT_STATUSES.includes(value.status as typeof SUBAGENT_STATUSES[number]) ? value.status as SubagentTask['status'] : 'running',
       messages: Array.isArray(value.messages) ? value.messages.filter(message => message && typeof message === 'object') as Message[] : [],
@@ -268,8 +275,8 @@ export function subagentTasks(call: Content | undefined, result: Message | undef
   const omittedResults = typeof details?.omittedResults === 'number' && details.omittedResults > 0
     ? Math.floor(details.omittedResults) : 0;
   const entries = tasks.length
-    ? [...tasks, ...planned.slice(tasks.length, tasks.length + omittedResults).map(entry => ({ ...entry,
-      status: Array.isArray(args?.chain) ? 'queued' as const : 'running' as const, messages: [] as Message[], omitted: true as const }))]
+    ? [...tasks, ...planned.slice(tasks.length, tasks.length + omittedResults).map(entry => ({ ...entry, agent: '',
+      status: 'unknown' as const, messages: [] as Message[], omitted: true as const }))]
     : planned.map((entry, index) => ({ ...entry,
       status: Array.isArray(args?.chain) && index > 0 ? 'queued' as const : 'running' as const, messages: [] }));
   const backgroundAgentId = typeof result?.details?.agentId === 'string' ? result.details.agentId : undefined;
@@ -285,7 +292,7 @@ export function subagentTasks(call: Content | undefined, result: Message | undef
     ...entry, toolCallId: call?.id ?? result?.toolCallId, taskIndex, backgroundAgentId,
     ...(laneStatus === 'unknown' ? { statusDetail: activity?.status === 'known' ? 'inactive' as const : 'unavailable' as const } : {}),
     // Preserve already-settled steps in a failed multi-step lane. A single lane can run again.
-    status: laneStatus && (entries.length === 1 || entry.status === 'running'
+    status: !('omitted' in entry && entry.omitted) && laneStatus && (entries.length === 1 || entry.status === 'running'
       || (entry.status === 'queued' && laneStatus !== 'running')) ? laneStatus : entry.status,
   }));
 }

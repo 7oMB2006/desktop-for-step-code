@@ -1,5 +1,5 @@
 const codes = new Set([
-  'invalid-input', 'already-exists', 'not-found', 'stale', 'plugin-conflict',
+  'invalid-input', 'already-exists', 'not-found', 'stale', 'plugin-conflict', 'plugin-state-preservation-required',
   'invalid-configuration', 'stale-configuration', 'update-configuration-mismatch', 'settings-committed-unverified', 'configuration-schema-changed',
   'configuration-consumer-conflict', 'invalid-path', 'read-only', 'too-large',
   'marketplace-failed', 'profile-isolation', 'resource-in-use', 'storage',

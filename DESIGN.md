@@ -1210,6 +1210,21 @@ after Edit. Switching roles keeps drafts; cancel requires an explicit discard
 for changed drafts, and failed writes retain them. Local-file definitions stay
 read-only in Settings. Confirm deletion in a modal.
 
+Personal roles have an editable display name and a stable invocation ID. Legacy
+definitions without a display name retain their existing slug; old records
+without a name snapshot fall back to their recorded ID. New roles suggest an
+English ID or generate one for non-English names; saving fixes it. Warn about
+known name collisions and resolve ambiguous names before delegation. Conversation
+and background views show the recorded name, not a later rename. Older runtimes
+keep role editing but clearly report that display-name mapping is unavailable.
+
+Installed plugin roles appear as read-only catalog entries with their source,
+stable ID, effective name and aliases. Distinguish names supplied by the plugin
+from host compatibility names. Copying a role into a personal role carries no
+tool grants or model selection. A current-session revoke action targets only the
+selected role and session; it requires confirmation and reports failures in
+place. Capability availability follows the staged runtime, not the renderer.
+
 ## Interface Complexity
 
 Interface complexity is a dedicated Settings category, separate from typography.

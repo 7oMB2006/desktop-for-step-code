@@ -1,0 +1,59 @@
+name: PR 305 macOS session search probe
+
+on:
+  push:
+    branches: [test/pr305-macos-session-search]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          architecture: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 47521150101
+          artifact-ids: 15934015057
+          merge-multiple: true
+          path: candidate
+      - name: Verify the already-built ARM64 candidate
+        env:
+          CI_MACOS_COMMIT: 20d8ea56510ee903a4688f8301e2e0904dfae71f
+          CI_MACOS_CANDIDATE_SHA256: c7ce5673d627127bfa26b33f3d50112ef5b056225a9948c00e571ff50d465771
+        run: |
+          test "$(uname -m)" = arm64
+          node scripts/ci-macos-policy.mjs candidate candidate
+          mkdir -p Desktop/release/mac-arm64
+          ditto -x -k candidate/Desktop.for.Step.Code.macos-arm64.preview.zip Desktop/release/mac-arm64
+      - name: Reproduce the isolated packaged check
+        working-directory: Desktop
+        env:
+          DESKTOP_VERIFY_EXE: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/MacOS/Desktop for Step Code
+          DESKTOP_MACOS_RESOURCES: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/Resources
+        run: |
+          corepack pnpm install --frozen-lockfile --ignore-scripts
+          status=0
+          for sample in 1 2 3; do
+            echo "::group::Packaged session search probe $sample"
+            node scripts/verify-session-search.mjs || status=1
+            if [ -d test-results ]; then mv test-results "probe-$sample"; fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr305-packaged-session-search-probe
+          path: Desktop/probe-*/
+          retention-days: 3

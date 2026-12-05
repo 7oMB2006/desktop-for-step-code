@@ -56,9 +56,45 @@ const launch = () => electron.launch({ ...(executablePath ? { executablePath } :
 let app = await launch();
 const errors = [];
 let phase = 'startup';
+let getHitProbe;
 try {
   const page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
+  const cdp = await page.context().newCDPSession(page);
+  await page.evaluate(() => {
+    window.sessionSearchHitEvents = [];
+    for (const type of ['pointerdown', 'mousedown', 'contextmenu']) document.addEventListener(type, event => {
+      if (event.button !== 2) return;
+      window.sessionSearchHitEvents.push({
+        type, x: event.clientX, y: event.clientY, target: event.target?.className,
+        row: event.target?.closest?.('.session-row')?.dataset.reorderId,
+      });
+    }, true);
+  });
+  getHitProbe = async () => {
+    const selector = '.workspace-tree [data-reorder-id="search-alpha"] > button';
+    const { root: { nodeId: rootNodeId } } = await cdp.send('DOM.getDocument');
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: rootNodeId, selector });
+    const { quads } = nodeId ? await cdp.send('DOM.getContentQuads', { nodeId }) : { quads: [] };
+    return page.evaluate(({ selector, quads }) => {
+      const button = document.querySelector(selector);
+      if (!button) return null;
+      const rect = button.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      const points = [[rect.x + rect.width / 2, rect.y + rect.height / 2], ...quads.map(quad => [
+        (quad[0] + quad[2] + quad[4] + quad[6]) / 4, (quad[1] + quad[3] + quad[5] + quad[7]) / 4,
+      ])];
+      const describe = node => node && ({ tag: node.localName, className: node.getAttribute('class'),
+        pointer: getComputedStyle(node).pointerEvents, drag: getComputedStyle(node).webkitAppRegion,
+        interactivity: getComputedStyle(node).interactivity });
+      return { rect: rect.toJSON(), quads, scale: devicePixelRatio, width: innerWidth, height: innerHeight,
+        viewport: { x: viewport.offsetLeft, y: viewport.offsetTop, width: viewport.width, height: viewport.height, scale: viewport.scale },
+        hits: points.map(([x, y]) => ({ x, y, hit: describe(document.elementFromPoint(x, y)),
+          stack: document.elementsFromPoint(x, y).slice(0, 10).map(describe) })),
+        events: window.sessionSearchHitEvents,
+      };
+    }, { selector, quads });
+  };
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
     window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
@@ -280,6 +316,7 @@ try {
     await searchToggle.click();
     await search.fill('修复登录');
     await openLabelMenu();
+    console.log(`Packaged hit probe (${theme}, ${size}): ${JSON.stringify(await getHitProbe())}`);
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();
@@ -390,6 +427,7 @@ try {
   console.log('PASS: session search, labels and restart persistence, ordering, temporary expansion, archive exclusion, draft/runtime isolation, filtered navigation, IME, focus bounds, themes and narrow layouts');
 } catch (error) {
   console.error(`Session search phase: ${phase}`);
+  if (getHitProbe) console.error(`Packaged failure hit probe: ${JSON.stringify(await getHitProbe().catch(e => String(e)))}`);
   const page = await app?.firstWindow().catch(() => null);
   if (page) {
     if (phase === 'bounded label popovers') {

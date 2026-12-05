@@ -19,6 +19,22 @@ type BackgroundSlotStatus = {
   model: 'missing' | 'held';
 };
 
+function backgroundDispatchDiagnostics(events: readonly RuntimeEvent[], model: {
+  parent: 'missing' | 'not-last' | 'requested'; child: boolean;
+}): string {
+  const dispatch = events.find(event => event.type === 'tool_execution_end' && event.toolName === 'subagent'
+    && event.toolCallId === 'background-call');
+  const text = dispatch?.result?.content?.find((part: any) => part?.type === 'text')?.text;
+  const disposition = !dispatch ? 'missing' : !dispatch.isError && !dispatch.result?.isError ? 'accepted'
+    : typeof text === 'string' && text.startsWith('Subagent catalog could not be read completely') ? 'catalog-incomplete'
+    : typeof text === 'string' && text.startsWith('The role candidates changed') ? 'candidate-changed'
+    : typeof text === 'string' && text.startsWith('Unknown agent:') ? 'unknown-role'
+    : typeof text === 'string' && text.startsWith('The selected role') ? 'role-unavailable' : 'rejected';
+  const failed = events.some(event => event.type === 'message_end' && event.message?.customType === 'agent-notification'
+    && event.message.details?.event === 'background_failed');
+  return `model-parent=${model.parent} model-child=${model.child} dispatch=${disposition} lane-failed=${failed}`;
+}
+
 function backgroundSlotStatuses(events: readonly RuntimeEvent[], slots: ReadonlyMap<string, unknown>): BackgroundSlotStatus[] {
   const admissions = Array.from({ length: 8 }, () => ({
     admission: 'pending' as BackgroundSlotStatus['admission'], laneId: undefined as string | undefined,
@@ -116,6 +132,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
   const otherGate = new Promise<void>(resolve => { releaseOther = resolve; });
   const parentGate = new Promise<void>(resolve => { releaseParent = resolve; });
   let childRequested = false;
+  let parentDispatch: 'missing' | 'not-last' | 'requested' = 'missing';
   let otherRequested = false, parentRequested = false, modelRequests = 0;
   const followUps: string[] = [];
   let releaseReply!: () => void;
@@ -139,6 +156,8 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
         if (input) task = text(input);
       }
       const toolReturned = body.messages.some((message: any) => message.role === 'tool');
+      if (!toolReturned && body.messages.some((message: any) => message.role === 'user' && text(message) === 'BACKGROUND-PARENT'))
+        parentDispatch = task === 'BACKGROUND-PARENT' ? 'requested' : 'not-last';
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
         id: 'background-fixture', object: 'chat.completion.chunk', created: 1, model: body.model,
@@ -290,6 +309,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
     }) : 'none'}`,
     `workers=${[...pool.workers.values()].map(worker => `${worker.id}:${worker.status}:busy=${pool.isBusy(worker)}:bg=${worker.backgroundActive === true}:lanes=${worker.backgroundLanes?.length ?? '-'}`).join(',') || 'none'}`,
     `lastEvents=${events.map(event => event.type).slice(-15).join('>')}`,
+    backgroundDispatchDiagnostics(events, { parent: parentDispatch, child: childRequested }),
     `child=${childRequested} other=${otherRequested} parent=${parentRequested} slots=${slots.size} failures=${failures.length}`,
   ].join(' | ');
   let aborting: Promise<void> | undefined;

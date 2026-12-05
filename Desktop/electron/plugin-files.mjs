@@ -103,8 +103,9 @@ const agentTeamLimit = 128 * 1024 * 1024;
 const samePath = (a, b) => relative(a, b) === '';
 const sameAgentTeamEntry = (a, b) => a.dev === b.dev && a.ino === b.ino && a.mode === b.mode
   && a.nlink === b.nlink && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+// Directory nlink can change with its entries on APFS; the held handle pins the inode.
 const sameDirectoryIdentity = (a, b) => a.isDirectory() && b.isDirectory()
-  && a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.nlink === b.nlink;
+  && a.dev === b.dev && a.ino === b.ino && a.mode === b.mode;
 const staleAgentTeam = () => new PluginFileError('stale');
 
 export const isAgentTeamOriginalFingerprint = fingerprint => fingerprint === agentTeamOriginalFingerprint;

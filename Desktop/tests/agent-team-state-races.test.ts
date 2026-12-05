@@ -27,6 +27,12 @@ const [scenario, root, source, expected, updateSource, profileRoot] = process.ar
 const state = path.join(root, 'state'), target = path.join(state, 'teams.json');
 const hooks = { sizes: new Map(), links: new Set(), missingOnce: new Set(), closed: [] };
 const missing = () => Object.assign(new Error('Fixture path is missing'), { code: 'ENOENT' });
+// APFS reports the entry count through a directory's nlink. Exercise that on every host.
+const withDirectoryEntryCount = async (name, info) => {
+  if (name === state && ['atomic', 'lock-disappears'].includes(scenario) && typeof info.nlink === 'bigint')
+    info.nlink = BigInt((await fs.readdir(name)).length + 2);
+  return info;
+};
 const wrapped = {
   ...fs,
   async lstat(...args) {
@@ -37,7 +43,7 @@ const wrapped = {
       value.isSymbolicLink = () => true;
     }
     await hooks.afterLstat?.(name);
-    return value;
+    return withDirectoryEntryCount(name, value);
   },
   async realpath(...args) {
     const name = String(args[0]);
@@ -49,6 +55,8 @@ const wrapped = {
     const handle = await fs.open(...args), name = String(args[0]);
     return new Proxy(handle, {
       get(object, key) {
+        if (key === 'stat') return async (...statArgs) =>
+          withDirectoryEntryCount(name, await object.stat(...statArgs));
         if (key === 'read') return async (...readArgs) => {
           const result = await object.read(...readArgs);
           await hooks.afterRead?.(name, result.bytesRead);

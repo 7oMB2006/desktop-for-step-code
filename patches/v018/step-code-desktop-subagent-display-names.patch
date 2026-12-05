@@ -4843,10 +4843,10 @@ index bacbe736a7df0784eb38b364f8812c11d013e6ae..8ff1b5a4131f9ac5ea5374e7e00876c1
  // ============================================================================
 diff --git a/packages/coding-agent/src/step/desktop-plugin-installation.ts b/packages/coding-agent/src/step/desktop-plugin-installation.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d2773306d08568947fe003157fd9848adeb7d4f6
+index 0000000000000000000000000000000000000000..d611ab7ca5a82124283d3e3e4b84d9af30a1f84f
 --- /dev/null
 +++ b/packages/coding-agent/src/step/desktop-plugin-installation.ts
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,424 @@
 +import { createHash } from "node:crypto";
 +import type { BigIntStats } from "node:fs";
 +import { type FileHandle, lstat, open, opendir, realpath } from "node:fs/promises";
@@ -4875,8 +4875,9 @@ index 0000000000000000000000000000000000000000..d2773306d08568947fe003157fd9848a
 +	a.size === b.size &&
 +	a.mtimeMs === b.mtimeMs &&
 +	a.ctimeMs === b.ctimeMs;
++// Directory nlink can change with its entries on APFS; the held handle pins the inode.
 +const sameDirectoryIdentity = (a: BigIntStats, b: BigIntStats) =>
-+	a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.nlink === b.nlink;
++	a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino && a.mode === b.mode;
 +
 +interface InstallationEntrySnapshot {
 +	target: string;
@@ -6543,10 +6544,10 @@ index 0000000000000000000000000000000000000000..ae4f6769123adccee6e474e39ebf1525
 +});
 diff --git a/packages/coding-agent/test/desktop-plugin-installation.test.ts b/packages/coding-agent/test/desktop-plugin-installation.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822ccf039b24
+index 0000000000000000000000000000000000000000..a5dd91f673009cbb3b5e5d2e9a1f481cca6f7caa
 --- /dev/null
 +++ b/packages/coding-agent/test/desktop-plugin-installation.test.ts
-@@ -0,0 +1,665 @@
+@@ -0,0 +1,679 @@
 +import { execFileSync } from "node:child_process";
 +import { type BinaryToTextEncoding, createHash, randomUUID } from "node:crypto";
 +import type { BigIntStats, Dirent, Stats } from "node:fs";
@@ -6577,6 +6578,7 @@ index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822c
 +	sizes: new Map<string, number>(),
 +	danglingLinks: new Set<string>(),
 +	missingRealpathOnce: new Set<string>(),
++	apfsDirectory: undefined as string | undefined,
 +	beforeEntry: undefined as ((directory: string, name: string) => Promise<void>) | undefined,
 +	beforeRealpath: undefined as ((file: string) => Promise<void>) | undefined,
 +	afterRead: undefined as ((file: string, bytesRead: number) => Promise<void>) | undefined,
@@ -6603,17 +6605,23 @@ index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822c
 +
 +vi.mock("node:fs/promises", async (importOriginal) => {
 +	const actual = await importOriginal<typeof import("node:fs/promises")>();
++	const withDirectoryEntryCount = async (file: string, info: Stats | BigIntStats) => {
++		if (file === hooks.apfsDirectory && typeof info.nlink === "bigint")
++			info.nlink = BigInt((await actual.readdir(file)).length + 2);
++		return info;
++	};
 +	return {
 +		...actual,
 +		lstat: async (...args: Parameters<typeof actual.lstat>) => {
 +			const info = (await Reflect.apply(actual.lstat, actual, args)) as Stats | BigIntStats;
-+			const size = hooks.sizes.get(String(args[0]));
++			const file = String(args[0]);
++			const size = hooks.sizes.get(file);
 +			if (size !== undefined && typeof info.size === "number") info.size = size;
-+			if (hooks.danglingLinks.has(String(args[0]))) {
++			if (hooks.danglingLinks.has(file)) {
 +				info.isFile = () => false;
 +				info.isSymbolicLink = () => true;
 +			}
-+			return info;
++			return withDirectoryEntryCount(file, info);
 +		},
 +		realpath: async (...args: Parameters<typeof actual.realpath>) => {
 +			const file = String(args[0]);
@@ -6627,6 +6635,10 @@ index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822c
 +			const file = String(args[0]);
 +			return new Proxy(handle, {
 +				get(target, property) {
++					if (property === "stat") {
++						return async (...statArgs: unknown[]) =>
++							withDirectoryEntryCount(file, (await Reflect.apply(target.stat, target, statArgs)) as Stats | BigIntStats);
++					}
 +					if (property === "read") {
 +						return async (...readArgs: unknown[]) => {
 +							const result = (await Reflect.apply(target.read, target, readArgs)) as { bytesRead: number };
@@ -6683,6 +6695,7 @@ index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822c
 +	hooks.sizes.clear();
 +	hooks.danglingLinks.clear();
 +	hooks.missingRealpathOnce.clear();
++	hooks.apfsDirectory = undefined;
 +	hooks.beforeEntry = undefined;
 +	hooks.beforeRealpath = undefined;
 +	hooks.afterRead = undefined;
@@ -7072,6 +7085,7 @@ index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822c
 +
 +test("tolerates atomic state replacement and lock creation during enumeration", async () => {
 +	const f = await fixture();
++	hooks.apfsDirectory = f.state;
 +	await mkdir(f.state);
 +	const stateFile = path.join(f.state, "teams.json");
 +	await writeFile(stateFile, '{"old":true}');
@@ -7089,6 +7103,7 @@ index 0000000000000000000000000000000000000000..3df82052a0035c7ab5ce4e04c289822c
 +
 +test("tolerates a recognized lock disappearing between enumeration and inspection", async () => {
 +	const f = await fixture();
++	hooks.apfsDirectory = f.state;
 +	await mkdir(f.state);
 +	const lock = path.join(f.state, "teams.json.lock");
 +	await writeFile(lock, "{}");

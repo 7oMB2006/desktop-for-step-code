@@ -13,7 +13,7 @@
     "step-code-desktop-usage-recency.patch": "f625d8e608111c0d62f023b667066dd53a64ba8a",
     "step-code-desktop-usage-ledger.patch": "0a8f2f79a3836f525b31d49bbff81e29cb2b4725",
     "step-code-desktop-hooks.patch": "b9ae03f1d654502c95b95545d609ed79280fe02a",
-    "step-code-desktop-subagent-display-names.patch": "fd50a2c81d737b0c61ef2e4387311d29259b2fac"
+    "step-code-desktop-subagent-display-names.patch": "f161c4a7e58aa855733ad292ba7b06576b085b9b"
   },
   "patchIds": [
     "windows-build",
@@ -203,7 +203,7 @@
     "packages/coding-agent/src/modes/rpc/rpc-types.ts": "8ff1b5a4131f9ac5ea5374e7e00876c11dc4ad9d",
     "packages/coding-agent/src/step/defaults.ts": "785c27a392bad5cd468840e7f3e3a468c5cfb00d",
     "packages/coding-agent/src/step/desktop-plugin-host.ts": "5d9da5d28f9eeda2983d7976de230a6328d261e2",
-    "packages/coding-agent/src/step/desktop-plugin-installation.ts": "d2773306d08568947fe003157fd9848adeb7d4f6",
+    "packages/coding-agent/src/step/desktop-plugin-installation.ts": "d611ab7ca5a82124283d3e3e4b84d9af30a1f84f",
     "packages/coding-agent/src/step/desktop-startup.ts": "3e8961785a4b9c8afc6adb0aca181b0389257e5f",
     "packages/coding-agent/src/step/mcp-environment.ts": "322aae08a9223421d936ac50e420f8599a3a796c",
     "packages/coding-agent/src/step/mcp-startup.test.ts": "1b531de422b1de7d57fe2b8a6c353b5df5d624e2",
@@ -223,7 +223,7 @@
     "packages/coding-agent/test/desktop-background-replies.test.ts": "ea7fa101b0c61628c812e744b360cb204dd09132",
     "packages/coding-agent/test/desktop-extension-ui-cancellation.test.ts": "ae4f6769123adccee6e474e39ebf1525efb44001",
     "packages/coding-agent/test/desktop-plugin-host.test.ts": "deff576e16e04fd6d30e0b44234644e16598678a",
-    "packages/coding-agent/test/desktop-plugin-installation.test.ts": "3df82052a0035c7ab5ce4e04c289822ccf039b24",
+    "packages/coding-agent/test/desktop-plugin-installation.test.ts": "a5dd91f673009cbb3b5e5d2e9a1f481cca6f7caa",
     "packages/coding-agent/test/desktop-startup.test.ts": "5b52e6ed69822887748a65d6a69914c1e3da6c4d",
     "packages/coding-agent/test/desktop-subagent-allocation-cancellation.test.ts": "f5de42591d679731b8ea097e5ebbfe875b2b41ea",
     "packages/coding-agent/test/desktop-subagent-catalog-compat.test.ts": "110aeb5be6a40cc95c4fd33a3f227ba46bec675f",

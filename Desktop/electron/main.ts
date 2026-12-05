@@ -12,6 +12,7 @@ import { mkdir, readFile, writeFile, rename, realpath, stat } from 'node:fs/prom
 import { freemem, homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
+import { matchesResidentAsset, residentCandidateProof, RuntimeExecutionPreference } from './resident-daily-runtime';
 import { residentPreviewProfile } from './resident-preview-profile';
 import { ResidentRuntime } from './resident-runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
@@ -181,35 +182,52 @@ if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplat
   { role: 'windowMenu' },
 ]));
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
-const packagedResidentPreview = app.isPackaged
-  && JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')).dfscResidentPreview === true;
+const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
+const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
 const runtimeSetup = (() => {
   try {
-    const manifest = JSON.parse(readFileSync(join(runtimeRoot, 'manifest.json'), 'utf8'));
+    const bytes = readFileSync(join(runtimeRoot, 'manifest.json'));
+    const manifest = JSON.parse(bytes.toString('utf8'));
     if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)
       || manifest.patches !== undefined && !Array.isArray(manifest.patches)) throw new Error('Invalid Step Code runtime manifest');
-    return { manifest };
+    return { manifest, sha256: createHash('sha256').update(bytes).digest('hex') };
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
-const residentPreview = packagedResidentPreview || residentPatch;
-const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
-const isolatedPreview = residentPreview || residentRequested;
-const refuseResidentPreview = (message: string): never => {
+const refuseResidentPackage = (message: string): never => {
   process.stderr.write(`${message}\n`);
   process.exit(1);
 };
+const residentJobVerifier = join(runtimeRoot, 'windows-runtime-job.ps1');
+const residentDaily = (() => {
+  try {
+    const proof = residentCandidateProof(packageMetadata.dfscResidentCandidate, {
+      platform: process.platform, arch: process.arch, overlay: residentPatch, preview: packagedResidentPreview,
+      manifestSha256: runtimeSetup.sha256,
+    });
+    if (proof && (!matchesResidentAsset(join(runtimeRoot, runtimeSetup.manifest.entry), proof.entrySha256)
+      || !matchesResidentAsset(residentJobVerifier, proof.windowsRuntimeJobSha256)))
+      throw new Error('The resident daily package is missing verified runtime files');
+    return Boolean(proof);
+  } catch (error) { return refuseResidentPackage((error as Error).message); }
+})();
+const residentPreview = !residentDaily && (packagedResidentPreview || residentPatch);
+const residentRequested = process.platform === 'win32' && process.env.DFSC_RESIDENT_EXECUTOR === '1';
+if (residentDaily && residentRequested)
+  refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
+const isolatedPreview = residentPreview || residentRequested;
 const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
 const testUserData = (() => {
-  if (!isolatedPreview) return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
+  if (!isolatedPreview && !(residentDaily && requestedProfile))
+    return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
     return residentPreviewProfile(requestedProfile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
     ]);
-  } catch (error) { return refuseResidentPreview((error as Error).message); }
+  } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
-const isolatedWindowsShell = process.platform === 'win32' && isolatedPreview;
+const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
 app.setAppUserModelId(isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 const backgroundAcceptance = process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA);
 const crashLog = installCrashLog();
@@ -261,11 +279,12 @@ const updateRoot = join(app.getPath('userData'), 'app-updates');
 let updateInstalling = false;
 let updateCleanup: Promise<void> | undefined;
 function maintainUpdateCache() {
+  if (residentDaily) return Promise.resolve();
   return updateCleanup ??= cleanInstalledUpdate(updateRoot, app.getVersion())
     .catch(error => { void crashLog.record('update-cache', error); });
 }
 const macAppTarget = () => resolve(app.getPath('exe'), '../../..');
-const installer = new UpdateInstaller(updateVersion, !residentPreview && app.isPackaged && (process.platform === 'darwin'
+const installer = new UpdateInstaller(updateVersion, !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
   () => process.platform === 'darwin' ? new MacUpdateDriver(updateRoot, { resources: process.resourcesPath, target: macAppTarget(),
@@ -427,12 +446,10 @@ async function importSelectedAttachments(paths: string[]) {
 const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
-if (residentRequested && (!residentPreview
-  || !hookHash(runtimeManifest.windowsResidentJobSha256) || !existsSync(residentJobPath)
-  || createHash('sha256').update(readFileSync(residentJobPath)).digest('hex') !== runtimeManifest.windowsResidentJobSha256))
-  refuseResidentPreview('Resident preview requires the matching staged runtime and Windows Job helper');
-const residentRuntime = residentRequested
-  ? new ResidentRuntime(dataRoot, residentJobPath, join(runtimeRoot, 'windows-runtime-job.ps1')) : undefined;
+if (residentRequested && (!residentPreview || !matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256)))
+  refuseResidentPackage('Resident preview requires the matching staged runtime and Windows Job helper');
+let residentRuntime = residentRequested ? new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier) : undefined;
+let runtimeExecution: RuntimeExecutionPreference | undefined;
 const subagentRoleStore = new SubagentRoleStore(join(dataRoot, 'desktop-subagent-models.json'));
 const pluginConnections = new PluginConnections(dataRoot);
 const externalPreparing = new Set<SessionRuntime>();
@@ -970,8 +987,9 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // Deliver the authoritative message before publishing the newer queue revision.
   if (consumed) pendingMessages.publish(queueWorker!);
   if (queueWorker) pendingMessages.runtimeEvent(queueWorker, event);
-}, residentRuntime ? receive => residentRuntime.create(receive) : undefined, {
-  stopResident: residentRuntime ? () => residentRuntime.stopEmpty() : undefined,
+}, residentDaily || residentRequested ? receive => residentRuntime?.create(receive)
+  ?? new RpcProcess(receive, 256 * 1024 * 1024, true) : undefined, {
+  stopResident: async () => { await residentRuntime?.stopEmpty(); },
   desktopHookAllowed: worker => !externallyOwned(worker) && !quitting && !quitPending && !updateInstalling,
   desktopHookEpoch: () => hooks.epoch,
   desktopHookEvent: runtimeHookEvent,
@@ -1094,7 +1112,7 @@ const notifications = new DesktopNotifications({
   foreground: isForegroundSession,
   create: options => {
     // Even probing Electron's Windows toast presenter registers its real Start Menu shortcut and COM activator.
-    if (isolatedWindowsShell || !Notification.isSupported()) return undefined;
+    if (isolatedWindowsShell || residentDaily || !Notification.isSupported()) return undefined;
     return new Notification(process.platform === 'win32' ? options : {
       ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
     });
@@ -2127,6 +2145,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     windowPresentationRevision: presentationRevisions[surface],
     firstRun: { required: firstRun.required },
     quitReview: quitReview.state,
+    runtimeExecution: surface === 'main' ? runtimeExecution?.snapshot() : undefined,
     statusAccount: statusAccount(appliedAuthData),
     browserOwner: surface === 'main' ? browserOwner(draft, worker) : undefined,
     startupWorkspaceIssue: surface === 'main' && !draft && !worker ? startupWorkspaceIssue : undefined,
@@ -5296,6 +5315,7 @@ app.on('before-quit', event => {
       await Promise.all([historyReaders.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), bvrBridge.stop(), pluginHosts.close()]);
       await network.stop();
       quitStage = 'persistence';
+      await runtimeExecution?.flush();
       await externalTasks.flush().catch(() => crashLog.record('external-connectors', new Error('External task state could not be saved')));
       await conversationTiming.flush();
       await modelSelections.flush();
@@ -5332,6 +5352,12 @@ else app.whenReady().then(async () => {
       { pending: true }, { retry: () => stopStartup(true), close: () => stopStartup(false) });
   // Detect older profiles before startup creates runtime configuration or preferences.
   startupCheckpoint('profile');
+  if (residentDaily) {
+    runtimeExecution = await RuntimeExecutionPreference.load(join(app.getPath('userData'), 'runtime-execution.json'),
+      matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256));
+    if (runtimeExecution.snapshot().active === 'resident')
+      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier);
+  }
   await firstRun.initialize();
   startupCheckpoint('storage');
   await mkdir(dataRoot, { recursive: true });
@@ -5452,6 +5478,14 @@ else app.whenReady().then(async () => {
   ipcMain.handle('desktop-system-theme', event => {
     if (!miniChat?.owns(event) && !pluginWindows?.owner(event) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) throw new Error('Untrusted sender');
     return { systemDark: nativeTheme.shouldUseDarkColors };
+  });
+  ipcMain.handle('desktop-runtime-execution-mode', (event, mode: unknown) => {
+    const contents = event.sender, generation = rendererGenerations.get(contents.id);
+    const current = () => generation !== undefined && !contents.isDestroyed() && window && !window.isDestroyed()
+      && contents === window.webContents && event.senderFrame === contents.mainFrame
+      && rendererGenerations.get(contents.id) === generation && !quitting && !quitPending && !updateInstalling;
+    if (!runtimeExecution || !current()) throw new Error('Runtime execution setting unavailable');
+    return runtimeExecution.save(mode, current);
   });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'"] } }));
   window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !backgroundAcceptance, webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, ...(backgroundAcceptance ? { backgroundThrottling: false } : {}) } });
@@ -5774,7 +5808,7 @@ else app.whenReady().then(async () => {
   }
 
   // Update checks are independent of runtime/model startup and never block first paint.
-  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !backgroundAcceptance && !residentPreview) {
+  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !backgroundAcceptance && !residentPreview && !residentDaily) {
     const check = () => { if (!quitting && preferences.autoCheckUpdates !== false) void updates.check(); };
     setTimeout(check, 10_000).unref();
     setInterval(check, 6 * 60 * 60 * 1000).unref();

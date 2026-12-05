@@ -21,6 +21,13 @@ export interface Content { historical?: boolean }
 export interface Snapshot { browserOwner?: string }
 export interface Snapshot { startupWorkspaceIssue?: string }
 export interface Snapshot { firstRun?: { required: boolean } }
+export type RuntimeExecutionMode = 'legacy' | 'resident';
+export interface RuntimeExecutionState {
+  desired: RuntimeExecutionMode;
+  active: RuntimeExecutionMode;
+  available: boolean;
+}
+export interface Snapshot { runtimeExecution?: RuntimeExecutionState }
 export interface RuntimeStartupTiming {
   processReadyMs: number;
   sessionRestoreMs: number;
@@ -280,6 +287,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   quitRespond(id: string, confirmed: boolean): Promise<void>;
   systemTheme(): Promise<{ systemDark: boolean }>;
   snapshot(): Promise<Snapshot>;
+  setRuntimeExecutionMode(mode: RuntimeExecutionMode): Promise<RuntimeExecutionState>;
   contextMessages(runtimeId: string, sessionId: string): Promise<Message[]>;
   beginSession(workspace?: string, resume?: boolean): Promise<Snapshot>;
   beginSiteDraft(siteId: string | undefined, workspace?: string, chooseFolder?: boolean): Promise<Snapshot | null>;

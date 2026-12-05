@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
+import { residentCandidateProof } from '../electron/resident-daily-runtime';
 import { MessageRevision } from '../src/message-revision';
 
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
@@ -22,54 +24,99 @@ const javascript = (source: string) => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-test('startup protects preview profiles even with a missing overlay and keeps normal manifest failures logged', () => {
+const stagedResident = JSON.stringify({ entry: 'step.js', patches: ['desktop-resident-executor-v1'] });
+const sha256 = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
+const candidateProof = { manifestSha256: sha256(stagedResident), entrySha256: sha256('entry'),
+  windowsRuntimeJobSha256: sha256('verifier') };
+function startupLaunches() {
   const start = main.text.indexOf('const runtimeRoot =');
   const end = main.text.indexOf('const workflowBindings =', start);
   assert.ok(start >= 0 && end > start);
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
-    'residentPreviewProfile', 'homedir', 'installCrashLog',
+    'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  const launch = (resident: boolean, staged?: string, requested?: string) => {
+  return ({ preview = false, candidate, staged, requested, resident, invalidAsset }: {
+    preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
+    resident?: string; invalidAsset?: string;
+  }) => {
     const events: string[] = [];
+    const assets = new Map([
+      ['resources/runtime/step.js', candidateProof.entrySha256],
+      ['resources/runtime/windows-runtime-job.ps1', candidateProof.windowsRuntimeJobSha256],
+    ]);
     const result = () => run({
       isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
       setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
       setAppUserModelId: (id: string) => events.push(`shell:${id}`),
     }, {
-      platform: 'win32', resourcesPath: 'resources', env: { DESKTOP_TEST_USER_DATA: requested },
+      platform: 'win32', arch: 'x64', resourcesPath: 'resources',
+      env: { DESKTOP_TEST_USER_DATA: requested, DFSC_RESIDENT_EXECUTOR: resident },
       stderr: { write: (message: string) => events.push(message) },
       exit: (code: number) => { throw new Error(`exit ${code}`); },
     }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
-      if (path.endsWith('package.json')) return JSON.stringify({ dfscResidentPreview: resident });
+      if (path.endsWith('package.json'))
+        return JSON.stringify({ dfscResidentPreview: preview, dfscResidentCandidate: candidate });
       if (staged === undefined) throw new Error('manifest missing');
-      return staged;
+      return Buffer.from(staged);
     }, { native: (path: string) => path }, (profile?: string) => {
       if (!profile || profile === 'daily') throw new Error('separate profile required');
       return profile;
     }, () => 'home', () => {
       events.push('install crash log');
       return { setPhase: (phase: string) => events.push(phase) };
-    });
+    }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash);
     return { events, result };
   };
+}
+
+test('startup protects preview profiles even with a missing overlay and keeps normal manifest failures logged', () => {
+  const launch = startupLaunches();
   for (const staged of [undefined, '{invalid', '{"patches":[]}']) {
     for (const requested of [undefined, 'daily']) {
-      const protectedPreview = launch(true, staged, requested);
+      const protectedPreview = launch({ preview: true, staged, requested });
       assert.throws(protectedPreview.result, /exit 1/);
       assert.deepEqual(protectedPreview.events, ['separate profile required\n']);
     }
-    const isolatedPreview = launch(true, staged, 'test');
+    const isolatedPreview = launch({ preview: true, staged, requested: 'test' });
     assert.throws(isolatedPreview.result, /manifest missing|JSON|missing its staged Step Code overlay/);
     assert.deepEqual(isolatedPreview.events, [
       'profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log', 'reading runtime manifest',
     ]);
   }
-  const stock = launch(false, undefined);
+  const stock = launch({});
   assert.throws(stock.result, /manifest missing/);
   assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
 });
 
-test('both Windows preview routes skip the system toast probe; ordinary builds still request notifications', () => {
+test('daily candidate validates its overlay and launch mode before setting up any profile', () => {
+  const launch = startupLaunches();
+  const valid = { candidate: candidateProof, staged: stagedResident };
+  for (const { options, message } of [
+    { options: { staged: undefined }, message: /does not match its staged Windows runtime/ },
+    { options: { staged: `${stagedResident}\n` }, message: /does not match its staged Windows runtime/ },
+    { options: { preview: true }, message: /does not match its staged Windows runtime/ },
+    { options: { invalidAsset: 'resources/runtime/step.js' }, message: /missing verified runtime files/ },
+    { options: { invalidAsset: 'resources/runtime/windows-runtime-job.ps1' }, message: /missing verified runtime files/ },
+    { options: { resident: '1' }, message: /not with DFSC_RESIDENT_EXECUTOR/ },
+    { options: { requested: 'daily' }, message: /separate profile required/ },
+  ]) {
+    const rejected = launch({ ...valid, ...options });
+    assert.throws(rejected.result, /exit 1/);
+    assert.equal(rejected.events.length, 1);
+    assert.match(rejected.events[0], message);
+  }
+  const daily = launch(valid);
+  assert.deepEqual(daily.result(), JSON.parse(stagedResident));
+  assert.deepEqual(daily.events, ['shell:community.stepcode.desktop', 'install crash log']);
+  const isolated = launch({ ...valid, requested: 'test' });
+  assert.deepEqual(isolated.result(), JSON.parse(stagedResident));
+  assert.deepEqual(isolated.events, ['profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+  const unmarked = launch({ staged: stagedResident });
+  assert.throws(unmarked.result, /exit 1/);
+  assert.deepEqual(unmarked.events, ['separate profile required\n']);
+});
+
+test('Windows previews and the daily candidate skip the system toast probe; stock builds still request notifications', () => {
   const expression = find(main, node => ts.isNewExpression(node)
     && node.expression.getText(main) === 'DesktopNotifications') as ts.NewExpression;
   const factory = (expression.arguments![0] as ts.ObjectLiteralExpression).properties.find(
@@ -77,14 +124,17 @@ test('both Windows preview routes skip the system toast probe; ordinary builds s
   assert.ok(factory);
   const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
     && node.name.getText(main) === name).getText(main);
-  const create = new Function('residentPreview', 'residentRequested', 'process', 'Notification', 'app', 'join', 'resolve',
+  const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
+    'process', 'Notification', 'app', 'join', 'resolve',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, expected } of [
+  for (const { platform, preview, request, daily, testProfile, expected } of [
     { platform: 'win32', preview: true, request: false, expected: [] },
     { platform: 'win32', preview: true, request: true, expected: [] },
     { platform: 'win32', preview: false, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: false, daily: true, testProfile: 'test', expected: [] },
+    { platform: 'win32', preview: false, request: false, daily: true, expected: [] },
     { platform: 'win32', preview: false, request: false, expected: ['probe', options] },
     { platform: 'darwin', preview: false, request: false, expected: ['probe', { ...options, icon: 'resources/icon.png' }] },
   ]) {
@@ -93,7 +143,7 @@ test('both Windows preview routes skip the system toast probe; ordinary builds s
       static isSupported() { calls.push('probe'); return true; }
       constructor(received: unknown) { calls.push(received); }
     }
-    const result = create(preview, request, { platform, resourcesPath: 'resources' }, NativeNotification,
+    const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
       { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path)(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);

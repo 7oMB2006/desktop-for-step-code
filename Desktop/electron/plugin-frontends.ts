@@ -160,7 +160,7 @@ export class PluginFrontends {
         title: `${target.plugin} · ${target.entry.title}`, show: false, autoHideMenuBar: true, fullscreenable: false,
         ...(floating && bounds ? { ...bounds, transparent: true, backgroundColor: '#00000000', frame: false,
           resizable: false, maximizable: false, minimizable: false, focusable: false, skipTaskbar: true,
-          alwaysOnTop: floating.alwaysOnTop } : { width: 900, height: 650, minWidth: 320, minHeight: 240, focusable: !this.noFocus }),
+        } : { width: 900, height: 650, minWidth: 320, minHeight: 240, focusable: !this.noFocus }),
         webPreferences,
       });
       contents = view?.webContents ?? nativeWindow!.webContents;
@@ -188,7 +188,7 @@ export class PluginFrontends {
       if (!current() || this.runs.get(id) !== active) throw new Error('capability:stale');
       sidebar?.select(contents);
       active.ready = true;
-      if (nativeWindow) this.show(nativeWindow, !!floating);
+      if (nativeWindow) this.show(nativeWindow, floating?.alwaysOnTop);
       return this.list(target);
     } catch (error) {
       if (run) this.closeRun(run);
@@ -207,10 +207,14 @@ export class PluginFrontends {
     }
   }
 
-  private show(window: BrowserWindow, inactive = false) {
+  private show(window: BrowserWindow, floatingTopmost?: boolean) {
     if (window.isDestroyed()) return;
     if (window.isMinimized()) window.restore();
-    if (inactive || this.noFocus) window.showInactive();
+    if (floatingTopmost !== undefined) {
+      window.showInactive();
+      // Apply the declared z-order after showing the non-activating Windows window.
+      window.setAlwaysOnTop(floatingTopmost, 'normal');
+    } else if (this.noFocus) window.showInactive();
     else { window.show(); window.focus(); }
   }
   private home(areas: FrontendRect[], size: { width: number; height: number }, parent: BrowserWindow) {
@@ -220,11 +224,11 @@ export class PluginFrontends {
     });
   }
   private findFloating(run: FrontendRun, parent: BrowserWindow) {
-    if (!run.window || run.window.isDestroyed()) return;
+    if (!run.window || run.window.isDestroyed() || !run.declaration.floating) return;
     run.holdUntil = Date.now() + 3000;
     const bounds = this.home(run.workAreas, run.window.getBounds(), parent);
     if (bounds) this.position(run, bounds);
-    this.show(run.window, true);
+    this.show(run.window, run.declaration.floating.alwaysOnTop);
   }
   private position(run: FrontendRun, target: { x: number; y: number }) {
     if (!this.runs.has(run.id) || !run.window || run.window.isDestroyed() || !run.declaration.floating) return false;

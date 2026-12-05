@@ -8,12 +8,24 @@
 
 ## P0
 
+- [ ] 插件卸载优化
+- [ ] 长文字转txt
+- [ ] 首次登录引导针对steppage优化
+- [ ] 子代理支持中文映射
+- [ ] 天工开物 开放更多前端（桌宠类）
+- [ ] find_files首次查找慢
+- [ ] 引导agent正确引用图片
+- [ ] Steppage遗留问题
 - [ ] Windows 通知改用系统应用图标
 - [ ] 上文爆炸对话丢失
 - [ ] context engineering
 
 ## P1
 
+- [ ] hooks
+- [ ] 本机存储
+- [ ] ssh
+- [ ] 为官方steppage加入可视化前端
 - [ ] 正文 tool 态页脚收回
 - [ ] 插件市场与 Runtime 异步
 - [ ] 本机占用情况

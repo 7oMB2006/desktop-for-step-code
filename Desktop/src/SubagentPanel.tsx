@@ -52,7 +52,7 @@ function SubagentContent({ task, onBackground, ...props }: { task: SubagentDispl
   // Records keep a bounded output tail instead of a child transcript, so settled steps still show
   // what the child produced even when no transcript rode along.
   const output = useMemo(() => redactSensitiveLines(task.output ?? ''), [task.output]);
-  const agent = redactSensitiveText(task.agent);
+  const agent = task.displayName || redactSensitiveText(task.agent);
   const description = redactSensitiveText(task.task);
   const model = task.model ? redactSensitiveText(task.model) : undefined;
   const actual = task.desktopModel;
@@ -77,8 +77,8 @@ function SubagentContent({ task, onBackground, ...props }: { task: SubagentDispl
       ? '只读记录。子代理由主会话分发任务后独立执行，此处无法与它对话，也无法追加指令。'
       : 'Read-only record. The subagent runs on its own after the dispatch; you cannot talk to it or send follow-ups here.'}</p>
     {task.omitted && <p className="subagent-note">{zh
-      ? '这一步超出了单次展示预算，结果未随本次调用返回；完整记录以子代理会话为准。'
-      : 'This step exceeded the per-result display budget and was not returned; the child session holds the full record.'}</p>}
+      ? '这一步的完整记录未随本次调用返回，实际角色和状态尚未确认。'
+      : 'The full record for this step was not returned; its role and status are unconfirmed.'}</p>}
     <div className="subagent-transcript">
       {hasTranscript ? <SubagentTranscript task={task} {...props}/>
         : settled && output.text ? <>

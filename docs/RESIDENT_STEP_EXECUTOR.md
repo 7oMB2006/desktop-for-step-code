@@ -23,6 +23,10 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   An open that cannot prove release does not fall back. Configurations that
   change after preflight may require restarting that session; an unsafe reload
   does not replace the current MCP process.
+- A verified desktop plugin role catalog (for example, Agent Team presets)
+  uses the dedicated CLI as well. The Job launcher does not forward role
+  worker IPC. After installing a role provider, restart existing resident
+  sessions before dispatching its roles.
 - The legacy BVR Follow DFSC opt-in is profile-wide and pairs by dedicated CLI
   PID. While that opt-in is active, new executions use the dedicated CLI;
   independent BVR does not require this additional fallback. The shared host's

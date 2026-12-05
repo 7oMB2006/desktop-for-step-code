@@ -8,7 +8,7 @@ import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import { PluginHostBindingStore, parseHostIndependent, parseHostModels, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
-import { dataOnlyThemeFingerprint, digest, optionalFile, scanInstalled } from './plugin-files.mjs';
+import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
 import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
@@ -559,6 +559,9 @@ export class CapabilityService {
       || typeof input.ref !== 'string') throw new Error('capability:invalid-input');
     return this.withTarget(input.ref, false, async ({ plugin, descriptor }) => {
       if (descriptor.kind !== 'installed' || descriptor.id !== input.id) throw new Error('capability:stale');
+      if (descriptor.id === 'agent-team' && (descriptor.provenance !== 'recorded'
+        || isAgentTeamOriginalReceipt(descriptor.id, descriptor.fingerprint)))
+        throw new Error('capability:plugin-state-preservation-required');
       const expected = { expectedFingerprint: descriptor.fingerprint,
         ...(descriptor.instance ? { expectedInstance: descriptor.instance } : {}) };
       const identity = digest(JSON.stringify([descriptor.root, descriptor.id, descriptor.name,

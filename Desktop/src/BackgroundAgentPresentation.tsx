@@ -36,10 +36,10 @@ function RoleStep({ step, live, language, showIdentity = false, openImage, onErr
   const activeTool = step.activeTool && step.status === 'running'
     ? toolPresentation(step.activeTool, undefined, live, language).label || step.activeTool : undefined;
   return <section className="background-agent-step agent-role-step" data-agent-role={step.agent}
-    aria-label={`${step.agent} ${step.index + 1}`}>
+    aria-label={`${step.displayName || step.agent} ${step.index + 1}`}>
     {showIdentity && <><div className="background-agent-step-head">
       <BackgroundAgentStatusIcon status={!live && ['running', 'queued'].includes(step.status) ? 'unknown' : step.status} language={language}/>
-      <strong><AgentRoleLabel agent={step.agent} language={language}/></strong>
+      <strong><AgentRoleLabel agent={step.agent} displayName={step.displayName} language={language}/></strong>
       <span>{zh ? `第 ${step.index + 1} 步` : `Step ${step.index + 1}`}</span>
     </div><p className="background-agent-task">{step.task || (zh ? '无任务描述' : 'No task description')}</p></>}
     {step.status === 'queued' && <p className="agent-role-wait">{zh ? '等待执行' : 'Waiting to start'}</p>}
@@ -60,6 +60,6 @@ function RoleStep({ step, live, language, showIdentity = false, openImage, onErr
 }
 
 export const backgroundAgentPresentation: BackgroundAgentPresentation = {
-  label: (agent, language) => <AgentRoleLabel agent={agent} language={language}/>,
+  label: (agent, language, displayName) => <AgentRoleLabel agent={agent} displayName={displayName} language={language}/>,
   Step: RoleStep,
 };

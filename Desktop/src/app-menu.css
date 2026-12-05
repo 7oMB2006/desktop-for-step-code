@@ -1,19 +1,23 @@
 .app-menu { position: fixed; inset: auto; margin: 0; width: max-content; min-width: 190px; max-width: min(330px, calc(100vw - 20px)); max-height: calc(100dvh - 76px); overflow: auto; padding: 5px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--ink); box-shadow: var(--shadow); opacity: 0; transform: translateY(-4px) scale(.985); transition: opacity 180ms cubic-bezier(.22,1,.36,1), transform 180ms cubic-bezier(.22,1,.36,1), display 180ms allow-discrete, overlay 180ms allow-discrete; }
 .app-menu:popover-open { opacity: 1; transform: none; }
 .app-menu::backdrop { background: transparent; }
-.app-menu > button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 33px; padding: 7px 8px; border: 0; border-radius: 3px; background: transparent; text-align: left; font-size: 12px; color: var(--ink); }
-.app-menu > button:hover:not(:disabled), .app-menu > button:focus-visible { background: var(--surface); outline: none; }
-.app-menu > button:focus-visible { box-shadow: inset 0 0 0 1px var(--border); }
-.app-menu > button:disabled { color: var(--muted); }
+:is(.app-menu, .app-menu-items) > button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 33px; padding: 7px 8px; border: 0; border-radius: 3px; background: transparent; text-align: left; font-size: 12px; color: var(--ink); }
+:is(.app-menu, .app-menu-items) > button:hover:not(:disabled), :is(.app-menu, .app-menu-items) > button:focus-visible { background: var(--surface); outline: none; }
+:is(.app-menu, .app-menu-items) > button:focus-visible { box-shadow: inset 0 0 0 1px var(--border); }
+:is(.app-menu, .app-menu-items) > button:disabled { color: var(--muted); }
 .app-menu-icon, .app-menu-check { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: 0 0 16px; }
 .app-menu-icon > :is(svg,img) { width: 16px; height: 16px; object-fit: contain; }
 .app-menu-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.app-menu-bounded > button { height: 33px; min-height: 33px; padding-top: 0; padding-bottom: 0; }
+.app-menu-bounded > button, .app-menu-bounded .app-menu-items > button { height: 33px; min-height: 33px; padding-top: 0; padding-bottom: 0; }
 .app-menu-bounded .app-menu-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .app-menu-bounded::-webkit-scrollbar { width: 4px; height: 4px; }
 .app-menu-bounded::-webkit-scrollbar-track, .app-menu-bounded::-webkit-scrollbar-corner { background: transparent; }
 .app-menu-bounded::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 3px; }
 .app-menu-bounded::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+.app-menu-field { min-width: 0; max-width: calc(100vw - 20px); overflow: hidden; }
+.app-menu-field:popover-open { display: flex; flex-direction: column; }
+.app-menu-scroll { overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain; padding-inline-end: 10px; }
+.app-menu-field .app-menu-scroll-thumb { inset: 5px 2px 5px auto; width: 12px; }
 .app-menu-check { color: var(--primary); }
 @starting-style { .app-menu:popover-open { opacity: 0; transform: translateY(-4px) scale(.985); } }
 @media (prefers-reduced-motion: reduce) { .app-menu { transition: none; } }

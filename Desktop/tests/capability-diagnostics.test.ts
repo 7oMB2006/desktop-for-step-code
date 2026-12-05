@@ -15,6 +15,8 @@ test('capability failures preserve known codes without leaking raw system errors
   assert.equal(capabilityFailureCode(new Error('capability:settings-committed-unverified')), 'settings-committed-unverified');
   assert.equal(capabilityFailureCode({ code: 'settings-committed-unverified' }), 'settings-committed-unverified');
   assert.equal(capabilityFailureCode({ code: 'stale-configuration' }), 'stale-configuration');
+  assert.equal(capabilityFailureCode(new Error('capability:plugin-state-preservation-required')), 'plugin-state-preservation-required');
+  assert.equal(capabilityFailureCode({ code: 'plugin-state-preservation-required' }), 'plugin-state-preservation-required');
   assert.equal(capabilityFailureCode(new Error('token=private-token')), 'operation-failed');
   assert.equal(capabilityFailureCode(new Error('capability:private-token')), 'operation-failed');
   assert.equal(capabilityFailureCode({ code: 'private-token' }), 'operation-failed');
@@ -171,6 +173,17 @@ test('invalid plugin releases show bounded author guidance without file paths or
     const text = capabilityErrorText(error, zh);
     assert.doesNotMatch(text, /private|\.env|SECRET_VALUE|private-token/);
     assert.match(text, /012345abcdef/);
+  }
+});
+
+test('plugin state preservation errors explain the blocked operation in both languages', () => {
+  const error = new Error('capability:plugin-state-preservation-required; C:\\private\\plugin SECRET_VALUE=private-token; diagnostic:012345abcdef');
+  const chinese = capabilityErrorText(error, true), english = capabilityErrorText(error, false);
+  assert.match(chinese, /旧版插件.*保存状态.*更新或卸载已暂停.*保留插件及其状态.*安全迁移/);
+  assert.match(english, /older plugin may store state.*Update or removal is paused.*preserve the plugin and its state.*safe migration/);
+  for (const text of [chinese, english]) {
+    assert.match(text, /012345abcdef/);
+    assert.doesNotMatch(text, /private|SECRET_VALUE|private-token|capability:/);
   }
 });
 

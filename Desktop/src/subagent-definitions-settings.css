@@ -88,6 +88,7 @@
 .subagent-definition-identity { margin: 0; gap: 3px 8px; color: var(--muted); font-size: 12px; }
 .subagent-definition-identity > button { width: 24px; height: 24px; min-height: 24px; }
 .subagent-definition-duty { margin: 0 0 18px; line-height: 1.5; overflow-wrap: anywhere; }
+.subagent-definition-name-conflict { margin: -6px 0 18px; line-height: 1.5; overflow-wrap: anywhere; }
 .subagent-definition-model, .subagent-definition-definition { padding-top: 14px; border-top: 1px solid var(--border); }
 .subagent-definition-model { margin-bottom: 18px; }
 .subagent-definition-inspector h4 { margin: 0 0 11px; font-size: 14px; }
@@ -118,8 +119,12 @@
 .subagent-definition-properties dt { color: var(--muted); }
 .subagent-definition-properties dd { margin: 0; }
 .subagent-definition-identity code, .subagent-definition-properties dd, .subagent-role-dialog code { overflow-wrap: anywhere; }
+.subagent-role-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.subagent-role-dialog > :is(header, footer) { flex: none; }
+.subagent-role-dialog > .skills-preview-dialog-content { flex: 1 1 auto; }
+.subagent-role-dialog .skills-preview-dialog-content p { overflow-wrap: anywhere; }
 .subagent-definition-prompt { line-height: 1.55; white-space: pre-wrap; max-width: 65ch; }
-.subagent-definition-definition > button { margin-top: 14px; }
+.subagent-definition-role-actions { margin-top: 14px; }
 .subagent-definition-form fieldset { min-width: 0; margin: -4px; padding: 4px; border: 0; }
 .subagent-definition-form textarea { display: block; width: 100%; min-height: 152px; padding: 10px; resize: vertical; line-height: 1.5; }
 .subagent-definition-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 34px; margin-top: 14px; }

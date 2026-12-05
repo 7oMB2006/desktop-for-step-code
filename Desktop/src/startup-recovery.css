@@ -32,5 +32,11 @@
 .startup-diagnostic summary svg:last-child { transition: transform 180ms cubic-bezier(.22,1,.36,1); }
 .startup-diagnostic[open] summary svg:last-child { transform: rotate(180deg); }
 .startup-diagnostic pre { margin: 10px 0 0; padding: 12px 0 0; border-top: 1px solid #494a50; color: #c5c6cc; font: 11px/1.9 Consolas, "Microsoft YaHei", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-height: 380px) {
+  .startup-surface[data-plugin-recovery=true] { max-height: calc(100% - 38px); padding-bottom: 8px; }
+  .startup-surface[data-plugin-recovery=true] .startup-message p { margin-top: 4px; line-height: 1.55; }
+  .startup-surface[data-plugin-recovery=true] .startup-actions { margin-top: 6px; }
+  .startup-surface[data-plugin-recovery=true] .startup-diagnostic { margin-top: 1px; }
+}
 @media (prefers-reduced-motion: reduce) { .startup-surface, .startup-surface * { animation: none !important; transition: none !important; } }
 html[data-motion=off] .startup-surface, html[data-motion=off] .startup-surface * { animation: none !important; transition: none !important; }

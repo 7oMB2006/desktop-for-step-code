@@ -449,7 +449,9 @@ async function verifyInstalledUpdate(guests, { iconPng } = {}) {
   await main.getByRole('tab', { name: /^Installed/ }).click();
   await main.getByRole('button', { name: 'Check plugin updates', exact: true }).click();
   await main.getByRole('button', { name: `Update ${name} to v${version}`, exact: true }).click();
-  await main.locator('.pc-plugin-row').filter({ hasText: name }).getByText(`v${version}`, { exact: true }).waitFor();
+  await main.waitForFunction(({ name, version }) => [...document.querySelectorAll('.pc-plugin-row')].some(row =>
+    row.querySelector('.pc-card-heading strong')?.textContent === name
+    && row.querySelector('.pc-card-version')?.firstChild?.textContent === `v${version}`), { name, version });
   await assertClosed(...guests);
   const next = await getRef();
   assert.ok(next?.ref && next.ref !== previous.ref, 'Replacing the installed package invalidates its old reference');

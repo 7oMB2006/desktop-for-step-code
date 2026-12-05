@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import * as filesystem from 'node:fs/promises';
 import { lstat, mkdir, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseThemeComposition } from './theme-composition.mjs';
@@ -94,6 +95,149 @@ async function readPackage(root, { entryLimit = 10000, byteLimit = 128 * 1024 * 
 }
 export async function packageFingerprint(root) {
   return readPackage(root);
+}
+
+const agentTeamOriginalFingerprint = 'b6121b0f8b6d029174fba51bf6e917fdb6961275fbcfb9c13c661c8c5973fd7b';
+const agentTeamStateFile = /^teams\.json(?:\.lock|\.[0-9]+\.tmp|\.corrupt-[0-9]+)?$/u;
+const agentTeamLimit = 128 * 1024 * 1024;
+const samePath = (a, b) => relative(a, b) === '';
+const sameAgentTeamEntry = (a, b) => a.dev === b.dev && a.ino === b.ino && a.mode === b.mode
+  && a.nlink === b.nlink && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+// Directory nlink can change with its entries on APFS; the held handle pins the inode.
+const sameDirectoryIdentity = (a, b) => a.isDirectory() && b.isDirectory()
+  && a.dev === b.dev && a.ino === b.ino && a.mode === b.mode;
+const staleAgentTeam = () => new PluginFileError('stale');
+
+export const isAgentTeamOriginalFingerprint = fingerprint => fingerprint === agentTeamOriginalFingerprint;
+export const isAgentTeamOriginalReceipt = (id, fingerprint) =>
+  id === 'agent-team' && isAgentTeamOriginalFingerprint(fingerprint);
+
+async function agentTeamStateDirectory(target) {
+  const info = await lstat(target, { bigint: true });
+  if (!info.isDirectory() || !samePath(target, await realpath(target))) throw staleAgentTeam();
+  const handle = await open(target, 'r');
+  const state = { target, info, handle };
+  try {
+    await checkAgentTeamStateDirectory(state);
+    return state;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function checkAgentTeamStateDirectory(state) {
+  if (!sameDirectoryIdentity(state.info, await lstat(state.target, { bigint: true }))
+    || !sameDirectoryIdentity(state.info, await state.handle.stat({ bigint: true }))
+    || !samePath(state.target, await realpath(state.target))) throw staleAgentTeam();
+}
+
+async function checkAgentTeamStateFile(target, limit) {
+  const validate = info => {
+    if (!info.isFile() || info.nlink !== 1 || !Number.isSafeInteger(info.size) || info.size < 0 || info.size > limit)
+      throw staleAgentTeam();
+  };
+  const check = async () => {
+    const info = await lstat(target);
+    validate(info);
+    if (!samePath(target, await realpath(target))) throw staleAgentTeam();
+    return info.size;
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try { return Math.max(await check(), await check()); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      const current = await lstat(target).catch(next => {
+        if (next.code !== 'ENOENT') throw next;
+        return undefined;
+      });
+      if (!current) return 0;
+      validate(current);
+    }
+  }
+  throw staleAgentTeam();
+}
+
+async function scanAgentTeamState(state, countEntry) {
+  await checkAgentTeamStateDirectory(state);
+  let entries = 0, bytes = 0;
+  for await (const entry of await filesystem.opendir(state.target, { encoding: 'utf8' })) {
+    countEntry?.();
+    if (++entries > 1024 || entry.name.length + 'state/'.length > 256 || !agentTeamStateFile.test(entry.name))
+      throw staleAgentTeam();
+    bytes += await checkAgentTeamStateFile(join(state.target, entry.name), agentTeamLimit - bytes);
+  }
+  await checkAgentTeamStateDirectory(state);
+}
+
+async function agentTeamPackageFingerprint(root) {
+  root = resolve(root);
+  const hash = createHash('sha256'), snapshots = [];
+  let entries = 0, bytes = 0, state;
+  const readStable = async target => {
+    const before = await lstat(target);
+    if (!before.isFile() || before.nlink !== 1 || !Number.isSafeInteger(before.size)
+      || before.size < 0 || before.size > agentTeamLimit - bytes || !samePath(target, await realpath(target)))
+      throw staleAgentTeam();
+    const handle = await open(target, 'r');
+    try {
+      if (!sameAgentTeamEntry(before, await handle.stat())) throw staleAgentTeam();
+      const value = Buffer.alloc(before.size + 1);
+      let length = 0;
+      while (length < value.length) {
+        const { bytesRead } = await handle.read(value, length, value.length - length, length);
+        if (!bytesRead) break;
+        length += bytesRead;
+      }
+      if (length !== before.size || !sameAgentTeamEntry(before, await handle.stat())
+        || !sameAgentTeamEntry(before, await lstat(target)) || !samePath(target, await realpath(target)))
+        throw staleAgentTeam();
+      snapshots.push({ target, info: before });
+      return value.subarray(0, length);
+    } finally { await handle.close(); }
+  };
+  const visit = async path => {
+    const directory = join(root, path), before = await lstat(directory);
+    if (!before.isDirectory() || !samePath(directory, await realpath(directory))) throw staleAgentTeam();
+    snapshots.push({ target: directory, info: before });
+    const children = [];
+    for await (const entry of await filesystem.opendir(directory, { encoding: 'utf8' })) {
+      if (++entries > 10000 || /[:\\\0?#]/u.test(entry.name)) throw staleAgentTeam();
+      children.push(entry);
+    }
+    for (const entry of children.sort((a, b) => a.name.localeCompare(b.name))) {
+      const child = path ? `${path}/${entry.name}` : entry.name;
+      if (child.length > 256) throw staleAgentTeam();
+      if (child === 'state') {
+        if (!entry.isDirectory()) throw staleAgentTeam();
+        state = await agentTeamStateDirectory(join(root, child));
+        await scanAgentTeamState(state, () => { if (++entries > 10000) throw staleAgentTeam(); });
+      } else if (entry.isDirectory()) await visit(child);
+      else {
+        if (!entry.isFile()) throw staleAgentTeam();
+        const value = await readStable(join(root, child));
+        bytes += value.length;
+        hash.update(JSON.stringify([child, value.length])).update(value);
+      }
+    }
+    if (!sameAgentTeamEntry(before, await lstat(directory)) || !samePath(directory, await realpath(directory)))
+      throw staleAgentTeam();
+  };
+  try {
+    await visit('');
+    for (const snapshot of snapshots) {
+      if (!sameAgentTeamEntry(snapshot.info, await lstat(snapshot.target))
+        || !samePath(snapshot.target, await realpath(snapshot.target))) throw staleAgentTeam();
+    }
+    if (state) await scanAgentTeamState(state);
+    return hash.digest('hex');
+  } finally { await state?.handle.close(); }
+}
+
+// This exception is valid only for a recorded installation with these exact bytes.
+export async function recordedPackageFingerprint(root, id, fingerprint) {
+  return isAgentTeamOriginalReceipt(id, fingerprint)
+    ? agentTeamPackageFingerprint(root) : packageFingerprint(root);
 }
 export async function packageSnapshot(root, limits) {
   const snapshot = { directories: [], files: new Map() };

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { SessionRuntimes, type RuntimeStartupDiagnostic } from '../electron/session-runtimes';
@@ -11,6 +11,7 @@ import { quitReasons } from '../electron/quit-review';
 import type { RuntimeEvent } from '../src/contracts';
 import { BackgroundAgents } from '../electron/background-agents';
 import { backgroundSubagentStates, projectBackgroundSubagentStates } from '../src/conversation-presentation';
+import { mkdtemp } from '../scripts/test-profile.mjs';
 
 type BackgroundSlotStatus = {
   slot: number;
@@ -18,6 +19,36 @@ type BackgroundSlotStatus = {
   lane: 'unknown' | 'running' | 'completed' | 'failed' | 'aborted' | 'invalid';
   model: 'missing' | 'held';
 };
+
+function backgroundDispatchDiagnostics(events: readonly RuntimeEvent[], model: {
+  parent: 'missing' | 'not-last' | 'requested'; child: boolean;
+}): string {
+  const dispatch = events.find(event => event.type === 'tool_execution_end' && event.toolName === 'subagent'
+    && event.toolCallId === 'background-call');
+  const text = dispatch?.result?.content?.find((part: any) => part?.type === 'text')?.text;
+  const disposition = !dispatch ? 'missing' : !dispatch.isError && !dispatch.result?.isError ? 'accepted'
+    : typeof text === 'string' && text.startsWith('Subagent catalog could not be read completely') ? 'catalog-incomplete'
+    : typeof text === 'string' && text.startsWith('The role candidates changed') ? 'candidate-changed'
+    : typeof text === 'string' && text.startsWith('Unknown agent:') ? 'unknown-role'
+    : typeof text === 'string' && text.startsWith('The selected role') ? 'role-unavailable' : 'rejected';
+  const failed = events.some(event => event.type === 'message_end' && event.message?.customType === 'agent-notification'
+    && event.message.details?.event === 'background_failed');
+  const catalog = typeof text === 'string'
+    ? /^Subagent catalog could not be read completely \((user|project): (missing|access-denied|invalid-path|io|unavailable)\)/.exec(text)?.[0]
+    : undefined;
+  return `model-parent=${model.parent} model-child=${model.child} dispatch=${disposition} lane-failed=${failed}${catalog ? ` ${catalog}` : ''}`;
+}
+
+async function backgroundProfile() {
+  const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-background-runtime-')));
+  const workspace = join(profile, 'workspace');
+  // The background fixture uses only built-in roles; stop ancestor discovery at its own catalog.
+  await Promise.all([
+    mkdir(join(workspace, '.stepcode', 'agents'), { recursive: true }),
+    mkdir(join(profile, 'agent', 'agents'), { recursive: true }),
+  ]);
+  return { profile, workspace };
+}
 
 function backgroundSlotStatuses(events: readonly RuntimeEvent[], slots: ReadonlyMap<string, unknown>): BackgroundSlotStatus[] {
   const admissions = Array.from({ length: 8 }, () => ({
@@ -107,15 +138,14 @@ test('background capacity diagnostics retain early termination and allowlist rej
 
 for (const outcome of ['complete', 'suspend', 'control', 'reply', 'retry', 'plan'] as const) {
 test(`pinned RPC background lane survives parent end and navigation: ${outcome}`, { timeout: outcome === 'retry' ? 90000 : 60000 }, async t => {
-  const profile = await mkdtemp(join(tmpdir(), 'desktop-background-runtime-'));
-  const workspace = join(profile, 'workspace');
-  await mkdir(workspace);
+  const { profile, workspace } = await backgroundProfile();
   let releaseChild!: () => void;
   const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let releaseOther!: () => void, releaseParent!: () => void;
   const otherGate = new Promise<void>(resolve => { releaseOther = resolve; });
   const parentGate = new Promise<void>(resolve => { releaseParent = resolve; });
   let childRequested = false;
+  let parentDispatch: 'missing' | 'not-last' | 'requested' = 'missing';
   let otherRequested = false, parentRequested = false, modelRequests = 0;
   const followUps: string[] = [];
   let releaseReply!: () => void;
@@ -139,6 +169,8 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
         if (input) task = text(input);
       }
       const toolReturned = body.messages.some((message: any) => message.role === 'tool');
+      if (!toolReturned && body.messages.some((message: any) => message.role === 'user' && text(message) === 'BACKGROUND-PARENT'))
+        parentDispatch = task === 'BACKGROUND-PARENT' ? 'requested' : 'not-last';
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
         id: 'background-fixture', object: 'chat.completion.chunk', created: 1, model: body.model,
@@ -290,6 +322,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
     }) : 'none'}`,
     `workers=${[...pool.workers.values()].map(worker => `${worker.id}:${worker.status}:busy=${pool.isBusy(worker)}:bg=${worker.backgroundActive === true}:lanes=${worker.backgroundLanes?.length ?? '-'}`).join(',') || 'none'}`,
     `lastEvents=${events.map(event => event.type).slice(-15).join('>')}`,
+    backgroundDispatchDiagnostics(events, { parent: parentDispatch, child: childRequested }),
     `child=${childRequested} other=${otherRequested} parent=${parentRequested} slots=${slots.size} failures=${failures.length}`,
   ].join(' | ');
   let aborting: Promise<void> | undefined;
@@ -551,9 +584,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
 }
 
 test('legal agent_send reply resumes a lane: real tool array, derived running, completed after release', { timeout: 60000 }, async () => {
-  const profile = await mkdtemp(join(tmpdir(), 'desktop-background-runtime-'));
-  const workspace = join(profile, 'workspace');
-  await mkdir(workspace);
+  const { profile, workspace } = await backgroundProfile();
   let releaseChild!: () => void;
   const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let releaseReply!: () => void;
@@ -670,9 +701,7 @@ test('legal agent_send reply resumes a lane: real tool array, derived running, c
 });
 
 test('suspended background lane stays gone on reopen: native lanes empty, known-empty cache, unknown projection, untouched JSONL', { timeout: 60000 }, async () => {
-  const profile = await mkdtemp(join(tmpdir(), 'desktop-background-runtime-'));
-  const workspace = join(profile, 'workspace');
-  await mkdir(workspace);
+  const { profile, workspace } = await backgroundProfile();
   let releaseChild!: () => void;
   const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let childRequested = false, modelRequests = 0;

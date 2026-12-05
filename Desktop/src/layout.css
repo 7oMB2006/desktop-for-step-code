@@ -647,7 +647,7 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 .lane-row:hover { color: var(--ink); }
 .lane-row > svg { flex-shrink: 0; }
 .lane-row[data-tool-state="failed"], .lane-row[data-tool-state="failed"]:hover { color: var(--danger); }
-.lane-type { flex-shrink: 0; padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--muted); }
+.lane-type { flex: 0 1 auto; min-width: 0; max-width: min(180px, 35%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; font-size: 11px; line-height: 1.5; color: var(--muted); }
 .lane-summary-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lane-text { margin: 6px 0; font-size: 13px; }
 .lane-text > .message-body { display: block; }
@@ -1057,6 +1057,17 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
   font-size: 13px;
   line-height: 1.6;
 }
+.extension-select-dialog { display: flex; flex-direction: column; overflow: hidden; }
+.extension-select-dialog > h2 { overflow-wrap: anywhere; }
+.extension-select-dialog > .button-row { flex-shrink: 0; }
+.extension-select-wrap { position: relative; display: flex; flex-direction: column; min-height: 0; }
+.extension-select-options {
+  min-height: 0; max-height: min(45dvh, 420px); overflow-y: auto;
+  padding: 4px 18px 4px 4px; scroll-padding: 4px; scrollbar-width: none;
+}
+.extension-select-options::-webkit-scrollbar { display: none; }
+.extension-select-dialog .option { min-width: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.extension-select-scroll-track { inset: 4px 0 4px auto; width: 14px; }
 
 /* Native macOS traffic lights sit above this titlebar at (20, 19). */
 :root:has(.platform-macos) { --window-bar-height: 52px; }

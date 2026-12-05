@@ -13,7 +13,7 @@ import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
 import { BarChart3, MessageCircleQuestion, Plug, Zap } from 'lucide-react';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { Plus, Folder, FolderOpen, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Trash2, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, SunMoon, ExternalLink, FileCode2, Archive, GitBranch, MoreHorizontal, ListTree, Layers3, FileText, ZoomIn, ZoomOut, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
@@ -203,6 +203,23 @@ const basename = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
 const workspaceKey = (path: string) => normalizedWorkspaceKey(path, window.desktop?.platform ?? 'win32');
 const sessionTitle = (session: Pick<Session, 'name' | 'firstMessage'> | undefined, fallback: string) => session?.name || session?.firstMessage || fallback;
 const mcpFailureName = (message: string) => /^MCP server '([^']+)' could not start:/u.exec(message)?.[1];
+function ExtensionSelectOptions({ options, labels, requestId, language, onSelect }: {
+  options: string[]; labels?: string[]; requestId: string; language: 'zh' | 'en'; onSelect(value: string): void;
+}) {
+  const scroll = useRef<HTMLDivElement>(null);
+  const id = useId();
+  return <div className="extension-select-wrap">
+    <div ref={scroll} id={id} className="extension-select-options">
+      <div className="extension-select-content">{options.map((option, index) =>
+        <button type="button" className="option" key={`${index}:${option}`} onClick={() => onSelect(option)}>
+          {labels?.[index] ?? option}
+        </button>)}</div>
+    </div>
+    <ConversationScrollThumb scrollRef={scroll} scrollId={id} sessionId={requestId}
+      language={language} messageCount={options.length} contentSelector=".extension-select-content"
+      label={language === 'zh' ? '滚动选项' : 'Scroll options'} className="extension-select-scroll-track" compact/>
+  </div>;
+}
 function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel }: {
   message: string; path?: string; error?: string; actions: React.ReactNode; onDismiss: () => void; dismissLabel: string;
 }) {
@@ -1648,13 +1665,15 @@ function App() {
     if (quitReview.request) return;
     if (!settingsOpen && !mcpEdit && !(requests.length && approvalOpen && !questionnaire(requests[0]) && !planReview(requests[0]) && requests[0]?.title !== 'Desktop Plan refinements' && !permissionApprovalPresentation(requests[0], data.messages, data.preferences.language, data.runtimeId)) && !renaming) return;
     const previous = document.activeElement as HTMLElement | null;
-    const dialog = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1);
+    const dialog = document.querySelector<HTMLElement>('.extension-select-dialog')
+      ?? [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1);
     const controls = () => [...(dialog?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]') ?? [])];
     const risk = renaming ? undefined : fullAccessRiskPresentation(requests[0], data.preferences.language);
     const plan = renaming ? undefined : planReview(requests[0]);
     (plan ? dialog?.querySelector<HTMLElement>('button') : risk ? controls().at(-1) : controls()[0])?.focus();
     const handler = (e: KeyboardEvent) => {
-      if (risk && e.key === 'Escape') {
+      if ((risk || dialog?.classList.contains('extension-select-dialog')) && e.key === 'Escape'
+        && !e.isComposing && e.keyCode !== 229 && !e.repeat) {
         e.preventDefault();
         const request = requests[0];
         void run(async () => {
@@ -3578,7 +3597,9 @@ function App() {
         onFocusCapture={revealFocusedTextField}>
       {tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
         : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
-        : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}/>
+        : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}
+          currentSession={!navigationTarget && !loading && !data.draftId && data.status === 'connected' && data.runtimeId && data.state?.sessionId
+            ? { runtimeId: data.runtimeId, sessionId: data.state.sessionId, name: data.state.sessionName } : undefined}/>
         : tab === 'browser' && bridge && !isMini ? <BrowserSettings bridge={bridge} language={data.preferences.language} onOpen={openBrowserProfile}/>
         : tab === 'instructions' ? <GlobalInstructionsSettings editor={globalInstructionsEditor} language={data.preferences.language}/> : tab === 'interface' ? <InterfaceSettings value={interfaceSettings} language={data.preferences.language} onChange={interfaceSettings => setPreference({ interfaceSettings })}/> : tab === 'appearance' ? <>
         <ThemeSettings preferences={data.preferences} systemDark={systemDark} language={data.preferences.language} packs={data.themePacks}
@@ -3683,7 +3704,9 @@ function App() {
         </div>
       </form>
     </div>}
-    {!renaming && requests[0] && approvalOpen && !permissionApproval && !reviewPlan && !planFeedback && !reviewQuestion && <div className="modal-backdrop higher"><section className="small-dialog" role="dialog" aria-modal="true" aria-label={accessRisk?.title ?? requests[0].title ?? 'Approval'}><h2>{accessRisk?.title ?? requests[0].title}</h2>{accessRisk ? <p className="full-access-risk-message"><ShieldAlert size={20}/>{accessRisk.message}</p> : requests[0].message && <p className={requests[0].messageStyle === 'preformatted' || requests[0].message.includes('\n') ? 'request-message' : undefined}>{requests[0].messageStyle === 'preformatted' ? requests[0].message : requests[0].message.split('\n').filter(line => !/^Call: \S+$/.test(line)).join('\n')}</p>}{requests[0].method === 'select' ? requests[0].options?.map((o, index) => <button className="option" key={o} onClick={() => void respond({ value: o })}>{accessRisk?.labels[index] ?? o}</button>) : requests[0].method !== 'confirm' ? <textarea autoFocus placeholder={requests[0].placeholder} value={answer} onChange={e => setAnswer(e.target.value)}/> : null}<div className="button-row">{!accessRisk && <button onClick={() => setApprovalOpen(false)}>{t('稍后处理', 'Review later')}</button>}{!accessRisk && <button onClick={() => void respond({ cancelled: true })}>{t('取消', 'Cancel')}</button>}{requests[0].method !== 'select' && <button className="primary" onClick={() => void respond(requests[0].method === 'confirm' ? { confirmed: true } : { value: answer })}>{t('确认', 'Confirm')}</button>}</div></section></div>}
+    {!renaming && requests[0] && approvalOpen && !permissionApproval && !reviewPlan && !planFeedback && !reviewQuestion && <div className="modal-backdrop higher"><section className={`small-dialog${requests[0].method === 'select' ? ' extension-select-dialog' : ''}`} role="dialog" aria-modal="true" aria-label={accessRisk?.title ?? requests[0].title ?? 'Approval'}><h2>{accessRisk?.title ?? requests[0].title}</h2>{accessRisk ? <p className="full-access-risk-message"><ShieldAlert size={20}/>{accessRisk.message}</p> : requests[0].message && <p className={requests[0].messageStyle === 'preformatted' || requests[0].message.includes('\n') ? 'request-message' : undefined}>{requests[0].messageStyle === 'preformatted' ? requests[0].message : requests[0].message.split('\n').filter(line => !/^Call: \S+$/.test(line)).join('\n')}</p>}{requests[0].method === 'select' ? <ExtensionSelectOptions options={requests[0].options ?? []} labels={accessRisk?.labels}
+      requestId={requests[0].id} language={data.preferences.language} onSelect={value => void respond({ value })}/>
+      : requests[0].method !== 'confirm' ? <textarea autoFocus placeholder={requests[0].placeholder} value={answer} onChange={e => setAnswer(e.target.value)}/> : null}<div className="button-row">{!accessRisk && <button onClick={() => setApprovalOpen(false)}>{t('稍后处理', 'Review later')}</button>}{!accessRisk && <button onClick={() => void respond({ cancelled: true })}>{t('取消', 'Cancel')}</button>}{requests[0].method !== 'select' && <button className="primary" onClick={() => void respond(requests[0].method === 'confirm' ? { confirmed: true } : { value: answer })}>{t('确认', 'Confirm')}</button>}</div></section></div>}
   </div></FileOpeningContext.Provider></SessionReferenceTitles.Provider></CommandCatalog.Provider></CommandContextUsage.Provider>;
 }
 class RenderBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {

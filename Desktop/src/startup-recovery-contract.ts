@@ -1,5 +1,5 @@
 export type StartupSurface = 'transparent' | 'notice' | 'recovery';
-export type StartupFailure = 'INIT_FAILED' | 'SHELL_LOAD_FAILED' | 'SHELL_RENDERER_GONE' | 'STOP_FAILED';
+export type StartupFailure = 'INIT_FAILED' | 'PLUGIN_UPDATE_RECOVERY_REQUIRED' | 'SHELL_LOAD_FAILED' | 'SHELL_RENDERER_GONE' | 'STOP_FAILED';
 export type StartupCommand = 'ready' | 'continue' | 'retry' | 'close';
 export type StartupRecoveryState = {
   surface: StartupSurface;

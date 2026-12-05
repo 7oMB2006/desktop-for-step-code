@@ -91,7 +91,9 @@ try {
   assert.match(history, /"status":"running"/, 'Movement does not rewrite the unresolved historical record');
   await page.reload();
   await waitForSessionFixtureSnapshot(page, value => value.state?.sessionId === sessionId, 'the moved session to reload');
-  const record = page.getByRole('button', { name: /Open subagent record: Outcome unknown, Historical task/ });
+  const record = page.getByRole('button', {
+    name: 'Open subagent record: general, Outcome unknown, Historical task', exact: true,
+  });
   await record.waitFor();
   await record.click();
   await page.getByText('History has no final state and the current runtime is not executing this record.', { exact: true }).waitFor();

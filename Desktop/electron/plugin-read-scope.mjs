@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { packageFingerprint, PluginFileError } from './plugin-files.mjs';
+import { packageFingerprint, PluginFileError, recordedPackageFingerprint } from './plugin-files.mjs';
 
 const scopes = new WeakMap();
 const identity = descriptor => JSON.stringify([resolve(descriptor.root), descriptor.fingerprint,
@@ -11,7 +11,10 @@ export async function verifyPackage(descriptor, scope) {
     if (scopes.get(scope) !== identity(descriptor)) throw new PluginFileError('stale');
     return;
   }
-  if (await packageFingerprint(descriptor.root) !== descriptor.fingerprint) throw new PluginFileError('stale');
+  const fingerprint = descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance
+    ? await recordedPackageFingerprint(descriptor.root, descriptor.id, descriptor.fingerprint)
+    : await packageFingerprint(descriptor.root);
+  if (fingerprint !== descriptor.fingerprint) throw new PluginFileError('stale');
 }
 
 // A proof belongs to one awaited read, never to a renderer reference or a later operation.

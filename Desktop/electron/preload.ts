@@ -251,6 +251,7 @@ const bridge: DesktopBridge = {
   subagentDefinitions: () => invoke('subagentDefinitions'),
   saveSubagentDefinition: input => invoke('saveSubagentDefinition', input),
   removeSubagentDefinition: input => invoke('removeSubagentDefinition', input),
+  revokePluginSubagentRole: (runtimeId, sessionId, roleId) => invoke('revokePluginSubagentRole', runtimeId, sessionId, roleId),
   saveSubagentRole: (role, model) => invoke('saveSubagentRole', role, model),
   saveCompactionSettings: update => invoke('saveCompactionSettings', update),
   accountAllowance: refresh => invoke('accountAllowance', refresh),

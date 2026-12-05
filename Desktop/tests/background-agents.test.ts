@@ -77,6 +77,23 @@ test('background projection redacts encoded free text before rendering or access
   assert.doesNotMatch(JSON.stringify(step), /synthetic-/);
 });
 
+test('background snapshots retain only a safe recorded display name', () => {
+  const source: any = raw();
+  const record = source.lanes[0].results[0];
+  record.displayName = '代码审查员';
+  let step = backgroundAgentsSnapshot(source, 'session-a').lanes[0].steps[0];
+  assert.equal(step.displayName, '代码审查员');
+  assert.equal(step.agent, 'explore');
+  record.displayName = 'api_key = synthetic-name-secret';
+  step = backgroundAgentsSnapshot(source, 'session-a').lanes[0].steps[0];
+  assert.equal(step.displayName, '[redacted]');
+  assert.doesNotMatch(JSON.stringify(step), /synthetic-name-secret/);
+  for (const name of ['', 'a\nb', 'x'.repeat(81), 42]) {
+    record.displayName = name;
+    assert.equal(backgroundAgentsSnapshot(source, 'session-a').lanes[0].steps[0].displayName, undefined);
+  }
+});
+
 test('background snapshots enforce identities, timestamps, roster and output bounds', () => {
   const source: any = raw();
   source.lanes = Array.from({ length: 30 }, (_, index) => ({

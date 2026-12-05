@@ -135,10 +135,17 @@ try {
   await search.fill('登录');
   assert.equal(await rowIds().then(ids => ids.length), 2);
   const alpha = tree.locator('[data-reorder-id="search-alpha"] > button').first();
+  const openLabelMenu = async () => {
+    // Search expands the filtered group; a pending tree scroll dismisses its menu.
+    await settleLayout(alpha);
+    await alpha.scrollIntoViewIfNeeded();
+    await settleLayout(alpha);
+    await alpha.click({ button: 'right' });
+    await labelMenu.waitFor();
+  };
   const titleX = () => alpha.locator(':scope > span').first().evaluate(text => text.getBoundingClientRect().x);
   const originalTitleX = await titleX();
-  await alpha.click({ button: 'right' });
-  await labelMenu.waitFor();
+  await openLabelMenu();
   assert.equal(await quick.getByRole('button').count(), 6, 'Five quick tags and a chevron');
   assert.equal(await labelMenu.getByRole('menuitem', { name: '重命名' }).isVisible(), true);
   const checkQuickAlignment = async () => {
@@ -265,14 +272,21 @@ try {
     }, width);
     await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, size);
     await page.evaluate(theme => window.desktop.preferences({ theme }), theme);
+    await page.locator(`:root[data-theme="${theme}"]`).waitFor();
     if (width < 760) {
       await page.waitForFunction(() => document.querySelector('.app')?.classList.contains('sidebar-compact'));
       const toggle = page.locator('.window-sidebar-toggle');
       if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
     }
+    // Native resize can change the sidebar mode before its entrance finishes.
+    await settleLayout(searchToggle);
     await searchToggle.click();
     await search.fill('修复登录');
-    await alpha.click({ button: 'right' });
+    await page.waitForFunction(() => {
+      const rows = document.querySelectorAll('.workspace-tree .session-row');
+      return rows.length === 1 && rows[0].getAttribute('data-reorder-id') === 'search-alpha';
+    });
+    await openLabelMenu();
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();
@@ -401,7 +415,11 @@ try {
         };
         const alpha = document.querySelector('[data-reorder-id="search-alpha"] > button');
         const project = alpha?.closest('.workspace-group');
-        return { viewport: [innerWidth, innerHeight], app: document.querySelector('.app')?.className,
+        const center = alpha?.getBoundingClientRect();
+        const hits = center ? document.elementsFromPoint(center.x + center.width / 2, center.y + center.height / 2)
+          .slice(0, 8).map(element => [element.localName, element.getAttribute('class'), getComputedStyle(element).pointerEvents]) : [];
+        return { viewport: [innerWidth, innerHeight], theme: document.documentElement.dataset.theme, hits,
+          app: document.querySelector('.app')?.className,
           sidebar: inspect(document.querySelector('.sidebar')), tree: inspect(document.querySelector('.workspace-tree')),
           pinned: inspect(document.querySelector('.pinned-projects')), project: inspect(project),
           heading: inspect(project?.querySelector('.workspace-heading')), disclosure: inspect(project?.querySelector('.workspace-disclosure')),

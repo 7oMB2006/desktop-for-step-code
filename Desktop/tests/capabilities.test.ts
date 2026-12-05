@@ -63,6 +63,37 @@ test('explicit initialization materializes the built-in market; catalog reads ne
   assert.ok((await readFile(join(root, 'marketplaces', first.marketplaces[0].name, '.step-plugin/marketplace.json'), 'utf8')).length);
 });
 
+test('only a unique runtime-preinstalled StepPage copy is identified for setup without an install receipt', async t => {
+  const { root, service } = await fixture(t);
+  await service.initialize();
+  const entry = async () => (await service.catalog()).available.find(plugin => plugin.name === 'steppage')!;
+  const original = await entry();
+  const manifest = await readFile(join(root, 'marketplaces', original.marketplace, 'steppage', 'step.plugin.json'));
+  const plugin = join(root, 'plugins', 'steppage');
+  await mkdir(plugin, { recursive: true });
+  await writeFile(join(plugin, 'step.plugin.json'), manifest);
+  assert.equal((await entry()).runtimePreinstalled, undefined, 'Matching files alone do not prove preinstallation');
+  await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
+  const preinstalled = await entry();
+  assert.equal(preinstalled.runtimePreinstalled, true);
+  assert.equal(preinstalled.installed, false, 'Runtime preinstallation is not a Desktop install receipt');
+  assert.equal(preinstalled.blocked, true);
+  assert.equal(preinstalled.installedId, undefined);
+  assert.equal((await service.catalog()).available.find(item => item.name === 'playwright')?.runtimePreinstalled, undefined);
+  await assert.rejects(service.mutate({ action: 'plugin-install', name: preinstalled.name, marketplace: preinstalled.marketplace }));
+
+  await writeFile(join(plugin, 'step.plugin.json'), JSON.stringify({ ...JSON.parse(manifest.toString('utf8')), description: 'Modified copy' }));
+  assert.equal((await entry()).runtimePreinstalled, undefined, 'A changed copy is still a conflict');
+  assert.equal((await entry()).blocked, true);
+
+  await writeFile(join(plugin, 'step.plugin.json'), manifest);
+  const duplicate = join(root, 'plugins', 'other-steppage');
+  await mkdir(duplicate);
+  await writeFile(join(duplicate, 'step.plugin.json'), manifest);
+  assert.equal((await entry()).runtimePreinstalled, undefined, 'A duplicate ID is still a conflict');
+  assert.equal((await entry()).blocked, true);
+});
+
 test('marketplace install, plugin resources, and uninstall follow upstream folder identity', async t => {
   const { folder, service, root } = await fixture(t);
   const source = await marketplace(folder, { id: 'manifest-id' });

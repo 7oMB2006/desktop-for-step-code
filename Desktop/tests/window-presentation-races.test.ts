@@ -22,7 +22,7 @@ const handoffSource = handoff.getText(source);
 function harness() {
   const reads: { resolve(value: { position: ReadingPosition }): void; reject(error: Error): void }[] = [];
   const writes: ReadingPosition[] = [], requests: Promise<unknown>[] = [];
-  const state = { position: { follow: true, top: 6938 } as ReadingPosition, preparingFirstSend: true };
+  const state = { position: { follow: true, top: 6938 } as ReadingPosition, preparingFirstSend: true, sitesOpen: true };
   const runtime = declarations.filter(node => ['pendingPresentationRestores', 'cancelFirstSend', 'saveWindowPresentation'].includes(node.name.getText(source)))
     .map(node => `const ${node.getText(source)};`).join('\n');
   const program = ts.transpileModule(`
@@ -35,6 +35,7 @@ function harness() {
     const currentPresentation = () => ({ position: state.position, disclosures: [] });
     const isMini = false;
     const finishSettingsClose = () => {};
+    const setSitesOpen = value => { state.sitesOpen = value; };
     const setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {};
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = persist => { if (persist) throw new Error('Cannot persist the old view'); };
@@ -66,6 +67,7 @@ test('a delayed MiniChat handoff cannot be overwritten by old main-window scroll
   const h = harness();
   h.restore();
   assert.equal(h.state.preparingFirstSend, false, 'A transferred view disarms the previous draft send');
+  assert.equal(h.state.sitesOpen, false, 'A transferred view closes the sites workbench');
   h.save();
   assert.deepEqual(h.writes, [], 'old scroll events cannot overwrite the incoming presentation during IPC');
   const position: ReadingPosition = { follow: false, top: 180, anchor: {
@@ -105,6 +107,7 @@ test('failed handoff reads release the persistence guard without inventing a res
 test('ordinary view refreshes keep independent reading persistence available', async () => {
   const h = harness();
   h.event({ type: 'desktop_view_changed', surface: 'main' });
+  assert.equal(h.state.sitesOpen, true, 'An ordinary refresh keeps the sites workbench open');
   h.save();
   assert.deepEqual(h.writes, [{ follow: true, top: 6938 }]);
   h.reads[0].resolve({ position: { follow: false, top: 180 } });

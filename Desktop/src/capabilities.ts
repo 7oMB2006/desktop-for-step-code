@@ -114,7 +114,7 @@ export interface CapabilityPlugin {
 export interface MarketplacePlugin {
   name: string; marketplace: string; description?: string; installed: boolean; icon?: CapabilityPluginIcon;
   id?: string; displayName?: string; version?: string; repository?: string; installedId?: string;
-  blocked?: boolean; package?: PluginPackage;
+  blocked?: boolean; runtimePreinstalled?: true; package?: PluginPackage;
 }
 export interface CapabilityMarketplace {
   name: string; kind: 'builtin' | 'git' | 'local'; origin: string | null;

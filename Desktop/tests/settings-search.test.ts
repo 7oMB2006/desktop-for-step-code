@@ -25,6 +25,14 @@ test('finds About, update controls and build information in either language', ()
   assert.equal(searchSettings('Step Code', categories, 'zh').find(result => result.category === 'about')?.anchor, 'build-info');
 });
 
+test('only indexes resident runtime when this window has the setting', () => {
+  assert.deepEqual(searchSettings('resident runtime', categories, 'en'), []);
+  assert.deepEqual(searchSettings('常驻 Runtime（Beta）', categories, 'zh', { runtimeExecution: false }), []);
+  assert.equal(searchSettings('resident runtime', categories, 'zh', { runtimeExecution: true })[0]?.anchor, 'runtime-execution');
+  assert.equal(searchSettings('常驻 Runtime（Beta）', categories, 'en', { runtimeExecution: true })[0]?.label, 'Resident runtime (Beta)');
+  assert.equal(searchSettings('冷切', categories, 'en', { runtimeExecution: true })[0]?.category, 'general');
+});
+
 test('locates Hook rules, project import and activity across languages', () => {
   assert.equal(searchSettings('Hooks', categories, 'en')[0]?.category, 'hooks');
   assert.equal(searchSettings('工具进度', categories, 'en')[0]?.anchor, 'hook-rules');

@@ -1,5 +1,11 @@
 export type SettingsCategory = readonly [id: string, label: string, alternateLabel: string];
 
+export const runtimeExecutionSetting = {
+  anchor: 'runtime-execution',
+  zh: '常驻 Runtime（Beta）',
+  en: 'Resident runtime (Beta)',
+} as const;
+
 const entries = [
   ['account', 'usage', '用量统计', 'Usage overview', 'token 用量 消耗'],
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
@@ -19,6 +25,8 @@ const entries = [
   ['general', 'session-order', '会话排序', 'Session order', '左栏 固定顺序 最近更新 sidebar sort'],
   ['general', 'auto-session-title', '自动生成会话标题', 'Generate session titles automatically', '自动命名 首句 额度 naming quota'],
   ['general', 'session-title-model', '会话标题模型', 'Session title model', '供应商 step plan provider naming'],
+  ['general', runtimeExecutionSetting.anchor, runtimeExecutionSetting.zh, runtimeExecutionSetting.en,
+    '常驻后端 冷切 共享进程 执行模式 CLI session execution shared host'],
   ['general', 'context-maintenance', '上下文整理', 'Context maintenance', '上下文压缩 token compaction'],
   ['general', 'speech', '语音听写', 'Voice dictation', '语音输入 麦克风 speech microphone'],
   ['general', 'network', '网络', 'Network', '代理 proxy'],
@@ -30,18 +38,20 @@ const entries = [
   ['about', 'app-updates', '版本更新', 'Updates', '检查更新 下载更新 更新通道 自动检查 installer update channel'],
 ] as const;
 
-export function searchSettings(query: string, categories: readonly SettingsCategory[], language: 'zh' | 'en') {
+export function searchSettings(query: string, categories: readonly SettingsCategory[], language: 'zh' | 'en',
+  { runtimeExecution = false }: { runtimeExecution?: boolean } = {}) {
   const normalized = query.normalize('NFKC').trim().toLowerCase();
   if (!normalized) return [];
   const terms = normalized.split(/\s+/);
   return categories.flatMap(([category, categoryLabel, otherCategoryLabel]) =>
     [{ category, categoryLabel, anchor: '', label: categoryLabel, text: otherCategoryLabel },
-      ...entries.filter(entry => entry[0] === category).map(([, anchor, zh, en, aliases]) => ({
-        category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,
-      }))].flatMap(result => {
-      const label = result.label.toLowerCase();
-      const text = `${label} ${result.text} ${categoryLabel} ${otherCategoryLabel}`.toLowerCase();
-      const ownText = `${label} ${result.text}`.toLowerCase();
+      ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution))
+        .map(([, anchor, zh, en, aliases]) => ({
+          category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,
+        }))].flatMap(result => {
+      const label = result.label.normalize('NFKC').toLowerCase();
+      const ownText = `${label} ${result.text}`.normalize('NFKC').toLowerCase();
+      const text = `${ownText} ${categoryLabel} ${otherCategoryLabel}`.normalize('NFKC').toLowerCase();
       return terms.every(term => text.includes(term)) && terms.some(term => ownText.includes(term))
         ? [{ ...result, rank: label === normalized ? 0 : label.includes(normalized) ? 1 : 2 }]
         : [];

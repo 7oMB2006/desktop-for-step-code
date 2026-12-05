@@ -3,7 +3,7 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
-import { searchSettings } from './settings-search';
+import { runtimeExecutionSetting, searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
 import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-view';
 import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
@@ -19,7 +19,7 @@ import { flushSync } from 'react-dom';
 import { Plus, Folder, FolderOpen, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Trash2, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, SunMoon, ExternalLink, FileCode2, Archive, GitBranch, MoreHorizontal, ListTree, Layers3, FileText, ZoomIn, ZoomOut, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
 import { McpIcon } from './McpIcon';
 import { WorldSearchIcon } from './WorldSearchIcon';
-import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate } from './contracts';
+import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState } from './contracts';
 import { fullAccessRiskPresentation } from './full-access-risk';
 import { pendingPlanReview, planReview } from './plan-review';
 import { conversationEntries } from './conversation-presentation';
@@ -310,10 +310,55 @@ function Bootstrap() {
     </div>
   </div>;
 }
+function RuntimeExecutionSetting({ state, phase, language, onSave }: {
+  state: RuntimeExecutionState;
+  phase?: 'saving' | 'failed';
+  language: 'zh' | 'en';
+  onSave: (mode: RuntimeExecutionMode) => void;
+}) {
+  const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+  const name = (mode: RuntimeExecutionMode) => mode === 'resident'
+    ? t('常驻 Runtime', 'Resident runtime') : t('每会话独立 CLI', 'Per-session CLI');
+  return <>
+    <div className="settings-session-title-row">
+      <label id="settings-runtime-execution" className="checkbox" data-settings-anchor={runtimeExecutionSetting.anchor}>
+        <input type="checkbox" role="switch" checked={state.desired === 'resident'}
+          disabled={!state.available && state.desired === 'legacy'} aria-disabled={phase === 'saving' || undefined}
+          aria-describedby="settings-runtime-execution-status"
+          onChange={event => onSave(event.target.checked ? 'resident' : 'legacy')}/>
+        {runtimeExecutionSetting[language]}
+      </label>
+    </div>
+    <p id="settings-runtime-execution-status" className="muted" role="status">
+      {t(`本次启动：${name(state.active)}。`, `Current launch: ${name(state.active)}.`)}
+      {state.available && state.desired !== state.active && <><br/>
+        {t(`下次启动：${name(state.desired)}。`, `Next launch: ${name(state.desired)}.`)}
+      </>}
+      <br/>{state.available
+        ? t('常驻模式下，不兼容的会话仍使用各自的 CLI。', 'In resident mode, sessions that cannot share the host keep their own CLI.')
+        : t('当前安装无法使用常驻 Runtime。', 'Resident runtime is unavailable in this installation.')}
+      {phase === 'saving' && <><br/>{t('正在保存…', 'Saving…')}</>}
+    </p>
+    {phase === 'failed' && <small role="alert">{t('未能保存执行模式，请重试。', 'Could not save the execution mode. Try again.')}</small>}
+  </>;
+}
 function App() {
   const appUpdate = useAppUpdates(bridge);
   const updateAvailable = appUpdate?.updateAvailable === true;
   const [data, setData] = useState(initial);
+  // Conversation snapshots already in flight must not replace a confirmed setting write.
+  const [runtimeExecutionSave, setRuntimeExecutionSave] = useState<{
+    state?: RuntimeExecutionState;
+    phase?: 'saving' | 'failed';
+  }>({});
+  const runtimeExecution = bridge && !isMini ? runtimeExecutionSave.state ?? data.runtimeExecution : undefined;
+  const saveRuntimeExecution = (mode: RuntimeExecutionMode) => {
+    if (!bridge || !runtimeExecution || runtimeExecutionSave.phase === 'saving'
+      || mode === runtimeExecution.desired || mode === 'resident' && !runtimeExecution.available) return;
+    setRuntimeExecutionSave(current => ({ ...current, phase: 'saving' }));
+    void bridge.setRuntimeExecutionMode(mode).then(state => setRuntimeExecutionSave({ state }),
+      () => setRuntimeExecutionSave(current => ({ ...current, phase: 'failed' })));
+  };
   const [quitReview, setQuitReview] = useState<QuitReviewState>({ revision: -1 });
   const acceptQuitReview = (next: QuitReviewState | undefined) => {
     if (next) setQuitReview(previous => next.revision >= previous.revision ? next : previous);
@@ -1787,7 +1832,8 @@ function App() {
   ] as const;
   const searchingSettings = Boolean(settingsQuery.trim());
   const settingsResults = searchingSettings ? searchSettings(settingsQuery,
-    settingsCategories.map(([id, , zh, en]) => [id, t(zh, en), t(en, zh)]), data.preferences.language) : [];
+    settingsCategories.map(([id, , zh, en]) => [id, t(zh, en), t(en, zh)]), data.preferences.language,
+    { runtimeExecution: Boolean(runtimeExecution) }) : [];
   const selectSettingsTab = (id: string, anchor?: string) => {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
@@ -3635,6 +3681,8 @@ function App() {
           const preferences = await bridge!.preferences(patch);
           setData(current => ({ ...current, preferences }));
         }}/>
+        {runtimeExecution && <RuntimeExecutionSetting state={runtimeExecution} phase={runtimeExecutionSave.phase}
+          language={data.preferences.language} onSave={saveRuntimeExecution}/>}
       </>}
       {tab === 'import' && bridge ? <MigrationSettings bridge={bridge} language={data.preferences.language}
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>

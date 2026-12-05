@@ -173,7 +173,9 @@ export const localOnly = [
   // Requires an unpacked Windows installer build, not the Windows source runner.
   'verify-v018-process-electron.mjs',
   // The opt-in resident overlay and its Job helper are intentionally not in
-  // the regular candidate. These runners take explicit preview/control paths.
+  // the regular candidate. These runners take explicit preview/control paths
+  // or the two recorded Windows packages for the daily opt-in and rollback.
+  'verify-resident-daily-opt-in.mjs',
   'verify-resident-desktop-update.mjs',
   'verify-resident-launcher.mjs',
   'verify-resident-profile-guard.mjs',

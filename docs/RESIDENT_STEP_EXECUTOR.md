@@ -1,6 +1,7 @@
-# Resident Step Code executor preview
+# Resident Step Code executor
 
-This is a Windows x64 verification build. The regular `v018` runtime and its
+The Windows x64 overlay supports an isolated preview and a separate opt-in
+daily candidate for verification. The regular `v018` runtime and its
 default per-session CLI path are unchanged. The only upstream is Step Code at
 `5309624e5deff3d8fee031f0853fe7e07bc68801`. The additional `v018-resident`
 overlay applies on top of Desktop's existing `v018` integration patches;
@@ -35,12 +36,12 @@ neither the upstream pin nor the common `v018` manifest is replaced.
 - Plugin Center is still the guarded Desktop write path. Resident `/plugin`
   supports inspection but refers mutations to Plugin Center. The fallback and
   regular CLI retain their existing commands. No new plugin API is opened.
-- Both Windows preview routes use a separate taskbar identity and do not invoke
-  the system toast presenter, which would register the real Start Menu shortcut
-  and COM activator even with a separate profile. Approvals still appear in the
-  app; Hooks retain their existing notification outcomes, including
-  `unsupported` when no system presenter is available. Ordinary builds keep
-  their Windows notifications.
+- The isolated Windows preview uses a separate taskbar identity. Neither the
+  preview nor the daily candidate invokes the Windows system toast presenter,
+  which would register the Start Menu shortcut and COM activator from the test
+  executable. Approvals still appear in the app; Hooks retain their existing
+  notification outcomes, including `unsupported` for system toasts. Ordinary
+  builds keep their Windows notifications.
 - Death of the shared process interrupts its resident sessions. After OS Job
   retirement is confirmed, users can explicitly reopen history. An in-flight
   request is not automatically replayed, and a crash is not a plugin-update
@@ -118,3 +119,34 @@ explicit separate profile is refused even when resident execution is off.
 Do not reuse a daily Desktop or personal Step Code profile. This is an
 unpacked, unsigned preview, not installation, release, macOS, or account
 verification.
+
+## Windows daily candidate
+
+Build a committed Desktop checkout, use the same verified staged overlay,
+and pass `--dir --resident-candidate` to `package-verification.mjs` instead.
+This produces an unsigned unpacked app without an installer, update feed,
+or test-profile launcher. Its packaged metadata binds the staged manifest,
+Step Code entry and Windows Job wrapper. Verify packaging and native behavior
+before redirecting a daily shortcut.
+
+The candidate uses the normal Desktop profile and single-instance lock. It
+starts with dedicated CLIs unless the owner saves **Resident runtime (Beta)** in
+**Settings > General > Sessions**. The switch only saves the next launch's
+policy. To apply it, finish running work, keep any unsent drafts elsewhere,
+quit from the tray, and reopen the same EXE. Turn the switch off and repeat
+to return to dedicated CLIs. Saved histories, accounts and plugin settings
+do not move to another profile. Unsent drafts are not durable across an app
+exit. The running policy is not a claim that any particular session is using
+the resident host: the existing per-session and profile-wide exclusions still
+apply, including enabled managed StepPage and BVR Follow DFSC. A missing or
+changed resident Job helper leaves the candidate on CLI and permits opting out.
+The preview environment variable cannot enable a daily candidate.
+
+For native acceptance from `Desktop/`, run `verify-resident-daily-opt-in.mjs`
+with a new evidence directory, the stock package EXE and its
+`package-identity.json`, then the candidate EXE and its
+`package-integrity.json`. Use only the generated disposable profile. This
+verifies stock-to-candidate profile reuse, normal relaunch in both directions,
+actual process routes and ownership, and retained fixture data. It is not a
+formal installer upgrade, real-account acceptance, or a cold-switch benchmark
+on the owner's history.

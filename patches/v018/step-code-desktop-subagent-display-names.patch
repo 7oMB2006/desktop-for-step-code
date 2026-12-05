@@ -1361,7 +1361,7 @@ index b6e6fafaa05bc185bb18db1697da2c788c07c544..9958fd847caed8bd553146ed5d109d88
  }
  
 diff --git a/packages/coding-agent/src/features/step-subagent.ts b/packages/coding-agent/src/features/step-subagent.ts
-index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad9672283eb0 100644
+index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..c3c2500a7e01da6e8d054e351e4b12ee6fd3f0f3 100644
 --- a/packages/coding-agent/src/features/step-subagent.ts
 +++ b/packages/coding-agent/src/features/step-subagent.ts
 @@ -28,8 +28,16 @@ import {
@@ -1504,7 +1504,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  	// A workflow node or admitted subagent owns its child through process exit, not
  	// just agent_settled. This keeps its shared admission slot until cancellation
  	// has actually stopped the child, and lets queued work start without orphaned requests.
-@@ -843,6 +878,157 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -843,6 +878,161 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  		// tool profile, but does not recursively expose another subagent tool.
  		if (process.env[CHILD_MARKER] === "1") return;
  
@@ -1594,15 +1594,19 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
 +				const reminder: DesktopRoleCatalogView | undefined = user
 +					? { scope: "user", snapshot: user, page: desktopRoleCatalogPage(user) } : undefined;
 +				requestRoleSnapshot = { sessionId, snapshot: { sessionId, directories, catalogViews, reminder } };
++				// Provider adapters can project custom context as a user message. Keep the
++				// real request last and leave its assistant/tool exchanges contiguous.
++				let anchor = Math.max(0, messages.length - 1);
++				while (anchor > 0 && messages[anchor]?.role !== "user") anchor--;
 +				return {
 +					messages: reminder
-+						? [...messages, {
++						? [...messages.slice(0, anchor), {
 +							role: "custom" as const,
 +							customType: "desktop-subagent-catalog",
 +							content: desktopRoleCatalogReminder(reminder.snapshot),
 +							display: false,
 +							timestamp: Date.now(),
-+						}]
++						}, ...messages.slice(anchor)]
 +						: messages,
 +				};
 +			});
@@ -1662,7 +1666,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  		const lanes = new Map<string, BackgroundAgentLane>();
  		// Background lanes are not drawn under the editor. A panel that sits above the editor for as
  		// long as a lane runs competes with the conversation, and its rows cannot show what a user
-@@ -862,7 +1048,8 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -862,7 +1052,8 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  		const lifecycle = createLaneLifecycle({
  			pi,
  			lanes,
@@ -1672,7 +1676,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  			run: (prepared, signal, onUpdate, ctx, laneRuntime) =>
  				runPreparedSubagent(prepared, signal, onUpdate, ctx, resolved, laneRuntime),
  			outputDirectory: (ctx) => path.join(ctx.sessionManager?.getSessionDir?.() || resolved.agentDir, "tool-output"),
-@@ -874,12 +1061,16 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -874,12 +1065,16 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  		// /fork, and reload all tear the runtime down through session_shutdown;
  		// lanes are stopped rather than carried into the next session.
  		pi.on("session_shutdown", async (event, ctx) => {
@@ -1689,7 +1693,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  		});
  
  		pi.registerMessageRenderer("agent-notification", renderAgentNotification);
-@@ -890,13 +1081,29 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -890,13 +1085,29 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  			description: buildSubagentToolDescription({
  				userAgentsDir: path.join(resolved.agentDir, "agents"),
  				configDirName: resolved.configDirName,
@@ -1720,7 +1724,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  					);
  				if (!callParams.run_in_background) return foreground(callParams);
  
-@@ -907,8 +1114,9 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -907,8 +1118,9 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  				}
  				// Every check that can reject the call runs before the lane exists, so
  				// a bad call returns an ordinary error and never sends a notification.
@@ -1731,7 +1735,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  				const lane = lifecycle.launchLane(
  					callParams,
  					ctx,
-@@ -1020,7 +1228,9 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -1020,7 +1232,9 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  						});
  						return { ...controlResult(text, [lane.details]), delivery, reason };
  					}
@@ -1743,7 +1747,7 @@ index a89fd1b737cb4c12b8e4b338a1bdab84ad6aafc1..845b3e6e55538274a02c7292f630ad96
  				return controlResult(lifecycle.stopLane(lane), [lane.details]);
  			},
 diff --git a/packages/coding-agent/src/features/step.ts b/packages/coding-agent/src/features/step.ts
-index 3b005c8699c2fa07dac3fb5bc06dca3302514db4..6ee763f5754161b03f7a31bda2a96fab8f2218fe 100644
+index 3b005c8699c2fa07dac3fb5bc06dca3302514db4..82e7d4b7a8cbd5c4ad40578c704429e0f950c321 100644
 --- a/packages/coding-agent/src/features/step.ts
 +++ b/packages/coding-agent/src/features/step.ts
 @@ -6,6 +6,7 @@ import {
@@ -1780,24 +1784,38 @@ index 3b005c8699c2fa07dac3fb5bc06dca3302514db4..6ee763f5754161b03f7a31bda2a96fab
  		// Populate a Step model's supported reasoning-effort levels (the `/effort`
  		// picker) from `{base}/v1/models/{id}` the first time it becomes active.
  		// Fire-and-forget; failures leave the model's defaults untouched.
-@@ -342,6 +346,16 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -342,6 +346,19 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  
  		pi.on("session_start", (_event, ctx) => {
  			const generation = ++permissionSessionGeneration;
-+			delegatedToolPolicies.set(ctx.sessionManager, () =>
-+				JSON.stringify([
-+					generation,
-+					permissionPolicyRevision,
-+					permissions.getState(),
-+					getStepPlanMode(ctx.sessionManager),
-+					getStepPlanRevision(ctx.sessionManager),
-+					ctx.isProjectTrusted(),
-+				]),
-+			);
++			const manager = ctx.sessionManager;
++			if (manager) {
++				delegatedToolPolicies.set(manager, () =>
++					JSON.stringify([
++						generation,
++						permissionPolicyRevision,
++						permissions.getState(),
++						getStepPlanMode(manager),
++						getStepPlanRevision(manager),
++						ctx.isProjectTrusted(),
++					]),
++				);
++			}
  			fullAccessAcknowledged = false;
  			// The status line reports this session's background commands. Re-subscribe on every
  			// start because a replaced session gets a new id; the previous subscription is dropped in
-@@ -418,6 +432,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -388,8 +405,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 				permissions = new StepPermissionController({ ...persistedOptions, initialPreset: "approve-for-me" });
+ 				state = permissions.getState();
+ 			}
+-			if (desktopHooksEnabled()) {
+-				registerDesktopHookToolPolicy(ctx.sessionManager, {
++			if (desktopHooksEnabled() && manager) {
++				registerDesktopHookToolPolicy(manager, {
+ 					inspect(event, scope) {
+ 						const hardBlock = nativeToolBlock(event, ctx) ?? checkDesktopWorkflowToolCall(event);
+ 						const hasUI = ctx.hasUI && (!scope.unattended || desktopHookNativeExternalApproval(scope));
+@@ -418,6 +435,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  
  		pi.on("session_shutdown", (event, ctx) => {
  			permissionSessionGeneration++;
@@ -2960,7 +2978,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  			};
  			records[index] = failed;
 diff --git a/packages/coding-agent/src/features/subagent/lane-events.ts b/packages/coding-agent/src/features/subagent/lane-events.ts
-index 6166141a34f1951512b007a7d6f29abaa2dc66e9..a47d0c04b0e7b0b05bc9675fdfb91913f8e4e54d 100644
+index 6166141a34f1951512b007a7d6f29abaa2dc66e9..079567acbaccff59d9b08e72cbbd4b9d63015f69 100644
 --- a/packages/coding-agent/src/features/subagent/lane-events.ts
 +++ b/packages/coding-agent/src/features/subagent/lane-events.ts
 @@ -8,6 +8,7 @@ import type { ExtensionAPI } from "../../core/extensions/types.ts";
@@ -2984,7 +3002,7 @@ index 6166141a34f1951512b007a7d6f29abaa2dc66e9..a47d0c04b0e7b0b05bc9675fdfb91913
  				typeof record.stderr !== "string" ||
  				typeof record.agentSource !== "string" ||
 -				!["builtin", "user", "project", "unknown"].includes(record.agentSource) ||
-+				!["builtin", "user", "project", "personal", "unknown"].includes(record.agentSource) ||
++				!["builtin", "user", "project", "personal", "plugin", "unknown"].includes(record.agentSource) ||
 +				(record.displayName !== undefined && !isDesktopSubagentDisplayName(record.displayName)) ||
  				typeof record.status !== "string" ||
  				!["queued", "running", "completed", "failed", "aborted", "skipped"].includes(record.status)
@@ -4682,7 +4700,7 @@ index 4fd1145e844f76ab9fece24c39783d7318bddd94..f2199d9c9bb0a7214b72fad0c06bb95b
  	RpcExtensionUIResponse,
  	RpcResponse,
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index 3d4aec59f33941e41a98d8ff584ddd4520511f0f..b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22 100644
+index 3d4aec59f33941e41a98d8ff584ddd4520511f0f..89841a550c8287c5a86d683cd348f06bbfc0192f 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -50,6 +50,7 @@ import {
@@ -4770,17 +4788,19 @@ index 3d4aec59f33941e41a98d8ff584ddd4520511f0f..b22335a2bbc9ff4966e78c564b7c3e6e
  							throw new Error(
  								"Background reply was not delivered; wait for the lane to settle or a slot to free, then retry",
  							);
-@@ -867,6 +891,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -867,6 +891,11 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  							const usage = object(record.usage);
  							return {
  								agent: string(record.agent, 200),
 +								displayName: string(record.displayName, 80),
-+								agentSource: ["builtin", "user", "project", "personal"].includes(String(record.agentSource))
-+									? record.agentSource : undefined,
++								agentSource:
++									typeof record.agentSource === "string" &&
++									["builtin", "user", "project", "personal", "plugin"].includes(record.agentSource)
++										? record.agentSource : undefined,
  								task: string(record.task, 4000),
  								status: record.status,
  								model: string(record.model, 300),
-@@ -978,12 +1005,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -978,12 +1007,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  						throw new Error("Invalid Cron creation parameters");
  					}
  					if (durable && !trusted) throw new Error("Durable Cron tasks require a trusted project");
@@ -7671,10 +7691,10 @@ index 0000000000000000000000000000000000000000..110aeb5be6a40cc95c4fd33a3f227ba4
 +});
 diff --git a/packages/coding-agent/test/desktop-subagent-display-names.test.ts b/packages/coding-agent/test/desktop-subagent-display-names.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2bf9a9a3a6b661e268d653381dca9af628a9dff
+index 0000000000000000000000000000000000000000..66018c6902d75ba18cbc788d40beaef2c891d363
 --- /dev/null
 +++ b/packages/coding-agent/test/desktop-subagent-display-names.test.ts
-@@ -0,0 +1,1312 @@
+@@ -0,0 +1,1314 @@
 +import { createHash, randomUUID } from "node:crypto";
 +import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
 +import { tmpdir } from "node:os";
@@ -8981,6 +9001,8 @@ index 0000000000000000000000000000000000000000..b2bf9a9a3a6b661e268d653381dca9af
 +	await h.session.prompt("请中文审查员检查代码");
 +	expect(modelContext).toContain("中文审查员");
 +	expect(modelContext).toContain("custom:reviewer");
++	expect(modelContext).toContain("Current Desktop subagent catalog");
++	expect(modelContext.indexOf("Current Desktop subagent catalog")).toBeLessThan(modelContext.indexOf("请中文审查员检查代码"));
 +	expect(calls).toHaveLength(1);
 +	expect(calls[0].agent.name).toBe("custom:reviewer");
 +	const result = h.session.messages.find((message) => message.role === "toolResult");
@@ -11126,3 +11148,35 @@ index e47dea5afb92bba8f8a70f5be1e671a585127af5..2b3cda77e71b7b42b395342133982a96
  	await tools
  		.get("agent_send")!
  		.execute("stop", { lane_id: laneIdOf(started), action: "stop" }, undefined, undefined, ctx);
+diff --git a/packages/coding-agent/test/subagent-lane-notifications.test.ts b/packages/coding-agent/test/subagent-lane-notifications.test.ts
+index 36305e3b2802e8ec4e1614a422d27a4dfd79f061..f1159dd27b80769756821f8fce2eb9479397578c 100644
+--- a/packages/coding-agent/test/subagent-lane-notifications.test.ts
++++ b/packages/coding-agent/test/subagent-lane-notifications.test.ts
+@@ -364,6 +364,27 @@ test("lane bus input is validated and re-projected before a host caches it", ()
+ 		expect(readSubagentLaneSnapshot(malformed)).toBeUndefined();
+ });
+ 
++test("lane bus keeps plugin role identity in mixed running and terminal snapshots", () => {
++	for (const status of ["running", "completed"] as const) {
++		const plugin = { agent: "plugin:agent-team:reviewer", agentSource: "plugin" as const, displayName: "\u5ba1\u67e5\u5458" };
++		const parsed = readSubagentLaneSnapshot({
++			laneId: "lane_00000001",
++			status,
++			details: {
++				mode: "parallel",
++				agentScope: "user",
++				userAgentsDir: "/fixture",
++				projectAgentsDir: null,
++				agentId: "lane_00000001",
++				results: [record({ status }), record({ ...plugin, status })],
++			},
++		});
++		expect(parsed?.status).toBe(status);
++		expect(parsed?.details.results.map((result) => result.agentSource)).toEqual(["builtin", "plugin"]);
++		expect(parsed?.details.results[1]).toMatchObject(plugin);
++	}
++});
++
+ test("short completed answers are not removed just because a later error contains them", () => {
+ 	const target = lane({
+ 		completedResponses: [

@@ -2119,7 +2119,7 @@ index b6d72ab6db4149579201ce027e4433b37fbdc81c..a87dd28c905c67ec97f358344152fae8
  			if (bridge && settled && nativeHookRef(settled.id) && before?.id === settled.id) {
  				const status = goal ? goal.status : "cleared";
 diff --git a/packages/coding-agent/src/features/step-subagent.ts b/packages/coding-agent/src/features/step-subagent.ts
-index 845b3e6e55538274a02c7292f630ad9672283eb0..b0bc5bf2ea3bfd54d6dd0895f9b4298747e58211 100644
+index c3c2500a7e01da6e8d054e351e4b12ee6fd3f0f3..a483ebdde7deabef2b8349aea6b848c6456ce00b 100644
 --- a/packages/coding-agent/src/features/step-subagent.ts
 +++ b/packages/coding-agent/src/features/step-subagent.ts
 @@ -226,7 +226,7 @@ export interface StepWorktreeLease {
@@ -2922,7 +2922,7 @@ index 0166e766032cf06271f452a01cab5280536b7c96..4cd2e7a66f2f1f9c8d12dec5f0797503
  		const timeout = setTimeout(() => controller.abort(), 15_000);
  		void modelRuntime
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc0191722093 100644
+index 89841a550c8287c5a86d683cd348f06bbfc0192f..ac1e60436156f5ddd396d64c9532c55ef4a1867b 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -54,6 +54,7 @@ import { revokePluginRoles } from "../../features/subagent/plugin-role-authority
@@ -3160,7 +3160,7 @@ index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc01
  				const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
  				const result = await runtimeHost.newSession(options);
  				return success(id, "new_session", result);
-@@ -931,7 +942,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -933,7 +944,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  				return success(id, "get_desktop_summary", {
  					sessionId: session.sessionId,
  					tasks: tasks?.type === "custom" ? tasks.data : null,
@@ -3169,7 +3169,7 @@ index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc01
  					status: {
  						trusted: session.settingsManager.isProjectTrusted(),
  						agents: session.resourceLoader.getAgentsFiles().agentsFiles.map((file) => file.path),
-@@ -1197,16 +1208,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1199,16 +1210,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			}
  
  			case "switch_session": {
@@ -3189,7 +3189,7 @@ index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc01
  				const leafId = session.sessionManager.getLeafId();
  				if (!leafId) {
  					return error(id, "clone", "Cannot clone session: no current entry selected");
-@@ -1311,56 +1325,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1313,56 +1327,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  	 * Check if shutdown was requested and perform shutdown if so.
  	 * Called after handling each command when waiting for the next command.
  	 */
@@ -3257,7 +3257,7 @@ index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc01
  			if (frame.version === 1) desktopHooks?.respond(frame.id, frame.decision);
  			return;
  		}
-@@ -1386,9 +1367,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1388,9 +1369,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			const response = await withStartupSubmission(command, () => handleCommand(command));
  			if (response) {
  				output(response);
@@ -3269,7 +3269,7 @@ index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc01
  		} catch (commandError: unknown) {
  			output(
  				error(
-@@ -1397,10 +1378,93 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1399,10 +1380,93 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  					commandError instanceof Error ? commandError.message : String(commandError),
  				),
  			);
@@ -3364,7 +3364,7 @@ index b22335a2bbc9ff4966e78c564b7c3e6eab0d9c22..1dfcfefaebe285725eebdf42b63edc01
  	const onInputEnd = () => {
  		void shutdown();
  	};
-@@ -1408,7 +1472,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -1410,7 +1474,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  
  	detachInput = (() => {
  		const detachJsonl = attachJsonlLineReader(process.stdin, (line) => {

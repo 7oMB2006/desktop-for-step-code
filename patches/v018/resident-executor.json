@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "5e0c61a76864162722d9f89e181801b9a9a10399",
+  "patch": "c1ae4d06a3055fdede1b8962b6aea065bb8da616",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -21,7 +21,7 @@
     "packages/coding-agent/src/features/step-runtime-context.ts": "ca0fa159d5eb16b57bbab0357bbf4ce758be2dd3",
     "packages/coding-agent/src/features/step-runtime-git-observation.ts": "836c9b23ae8393d79909792fb489250d1203b8b0",
     "packages/coding-agent/src/features/step-schedule.ts": "a87dd28c905c67ec97f358344152fae85141d0b9",
-    "packages/coding-agent/src/features/step-subagent.ts": "b0bc5bf2ea3bfd54d6dd0895f9b4298747e58211",
+    "packages/coding-agent/src/features/step-subagent.ts": "a483ebdde7deabef2b8349aea6b848c6456ce00b",
     "packages/coding-agent/src/features/subagent/execute.ts": "ae1796a78563f0e1b953b8d19fd58c4344d70085",
     "packages/coding-agent/src/features/subagent/helpers.ts": "3e12b83543942e8a2b254173f25cae1fbd9ff585",
     "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "def0d718d11ece51c1a9b3904abfafbfa0eff019",
@@ -29,7 +29,7 @@
     "packages/coding-agent/src/features/workflow/runtime.ts": "1bcf797c37175c391835da7cf3227db98ddefdf7",
     "packages/coding-agent/src/index.ts": "1f97df11a52076e9769b073c447e2612b78799f0",
     "packages/coding-agent/src/main.ts": "4cd2e7a66f2f1f9c8d12dec5f07975039e1c647e",
-    "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "1dfcfefaebe285725eebdf42b63edc0191722093",
+    "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "ac1e60436156f5ddd396d64c9532c55ef4a1867b",
     "packages/coding-agent/src/modes/rpc/rpc-types.ts": "46048116312326c59600a968eb9105957b10da97",
     "packages/coding-agent/src/server/desktop-resident.ts": "d0dad7efb003bd9ee2bedf7fae3e14167cf5ec0a",
     "packages/coding-agent/src/step/desktop-startup.ts": "d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4",

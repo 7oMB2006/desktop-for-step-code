@@ -99,7 +99,7 @@ const launch = async () => {
       window.cronRecoveryClicks.push({
         type, time: Date.now(), target: button?.textContent?.trim(), tag: event.target.tagName,
         x: event.clientX, y: event.clientY, open: panel?.classList.contains('is-open'),
-        scrollTop: document.querySelector('.scheduled-tasks')?.scrollTop,
+        scrollTop: document.querySelector('.scheduled-scroll')?.scrollTop,
         animations: panel?.getAnimations({ subtree: true }).map(animation => ({
           property: animation.transitionProperty, state: animation.playState, time: animation.currentTime,
         })),
@@ -180,12 +180,12 @@ try {
         await page.getByLabel('执行时间（本机时区）', { exact: true }).focus();
         await settleLayout(prompt);
         await prompt.evaluate(element => {
-          const scroller = element.closest('.scheduled-tasks');
+          const scroller = element.closest('.scheduled-scroll');
           scroller.scrollTop += element.getBoundingClientRect().bottom - scroller.getBoundingClientRect().bottom - 20;
         });
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         const point = await prompt.evaluate(element => {
-          const scroller = element.closest('.scheduled-tasks');
+          const scroller = element.closest('.scheduled-scroll');
           const box = element.getBoundingClientRect(), bounds = scroller.getBoundingClientRect();
           const x = box.left + 12, y = box.top + 12;
           return { x, y, clipped: box.bottom > bounds.bottom, hit: document.elementFromPoint(x, y) === element,
@@ -706,7 +706,7 @@ try {
   const page = await app?.firstWindow().catch(() => undefined);
   const state = await page?.evaluate(() => ({
     alert: document.querySelector('.scheduled-failure')?.textContent,
-    issue: document.querySelector('.scheduled-tasks > .scheduled-boundary')?.textContent,
+    issue: document.querySelector('.scheduled-feedback .scheduled-boundary')?.textContent,
     inert: document.querySelector('.scheduled-page')?.inert,
     actions: [...document.querySelectorAll('.scheduled-detail-footer button')].map(button => ({
       label: button.textContent?.trim(), disabled: button.disabled,

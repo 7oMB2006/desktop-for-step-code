@@ -2,6 +2,9 @@ import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Compass, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { AppMenu, type AppMenuItem } from './AppMenu';
+import { IconButton } from './IconButton';
+import { ScrollThumb } from './ConversationScrollThumb';
+import { WorkbenchSearch } from './WorkbenchSearch';
 import type { CronAssociation, CronAutomaticRecovery, CronHistoryEntry, CronHost, CronRecoveryPreview, CronTask, Session } from './contracts';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import { normalizedWorkspaceKey } from './workspace-key';
@@ -9,8 +12,8 @@ import { SessionLabelFilter } from './SessionLabelFilter';
 import type { SessionLabel } from './session-labels';
 import './scheduled-tasks.css';
 
-export function ScheduledTaskSelect({ label, value, options, onChange, name, placeholder = label }: {
-  label: string; value: string; options: AppMenuItem[]; onChange: (id: string) => void; name?: string; placeholder?: string;
+export function ScheduledTaskSelect({ label, value, options, onChange, name, placeholder = label, field = false }: {
+  label: string; value: string; options: AppMenuItem[]; onChange: (id: string) => void; name?: string; placeholder?: string; field?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
@@ -19,11 +22,12 @@ export function ScheduledTaskSelect({ label, value, options, onChange, name, pla
   useEffect(() => { if (!enabled) close(); }, [enabled, close]);
   return <span className="scheduled-select">
     {name && <input type="hidden" name={name} value={value}/>}
-    <button type="button" ref={anchor} aria-label={label} aria-haspopup={enabled ? 'menu' : undefined}
+    <button type="button" ref={anchor} className={field ? 'form-focus-trigger' : undefined} aria-label={label} aria-haspopup={enabled ? 'menu' : undefined}
       aria-expanded={enabled ? open : undefined} disabled={!enabled} onClick={() => setOpen(current => !current)}>
       <span>{options.find(option => option.id === value)?.label ?? placeholder}</span>{enabled && <DisclosureChevron/>}
     </button>
-    {enabled && <AppMenu anchor={anchor} open={open} label={label} selected={value} items={options} maxVisibleItems={5} onSelect={onChange} onClose={close}/>}
+    {enabled && <AppMenu anchor={anchor} open={open} label={label} selected={value} items={options} maxVisibleItems={5}
+      field={field ? { language: 'zh', scrollLabel: `${label}选项滚动` } : undefined} onSelect={onChange} onClose={close}/>}
   </span>;
 }
 
@@ -61,6 +65,10 @@ const schedulingLabel: Record<NonNullable<CronTask['scheduling']>, string> = {
   parked: '旧任务未启用', paused: '已暂停 · Beta', expired: '已到期', completed: '调度已结束',
   missed: '已错过，未运行', 'session-missing': '所属会话缺失',
 };
+function taskExcerpt({ title, prompt }: ScheduledTaskView): string {
+  const [first, ...rest] = prompt.trim().split('\n');
+  return first.trim() === title.trim() ? rest.join(' ').trim() : prompt;
+}
 
 export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
   selected: boolean;
@@ -166,8 +174,9 @@ function ScheduledHistory({ entries, label = '执行与恢复记录' }: { entrie
     recovered: '已恢复调度宿主', recovery_failed: '恢复失败', recovery_blocked: '恢复需重新核对',
   };
   return <details className="scheduled-history" ref={disclosure.details}>
-    <summary onClick={event => { event.preventDefault(); setOpen(!open); }}>
-      {label} <span>{entries.length}</span><span className={open ? 'scheduled-history-chevron is-open' : 'scheduled-history-chevron'}><DisclosureChevron/></span>
+    <summary aria-expanded={open} onClick={event => { event.preventDefault(); setOpen(!open); }}>
+      <span className="scheduled-history-label">{label}</span><span className="workbench-count">{entries.length}</span>
+      <span className="scheduled-history-chevron"><DisclosureChevron/></span>
     </summary>
     <div ref={disclosure.body} inert={!open}>
       <ol>{entries.map(entry => <li key={entry.id}>
@@ -221,6 +230,8 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
   const pendingNavigation = useRef<(() => void) | undefined>(undefined);
   const navigating = useRef(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
+  const scrollId = useId();
   const deleteButton = useRef<HTMLButtonElement>(null);
   const recoveryButton = useRef<HTMLButtonElement>(null);
   const task = jobs.find(job => job.id === selected);
@@ -247,6 +258,8 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
   }));
   const shown = jobs.filter(job => (!project || job.workspace === project)
     && `${job.title} ${job.prompt} ${job.workspace}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+  const list = !creating && !task;
+  const activeCount = jobs.filter(job => job.host === 'online' && !job.paused && !job.scheduling).length;
   useEffect(() => {
     if (creating && selectedHostKey === undefined && (hosts.length || !refreshing))
       selectHost(hosts[0] ? hostKey(hosts[0]) : '');
@@ -298,7 +311,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
       } else setFailure(failureMessage ?? '未能确认操作结果。请先刷新列表核对，避免重复创建；同时检查宿主是否空闲、项目信任及时间表达式。');
     } finally { savingRef.current = false; setSaving(false); }
   };
-  return <section className="scheduled-tasks" aria-label="定时任务" onFocusCapture={event => {
+  return <section className="scheduled-tasks workbench-surface" aria-label="定时任务" onFocusCapture={event => {
     const field = event.target;
     // Native textarea focus can reveal only the caret. Keep the full field and
     // its shared focus outline visible in a short, scrolled editor as well.
@@ -306,18 +319,35 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
       field.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }}>
-    {issue && <div className="scheduled-boundary" role="status"><Info size={15}/><span>{issue}</span></div>}
-    {failure && <div className="scheduled-failure" role="alert">{failure}</div>}
     <div key={creating ? 'create' : task ? `task-${task.id}` : 'list'} className={`scheduled-page${leaving ? ' is-leaving' : ''}`} inert={leaving || saving}>
-    <header className="scheduled-heading">
-      <div className="scheduled-heading-title">
-        {(creating || task) && <button type="button" className="icon-button" aria-label="返回任务列表" data-tooltip="返回任务列表" onClick={back}><ArrowLeft size={18}/></button>}
+    <header className="scheduled-heading workbench-heading workbench-column" data-list={list}>
+      <div className="workbench-title">
+        {(creating || task) ? <IconButton title="返回任务列表" onClick={back}><ArrowLeft size={17}/></IconButton>
+          : onReturnToConversation && <IconButton title="返回会话" onClick={onReturnToConversation}><ArrowLeft size={17}/></IconButton>}
+        {list && <CalendarClock size={20} aria-hidden="true"/>}
+        {task && <span className="workbench-breadcrumb">定时任务</span>}
         <h1 ref={heading} tabIndex={-1}>{creating ? '创建定时任务' : task ? task.title : '定时任务'}</h1>
-        {!creating && !task && <span className="scheduled-count">{jobs.length}</span>}
+        {list && <span className="workbench-count" role="status">{refreshing ? '刷新中…' : `${shown.length} 项任务`}</span>}
       </div>
-      {!creating && !task && <div className="scheduled-heading-actions">{onRefresh && <button type="button" className="icon-button" aria-label="刷新定时任务" data-tooltip="刷新定时任务" disabled={refreshing} onClick={onRefresh}><RotateCw size={15}/></button>}
-        <button type="button" onClick={create}><Plus size={15}/>创建任务</button></div>}
+      {list && <>
+        <div className="scheduled-filters workbench-filters">
+          <WorkbenchSearch label="搜索定时任务" clearLabel="清除搜索" value={query} onChange={setQuery}/>
+          <ScheduledTaskSelect field label="筛选项目" value={project} onChange={setProject}
+            options={[{ id: '', label: '全部项目' }, ...projects.map(path => ({ id: path, label: path }))]}/>
+        </div>
+        <div className="workbench-actions">
+          {onRefresh && <IconButton title="刷新定时任务" disabled={refreshing} onClick={onRefresh}><RotateCw size={15}/></IconButton>}
+          <button type="button" className="primary" onClick={create}><Plus size={16}/>创建任务</button>
+        </div>
+      </>}
     </header>
+    {(issue || failure) && <div className="workbench-column scheduled-feedback">
+      {issue && <div className="scheduled-boundary" role="status"><Info size={15}/><span>{issue}</span></div>}
+      {failure && <div className="scheduled-failure" role="alert">{failure}</div>}
+    </div>}
+    <div className="workbench-scroll-frame">
+    <div className="scheduled-scroll workbench-scroll" id={scrollId} ref={scroll}>
+    <div className="scheduled-content workbench-column">
     {creating ? <form className="scheduled-editor" onSubmit={event => {
       event.preventDefault();
       const fields = new FormData(event.currentTarget);
@@ -339,7 +369,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
         ...(intervalHours === undefined ? {} : { intervalHours }), ...(runAt === undefined ? {} : { runAt }) }), back);
     }}>
       {!live && <label>任务名称<input name="title" required maxLength={100} placeholder="例如：检查项目的待办事项"/></label>}
-      {live ? <><label>调度宿主<ScheduledTaskSelect label="调度宿主" value={selectedHostKey ?? ''}
+      {live ? <><label>调度宿主<ScheduledTaskSelect field label="调度宿主" value={selectedHostKey ?? ''}
         placeholder={hosts.length ? '选择会话' : refreshing ? '正在读取宿主' : '暂无在线宿主'}
         options={hostOptions} onChange={selectHost}/></label>
         {selectedHost ? <div className="scheduled-boundary"><Info size={15}/><span>{selectedHost.workspace}<br/>
@@ -350,7 +380,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
               : refreshing ? '正在读取在线会话。' : '没有在线的项目会话。打开项目会话并发送消息后，即可选择该会话。'}</span>
             {!hosts.length && !refreshing && onReturnToConversation && <button type="button" className="scheduled-host-return"
               onClick={onReturnToConversation}><ArrowLeft size={14}/>返回会话</button>}</div>}
-        {sessionOwned && <label>调度方式<ScheduledTaskSelect label="调度方式" value={scheduleMode} onChange={setScheduleMode}
+        {sessionOwned && <label>调度方式<ScheduledTaskSelect field label="调度方式" value={scheduleMode} onChange={setScheduleMode}
           options={[{ id: 'cron', label: 'Cron 表达式' }, { id: 'interval', label: '固定间隔' }, { id: 'once', label: '指定时间一次' }]}/></label>}
         {sessionOwned && scheduleMode === 'interval'
           ? <label>间隔（小时）<input name="intervalHours" type="number" min={1} max={168} step={1} required defaultValue={1}/></label>
@@ -380,12 +410,12 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
         <div className="scheduled-boundary"><Info size={15}/><span>{sessionOwned
           ? '执行频率与保存方式互相独立。周期任务七天后到期。'
           : '执行频率与保存方式互相独立。周期任务七天后到期，触发沿用上游时间偏移；单次任务在下次匹配时触发后移除。'}</span></div>
-      </> : <label>项目<ScheduledTaskSelect name="workspace" label="项目" value={createWorkspace || projects[0] || 'Desktop for Step Code'}
+      </> : <label>项目<ScheduledTaskSelect field name="workspace" label="项目" value={createWorkspace || projects[0] || 'Desktop for Step Code'}
         options={(projects.length ? projects : ['Desktop for Step Code']).map(path => ({ id: path, label: path }))}
         onChange={setCreateWorkspace}/></label>}
       <label>任务指令<textarea name="prompt" required maxLength={4000} rows={5} placeholder="描述需要执行的任务，以及什么时候执行。"/></label>
       <div className="scheduled-boundary"><ShieldCheck size={16}/><span>持久任务需要信任项目；运行时使用的账户与权限将在创建时确认。</span></div>
-      <footer><button type="button" onClick={back}>取消</button><button type="submit" disabled={live && (!selectedHost || selectedHost.busy || durable && !selectedHost.trusted)}><Plus size={15}/>{live ? '创建任务' : '预览创建'}</button></footer>
+      <footer><button type="button" onClick={back}>取消</button><button type="submit" className="primary" disabled={live && (!selectedHost || selectedHost.busy || durable && !selectedHost.trusted)}><Plus size={15}/>{live ? '创建任务' : '预览创建'}</button></footer>
     </form> : task ? <div className="scheduled-detail">
       <div className="scheduled-detail-meta"><span><Folder size={14}/>{task.workspace}</span><span className={`scheduled-host ${task.host}`}><i/>{task.host === 'online' ? '调度宿主在线' : '调度宿主离线'}</span></div>
       <dl className="scheduled-properties">
@@ -459,7 +489,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
       <section className="scheduled-recovery" aria-label={recoveryName}>
       <div className="scheduled-recovery-content">
         <h2>{recoveryName} <small>Beta</small></h2>
-        <label>{recoveryTargetLabel}<ScheduledTaskSelect label={recoveryTargetLabel} value={recoverySession} options={[
+        <label>{recoveryTargetLabel}<ScheduledTaskSelect field label={recoveryTargetLabel} value={recoverySession} options={[
           ...(!sessionOwned ? [{ id: '', label: '选择同项目会话', disabled: true }] : []),
           ...recoveryTargets.map(session => ({ id: session.id, label: session.name || session.firstMessage.slice(0, 60) || session.id.slice(0, 8) })),
         ]} onChange={id => { setRecoverySession(id); setRecovery(undefined); }}/></label>
@@ -528,31 +558,30 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
       </div> : <button ref={deleteButton} type="button" className="scheduled-delete" disabled={live && !task.runtimeId}
         onClick={() => setConfirmDelete({ expected: task.revision })}><Trash2 size={15}/>删除任务</button>}</footer>
     </div> : <>
-      <div className="scheduled-toolbar">
-        <div className="scheduled-filters"><label className="scheduled-search"><Search size={15}/><input aria-label="搜索定时任务" placeholder="搜索任务" value={query} onChange={event => setQuery(event.target.value)}/>
-          {query && <button type="button" className="icon-button" aria-label="清除搜索" onClick={() => setQuery('')}><X size={13}/></button>}</label>
-          <ScheduledTaskSelect label="筛选项目" value={project} onChange={setProject}
-            options={[{ id: '', label: '全部项目' }, ...projects.map(path => ({ id: path, label: path }))]}/>
-        </div><span>{jobs.filter(job => job.host === 'online' && !job.paused && !job.scheduling).length} 项正在调度</span>
-      </div>
-      <div className="scheduled-list" aria-label="任务列表">
-        {shown.map(job => <button type="button" className="scheduled-row" key={job.id} onClick={() => navigate(() => setSelected(job.id))}>
-          <div className="scheduled-row-icon"><CalendarClock size={19}/></div>
-          <div className="scheduled-row-content"><strong>{job.title}</strong><span className="scheduled-row-prompt">{job.prompt}</span>
+      {shown.length > 0 ? <ul className="scheduled-list workbench-list" aria-label="任务列表">
+        {shown.map(job => <li key={job.id}><button type="button" className="scheduled-row" onClick={() => navigate(() => setSelected(job.id))}>
+          <span className="workbench-item-mark" aria-hidden="true"><CalendarClock size={19}/></span>
+          <span className="scheduled-row-content"><strong>{job.title}</strong><span className="scheduled-row-prompt">{taskExcerpt(job)}</span>
             <span className="scheduled-row-meta"><span><Folder size={12}/>{job.workspace}</span><span>{job.recurring ? '周期' : '单次'} · {job.durable ? '持久' : '临时'}</span></span>
-          </div>
-          <div className="scheduled-row-timing"><span className={`scheduled-host ${job.paused || job.scheduling ? 'offline' : job.host}`}><i/>{job.scheduling ? schedulingLabel[job.scheduling] : job.paused ? '已暂停 · Beta' : job.host === 'online' ? '等待触发' : '宿主离线'}</span>
+          </span>
+          <span className="scheduled-row-timing"><span className={`scheduled-host ${job.paused || job.scheduling ? 'offline' : job.host}`}><i/>{job.scheduling ? schedulingLabel[job.scheduling] : job.paused ? '已暂停 · Beta' : job.host === 'online' ? '等待触发' : '宿主离线'}</span>
             <span className="scheduled-next">{(job.host === 'offline' || job.scheduling) && <span className="scheduled-time-label">{job.scheduling && job.scheduling !== 'paused' ? '记录时间' : '计划时间'}</span>}<strong className="scheduled-next-time">{job.next}</strong></span>
-            <small>{job.schedule}</small></div><span className="scheduled-row-chevron"><DisclosureChevron/></span>
-        </button>)}
-        {!shown.length && <div className="scheduled-empty"><CalendarClock size={28}/><h2>{refreshing ? '正在读取任务' : jobs.length ? '没有匹配的任务' : '暂无定时任务'}</h2>
-          <button type="button" onClick={() => { if (jobs.length) { setQuery(''); setProject(''); } else create(); }}>
+            <small>{job.schedule}</small></span><span className="scheduled-row-chevron"><DisclosureChevron/></span>
+        </button></li>)}
+      </ul> : <div className="scheduled-empty"><CalendarClock size={24}/><h2>{refreshing ? '正在读取任务' : jobs.length ? '没有匹配的任务' : '暂无定时任务'}</h2>
+          {!refreshing && <button type="button" onClick={() => { if (jobs.length) { setQuery(''); setProject(''); } else create(); }}>
             {jobs.length ? <><X size={14}/>清除筛选</> : <><Plus size={15}/>创建任务</>}
-          </button></div>}
+          </button>}</div>}
+      <div className="scheduled-list-footer">
+        <div className="scheduled-boundary"><Info size={15}/><span>仅在调度宿主存活时触发。应用退出或电脑休眠期间不执行。</span></div>
+        <span>{activeCount} 项正在调度</span>
       </div>
       {history.map(project => <ScheduledHistory key={project.workspace} entries={project.entries} label={`执行与恢复记录 · ${project.workspace}`}/>)}
-      <div className="scheduled-boundary"><Info size={15}/><span>仅在调度宿主存活时触发。应用退出或电脑休眠期间不执行。</span></div>
     </>}
+    </div></div>
+    <ScrollThumb scrollRef={scroll} scrollId={scrollId} language="zh" label="任务页面滚动"
+      className="workbench-scroll-thumb" contentSelector=".scheduled-content" messageCount={shown.length}/>
+    </div>
     </div>
   </section>;
 }

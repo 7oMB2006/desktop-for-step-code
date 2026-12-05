@@ -64,6 +64,7 @@ export const acceptanceGroups = {
     'verify-usage-account.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',
+    'verify-workbench-layout.mjs',
     'verify-theme-cascade.mjs',
     'verify-account-allowance.mjs',
     'verify-account-balance.mjs',

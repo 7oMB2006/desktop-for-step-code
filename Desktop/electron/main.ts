@@ -145,6 +145,8 @@ import { resolveThemeMaterial } from '../src/theme-material';
 import { QuitReview, quitReasons, needsQuitReview } from './quit-review';
 import { quitConfirmation } from '../src/quit-confirmation';
 import { StartupWindow } from './startup-window';
+import type { StartupFailure } from '../src/startup-recovery-contract';
+import { startupPluginUpdateRecoveryNotice } from '../src/startup-recovery-copy';
 import { FirstRun } from './first-run';
 import type { FileTarget, FileDestination, FileOpenResult, FileOpeningOptions } from '../src/contracts';
 import type { BrowserAction } from '../src/contracts';
@@ -275,6 +277,7 @@ function showMainWindow() {
 let startup: Promise<void> = Promise.resolve();
 let externalReady: Promise<void> = Promise.resolve();
 let startupError: string | undefined;
+let startupFailure: StartupFailure = 'INIT_FAILED';
 let startupWorkspaceIssue: string | undefined;
 let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Model[]; thinkingLevel?: string;
   permissionPreset?: PermissionPreset; launch?: LaunchState; modelChanged?: boolean; permissionChanged?: boolean; thinkingChanged?: boolean;
@@ -4406,12 +4409,32 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'subagentDefinitions': {
       const available = runtimeManifest.patches?.includes('desktop-custom-subagents') === true;
-      return { available, roles: available ? await admin.request('subagent_definitions') : [] };
+      const nameMappingAvailable = available && runtimeManifest.patches?.includes('desktop-subagent-display-names') === true;
+      const pluginAuthorityAvailable = available && runtimeManifest.patches?.includes('desktop-plugin-subagent-authority') === true;
+      return { available, nameMappingAvailable, pluginAuthorityAvailable, roles: available ? await admin.request('subagent_definitions') : [] };
     }
     case 'saveSubagentDefinition':
     case 'removeSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
       return admin.request(method === 'saveSubagentDefinition' ? 'save_subagent_definition' : 'remove_subagent_definition', { input: args[0] });
+    }
+    case 'revokePluginSubagentRole': {
+      if (!runtimeManifest.patches?.includes('desktop-plugin-subagent-authority')) throw new Error('Unsupported plugin role authority');
+      const runtimeId = text(args[0], 80), sessionId = text(args[1], 300), roleId = text(args[2], 168);
+      if (!sessionId || !/^plugin:[a-z0-9][a-z0-9._-]{0,79}:[a-z0-9][a-z0-9._-]{0,79}$/u.test(roleId))
+        throw new Error('Invalid plugin role or session');
+      const worker = runtimes.require(runtimeId), rpc = worker.rpc;
+      const current = () => surface === 'main' && !selectedDraft(surface) && !readingSelections.has(readingOwner())
+        && selectedRuntime(surface) === runtimeId && runtimes.workers.get(runtimeId) === worker
+        && worker.status === 'connected' && !worker.mutating && !worker.stopping
+        && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+      if (!current()) throw new Error('Session changed');
+      worker.operations++;
+      try {
+        const result = await rpc.request('desktop_plugin_role_revoke', { roleId, sessionId }, 10000);
+        if (!current() || result?.revoked !== true) throw new Error('Plugin role revocation was not confirmed');
+      } finally { worker.operations--; }
+      return;
     }
     case 'saveSubagentRole': {
       if (!runtimeManifest.patches?.includes('desktop-subagent-role-models')) throw new Error('Unsupported subagent role settings');
@@ -5199,7 +5222,11 @@ else app.whenReady().then(async () => {
   startupCheckpoint('storage');
   await mkdir(join(dataRoot, 'sessions'), { recursive: true });
   startupCheckpoint('capability-recovery');
-  await capabilityService.recover();
+  try { await capabilityService.recover(); }
+  catch (error) {
+    if (capabilityFailureCode(error) === 'update-recovery-required') startupFailure = 'PLUGIN_UPDATE_RECOVERY_REQUIRED';
+    throw error;
+  }
   startupCheckpoint('capabilities');
   await capabilityService.initialize();
   startupCheckpoint('custom-background');
@@ -5450,7 +5477,7 @@ else app.whenReady().then(async () => {
     const execute = () => diagnoseCapabilityMutation(method, args[0], async markCapabilityPhase => {
       if (method === 'quitRespond' || method === 'windowControl' || method === 'appBuildInfo'
         || method === 'listFeedbackTurns' || method === 'previewFeedback' || method === 'saveFeedback') return handle(method, args, surface);
-      if (['changeSessionLabel', 'editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources'].includes(method)) {
+      if (['changeSessionLabel', 'editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources', 'revokePluginSubagentRole'].includes(method)) {
         // Project sources and labels are Desktop metadata, independent of provider restarts.
         if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
         return handle(method, args, surface);
@@ -5593,7 +5620,8 @@ else app.whenReady().then(async () => {
 }).catch(async error => {
   if (startupCancelled || quitting || quitPending) return;
   await crashLog.record('startup-failure', error, (error as { details?: Record<string, unknown> }).details ?? {});
-  if (startupWindow?.active) { startupWindow.fail('INIT_FAILED'); return; }
-  if (!backgroundAcceptance) dialog.showErrorBox('Desktop for Step Code', String(error));
+  if (startupWindow?.active) { startupWindow.fail(startupFailure); return; }
+  if (!backgroundAcceptance) dialog.showErrorBox('Desktop for Step Code',
+    startupFailure === 'PLUGIN_UPDATE_RECOVERY_REQUIRED' ? startupPluginUpdateRecoveryNotice : String(error));
   quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
 });

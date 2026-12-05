@@ -235,6 +235,7 @@ export class SessionRuntimes {
   private launchReads = new Map<SessionRuntime, Promise<void>>();
   private launchDirty = new Set<SessionRuntime>();
   private confirmations = new Map<string, { worker: SessionRuntime; resolve: (approved: boolean) => void }>();
+  private nativeUIOwners = new WeakMap<UIRequest, WorkerTransport>();
   private backgroundVersions = new WeakMap<SessionRuntime, number>();
   private backgroundObservations = new WeakMap<SessionRuntime, { rpc: WorkerTransport; sessionId: string;
     version: number; activity: BackgroundLaneActivity }>();
@@ -688,6 +689,15 @@ export class SessionRuntimes {
       }
       if (this.hooks.desktopHookPacket?.(worker, transport, event) || event.type.startsWith('desktop_hook_')
         || event.type === 'extension_ui_request' && Object.hasOwn(event, 'desktopHook')) return;
+      if (event.type === 'extension_ui_cancel') {
+        const request = typeof event.id === 'string' && event.id ? worker.pendingUI.get(event.id) : undefined;
+        if (event.version !== 1 || !request || !['select', 'confirm', 'input'].includes(request.method)
+          || this.nativeUIOwners.get(request) !== transport) return;
+        this.clearRequest(worker, event.id);
+        this.emit({ type: 'desktop_ui_expired', id: event.id, runtimeId: worker.id, runtimeRevision: ++worker.revision });
+        this.publish();
+        return;
+      }
       if (event.type === 'desktop_task_completed') return;
       if ('desktopHookRunId' in event) {
         const { desktopHookRunId: _desktopHookRunId, ...nativeEvent } = event;
@@ -867,13 +877,22 @@ export class SessionRuntimes {
           this.emit({ type: 'desktop_permission', preset, runtimeId: worker.id, sessionId: worker.state?.sessionId });
         }
         if (['select', 'confirm', 'input', 'editor'].includes(event.method)) {
+          if (typeof event.id !== 'string' || !event.id) return;
+          const existingRequest = worker.pendingUI.get(event.id);
+          if (existingRequest && !this.nativeUIOwners.has(existingRequest)) {
+            try { transport.respond({ id: event.id, cancelled: true }); } catch { /* The transport may already be stopping. */ }
+            return;
+          }
           this.clearRequest(worker, event.id);
-          worker.pendingUI.set(event.id, { ...event, runtimeId: worker.id } as UIRequest);
+          const request = { ...event, runtimeId: worker.id } as UIRequest;
+          worker.pendingUI.set(event.id, request);
+          this.nativeUIOwners.set(request, transport);
           const timeout = isFullAccessRisk({ method: event.method, title: event.title, options: event.options })
             ? Math.min(Number.isFinite(event.timeout) && event.timeout > 0 ? event.timeout : 120000, 120000) : event.timeout;
           if (Number.isFinite(timeout) && timeout > 0) worker.uiTimers.set(event.id, setTimeout(() => {
-            if (this.workers.get(worker.id) !== worker || !worker.pendingUI.has(event.id)) return;
-            try { worker.rpc.respond({ id: event.id, cancelled: true }); } catch {}
+            if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected'
+              || worker.pendingUI.get(event.id) !== request || this.nativeUIOwners.get(request) !== transport) return;
+            try { transport.respond({ id: event.id, cancelled: true }); } catch { /* The transport may already be stopping. */ }
             this.clearRequest(worker, event.id);
             this.emit({ type: 'desktop_ui_expired', id: event.id, runtimeId: worker.id, runtimeRevision: ++worker.revision });
             this.publish();
@@ -1637,6 +1656,8 @@ export class SessionRuntimes {
     if (failed?.status === 'rejected') throw failed.reason;
   }
   clearRequest(worker: SessionRuntime, id: string) {
+    const request = worker.pendingUI.get(id);
+    if (request) this.nativeUIOwners.delete(request);
     const confirmation = this.confirmations.get(id);
     if (confirmation?.worker === worker) { this.confirmations.delete(id); confirmation.resolve(false); }
     clearTimeout(worker.uiTimers.get(id));

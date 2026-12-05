@@ -128,6 +128,7 @@ export const acceptanceGroups = {
     'verify-performance-runtime.mjs',
     'verify-subagent-status.mjs',
     'verify-subagent-role-models.mjs',
+    'verify-subagent-team-fixture.mjs',
     'verify-workflow.mjs',
     'verify-chain-runtime.mjs',
     'verify-windows-commands.mjs',
@@ -158,6 +159,8 @@ export const acceptanceGroups = {
 // Local-only checks are explicitly registered rather than silently skipped.
 // A new verify-*.mjs must be explicitly assigned; never silently default to local-only.
 export const localOnly = [
+  // Browser-only checks of the narrow recovery surface with a simulated preload.
+  'verify-startup-recovery-surface.mjs',
   // Menu state/copy preview; native creation/read-only enforcement also has runtime tests.
   'verify-project-instructions-preview.mjs',
   // Chromium renderer fixture; the sessions group covers native feedback IPC and disk output.

@@ -32,6 +32,7 @@ export const acceptanceGroups = {
     'verify-plugin-workspace.mjs',
     'verify-plugin-shell.mjs',
     'verify-plugin-surfaces-electron.mjs',
+    'verify-plugin-frontends.mjs',
     'verify-external-connectors.mjs',
     'verify-plugin-input-mcp.mjs',
     'verify-desktop-tray.mjs',

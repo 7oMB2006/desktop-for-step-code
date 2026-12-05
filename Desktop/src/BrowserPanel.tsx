@@ -7,6 +7,7 @@ import { MatrixPulse } from './WorkingIndicator';
 import { SiteIcon } from './SiteIcon';
 import { TaskProgressFill } from './TaskProgressFill';
 import { bindPriorityDrag, capturePriorityRows, settlePriorityRows } from './priority-order-motion';
+import './right-webcontent.css';
 import './browser-panel.css';
 
 const empty: BrowserSnapshot = { revision: -1, owner: '', context: -1, canCreate: false, tabs: [] };
@@ -164,8 +165,8 @@ export function BrowserPanel({ owner, open, replaced, overlay, expanded, blocked
     if (value === 'standard' || value === 'wide') onWidthChange(value);
     if ((value === 'fullscreen') !== expanded) onToggleExpanded();
   };
-  return <div className={`browser-track${open ? ' is-open' : ''}${!open && present ? ' is-closing' : ''}${width === 'wide' ? ' is-wide' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}`}>
-    <aside id="browser-panel" className={`browser-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
+  return <div className={`right-webcontent-track browser-track${open ? ' is-open' : ''}${!open && present ? ' is-closing' : ''}${width === 'wide' ? ' is-wide' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}`}>
+    <aside id="browser-panel" className={`right-webcontent-panel browser-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
       style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={t('浏览器', 'Browser')} aria-hidden={!open} inert={!open}>
       <header className="right-panel-header"><h2>{t('浏览器', 'Browser')}</h2>
         {selected?.canHandoff && context !== undefined && <button className="icon-button"
@@ -234,8 +235,8 @@ export function BrowserPanel({ owner, open, replaced, overlay, expanded, blocked
         <button type="button" className="icon-button" {...label('在系统浏览器打开', 'Open in system browser')}
           disabled={!selected || selected.url === 'about:blank'} onClick={() => action('external')}><ExternalLink size={15}/></button>
       </form>
-      {error && <p className="browser-action-error" role="alert">{error}</p>}
-      <div className="browser-page" ref={host} id="browser-page" role="tabpanel">
+      {error && <p className="right-webcontent-error browser-action-error" role="alert">{error}</p>}
+      <div className="right-webcontent-viewport browser-page" ref={host} id="browser-page" role="tabpanel">
         {(!selected || selected.url === 'about:blank' || selected.error) && <div className="browser-empty">
           <Globe size={28} strokeWidth={1.3}/>
           <p>{selected?.error ? t('网页无法加载', 'Could not load page') : atLimit

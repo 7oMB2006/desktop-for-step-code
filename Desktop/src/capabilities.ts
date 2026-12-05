@@ -28,8 +28,22 @@ export interface PluginRequirements {
   dfsc?: string;
   external?: { name: string; description?: string; url?: string; optional?: boolean }[];
 }
+export type PluginFrontendSurface = 'sidebar' | 'window' | 'floating';
+export interface PluginFrontendEntry {
+  id: string; title: string; entry: string; surfaces: PluginFrontendSurface[];
+  floating?: { width: number; height: number; movable: boolean; alwaysOnTop: boolean; shaped: boolean };
+}
+export interface PluginFrontendInstance {
+  id: string; entry: string; surface: PluginFrontendSurface;
+}
+export type PluginFrontendAction = { ref: string } & (
+  { action: 'list' | 'close-all' }
+  | { action: 'close'; id: string }
+  | { action: 'open'; entry: string; surface: PluginFrontendSurface; context?: number }
+);
 export interface PluginPackage {
   ref: string; provenance: 'recorded' | 'unknown' | 'conflict';
+  installationId?: string;
   author?: string; maintainer?: string; license?: string;
   categories?: string[]; keywords?: string[];
   documentation: { readme?: string; changelog?: string };
@@ -47,6 +61,7 @@ export interface PluginPackage {
   dataOnlyTheme?: boolean;
   locales?: Partial<Record<'zh' | 'en', PluginLocale>>;
   desktop?: PluginDesktop;
+  frontends?: PluginFrontendEntry[];
   requirements?: PluginRequirements;
   confirmations?: import('./plugin-confirmations').PluginConfirmation[];
 }

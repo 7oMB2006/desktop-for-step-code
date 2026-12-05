@@ -333,9 +333,34 @@ confirmation. BVR has independent address/key/model fields for its main model
 and ASR connection. Saved keys are never loaded into renderer inputs. Generic
 plugins may declare bounded settings with a verified native configuration consumer;
 unsupported plugins retain raw MCP controls in technical Settings. Arbitrary
-plugin frontends are not executed. Package Markdown and images are read on demand
+plugin code never executes in the Desktop renderer. Package Markdown and images are read on demand
 through opaque references, never renderer filesystem access. Tutorials and
 authorship remain author declarations; GitHub Stars are host-queried snapshots.
+
+Recorded installations may expose offline authored pages in a separate Frontends
+detail tab. List entries with the destinations they declare and use host controls
+to open, find, close and close all instances. Keep these controls separate from
+the MCP switch. Installation never opens a page or chooses a destination on the
+user's behalf. The author owns the page, not first-party navigation, agent
+controls or credentials.
+
+The sidebar destination follows its conversation and uses a dedicated inspector
+with the shared header, width and close controls. It does not open a Browser tab
+or include an address bar or history controls. Switching tools or hiding the
+inspector leaves the page state intact; close from plugin details to end the
+instance. A normal independent window is separately focusable. A Windows desktop
+floating window is bounded, transparent and opens without taking focus.
+Moving, pinning above other applications and custom hit regions are optional
+properties of that window. Shape-enabled windows do not intercept clicks before
+they have a valid input region. Transparency alone is not click-through.
+Continuous movement should honor reduced motion.
+
+Opening an existing instance reveals the same surface. Finding a moving desktop
+window brings it within reach and briefly pauses host-applied moves. Host controls
+can close it even if the authored page does not respond. Detached windows can
+stay open while the main window is hidden, but not after application exit or
+package replacement or removal. Make unsupported destinations and failed opens
+explicit without opening another surface automatically.
 
 Host-model plugins reuse this same detail form and save/restart footer. An
 unconfigured installation has no selected source. Source selection is explicit,
@@ -411,8 +436,9 @@ complete focus gutters, and reject dismissed or stale-package results.
 
 Plugin authoring, fixed layout, control/copy conventions and the BVR mapping
 are documented in `docs/PLUGIN_AUTHORING.md`. `examples/plugins` separates a
-native-installable resource starter from a host-owned React field template;
-neither declares a third-party frontend SDK.
+native-installable resource starter from a host-owned React field template.
+`examples/community/text-workbench` and `examples/community/desktop-companion`
+demonstrate the separate packaged frontend contract.
 
 Marketplace cards expose declared authors, DFSC version requirements and
 required/optional external preparation. Unknown authors and requirements remain
@@ -888,6 +914,23 @@ Remote preparation is not a global notice. Only a confirmed Remote preparation b
 Windows chrome: a 46px application-owned titlebar follows the active theme. A sidebar toggle and File, Edit, View and Help menus occupy the left side; the active session title occupies the flexible drag region, capped at 300px and truncating sooner on narrow windows to leave drag space while retaining the full title in a tooltip. Runtime restart and session statistics remain available from the View menu instead of occupying a separate conversation header. The three 46px window control buttons are excluded from dragging. Window close preserves running-task confirmation. Layout content and modal overlays begin below the titlebar. The transcript fades softly into the composer; a square scroll-to-bottom control appears while the reader is away from the latest message.
 
 The right edge has a permanent narrow tool rail, with Summary above Conversation navigation and tooltips to the left. The conversation keeps native scrolling but hides Chromium's track, replacing its visible thumb with a trackless full-height drag handle. A separate, fixed-pitch user-turn ruler follows the reading position and fades distant turns. Marks preview the turn on hover/focus and scroll to it on click. A navigation panel lists those turns with the original user-message timestamp always visible below each preview, aligned right, using local month/day and 24-hour time. Missing or invalid timestamps are omitted, not replaced by the current clock. A summary panel reserves the same space but has no invented summary data yet. Wide windows allocate layout width for an open panel, while narrow windows overlay it. The existing tool details panel uses that slot instead of stacking another panel. Switching back to a conversation restores its Summary, Browser, Conversation navigation, or Context selection (including the selected Context/Status/CLM tab), or its explicit closure, after navigation resolves. This is window-lifetime presentation; browser tab ownership is defined separately below. Panels tied to a specific file, diff, terminal, agent, or side question do not automatically reopen.
+
+The bottom gear on the right rail opens the anchored configuration popover.
+The user can hide built-in shortcuts or pin installed bundled frontends that
+declare `sidebar`. The host renders the shortcuts and owns their clicks. The
+rail, list and drag preview share each entry's icon: use the installed package's
+validated PNG for plugins, with the generic plugin icon as fallback.
+Visible entries have a dedicated grip, an insertion line and edge scrolling.
+Save on drop; Escape or release outside the list cancels. Alt+Up/Down on the
+grip moves one slot and retains focus. Hidden and unavailable items keep their
+saved slots. Default and reset preserve the existing built-in order with no
+plugin pins. Keep the gear reachable while the shortcuts scroll.
+
+Rail layout belongs to the Desktop profile, not to a conversation or an author.
+An update may retain a pin for the same recorded installation and entry;
+installing a package does not create a pin. Hiding or unpinning a shortcut does
+not close its page or remove other ways of opening it. Native web content
+yields to the popover and returns in place when it closes.
 
 Developers use this tool through long work sessions under changing ambient light. Appearance settings group six palettes into Classic / Light and Shadow (天光初霁, 素笺留白, 星河未眠) and Color / Between Mountains and Seas (沧海夜航, 绛夜微醺, 翠林听雨). Plain color labels remain beneath each name. The user-approved concept swatches guide the cool morning light, neutral paper, cold gray night, ocean blue, muted wine and forest green palettes. System follows the OS between Light and Dark; explicit palettes ignore OS changes. Small interface previews show each palette's sidebar, canvas and interaction color. Typography remains independent below the palette controls.
 

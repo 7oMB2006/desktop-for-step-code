@@ -2,16 +2,19 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { BookOpen, Bot, Ellipsis, Plug, Sparkles, Wrench } from 'lucide-react';
 import { AppMenu } from './AppMenu';
 import { PluginStatusPopover } from './PluginStatusPopover';
+import type { CapabilityPluginIcon, PluginDesktop } from './capabilities';
 import type { PluginConnectionBridge } from './PluginConnectionPanel';
 import { pluginActionLayout, pluginDesktopIconUrl, type PluginDesktopEntry } from './plugin-desktop';
 import './plugin-action-group.css';
 
-export function PluginDesktopIcon({ entry, size = 17 }: { entry: PluginDesktopEntry; size?: number }) {
-  const light = pluginDesktopIconUrl(entry.desktop.icon?.light)
-    ?? pluginDesktopIconUrl(entry.plugin.icon?.kind === 'png' ? entry.plugin.icon.dataUrl : undefined);
-  const dark = pluginDesktopIconUrl(entry.desktop.icon?.dark);
+export function PluginShortcutIcon({ icon, desktop, size = 17 }: {
+  icon?: CapabilityPluginIcon; desktop?: Pick<PluginDesktop, 'icon' | 'symbol'>; size?: number;
+}) {
+  const light = pluginDesktopIconUrl(desktop?.icon?.light)
+    ?? pluginDesktopIconUrl(icon?.kind === 'png' ? icon.dataUrl : undefined);
+  const dark = pluginDesktopIconUrl(desktop?.icon?.dark);
   const [failed, setFailed] = useState<string[]>([]);
-  const Symbol = { plug: Plug, bot: Bot, book: BookOpen, wrench: Wrench, sparkles: Sparkles }[entry.desktop.symbol ?? 'plug'] ?? Plug;
+  const Symbol = { plug: Plug, bot: Bot, book: BookOpen, wrench: Wrench, sparkles: Sparkles }[desktop?.symbol ?? 'plug'] ?? Plug;
   const variant = (source: string | undefined, theme: 'light' | 'dark') => <span className={`plugin-action-icon-${theme}`}>
     {source && !failed.includes(source)
       ? <img src={source} alt="" width={size} height={size} draggable={false} onError={() => setFailed(value => [...value, source])}/>
@@ -20,6 +23,10 @@ export function PluginDesktopIcon({ entry, size = 17 }: { entry: PluginDesktopEn
   return <span className={`plugin-action-icon${dark ? ' has-dark-icon' : ''}`} style={{ width: size, height: size }} aria-hidden="true">
     {variant(light, 'light')}{dark && variant(dark, 'dark')}
   </span>;
+}
+
+export function PluginDesktopIcon({ entry, size }: { entry: PluginDesktopEntry; size?: number }) {
+  return <PluginShortcutIcon icon={entry.plugin.icon} desktop={entry.desktop} size={size}/>;
 }
 
 export function PluginActionGroup({ entries, language, activeId, onOpen, maxVisible = 3, onMenuOpenChange, bridge, disabled = false }: {

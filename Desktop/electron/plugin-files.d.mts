@@ -12,7 +12,7 @@ export function object(value: unknown): value is Record<string, unknown>;
 export function packagePath(value: unknown): string;
 export function plainFile(root: string, path: string, limit?: number): Promise<Buffer>;
 export function optionalFile(root: string, path: string, limit?: number): Promise<Buffer | undefined>;
-export function packageFingerprint(root: string): Promise<string>;
+export function packageFingerprint(root: string, onFile?: (path: string, bytes: Buffer) => void): Promise<string>;
 export function isAgentTeamOriginalFingerprint(fingerprint: string): boolean;
 export function isAgentTeamOriginalReceipt(id: string, fingerprint: string): boolean;
 export function recordedPackageFingerprint(root: string, id: string, fingerprint: string): Promise<string>;

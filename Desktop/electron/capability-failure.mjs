@@ -11,6 +11,7 @@ const codes = new Set([
   'runtime-ownership-unknown', 'runtime-state-unknown', 'runtime-plugin-starting',
   'runtime-cleanup-unconfirmed', 'runtime-changed', 'release-unconfirmed',
   'directory-not-empty',
+  'frontend-context', 'frontend-tab-limit', 'frontend-limit', 'frontend-load', 'frontend-unsupported',
   'management-unavailable', 'management-committed', 'management-uncertain', 'scheduled-work',
   'marketplace-network', 'marketplace-dns', 'marketplace-proxy', 'marketplace-tls',
   'marketplace-auth', 'marketplace-source-unavailable', 'marketplace-git-missing',

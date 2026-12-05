@@ -121,7 +121,11 @@ import { DisclosureSelect } from './DisclosureSelect';
 import { CapabilitySettings } from './CapabilitySettings';
 import { SkillsSettings } from './SkillsSettings';
 import { PluginCenter } from './PluginCenter';
-import { PluginActionGroup } from './PluginActionGroup';
+import { PluginActionGroup, PluginShortcutIcon } from './PluginActionGroup';
+import { PluginSidebarPanel } from './PluginSidebarPanel';
+import { RightRailCustomization, type RightRailCustomizationItem } from './RightRailCustomization';
+import { moveRightRailItem, normalizeRightRailLayout, rightRailPluginEntries, rightRailPluginKey, toggleRightRailItem, visibleRightRailItems,
+  type RightRailBuiltin, type RightRailLayout, type RightRailPluginEntry } from './right-rail-preferences';
 import { PluginWorkspace } from './PluginWorkspace';
 import { PluginWindowApp } from './PluginWindowApp';
 import { getPluginDesktopEntries, type PluginDesktopEntry } from './plugin-desktop';
@@ -161,7 +165,7 @@ import { TerminalPanel } from './TerminalPanel';
 import { normalizePanelPreferences, type TerminalDock } from './panel-preferences';
 import { BrowserPanel } from './BrowserPanel';
 import { BrowserSettings } from './BrowserSettings';
-import type { BrowserProfile, BrowserProfileTarget } from './contracts';
+import type { BrowserProfile, BrowserProfileTarget, PluginSidebarSnapshot } from './contracts';
 import { FilePreviewPanel } from './FilePreviewPanel';
 import { FileOpeningContext } from './FileOpening';
 import { RightPanelHandle } from './RightPanelHandle';
@@ -476,6 +480,13 @@ function App() {
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
+  const [railPlugins, setRailPlugins] = useState<RightRailPluginEntry[]>([]);
+  const [railConfigOpen, setRailConfigOpen] = useState(false);
+  const [editedRailLayout, setEditedRailLayout] = useState<RightRailLayout>();
+  const railWrites = useRef<{ confirmed?: RightRailLayout; pending?: RightRailLayout; completed: Promise<void> }>({
+    completed: Promise.resolve(),
+  });
+  const openingPins = useRef(new Set<string>());
   const [desktopMainId, setDesktopMainId] = useState<string>();
   const [desktopSideId, setDesktopSideId] = useState<string>();
   const [desktopVisited, setDesktopVisited] = useState<Set<string>>(() => new Set());
@@ -529,7 +540,7 @@ function App() {
   const [queuePreviewOpen, setQueuePreviewOpen] = useState(false);
   const [liveChangesOpen, setLiveChangesOpen] = useState(false);
   type ContextView = 'context' | 'status' | 'clm';
-  type RememberedRightPanel = 'auto' | 'turns' | 'summary' | 'browser' | ContextView | null;
+  type RememberedRightPanel = 'auto' | 'turns' | 'summary' | 'browser' | 'plugin-sidebar' | ContextView | null;
   type RightPanel = RememberedRightPanel | 'review' | 'terminal' | 'file' | 'subagent' | 'btw';
   const panelOwner = composerKey(composerOwner(data));
   const [panelState, setPanelState] = useState<{ owner?: string; selected: RightPanel; remembered: Map<string, RememberedRightPanel> }>(
@@ -538,7 +549,9 @@ function App() {
     : panelState.remembered.has(panelOwner) ? panelState.remembered.get(panelOwner)! : 'auto';
   const contextView = panelSelection === 'status' || panelSelection === 'clm' ? panelSelection : 'context';
   const rightPanel = panelSelection === 'status' || panelSelection === 'clm' ? 'context' : panelSelection;
+  const openingSequence = useRef(0);
   const setRightPanel = useCallback((action: RightPanel | ((value: RightPanel) => RightPanel)) => {
+    openingSequence.current++;
     const owner = composerKey(composerOwner(latestData.current));
     setDesktopSideId(undefined);
     setPanelState(previous => {
@@ -549,7 +562,7 @@ function App() {
       remembered.delete(owner);
       // Resource-specific panels need their own restoration contract.
       remembered.set(owner, selected === 'summary' || selected === 'browser' || selected === 'turns' || selected === 'auto'
-        || selected === 'context' || selected === 'status' || selected === 'clm' ? selected : null);
+        || selected === 'plugin-sidebar' || selected === 'context' || selected === 'status' || selected === 'clm' ? selected : null);
       while (remembered.size > 64) remembered.delete(remembered.keys().next().value!);
       return { owner, selected, remembered };
     });
@@ -574,14 +587,15 @@ function App() {
       });
     });
   }, [setRightPanel]);
-  const promoteBrowserPanel = (draftId: string, sessionId: string) => {
+  const promoteDraftPanel = (draftId: string, sessionId: string) => {
     const draftOwner = composerKey({ draftId });
     const newOwner = composerKey({ sessionId });
     setPanelState(previous => {
-      if (previous.remembered.get(draftOwner) !== 'browser' || previous.remembered.has(newOwner)) return previous;
+      const panel = previous.remembered.get(draftOwner);
+      if ((panel !== 'browser' && panel !== 'plugin-sidebar') || previous.remembered.has(newOwner)) return previous;
       const remembered = new Map(previous.remembered);
       remembered.delete(draftOwner);
-      remembered.set(newOwner, 'browser');
+      remembered.set(newOwner, panel);
       return { ...previous, remembered };
     });
   };
@@ -591,11 +605,27 @@ function App() {
     });
   }, [panelOwner]);
   const [statusRevision, setStatusRevision] = useState(0);
-  const [expandedRightPanel, setExpandedRightPanel] = useState<'context' | 'review' | 'terminal' | 'browser' | 'file' | 'subagent' | 'btw' | null>(null);
+  type ExpandableRightPanel = 'context' | 'review' | 'terminal' | 'browser' | 'plugin-sidebar' | 'file' | 'subagent' | 'btw';
+  const [expandedRightPanel, setExpandedRightPanel] = useState<ExpandableRightPanel | null>(null);
   const [filePreview, setFilePreview] = useState<{ file: FilePreviewData; owner?: string }>();
   const previewFile = filePreview?.file.pastedText && (navigationTarget || filePreview.owner !== panelOwner)
     ? undefined : filePreview?.file;
   const [browserWidth, setBrowserWidth] = useState<'standard' | 'wide'>('standard');
+  const [pluginSidebarWidth, setPluginSidebarWidth] = useState<'standard' | 'wide'>('standard');
+  const [receivedPluginSidebar, setPluginSidebar] = useState<PluginSidebarSnapshot>();
+  const pluginSidebar = receivedPluginSidebar?.owner === panelOwner ? receivedPluginSidebar : undefined;
+  const selectedPluginSidebar = pluginSidebar?.tabs.find(tab => tab.id === pluginSidebar.activeId);
+  const activePluginRailId = selectedPluginSidebar && rightRailPluginKey(selectedPluginSidebar.installationId, selectedPluginSidebar.entry);
+  const acceptPluginSidebar = useCallback((value: PluginSidebarSnapshot) => {
+    setPluginSidebar(previous => !previous || value.revision >= previous.revision ? value : previous);
+  }, []);
+  useEffect(() => {
+    if (isMini || !bridge?.pluginSidebarList || !bridge.onPluginSidebarChanged) return;
+    let alive = true;
+    const unsubscribe = bridge.onPluginSidebarChanged(acceptPluginSidebar);
+    void bridge.pluginSidebarList().then(value => { if (alive) acceptPluginSidebar(value); }).catch(() => {});
+    return () => { alive = false; unsubscribe(); };
+  }, [acceptPluginSidebar]);
   const [btwWidth, setBtwWidth] = useState<'standard' | 'wide'>('standard');
   const [terminalWidth, setTerminalWidth] = useState<'standard' | 'wide'>('standard');
   const [contextWidth, setContextWidth] = useState<'standard' | 'wide'>('standard');
@@ -616,6 +646,7 @@ function App() {
         if (!alive || request !== generation) return;
         const entries = getPluginDesktopEntries(catalog);
         setPluginEntries(entries);
+        setRailPlugins(bridge.pluginSidebarList && bridge.pluginFrontend ? rightRailPluginEntries(catalog) : []);
         setDesktopMainId(id => entries.some(entry => entry.id === id && entry.desktop.surface === 'main-view') ? id : undefined);
         setDesktopSideId(id => entries.some(entry => entry.id === id && entry.desktop.surface === 'side-panel') ? id : undefined);
         setDesktopVisited(ids => new Set([...ids].filter(id => entries.some(entry => entry.id === id))));
@@ -623,6 +654,7 @@ function App() {
         if (!alive || request !== generation) return;
         // Never leave old package documents visible after a failed catalog refresh.
         setPluginEntries([]);
+        setRailPlugins([]);
         setDesktopMainId(undefined);
         setDesktopSideId(undefined);
         setDesktopVisited(new Set());
@@ -632,7 +664,26 @@ function App() {
     refresh();
     return () => { alive = false; generation++; unsubscribe(); };
   }, [capabilityRevision]);
-  const openingSequence = useRef(0);
+  const openFrontendSidebar = async (resolveEntry: () => Promise<{ ref: string; entry: string }>) => {
+    if (navigationPending.current || switching.current || !bridge?.pluginSidebarList || !bridge.pluginFrontend)
+      throw new Error('capability:frontend-context');
+    const sequence = ++openingSequence.current;
+    const owner = composerKey(composerOwner(latestData.current));
+    const current = () => !navigationPending.current && !switching.current && sequence === openingSequence.current
+      && owner === composerKey(composerOwner(latestData.current));
+    const target = await resolveEntry();
+    const snapshot = await bridge.pluginSidebarList();
+    if (!current() || snapshot.owner !== owner) throw new Error('capability:frontend-context');
+    const opened = await bridge.pluginFrontend({ action: 'open', ...target, surface: 'sidebar', context: snapshot.context });
+    if (current()) {
+      const active = await bridge.pluginSidebarList();
+      if (current() && active.owner === owner) {
+        acceptPluginSidebar(active);
+        setPluginsOpen(false); setDetails(''); setRightPanel('plugin-sidebar');
+      }
+    }
+    return opened;
+  };
   const openFile = useCallback(async (target?: FileTarget, destination?: string, toggle = true) => {
     if (navigationPending.current) return;
     if (isMini) { await handoff('file', { target, destination }); return; }
@@ -722,6 +773,10 @@ function App() {
   const [summarySpace, setSummarySpace] = useState(false);
   const appLayout = useRef<HTMLDivElement>(null);
   const rightRail = useRef<HTMLElement>(null);
+  const railLayout = useMemo(() => editedRailLayout ?? normalizeRightRailLayout(data.preferences.rightRail),
+    [editedRailLayout, data.preferences.rightRail]);
+  const pluginsByRailId = useMemo(() => new Map(railPlugins.map(item => [item.id, item])), [railPlugins]);
+  const railOrder = useMemo(() => visibleRightRailItems(railLayout, pluginsByRailId), [railLayout, pluginsByRailId]);
   const [requests, setRequests] = useState<UIRequest[]>([]);
   const [approvalOpen, setApprovalOpen] = useState(true);
   const questionDrafts = useRef(new Map<string, QuestionDraft>());
@@ -926,11 +981,13 @@ function App() {
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
     && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
   const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
+  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
+    || (rightPanel === 'plugin-sidebar' && !selectedPluginSidebar) ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
-    (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
+    (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
+      || visibleRightPanel === 'plugin-sidebar' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
   const terminalOpen = !isMini && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
     ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
@@ -994,10 +1051,13 @@ function App() {
     };
   }, [sidebarVisible, compactSidebar]);
   const closeRightPanel = useCallback(() => {
+    const selector = document.getElementById('plugin-sidebar-panel')?.getAttribute('aria-hidden') === 'false'
+      ? '[aria-controls="plugin-sidebar-panel"][aria-pressed="true"]' : '[aria-pressed="true"]';
     setExpandedRightPanel(null);
     setRightPanel(null);
-    rightRail.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
-  }, []);
+    (rightRail.current?.querySelector<HTMLButtonElement>(selector)
+      ?? rightRail.current?.querySelector<HTMLButtonElement>('.right-rail-config-trigger'))?.focus();
+  }, [setRightPanel]);
   const restorePluginOpener = useCallback(() => {
     requestAnimationFrame(() => {
       const opener = pluginOpener.current;
@@ -1419,7 +1479,7 @@ function App() {
         }); return;
       }
       if (event.type === 'desktop_draft_created' && event.draftId === view.current.draftId && !switching.current) {
-        if (event.sessionId) promoteBrowserPanel(event.draftId, event.sessionId);
+        if (event.sessionId) promoteDraftPanel(event.draftId, event.sessionId);
         void run(refresh); return;
       }
       if (event.type === 'desktop_draft_changed' && event.draftId === view.current.draftId && !switching.current) {
@@ -2161,7 +2221,7 @@ function App() {
             // The creation reply can precede its separately published promotion event.
             if (created.state?.sessionId) {
               composer.client.promote(data.draftId, created.state.sessionId);
-              promoteBrowserPanel(data.draftId, created.state.sessionId);
+              promoteDraftPanel(data.draftId, created.state.sessionId);
             }
             id = created.runtimeId;
             sessionId = created.state?.sessionId;
@@ -2363,6 +2423,30 @@ function App() {
     setData(d => ({ ...d, preferences: p }));
     if (patch.interfaceSettings !== undefined) setInterfaceRevision(value => value + 1);
   });
+  const saveRightRail = (edit: (layout: RightRailLayout) => RightRailLayout) => {
+    if (!bridge) return;
+    const writes = railWrites.current;
+    const current = writes.pending ?? writes.confirmed ?? normalizeRightRailLayout(latestData.current.preferences.rightRail);
+    const layout = edit(current);
+    if (layout === current) return;
+    // Session snapshots can arrive with older preferences after our save.
+    writes.confirmed ??= current;
+    writes.pending = layout;
+    setEditedRailLayout(layout);
+    writes.completed = writes.completed.then(async () => {
+      try {
+        const saved = await bridge.preferences({ rightRail: layout });
+        writes.confirmed = normalizeRightRailLayout(saved.rightRail);
+      } catch {
+        if (writes.pending === layout) setError(t('无法保存右栏配置，请重试。', 'Could not save the right rail layout. Retry.'));
+      } finally {
+        if (writes.pending === layout) {
+          writes.pending = undefined;
+          setEditedRailLayout(writes.confirmed);
+        }
+      }
+    });
+  };
   const changeModelFavorite = async (model: Model, favorite: boolean) => {
     const preferences = await bridge!.preferences({ modelFavorite: { provider: model.provider, id: model.id, favorite } });
     setData(value => ({ ...value, preferences }));
@@ -2616,6 +2700,63 @@ function App() {
       } },
     ] },
   ];
+  const railHidden = sitesOpen || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen;
+  const railInert = railHidden || Boolean(navigationTarget) || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
+  const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
+    || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
+    || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming
+    || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
+  const railTool = (id: RightRailBuiltin, title: string, panel: string, icon: React.ReactNode) => ({
+    title, panel, icon, pressed: !details && visibleRightPanel === id,
+    action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
+  });
+  const railTools = {
+    summary: railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>),
+    context: { ...railTool('context', t('上下文', 'Context'), 'context-panel', <ScanLine size={18}/>),
+      action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'context' && contextView === 'context' ? null : 'context'); } },
+    btw: { ...railTool('btw', t('旁问', 'Side question'), 'btw-panel', <MessageCircleQuestion size={18}/>),
+      disabled: !connected || loading || Boolean(data.state?.isCompacting) },
+    review: railTool('review', t('变更', 'Changes'), 'review-panel', <FileDiff size={18} strokeWidth={1.5}/>),
+    terminal: { ...railTool('terminal', t('终端', 'Terminal'), 'terminal-panel', <Terminal size={18}/>),
+      pressed: terminalOpen, action: toggleTerminal },
+    browser: railTool('browser', t('浏览器', 'Browser'), 'browser-panel', <Globe size={18}/>),
+    file: railTool('file', t('文件预览', 'File preview'), 'file-panel', <FileText size={18}/>),
+    subagent: { ...railTool('subagent', t('子代理', 'Subagents'), 'subagent-panel', <Bot size={18}/>),
+      disabled: !selectedSubagent && !latestWorkflow && !connected,
+      action: () => {
+        if (!details && visibleRightPanel === 'subagent') { setRightPanel(null); return; }
+        setSelectedBackgroundAgent(undefined);
+        if (data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount)) { setSelectedBackgroundLane(undefined); setSubagentView('background'); }
+        else if (latestWorkflow) { setSelectedWorkflow(latestWorkflow.toolCallId); setSubagentView('overview'); setSelectedWorkflowAgent(null); }
+        else { setSelectedBackgroundLane(undefined); setSubagentView('background'); }
+        setDetails(''); setRightPanel('subagent');
+      } },
+    turns: railTool('turns', t('会话导航', 'Conversation navigation'), 'conversation-navigation-panel', <ListTree size={18}/>),
+  } satisfies Record<RightRailBuiltin, { title: string; panel: string; icon: React.ReactNode; pressed: boolean; action(): void; disabled?: boolean }>;
+  const visibleRail = new Set(railOrder);
+  const configItems = [...new Set([...railOrder, ...railLayout.hidden, ...pluginsByRailId.keys()])].flatMap<RightRailCustomizationItem>(id => {
+    const plugin = pluginsByRailId.get(id);
+    if (plugin) return [{
+      id, kind: 'plugin', label: plugin.title, icon: <PluginShortcutIcon icon={plugin.icon} size={16}/>, visible: visibleRail.has(id),
+    }];
+    const builtin = railTools[id as RightRailBuiltin];
+    return builtin ? [{ id, kind: 'builtin', label: builtin.title, icon: builtin.icon, visible: visibleRail.has(id) }] : [];
+  });
+  const openPinnedFrontend = async (id: string) => {
+    const key = JSON.stringify([composerKey(composerOwner(latestData.current)), id]);
+    if (openingPins.current.has(key)) return;
+    if (!details && visibleRightPanel === 'plugin-sidebar' && id === activePluginRailId) { closeRightPanel(); return; }
+    openingPins.current.add(key);
+    try {
+      await openFrontendSidebar(async () => {
+        const catalog = await bridge!.pluginDesktopCatalog();
+        const target = rightRailPluginEntries(catalog).find(entry => entry.id === id);
+        if (!target) throw new Error('capability:stale');
+        return { ref: target.ref, entry: target.entry };
+      });
+    } catch (error) { setError(capabilityErrorText(error, zh)); }
+    finally { openingPins.current.delete(key); }
+  };
   const imageAction = (action: ImageMenuAction) => {
     if (!imageMenu || !bridge) return;
     const target = imageMenu;
@@ -2937,6 +3078,8 @@ function App() {
         startupDisabled={busy || loading || Boolean(data.pendingMessages?.length) || requests.length > 0}
         runtimeId={data.runtimeId} settings={settings ?? undefined} target={capabilityTarget?.page === 'plugins' ? capabilityTarget : undefined}
         customBackgroundState={data.customBackground}
+        onOpenFrontendSidebar={bridge.pluginSidebarList && bridge.pluginFrontend
+          ? (ref, entry) => openFrontendSidebar(async () => ({ ref, entry })) : undefined}
         onAppearance={() => { setPluginsOpen(false); setTab('appearance'); void openSettings(); }}
         onBack={() => setPluginsOpen(false)} onOpenDesktop={openInstalledDesktop} onOpenRemote={openRemote}
         onOpenSession={async id => {
@@ -3396,10 +3539,19 @@ function App() {
       onClose={closeTerminal} onError={setError}/>
     <BrowserPanel owner={data.browserOwner} open={visibleRightPanel === 'browser' && !details}
       width={browserWidth} onWidthChange={setBrowserWidth}
-      replaced={desktopSideOpen || inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
+      replaced={desktopSideOpen || Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'browser')}
       expanded={inspectorExpanded && visibleRightPanel === 'browser'} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'browser')}
-      blocked={speechConsentOpen || Boolean(quitReview.request) || handleBlocked || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming || Boolean(contextMenu) || Boolean(imageMenu) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen)}
+      blocked={nativePanelBlocked}
       overlay={!summarySpace} language={data.preferences.language} onClose={closeRightPanel}/>
+    <PluginSidebarPanel snapshot={pluginSidebar} open={visibleRightPanel === 'plugin-sidebar' && !details}
+      replaced={desktopSideOpen || Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'plugin-sidebar')}
+      expanded={inspectorExpanded && visibleRightPanel === 'plugin-sidebar'} overlay={!summarySpace} blocked={nativePanelBlocked}
+      width={pluginSidebarWidth} language={data.preferences.language} onClose={closeRightPanel}
+      onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'plugin-sidebar')}
+      onWidthChange={value => {
+        if (value !== 'fullscreen') setPluginSidebarWidth(value);
+        setExpandedRightPanel(value === 'fullscreen' ? 'plugin-sidebar' : null);
+      }}/>
     <FilePreviewPanel file={previewFile} open={visibleRightPanel === 'file' && !details}
       replaced={Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'file')}
       overlay={!summarySpace} expanded={inspectorExpanded && visibleRightPanel === 'file'} language={data.preferences.language}
@@ -3430,21 +3582,22 @@ function App() {
         return true;
       }}
       openImage={openImage}/>
-    {!details && visibleRightPanel && ['file', 'browser', 'terminal', 'context', 'review', 'subagent', 'btw'].includes(visibleRightPanel) && <RightPanelHandle key={visibleRightPanel}
+    {!details && visibleRightPanel && ['file', 'browser', 'plugin-sidebar', 'terminal', 'context', 'review', 'subagent', 'btw'].includes(visibleRightPanel) && <RightPanelHandle key={visibleRightPanel}
       panel={visibleRightPanel} language={data.preferences.language} onClose={closeRightPanel} onBlocked={setHandleBlocked}
-      standard={visibleRightPanel === 'browser' ? 620 : visibleRightPanel === 'file' ? 540 : visibleRightPanel === 'btw' ? 440 : ['terminal', 'review'].includes(visibleRightPanel) ? 500 : 344}
-      wide={['file', 'browser', 'terminal', 'context', 'review', 'btw'].includes(visibleRightPanel)}
-      value={inspectorExpanded ? 'fullscreen' : visibleRightPanel === 'browser' ? browserWidth : visibleRightPanel === 'btw' ? btwWidth : visibleRightPanel === 'terminal' ? terminalWidth : visibleRightPanel === 'context' ? contextWidth : visibleRightPanel === 'review' ? reviewWidth : visibleRightPanel === 'file' && data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}
+      standard={visibleRightPanel === 'browser' || visibleRightPanel === 'plugin-sidebar' ? 620 : visibleRightPanel === 'file' ? 540 : visibleRightPanel === 'btw' ? 440 : ['terminal', 'review'].includes(visibleRightPanel) ? 500 : 344}
+      wide={['file', 'browser', 'plugin-sidebar', 'terminal', 'context', 'review', 'btw'].includes(visibleRightPanel)}
+      value={inspectorExpanded ? 'fullscreen' : visibleRightPanel === 'browser' ? browserWidth : visibleRightPanel === 'plugin-sidebar' ? pluginSidebarWidth : visibleRightPanel === 'btw' ? btwWidth : visibleRightPanel === 'terminal' ? terminalWidth : visibleRightPanel === 'context' ? contextWidth : visibleRightPanel === 'review' ? reviewWidth : visibleRightPanel === 'file' && data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}
       onChange={(value: RightPanelWidth) => {
         if (value !== 'fullscreen') {
           if (visibleRightPanel === 'browser') setBrowserWidth(value);
+          if (visibleRightPanel === 'plugin-sidebar') setPluginSidebarWidth(value);
           if (visibleRightPanel === 'btw') setBtwWidth(value);
           if (visibleRightPanel === 'terminal') setTerminalWidth(value);
           if (visibleRightPanel === 'context') setContextWidth(value);
           if (visibleRightPanel === 'review') setReviewWidth(value);
           if (visibleRightPanel === 'file') void setPreference({ filePreviewWidth: value });
         }
-        setExpandedRightPanel(value === 'fullscreen' ? visibleRightPanel as 'context' | 'review' | 'terminal' | 'browser' | 'file' | 'subagent' | 'btw' : null);
+        setExpandedRightPanel(value === 'fullscreen' ? visibleRightPanel as ExpandableRightPanel : null);
       }}/>}
     <SubagentPanel open={visibleRightPanel === 'subagent' && !details}
       replaced={inspectionOpen || visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'btw' || Boolean(details)}
@@ -3495,31 +3648,27 @@ function App() {
         <PluginWorkspace entry={entry} bridge={bridge} language={data.preferences.language} active={desktopSideOpen && desktopSideId === entry.id}
           onClose={closePluginSide} onConfigure={() => configurePluginDesktop(entry)}/>
       </aside>)}
-    <nav hidden={sitesOpen || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen} ref={rightRail} className="right-tool-rail" style={sitesOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen ? { display: 'none' } : undefined} aria-label={t('右侧工具', 'Right tools')} inert={sitesOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen || Boolean(navigationTarget) || Boolean(removeProject)}
-      onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
-      <IconButton title={t('摘要', 'Summary')} data-tooltip-side="left" aria-controls="summary-board" aria-pressed={!details && visibleRightPanel === 'summary'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'summary' ? null : 'summary'); }}><Layers3 size={18}/></IconButton>
-      <IconButton title={t('上下文', 'Context')} data-tooltip-side="left" aria-controls="context-panel" aria-pressed={!details && visibleRightPanel === 'context'} onClick={() => {
-        const close = !details && visibleRightPanel === 'context' && contextView === 'context';
-        setDetails(''); setRightPanel(close ? null : 'context');
-      }}><ScanLine size={18}/></IconButton>
-      <IconButton title={t('旁问', 'Side question')} data-tooltip-side="left" aria-controls="btw-panel" aria-pressed={!details && visibleRightPanel === 'btw'}
-        disabled={!connected || loading || Boolean(data.state?.isCompacting)} onClick={() => {
-          setDetails(''); setRightPanel(!details && visibleRightPanel === 'btw' ? null : 'btw');
-        }}><MessageCircleQuestion size={18}/></IconButton>
-      <IconButton title={t('变更', 'Changes')} data-tooltip-side="left" aria-controls="review-panel" aria-pressed={!details && visibleRightPanel === 'review'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'review' ? null : 'review'); }}><FileDiff size={18} strokeWidth={1.5}/></IconButton>
-      <IconButton title={t('终端', 'Terminal')} data-tooltip-side="left" aria-controls="terminal-panel" aria-pressed={terminalOpen}
-        onClick={toggleTerminal}><Terminal size={18}/></IconButton>
-      <IconButton title={t('浏览器', 'Browser')} data-tooltip-side="left" aria-controls="browser-panel" aria-pressed={!details && visibleRightPanel === 'browser'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'browser' ? null : 'browser'); }}><Globe size={18}/></IconButton>
-      <IconButton title={t('文件预览', 'File preview')} data-tooltip-side="left" aria-controls="file-panel" aria-pressed={!details && visibleRightPanel === 'file'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'file' ? null : 'file'); }}><FileText size={18}/></IconButton>
-        <IconButton title={t('子代理', 'Subagents')} data-workflow-running={Boolean(runningWorkflow || data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount)) || undefined} data-tooltip-side="left" aria-controls="subagent-panel" aria-pressed={!details && visibleRightPanel === 'subagent'} disabled={!selectedSubagent && !latestWorkflow && !connected} onClick={() => {
-          if (!details && visibleRightPanel === 'subagent') { setRightPanel(null); return; }
-          setSelectedBackgroundAgent(undefined);
-          if (data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount)) { setSelectedBackgroundLane(undefined); setSubagentView('background'); }
-          else if (latestWorkflow) { setSelectedWorkflow(latestWorkflow.toolCallId); setSubagentView('overview'); setSelectedWorkflowAgent(null); }
-          else { setSelectedBackgroundLane(undefined); setSubagentView('background'); }
-          setDetails(''); setRightPanel('subagent');
-        }}><Bot size={18}/></IconButton>
-      <IconButton title={t('会话导航', 'Conversation navigation')} data-tooltip-side="left" aria-controls="conversation-navigation-panel" aria-pressed={!details && visibleRightPanel === 'turns'} onClick={() => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'turns' ? null : 'turns'); }}><ListTree size={18}/></IconButton>
+    <nav hidden={railHidden} ref={rightRail} className="right-tool-rail" aria-label={t('右侧工具', 'Right tools')} inert={railInert}>
+      <div className="right-tool-rail-list" onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
+        {railOrder.map(id => {
+          const plugin = pluginsByRailId.get(id);
+          if (plugin) return <IconButton key={id} title={plugin.title} data-tooltip-side="left"
+            aria-controls="plugin-sidebar-panel" aria-pressed={!details && visibleRightPanel === 'plugin-sidebar' && activePluginRailId === id}
+            onClick={() => void openPinnedFrontend(id)}><PluginShortcutIcon icon={plugin.icon} size={18}/></IconButton>;
+          const tool = railTools[id as RightRailBuiltin];
+          if (!tool) return null;
+          return <IconButton key={id} title={tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
+            disabled={'disabled' in tool && tool.disabled}
+            data-workflow-running={(id === 'subagent' && Boolean(runningWorkflow || data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount))) || undefined}
+            onClick={tool.action}>{tool.icon}</IconButton>;
+        })}
+      </div>
+      <RightRailCustomization language={data.preferences.language} items={configItems} active={!railInert}
+        disabled={!bridge} onOpenChange={setRailConfigOpen}
+        onToggle={id => saveRightRail(layout => toggleRightRailItem(layout, id))}
+        onMove={(id, target, after) => saveRightRail(layout =>
+          moveRightRailItem(layout, id, visibleRightRailItems(layout, pluginsByRailId), target, after))}
+        onReset={() => saveRightRail(() => normalizeRightRailLayout())}/>
     </nav></>}
     {preview && <div className="attachment-preview-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) closePreview(); }}>
       <div className={`attachment-preview${preview.kind === 'mermaid' ? ' attachment-preview-diagram' : ''}`} ref={previewPanel} role="dialog" aria-modal="true" aria-label={t(`预览 ${preview.name}`, `Preview ${preview.name}`)}>

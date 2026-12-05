@@ -19,8 +19,9 @@ async function walk(directory) {
   }
 }
 await walk(root);
+const { id, version } = JSON.parse(await readFile(join(root, 'step.plugin.json'), 'utf8'));
 await writeFile(join(project, 'source-lock.json'), JSON.stringify({
-  format: 'local-sha256-v1', plugin: 'text-workbench', version: '0.1.0',
+  format: 'local-sha256-v1', plugin: id, version,
   published: false, gitCommit: null, files,
 }, null, 2) + '\n');
 console.log(`Locked ${files.length} local package files; no published commit claimed.`);

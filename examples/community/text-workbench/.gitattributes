@@ -1,0 +1,3 @@
+# The installed payload is locked by its raw bytes.
+plugins/text-workbench/** text=auto eol=lf
+plugins/text-workbench/**/*.png binary !eol

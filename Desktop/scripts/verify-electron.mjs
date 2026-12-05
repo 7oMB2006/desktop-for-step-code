@@ -798,30 +798,31 @@ try {
   await page.waitForFunction(() => document.querySelector('.window-session-title')?.textContent === '你好！' &&
     document.querySelector('.conversation')?.getAttribute('aria-busy') === 'false' &&
     !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input')?.disabled);
-  await page.locator('.conversation-scroll-track.hidden').waitFor();
+  const conversationTrack = '.main-content > .conversation-scroll-track';
+  await page.locator(`${conversationTrack}.hidden`).waitFor();
   await firstGroup.getByRole('button', { name: '历史验证会话', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.window-session-title')?.textContent === '历史验证会话' &&
     document.querySelector('.conversation')?.getAttribute('aria-busy') === 'false' &&
     !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input')?.disabled);
-  await page.locator('.conversation-scroll-track:not(.hidden)').waitFor();
+  await page.locator(`${conversationTrack}:not(.hidden)`).waitFor();
   await page.locator('.turn-marker').nth(2).waitFor();
   assert.equal(await page.locator('.turn-marker').count(), 3);
   const markerTops = await page.locator('.turn-marker').evaluateAll(markers => markers.map(marker => marker.getBoundingClientRect().top));
   assert.ok(Math.abs(markerTops[1] - markerTops[0] - 18) < 1);
   assert.ok(Math.abs(markerTops[2] - markerTops[1] - 18) < 1);
-  const scrollTrack = page.getByRole('scrollbar', { name: '会话滚动' });
+  const scrollTrack = page.getByRole('scrollbar', { name: '会话滚动' }).and(page.locator(conversationTrack));
   const trackBox = await scrollTrack.boundingBox();
   const mainBox = await page.locator('main').boundingBox();
   assert.ok(Math.abs(trackBox.y + trackBox.height - mainBox.y - mainBox.height + 8) < 2);
   assert.equal(await page.locator('.conversation').evaluate(element => getComputedStyle(element).scrollbarWidth), 'none');
   await page.locator('.conversation').evaluate(element => { element.scrollTop = element.scrollHeight; });
-  await page.waitForFunction(() => {
-    const track = document.querySelector('.conversation-scroll-track');
-    const thumb = document.querySelector('.conversation-scroll-thumb');
+  await page.waitForFunction(selector => {
+    const track = document.querySelector(selector);
+    const thumb = track?.querySelector('.conversation-scroll-thumb');
     return track && thumb && Math.abs(thumb.getBoundingClientRect().bottom - track.getBoundingClientRect().bottom) < 2;
-  });
+  }, conversationTrack);
   await page.screenshot({ path: 'test-results/conversation-scroll-bottom.png' });
-  const thumbBox = await page.locator('.conversation-scroll-thumb').boundingBox();
+  const thumbBox = await scrollTrack.locator('.conversation-scroll-thumb').boundingBox();
   await page.mouse.move(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2);
   await page.mouse.down();
   await page.mouse.move(thumbBox.x + thumbBox.width / 2, trackBox.y + 4, { steps: 6 });
@@ -896,9 +897,11 @@ try {
   await page.mouse.move(800, 400);
   await page.screenshot({ path: 'test-results/conversation-navigation.png' });
   await page.waitForTimeout(350);
-  const railButtons = page.locator('.right-tool-rail .icon-button');
+  const rail = page.locator('.right-tool-rail');
+  const railButtons = rail.locator('.right-tool-rail-list > .icon-button');
   const railLabels = ['摘要', '上下文', '旁问', '变更', '终端', '浏览器', '文件预览', '子代理', '会话导航'];
   assert.deepEqual(await railButtons.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))), railLabels);
+  await rail.getByRole('button', { name: '配置右栏', exact: true }).waitFor();
   assert.equal(await railButtons.filter({ has: page.locator('.lucide-message-circle-question-mark') }).count(), 1);
   assert.equal(await page.locator('.right-tool-rail [aria-controls="btw-panel"]').count(), 1);
   for (const label of railLabels) {

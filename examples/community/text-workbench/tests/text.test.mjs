@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { analyzeText, DEFAULTS, optionsFrom, prepareList, validateText } from '../plugins/text-workbench/server/text.mjs';
+import { analyzeText, DEFAULTS, optionsFrom, prepareList, validateText } from '../plugins/text-workbench/frontend/text.mjs';
 import { createRouter } from '../plugins/text-workbench/server/protocol.mjs';
 
 test('default cleanup preserves first occurrence, case and original list markers', () => {
@@ -37,7 +37,7 @@ test('rejects malformed saved options and noninteger limits', () => {
     { heading: 'a'.repeat(61) }, { max_items: 0 }, { max_items: 1.5 }, { deduplicate: 'true' }])
     assert.throws(() => optionsFrom(values));
 });
-test('MCP negotiation, listing, tool calls and notifications use real business logic', async () => {
+test('MCP negotiation, listing, and tool calls use the same text logic as the frontend', async () => {
   let reads = 0;
   const route = createRouter({ current: async () => { reads++; return { values: DEFAULTS }; } });
   const request = (method, params, id = 1) => route({ jsonrpc: '2.0', id, method, params });
@@ -45,8 +45,11 @@ test('MCP negotiation, listing, tool calls and notifications use real business l
   assert.equal(await route({ jsonrpc: '2.0', method: 'notifications/initialized' }), undefined);
   assert.equal((await request('initialize', { protocolVersion: '2025-03-26' })).result.protocolVersion, '2025-03-26');
   assert.deepEqual((await request('tools/list')).result.tools.map(tool => tool.name), ['prepare_list', 'analyze_text']);
-  assert.match((await request('tools/call', { name: 'prepare_list', arguments: { text: 'a\na' } })).result.content[0].text, /- a$/u);
-  assert.equal(JSON.parse((await request('tools/call', { name: 'analyze_text', arguments: { text: 'a\na' } })).result.content[0].text).repeatedLines, 1);
+  const arguments_ = { text: 'b\r\n a \nb' };
+  const prepared = await request('tools/call', { name: 'prepare_list', arguments: arguments_ });
+  const analyzed = await request('tools/call', { name: 'analyze_text', arguments: arguments_ });
+  assert.equal(prepared.result.content[0].text, prepareList(arguments_.text, DEFAULTS).text);
+  assert.deepEqual(JSON.parse(analyzed.result.content[0].text), analyzeText(arguments_.text));
   assert.equal(reads, 3);
   assert.equal((await request('initialize', { protocolVersion: '2025-03-26' })).error.code, -32602);
   assert.equal((await request('missing')).error.code, -32601);

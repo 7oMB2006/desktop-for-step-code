@@ -184,6 +184,7 @@ test('actual main passive capability reads never trigger pending provider applic
   const f = ipcFixture();
   for (const method of [
     'capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginChoosePath', 'pluginWindowOpen',
+    'pluginFrontend', 'browserLayout', 'pluginSidebarList', 'pluginSidebarLayout',
     'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
     'themeScene', 'themePoster', 'themeImage',
     'customBackgroundState', 'customBackgroundImage', 'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove',
@@ -543,6 +544,91 @@ test('plugin reload IPC stays main-only and does not dispatch from MiniChat or u
   assert.equal(calls.length, 5);
 });
 
+test('plugin frontend and dock IPC are only dispatched from the trusted main frame', async () => {
+  const calls: unknown[] = [];
+  const f = ipcFixture((method, args, surface) => { calls.push([method, args, surface]); });
+  const request = { action: 'list', ref: 'installed-plugin' };
+  const methods: [string, unknown[]][] = [
+    ['pluginFrontend', [request]], ['pluginSidebarList', []], ['pluginSidebarLayout', [null, 0]],
+  ];
+  for (const [method, args] of methods) {
+    await assert.rejects(f.miniRead(method, ...args), /main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+    assert.equal(pluginWindowMethodAllowed(method, args, 'plugin-ref'), false);
+    await f.read(method, ...args);
+  }
+  assert.deepEqual(calls, methods.map(([method, args]) => [method, args, 'main']));
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
+});
+
+test('actual frontend launcher rechecks replacement, renderer, and conversation ownership after verification', async () => {
+  const clause = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'pluginFrontend') as ts.CaseClause;
+  const replacement = find(node => ts.isPropertyAssignment(node)
+    && node.name.getText(file) === 'beforeFrontendReplacement') as ts.PropertyAssignment;
+  const create = new Function('capabilityService', 'capabilityFailureCode', 'pluginFrontends', 'window', 'pluginSidebar', 'state', javascript(`
+    const quitting = false, quitPending = false, settingsMutation = false, updateInstalling = false;
+    const rendererGenerations = { get: () => state.generation };
+    const capabilityGate = { get active() { return state.busy; } };
+    return {
+      invoke: async (surface, args) => { ${clause.statements.map(statement => statement.getText(file)).join('\n')} },
+      replace: ${replacement.initializer.getText(file)},
+    };
+  `));
+  const request = { action: 'open', ref: 'installed-plugin', entry: 'workbench', surface: 'sidebar', context: 7 };
+  for (const change of ['none', 'replacement', 'navigation', 'renderer', 'mutation']) {
+    const state = { generation: 1, context: 7, busy: false };
+    const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified' };
+    let release!: (value: typeof target) => void;
+    const verified = new Promise<typeof target>(resolve => { release = resolve; });
+    const window = { webContents: { id: 1 }, isDestroyed: () => false }, sidebar = {};
+    let reads = 0, launches = 0, recheck: (() => boolean) | undefined;
+    const runtime = {
+      revision: 0,
+      invalidate(id: string) {
+        assert.equal(id, target.pluginId);
+        this.revision++;
+      },
+      open(result: unknown, surface: string, parent: unknown, current: () => boolean, destination: unknown) {
+        assert.equal(result, target);
+        assert.equal(surface, 'sidebar');
+        assert.equal(parent, window);
+        assert.equal(destination, sidebar);
+        launches++;
+        recheck = current;
+        return 'opened';
+      },
+    };
+    const f = create({ async frontendTarget(ref: string, entry: string) {
+      assert.equal(ref, request.ref);
+      assert.equal(entry, request.entry);
+      reads++;
+      return verified;
+    } }, capabilityFailureCode, runtime, window, {
+      assertContext(context: number) { if (context !== state.context) throw new Error('capability:frontend-context'); },
+      sidebar: () => sidebar,
+    }, state);
+    const opening = f.invoke('main', [request]);
+    assert.equal(reads, 1, change);
+    if (change === 'replacement') f.replace(target.pluginId);
+    if (change === 'navigation') state.context++;
+    if (change === 'renderer') state.generation++;
+    if (change === 'mutation') state.busy = true;
+    release(target);
+    if (change === 'none') {
+      assert.equal(await opening, 'opened');
+      assert.equal(launches, 1);
+      assert.equal(recheck?.(), true);
+      f.replace(target.pluginId);
+      assert.equal(recheck?.(), false, 'native launch must also be able to detect a late replacement');
+    } else {
+      await assert.rejects(opening, change === 'navigation' ? /capability:frontend-context/ : /capability:stale/);
+      assert.equal(launches, 0, change);
+    }
+  }
+});
+
 function deleteSessionFixture() {
   const clause = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
     && node.expression.text === 'deleteSession') as ts.CaseClause;
@@ -551,7 +637,7 @@ function deleteSessionFixture() {
   let entered!: () => void, confirm!: () => void;
   const dialogEntered = new Promise<void>(resolve => { entered = resolve; });
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
-  const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[],
+  const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[], discardedDockOwners: [] as string[],
     usagePrepared: false, usageEvicted: [] as string[] };
   const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', 'forgetSessionWorkspace', javascript(`
     let settingsMutation = false, transition = false;
@@ -586,6 +672,10 @@ function deleteSessionFixture() {
     const browser = { discard(owner) {
       if (!state.trashed) throw new Error('browser owner discarded before session deletion');
       state.discardedBrowserOwners.push(owner);
+    } };
+    const pluginSidebar = { discard(owner) {
+      if (!state.trashed) throw new Error('dock owner discarded before session deletion');
+      state.discardedDockOwners.push(owner);
     } };
     const workflowBindings = { async remove() {} }, usageEstimates = { evict(id) { state.usageEvicted.push(id); } };
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
@@ -626,6 +716,7 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.equal(ready.state.trashed, 1);
   assert.deepEqual(ready.state.usageEvicted, ['saved']);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
+  assert.deepEqual(ready.state.discardedDockOwners, ['session:saved']);
   assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
   assert.deepEqual(ready.savedPreferences().workspaceSessionProjects, { other: '/another-project' });
   assert.deepEqual(ready.savedPreferences().workspaceSessionRedirects, { other: '/another-folder' });
@@ -641,6 +732,7 @@ test('actual deletion preserves the conversation when usage history cannot be pr
   assert.equal(f.state.removes, 0);
   assert.equal(f.state.trashed, 0);
   assert.deepEqual(f.state.usageEvicted, []);
+  assert.deepEqual(f.state.discardedDockOwners, []);
   assert.equal(f.savedLabels(), undefined);
 });
 
@@ -648,7 +740,7 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   const initial = deleteSessionFixture();
   initial.reserveCronOwner();
   await assert.rejects(initial.invoke(), /preparing a scheduled task/);
-  assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [],
+  assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [], discardedDockOwners: [],
     usagePrepared: false, usageEvicted: [] });
 
   const during = deleteSessionFixture();
@@ -657,7 +749,7 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   during.reserveCronOwner();
   during.confirm();
   await assert.rejects(pending, /preparing a scheduled task/);
-  assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [],
+  assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [], discardedDockOwners: [],
     usagePrepared: false, usageEvicted: [] });
 });
 
@@ -991,11 +1083,12 @@ for (const exitConfirmed of [true, false]) {
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
       const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0,
-        externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0 };
+        externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0, frontendsClosed: 0 };
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop, network = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
+      const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
       const capabilityGate = { async whenIdle() {} };
       const runtimeExecution = undefined;
       const btwUsageLedger = stop;
@@ -1024,6 +1117,7 @@ for (const exitConfirmed of [true, false]) {
     if (!exitConfirmed) assert.match(f.state.messages[0], /退出未完成/);
     assert.equal(f.state.externalShutdowns, 1);
     assert.equal(f.state.externalFlushes, exitConfirmed ? 1 : 0);
+    assert.equal(f.state.frontendsClosed, 1);
     assert.equal(f.state.hooksDisposals, exitConfirmed ? 1 : 0);
     assert.equal(f.state.hookRuntimeDisposals, exitConfirmed ? 1 : 0);
     assert.equal(f.quitting(), exitConfirmed);
@@ -1061,6 +1155,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       const network = { async stop() { events.push('network-stopped'); } };
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
+      const pluginFrontends = { invalidate() { events.push('frontends-closed'); } }, pluginSidebar = undefined;
       const btwUsageLedger = { async flush() { events.push('btw-usage-flushed'); } };
       const capabilityService = { async stop() { events.push('service-stopped'); } };
       const externalConnectors = { async shutdown() {
@@ -1104,9 +1199,9 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     }
     await Promise.all([operation, settled]);
     assert.deepEqual(events, failExternalShutdown
-      ? ['write-finished', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
+      ? ['write-finished', 'frontends-closed', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
         'quit-failure:external-connectors', 'error']
-      : ['write-finished', 'external-stopped', 'service-stopped', 'network-stopped', 'runtime-execution-flushing',
+      : ['write-finished', 'frontends-closed', 'external-stopped', 'service-stopped', 'network-stopped', 'runtime-execution-flushing',
         'runtime-execution-flushed', 'external-flushed', 'btw-usage-flushed',
         'hook-runtime-disposing', 'hooks-disposed', 'hook-runtime-disposed', 'quit']);
     assert.equal(f.pending(), !failExternalShutdown);

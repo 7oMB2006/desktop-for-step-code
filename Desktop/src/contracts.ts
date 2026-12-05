@@ -53,6 +53,7 @@ export interface Preferences { preferredModel?: Pick<Model, 'provider' | 'id' | 
 export interface Preferences { favoriteModels?: import('./model-favorites').ModelIdentity[] }
 export interface Preferences { autoGenerateSessionTitles?: boolean; sessionTitleModel?: import('./model-favorites').ModelIdentity | null }
 export interface Preferences extends Partial<import('./panel-preferences').PanelPreferences> {}
+export interface Preferences { rightRail?: import('./right-rail-preferences').RightRailLayout }
 export interface NotificationPreferences { approvalNotifications: boolean; completionNotifications: boolean; completionSound: boolean }
 export interface Preferences extends Partial<NotificationPreferences> {}
 export interface Preferences { sessionLabels?: import('./session-labels').SessionLabelState }
@@ -190,6 +191,11 @@ export interface PluginWindowSnapshot {
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
   pluginWindowOpen(input: { ref: string }): Promise<void>;
+  pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
+  onPluginFrontendsChanged?(callback: () => void): () => void;
+  pluginSidebarList?(): Promise<PluginSidebarSnapshot>;
+  pluginSidebarLayout?(bounds: BrowserBounds | null, context: number): Promise<void>;
+  onPluginSidebarChanged?(callback: (snapshot: PluginSidebarSnapshot) => void): () => void;
   pluginWindowState(): Promise<PluginWindowSnapshot>;
   pluginWindowConfigure(): Promise<void>;
   globalInstructions(): Promise<import('./global-instructions').GlobalInstructions>;
@@ -412,6 +418,10 @@ export type FileOpenResult = { destination: 'preview'; file: FilePreviewData }
   | { destination: 'browser'; browser: BrowserSnapshot } | { destination: 'external' };
 export type BrowserAction = 'navigate' | 'back' | 'forward' | 'reload' | 'stop' | 'stopTesting' | 'external' | 'zoomIn' | 'zoomOut' | 'zoomReset';
 export interface BrowserBounds { x: number; y: number; width: number; height: number }
+export interface PluginSidebarSnapshot {
+  revision: number; owner?: string; context: number; activeId?: string;
+  tabs: { id: string; installationId: string; entry: string; title: string; loading: boolean; error?: string }[];
+}
 export type BrowserProfile = 'personal' | 'agent';
 export type BrowserPresetMode = 'anonymous' | 'agent';
 export type BrowserHandoffMode = 'read';

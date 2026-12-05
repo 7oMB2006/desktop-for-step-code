@@ -46,11 +46,12 @@ type FixtureOptions = {
   window?: boolean;
   background?: boolean;
   cancelled?: boolean;
+  frontendStarted?: boolean;
 };
 function mainFixture(options: FixtureOptions = {}) {
   const state = {
     ...options, stages: [] as string[], failures: [] as StartupFailure[], logs: [] as unknown[][],
-    dialogs: [] as string[], recoveryCalls: 0, finish: () => {},
+    dialogs: [] as string[], recoveryCalls: 0, frontendInvalidations: 0, finish: () => {},
   };
   const quit = new Promise<void>(resolve => { state.finish = resolve; });
   const create = new Function('state', 'capabilityFailureCode', 'startupPluginUpdateRecoveryNotice', javascript(`
@@ -70,6 +71,7 @@ function mainFixture(options: FixtureOptions = {}) {
     const crashLog = { async record(...args) { state.logs.push(args); } };
     const dialog = { showErrorBox(_title, message) { state.dialogs.push(message); } };
     const closed = { async close() {} }, stopped = { async stop() {} }, shutdown = { async shutdown() {} };
+    const pluginFrontends = state.frontendStarted ? { invalidate() { state.frontendInvalidations++; } } : undefined;
     const pluginReloads = closed, historyReaders = closed, sessionImports = closed, pluginHosts = closed;
     const remote = shutdown, externalConnectors = shutdown, admin = stopped, collaboration = stopped;
     const runtimes = { async stopAll() {} }, terminals = runtimes, hookRuntime = { async dispose() {} };
@@ -129,10 +131,11 @@ test('the native fallback uses the same safe notice and retains headless shutdow
     assert.deepEqual(f.state.dialogs, background ? [] : [startupPluginUpdateRecoveryNotice]);
     assert.equal(f.state.logs[0][1], error);
   }
-  const other = mainFixture({ failAt: 'recover', error: new Error('other startup failure'), window: false });
+  const other = mainFixture({ failAt: 'capabilities', error: new Error('other startup failure'), window: false, frontendStarted: true });
   await other.run();
   await other.quit;
   assert.deepEqual(other.state.dialogs, ['Error: other startup failure']);
+  assert.equal(other.state.frontendInvalidations, 1);
 });
 
 const renderer = ts.createSourceFile('StartupRecovery.tsx',

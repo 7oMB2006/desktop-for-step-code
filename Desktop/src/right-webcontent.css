@@ -1,0 +1,33 @@
+.right-webcontent-track {
+  --inspector-width: 620px;
+  flex: 0 0 0px; min-width: 0;
+  transition: flex-basis var(--right-panel-duration) var(--right-panel-ease);
+}
+.right-webcontent-track.is-open:not(.is-overlay) {
+  flex-basis: clamp(0px, calc(var(--conversation-width) + 28px + 1240px - 100vw + var(--sidebar-track) + 44px), 620px);
+}
+.right-webcontent-track.is-closing:not(.is-overlay) { flex-basis: 0 !important; }
+.right-webcontent-track.is-wide:not(.is-overlay) {
+  --inspector-width: max(620px, min(calc((100vw - var(--sidebar-track) - 44px) * .6), calc(100vw - var(--sidebar-track) - 44px - 480px)));
+}
+.right-webcontent-track.is-wide.is-open:not(.is-overlay) { flex-basis: var(--inspector-width); }
+.right-webcontent-track.is-replaced { flex-basis: 0 !important; transition: none; }
+.right-webcontent-panel { display: flex; flex-direction: column; min-width: 0; border-left: 1px solid var(--border); background: var(--bg); color: var(--ink); }
+.app .right-webcontent-panel.right-inspector-surface {
+  transition: opacity var(--right-panel-duration) var(--right-panel-ease), transform var(--right-panel-duration) var(--right-panel-ease),
+    width var(--right-panel-duration) var(--right-panel-ease);
+}
+.right-webcontent-panel.is-closing { opacity: 0; transform: translateX(8px); pointer-events: none; }
+.right-webcontent-track.is-overlay .right-webcontent-panel { box-shadow: -8px 0 20px oklch(0 0 0 / .06); }
+.right-webcontent-viewport { position: relative; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
+.right-webcontent-error { margin: 0; padding: 8px 12px; color: var(--danger); font-size: 11px; }
+.app[data-native-resize] .right-webcontent-track,
+.app[data-native-resize] .right-webcontent-panel.right-inspector-surface { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .right-webcontent-track, .app .right-webcontent-panel.right-inspector-surface { transition: none; }
+}
+#plugin-sidebar-panel .right-panel-header h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-sidebar-status {
+  position: absolute; inset: 0; display: flex; gap: 8px; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 13px;
+}

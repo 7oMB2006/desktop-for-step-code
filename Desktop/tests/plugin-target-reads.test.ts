@@ -13,7 +13,7 @@ import { PluginHostBindingStore } from '../electron/plugin-host-contract.mjs';
 import { PluginLibrary, type PluginReferenceSnapshot } from '../electron/plugin-library.mjs';
 import { verifyPackage, withVerifiedPackage, type PackageReadScope } from '../electron/plugin-read-scope.mjs';
 import type { RpcProcess } from '../electron/runtime';
-import type { CapabilityCatalog } from '../src/capabilities';
+import type { CapabilityCatalog, PluginFrontendEntry } from '../src/capabilities';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 
 type Receipt = {
@@ -195,6 +195,67 @@ test('verified target projections retain other references and stable connection 
   assert.match(key, /^[a-f0-9]{64}$/u);
   assert.equal(await f.service.connection(first), key);
   assert.notEqual(await f.service.connection(second), key);
+});
+
+test('bundled frontend captures only recorded package assets without reading MCP or host authorization', async t => {
+  const f = await fixture(t), target = f.targets.get('example')!;
+  const entry = { id: 'workbench', title: 'Workbench', entry: 'frontend/index.html', surfaces: ['sidebar', 'window'] };
+  await json(target.directory, 'dfsc.plugin.json', { schemaVersion: 1, frontends: [entry] });
+  await mkdir(join(target.directory, 'frontend'));
+  const file = join(target.directory, entry.entry);
+  await writeFile(file, '<title>Original</title>');
+  target.receipt.fingerprint = await packageFingerprint(target.directory);
+  await f.saveReceipts();
+  const refs = await f.menu(), ref = refs.get('example')!;
+  const prepared = await f.service.frontendTarget(ref, entry.id);
+  assert.deepEqual(prepared.entry, entry);
+  assert.equal(prepared.instance, target.receipt.instance);
+  assert.deepEqual([...prepared.assets.keys()], [entry.entry]);
+  assert.equal(prepared.assets.get(entry.entry)?.data.toString(), '<title>Original</title>');
+  const recoveryMarker = 'desktop-plugins/update-transaction.json';
+  await json(f.root, recoveryMarker, {});
+  await assert.rejects(f.service.frontendTarget(ref, entry.id), /update-recovery-required/u);
+  await unlink(join(f.root, recoveryMarker));
+  await assert.rejects(f.service.frontendTarget(refs.get('other')!, entry.id), /not-found/u);
+  await assert.rejects(f.service.frontendTarget('file:///private.html', entry.id), /stale/u);
+  await writeFile(file, '<title>Updated</title>');
+  assert.equal(prepared.assets.get(entry.entry)?.data.toString(), '<title>Original</title>');
+  await assert.rejects(f.service.frontendTarget(ref, entry.id), /stale/u);
+
+  target.receipt.fingerprint = await packageFingerprint(target.directory);
+  await f.saveReceipts();
+  const fresh = (await f.menu()).get('example')!;
+  assert.notEqual(fresh, ref);
+  assert.equal((await f.service.frontendTarget(fresh, entry.id)).assets.get(entry.entry)?.data.toString(), '<title>Updated</title>');
+  target.receipt.state = 'removing';
+  await f.saveReceipts();
+  await assert.rejects(f.service.frontendTarget(fresh, entry.id), /stale/u);
+  assert.ok(f.calls.filter(call => call.type === 'target-catalog').every(call => call.input!.mcp === false));
+  assert.equal(f.state.statusReads, 0);
+  assert.equal(f.state.invalidations, 0);
+});
+
+test('bundled frontend rejects launch permissions that disagree with the verified declaration', async t => {
+  const f = await fixture(t), target = f.targets.get('example')!;
+  const entry: PluginFrontendEntry = { id: 'workbench', title: 'Workbench',
+    entry: 'frontend/index.html', surfaces: ['sidebar', 'window'] };
+  await json(target.directory, 'dfsc.plugin.json', { schemaVersion: 1, frontends: [entry] });
+  await mkdir(join(target.directory, 'frontend'));
+  await writeFile(join(target.directory, entry.entry), '<title>Workbench</title>');
+  target.receipt.fingerprint = await packageFingerprint(target.directory);
+  await f.saveReceipts();
+  const ref = (await f.menu()).get('example')!;
+  const project = f.library.project.bind(f.library);
+  f.library.project = async (...args) => {
+    const result = await project(...args);
+    result.plugins[0].package!.frontends = [{ ...entry, surfaces: [...entry.surfaces, 'floating'],
+      floating: { width: 180, height: 128, movable: true, alwaysOnTop: true, shaped: false } }];
+    return result;
+  };
+  await assert.rejects(f.service.frontendTarget(ref, entry.id), { message: 'capability:stale' });
+  assert.throws(() => f.library.referenceSnapshot(ref), /stale/u);
+  assert.equal(await packageFingerprint(target.directory), target.receipt.fingerprint,
+    'The failure is from disagreement with the projection, not a changed package');
 });
 
 test('reload preview verifies only its installed target and includes saved launch settings in its private stamp', async t => {

@@ -2,7 +2,7 @@
 
 本文以 Desktop v1.0.0 为发布基线。作者可交付资源、说明和受限的声明式设置，
 以及符合宿主协议的 stdio 消费者；旧版本和未带对应运行时能力标记的构建不保证支持。
-这不是第三方前端执行 SDK。
+下文的包内前端需要包含 `frontends` 支持的宿主构建，不代表 v1.0.0 已支持。
 产品定位、第三方代码信任及安装/连接/调用的区别见
 [插件信任与运行边界](PLUGIN_TRUST_BOUNDARY.md)。
 
@@ -38,13 +38,15 @@ DFSC 核心保持稳定，负责会话与运行时、权限和私密数据边界
 | 可安装资源 | 插件自己的仓库 | `step.plugin.json`、技能、提示命令、MCP 声明和许可证 |
 | 标准说明 | 插件自己的仓库 | 可选 `dfsc.plugin.json`、包内 Markdown、PNG/JPEG/WebP、教程与署名 |
 | 插件工作区 | 插件自己的仓库声明，宿主绘制 | 可选 `desktop`、包内 Markdown 页面与受限图标，需包含此功能的新宿主构建 |
+| 包内前端 | 插件编写页面，宿主管理呈现和生命周期 | 可选 `frontends`、离线 HTML/CSS/JavaScript，需包含此功能的新宿主构建 |
 | Hooks | 市场包声明，宿主验证、授权与执行 | 可选 `dfsc.hooks.json`；支持声明式状态卡，以及新客户端上的受管 WASM 观察、异步动作和执行前决定。见 [Hooks v1](HOOKS.md) |
 | 只读连接 | 宿主固定协议适配，插件声明 | 可选 `desktop.connection` / `agent-bridge-v1`，需用户主动选择本机 profile |
 | 基础配置 | 插件自己的仓库 | 可选 `dfsc.settings.json` 与 `json-file-v1` 原生 stdio 消费者 |
 | 特殊宿主适配 | DFSC 宿主 | BVR 账户桥、StepPage 准备等，不是可自报的通用能力 |
 
-没有第三方 HTML、iframe、React bundle 或 JavaScript 入口加载器。
-给清单添加 `frontend`、`entry` 或 `provision`，不会自动获得界面或安装能力。
+包内页面通过受限的 `frontends` 契约运行，不往 DFSC 主界面注入组件、远程 iframe
+或任意脚本，也不会自动安装依赖。单独增加 `frontend`、`entry` 或 `provision` 顶层
+字段不能获得这些能力。
 没有受支持的配置消费者时，详情保留已有 MCP 技术设置入口。
 BVR 的账户桥也不是可按插件名称自动继承的通用能力。
 市场可以统一收录资源和功能服务，但执行内容、权限及生命周期不能按插件名称或分类合并。
@@ -159,6 +161,7 @@ v1.0.0 已接入 Broker、一次性原生启动绑定及插件中心的通用模
 - 详情复用宿主的返回、页签、滚动和底部操作区，插件表单不再套一层页面壳。
 - 当前「能力」展示已发现的 MCP 和技能；命令可以被运行时加载，不等于这里已有命令列表。
 - 「使用说明」按需读取安装副本；发现页读取市场副本，不执行 Markdown 中的 HTML。
+- 声明包内前端的已登记安装显示独立的「前端」页签，提供打开、找回和关闭操作。
 
 实现参考：`Desktop/src/PluginCenter.tsx`、`Desktop/src/plugin-center.css`。
 
@@ -166,6 +169,84 @@ v1.0.0 已接入 Broker、一次性原生启动绑定及插件中心的通用模
 纯技能插件不需要模型设置；远程 MCP 不一定需要本体目录；
 没有语音能力就不出现 ASR 分组。不要为了套 BVR 的外观制造无效设置。
 需要复杂业务界面但当前宿主未支持时，应明确其需要后续适配，不放假按钮。
+
+## 包内前端
+
+`frontends` 用于作者自带的离线交互页面。它不是 `desktop` 的宿主 Markdown
+工作区，也不启动或接管本机 HTTP 服务。`desktop` 和 `frontends` 可以并存，各自的
+权限不互相继承。相同的客户端版本号或市场已收录不能证明宿主包含这套接口。
+可用位置、入口归属与权限分界见[插件前端开放边界](PLUGIN_TRUST_BOUNDARY.md#插件前端开放边界)。
+
+例如，在 `dfsc.plugin.json` 声明离线工作台和桌面小窗：
+
+```json
+{
+  "schemaVersion": 1,
+  "frontends": [
+    {
+      "id": "workbench",
+      "title": "离线工作台",
+      "entry": "frontend/workbench.html",
+      "surfaces": ["sidebar", "window"]
+    },
+    {
+      "id": "widget",
+      "title": "桌面小窗",
+      "entry": "frontend/widget.html",
+      "surfaces": ["floating"],
+      "floating": { "width": 160, "height": 112, "movable": true, "shaped": true }
+    }
+  ]
+}
+```
+
+- 最多 8 个入口。`id` 唯一，最长 64，使用小写字母开头的短横线分隔标识。
+  `title` 非空，最多 96 个 UTF-16 码元。每种呈现形态最多声明一次。
+  只有列出 `floating` 时才允许且必须提供 `floating` 配置。
+- `entry` 是安装包 `frontend/` 下的 `.html` 文件，路径不超过 256 字符。
+  文件和目录各段以 ASCII 字母、数字或下划线开头，其余可以是字母、数字、下划线、
+  点或短横线，不能以点结尾。以相对路径引用该目录树内的随包资源，不依赖开发服务器、
+  CDN 或安装后的构建。JavaScript 使用包内脚本文件，不使用内联脚本或事件处理器。
+- 宿主校验安装来源和包内容指纹。可识别的前端资源最多 512 个，单个 HTML 至多
+  512 KiB，其他资源单个至多 12 MiB，合计至多 24 MiB。支持 `.html`、`.css`、
+  `.js`、`.mjs`、`.json`、`.txt`、`.wasm`、`.svg`、`.png`、`.gif`、`.webp`、
+  `.avif`、`.jpg`、`.jpeg`、`.ico`、`.woff2`、`.woff`、`.ttf`、`.otf`、`.mp3`、
+  `.wav`、`.ogg`、`.webm` 和 `.mp4`。外部网页、回环 API、设备权限、弹窗和下载
+  不在此契约内。页面不获得宿主账号、MCP、Broker、会话、文件系统或通用 Electron 接口。
+
+| 形态 | 呈现与所有权 |
+| --- | --- |
+| `sidebar` | 在当前会话的独立插件面板打开，无浏览器标签和地址栏。切换工具或收起右栏保留页面；其他会话使用自己的实例。 |
+| `window` | 普通独立窗口，支持系统窗口操作，不需要主窗口保持可见。 |
+| `floating` | Windows 透明无边框小窗，打开不抢键盘焦点。`width`、`height` 各为 64–512 DIP，大小固定。`movable`、`alwaysOnTop`、`shaped` 分别声明主动移动、置顶和局部命中，默认关闭。 |
+
+同一入口在不同形态中有不同实例，状态不自动同步。已打开的实例可以从详情找回；
+关闭后不保证页面状态恢复，宿主也不会在下次启动时自动打开。隐藏主窗口不等于退出。
+退出 DFSC、替换或卸载插件会收回对应前端。不支持的形态不会自动换成另一种，作者可
+另行声明用户能够选择的形态。
+
+用户可在右侧工具栏的齿轮里固定声明了 `sidebar` 的入口、调整顺序或取消固定。
+右栏按钮、配置行和拖动预览均使用 `step.plugin.json` 中已有的随包 PNG `icon`，
+遵循[图标规则](CAPABILITIES.md)。无可用图片时使用通用插件图标。各入口可按自己的
+`id` 独立固定，同一插件目前共用包图标。安装不会自动占位，作者不能指定按钮位置或
+交互；同一次安装升级时保持入口 `id`，可保留用户的固定选择。
+
+入口主页面的 `window.dfscFrontend` 只提供下列接口。页面应兼容普通浏览器预览
+没有这个对象的情况，自主运动应尊重 `prefers-reduced-motion`。
+
+| 接口 | 行为 |
+| --- | --- |
+| `getWindow()` | 异步读取自身 `{ bounds, workAreas }`。右栏返回 `null`；普通窗的 `workAreas` 为空；浮窗同时返回各显示器工作区的 DIP 坐标。 |
+| `moveTo(x, y)` | 仅 `movable` 浮窗可用。请求自身窗口的左上角 DIP 坐标，宿主合并频繁更新并约束到可用工作区。 |
+| `setInputShape(rects)` | 仅 `shaped` 浮窗可用。传入 1–12 个有效整数局部矩形 `{ x, y, width, height }`；宿主裁入窗内。无交集或无效矩形会拒绝整批，空数组不会清空形状。设定有效形状前窗口不拦截鼠标。 |
+| `close()` | 请求关闭调用页面自己的实例。插件详情的关闭操作不依赖页面响应。 |
+
+在已登记的实际安装副本中验收各形态及其找回、关闭、替换和卸载。浮窗另外检查减少
+动态效果、跨屏、屏幕变化；声明 `shaped` 时应实测形状外点击是否交给下方应用。
+[文本整理台](../examples/community/text-workbench/README.md)在右栏和普通窗运行
+同一个页面，和原 MCP 共用纯逻辑，页面不访问 MCP 配置。
+[桌面巡游员](../examples/community/desktop-companion/README.md)演示透明浮窗的
+形状和移动。两个样例均不需要后台 WebUI 服务。
 
 ## 插件桌面入口与工作区
 

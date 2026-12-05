@@ -4,7 +4,8 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
-import { DEFAULTS } from '../plugins/text-workbench/server/text.mjs';
+import { DEFAULTS } from '../plugins/text-workbench/frontend/text.mjs';
+import { parseMarkdown } from '../plugins/text-workbench/frontend/vendor/markdown-parser.mjs';
 import { startMcp } from './mcp-client.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -38,6 +39,31 @@ test('native market, presentation, settings and actual consumer agree without ho
     '0228969c84d2b7f8943b41e0b14522b1b20dc2d374ea06ab603cd339a2e65c79', 'Public starter reader remains unmodified');
 });
 
+test('the text workbench declares only its bundled right panel and ordinary window', async () => {
+  const presentation = await json('plugins/text-workbench/dfsc.plugin.json');
+  assert.deepEqual(presentation.frontends, [{
+    id: 'workbench',
+    title: '\u6587\u672c\u6574\u7406\u53f0',
+    entry: 'frontend/index.html',
+    surfaces: ['sidebar', 'window'],
+  }]);
+  assert.equal(presentation.webui, undefined);
+  assert.equal(presentation.desktop, undefined);
+  assert.ok((await stat(join(directory, presentation.frontends[0].entry))).isFile());
+  assert.ok((await stat(join(directory, 'frontend/text.mjs'))).isFile());
+  assert.deepEqual(await readFile(join(directory, 'frontend/icon.png')), await readFile(join(directory, 'assets/icon.png')));
+});
+
+test('the offline parser asset supports headings, task lists and inline emphasis', () => {
+  const [heading, list] = parseMarkdown('## Result\n\n- [ ] **Note**').children;
+  assert.equal(heading.type, 'heading');
+  assert.equal(heading.depth, 2);
+  assert.equal(list.type, 'list');
+  const [item] = list.children;
+  assert.equal(item.checked, false);
+  assert.equal(item.children[0].children[0].type, 'strong');
+});
+
 test('local icon is bounded PNG and every documented relative resource exists inside the package', async () => {
   const icon = await readFile(join(directory, 'assets/icon.png'));
   assert.equal(icon.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
@@ -56,6 +82,9 @@ test('local icon is bounded PNG and every documented relative resource exists in
 
 test('local lock matches every shipped file and does not pretend to be a public Git commit', async () => {
   const lock = await json('source-lock.json');
+  const native = await json('plugins/text-workbench/step.plugin.json');
+  assert.equal(lock.plugin, native.id);
+  assert.equal(lock.version, native.version);
   assert.equal(lock.gitCommit, null); assert.equal(lock.published, false);
   const paths = [];
   async function walk(path = '') {

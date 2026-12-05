@@ -8,6 +8,7 @@ import { parsePluginConfirmations } from './plugin-confirmation-contract.mjs';
 import { digest, object, optionalFile, packageFingerprint, packagePath, plainFile, PluginFileError, readReceipts, scanInstalled } from './plugin-files.mjs';
 import { verifyPackage } from './plugin-read-scope.mjs';
 import { readPluginHooks } from './plugin-hooks.mjs';
+import { FRONTEND_HTML_LIMIT, parseFrontends } from './plugin-frontend-package.mjs';
 
 const backgroundPluginId = 'custom-background';
 const backgroundProvider = 'custom-background-v1';
@@ -194,6 +195,7 @@ export function parsePresentation(value) {
     ...(value.categories !== undefined ? { categories: terms(value.categories, 3, true) } : {}),
     ...(value.keywords !== undefined ? { keywords: terms(value.keywords, 5) } : {}),
     ...(value.desktop !== undefined ? { desktop: parseDesktop(value.desktop) } : {}),
+    ...(value.frontends !== undefined ? { frontends: parseFrontends(value.frontends) } : {}),
     ...(value.requirements !== undefined ? { requirements: parseRequirements(value.requirements) } : {}),
     ...(value.confirmations !== undefined ? { confirmations: parsePluginConfirmations(value.confirmations) } : {}),
     ...(Object.keys(locales).length ? { locales } : {}) };
@@ -268,8 +270,17 @@ export class PluginLibrary {
           if (bytes) {
             const value = JSON.parse(bytes.toString('utf8'));
             if (!object(value)) throw new PluginFileError('invalid-presentation');
-            const { desktop, requirements, ...presentation } = value;
+            const { desktop, requirements, frontends, ...presentation } = value;
             metadata = parsePresentation(presentation);
+            if (frontends !== undefined) {
+              try {
+                const entries = parseFrontends(frontends);
+                if (descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance) {
+                  for (const entry of entries) await plainFile(root, entry.entry, FRONTEND_HTML_LIMIT);
+                  metadata.frontends = entries;
+                }
+              } catch { warnings.push('Invalid or unavailable bundled frontend.'); }
+            }
             if (desktop !== undefined) {
               try { metadata.desktop = parseDesktop(desktop); }
               catch { warnings.push('Invalid or unsupported Desktop workspace contribution.'); }
@@ -333,6 +344,8 @@ export class PluginLibrary {
           }
         }
         return { ...publicPlugin, package: { ...metadata, ...hooks, warnings, ref: reference.ref, provenance: descriptor.provenance,
+          ...(descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance
+            ? { installationId: descriptor.instance } : {}),
           configurationAvailable: descriptor.kind === 'installed' && descriptor.provenance === 'recorded'
             && await fileExists(root, 'dfsc.settings.json'),
           hostSettingsAvailable: descriptor.kind === 'installed' && descriptor.provenance === 'recorded'

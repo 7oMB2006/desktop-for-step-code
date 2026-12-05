@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { isImportedHistoryEntry } from '../electron/session-transcript';
 import { importScanOptions } from '../electron/session-import';
+import { mkdtemp as createTestProfile, removeTestProfile } from '../scripts/test-profile.mjs';
 const sourcePath = new URL('../electron/session-import-sources.mjs', import.meta.url).href;
 const fixturePath = new URL('../scripts/migration-fixtures.mjs', import.meta.url).href;
 const { discoverExternalSessions, parseDshSession, parseNativeSession, parsePartsSession } = await import(sourcePath);
@@ -110,4 +111,42 @@ test('OpenCode excludes source instructions, child sessions, and rolled-back mes
   assert.deepEqual(parsed.warnings.map((warning: any) => warning.code), ['source_instructions_excluded', 'rolled_back_history']);
   source.info.parentID = 'another-session';
   assert.throws(() => parsePartsSession('opencode', source));
+});
+
+test('a large ZCode library still lists and reads a short conversation, and rejects uncheckpointed writes', async () => {
+  const root = await realpath(await createTestProfile(join(tmpdir(), 'dfsc-zcode-large-')));
+  try {
+    const { paths } = await migrationFixtures(root);
+    const path: string = paths.zcode;
+    const active = join(root, 'active', 'sessions');
+    const scan = () => discoverExternalSessions('zcode', path, active);
+    const original = await scan();
+    assert.equal(original.files.length, 1);
+    const expected = await original.files[0].read();
+    const writer = new DatabaseSync(path);
+    try {
+      // Data unrelated to the selected conversation puts the database above the old file limit.
+      writer.exec('CREATE TABLE other_history (data BLOB); INSERT INTO other_history VALUES (zeroblob(64 * 1024 * 1024));');
+      const scanned = await scan();
+      assert.deepEqual(scanned.errors, []);
+      assert.equal(scanned.files.length, 1);
+      assert.equal(scanned.files[0].candidate.sessionId, original.files[0].candidate.sessionId);
+      const actual = await scanned.files[0].read();
+      assert.equal(actual.fingerprint, expected.fingerprint);
+      assert.deepEqual(actual.parsed.entries.map((entry: any) => entry.message),
+        expected.parsed.entries.map((entry: any) => entry.message));
+
+      writer.exec("PRAGMA journal_mode = WAL; UPDATE session SET title = 'Not checkpointed' WHERE parent_id IS NULL;");
+      const walBefore = await readFile(path + '-wal');
+      assert.ok(walBefore.length > 0);
+      const busy = await scan();
+      assert.equal(busy.files.length, 0);
+      assert.equal(busy.errors[0]?.code, 'database-busy');
+      await assert.rejects(scanned.files[0].read);
+      assert.deepEqual(await readFile(path + '-wal'), walBefore);
+    } finally { writer.close(); }
+    const settled = await scan();
+    assert.deepEqual(settled.errors, []);
+    assert.equal(settled.files[0].candidate.title, 'Not checkpointed');
+  } finally { await removeTestProfile(root); }
 });

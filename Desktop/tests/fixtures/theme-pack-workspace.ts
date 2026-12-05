@@ -309,6 +309,7 @@ const bridge: Partial<DesktopBridge> = {
   updateState: async () => ({ status: 'idle', currentVersion: '0.6.0', channel: 'preview' }),
   onUpdateEvent: () => () => {},
   browserList: async () => ({ revision: 0, owner: '', context: 0, canCreate: true, tabs: [] }), browserLayout: async () => {}, onBrowserEvent: () => () => {},
+  pluginFrontend: undefined, pluginSidebarList: undefined, pluginSidebarLayout: undefined, onPluginSidebarChanged: undefined,
   terminalList: async () => [], onTerminalEvent: () => () => {},
   settings: async () => ({ account: { loggedIn: false, validity: 'unknown' }, profiles: [], providers: [], mcp: {}, skills: [] }),
   copyText: async text => navigator.clipboard.writeText(text),

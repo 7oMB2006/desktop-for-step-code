@@ -196,7 +196,10 @@ try {
   while (peerDeliveries !== 2 && Date.now() < deliveryDeadline) await page.waitForTimeout(50);
   assert.equal(peerDeliveries, 2);
   assert.deepEqual(peerModels, ['fixture', 'fixture-next'], 'busy peer follow-up applies the pending model before its first request');
-  await page.waitForFunction(async () => (await window.desktop.snapshot()).runtimes.every(runtime => runtime.status !== 'running'));
+  await page.waitForFunction(async id => {
+    const snapshot = await window.desktop.snapshot();
+    return snapshot.runtimes.every(runtime => runtime.status !== 'running') && snapshot.unreadSessionIds.includes(id);
+  }, targetId);
   assert.equal(peerDeliveries, 2);
   const unreadBefore = (await page.evaluate(() => window.desktop.snapshot())).unreadSessionIds;
   assert.ok(unreadBefore.includes(targetId));

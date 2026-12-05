@@ -18,8 +18,8 @@
 .runtime-startup-status > .runtime-startup-heading { min-height: 32px; gap: 8px; }
 .runtime-startup-heading > svg { flex: none; color: var(--muted); }
 .runtime-startup-heading > span:not(.cap-chevron) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.runtime-startup-actions { display: flex; justify-content: flex-end; gap: 4px; padding-top: 4px; }
-.runtime-startup-actions > button { width: 28px; height: 28px; min-height: 28px; flex: none; }
+.runtime-startup-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; padding-top: 4px; }
+.runtime-startup-actions > .icon-button { width: 28px; height: 28px; min-height: 28px; flex: none; }
 .runtime-startup-status ul { list-style: none; margin: 8px 0; padding: 0; max-height: 220px; overflow: auto; color: var(--muted); }
 .runtime-startup-status li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto) 32px; gap: 10px; line-height: 20px; padding-block: 4px; }
 .runtime-startup-status li > :first-child { overflow-wrap: anywhere; }

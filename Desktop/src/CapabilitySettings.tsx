@@ -147,12 +147,13 @@ export function CapabilitySettings({ page, bridge, language, busy, runtimeId, se
     return { connecting: t('连接中', 'Connecting'), failed: t('连接失败', 'Connection failed'), disabled: t('会话中已停用', 'Disabled in session') }[value.status];
   };
   const stepPage = <StepPageSettings bridge={bridge} language={language} config={settings.mcp.steppage__steppage}
+    preinstalled={catalog?.available.some(plugin => plugin.runtimePreinstalled)}
     busy={locked} onPrepared={async () => { await onChanged(); await refresh(); setChanged(true); }}
-    onRestart={async () => {
+    onRestart={runtimeId ? async () => {
       const restarted = await onRestart();
       if (restarted && alive.current) { setChanged(false); setLive(undefined); }
       return restarted;
-    }}/>;
+    } : undefined}/>;
   return <section className="capability-settings" aria-label={heading}>
     <header className="cap-heading"><h3>{heading}</h3><div>
       <IconButton title={t('刷新', 'Refresh')} disabled={loading || pending} onClick={() => void refresh()}><RefreshCw size={16} className={loading ? 'cap-spin' : undefined}/></IconButton>

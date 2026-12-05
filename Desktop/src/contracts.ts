@@ -92,6 +92,15 @@ export interface Snapshot { preferences: Preferences; status: string; providerSe
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
 export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
 export interface McpServer { command?: string; args?: string[]; url?: string; cwd?: string; enabled?: boolean; configuredSecrets?: string[] }
+export type SiteIssue = 'setup' | 'disabled' | 'configuration' | 'authorization' | 'unavailable' | 'invalid-response' | 'not-found' | 'preview';
+export type SiteResult<T> = { ok: true; value: T } | { ok: false; issue: SiteIssue };
+export interface StepSite {
+  id: string; name: string; slug: string; liveUrl?: string; liveVersionId?: string; updatedAt?: number;
+  state: 'published' | 'unpublished' | 'offline';
+}
+export interface StepSiteVersion { id: string; label: string; live: boolean; revoked: boolean; createdAt?: number }
+export interface StepSiteDetail { site: StepSite; versions: StepSiteVersion[] }
+export interface SitePreviewBounds { x: number; y: number; width: number; height: number }
 export interface StepPagePreparation {
   status: 'missing' | 'preparing' | 'ready' | 'failed';
   installed: boolean; version?: string;
@@ -273,6 +282,15 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   snapshot(): Promise<Snapshot>;
   contextMessages(runtimeId: string, sessionId: string): Promise<Message[]>;
   beginSession(workspace?: string, resume?: boolean): Promise<Snapshot>;
+  beginSiteDraft(siteId: string | undefined, workspace?: string, chooseFolder?: boolean): Promise<Snapshot | null>;
+  siteList(): Promise<SiteResult<StepSite[]>>;
+  siteFavicon(siteId: string): Promise<string | undefined>;
+  siteSaveKey(key: string): Promise<SiteResult<null>>;
+  siteDetail(siteId: string): Promise<SiteResult<StepSiteDetail>>;
+  sitePreview(key: string, siteId: string, versionId?: string): Promise<SiteResult<null>>;
+  sitePreviewLayout(key: string, bounds: SitePreviewBounds | null): Promise<void>;
+  sitePreviewClose(key: string): Promise<void>;
+  siteOpenExternal(siteId: string): Promise<SiteResult<null>>;
   chooseSessionProject(): Promise<Snapshot | null>;
   editProjectSources(project: string): Promise<import('./project-source-folders').ProjectSourceEditorState>;
   chooseProjectSourceFolder(editId: string): Promise<string | null>;

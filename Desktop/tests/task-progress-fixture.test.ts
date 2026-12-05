@@ -11,21 +11,23 @@ const source = ts.createSourceFile('verify-task-progress-electron.mjs',
 const declarations = source.statements.filter(ts.isVariableStatement)
   .flatMap(statement => [...statement.declarationList.declarations]);
 const chunk = declarations.find(declaration => declaration.name.getText(source) === 'chunk')?.initializer;
+const confirmationPrompt = declarations.find(declaration => declaration.name.getText(source) === 'confirmationPrompt')?.initializer;
 const server = declarations.find(declaration => declaration.name.getText(source) === 'server')?.initializer;
-assert.ok(chunk && server && ts.isCallExpression(server));
+assert.ok(chunk && confirmationPrompt && ts.isStringLiteral(confirmationPrompt) && server && ts.isCallExpression(server));
 assert.equal(server.expression.getText(source), 'createServer');
 const receive = server.arguments[0];
 assert.ok(receive && ts.isArrowFunction(receive));
 const body = source.statements.find(ts.isTryStatement)?.tryBlock.statements;
 assert.ok(body);
 const first = body.findIndex(statement => statement.getText(source)
-  === "await page.locator('.composer > .composer-input').fill('下一轮只回复确认即可。');");
+  === "await page.locator('.composer > .composer-input').fill(confirmationPrompt);");
 const last = body.findIndex((statement, index) => index > first
   && statement.getText(source) === 'assert.deepEqual(errors, []);');
 assert.ok(first >= 0 && last > first, 'Execute the real next-turn submission, reload and request assertions');
 const tail = body.slice(first, last + 1).map(statement => statement.getText(source)).join('\n');
 const create = new Function('assert', 'page', 'board', 'progress', 'errors', 'waitForSessionFixtureSnapshot', `
-  let taskUpdateRequests = 0, taskSummaryRequests = 0, nextTurnRequests = 0, finishTaskAnswer;
+  let taskUpdateRequests = 0, taskSummaryRequests = 0, nextTurnRequests = 0, finishTaskAnswer, finishNextTurn;
+  const confirmationPrompt = ${confirmationPrompt.getText(source)};
   const chunk = ${chunk.getText(source)};
   const receive = ${receive.getText(source)};
   return {
@@ -61,10 +63,16 @@ interface NativeFixture {
   run(): Promise<void>;
 }
 
-async function fixture({ scenario = nextPrompt, duplicate = false, streaming = false } = {}) {
-  const requestBody = deferred<void>(), reply = deferred<void>(), idle = deferred<object>();
-  const pressed = deferred<void>(), snapshotRead = deferred<void>();
+async function fixture({ scenario = nextPrompt, duplicate = false, streaming = false, collapseOnSave = false } = {}) {
+  const requestBody = deferred<void>(), reply = deferred<void>(), persisted = deferred<void>(), rendered = deferred<void>();
+  const pressed = deferred<void>(), snapshotRead = deferred<void>(), renderedRead = deferred<void>();
+  const user = { role: 'user', content: nextPrompt, timestamp: 123 };
+  const entryId = 'confirmation-user';
+  const live = { state: { isStreaming: true }, messages: [user] };
+  const idle = { state: { isStreaming: false }, messages: [user] };
+  const saved = { ...idle, messages: [{ ...user, entryId }] };
   const state = { input: '', reloads: 0, replyWaits: 0, snapshotReads: 0, navigationReads: 0 };
+  let expanded = false;
   const responses: ResponseFixture[] = [], requests: Promise<void>[] = [];
   const response = (): ResponseFixture => ({
     chunks: [],
@@ -85,15 +93,15 @@ async function fixture({ scenario = nextPrompt, duplicate = false, streaming = f
   };
   const trigger = {
     waitFor: async () => {},
-    getAttribute: async (name: string) => { assert.equal(name, 'aria-expanded'); return 'false'; },
-    click: async () => {},
+    getAttribute: async (name: string) => { assert.equal(name, 'aria-expanded'); return String(expanded); },
+    click: async () => { expanded = !expanded; },
   };
   const history = {
     getByRole: (role: string, { name }: { name: RegExp }) => {
       assert.equal(role, 'button');
       if (name.test('已完成计划 2 项')) return trigger;
       assert.equal(name.test('验证并归档'), true);
-      return { waitFor: async () => {} };
+      return { waitFor: async () => { assert.equal(expanded, true); } };
     },
   };
   const board = {
@@ -113,6 +121,14 @@ async function fixture({ scenario = nextPrompt, duplicate = false, streaming = f
             requests.push(request.completed);
           }
           pressed.resolve();
+        },
+      };
+      if (selector === `.conversation .message.user[data-message-entry-id="${entryId}"]`) return {
+        waitFor: async (options: object) => {
+          assert.deepEqual(options, { state: 'attached' });
+          renderedRead.resolve();
+          await rendered.promise;
+          if (collapseOnSave) expanded = false;
         },
       };
       assert.equal(selector, '.conversation .message.assistant .response-text');
@@ -139,15 +155,23 @@ async function fixture({ scenario = nextPrompt, duplicate = false, streaming = f
     evaluate: async (callback: () => unknown) => {
       assert.equal(callback.toString().includes('window.desktop.snapshot()'), true);
       state.snapshotReads++;
+      if (state.snapshotReads === 1) return live;
       snapshotRead.resolve();
-      return streaming ? { state: { isStreaming: true } } : idle.promise;
+      if (streaming) return live;
+      await persisted.promise;
+      return saved;
     },
     screenshot: async () => {},
-    reload: async () => { state.reloads++; },
+    reload: async () => { state.reloads++; expanded = false; },
   };
-  const waitForIdle = (owner: typeof page, predicate: (snapshot: { state: { isStreaming: boolean } }) => boolean, label: string) => {
-    assert.equal(predicate({ state: { isStreaming: true } }), false, 'A still-streaming turn cannot be accepted');
-    assert.equal(predicate({ state: { isStreaming: false } }), true);
+  const waitForIdle = (owner: typeof page, predicate: (snapshot: typeof live | typeof saved) => boolean, label: string) => {
+    assert.equal(responses.some(response => response.chunks.join('').includes('data: [DONE]')), true,
+      'Release the held response before waiting for persistence');
+    assert.equal(predicate({ ...saved, state: live.state }), false, 'A still-streaming turn cannot be accepted');
+    assert.equal(predicate(idle), false, 'Idle alone does not prove persistence');
+    assert.equal(predicate({ ...saved, messages: [{ ...user, entryId, timestamp: user.timestamp - 1 }] }), false,
+      'A saved entry from an earlier turn cannot satisfy readiness');
+    assert.equal(predicate(saved), true);
     return streaming ? waitForSessionFixtureSnapshot(owner, predicate, label, 0)
       : waitForSessionFixtureSnapshot(owner, predicate, label);
   };
@@ -157,16 +181,17 @@ async function fixture({ scenario = nextPrompt, duplicate = false, streaming = f
   native.finishInitial();
   assert.deepEqual(native.counts(), { taskUpdateRequests: 1, taskSummaryRequests: 1, nextTurnRequests: 0 });
   return {
-    native, state, pressed: pressed.promise, snapshotRead: snapshotRead.promise,
+    native, state, pressed: pressed.promise, snapshotRead: snapshotRead.promise, renderedRead: renderedRead.promise,
     releaseBody: () => requestBody.resolve(),
     releaseReply: () => reply.resolve(),
-    releaseIdle: () => idle.resolve({ state: { isStreaming: false } }),
+    releasePersisted: () => persisted.resolve(),
+    releaseRendered: () => rendered.resolve(),
     received: () => Promise.all(requests),
     replay: async (summary: boolean) => { await dispatch(taskPrompt, summary).completed; },
   };
 }
 
-test('task progress acceptance cannot reload on retired history before request, exact reply and authoritative idle', { timeout: 5000 }, async () => {
+test('task progress acceptance waits for exact reply and a persisted turn rendered without closing history', { timeout: 5000 }, async () => {
   const f = await fixture();
   const pending = f.native.run().then(() => ({ ok: true }), error => ({ error }));
   await f.pressed;
@@ -181,13 +206,31 @@ test('task progress acceptance cannot reload on retired history before request, 
   f.releaseReply();
   await f.snapshotRead;
   await turn();
-  assert.equal(f.state.reloads, 0, 'Even a displayed confirmation must await its authoritative IPC state');
-  f.releaseIdle();
+  assert.equal(f.state.reloads, 0, 'Even a displayed confirmation must await persistence');
+  f.releasePersisted();
+  await f.renderedRead;
+  assert.equal(f.state.reloads, 0, 'Even a saved entry must show up in the renderer before the reload');
+  f.releaseRendered();
   const outcome = await pending;
   assert.ifError('error' in outcome ? outcome.error : undefined);
   assert.equal(f.state.reloads, 1);
   assert.equal(f.state.navigationReads, 2);
   assert.deepEqual(f.native.counts(), { taskUpdateRequests: 1, taskSummaryRequests: 1, nextTurnRequests: 1 });
+});
+
+test('task progress acceptance rejects history collapsing as the same turn is saved', { timeout: 5000 }, async () => {
+  const f = await fixture({ collapseOnSave: true });
+  const pending = assert.rejects(f.native.run(), /Saving the same turn must not close the history/);
+  await f.pressed;
+  f.releaseBody();
+  await f.received();
+  f.releaseReply();
+  await f.snapshotRead;
+  f.releasePersisted();
+  await f.renderedRead;
+  f.releaseRendered();
+  await pending;
+  assert.equal(f.state.reloads, 0);
 });
 
 test('task progress acceptance rejects a replayed tool response instead of accepting ready history', { timeout: 5000 }, async () => {
@@ -211,7 +254,7 @@ test('task progress acceptance retains a bounded failure when the confirmation t
   await f.received();
   f.releaseReply();
   await pending;
-  assert.equal(f.state.snapshotReads, 1, 'The negative case uses the real snapshot poller with a zero test deadline');
+  assert.equal(f.state.snapshotReads, 2, 'One live snapshot and one real poll with a zero test deadline');
   assert.equal(f.state.reloads, 0);
 });
 
@@ -226,7 +269,9 @@ for (const replay of ['next request', 'task command', 'task summary'] as const)
     if (replay !== 'next request') await f.replay(replay === 'task summary');
     f.releaseReply();
     await f.snapshotRead;
-    f.releaseIdle();
+    f.releasePersisted();
+    await f.renderedRead;
+    f.releaseRendered();
     await pending;
     assert.equal(f.state.reloads, 1);
   });

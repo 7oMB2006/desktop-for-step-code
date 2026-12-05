@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Compass, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { AppMenu, type AppMenuItem } from './AppMenu';
 import type { CronAssociation, CronAutomaticRecovery, CronHistoryEntry, CronHost, CronRecoveryPreview, CronTask, Session } from './contracts';
@@ -62,15 +62,17 @@ const schedulingLabel: Record<NonNullable<CronTask['scheduling']>, string> = {
   missed: '已错过，未运行', 'session-missing': '所属会话缺失',
 };
 
-export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
+export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
   selected: boolean;
   pluginsSelected?: boolean;
   pluginsAttention?: boolean;
   usageSelected?: boolean;
+  sitesSelected?: boolean;
   onNewSession: () => void;
   onScheduledTasks: () => void;
   onPlugins?: () => void;
   onUsage?: () => void;
+  onSites?: () => void;
   onSearchChange?: (query: string) => void;
   onFulltextSearch?: (query: string, trigger: HTMLButtonElement) => void;
   sessionLabels?: readonly SessionLabel[];
@@ -106,6 +108,9 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
     </div>
     <div className="sidebar-utility-row" data-search-open={searchOpen}>
       <div className="sidebar-utility-links" inert={searchOpen} aria-hidden={searchOpen}>
+        {onSites && <button type="button" className="sites-entry" disabled={disabled}
+          aria-current={sitesSelected ? 'page' : undefined} aria-pressed={sitesSelected} aria-label={zh ? '站点' : 'Sites'}
+          data-tooltip={zh ? '站点' : 'Sites'} onClick={onSites}><Compass size={15} aria-hidden="true"/></button>}
         {onUsage && <button type="button" className="usage-entry" disabled={disabled}
           aria-current={usageSelected ? 'page' : undefined} aria-pressed={usageSelected}
           aria-label={zh ? '用量统计' : 'Usage overview'}

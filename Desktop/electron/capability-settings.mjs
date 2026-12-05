@@ -733,6 +733,7 @@ export function createCapabilitySettings(upstream, options) {
     const iconBudget = { remaining: 2 * 1024 * 1024 };
     const builtinFingerprints = new Map();
     const availablePlugins = [];
+    let builtinStepPage;
     for (const entry of available.entries) {
       const presentation = await pluginPresentation(entry.sourcePath, iconBudget);
       const builtinEntry = markets.some(source => source.kind === 'builtin' && inside(source.path, entry.sourcePath));
@@ -741,7 +742,7 @@ export function createCapabilitySettings(upstream, options) {
         && item.source === sourceIdentity(entry.desktopSource) && raw.some(plugin => plugin.folder === item.folder && plugin.id === item.id));
       const blocked = available.conflicts.has(entry.name) || duplicateIds.has(presentation.id)
         || raw.some(item => item.id === presentation.id || item.folder === entry.name) && !receipt;
-      availablePlugins.push({ name: entry.name, marketplace: entry.marketplace,
+      const projected = { name: entry.name, marketplace: entry.marketplace,
         description: capabilityText(entry.description, 2048), installed: Boolean(receipt), blocked,
         id: presentation.id, displayName: presentation.displayName, version: presentation.version,
         installedId: receipt?.id,
@@ -749,7 +750,10 @@ export function createCapabilitySettings(upstream, options) {
           source: sourceIdentity(entry.desktopSource), marketplace: entry.marketplace, name: entry.name,
           provenance: blocked ? 'conflict' : 'recorded' }),
         repository: presentation.repository ?? (builtinEntry && entry.name === 'playwright' ? 'https://github.com/microsoft/playwright-mcp' : undefined),
-        icon: presentation.icon ?? (builtinEntry ? { kind: 'step' } : undefined) });
+        icon: presentation.icon ?? (builtinEntry ? { kind: 'step' } : undefined) };
+      availablePlugins.push(projected);
+      if (entry.desktopSource.kind === 'builtin' && entry.name === 'steppage' && presentation.id === 'steppage')
+        builtinStepPage = projected;
     }
     const plugins = [];
     for (const plugin of list.plugins) {
@@ -778,6 +782,18 @@ export function createCapabilitySettings(upstream, options) {
           source: provenance === 'recorded' ? receipt.source : undefined,
           marketplace: provenance === 'recorded' ? receipt.marketplace : undefined } : undefined,
       });
+    }
+    if (builtinStepPage?.blocked && !receiptWarning && !recovery && !available.conflicts.has('steppage')
+      && !receipts.installations.some(item => item.id === 'steppage' || item.folder === 'steppage')) {
+      const copies = raw.filter(item => item.id === 'steppage' || item.folder === 'steppage');
+      const installedStepPage = plugins.find(plugin => plugin.id === 'steppage')?.packageDescriptor;
+      if (copies.length === 1 && copies[0].folder === 'steppage' && copies[0].id === 'steppage'
+        && installedStepPage && installedStepPage.fingerprint === builtinStepPage.packageDescriptor?.fingerprint) {
+        const preinstalled = await optionalFile(pluginsDir, '.stepcode-preinstalled', 16 * 1024)
+          .then(bytes => bytes && JSON.parse(bytes.toString('utf8'))).catch(() => undefined);
+        // Explain the runtime copy without treating it as a Desktop installation receipt.
+        if (Array.isArray(preinstalled) && preinstalled.includes('steppage')) builtinStepPage.runtimePreinstalled = true;
+      }
     }
     for (const entry of availablePlugins) if (entry.installedId
       && !plugins.some(plugin => plugin.id === entry.installedId && plugin.packageDescriptor?.provenance === 'recorded')) {

@@ -140,6 +140,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       package: plugin.package };
   });
   const entry = [...installed, ...available].find(item => item.key === selected);
+  const preinstalledStepPage = available.find(item => item.available?.runtimePreinstalled);
   const acceptCatalog = (value: CapabilityCatalog) => {
     latestCatalog.current = value;
     const withSnapshot = <T extends CapabilityCatalog['plugins'][number] | MarketplacePlugin>(plugin: T): T => {
@@ -428,7 +429,10 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     },
   } : undefined);
   const isBvr = entry?.installed?.id === 'bilibili-video-research';
-  const isStepPage = entry?.installed?.id === 'steppage';
+  const isPreinstalledMarketEntry = entry?.available?.runtimePreinstalled === true;
+  const isInstalledStepPage = entry?.installed?.id === 'steppage';
+  const isStepPage = isPreinstalledMarketEntry || isInstalledStepPage;
+  const isPreinstalledStepPage = isPreinstalledMarketEntry || Boolean(isInstalledStepPage && preinstalledStepPage);
   const isCustomBackground = entry?.installed?.package?.hostConfiguration === 'custom-background-v1';
   const updating = Boolean(updates && Object.values(updates.items).some(pluginUpdatePending));
   const operationLocked = pending || loading || bvrState.pending || updating || updateBusy || Boolean(updates?.checking);
@@ -830,6 +834,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       {active && <RuntimeStartupStatus key={`${startup?.runtimeId}:${startup?.sessionId}:${startup?.startupEpoch}`}
         state={startup} language={language} disabled={locked || Boolean(startupDisabled)}
         settings={() => onManageMcp()}
+        onStepPageSetup={preinstalledStepPage ? trigger => choose(preinstalledStepPage, trigger) : undefined}
         reconnect={runtimeId ? () => { void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))); } : undefined}/>}
       <div className="pc-catalog-toolbar">
         <div className="text-tabs pc-catalog-tabs" role="tablist" aria-label={t('插件目录', 'Plugin catalog')} onKeyDown={tabKeyboard}>
@@ -879,7 +884,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               <PluginCategoryTags pkg={item.package} language={language} compact/>
               <span className="pc-card-meta"><span>{item.source}</span>
                 <PluginStars value={item.repository && item.package ? item.package.stars ?? { status: 'unknown' } : undefined} language={language}/></span>
-              <footer className="pc-card-footer"><div className="pc-card-state">{item.installed ? <>{toggle(item.installed)}{renderStatus(item.installed, true)}</>
+              <footer className="pc-card-footer"><div className="pc-card-state">{item.available?.runtimePreinstalled
+                ? <span className="pc-status">{t('已预置', 'Preinstalled')}</span>
+                : item.installed ? <>{toggle(item.installed)}{renderStatus(item.installed, true)}</>
                 : <button disabled={installLocked(item) || item.available?.installed || item.available?.blocked} onClick={() => confirmInstall(item)}>
                   {item.available?.installed ? <Check size={14}/> : <ArrowDownToLine size={14}/>} {item.available?.installed ? t('已安装', 'Installed') : t('安装', 'Install')}</button>}</div>
                 <div className="pc-card-actions">
@@ -912,7 +919,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       <div className="pc-detail-workspace"><div ref={scroll} id={`${id}-scroll`} className="pc-detail-scroll"><div className="pc-detail-document">
         <header className="pc-plugin-header"><div className="pc-plugin-identity"><CapabilityPluginIconView icon={entry.icon}/><div className="pc-plugin-title">
           <h2 ref={heading} tabIndex={-1}>{entry.name}</h2><p><span>{entry.version ? `v${entry.version}` : ''}</span>
-            {entry.available && entry.installed?.version && <span className="pc-installed-version">{t('已安装', 'Installed')} v{entry.installed.version}</span>}
+            {isPreinstalledStepPage ? <span className="pc-installed-version">{t('已预置', 'Preinstalled')}</span>
+              : entry.available && entry.installed?.version && <span className="pc-installed-version">{t('已安装', 'Installed')} v{entry.installed.version}</span>}
             <PluginUpdateBadge state={!entry.available && entry.installed ? updates?.items[entry.installed.id] : undefined} language={language}/><span>{entry.source}</span></p>
           <p className="pc-plugin-byline"><PluginAuthor pkg={entry.package} language={language}/></p></div></div>
           <div className="pc-plugin-summary"><p>{entry.description}</p><PluginCategoryTags pkg={entry.package} language={language}/>
@@ -928,16 +936,20 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               aria-label={watchPluginId === entry.installed.id ? t('查看卸载进度', 'View removal progress') : t('卸载插件', 'Uninstall plugin')}
               onClick={() => navigate(() => void requestRemoval(entry.installed!))}>
               {watchPluginId === entry.installed.id ? <Clock size={16}/> : <Trash2 size={16}/>}</button></>
+            : isPreinstalledMarketEntry ? detailTab !== 'config' && <button type="button" className="primary" onClick={() => {
+                setDetailTab('config');
+                document.getElementById(`${id}-detail-config`)?.focus();
+              }}><Settings size={15}/>{t('配置 StepPage', 'Configure StepPage')}</button>
             : <button className="primary" disabled={installLocked(entry) || entry.available?.installed || entry.available?.blocked} onClick={() => confirmInstall(entry)}>
               <ArrowDownToLine size={15}/>{entry.available?.installed ? t('已安装', 'Installed') : t('安装', 'Install')}</button>}</div></header>
-        {entry.installed && <PluginUpdateRow state={updates?.items[entry.installed.id]} name={entry.name} currentVersion={entry.installed.version}
+        {entry.installed && !isPreinstalledStepPage && <PluginUpdateRow state={updates?.items[entry.installed.id]} name={entry.name} currentVersion={entry.installed.version}
           language={language} disabled={updateLocked(entry.installed)} onUpdate={() => updatePlugin(entry.installed!.id)}
           onRestart={runtimeId && !locked ? () => void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))) : undefined}/>}
         {entry.package?.stars && ['stale', 'limited', 'unavailable'].includes(entry.package.stars.status) && <p className="pc-hint" role="status">
           {entry.package.stars.status === 'stale' ? t('仓库信息为旧快照，查询时间见 Star。', 'Repository information is a previous snapshot; see its timestamp.')
             : entry.package.stars.status === 'limited' ? t('GitHub 查询受限，请稍后重试。', 'GitHub requests are limited. Retry later.')
               : t('仓库信息暂不可用，不影响插件使用。', 'Repository information is unavailable. Plugin use is unaffected.')}</p>}
-        {(entry.available?.blocked || entry.package?.provenance === 'conflict') && <p className="cap-error" role="status">
+        {!isPreinstalledMarketEntry && (entry.available?.blocked || entry.package?.provenance === 'conflict') && <p className="cap-error" role="status">
           {t('存在重复的包名、运行时 ID 或不同来源的安装。请先核对市场和已安装副本，相关操作已阻止。',
             'A package name, runtime ID or installation source conflicts. Review the marketplaces and installed copies; ambiguous actions are blocked.')}</p>}
         <div className="text-tabs pc-detail-tabs" role="tablist" aria-label={t('插件详情', 'Plugin details')} onKeyDown={tabKeyboard}>
@@ -959,7 +971,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               : isBvr ? <BvrConfigurationForm key={configurationRevision} bridge={bridge} language={language} busy={operationLocked} formId={formId} visible={active && detailTab === 'config'}
               onState={setBvrState} onSaved={async () => { setChanged(true); await onChanged(); }}/>
               : isStepPage ? <StepPageSettings bridge={bridge} language={language} config={settings?.mcp.steppage__steppage} busy={locked}
-                onPrepared={stepPagePrepared} onRestart={restart}/>
+                preinstalled={isPreinstalledStepPage} onPrepared={stepPagePrepared} onRestart={runtimeId ? restart : undefined}/>
                 : configurationPackage?.configurationAvailable ? <PluginConfigurationForm key={`${configurationPackage.ref}:${configurationRevision}`} bridge={bridge} pkg={configurationPackage}
                   language={language} busy={operationLocked} formId={formId} visible={active && detailTab === 'config'}
                   onState={setBvrState} onSaved={async () => { setChanged(true); await onChanged(); }}/>

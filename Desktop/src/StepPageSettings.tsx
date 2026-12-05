@@ -4,9 +4,9 @@ import type { DesktopBridge, McpServer, StepPagePreparation } from './contracts'
 import { stepPageOperationError } from './steppage-errors';
 import './steppage-settings.css';
 
-export function StepPageSettings({ bridge, language, config, busy, onPrepared, onRestart }: {
+export function StepPageSettings({ bridge, language, config, busy, preinstalled, workbench, onPrepared, onRestart }: {
   bridge: Pick<DesktopBridge, 'stepPageState' | 'prepareStepPage'>; language: string;
-  config?: McpServer; busy: boolean; onPrepared(): Promise<void>; onRestart(): Promise<boolean>;
+  config?: McpServer; busy: boolean; preinstalled?: boolean; workbench?: boolean; onPrepared(): Promise<void>; onRestart?(): Promise<boolean>;
 }) {
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
@@ -40,14 +40,19 @@ export function StepPageSettings({ bridge, language, config, busy, onPrepared, o
   };
   return <section className="steppage-settings" aria-label="StepPage">
     <div className="steppage-heading"><Plug size={19}/><div><h3>StepPage</h3><span>{t('阶跃网页发布插件', 'Step webpage publishing plugin')}</span></div>
-      <span className="steppage-state" role="status">{working ? t('准备中', 'Preparing') : ready ? t('文件就绪', 'Files ready') : state?.status === 'failed' ? t('准备失败', 'Preparation failed') : state ? t('尚未准备', 'Not prepared') : t('读取中', 'Loading')}</span></div>
-    <p>{t('从阶跃官方源下载并校验，在 Desktop 独立目录安装。使用包内 Node，无需另外安装环境。', 'Download and verify from the official Step CDN into Desktop storage. Uses embedded Node; no extra runtime is required.')}</p>
+      <span className="steppage-state" role="status">{working ? t('准备中', 'Preparing') : ready ? t('文件就绪', 'Files ready') : state?.status === 'failed' ? t('准备失败', 'Preparation failed')
+        : state ? preinstalled ? t('已预置，尚未准备', 'Preinstalled, not set up') : t('尚未准备', 'Not prepared') : t('读取中', 'Loading')}</span></div>
+    {preinstalled && state?.status === 'missing' && !working
+      ? <p>{workbench
+        ? t('Step Code 已预置 StepPage，但还缺运行文件。准备时会从阶跃官方源下载并校验，无需重启。', 'Step Code includes StepPage, but its runtime files are missing. Setup downloads and verifies them from Step. No restart needed.')
+        : t('Step Code 已预置插件清单，运行文件需从阶跃官方源下载并校验。不使用网页发布，可以跳过。', 'Step Code includes the plugin manifest. Setup downloads and verifies the files from Step. Skip this if you do not publish websites.')}</p>
+      : <p>{t('从阶跃官方源下载并校验，在 Desktop 独立目录安装。使用包内 Node，无需另外安装环境。', 'Download and verify from the official Step CDN into Desktop storage. Uses embedded Node; no extra runtime is required.')}</p>}
     <div className="steppage-actions">
-      <button type="button" disabled={!state || working || busy || restartPending} onClick={() => void prepare()}>
+      <button type="button" className={!ready ? 'primary' : undefined} disabled={!state || working || busy || restartPending} onClick={() => void prepare()}>
         {state?.status === 'failed' ? <RefreshCw size={15}/> : ready ? <CheckCircle2 size={15}/> : <Download size={15}/>}
         {working ? t('正在准备…', 'Preparing…') : state?.status === 'failed' ? t('重试准备', 'Retry setup') : ready ? t('检查并应用', 'Check and apply') : t('安装并准备', 'Install and prepare')}
       </button>
-      {ready && <button type="button" disabled={busy || working || restartPending} onClick={async () => {
+      {ready && onRestart && <button type="button" disabled={busy || working || restartPending} onClick={async () => {
         setRestartPending(true); setError('');
         try { await onRestart(); } catch (error) { setError(stepPageOperationError(error, 'restart', language)); }
         finally { setRestartPending(false); }
@@ -55,8 +60,8 @@ export function StepPageSettings({ bridge, language, config, busy, onPrepared, o
       {state?.version && <span className="steppage-version">v{state.version}</span>}
     </div>
     {(error || readError || state?.error) && <p className="steppage-error" role="alert"><AlertCircle size={15}/>{error || readError || errors[state!.error!]}</p>}
-    {config?.enabled === false && <p>{t('此插件已停用。准备操作不会自动启用。', 'This plugin is disabled. Setup will not enable it.')}</p>}
-    {ready && <p>{t('文件就绪不代表已连接或登录。重启需要使用它的会话后，在 MCP 状态中确认连接；网页发布仍需单独登录与授权。', 'Files ready does not mean connected or signed in. Restart each session that needs it and check MCP status. Publishing still requires separate sign-in and authorization.')}</p>}
+    {config?.enabled === false && <p>{t('此插件已停用。要使用 StepPage，请在 MCP 设置中启用，再打开新会话或重启当前会话。', 'StepPage is disabled. Enable it in MCP settings, then start a new session or restart the current one.')}</p>}
+    {ready && !workbench && config?.enabled !== false && <p>{t('打开新会话或重启当前会话后，在 MCP 状态中确认连接。网页发布仍需单独登录与授权。', 'Start a new session or restart this one, then check the MCP connection status. Publishing still requires separate sign-in and authorization.')}</p>}
     {busy && <p>{t('请先结束运行中的任务，再准备或应用插件。', 'Finish active tasks before preparing or applying the plugin.')}</p>}
   </section>;
 }

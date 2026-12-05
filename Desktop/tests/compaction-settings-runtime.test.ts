@@ -39,8 +39,9 @@ test('pinned admin saves isolated TOML consumed by native settings, without rese
     other.start(node, join(runtime, 'admin.mjs'), workspace, env);
     const initial = await admin.request('compaction_settings');
     const stale = await other.request('compaction_settings');
-    const { name } = await readRuntimeBaseline();
-    const expected = Number(process.env.DESKTOP_COMPACTION_EXPECTED_DEFAULT ?? (name === 'v018' ? .85 : .9));
+    const { manifest: selected } = await readRuntimeBaseline();
+    const { manifest: v018 } = await readRuntimeBaseline('v018');
+    const expected = Number(process.env.DESKTOP_COMPACTION_EXPECTED_DEFAULT ?? (selected.commit === v018.commit ? .85 : .9));
     const defaultNative = await nativeSettings();
     assert.equal(initial.defaultTriggerRatio, expected);
     assert.equal(initial.triggerRatio, expected);

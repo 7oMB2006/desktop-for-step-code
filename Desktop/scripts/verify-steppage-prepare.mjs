@@ -2,9 +2,10 @@
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, readFile, stat } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { join, resolve } from 'node:path';
-import { closeDesktopFixture } from './close-desktop-fixture.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 if (!['win32', 'darwin'].includes(process.platform)) throw new Error('StepPage acceptance requires Windows or macOS');
 const output = resolve('test-results');
@@ -63,6 +64,16 @@ try {
     if (await card.count()) await card.locator('.pc-card-settings').click();
     else await page.locator('.cap-preparation > summary').click();
   };
+  const waitForStepPage = async runtimeId => {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const servers = await page.evaluate(async id =>
+        (await window.desktop.summary(id)).mcp.filter(server => server.name.includes('steppage')), runtimeId);
+      if (servers.length && servers.every(server => server.status !== 'connecting')) return servers;
+      await delay(250);
+    }
+    assert.fail('StepPage did not settle in the new runtime');
+  };
   await page.evaluate(() => window.desktop.snapshot());
   await page.evaluate(() => window.desktop.settings());
   assert.equal((await page.evaluate(() => window.desktop.stepPageState())).status, 'missing');
@@ -82,7 +93,32 @@ try {
   // Exercise the actual settings entry rather than installing through a fixture hook.
   await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: /^(插件|Plugins)$/ }).click();
-  await openStepPage();
+  const stepPageStatus = page.locator('.runtime-startup-status');
+  if (process.platform === 'win32') {
+    await stepPageStatus.locator('summary').click();
+    const configure = stepPageStatus.getByRole('button', { name: /配置 StepPage|Configure StepPage/ });
+    await configure.waitFor();
+    await page.screenshot({ path: join(output, 'steppage-startup-status.png'), animations: 'disabled' });
+    await configure.click();
+    await page.locator('.steppage-settings:visible').waitFor();
+    await page.getByRole('button', { name: /全部插件|All plugins/ }).click();
+  }
+  await page.getByRole('tab', { name: /^(发现|Discover)/ }).click();
+  const marketCard = page.locator('.pc-plugin-row').filter({ hasText: /steppage/i });
+  await marketCard.getByText(/已预置|Preinstalled/, { exact: true }).waitFor();
+  assert.equal(await marketCard.getByRole('button', { name: /^(安装|Install)$/ }).count(), 0);
+  await marketCard.locator('.pc-card-open').click();
+  const detail = page.locator('.pc-detail');
+  const configure = detail.getByRole('button', { name: /配置 StepPage|Configure StepPage/ });
+  await configure.waitFor();
+  assert.doesNotMatch(await detail.innerText(), /存在重复的包名|installation source conflicts/);
+  await page.screenshot({ path: join(output, 'steppage-discover-detail.png'), animations: 'disabled' });
+  await configure.click();
+  await detail.getByRole('status').filter({ hasText: /已预置，尚未准备|Preinstalled, not set up/ }).waitFor();
+  assert.match(await detail.locator('.steppage-settings').innerText(), /运行文件需从阶跃官方源下载并校验|downloads and verifies the files from Step/);
+  assert.doesNotMatch(await detail.innerText(), /存在重复的包名|installation source conflicts/);
+  assert.equal((await page.evaluate(() => window.desktop.stepPageState())).status, 'missing', 'Visiting the setup page does not start a download');
+  await page.screenshot({ path: join(output, 'steppage-preinstalled-setup.png') });
   const setup = page.getByRole('button', { name: /安装并准备|Install and prepare/ });
   await setup.click();
   await page.getByRole('status').filter({ hasText: /文件就绪|Files ready/ }).waitFor({ timeout: 60000 });
@@ -128,28 +164,22 @@ try {
   await mainWindow.evaluate(window => window.setSize(1320, 880));
   await page.waitForFunction(() => window.innerWidth >= 1300);
   // A new worker sees the plugin without destroying the original Cron host.
-  const connected = await page.evaluate(async () => {
-    const active = await window.desktop.newIndependentSession();
-    return (await window.desktop.summary(active.runtimeId)).mcp.filter(s => s.name.includes('steppage'));
-  });
+  const connected = await waitForStepPage(await page.evaluate(async () => (await window.desktop.newIndependentSession()).runtimeId));
   assert.equal(connected.length, 1);
   assert.equal(connected[0].status, 'connected');
   assert.equal(connected[0].toolCount, 13);
   assert.deepEqual((await page.evaluate(() => window.desktop.cronList())).tasks.filter(job => job.runtimeId === cronHost.runtimeId), cronHost.tasks);
-  await page.evaluate(({ runtimeId, jobId }) => window.desktop.cronDelete(runtimeId, jobId),
-    { runtimeId: cronHost.runtimeId, jobId: cronHost.tasks[0].id });
+  await page.evaluate(({ runtimeId, jobId, revision }) => window.desktop.cronDelete(runtimeId, jobId, revision),
+    { runtimeId: cronHost.runtimeId, jobId: cronHost.tasks[0].id, revision: cronHost.tasks[0].revision });
   await page.evaluate(async () => {
     const s = await window.desktop.settings();
     await window.desktop.saveMcp('steppage__steppage', { ...s.mcp.steppage__steppage, enabled: false });
     await window.desktop.prepareStepPage();
   });
   assert.equal((await page.evaluate(() => window.desktop.settings())).mcp.steppage__steppage.enabled, false);
-  const disabled = await page.evaluate(async () => {
-    const s = await window.desktop.restart();
-    return (await window.desktop.summary(s.runtimeId)).mcp.filter(s => s.name.includes('steppage'));
-  });
+  const disabled = await waitForStepPage(await page.evaluate(async () => (await window.desktop.restart()).runtimeId));
   assert.deepEqual(disabled, [{ name: 'steppage__steppage', status: 'disabled', toolCount: 0 }]);
-  await closeDesktopFixture(app); app = undefined;
+  await closeDesktopFixtureAndWait(app); app = undefined;
   page = await launch();
   assert.equal((await page.evaluate(() => window.desktop.stepPageState())).status, 'ready');
   assert.equal((await page.evaluate(() => window.desktop.settings())).mcp.steppage__steppage.enabled, false);
@@ -160,23 +190,21 @@ try {
     const s = await window.desktop.settings();
     await window.desktop.saveMcp('steppage__steppage', { ...s.mcp.steppage__steppage, enabled: true });
   });
-  await closeDesktopFixture(app); app = undefined;
+  await closeDesktopFixtureAndWait(app); app = undefined;
   const marker = join(profile, 'unverified-bundle-executed');
   await writeFile(join(root, 'steppage/bin/steppage-mcp.mjs'),
     `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'must-not-run');\n`);
   page = await launch();
   assert.equal((await page.evaluate(() => window.desktop.stepPageState())).installed, false);
   assert.equal((await page.evaluate(() => window.desktop.settings())).mcp.steppage__steppage.enabled, false);
-  const quarantined = await page.evaluate(async () => {
-    const active = await window.desktop.newIndependentSession();
-    return (await window.desktop.summary(active.runtimeId)).mcp.filter(s => s.name.includes('steppage'));
-  });
+  const quarantined = await waitForStepPage(await page.evaluate(async () => (await window.desktop.newIndependentSession()).runtimeId));
   assert.deepEqual(quarantined, [{ name: 'steppage__steppage', status: 'disabled', toolCount: 0 }]);
   assert.equal(await stat(marker).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; }), false);
   assert.equal((await page.evaluate(() => window.desktop.prepareStepPage())).status, 'ready');
   assert.equal((await page.evaluate(() => window.desktop.settings())).mcp.steppage__steppage.enabled, false,
     'Repair must not silently undo the protective disable');
-  const report = { checkedAt: new Date().toISOString(), explicitSettingsInstall: true, connected, disabled,
+  const report = { checkedAt: new Date().toISOString(), explicitSettingsInstall: true, discoverSetup: true,
+    startupRecoveryLink: process.platform === 'win32', connected, disabled,
     idleCronPreparation: true, cronHostAndJobPreserved: true, cronRestartStillProtected: true, feedbackSurvivesPoll: true,
     rejectedBundleDisabledOnLaunch: true, unverifiedBundleNeverExecuted: true, repairKeptDisable: true,
     relaunchKeptDisable: true, desktopOwnedHome: true,
@@ -191,10 +219,7 @@ try {
   }
   throw error;
 } finally {
-  if (app) {
-    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
-    await closeDesktopFixture(app);
-  }
+  if (app) await closeDesktopFixtureAndWait(app);
   // This script owns the exact mkdtemp profile and all its children.
   assert.ok(profile.startsWith(join(output, 'steppage-prepare-profile-')));
   await removeTestProfile(profile);

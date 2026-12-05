@@ -135,10 +135,17 @@ try {
   await search.fill('登录');
   assert.equal(await rowIds().then(ids => ids.length), 2);
   const alpha = tree.locator('[data-reorder-id="search-alpha"] > button').first();
+  const openLabelMenu = async () => {
+    // Search expands the filtered group; a pending tree scroll dismisses its menu.
+    await settleLayout(alpha);
+    await alpha.scrollIntoViewIfNeeded();
+    await settleLayout(alpha);
+    await alpha.click({ button: 'right' });
+    await labelMenu.waitFor();
+  };
   const titleX = () => alpha.locator(':scope > span').first().evaluate(text => text.getBoundingClientRect().x);
   const originalTitleX = await titleX();
-  await alpha.click({ button: 'right' });
-  await labelMenu.waitFor();
+  await openLabelMenu();
   assert.equal(await quick.getByRole('button').count(), 6, 'Five quick tags and a chevron');
   assert.equal(await labelMenu.getByRole('menuitem', { name: '重命名' }).isVisible(), true);
   const checkQuickAlignment = async () => {
@@ -272,7 +279,7 @@ try {
     }
     await searchToggle.click();
     await search.fill('修复登录');
-    await alpha.click({ button: 'right' });
+    await openLabelMenu();
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();

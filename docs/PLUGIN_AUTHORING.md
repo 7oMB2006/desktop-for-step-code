@@ -175,6 +175,7 @@ v1.0.0 已接入 Broker、一次性原生启动绑定及插件中心的通用模
 `frontends` 用于作者自带的离线交互页面。它不是 `desktop` 的宿主 Markdown
 工作区，也不启动或接管本机 HTTP 服务。`desktop` 和 `frontends` 可以并存，各自的
 权限不互相继承。相同的客户端版本号或市场已收录不能证明宿主包含这套接口。
+可用位置、入口归属与权限分界见[插件前端开放边界](PLUGIN_TRUST_BOUNDARY.md#插件前端开放边界)。
 
 例如，在 `dfsc.plugin.json` 声明离线工作台和桌面小窗：
 
@@ -235,7 +236,7 @@ v1.0.0 已接入 Broker、一次性原生启动绑定及插件中心的通用模
 
 | 接口 | 行为 |
 | --- | --- |
-| `getWindow()` | 异步读取自身 `{ bounds, workAreas }`。右栏返回 `null`；普通窗的 `workAreas` 为空；浮窗返回当前显示器工作区的 DIP 坐标。 |
+| `getWindow()` | 异步读取自身 `{ bounds, workAreas }`。右栏返回 `null`；普通窗的 `workAreas` 为空；浮窗同时返回各显示器工作区的 DIP 坐标。 |
 | `moveTo(x, y)` | 仅 `movable` 浮窗可用。请求自身窗口的左上角 DIP 坐标，宿主合并频繁更新并约束到可用工作区。 |
 | `setInputShape(rects)` | 仅 `shaped` 浮窗可用。传入 1–12 个有效整数局部矩形 `{ x, y, width, height }`；宿主裁入窗内。无交集或无效矩形会拒绝整批，空数组不会清空形状。设定有效形状前窗口不拦截鼠标。 |
 | `close()` | 请求关闭调用页面自己的实例。插件详情的关闭操作不依赖页面响应。 |

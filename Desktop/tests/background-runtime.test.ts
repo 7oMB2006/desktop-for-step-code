@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { SessionRuntimes, type RuntimeStartupDiagnostic } from '../electron/session-runtimes';
@@ -11,6 +11,7 @@ import { quitReasons } from '../electron/quit-review';
 import type { RuntimeEvent } from '../src/contracts';
 import { BackgroundAgents } from '../electron/background-agents';
 import { backgroundSubagentStates, projectBackgroundSubagentStates } from '../src/conversation-presentation';
+import { mkdtemp } from '../scripts/test-profile.mjs';
 
 type BackgroundSlotStatus = {
   slot: number;
@@ -32,7 +33,21 @@ function backgroundDispatchDiagnostics(events: readonly RuntimeEvent[], model: {
     : typeof text === 'string' && text.startsWith('The selected role') ? 'role-unavailable' : 'rejected';
   const failed = events.some(event => event.type === 'message_end' && event.message?.customType === 'agent-notification'
     && event.message.details?.event === 'background_failed');
-  return `model-parent=${model.parent} model-child=${model.child} dispatch=${disposition} lane-failed=${failed}`;
+  const catalog = typeof text === 'string'
+    ? /^Subagent catalog could not be read completely \((user|project): (missing|access-denied|invalid-path|io|unavailable)\)/.exec(text)?.[0]
+    : undefined;
+  return `model-parent=${model.parent} model-child=${model.child} dispatch=${disposition} lane-failed=${failed}${catalog ? ` ${catalog}` : ''}`;
+}
+
+async function backgroundProfile() {
+  const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-background-runtime-')));
+  const workspace = join(profile, 'workspace');
+  // The background fixture uses only built-in roles; stop ancestor discovery at its own catalog.
+  await Promise.all([
+    mkdir(join(workspace, '.stepcode', 'agents'), { recursive: true }),
+    mkdir(join(profile, 'agent', 'agents'), { recursive: true }),
+  ]);
+  return { profile, workspace };
 }
 
 function backgroundSlotStatuses(events: readonly RuntimeEvent[], slots: ReadonlyMap<string, unknown>): BackgroundSlotStatus[] {
@@ -123,9 +138,7 @@ test('background capacity diagnostics retain early termination and allowlist rej
 
 for (const outcome of ['complete', 'suspend', 'control', 'reply', 'retry', 'plan'] as const) {
 test(`pinned RPC background lane survives parent end and navigation: ${outcome}`, { timeout: outcome === 'retry' ? 90000 : 60000 }, async t => {
-  const profile = await mkdtemp(join(tmpdir(), 'desktop-background-runtime-'));
-  const workspace = join(profile, 'workspace');
-  await mkdir(workspace);
+  const { profile, workspace } = await backgroundProfile();
   let releaseChild!: () => void;
   const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let releaseOther!: () => void, releaseParent!: () => void;
@@ -571,9 +584,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
 }
 
 test('legal agent_send reply resumes a lane: real tool array, derived running, completed after release', { timeout: 60000 }, async () => {
-  const profile = await mkdtemp(join(tmpdir(), 'desktop-background-runtime-'));
-  const workspace = join(profile, 'workspace');
-  await mkdir(workspace);
+  const { profile, workspace } = await backgroundProfile();
   let releaseChild!: () => void;
   const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let releaseReply!: () => void;
@@ -690,9 +701,7 @@ test('legal agent_send reply resumes a lane: real tool array, derived running, c
 });
 
 test('suspended background lane stays gone on reopen: native lanes empty, known-empty cache, unknown projection, untouched JSONL', { timeout: 60000 }, async () => {
-  const profile = await mkdtemp(join(tmpdir(), 'desktop-background-runtime-'));
-  const workspace = join(profile, 'workspace');
-  await mkdir(workspace);
+  const { profile, workspace } = await backgroundProfile();
   let releaseChild!: () => void;
   const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
   let childRequested = false, modelRequests = 0;

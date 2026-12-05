@@ -2132,7 +2132,7 @@ index c3c2500a7e01da6e8d054e351e4b12ee6fd3f0f3..a483ebdde7deabef2b8349aea6b848c6
  
  export interface StepSubagentResultRecord extends StepSubagentRunResult {
 diff --git a/packages/coding-agent/src/features/subagent/execute.ts b/packages/coding-agent/src/features/subagent/execute.ts
-index d3323f2bd48fe18637d03f061095f7f74d93839b..ae1796a78563f0e1b953b8d19fd58c4344d70085 100644
+index 7edd5c236d5c00a4daafff241a637313cbbc9a6c..96da330dc9db9c3999b5d237b91cbca1238c6050 100644
 --- a/packages/coding-agent/src/features/subagent/execute.ts
 +++ b/packages/coding-agent/src/features/subagent/execute.ts
 @@ -11,6 +11,7 @@ import path from "node:path";
@@ -2143,7 +2143,7 @@ index d3323f2bd48fe18637d03f061095f7f74d93839b..ae1796a78563f0e1b953b8d19fd58c43
  import type { ExtensionContext } from "../../core/extensions/types.ts";
  import { readDesktopPluginInstallationReceipt } from "../../step/desktop-plugin-installation.ts";
  import { type StepTelemetryReporter, trackStepTelemetry } from "../../step/telemetry.ts";
-@@ -776,6 +777,9 @@ export async function runPreparedSubagent(
+@@ -794,6 +795,9 @@ export async function runPreparedSubagent(
  	if (signal?.aborted) return rejectPreparedSubagentRun(prepared, "Subagent delegation was aborted before it started.");
  	const parentCwd = ctx.cwd,
  		parentSessionId = ctx.sessionManager?.getSessionId?.();
@@ -2153,7 +2153,7 @@ index d3323f2bd48fe18637d03f061095f7f74d93839b..ae1796a78563f0e1b953b8d19fd58c43
  	const { mode, scope, discovery, tasks } = prepared;
  	let desktopRoleModels: ReadonlyMap<string, DesktopSubagentModel> | undefined;
  	try {
-@@ -982,7 +986,7 @@ export async function runPreparedSubagent(
+@@ -1000,7 +1004,7 @@ export async function runPreparedSubagent(
  			signal?.throwIfAborted();
  			if (task.isolateWorkspace) {
  				try {
@@ -2162,7 +2162,7 @@ index d3323f2bd48fe18637d03f061095f7f74d93839b..ae1796a78563f0e1b953b8d19fd58c43
  				} catch (error) {
  					if (!signal?.aborted) throw error;
  					const message = error instanceof Error ? error.message : String(error);
-@@ -1037,6 +1041,7 @@ export async function runPreparedSubagent(
+@@ -1055,6 +1059,7 @@ export async function runPreparedSubagent(
  			const child = await options.runner({
  				parentCwd,
  				parentSessionId,

@@ -2168,7 +2168,7 @@ index 0000000000000000000000000000000000000000..23030b19ee8d5fe0555a675bcf9a0858
 +	return resolveDesktopRoleName(duringRequest, current, name, expectedId);
 +}
 diff --git a/packages/coding-agent/src/features/subagent/execute.ts b/packages/coding-agent/src/features/subagent/execute.ts
-index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f74d93839b 100644
+index 003de71735c6da3d1b353328baca866ceb1a2a26..7edd5c236d5c00a4daafff241a637313cbbc9a6c 100644
 --- a/packages/coding-agent/src/features/subagent/execute.ts
 +++ b/packages/coding-agent/src/features/subagent/execute.ts
 @@ -12,6 +12,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@step-harness/age
@@ -2317,7 +2317,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  	);
  }
  
-@@ -282,14 +319,156 @@ export interface PreparedSubagentRun {
+@@ -282,14 +319,173 @@ export interface PreparedSubagentRun {
  	scope: StepAgentScope;
  	discovery: StepAgentDiscoveryResult;
  	tasks: StepSubagentTaskInput[];
@@ -2359,6 +2359,19 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +	directory: DesktopRoleDirectorySnapshot;
 +}
 +
++const incompleteCatalog = "Subagent catalog could not be read completely";
++
++class DesktopCatalogReadError extends Error {
++	constructor(scope: "user" | "project", error: unknown) {
++		const code = (error as NodeJS.ErrnoException | null)?.code;
++		const reason = code === "ENOENT" ? "missing"
++			: code === "EACCES" || code === "EPERM" ? "access-denied"
++			: code === "ENOTDIR" || code === "ELOOP" ? "invalid-path"
++			: code === "EIO" ? "io" : "unavailable";
++		super(`${incompleteCatalog} (${scope}: ${reason})`);
++	}
++}
++
 +async function readDesktopDiscovery(
 +	ctx: ExtensionContext,
 +	options: SubagentExecutionOptions,
@@ -2372,10 +2385,14 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +		strictDesktopPersonal: true,
 +		strictDesktopCatalog: true,
 +	};
-+	const [user, project] = await Promise.all([
-+		discoverStepAgents(ctx.cwd, { ...base, scope: "user" }),
-+		discoverStepAgents(ctx.cwd, { ...base, scope: "project" }),
-+	]);
++	const read = async (scope: "user" | "project") => {
++		try {
++			return await discoverStepAgents(ctx.cwd, { ...base, scope });
++		} catch (error) {
++			throw new DesktopCatalogReadError(scope, error);
++		}
++	};
++	const [user, project] = await Promise.all([read("user"), read("project")]);
 +	const directory = mergeDesktopRoleDirectories(
 +		desktopRoleDirectoryFromDiscovery(user),
 +		desktopRoleDirectoryFromDiscovery(project),
@@ -2474,7 +2491,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  /**
   * Everything that can reject a call before any child starts: discovery, mode
   * selection, the batch-size limit, and project-agent confirmation. With
-@@ -301,71 +480,266 @@ export async function prepareSubagentRun(
+@@ -301,71 +497,267 @@ export async function prepareSubagentRun(
  	params: SubagentParams,
  	ctx: ExtensionContext,
  	options: SubagentExecutionOptions,
@@ -2520,7 +2537,8 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +	});
 +	const aborted = "Subagent delegation was aborted before it started.";
 +	const changedSession = "The session changed while the role was being checked. No subagent was started.";
-+	const incomplete = "Subagent catalog could not be read completely. No subagent was started; check the catalog and retry.";
++	const incomplete = (error?: unknown) =>
++		`${error instanceof DesktopCatalogReadError ? error.message : incompleteCatalog}. No subagent was started; check the catalog and retry.`;
 +	const unavailable = "The plugin installation could not be verified. No subagent was started.";
 +	let desktop: DesktopDiscovery | undefined;
 +	try {
@@ -2537,7 +2555,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +		}
 +	} catch (error) {
 +		if (!desktopStorage) throw error;
-+		return reject(incomplete);
++		return reject(incomplete(error));
 +	}
  	if (modeCount !== 1) {
 -		const details = buildDetails("single", discovery, scope, []);
@@ -2586,12 +2604,15 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +		const unknown = [...new Set(tasks.filter((task) => !resolveStepAgent(discovery.agents, task.agent)).map((task) => task.agent))];
 +		if (preflight.requireKnownAgents && unknown.length > 0) {
 +			return reject(`Unknown agent${unknown.length > 1 ? "s" : ""}: ${unknown.map((name) => `"${name}"`).join(", ")}. Available agents: ${formatStepAgentCatalog(discovery.agents)}`);
-+		}
+ 		}
 +		if (!(await confirmProjectAgents(ctx, params, discovery, tasks, false, preflight.signal))) {
 +			return reject("Canceled: project-local agents not approved.");
 +		}
 +		return { ok: true, run: { mode, scope, discovery, tasks } };
-+	}
+ 	}
+-	if (!(await confirmProjectAgents(ctx, params, discovery, tasks))) {
+-		const details = buildDetails(mode, discovery, scope, []);
+-		return { ok: false, result: makeToolResult(details, "Canceled: project-local agents not approved.", true) };
 +
 +	const sessionId = ctx.sessionManager.getSessionId();
 +	const cwd = ctx.cwd;
@@ -2605,7 +2626,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +	const initialError = stateError();
 +	if (initialError) return reject(initialError);
 +	const requestDirectory = desktopDirectoryForRequest(preflight.roleSnapshot);
-+	if (preflight.roleSnapshot && !requestDirectory) return reject(incomplete);
++	if (preflight.roleSnapshot && !requestDirectory) return reject(incomplete());
 +	const checks: Array<{ name: string; candidates: DesktopRoleEntry[]; selected: DesktopRoleEntry }> = [];
 +	const selectedTasks: StepSubagentTaskInput[] = [];
 +	for (const task of tasks) {
@@ -2679,7 +2700,8 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +			...((agent.source === "personal" || agent.source === "plugin") && selected.displayName
 +				? { displayName: selected.displayName } : {}),
 +		});
-+	}
+ 	}
+-	return { ok: true, run: { mode, scope, discovery, tasks } };
 +	tasks = selectedTasks;
 +	const projectSelected = tasks.some((task) => task.agentSource === "project");
 +	const requiresProjectTrust = preflight.continuation?.requiresProjectTrust ??
@@ -2690,8 +2712,8 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +		let latest: DesktopDiscovery;
 +		try {
 +			latest = await readDesktopDiscovery(ctx, options, desktopStorage);
-+		} catch {
-+			return incomplete;
++		} catch (error) {
++			return incomplete(error);
 +		}
 +		const afterRead = stateError(signal);
 +		if (afterRead) return afterRead;
@@ -2745,18 +2767,14 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
 +		} catch (error) {
 +			const why = error instanceof Error ? error.message : "authorization unavailable";
 +			return reject(`Cannot dispatch ${agent.name}: ${why}`);
- 		}
- 	}
--	if (!(await confirmProjectAgents(ctx, params, discovery, tasks))) {
--		const details = buildDetails(mode, discovery, scope, []);
--		return { ok: false, result: makeToolResult(details, "Canceled: project-local agents not approved.", true) };
++		}
++	}
 +	const finalError = await validateBeforeStart();
 +	if (finalError) return reject(finalError);
 +	const desktopModelContexts = agents.map((agent) => desktopModelContext(agent, ctx, models));
 +	if (preflight.continuation && desktopModelContexts[0] !== preflight.continuation.modelContext) {
 +		return reject("The background role model changed. Start a new subagent call.");
- 	}
--	return { ok: true, run: { mode, scope, discovery, tasks } };
++	}
 +	const effectiveScope: StepAgentScope = projectSelected
 +		? tasks.some((task) => task.agentSource === "personal" || task.agentSource === "user") ? "both" : "project"
 +		: scope === "project" && tasks.some((task) => task.agentSource === "personal" || task.agentSource === "user")
@@ -2787,7 +2805,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  }
  
  export async function executeSubagent(
-@@ -376,9 +750,11 @@ export async function executeSubagent(
+@@ -376,9 +768,11 @@ export async function executeSubagent(
  	options: SubagentExecutionOptions,
  	laneRuntime?: StepSubagentLaneRuntime,
  	parentToolCallId?: string,
@@ -2800,7 +2818,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  	return runPreparedSubagent(
  		parentToolCallId ? { ...preflight.run, parentToolCallId } : preflight.run,
  		signal,
-@@ -397,14 +773,32 @@ export async function runPreparedSubagent(
+@@ -397,14 +791,32 @@ export async function runPreparedSubagent(
  	options: SubagentExecutionOptions,
  	laneRuntime?: StepSubagentLaneRuntime,
  ): Promise<AgentToolResult<StepSubagentDetails>> {
@@ -2835,7 +2853,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  	let lastFrameAt = 0;
  	let pendingFrame: ReturnType<typeof setTimeout> | undefined;
  	const execution = laneRuntime ? "background" : "blocking";
-@@ -478,7 +872,9 @@ export async function runPreparedSubagent(
+@@ -478,7 +890,9 @@ export async function runPreparedSubagent(
  		index: number,
  		admission?: WorkflowSemaphore,
  	): Promise<StepSubagentResultRecord> => {
@@ -2846,7 +2864,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  		if (!agent) {
  			const failed = makeFailureResult(
  				task.agent,
-@@ -499,6 +895,7 @@ export async function runPreparedSubagent(
+@@ -499,6 +913,7 @@ export async function runPreparedSubagent(
  					task.task,
  					`Configured model unavailable for ${agent.name}: ${agent.model}. Choose another model in Desktop settings. No fallback model was used.`,
  					agent.source,
@@ -2854,7 +2872,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  				);
  				records[index] = failed;
  				emit(mode);
-@@ -526,7 +923,7 @@ export async function runPreparedSubagent(
+@@ -526,7 +941,7 @@ export async function runPreparedSubagent(
  						stopReason: "aborted",
  						errorMessage: error instanceof Error ? error.message : String(error),
  					},
@@ -2863,7 +2881,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  				);
  				records[index] = aborted;
  				emit(mode);
-@@ -540,25 +937,60 @@ export async function runPreparedSubagent(
+@@ -540,25 +955,60 @@ export async function runPreparedSubagent(
  				? laneRuntime.sessionId
  				: `${laneRuntime.sessionId}-${index}`
  			: `${SUBAGENT_SESSION_ID_PREFIX}${randomUUID()}`;
@@ -2936,7 +2954,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  			const withSession = (result: StepSubagentRunResult): StepSubagentRunResult => ({
  				...result,
  				sessionId,
-@@ -580,6 +1012,7 @@ export async function runPreparedSubagent(
+@@ -580,6 +1030,7 @@ export async function runPreparedSubagent(
  					seenResponses.add(key);
  					laneRuntime.onCompletedResponse({
  						agent: agent.name,
@@ -2944,7 +2962,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  						task: task.task,
  						taskIndex: index,
  						sessionId,
-@@ -592,6 +1025,7 @@ export async function runPreparedSubagent(
+@@ -592,6 +1043,7 @@ export async function runPreparedSubagent(
  				retainCompletedResponses(partial);
  				records[index] = resultRecord(agent.name, task.task, withSession(partial), {
  					agentSource: agent.source,
@@ -2952,7 +2970,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  					worktreePath: worktree?.path,
  					worktreeBranch: worktree?.branch,
  				});
-@@ -622,6 +1056,7 @@ export async function runPreparedSubagent(
+@@ -622,6 +1074,7 @@ export async function runPreparedSubagent(
  						}
  					: {}),
  				signal,
@@ -2960,7 +2978,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  				onUpdate: update,
  				onNeedsInput: laneRuntime?.onNeedsInput,
  				onChildRespawn: laneRuntime?.onChildRespawn,
-@@ -644,6 +1079,7 @@ export async function runPreparedSubagent(
+@@ -644,6 +1097,7 @@ export async function runPreparedSubagent(
  			retainCompletedResponses(child);
  			const completed = resultRecord(agent.name, task.task, withSession(child), {
  				agentSource: agent.source,
@@ -2968,7 +2986,7 @@ index 003de71735c6da3d1b353328baca866ceb1a2a26..d3323f2bd48fe18637d03f061095f7f7
  				worktreePath: worktree?.path,
  				worktreeBranch: worktree?.branch,
  			});
-@@ -658,7 +1094,7 @@ export async function runPreparedSubagent(
+@@ -658,7 +1112,7 @@ export async function runPreparedSubagent(
  			if (worktree && task.retainWorktree === false) await worktree.cleanup().catch(() => undefined);
  			const message = error instanceof Error ? error.message : String(error);
  			const failed = {

@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "c1ae4d06a3055fdede1b8962b6aea065bb8da616",
+  "patch": "077d20ef46cbcd491ae91640a289b5e9726938c2",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -22,7 +22,7 @@
     "packages/coding-agent/src/features/step-runtime-git-observation.ts": "836c9b23ae8393d79909792fb489250d1203b8b0",
     "packages/coding-agent/src/features/step-schedule.ts": "a87dd28c905c67ec97f358344152fae85141d0b9",
     "packages/coding-agent/src/features/step-subagent.ts": "a483ebdde7deabef2b8349aea6b848c6456ce00b",
-    "packages/coding-agent/src/features/subagent/execute.ts": "ae1796a78563f0e1b953b8d19fd58c4344d70085",
+    "packages/coding-agent/src/features/subagent/execute.ts": "96da330dc9db9c3999b5d237b91cbca1238c6050",
     "packages/coding-agent/src/features/subagent/helpers.ts": "3e12b83543942e8a2b254173f25cae1fbd9ff585",
     "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "def0d718d11ece51c1a9b3904abfafbfa0eff019",
     "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "dce184bf4fdc75e1bc7d8dfa2e23f135dd198def",

@@ -13,7 +13,7 @@
     "step-code-desktop-usage-recency.patch": "f625d8e608111c0d62f023b667066dd53a64ba8a",
     "step-code-desktop-usage-ledger.patch": "0a8f2f79a3836f525b31d49bbff81e29cb2b4725",
     "step-code-desktop-hooks.patch": "b9ae03f1d654502c95b95545d609ed79280fe02a",
-    "step-code-desktop-subagent-display-names.patch": "f161c4a7e58aa855733ad292ba7b06576b085b9b"
+    "step-code-desktop-subagent-display-names.patch": "fd091c0bfc56ac17809865e05c78e2d11999be3a"
   },
   "patchIds": [
     "windows-build",
@@ -179,7 +179,7 @@
     "packages/coding-agent/src/features/subagent/desktop-role-models.ts": "ae2e4e676b26c27d15f6a2b80b6fd97efe76f8ed",
     "packages/coding-agent/src/features/subagent/desktop-role-names.ts": "23030b19ee8d5fe0555a675bcf9a085847e7e93a",
     "packages/coding-agent/src/features/subagent/display-text.ts": "93444f6aac6244c727f944dee9cbf7cc4db3a893",
-    "packages/coding-agent/src/features/subagent/execute.ts": "d3323f2bd48fe18637d03f061095f7f74d93839b",
+    "packages/coding-agent/src/features/subagent/execute.ts": "7edd5c236d5c00a4daafff241a637313cbbc9a6c",
     "packages/coding-agent/src/features/subagent/lane-events.ts": "079567acbaccff59d9b08e72cbbd4b9d63015f69",
     "packages/coding-agent/src/features/subagent/lane-lifecycle.ts": "e7ef336e6fec4d559cad94e3de16021e396b5134",
     "packages/coding-agent/src/features/subagent/plugin-role-authority.ts": "115e222c189a6506c654bdbf77191aae29e7ed4e",

@@ -19,7 +19,7 @@ function fixture(run: (parent: string) => void) {
 function runChild(parent: string, { keep = false, ending = '', beforeImport = '', status = 0 } = {}) {
   const script = [
     beforeImport,
-    `const { mkdtemp, removeTestProfile } = await import(${JSON.stringify(helperUrl)});`,
+    `const { mkdtemp, removeTestProfile, retainTestProfile } = await import(${JSON.stringify(helperUrl)});`,
     `const profile = await mkdtemp(${JSON.stringify(join(parent, 'profile-'))});`,
     'console.log(JSON.stringify({ profile }));',
     ending,
@@ -71,6 +71,22 @@ test('retention applies to explicit cleanup and reports each exact path once', (
   assert.equal(statSync(profile).isDirectory(), true);
   assert.equal(stderr.split(`Retained test profile: ${realpathSync.native(profile)}\n`).length - 1, 1);
 }));
+
+for (const status of [0, 1]) {
+  test(`explicit retention protects only the selected profile at exit ${status}`, () => fixture(parent => {
+    const { profiles: [retained, removed], stderr } = runChild(parent, { status, ending: [
+      "const assert = (await import('node:assert/strict')).default;",
+      `assert.throws(() => retainTestProfile(${JSON.stringify(parent)}), /Unregistered test profile/);`,
+      `const sibling = await mkdtemp(${JSON.stringify(join(parent, 'sibling-'))});`,
+      'console.log(JSON.stringify({ profile: sibling }));',
+      'retainTestProfile(profile);',
+      status ? 'process.exit(1);' : '',
+    ].join('\n') });
+    assert.equal(statSync(retained).isDirectory(), true);
+    assert.throws(() => statSync(removed), { code: 'ENOENT' });
+    assert.equal(stderr, `Retained test profile: ${realpathSync.native(retained)}\n`);
+  }));
+}
 
 test('unregistered paths are refused without touching their contents', () => fixture(parent => {
   const unrelated = join(parent, 'existing.txt');

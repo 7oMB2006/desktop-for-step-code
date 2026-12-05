@@ -14,7 +14,7 @@ import {
   challenge, fixtureMcpDeclaration, fixtureModel, readJson, seedFixtureSession, text, wait, within, writeJson,
 } from './resident-executor-fixture.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
-import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { sha256, sha256Tree } from './verification-artifacts.mjs';
 
 const args = process.argv.slice(2);
@@ -108,7 +108,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
 Object.assign(env, {
   DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
   DESKTOP_STEPPAGE_BUNDLE: join(fixtureRoot, 'absent-steppage.mjs'),
-  HOME: home, APPDATA: appData, LOCALAPPDATA: localAppData,
+  HOME: home, USERPROFILE: home, APPDATA: appData, LOCALAPPDATA: localAppData,
   TEMP: temporary, TMP: temporary, TMPDIR: temporary,
   GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
 });
@@ -128,6 +128,45 @@ function alive(pid) {
   assert.ok(pidValid(pid));
   try { process.kill(pid, 0); return true; }
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+}
+
+const launcherOpen = child => pidValid(child?.pid) && child.exitCode === null && child.signalCode === null && !child.killed;
+
+// Playwright starts packaged Electron through cmd.exe on Windows. Bind the
+// native main PID to its live launcher and exact executable independently of IPC.
+async function ownedMain(launcher, build, stopPid) {
+  assert.ok(launcherOpen(launcher), 'Playwright launcher is not live');
+  if (stopPid !== undefined) assert.ok(pidValid(stopPid));
+  const { stdout } = await ps([
+    "$ErrorActionPreference = 'Stop'",
+    `$rootPid = ${launcher.pid}`,
+    `$exe = '${build.exe.replaceAll("'", "''")}'`,
+    '$fields = "ProcessId", "ParentProcessId", "ExecutablePath", "CreationDate"',
+    '$root = Get-CimInstance Win32_Process -Filter "ProcessId = $rootPid" -Property $fields',
+    `if (!$root.CreationDate -or $root.ParentProcessId -ne ${process.pid}) { throw 'Launcher is not an owned process' }`,
+    '$matches = if ($root.ExecutablePath -ieq $exe) { $root } else {',
+    '  Get-CimInstance Win32_Process -Filter "ParentProcessId = $rootPid" -Property $fields | Where-Object {',
+    '    $_.ExecutablePath -ieq $exe -and $_.CreationDate -and $_.CreationDate -ge $root.CreationDate',
+    '  }',
+    '}',
+    "if (@($matches).Count -ne 1) { throw 'Expected one owned Electron main with the exact executable' }",
+    '$main = @($matches)[0]',
+    ...(stopPid === undefined ? [] : [
+      `if ($main.ProcessId -ne ${stopPid}) { throw 'Electron main changed before cleanup' }`,
+      '$target = [Diagnostics.Process]::GetProcessById([int]$main.ProcessId)',
+      'try {',
+      '  $null = $target.SafeHandle',
+      '  $age = ($target.StartTime.ToUniversalTime() - $main.CreationDate.ToUniversalTime()).Ticks',
+      "  if ([Math]::Abs($age) -ge 10) { throw 'Electron main creation time changed before cleanup' }",
+      '  $target.Kill()',
+      '} finally { $target.Dispose() }',
+    ]),
+    '[int]$main.ProcessId',
+  ].join('\n'));
+  const pid = Number(stdout.trim());
+  assert.ok(pidValid(pid));
+  if (stopPid === undefined) assert.ok(launcherOpen(launcher), 'Playwright launcher exited during ownership proof');
+  return pid;
 }
 
 // Stock can register its production shortcut and toast activator by probing
@@ -200,25 +239,30 @@ async function ownedProcesses(owner) {
 const residentArgs = /(?:^|\s)"?--desktop-resident-stdio"?(?=\s|$)/;
 const legacyArgs = /(?:^|\s)"?--mode"?\s+"?rpc"?(?=\s|$)/;
 const jobArgs = /(?:^|\s)"?launch"?\s+"?(Local\\DFSC-[a-f0-9-]{36})"?\s+"?([1-9]\d*)"?\s+"?[1-9]\d{0,18}"?(?=\s|$)/;
-let app, page, current, model, shellBefore, baselinePlugin;
-let profileVerified = false;
+let app, page, launcher, current, currentBuild, closingPids, model, shellBefore, baselinePlugin;
+let profileVerified = false, launching = false;
 const pageErrors = [];
 
 async function launch(label, build, active) {
   mark(label);
   assert.equal(app, undefined, 'Close the previous fixture before relaunching its profile');
+  currentBuild = build;
+  launching = true;
   app = await electron.launch({ executablePath: build.exe, cwd: workspace, env, timeout: 60_000 });
+  launching = false;
+  launcher = app.process();
+  current = { label, active: active ?? 'stock', launcherPid: launcher.pid, routes: [] };
+  report.launches.push(current);
   const identity = await app.evaluate(({ app }) => ({
     pid: process.pid, executable: process.execPath, asar: app.getAppPath(), profile: app.getPath('userData'), packaged: app.isPackaged,
   }));
-  assert.equal(identity.pid, app.process().pid);
+  current.pid = identity.pid;
   assert.equal(identity.packaged, true);
   equalPath(await realpath(identity.profile), profile);
   equalPath(await realpath(identity.executable), build.exe);
   equalPath(await realpath(identity.asar), build.asar);
+  assert.equal(identity.pid, await ownedMain(launcher, build), 'Playwright must control this exact Windows Electron main process');
   profileVerified = true;
-  current = { label, active: active ?? 'stock', pid: identity.pid, routes: [] };
-  report.launches.push(current);
   page = await app.firstWindow({ timeout: 60_000 });
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.waitForURL(url => url.protocol === 'file:' && url.pathname.endsWith('/app.asar/dist/renderer/index.html'),
@@ -287,16 +331,53 @@ async function challengeRoute(route) {
   }
 }
 
+function routePids() {
+  return current.routes.flatMap(route => [route.runtime, route.wrapper, route.keeper, route.member.pid, route.member.child.pid].filter(Boolean));
+}
+
+function fixtureProcessPids(rows, build) {
+  // A system input method can start under the Electron PID. Only processes
+  // from our packages or with our fixture path are under this runner's control.
+  return rows.filter(row => row.ExecutablePath && contains(dirname(build.exe), row.ExecutablePath)
+    || row.CommandLine?.toLowerCase().includes(fixtureRoot.toLowerCase())).map(row => row.ProcessId);
+}
+
+async function closeFailedLaunch() {
+  if (launcherOpen(launcher)) {
+    const main = await ownedMain(launcher, currentBuild);
+    const rows = await ownedProcesses(main);
+    closingPids = new Set([...(closingPids ?? []), launcher.pid, main, ...fixtureProcessPids(rows, currentBuild), ...routePids()]);
+    if (profileVerified && main === current.pid) {
+      try { await closeDesktopFixtureAndWait(app); }
+      catch (error) {
+        report.gracefulCleanupError = error.message;
+        if (launcherOpen(launcher)) await ownedMain(launcher, currentBuild, main);
+      }
+    } else {
+      // Do not send quit IPC to a connection whose package and profile failed validation.
+      await ownedMain(launcher, currentBuild, main);
+    }
+  }
+  assert.ok(closingPids, 'No verified process tree was captured before the launcher exited');
+  await waitForProcessExit('failed launch process tree');
+}
+
+async function waitForProcessExit(label) {
+  const timeout = 45_000;
+  await wait(() => [...closingPids].every(pid => !alive(pid)), `${label} to retire`, timeout).catch(error => {
+    throw new Error(`${error.message}; remaining PIDs: ${[...closingPids].filter(alive).join(', ')}`, { cause: error });
+  });
+}
+
 async function quit(build) {
   const rows = await ownedProcesses(current.pid);
   if (current.active !== 'resident')
     assert.ok(!rows.some(row => residentArgs.test(row.CommandLine ?? '')), 'Legacy launch started a resident host');
-  const pids = new Set([current.pid, ...rows.map(row => row.ProcessId),
-    ...current.routes.flatMap(route => [route.runtime, route.wrapper, route.keeper, route.member.pid, route.member.child.pid].filter(Boolean))]);
+  closingPids = new Set([current.launcherPid, current.pid, ...fixtureProcessPids(rows, build), ...routePids()]);
   const jobs = new Set(current.routes.map(route => route.job).filter(Boolean));
   await closeDesktopFixtureAndWait(app, 60_000);
-  assert.equal(app.process().exitCode, 0, 'Electron must quit normally');
-  await wait(() => [...pids].every(pid => !alive(pid)), 'all original Electron descendants to retire', 45_000);
+  assert.equal(launcher.exitCode, 0, 'Electron must quit normally');
+  await waitForProcessExit('the launcher and all owned fixture processes');
   for (const job of jobs)
     await wait(async () => await exec(build.helper, ['verify-empty', job]).then(() => false, error => {
       if (error.code === 2) return true;
@@ -304,8 +385,8 @@ async function quit(build) {
       throw error;
     }), 'generation Job name to retire');
   await assert.rejects(lstat(join(storage, 'bvr', 'host.json')), { code: 'ENOENT' });
-  current.normalQuit = { pids: [...pids], jobs: [...jobs] };
-  app = page = undefined;
+  current.normalQuit = { pids: [...closingPids], jobs: [...jobs] };
+  app = page = launcher = currentBuild = closingPids = undefined;
   profileVerified = false;
   assert.equal(await shellFingerprint(), shellBefore, 'Fixture changed production Windows shortcut or toast registration');
   assert.deepEqual(pageErrors, []);
@@ -387,7 +468,13 @@ const modeName = { legacy: 'Per-session CLI', resident: 'Resident runtime' };
 async function toggle(active, desired, before) {
   const input = page.locator('.composer > .composer-input');
   const draft = `Unsent daily runtime fixture: ${desired}`;
-  await input.fill(draft);
+  assert.equal(await input.evaluate(element => element.value), '');
+  await input.evaluate((element, value) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', value);
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  }, draft);
+  assert.equal(await input.evaluate(element => element.value), draft);
   await page.locator('.sidebar-settings').click();
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
   await settings.getByRole('navigation', { name: 'Settings categories' }).getByRole('button', { name: 'General', exact: true }).click();
@@ -407,13 +494,14 @@ async function toggle(active, desired, before) {
   await page.screenshot({ path: join(evidence, `next-${desired}.png`) });
   await settings.getByRole('button', { name: 'Close', exact: true }).click();
   await settings.waitFor({ state: 'hidden' });
-  assert.equal(await input.inputValue(), draft, 'Changing the next-launch mode must preserve the live draft');
-  await input.clear();
+  assert.equal(await input.evaluate(element => element.value), draft, 'Changing the next-launch mode must preserve the live draft');
   assert.deepEqual(await readJson(modeFile), { mode: desired });
   const after = await snapshot();
   assert.deepEqual(after.runtimeExecution, { available: true, active, desired });
   for (const { route, runtimeId } of before) {
-    assert.ok(after.runtimes.some(row => row.runtimeId === runtimeId && row.status === 'connected'));
+    const summary = after.runtimes.find(row => row.runtimeId === runtimeId);
+    assert.ok(summary && ['idle', 'completed'].includes(summary.status),
+      'A settled session must keep its original runtime after changing the preference');
     await challengeRoute(route);
   }
   current.next = { mode: desired, unsentDraftPreserved: true };
@@ -500,6 +588,7 @@ try {
   const legacyFallback = await turn(candidate, fallback, a, 'legacy', 'unsupported extension runs in a dedicated CLI');
   assert.equal(await readFile(extensionMarker, 'utf8'), 'legacy extension evaluated');
   assert.notEqual(legacyFallback.route.runtime, residentA.route.runtime);
+  assert.equal(await open(a), residentA.runtimeId, 'Returning from the fallback workspace must reuse the resident session');
   await toggle('resident', 'legacy', [residentA, residentB, legacyFallback]);
   await quit(candidate);
   await assertPersisted();
@@ -533,13 +622,13 @@ try {
     for (const nonce of await readdir(tracks).catch(() => [])) {
       if (/^[a-f0-9-]{36}$/.test(nonce)) await writeFile(join(tracks, nonce, 'release'), '').catch(() => {});
     }
-    if (app.process().exitCode === null) {
-      if (profileVerified) await closeDesktopFixtureAndWait(app).catch(error => {
-        report.cleanupError = error.message;
-        app.process().kill();
-      });
-      else app.process().kill();
-    }
+    await closeFailedLaunch().catch(error => {
+      report.cleanupError = error.message;
+      report.retainedProfile = retainTestProfile(fixtureRoot);
+    });
+  } else if (launching) {
+    report.cleanupError = 'Playwright launch failed before returning an owned process handle';
+    report.retainedProfile = retainTestProfile(fixtureRoot);
   }
   if (failure && shellBefore) {
     try {
@@ -549,7 +638,13 @@ try {
   }
   await model?.close();
   await writeFile(join(evidence, 'resident-daily-opt-in.json'), `${JSON.stringify(report, null, 2)}\n`);
-  await removeTestProfile(fixtureRoot);
+  if (!report.retainedProfile) await removeTestProfile(fixtureRoot);
 }
 if (failure) throw failure;
-console.log('[resident-daily] passed: same-profile update, restart-only opt-in, native session ownership, compatible fallback, rollback and clean quit');
+// Windows Playwright may retain a controller handle after the browser and
+// its launcher have exited. Finish only after the receipt and cleanup above.
+await new Promise((done, reject) => {
+  process.stdout.write('[resident-daily] passed: same-profile update, restart-only opt-in, native session ownership, compatible fallback, rollback and clean quit\n',
+    error => error ? reject(error) : done());
+});
+process.exit(0);

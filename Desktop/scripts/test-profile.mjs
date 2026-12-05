@@ -18,23 +18,42 @@ export async function mkdtemp(prefix, options) {
 }
 
 function reportRetainedPaths() {
-  for (const profile of profiles) {
-    if (reportedProfiles.has(profile)) continue;
-    process.stderr.write(`Retained test profile: ${profile}\n`);
-    reportedProfiles.add(profile);
-  }
+  for (const profile of profiles) reportRetainedPath(profile);
+}
+
+function reportRetainedPath(profile) {
+  if (reportedProfiles.has(profile)) return;
+  process.stderr.write(`Retained test profile: ${profile}\n`);
+  reportedProfiles.add(profile);
+}
+
+function registeredTestProfile(profile) {
+  const registered = aliases.get(profile) ?? profile;
+  if (!profiles.has(registered)) throw new Error(`Unregistered test profile: ${profile}`);
+  return registered;
+}
+
+function forgetTestProfile(registered) {
+  profiles.delete(registered);
+  for (const [alias, target] of aliases) if (target === registered) aliases.delete(alias);
+}
+
+// A runner that could not certify process exit must not remove a live profile.
+export function retainTestProfile(profile) {
+  const registered = registeredTestProfile(profile);
+  reportRetainedPath(registered);
+  forgetTestProfile(registered);
+  return registered;
 }
 
 export async function removeTestProfile(profile) {
-  const registered = aliases.get(profile) ?? profile;
-  if (!profiles.has(registered)) throw new Error(`Unregistered test profile: ${profile}`);
+  const registered = registeredTestProfile(profile);
   if (keepProfiles) {
     reportRetainedPaths();
     return;
   }
   await rm(registered, removalOptions);
-  profiles.delete(registered);
-  for (const [alias, target] of aliases) if (target === registered) aliases.delete(alias);
+  forgetTestProfile(registered);
 }
 
 function reportFailure(profile, error) {

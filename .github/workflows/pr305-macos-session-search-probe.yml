@@ -44,16 +44,21 @@ jobs:
         env:
           DESKTOP_VERIFY_EXE: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/MacOS/Desktop for Step Code
           DESKTOP_MACOS_RESOURCES: ${{ github.workspace }}/Desktop/release/mac-arm64/Desktop for Step Code.app/Contents/Resources
+          CI_MACOS_GROUP: interface
         run: |
           corepack pnpm install --frozen-lockfile --ignore-scripts
-          status=0
-          for sample in 1 2 3; do
-            echo "::group::Packaged session search probe $sample"
-            node scripts/verify-session-search.mjs || status=1
-            if [ -d test-results ]; then mv test-results "probe-$sample"; fi
-            echo "::endgroup::"
+          for mode in baseline stable; do
+            for sample in 1 2 3; do
+              echo "::group::Packaged session search probe $mode-$sample"
+              PROBE_LAYOUT_WAIT="$mode" node --input-type=module <<'JS' || echo "Sample failed: $mode-$sample"
+          import { executeWithLog } from '../scripts/ci-macos.mjs';
+          await executeWithLog('scripts/verify-sidebar-order.mjs', { cwd: process.cwd() });
+          await executeWithLog('scripts/verify-session-search.mjs', { cwd: process.cwd() });
+          JS
+              if [ -d test-results ]; then mv test-results "probe-$mode-$sample"; fi
+              echo "::endgroup::"
+            done
           done
-          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

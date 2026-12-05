@@ -60,19 +60,9 @@ let getHitProbe;
 try {
   const page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
-  const cdp = await page.context().newCDPSession(page);
-  await page.evaluate(() => {
-    window.sessionSearchHitEvents = [];
-    for (const type of ['pointerdown', 'mousedown', 'contextmenu']) document.addEventListener(type, event => {
-      if (event.button !== 2) return;
-      window.sessionSearchHitEvents.push({
-        type, x: event.clientX, y: event.clientY, target: event.target?.className,
-        row: event.target?.closest?.('.session-row')?.dataset.reorderId,
-      });
-    }, true);
-  });
   getHitProbe = async () => {
     const selector = '.workspace-tree [data-reorder-id="search-alpha"] > button';
+    const cdp = await page.context().newCDPSession(page);
     const { root: { nodeId: rootNodeId } } = await cdp.send('DOM.getDocument');
     const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: rootNodeId, selector });
     const { quads } = nodeId ? await cdp.send('DOM.getContentQuads', { nodeId }) : { quads: [] };
@@ -91,7 +81,6 @@ try {
         viewport: { x: viewport.offsetLeft, y: viewport.offsetTop, width: viewport.width, height: viewport.height, scale: viewport.scale },
         hits: points.map(([x, y]) => ({ x, y, hit: describe(document.elementFromPoint(x, y)),
           stack: document.elementsFromPoint(x, y).slice(0, 10).map(describe) })),
-        events: window.sessionSearchHitEvents,
       };
     }, { selector, quads });
   };
@@ -308,15 +297,21 @@ try {
     }, width);
     await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, size);
     await page.evaluate(theme => window.desktop.preferences({ theme }), theme);
+    const stable = process.env.PROBE_LAYOUT_WAIT === 'stable';
+    if (stable) await page.locator(`:root[data-theme="${theme}"]`).waitFor();
     if (width < 760) {
       await page.waitForFunction(() => document.querySelector('.app')?.classList.contains('sidebar-compact'));
       const toggle = page.locator('.window-sidebar-toggle');
       if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
     }
+    if (stable) await settleLayout(searchToggle);
     await searchToggle.click();
     await search.fill('修复登录');
+    if (stable) await page.waitForFunction(() => {
+      const rows = document.querySelectorAll('.workspace-tree .session-row');
+      return rows.length === 1 && rows[0].getAttribute('data-reorder-id') === 'search-alpha';
+    });
     await openLabelMenu();
-    console.log(`Packaged hit probe (${theme}, ${size}): ${JSON.stringify(await getHitProbe())}`);
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();

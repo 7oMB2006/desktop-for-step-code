@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { conflictingSubagentNames } from '../src/subagent-definitions';
@@ -25,7 +25,7 @@ function parseFrontmatter(content: string) {
 }
 
 async function fixture(t: test.TestContext, additionalAgents: Record<string, unknown>[] = []) {
-  const root = await mkdtemp(join(tmpdir(), 'desktop-role-store-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'desktop-role-store-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = join(root, 'subagent-roles');
   const upstream = {

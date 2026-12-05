@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowUpRight, Compass, Globe, History, KeyRound, Monitor, Pencil, Plus, RotateCw, Search, Smartphone } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Compass, Folder, FolderOpen, Globe, History, KeyRound, MessageSquare, Monitor, Pencil, Plus, RotateCw, Smartphone } from 'lucide-react';
+import { WorkbenchSearch } from './WorkbenchSearch';
+import { AppMenu, type AppMenuItem } from './AppMenu';
 import type { DesktopBridge, SiteIssue, SiteResult, StepSite, StepSiteDetail } from './contracts';
+import { DisclosureChevron } from './DisclosureChevron';
 import { IconButton } from './IconButton';
 import { PageLoadingState } from './PageLoadingState';
 import { SiteIcon } from './SiteIcon';
@@ -46,7 +49,7 @@ function SiteListIcon({ site, bridge }: { site: StepSite; bridge: DesktopBridge 
     observer.observe(element);
     return () => { current = false; observer.disconnect(); };
   }, [bridge, site.id, site.liveUrl, site.state]);
-  return <span className="sites-mark" ref={slot} aria-hidden="true"><SiteIcon size={19} source={source}/></span>;
+  return <span className="sites-mark workbench-item-mark" ref={slot} aria-hidden="true"><SiteIcon size={19} source={source}/></span>;
 }
 
 function Preview({ bridge, site, version, isMobile, blocked, t }: {
@@ -108,6 +111,7 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
   const root = useRef<HTMLElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const draftTrigger = useRef<HTMLButtonElement>(null);
+  const projectTrigger = useRef<HTMLButtonElement>(null);
   const [list, setList] = useState<SiteResult<StepSite[]>>();
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -124,6 +128,8 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
   const [draftPending, setDraftPending] = useState(false);
   const [draftError, setDraftError] = useState(false);
   const [workspace, setWorkspace] = useState('');
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const closeProjectMenu = useCallback(() => setProjectMenuOpen(false), []);
   const request = useRef(0);
 
   const reload = useCallback(async () => {
@@ -158,17 +164,25 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
     requestAnimationFrame(() => root.current?.querySelector<HTMLButtonElement>(`[data-site-id="${id}"]`)?.focus());
   };
   const closeDraft = () => {
-    setDraft(undefined); setDraftError(false);
+    closeProjectMenu(); setDraft(undefined); setDraftError(false);
     requestAnimationFrame(() => draftTrigger.current?.focus());
   };
   const startDraft = (trigger: HTMLButtonElement, site?: StepSite) => {
     draftTrigger.current = trigger;
+    closeProjectMenu();
     setDraft({ id: site?.id, name: site?.name }); setWorkspace(site ? '' : 'independent'); setDraftError(false);
   };
   const issue = list && !list.ok ? list.issue : undefined;
   const showAuth = authorization || issue === 'authorization';
   const filtered = list?.ok ? list.value.filter(item =>
     [item.name, item.slug, item.liveUrl, item.id].some(value => value?.toLowerCase().includes(query.trim().toLowerCase()))) : [];
+  const showListControls = !selected && !draft && list?.ok && !showAuth;
+  const projectLabel = t('项目', 'Project');
+  const projectOptions: AppMenuItem[] = draft ? [
+    ...(draft.id ? [] : [{ id: 'independent', label: t('独立会话', 'Independent conversation'), icon: <MessageSquare size={16}/> }]),
+    ...workspaces.map(project => ({ id: `project:${project.path}`, label: project.label, icon: <Folder size={16}/> })),
+    { id: 'choose', label: t('选择本地文件夹…', 'Choose a local folder...'), icon: <FolderOpen size={16}/> },
+  ] : [];
   const activeSite = detail?.ok ? detail.value.site : undefined;
   const openExternal = async (id: string) => {
     setActionIssue(undefined);
@@ -176,28 +190,32 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
     if (!result.ok) setActionIssue(result.issue);
   };
 
-  return <section className="sites-workbench" ref={root} tabIndex={-1} aria-label={t('站点', 'Sites')}
+  return <section className="sites-workbench workbench-surface" ref={root} tabIndex={-1} aria-label={t('站点', 'Sites')}
     onKeyDown={event => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || saving || draftPending) return;
-      if (event.target instanceof Element && event.target.matches('input, select')) return;
+      if (event.target instanceof Element && event.target.matches('input')) return;
       event.stopPropagation();
-      if (draft) closeDraft(); else if (authorization) setAuthorization(false); else if (selected) closeDetail(); else onClose();
+      if (projectMenuOpen) closeProjectMenu();
+      else if (draft) closeDraft(); else if (authorization) setAuthorization(false); else if (selected) closeDetail(); else onClose();
     }}>
-    <header className="sites-heading">
-      <IconButton title={selected ? t('返回站点列表', 'Back to sites') : t('返回会话', 'Back to conversation')}
-        onClick={selected ? closeDetail : onClose}><ArrowLeft size={17}/></IconButton>
-      <div className="sites-heading-title">
-        {selected ? <><span>{t('站点', 'Sites')}</span><h1 ref={detailHeading} tabIndex={-1}>{activeSite?.name ?? selected.name}</h1></>
-          : <><Compass size={20}/><h1>{t('站点', 'Sites')}</h1></>}
+    <header className="workbench-heading workbench-column" data-list={Boolean(showListControls)}>
+      <div className="workbench-title">
+        <IconButton title={selected ? t('返回站点列表', 'Back to sites') : t('返回会话', 'Back to conversation')}
+          onClick={selected ? closeDetail : onClose}><ArrowLeft size={17}/></IconButton>
+        {selected ? <><span className="workbench-breadcrumb">{t('站点', 'Sites')}</span><h1 ref={detailHeading} tabIndex={-1}>{activeSite?.name ?? selected.name}</h1></>
+          : <><Compass size={20} aria-hidden="true"/><h1>{t('站点', 'Sites')}</h1></>}
+        {showListControls && <span className="workbench-count" role="status">{loading ? t('刷新中…', 'Refreshing...')
+          : t(`${filtered.length} 个站点`, `${filtered.length} ${filtered.length === 1 ? 'site' : 'sites'}`)}</span>}
       </div>
-      {!selected && <div className="sites-toolbar">
+      {showListControls && <WorkbenchSearch label={t('搜索站点', 'Search sites')} clearLabel={t('清除搜索', 'Clear search')} value={query} onChange={setQuery}/>}
+      {!selected && <div className="workbench-actions">
         {list?.ok && <IconButton title={t('更换 StepPage API Key', 'Replace StepPage API key')} onClick={() => {
           setAuthorization(value => !value); setSecret(''); setActionIssue(undefined);
         }}><KeyRound size={15}/></IconButton>}
         <IconButton title={t('刷新站点', 'Refresh sites')} disabled={loading || saving} onClick={() => void reload()}><RotateCw size={15}/></IconButton>
         {list?.ok && !showAuth && <button className="primary" onClick={event => startDraft(event.currentTarget)} disabled={draftPending}><Plus size={16}/>{t('新建站点', 'New site')}</button>}
       </div>}
-      {selected && <div className="sites-toolbar">
+      {selected && <div className="workbench-actions">
         {activeSite?.state === 'published' && activeSite.liveUrl && <IconButton title={t('在浏览器中打开线上站点', 'Open live site in browser')}
           onClick={() => void openExternal(activeSite.id)}><ArrowUpRight size={16}/></IconButton>}
         <button type="button" onClick={event => startDraft(event.currentTarget, activeSite ?? selected)} disabled={!activeSite || draftPending}>
@@ -207,7 +225,7 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
     {onReview && <div className="approval-notice"><span>{t('当前会话有待确认的操作', 'The current conversation is awaiting approval')}</span>
       <button onClick={onReview}>{t('查看', 'Review')}</button></div>}
     {actionIssue && <div className="sites-action-error" role="alert">{issueText(actionIssue, t)}</div>}
-    {draft ? <form className="sites-form" onSubmit={async event => {
+    {draft ? <form className="sites-form sites-draft-form workbench-column" onSubmit={async event => {
       event.preventDefault();
       if (!workspace || draftPending) return;
       setDraftPending(true); setDraftError(false);
@@ -218,15 +236,22 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
     }}>
       <h2>{draft.id ? t('选择站点的源代码项目', 'Choose the site’s source project') : t('选择新会话的项目', 'Choose a project for the new conversation')}</h2>
       {draft.id && <p>{t('需选择已有源文件的项目。线上预览不会恢复源文件。', 'Choose the project with the existing source files. The live preview does not restore source files.')}</p>}
-      <label htmlFor="sites-project">{t('项目', 'Project')}</label>
-      <select id="sites-project" autoFocus value={workspace} onChange={event => setWorkspace(event.target.value)} disabled={draftPending}>
-        <option value="" disabled>{t('选择项目', 'Choose project')}</option>
-        {!draft.id && <option value="independent">{t('独立会话', 'Independent conversation')}</option>}
-        {workspaces.map(project => <option key={project.path} value={`project:${project.path}`}>{project.label}</option>)}
-        <option value="choose">{t('选择本地文件夹…', 'Choose a local folder...')}</option>
-      </select>
+      <label id="sites-project-label" htmlFor="sites-project">{projectLabel}</label>
+      <button id="sites-project" type="button" className="sites-project-trigger form-focus-trigger"
+        autoFocus ref={projectTrigger} disabled={draftPending} aria-labelledby="sites-project-label sites-project-value"
+        aria-haspopup="menu" aria-expanded={projectMenuOpen && !blocked}
+        onClick={() => setProjectMenuOpen(open => !open)}
+        onKeyDown={event => {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); setProjectMenuOpen(true); }
+        }}>
+        <span id="sites-project-value">{projectOptions.find(option => option.id === workspace)?.label ?? t('选择项目', 'Choose project')}</span>
+        <DisclosureChevron/>
+      </button>
+      <AppMenu anchor={projectTrigger} open={projectMenuOpen && !blocked} label={projectLabel}
+        items={projectOptions} selected={workspace} onSelect={setWorkspace} onClose={closeProjectMenu} maxVisibleItems={6}
+        field={{ language: language === 'zh' ? 'zh' : 'en', scrollLabel: t('滚动项目列表', 'Scroll projects') }}/>
       {draftError && <p role="alert">{t('无法创建会话草稿，请重试。', 'Could not create the conversation draft. Try again.')}</p>}
-      <div className="sites-toolbar">
+      <div className="workbench-actions">
         <button type="button" onClick={closeDraft} disabled={draftPending}>{t('取消', 'Cancel')}</button>
         <button className="primary" type="submit" disabled={!workspace || draftPending}>{draftPending ? t('正在打开…', 'Opening...') : t('打开会话草稿', 'Open conversation draft')}</button>
       </div>
@@ -262,7 +287,7 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
           </aside>
         </div>}
     </> : <PageLoadingState pending={!list && loading} message={t('正在读取站点…', 'Loading sites...')}>
-      <div className="sites-list-body">
+      <div className="sites-list-body workbench-column">
         {issue === 'setup' ? <StepPageSettings bridge={bridge} language={language} preinstalled workbench busy={busy} onPrepared={reload}/>
           : showAuth ? <form className="sites-form sites-key-form" onSubmit={async event => {
             event.preventDefault(); if (saving || !secret.trim()) return;
@@ -279,7 +304,7 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
             <label htmlFor="sites-key">STEPFUN_API_KEY</label>
             <input id="sites-key" type="password" autoComplete="off" spellCheck={false} value={secret} maxLength={8192}
               onChange={event => setSecret(event.target.value)} disabled={saving}/>
-            <div className="sites-toolbar">
+            <div className="workbench-actions">
               {authorization && <button type="button" onClick={() => { setAuthorization(false); setSecret(''); }} disabled={saving}>{t('取消', 'Cancel')}</button>}
               <button className="primary" type="submit" disabled={saving || !secret.trim()}><KeyRound size={15}/>{saving ? t('正在验证…', 'Checking...') : t('保存并验证', 'Save and verify')}</button>
             </div>
@@ -288,14 +313,9 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
             {(issue === 'disabled' || issue === 'configuration') && <button onClick={onMcp}>{t('打开 MCP 设置', 'Open MCP settings')}</button>}
             <button onClick={() => void reload()} disabled={loading}><RotateCw size={14}/>{t('重试', 'Retry')}</button>
           </div> : list?.ok && <>
-            <div className="sites-list-tools">
-              <label className="sites-search"><Search size={16}/><input aria-label={t('搜索站点', 'Search sites')} placeholder={t('搜索站点', 'Search sites')}
-                type="search" value={query} onChange={event => setQuery(event.target.value)}/></label>
-              <span role="status">{loading ? t('刷新中…', 'Refreshing...') : t(`${filtered.length} 个站点`, `${filtered.length} sites`)}</span>
-            </div>
             {!filtered.length && <div className="sites-empty"><Compass size={24}/>
               <span>{query.trim() ? t('没有匹配的站点', 'No matching sites') : t('还没有站点', 'No sites yet')}</span></div>}
-            <ul className="sites-list">
+            <ul className="sites-list workbench-list">
               {filtered.map(item => <li key={item.id}>
                 <button className="sites-list-entry" data-site-id={item.id} onClick={() => {
                   setDetail(undefined); setSelected(item); setActionIssue(undefined);

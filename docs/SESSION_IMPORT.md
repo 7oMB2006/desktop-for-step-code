@@ -29,11 +29,12 @@ Windows can read an already accessible WSL share such as
 `\\wsl.localhost\Ubuntu-24.04\…` through the directory or file chooser. WSL is not
 a provider, dependency, or startup action. The UI never maps Linux paths to a
 Windows project implicitly. New adapters always require explicit target mapping.
-ZCode is queried on a private temporary copy. OpenCode uses an immutable,
-read-only connection with file-identity and journal checks before and after
-each read; it does not copy the database or read a live WAL. Discovery lists
-metadata, and preview/import read only the selected conversation. If there
-are pending writes, close the source app or use a standalone snapshot.
+ZCode and OpenCode use an immutable, read-only connection with file-identity
+and journal checks before and after each read. Discovery queries session
+metadata without copying the database. Preview reads only the selected
+conversation, subject to the transcript limits. Import uses the reviewed
+snapshot. If there are pending writes, close the source app or use a
+standalone snapshot to scan or preview again.
 The standalone Windows and WSL Step Code CLI use the same supported JSONL
 format but separate homes by default. DFSC uses its own profile, not either
 CLI's session directory.

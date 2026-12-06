@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CapabilityService } from '../electron/capability-service';
@@ -57,7 +57,7 @@ function beforeRelease<T>(operation: Promise<T>, message: string): Promise<T> {
 }
 
 async function isolated(t: test.TestContext, guardRecovery?: RecoveryGuard) {
-  const root = await mkdtemp(join(tmpdir(), 'dfsc-host-queue-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-host-queue-')));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
   return { ...fixture(root, guardRecovery), root };
 }

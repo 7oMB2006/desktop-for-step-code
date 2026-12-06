@@ -30,6 +30,12 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   unconfirmed release still requires a normal session recovery.
   Restart the affected session to apply hosted plugin changes; resident hot
   reload does not replace hosted consumers.
+- Resident hosted startups can overlap across sessions. A normal conversation
+  switch checks for an unfinished plugin update without waiting on a peer's
+  handshake when there is no update to recover. Recovery with a journal and
+  plugin maintenance still take the exclusive management path: they wait for
+  earlier startups and prevent later ones from overtaking them. This does not
+  skip the selected session's own tool readiness or change CLI fallback.
 - Unsupported executable extensions, OAuth MCP, unsafe launchers, and saved
   sessions requiring normalization still use the dedicated CLI path. Fallback
   requires a safe preflight rejection and confirmed release; Desktop does not
@@ -91,8 +97,9 @@ development package is not the published `preview.1` package. Do not delete a
 valid installation or reuse legacy consent to make a package appear current.
 
 Keep native acceptance separate. `verify-resident-plugin-host-electron.mjs`
-uses SDK-derived consumers to check Job membership, per-session approvals,
-lease revocation and recovery isolation in the packaged app.
+holds one SDK consumer's initialize response while a cold peer connects its
+own tools and sends, then checks both generations' Job membership, per-session
+approvals, lease revocation and recovery isolation in the packaged app.
 `verify-resident-published-marketplace.mjs` checks the pinned BVR and StepAudio
 payloads and their tool catalogs in a disposable profile. Set
 `DESKTOP_VERIFY_EXE` to the candidate, `DESKTOP_VERIFY_MARKET` to an extracted

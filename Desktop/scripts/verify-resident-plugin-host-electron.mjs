@@ -56,6 +56,7 @@ const sample = resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-e
 const jobs = new Set(), pids = new Set();
 const providerErrors = [], pageErrors = [], textCalls = [], chatCalls = [];
 let phase = 'preparing disposable fixtures', app, page, server, held, sequence = 0;
+let releaseInitializePath;
 const progress = value => { phase = value; console.log(`[resident-plugin-host] ${value}`); };
 const readJson = async file => {
   try { return JSON.parse(await readFile(file, 'utf8')); }
@@ -166,39 +167,108 @@ async function disappeared(job) {
   }
 }
 
-async function select(session, sendPrompt = false) {
+async function open(session, observe = () => {}) {
   const sidebar = page.locator('.window-sidebar-toggle');
   if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
   const row = page.locator(`.session-row[data-reorder-id="${session.id}"] > button`).first();
   await row.waitFor();
   const clicked = Date.now();
   await row.click();
-  await row.and(page.locator('[aria-current="page"]')).waitFor();
-  await page.getByText(session.history, { exact: true }).waitFor();
+  await page.locator('#conversation-scroll').getByText(session.history, { exact: true }).waitFor();
   const historyVisibleMs = Date.now() - clicked;
+  observe('history visible');
+  await row.and(page.locator('[aria-current="page"]')).waitFor();
   const state = await waitForSessionFixtureSnapshot(page,
     value => value.status === 'connected' && value.state?.sessionId === session.id, `${session.id} Runtime`);
+  const runtimeBoundMs = Date.now() - clicked;
+  observe('Runtime bound');
+  return { runtimeId: state.runtimeId, clicked, historyVisibleMs, runtimeBoundMs };
+}
+
+async function settle(session, { runtimeId, clicked, historyVisibleMs, runtimeBoundMs }, sendPrompt, observe = () => {}) {
   if (sendPrompt) await page.locator('.composer > .composer-input').fill(session.prompt);
-  await waitForSessionFixtureTools(page, state.runtimeId);
+  await waitForSessionFixtureTools(page, runtimeId);
   const ready = await snapshot();
   assert.deepEqual(ready.state.desktopStartup.tools.filter(tool => tool.hosted)
     .map(tool => [tool.name, tool.status]).sort(), plugins.map(plugin => [`${plugin.id}__${plugin.consumer}`, 'connected']).sort());
   const executionReadyMs = Date.now() - clicked;
-  if (!sendPrompt) return { runtimeId: state.runtimeId, historyVisibleMs, executionReadyMs };
+  observe('own tools connected');
+  if (!sendPrompt) return { runtimeId, historyVisibleMs, runtimeBoundMs, executionReadyMs };
   const send = page.locator('.composer-action-button[data-action="send"]:enabled');
   await send.waitFor();
+  observe('Send enabled');
   const sending = Date.now();
   await send.click();
   const replied = await waitForSessionFixtureSnapshot(page, value => {
-    assert.equal(value.runtimeId, state.runtimeId);
+    assert.equal(value.runtimeId, runtimeId);
     return !value.state?.isStreaming && value.messages.some(message => message.role === 'assistant'
       && message.content?.some(block => block.type === 'text' && block.text === session.reply));
   }, `${session.id} first fixture reply`);
   const accepted = replied.state.desktopStartup.firstPromptAcceptedAt;
   assert.ok(Number.isSafeInteger(accepted) && accepted >= sending, 'Native prompt admission was not observed');
-  return { runtimeId: state.runtimeId, historyVisibleMs, executionReadyMs,
+  observe('native prompt accepted and loopback reply complete');
+  return { runtimeId, historyVisibleMs, runtimeBoundMs, executionReadyMs,
     sendButtonEnabledMs: sending - clicked, sendClickToNativeAcceptanceMs: accepted - sending,
     clickToNativeAcceptanceMs: accepted - clicked };
+}
+
+const select = async (session, sendPrompt = false) => settle(session, await open(session), sendPrompt);
+
+async function releaseInitialize() {
+  if (!releaseInitializePath) return;
+  await writeFile(releaseInitializePath, '');
+  releaseInitializePath = undefined;
+}
+
+async function selectWithPeerHandshakeHeld() {
+  progress('holding A SDK initialize while the other saved conversation is still cold');
+  const openedA = await open(a);
+  const record = await capture(a, bvr);
+  releaseInitializePath = join(record.data, 'initialize-release');
+  const marker = await waitFor('A SDK produced an initialize response not yet forwarded',
+    () => readJson(join(record.data, 'initialize-held.json')));
+  assert.equal(marker.launchId, record.launchId);
+  // Bound the negative control before the production 30s start RPC can time out.
+  // The assertion is progress before release, not a speed target for healthy switching.
+  const deadline = openedA.clicked + 25000;
+  const timer = new AbortController();
+  let observation = 'no B history yet';
+  const observe = value => {
+    assert.ok(Date.now() < deadline, `B could not send while A SDK initialize was held; last observed: ${observation}`);
+    observation = value;
+  };
+  const assertAStillConnecting = value => {
+    assert.equal(value.runtimeId, openedA.runtimeId);
+    assert.equal(value.state?.sessionId, a.id);
+    assert.equal(value.state?.desktopStartup?.tools.find(tool =>
+      tool.name === `${bvr.id}__${bvr.consumer}`)?.status, 'connecting');
+    assert.ok(alive(record.pid) && alive(record.sdkPid), 'Held A generation exited before the peer completed');
+  };
+  let initialB;
+  try {
+    initialB = await Promise.race([
+      (async () => {
+        const beforeB = await snapshot();
+        assertAStillConnecting(beforeB);
+        assert.ok(!beforeB.runtimes?.some(runtime => runtime.sessionId === b.id), 'B must start cold');
+        assert.deepEqual(chatCalls, []);
+        observe('B confirmed cold; no history yet');
+        const openedB = await open(b, observe);
+        const readyB = await settle(b, openedB, true, observe);
+        assert.deepEqual(chatCalls, [b.id], 'B should send exactly once before A is released');
+        await open(a, stage => observe(`B sent, returning to A (${stage})`));
+        assertAStillConnecting(await snapshot());
+        return readyB;
+      })(),
+      delay(Math.max(0, deadline - Date.now()), undefined, { signal: timer.signal }).then(() =>
+        assert.fail(`B could not finish independently while A SDK initialize was held; last observed: ${observation}`)),
+    ]);
+  } finally { timer.abort(); }
+  progress('releasing A and verifying that its original Runtime connects and sends');
+  await releaseInitialize();
+  const initialA = await settle(a, openedA, true);
+  assert.equal((await capture(a, bvr)).launchId, record.launchId, 'A must recover without replacing the held generation');
+  return { initialA, initialB };
 }
 
 try {
@@ -238,7 +308,8 @@ try {
     await writeFile(join(directory, 'step.plugin.json'), JSON.stringify({
       ...pluginManifest, id: plugin.id, name: `Offline fixture ${plugin.id}`,
       mcpServers: { [plugin.consumer]: { command: node, args: [proxy, 'dist/server.mjs'],
-        env: { DFSC_TEST_SIGNAL_ROOT: signals, DFSC_TEST_RETAIN_LAUNCH: '1' } } },
+        env: { DFSC_TEST_SIGNAL_ROOT: signals, DFSC_TEST_RETAIN_LAUNCH: '1',
+          ...(!legacyControl && plugin === bvr ? { DFSC_TEST_HOLD_INITIALIZE_SESSION: a.id } : {}) } } },
     }));
     await writeFile(join(directory, 'dfsc.host.json'), JSON.stringify({
       schemaVersion: 1, hostApiVersion: 1, consumer: { kind: 'mcp-stdio', server: plugin.consumer },
@@ -361,7 +432,9 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   await page.reload();
   await page.waitForFunction(() => Boolean(window.desktop));
   progress('opening two saved conversations and sending their first ordinary messages');
-  const initialA = await select(a, true), initialB = await select(b, true);
+  const { initialA, initialB } = legacyControl
+    ? { initialA: await select(a, true), initialB: await select(b, true) }
+    : await selectWithPeerHandshakeHeld();
   assert.notEqual(initialA.runtimeId, initialB.runtimeId);
   const aRecords = await Promise.all(plugins.map(plugin => capture(a, plugin)));
   const bRecords = await Promise.all(plugins.map(plugin => capture(b, plugin)));
@@ -375,7 +448,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
     assert.equal(bBvr.job, bAudio.job);
     assert.notEqual(aBvr.job, bBvr.job);
   }
-  assert.deepEqual(chatCalls, [a.id, b.id]);
+  assert.deepEqual(chatCalls, legacyControl ? [a.id, b.id] : [b.id, a.id]);
   assert.deepEqual(textCalls, [], 'Tool discovery and chat must not spend a plugin approval');
   const speech = await (await ask(bRecords[1], 'host_context', {}))();
   assert.match(JSON.stringify(speech), /model\.tts/);
@@ -390,6 +463,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
     assert.match(JSON.stringify(await result()), new RegExp(`Fixture summary ${text}`));
   };
   progress('approving two distinct launches');
+  if (!legacyControl) assert.equal((await select(b)).runtimeId, initialB.runtimeId);
   await allowText(bRecords[0], 'approve-b');
   assert.equal((await select(a)).runtimeId, initialA.runtimeId);
   await allowText(aRecords[0], 'approve-a');
@@ -449,8 +523,10 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
     ...(!staged ? { asarSha256: createHash('sha256').update(await readFile(join(resources, 'app.asar'))).digest('hex') } : {}),
     profile: 'disposable', provider: 'offline-loopback-only', fixtures: 'Marketplace-installed SDK text and speech-context fixtures, not released BVR or StepAudio packages',
     legacyBvrPreference: { schemaVersion: 2, mode: 'dfsc', hostAccess: 'confirm', unchanged: true },
-    sessions: [{ id: a.id, before: initialA, after: replacedA }, { id: b.id, before: initialB, warm: warmB }],
+    sessions: [{ id: a.id, before: initialA, after: replacedA, intentionallyHeldInitialize: !legacyControl },
+      { id: b.id, before: initialB, warm: warmB }],
     routes: { aBvr, aAudio, bBvr, bAudio, replacementBvr, replacementAudio },
+    ...(legacyControl ? {} : { peerSentBeforeInitializeRelease: true, heldGenerationRecovered: true }),
     separateApprovals: true, staleLeaseRejected: true, peerRequestSurvived: true, jobsRetired: !legacyControl,
   }, null, 2) + '\n', { flag: 'wx' });
 } catch (error) {
@@ -460,7 +536,8 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
 } finally {
   if (held && !held.writableEnded) held.end('{}');
   try {
-    if (app) await closeDesktopFixtureAndWait(app);
+    try { await releaseInitialize(); }
+    finally { if (app) await closeDesktopFixtureAndWait(app); }
     await removeTestProfile(profile);
   } catch (error) {
     retainTestProfile(profile);

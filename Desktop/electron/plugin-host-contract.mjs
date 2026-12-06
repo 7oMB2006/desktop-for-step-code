@@ -37,6 +37,7 @@ export function usesHostBroker(binding) {
 // Main-only mode snapshots, shared by settings and the verified native launcher.
 export class PluginHostBindingStore {
   queue = Promise.resolve();
+  ownerWrites = new Map();
   constructor(root) {
     this.root = root;
     this.configurations = new PluginConfigurationStore(root);
@@ -170,8 +171,14 @@ export class PluginHostBindingStore {
     const broker = usesHostBroker(current);
     if (current.mode === 'follow' && !broker) fail('invalid-configuration');
     const dataDirectory = join(this.root, 'desktop-plugins', 'data', current.instance);
-    await writePrivateData(this.root, `desktop-plugins/data/${current.instance}/.dfsc-owner.json`,
-      { version: 1, instance: current.instance });
+    // Concurrent launches for one installation share this identical atomic write.
+    let ownerWrite = this.ownerWrites.get(current.instance);
+    if (!ownerWrite) {
+      ownerWrite = writePrivateData(this.root, `desktop-plugins/data/${current.instance}/.dfsc-owner.json`,
+        { version: 1, instance: current.instance }).finally(() => this.ownerWrites.delete(current.instance));
+      this.ownerWrites.set(current.instance, ownerWrite);
+    }
+    await ownerWrite;
     const rechecked = await this.current(descriptor);
     if (rechecked.revision !== current.revision || !rechecked.configurationCurrent) fail('stale-configuration');
     const context = { version: 'dfsc-launch-v1', mode: broker ? 'follow' : 'independent', pluginId: current.pluginId,

@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { lstat, mkdir, open, rename, unlink, writeFile } from 'node:fs/promises';
-import { parseEnv } from 'node:util';
+import { isDeepStrictEqual, parseEnv } from 'node:util';
+import { optionalFile, packageFingerprint, plainFile, readReceipts, scanInstalled } from './plugin-files.mjs';
+import { parseHostDeclaration } from './plugin-host-contract.mjs';
 import type { BvrConfiguration, BvrConfigurationInput, BvrEnvironmentCheck } from '../src/bvr-settings';
 
 const endpoints = new Set(['https://api.stepfun.com/v1', 'https://api.stepfun.ai/v1',
@@ -48,6 +50,49 @@ export async function bvrFollowsSessionAccount(root: string): Promise<boolean> {
     const config = JSON.parse(await bounded(join(root, 'bvr', 'config.json'), 65536));
     return config?.schemaVersion === 2 && config.mode === 'dfsc' && config.hostAccess === 'confirm';
   } catch { return false; }
+}
+
+const bvrPluginId = 'bilibili-video-research';
+const updateJournal = 'desktop-plugins/update-transaction.json';
+const isBvrId = (id: string) => id.toLowerCase() === bvrPluginId;
+async function bvrReceipt(root: string) {
+  const matches = (await readReceipts(root)).installations.filter(item => isBvrId(item.id));
+  const receipt = matches[0];
+  if (matches.length === 1 && receipt.id === bvrPluginId && receipt.state === 'installed') return receipt;
+}
+
+// The old consent still governs the PID bridge. Only runtime routing can ignore
+// it, and only after proving the installed BVR is the generic host consumer.
+export async function bvrRequiresDedicatedRuntime(root: string, targetRoot?: string): Promise<boolean> {
+  if (!await bvrFollowsSessionAccount(root)) return false;
+  try {
+    if (await optionalFile(root, updateJournal)) return true;
+    const receipt = await bvrReceipt(root);
+    if (!receipt) return true;
+    const directory = resolve(root, 'plugins', receipt.folder);
+    if (targetRoot !== undefined && relative(directory, targetRoot) !== '') return true;
+    const sidecar = await optionalFile(directory, 'dfsc.host.json');
+    if (!sidecar) return true;
+    let manifest: Buffer | undefined, stampedSidecar: Buffer | undefined;
+    const fingerprint = await packageFingerprint(directory, (path, bytes) => {
+      if (path === 'step.plugin.json') manifest = bytes;
+      if (path === 'dfsc.host.json') stampedSidecar = bytes;
+    });
+    if (fingerprint !== receipt.fingerprint || !manifest || manifest.length > 512 * 1024
+      || !stampedSidecar?.equals(sidecar)) return true;
+    const plugin = JSON.parse(manifest.toString('utf8'));
+    const declaration = parseHostDeclaration(JSON.parse(sidecar.toString('utf8')), plugin);
+    if (plugin.id !== bvrPluginId || declaration.consumer.server !== 'bvr'
+      || Object.keys(plugin.mcpServers).length !== 1) return true;
+
+    const installed = (await scanInstalled(root)).filter(item => isBvrId(item.id));
+    if (installed.length !== 1 || installed[0].id !== bvrPluginId || installed[0].folder !== receipt.folder) return true;
+    const [currentReceipt, currentManifest, currentSidecar] = await Promise.all([
+      bvrReceipt(root), plainFile(directory, 'step.plugin.json', 512 * 1024), plainFile(directory, 'dfsc.host.json'),
+    ]);
+    return !isDeepStrictEqual(currentReceipt, receipt) || !currentManifest.equals(manifest)
+      || !currentSidecar.equals(sidecar) || Boolean(await optionalFile(root, updateJournal));
+  } catch { return true; }
 }
 
 export class BvrSettings {

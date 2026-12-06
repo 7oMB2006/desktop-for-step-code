@@ -18,21 +18,32 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   session's subprocesses directly into that Job. Cancel, reload, reopen and
   plugin maintenance must prove release at the appropriate scope. This is
   process ownership, not an operating system sandbox.
-- Unsupported executable extensions, hosted or OAuth MCP, unsafe launchers,
-  and saved sessions requiring normalization use the dedicated CLI path.
-  An open that cannot prove release does not fall back. Configurations that
-  change after preflight may require restarting that session; an unsafe reload
-  does not replace the current MCP process.
+- The resident overlay can defer a uniquely identified `dfsc.host.json`
+  stdio consumer discovered at startup and launch it after the Desktop
+  `PluginHostBroker` verifies its installation receipt, declaration and session
+  binding. The consumer runs inside that generation's Windows Job. Its launch
+  context is private to that child. A changed or ambiguous declaration cannot
+  turn the consumer into ordinary MCP or reuse the previous authorization.
+  A consumer that is explicitly disabled does not need a dedicated CLI.
+  If Desktop rejects a launch after native tool publication, the runtime
+  removes the tools and closes only that consumer's invocation. An
+  unconfirmed release still requires a normal session recovery.
+  Restart the affected session to apply hosted plugin changes; resident hot
+  reload does not replace hosted consumers.
+- Unsupported executable extensions, OAuth MCP, unsafe launchers, and saved
+  sessions requiring normalization still use the dedicated CLI path. Fallback
+  requires a safe preflight rejection and confirmed release; Desktop does not
+  replay an attempted hosted launch in another process.
 - A verified desktop plugin role catalog (for example, Agent Team presets)
   uses the dedicated CLI as well. The Job launcher does not forward role
   worker IPC. After installing a role provider, restart existing resident
   sessions before dispatching its roles.
-- The legacy BVR Follow DFSC opt-in is profile-wide and pairs by dedicated CLI
-  PID. While that opt-in is active, new executions use the dedicated CLI;
-  independent BVR does not require this additional fallback. The shared host's
-  PID is not exposed as a session PID. Changing BVR's mode does not restart
-  existing sessions. A resident session must restart to adopt Follow DFSC,
-  and hot reload leaves its current BVR connection untouched.
+- The [legacy BVR bridge](BVR_HOST_BRIDGE.md) pairs by dedicated CLI PID.
+  An active legacy Follow DFSC setting keeps new sessions on CLI unless
+  Desktop can verify that the installed BVR is the uniquely managed generic
+  host-v1 consumer. An old, missing, ambiguous or changed installation does
+  not bypass that fallback. The shared host PID is not a session PID. This
+  check neither rewrites old settings nor transfers old consent.
 - Plugin Center is still the guarded Desktop write path. Resident `/plugin`
   supports inspection but refers mutations to Plugin Center. The fallback and
   regular CLI retain their existing commands. No new plugin API is opened.
@@ -58,6 +69,37 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   The first prompt still verifies current metadata before reusing the result.
   No lookup, process, or verdict is shared across sessions or generations.
   Closing cancels the optional lookup and still requires proof of Job retirement.
+
+## Marketplace compatibility
+
+The [community catalog snapshot](https://github.com/7oMB2006/dfsc-community-plugins/blob/650ad27ccb21105e6937e95f2c6abc8fbd669eed/registry.lock.json)
+records the author pins below. The packaged files match those pins except for
+the intentionally substituted marketplace README. This is a source and
+distribution check, not evidence that these packages ran on the resident EXE.
+
+| Package | Catalog version and author pin | Execution path and setup |
+| --- | --- | --- |
+| Bilibili Video Research | `0.2.0` / `3624427c` | Hosted stdio `bvr`, declaring text, video and ASR. Select a mode in Desktop and provide Node.js 24+ and a separately prepared BVR runtime with `dfscHostApiVersion: 1`. The packaged wrapper uses the generic launch context, not the legacy PID bridge. |
+| StepAudio | `0.4.0` / `8187b9d1` | Hosted stdio `stepaudio`, declaring TTS and independent tools. Its MCP server is bundled; it still needs Node.js and a configured account or independent source as appropriate. The optional WebUI is not the resident MCP consumer. `0.3.2` also uses the generic Broker. |
+| Catalyst | `0.1.0-preview.1` / `613ac8ae` | Ordinary stdio `research` with no `dfsc.host.json` or Broker integration. It requires a separately built Catalyst runtime, a configured provider, and its media tools. Any resident execution uses the existing ordinary MCP admission path. |
+
+Refresh the recorded marketplace in Plugin Center before checking for a plugin
+update. An author branch, an external runtime release and an installed
+marketplace package are three separate versions. For example, the BVR `0.2.1`
+author candidate is not the published `0.2.0` package; the Catalyst `preview.2`
+development package is not the published `preview.1` package. Do not delete a
+valid installation or reuse legacy consent to make a package appear current.
+
+Keep native acceptance separate. `verify-resident-plugin-host-electron.mjs`
+uses SDK-derived consumers to check Job membership, per-session approvals,
+lease revocation and recovery isolation in the packaged app.
+`verify-resident-published-marketplace.mjs` checks the pinned BVR and StepAudio
+payloads and their tool catalogs in a disposable profile. Set
+`DESKTOP_VERIFY_EXE` to the candidate, `DESKTOP_VERIFY_MARKET` to an extracted
+copy of the pinned catalog, `DESKTOP_VERIFY_BVR_RUNTIME` to the detached pinned
+BVR source with locked Node dependencies installed, and `DESKTOP_VERIFY_OUTPUT`
+to a new absolute evidence directory. Neither test establishes real model
+rights, billing, media processing or instantaneous switching.
 
 ## Reproduce
 
@@ -138,9 +180,10 @@ to return to dedicated CLIs. Saved histories, accounts and plugin settings
 do not move to another profile. Unsent drafts are not durable across an app
 exit. The running policy is not a claim that any particular session is using
 the resident host: the existing per-session and profile-wide exclusions still
-apply, including enabled managed StepPage and BVR Follow DFSC. A missing or
-changed resident Job helper leaves the candidate on CLI and permits opting out.
-The preview environment variable cannot enable a daily candidate.
+apply, including enabled managed StepPage and the legacy BVR PID bridge when a
+generic host-v1 installation cannot be verified. A missing or changed resident
+Job helper leaves the candidate on CLI and permits opting out. The preview
+environment variable cannot enable a daily candidate.
 
 For native acceptance from `Desktop/`, run `verify-resident-daily-opt-in.mjs`
 with a new evidence directory, the stock package EXE and its

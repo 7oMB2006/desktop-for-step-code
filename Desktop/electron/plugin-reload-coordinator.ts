@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import type { PluginReloadReason, PluginReloadRequest, PluginReloadSession, PluginReloadState } from '../src/plugin-reload';
-import { bvrFollowsSessionAccount } from './bvr-settings';
+import { bvrRequiresDedicatedRuntime } from './bvr-settings';
 import type { CapabilityGate } from './capability-gate';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import { markPluginReloadUnconfirmed } from './plugin-ownership';
@@ -45,9 +45,9 @@ export class PluginReloadCoordinator {
     if (worker.remoteAttached) return 'remote-attached';
     if (worker.mutating || worker.stopping) return 'operation';
   }
-  private legacyBvrFollowMode(target: Target) {
+  private legacyBvrNeedsDedicatedRuntime(target: Target) {
     if (target.rpc.isResident && target.pluginId === 'bilibili-video-research' && this.options.profileRoot)
-      return bvrFollowsSessionAccount(this.options.profileRoot);
+      return bvrRequiresDedicatedRuntime(this.options.profileRoot, target.root);
   }
   private async request(target: Target, action: 'inspect' | 'reload') {
     const result: unknown = await target.rpc.request('desktop_plugin_reload', {
@@ -67,8 +67,8 @@ export class PluginReloadCoordinator {
       if (!this.current(target)) return 'changed';
       if (status === 'absent') return status;
       if (status !== 'ready' && status !== 'busy' && status !== 'unsupported') return 'unavailable';
-      const followMode = this.legacyBvrFollowMode(target);
-      const needsDedicated = followMode && await followMode;
+      const legacyBvr = this.legacyBvrNeedsDedicatedRuntime(target);
+      const needsDedicated = legacyBvr && await legacyBvr;
       if (!this.current(target)) return 'changed';
       return this.reason(target.worker) ?? (needsDedicated || status === 'unsupported' ? 'unsupported'
         : status === 'busy' ? 'occupied' : undefined);
@@ -216,8 +216,8 @@ export class PluginReloadCoordinator {
             }
             if (latest) { this.wait(target, latest, Boolean(plan.whenIdle)); return; }
             const checked = await this.options.check(plan.request);
-            const followMode = this.legacyBvrFollowMode(target);
-            const needsDedicated = followMode && await followMode;
+            const legacyBvr = this.legacyBvrNeedsDedicatedRuntime(target);
+            const needsDedicated = legacyBvr && await legacyBvr;
             if (checked.stamp !== plan.stamp || !this.current(target)) {
               target.view.phase = 'cancelled'; target.view.reason = 'changed'; return;
             }

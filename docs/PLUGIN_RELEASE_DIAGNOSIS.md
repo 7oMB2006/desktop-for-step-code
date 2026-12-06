@@ -2,9 +2,17 @@
 
 日期：2026-11-14。状态：本地源码、测试与隔离验收；未提交、公开发布或修改日常安装。
 
+本文记录当时的本地测试市场与副本。社区市场后来已收录 StepAudio；现有发布物与
+常驻 Runtime 的适用边界见 [市场兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
+下面的体积、文件数和验收结果不适用于后来的市场版本。
+
+市场 `0.4.0` 的 MCP 入口是 `dist/index.mjs`，不再是下面历史记录里的 `dist/index.js`。
+安装包没有 `package.json`。如需单独运行可选 WebUI，从已安装插件根目录执行
+`node dist/webui-server.mjs`；作者源码里的 `npm run webui` 不适用于市场包。
+
 ## 进入安装包的路径
 
-只读检查正式 Desktop profile 后确认：
+2026-11-14 只读检查正式 Desktop profile 后确认：
 
 - StepAudio 安装凭据来自本地测试市场 `dfsc-stepaudio-local`，不是公共市场收录。
 - 对应市场根的 `.step-plugin/marketplace.json` 将插件 `source` 设置为 `"."`。

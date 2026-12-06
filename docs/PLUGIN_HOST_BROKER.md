@@ -15,8 +15,11 @@ preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有�
 | `StepPluginHostProvider` | 插件显式选定的官方账户和能力模型、窄请求及结果规范化 | 真实账户权益验收、其他提供商 |
 | SDK 示例 | 自包含 stdio 服务通过真实 broker 调用及拒绝测试 | 正式市场发布及用户安装验收 |
 
-`step-model-account.ts` 从 BVR 原桥提取四条既有账户路由，BVR 继续使用原桥。
-这次不是 BVR 迁移，不把旧 opt-in 或安装状态继承为新协议的付费授权。
+`step-model-account.ts` 从 BVR 原桥提取四条既有账户路由。旧版 BVR 仍可使用原桥，
+社区市场的 BVR 0.2.0 则使用通用宿主协议；旧 opt-in 或安装状态均不继承为付费授权。
+「跟随账户」绑定的是所选账户和插件能力配置的模型，不跟着当前会话的聊天模型切换。
+社区包、作者仓库和外部运行时的版本及验收边界见
+[市场兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
 
 ## 主进程签发
 
@@ -37,8 +40,9 @@ preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有�
 
 ## 原生启动与门控
 
-仅当 staged manifest 含 `desktop-plugin-host-launch` 时，主进程向会话 runtime
-传入 `DFSC_RUNTIME_HOST_V1=1`。原生延后 `dfsc.host.json` 声明的消费者，
+仅当 staged manifest 含 `desktop-plugin-host-launch` 时，主进程启用宿主启动协议。
+常驻覆盖层还要求会话自身的 Desktop 启动绑定、通过准入的 stdio 声明和 Windows Job，
+不会把功能标记当作会话授权。原生延后 `dfsc.host.json` 声明的消费者，
 在真实 sessionManager 下保存一次性私有记录；其他 MCP 保持既有启动行为。
 主进程通过私有 `desktop_plugin_host` RPC 查询、复核并启动该消费者。
 没有有效模式、账户或配置时拒绝本次托管启动，不签发租约；已启用异步启动的
@@ -177,4 +181,4 @@ StepAudio 非流式 TTS 返回有效 WAV；图片插件通过 `model.image` 调�
 `step-5-preview` 返回与测试图片一致的描述，并核对了渠道、模型及图片哈希。
 图片首次请求返回 `PROVIDER_FAILED`，单次复测通过；首次失败原因未确认。
 这些结果不覆盖正式安装包、其他地区或模型、开放平台 API，也不验证账单或套餐额度。
-BVR 迁移和跨仓库发布不在本轮范围。
+上述 2026-11-18 验收不包含 BVR 迁移、社区市场发布物或常驻执行覆盖层。

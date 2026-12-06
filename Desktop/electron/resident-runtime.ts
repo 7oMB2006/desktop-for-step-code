@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { bvrFollowsSessionAccount } from './bvr-settings';
+import { bvrRequiresDedicatedRuntime } from './bvr-settings';
 import { JsonLines, RpcCommandError, RpcProcess } from './runtime';
 import type { BoundRuntimeStart, WorkerTransport } from './session-runtimes';
 import type { RuntimeEvent } from '../src/contracts';
@@ -328,8 +328,7 @@ export class ResidentRuntime {
         if (stopped || lane) throw offline();
         if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET
           || input.env.DESKTOP_CRON_SCOPE_DIR || !input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN) return false;
-        // Legacy BVR Follow DFSC identifies the session by its dedicated CLI's PID.
-        const dedicated = await bvrFollowsSessionAccount(this.profileRoot);
+        const dedicated = await bvrRequiresDedicatedRuntime(this.profileRoot);
         if (stopped || lane) throw offline();
         if (dedicated) return false;
         const env = Object.fromEntries(Object.entries(input.env).filter(([key, value]) =>

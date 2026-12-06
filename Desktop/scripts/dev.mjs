@@ -5,6 +5,8 @@ import electron from 'electron';
 import './icons.mjs';
 import './build-terminal.mjs';
 import './build-playwright-preview.mjs';
+import { buildWebRemote } from './build-web-remote.mjs';
+await buildWebRemote();
 await build({ entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/tray-preload.ts', 'electron/startup-preload.ts', 'electron/plugin-frontend-preload.ts', 'electron/hook-runner-worker.ts', 'electron/hook-local-worker.ts'], outdir: 'dist', outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
 const server = await createServer({ server: { host: '127.0.0.1', port: 5173, strictPort: false } });
 await server.listen();

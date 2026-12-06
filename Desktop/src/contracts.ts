@@ -6,6 +6,7 @@ import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
 import type { ComposerOwner, WindowConversationBridge, WindowPresentation } from './window-conversation';
 import type { RemoteBridge } from './remote';
+import type { WebRemoteBridge } from './web-remote';
 import type { ExternalConnectorBridge } from './external-connectors';
 import type { SpeechBridge } from './speech';
 import type { WebSearchBridge } from './web-search';
@@ -189,7 +190,8 @@ export interface PluginWindowSnapshot {
     material?: import('./theme-material').ThemeMaterial;
   };
 }
-export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
+  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
   onPluginFrontendsChanged?(callback: () => void): () => void;

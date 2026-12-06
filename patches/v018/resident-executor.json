@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "f34a2ee9368e2c1a177a50ba7e0555ef4406c6a9",
+  "patch": "9d90d8dff574a486d4045e737c8718c20f0d6039",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -29,8 +29,8 @@
     "packages/coding-agent/src/features/workflow/runtime.ts": "1bcf797c37175c391835da7cf3227db98ddefdf7",
     "packages/coding-agent/src/index.ts": "1f97df11a52076e9769b073c447e2612b78799f0",
     "packages/coding-agent/src/main.ts": "e1b35b5a31552b256297af5ee8116d99ecbe24bd",
-    "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "ac1e60436156f5ddd396d64c9532c55ef4a1867b",
-    "packages/coding-agent/src/modes/rpc/rpc-types.ts": "46048116312326c59600a968eb9105957b10da97",
+    "packages/coding-agent/src/modes/rpc/rpc-mode.ts": "c5eb7712b419abde27e4c6859467448a5415dab7",
+    "packages/coding-agent/src/modes/rpc/rpc-types.ts": "c977bdd7c1109b3fb46eac77b1bd6d01900430eb",
     "packages/coding-agent/src/server/desktop-resident.ts": "d0dad7efb003bd9ee2bedf7fae3e14167cf5ec0a",
     "packages/coding-agent/src/step/desktop-plugin-host.ts": "b845b4e956619b2444e60d8ceba5483c9eb011fd",
     "packages/coding-agent/src/step/desktop-startup.ts": "d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4",

@@ -59,7 +59,7 @@ export function LiveTurnChanges({ messages, busy, language, docked = false, onOp
   return <div className={`live-turn-context${visible ? '' : ' is-leaving'}`} aria-hidden={!visible}>
     <button ref={anchor} type="button" className="composer-context-chip live-turn-chip" popoverTarget={id} aria-expanded={open} aria-controls={id}
       disabled={!visible} aria-label={zh ? '查看运行中的变更' : 'View running changes'}>
-      <span>{displayed.files.length} {zh ? '个文件' : 'files'}</span>
+      <span className="live-turn-file-count">{displayed.files.length} {zh ? '个文件' : 'files'}</span>
       <DiffCount value={displayed.added} kind="added"/><DiffCount value={displayed.removed} kind="removed"/>
       {displayed.incomplete && <span className="live-turn-partial">{zh ? '部分记录' : 'Partial'}</span>}
     </button>

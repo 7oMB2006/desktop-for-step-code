@@ -162,7 +162,7 @@ export function remoteDecision(request: UIRequest, worker: SessionRuntime): {
     signature: JSON.stringify({ request, call }) };
 }
 
-function remoteAnswer(request: UIRequest, parsed: NonNullable<ReturnType<typeof remoteDecision>>, option: string, form: unknown) {
+export function remoteAnswer(request: UIRequest, parsed: NonNullable<ReturnType<typeof remoteDecision>>, option: string, form: unknown) {
   if (!parsed.options.includes(option)) return;
   if (request.method === 'confirm') return { id: request.id, confirmed: option === parsed.options[0] };
   if (planReview(request)) return { id: request.id, value: request.options![parsed.options.indexOf(option)] };

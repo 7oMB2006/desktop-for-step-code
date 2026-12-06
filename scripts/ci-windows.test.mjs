@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, localOnly, platformOnly, validateInventory, windowsGroups } from './ci-acceptance.mjs';
+import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, localOnly, macosGroupScripts,
+  platformOnly, validateInventory, windowsGroups } from './ci-acceptance.mjs';
 import { executeScript, groupScripts, runGroup } from './ci-windows.mjs';
 import { assertStagingNodeVersion } from '../Desktop/scripts/staging-node-version.mjs';
 
@@ -50,6 +51,15 @@ test('every acceptance script is assigned exactly once or explicitly remains out
     assert.ok(Object.values(acceptanceGroups).flat().includes(script));
     assert.equal(timeout, 300000);
   }
+});
+
+test('LAN browser checks use Chromium CI on both platforms while native host checks stay local', () => {
+  const browser = 'verify-web-remote.mjs', native = 'verify-web-remote-electron.mjs';
+  assert.ok(groupScripts('interface').includes(browser));
+  assert.ok(macosGroupScripts('interface').includes(browser));
+  assert.ok(localOnly.includes(native));
+  assert.ok(!Object.values(acceptanceGroups).flat().includes(native));
+  assert.ok(!macosGroupScripts('all').includes(native));
 });
 
 test('context virtualization runs in interface CI while comparative timing stays local', () => {

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 // @ts-expect-error The runtime adapter is a Node ESM module, also staged verbatim.
 import { decodeCache, projectDesktopUsage, scanDesktopUsage } from '../electron/usage-overview.mjs';
 import { UsageEstimates } from '../electron/usage-estimates';
-import { emptyUsageOverview } from '../src/usage-overview';
+import { emptyUsageOverview, usageDates } from '../src/usage-overview';
 
 const time = new Date(2026, 9, 18, 9).toISOString();
 const date = '2026-10-18';
@@ -82,6 +82,47 @@ test('Usage without a compatible native detail cache preserves totals as unknown
     assert.equal(out.days[0].official, 0);
     assert.deepEqual(out.days[0].samples, []);
     assert.deepEqual(out.limited, ['Missing usage', 'detail-unavailable']);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+test('Project usage follows lineage across folders and reveals neither foreign totals nor record detail', () => {
+  const selected = join(tmpdir(), 'project-allowed'), other = join(tmpdir(), 'project-other');
+  const foreign = file('foreign', [entry('foreign-usage')], { cwd: other });
+  const lineage = { id: 'lineage', type: 'custom', customType: 'step.usage_lineage', timestamp: time,
+    data: { version: 1, sessionId: 'moved', origins: { copied: { sessionId: 'removed-original', role: 'user', cwd: selected } } } };
+  const out = projectDesktopUsage(native(99999), [
+    foreign,
+    file('main', [entry('own')], { cwd: selected }),
+    file('mixed', [entry('foreign-usage'), entry('new', 'third-party')], { cwd: selected, parentSession: foreign.path }),
+    file('unattributed', [entry('possibly-foreign')], { cwd: selected, parentSession: join(tmpdir(), 'missing.jsonl') }),
+    file('moved', [entry('copied'), lineage, entry('outside')], { cwd: other }),
+    file('subagent-child', [entry('subagent-use'), { customType: 'step.activity_capabilities',
+      data: { sessionId: 'subagent-child', sessionRole: 'subagent', parentCwd: selected } }], { cwd: other }),
+  ], selected);
+  assert.deepEqual(out.days[0], { date, official: 570, custom: 190, unknown: 0, chats: 3, officialChats: 2, customChats: 1,
+    samples: [], plan: null, api: null, usd: null });
+  assert.deepEqual(out.chats, { all: 3, official: 2, custom: 1 });
+  assert.deepEqual(out.limited, ['coverage-limited']);
+  assert.doesNotMatch(JSON.stringify(out), /project-|model-x|removed-original/);
+});
+test('An empty project can return 365 zero days without a cache; nonempty scoped results cannot fall back', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'usage-empty-project-'));
+  const now = new Date();
+  const zero = { days: usageDates(now).map(day => ({ date: day, tokens: 0, chats: 0 })), chats: 0, limited: [] };
+  const selected = join(root, 'project'), profile = join(root, 'sessions'), cache = join(root, 'missing-cache');
+  const adapter = (result: typeof zero) => ({
+    scanUsageOverview: async (roots: string[], cacheDir: string, cwd: string, scope: string) => {
+      assert.deepEqual(roots, [profile]); assert.equal(cacheDir, cache);
+      assert.equal(cwd, selected); assert.equal(scope, 'project');
+      return result;
+    },
+  });
+  try {
+    const value = await scanDesktopUsage(adapter(zero), profile, cache, now, selected);
+    assert.equal(value.days.length, 365);
+    assert.ok(value.days.every((day: { official: number; custom: number; unknown: number }) => !day.official && !day.custom && !day.unknown));
+    assert.deepEqual(value.chats, { all: 0, official: 0, custom: 0 });
+    await assert.rejects(scanDesktopUsage(adapter({ ...zero, chats: 1 }), profile, cache, now, selected), { code: 'ENOENT' });
+    await assert.rejects(scanDesktopUsage(adapter({ ...zero, days: [] }), profile, cache, now, selected), /usage range/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 test('Usage costs preserve recorded Plan/CNY/USD, deduplicate copies, and leave missing history unavailable', async () => {

@@ -18,7 +18,8 @@ function find(predicate: (node: ts.Node) => boolean): ts.Node {
   assert.ok(result);
   return result;
 }
-const prepare = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'prepareRemoteSession').getText(file);
+const prepare = ['prepareRemoteSession', 'withRemotePreparation', 'prepareRemoteWorker']
+  .map(name => find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join('\n');
 const prepareLocal = ['trackSessionOpening', 'prepareSession'].map(name =>
   find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file)).join('\n');
 const cronGuard = find(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration =>
@@ -142,6 +143,14 @@ function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
     reserveCronOwner(id: string): void;
     setDeleting(value: boolean): void; setStartup(value: Promise<void>): void;
     setSettings(value: boolean): void; setUndo(value: boolean): void;
+  };
+  const start = host.prepare;
+  void initialized.promise.catch(() => {});
+  host.prepare = (...args) => {
+    const preparing = start(...args);
+    // Fail the readiness wait if preparation rejects before reaching the simulated worker.
+    if (resident === 'none') void preparing.catch(initialized.reject);
+    return preparing;
   };
   return { host, gate, initialized, release, calls, events };
 }
@@ -315,7 +324,7 @@ for (const flag of ['settings', 'undo']) {
   });
 }
 
-for (const source of ['feishu-recovery', 'feishu-session', 'external-agent'] as const) {
+for (const source of ['feishu-recovery', 'feishu-session', 'external-agent', 'web-session'] as const) {
   test(`navigation reports the actual ${source} preparation and clears it on completion`, async () => {
     const f = fixture();
     const preparing = f.host.prepare(source);

@@ -319,7 +319,7 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
         </div>
       </div>
       <div className="model-effort-panel model-effort-parameters-panel" inert={view !== 'parameters'} aria-hidden={view !== 'parameters'}>
-        <button type="button" className="model-effort-back" onClick={() => setView('effort')}><ChevronLeft size={16}/>{zh ? '模型参数' : 'Model parameters'}</button>
+        <button type="button" className="model-effort-back" onClick={returnToEffort}><ChevronLeft size={16}/>{zh ? '模型参数' : 'Model parameters'}</button>
         <div className="model-parameters-body">
           <div className="model-parameters-identity"><strong>{modelName}</strong><small>{parameters?.providerName ?? parameters?.provider}</small></div>
           <div className="model-parameters-modalities" aria-label={zh ? '输入模态' : 'Input modalities'}>

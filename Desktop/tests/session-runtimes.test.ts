@@ -13,6 +13,7 @@ import { quitReasons } from '../electron/quit-review';
 import type { RuntimeStartup } from '../src/runtime-startup';
 import { restoreSelectedModel } from '../electron/model-preference';
 import { RpcCommandError } from '../electron/runtime';
+import { MobilePermissionConsent } from '../electron/web-remote-permission';
 
 class Transport implements WorkerTransport {
   stopped = false;
@@ -1917,6 +1918,75 @@ test('only explicit native Full Access cancellation records a cancellation resul
     assert.equal(worker.fullAccessCancellationRevision, 2);
   } finally { await pool.stopAll(); }
 });
+
+test('an unsent mobile worker cannot appear, become active, or be reused by a Desktop draft', async () => {
+  const { pool, open } = fixture();
+  try {
+    const pending = await pool.prepare('node', 'step', 'shared-workspace', {}, undefined, undefined, false, undefined, true);
+    assert.deepEqual(pool.summaries(), []);
+    assert.throws(() => pool.require(pending.id), /not connected/);
+    assert.throws(() => pool.activate(pending), /mobile draft/);
+    const desktop = await open('shared-workspace');
+    assert.notEqual(desktop, pending);
+    assert.equal(pool.active, desktop);
+    assert.deepEqual(pool.summaries().map(worker => worker.runtimeId), [desktop.id]);
+    await pool.remove(pending);
+    assert.equal(pool.active, desktop);
+  } finally { await pool.stopAll(); }
+});
+
+for (const outcome of ['session', 'remember', 'cancel', 'expired', 'revoked'] as const) {
+  test(`mobile Full Access maps ${outcome} to the originating native select only`, { timeout: 5000 }, async () => {
+    const { pool, events, transports, open } = fixture();
+    const worker = await open();
+    const native = transports[0];
+    const options = [
+      'Yes, continue anyway \u2014 apply full access for this session',
+      "Yes, and don't ask again \u2014 enable full access and remember this choice",
+      'Cancel \u2014 go back without enabling full access',
+    ];
+    const value = options[outcome === 'session' ? 0 : outcome === 'remember' ? 1 : 2];
+    let now = 0;
+    const consent = new MobilePermissionConsent(() => now);
+    let asked!: () => void, responded!: () => void;
+    const asking = new Promise<void>(resolve => { asked = resolve; });
+    worker.permissionPreset = 'ask';
+    native.request = async (type, data) => {
+      if (type === 'get_commands') return { commands: [{ name: 'permissions', source: 'extension' }] };
+      assert.equal(type, 'prompt');
+      assert.equal(data?.message, '/permissions full-access');
+      await new Promise<void>(resolve => {
+        responded = resolve;
+        native.receive({ type: 'extension_ui_request', method: 'select', id: 'native-full-access',
+          title: 'Enable full access?\n\nRisk', options, timeout: 700 });
+        asked();
+      });
+      return {};
+    };
+    native.respond = answer => {
+      native.answers.push(answer);
+      if (answer.value === options[0] || answer.value === options[1])
+        native.receive({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'step-permission', statusText: 'Mode: Full Access' });
+      responded();
+    };
+    try {
+      const change = pool.setPermissionPreset(worker, 'full-access', { consent, recheck: async () => consent.signal.throwIfAborted() });
+      await asking;
+      const token = consent.confirmation!.token;
+      assert.equal(worker.pendingUI.size, 0);
+      assert.ok(!events.some(event => event.id === 'native-full-access'));
+      assert.throws(() => pool.respondToRequest(worker, { id: 'native-full-access', value: options[0] }), /expired/);
+      if (outcome === 'expired') {
+        now += 700;
+        assert.equal(consent.answer({ id: randomUUID(), token, choice: 'session' }), false);
+      } else if (outcome === 'revoked') consent.cancel();
+      else assert.equal(consent.answer({ id: randomUUID(), token, choice: outcome }), true);
+      assert.deepEqual(await change, value === options[2] ? { cancelled: true } : undefined);
+      assert.deepEqual(native.answers, [{ id: 'native-full-access', value }]);
+      assert.equal(worker.permissionPreset, value === options[2] ? 'ask' : 'full-access');
+    } finally { consent.cancel(); await pool.stopAll(); }
+  });
+}
 
 test('failed replacement preserves the active session and suspends all configuration peers', async () => {
   const transports: Transport[] = [];

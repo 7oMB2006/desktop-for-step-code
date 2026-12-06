@@ -5,10 +5,12 @@ import { cp, mkdir } from 'node:fs/promises';
 import './icons.mjs';
 import './build-terminal.mjs';
 import './build-playwright-preview.mjs';
+import { buildWebRemote } from './build-web-remote.mjs';
 const usagePreview = process.env.DESKTOP_USAGE_OVERVIEW_PREVIEW === '1';
 const define = { DESKTOP_USAGE_OVERVIEW_PREVIEW: JSON.stringify(usagePreview) };
 await build({ entryPoints: ['electron/main.ts', 'electron/preload.ts', 'electron/tray-preload.ts', 'electron/startup-preload.ts', 'electron/plugin-frontend-preload.ts', 'electron/keyless-fetch.ts', 'electron/macos-update-helper.ts', 'electron/hook-runner-worker.ts', 'electron/hook-local-worker.ts'], outdir: 'dist', outExtension: { '.js': '.cjs' }, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], sourcemap: true, define });
 await viteBuild({ base: './', define, build: { outDir: 'dist/renderer', emptyOutDir: true, rolldownOptions: { input: ['index.html', 'tray-menu.html', 'startup-logo.html', ...(usagePreview ? ['tests/fixtures/usage-overview.html'] : [])] } } });
+await buildWebRemote();
 await mkdir('dist/licenses', { recursive: true });
 await cp('electron/feedback-upstream/LICENSE', 'dist/licenses/step-feedback.txt');
 await cp('src/assets/providers/NOTICE.txt', 'dist/licenses/provider-marks.txt');
@@ -32,6 +34,14 @@ for (const [source, name] of [
   ['tldts-core/LICENSE', 'tldts-core.txt'],
   ['@number-flow/react/LICENSE.md', 'number-flow-react.txt'],
   ['@tanstack/react-virtual/LICENSE', 'tanstack-virtual.txt'],
+  ['qrcode.react/LICENSE', 'qrcode-react.txt'],
+  ['@peculiar/x509/LICENSE', 'peculiar-x509.txt'],
+  ['reflect-metadata/LICENSE', 'reflect-metadata.txt'],
+  ['reflect-metadata/CopyrightNotice.txt', 'reflect-metadata-notice.txt'],
+  ['asn1js/LICENSE', 'asn1js.txt'],
+  ['tsyringe/LICENSE', 'tsyringe.txt'],
+  ['tslib/LICENSE.txt', 'tslib.txt'],
+  ['tslib/CopyrightNotice.txt', 'tslib-notice.txt'],
   ['react-colorful/LICENSE', 'react-colorful.txt'],
   ['number-flow/LICENSE.md', 'number-flow.txt'],
   ['esm-env/LICENSE', 'esm-env.txt'],
@@ -53,3 +63,7 @@ for (const [source, name] of [
   ['electron-updater/LICENSE', 'electron-updater.txt'],
   ['builder-util-runtime/LICENSE', 'builder-util-runtime.txt'],
 ]) await cp(`node_modules/${source}`, `dist/licenses/${name}`);
+await cp('build/qrcodegen.LICENSE.txt', 'dist/licenses/qrcodegen.txt');
+for (const name of ['asn1-asym-key', 'asn1-cms', 'asn1-csr', 'asn1-ecc', 'asn1-pfx', 'asn1-pkcs8',
+  'asn1-pkcs9', 'asn1-rsa', 'asn1-schema', 'asn1-x509', 'asn1-x509-attr', 'asn1-x509-post-quantum', 'utils'])
+  await cp(`node_modules/@peculiar/${name}/LICENSE`, `dist/licenses/peculiar-${name}.txt`);

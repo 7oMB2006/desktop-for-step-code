@@ -34,6 +34,8 @@ export const acceptanceGroups = {
     'verify-plugin-surfaces-electron.mjs',
     'verify-plugin-frontends.mjs',
     'verify-external-connectors.mjs',
+    // Both source and package rounds exercise their own built browser assets.
+    'verify-web-remote.mjs',
     'verify-plugin-input-mcp.mjs',
     'verify-desktop-tray.mjs',
     'verify-notifications.mjs',
@@ -204,6 +206,9 @@ export const localOnly = [
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',
+  // Windows LAN host wiring injects a source Electron entry and requires an
+  // explicitly prepared v018 runtime. Loopback TLS is not phone or LAN acceptance.
+  'verify-web-remote-electron.mjs',
   // Design-only Hermes onboarding fixture; installed resource coverage is checked separately.
   'verify-hermes-preview.mjs',
   // Standalone manager harness writes compiled native fixtures to an explicit local D: evidence root.

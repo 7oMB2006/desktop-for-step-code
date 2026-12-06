@@ -179,6 +179,7 @@ export const localOnly = [
   'verify-resident-daily-opt-in.mjs',
   'verify-resident-desktop-update.mjs',
   'verify-resident-launcher.mjs',
+  'verify-resident-plugin-host-electron.mjs',
   'verify-resident-profile-guard.mjs',
   'verify-resident-step-executor.mjs',
   'verify-resident-switch-performance.mjs',

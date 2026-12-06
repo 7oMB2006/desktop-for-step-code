@@ -1,5 +1,10 @@
 # BVR Account Bridge
 
+This page covers the original dedicated-CLI PID bridge, not the BVR 0.2.0
+community package. That package uses [the generic host-v1 Broker](PLUGIN_HOST_BROKER.md)
+and a compatible separate BVR runtime. Its mode and consent are configured
+separately; the legacy opt-in is not authority for its Broker requests.
+
 This optional post-0.6.0 integration lets BVR follow the applied Desktop Step
 account and its own session's live model. It does not change the upstream pin.
 It does not install BVR, install dependencies, publish a community entry or

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,7 +12,7 @@ const legacyFollow = JSON.stringify({ schemaVersion: 2, mode: 'dfsc', hostAccess
 const bvrId = 'bilibili-video-research';
 
 async function fixture(t: test.TestContext) {
-  const profile = await mkdtemp(join(tmpdir(), 'dfsc-resident-bvr-'));
+  const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-resident-bvr-')));
   const config = join(profile, 'bvr', 'config.json');
   const entry = join(profile, 'fixture.cjs');
   const runtime = new ResidentRuntime(profile, 'unused-helper', 'unused-verifier');

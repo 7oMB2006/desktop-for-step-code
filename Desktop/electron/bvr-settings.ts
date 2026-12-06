@@ -83,7 +83,7 @@ export async function bvrRequiresDedicatedRuntime(root: string, targetRoot?: str
     const plugin = JSON.parse(manifest.toString('utf8'));
     const declaration = parseHostDeclaration(JSON.parse(sidecar.toString('utf8')), plugin);
     if (plugin.id !== bvrPluginId || declaration.consumer.server !== 'bvr'
-      || Object.keys(plugin.mcpServers).length !== 1 || plugin.mcpServers.bvr.enabled === false) return true;
+      || Object.keys(plugin.mcpServers).length !== 1) return true;
 
     const installed = (await scanInstalled(root)).filter(item => isBvrId(item.id));
     if (installed.length !== 1 || installed[0].id !== bvrPluginId || installed[0].folder !== receipt.folder) return true;

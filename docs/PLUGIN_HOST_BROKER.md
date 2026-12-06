@@ -17,7 +17,9 @@ preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有�
 
 `step-model-account.ts` 从 BVR 原桥提取四条既有账户路由。旧版 BVR 仍可使用原桥，
 社区市场的 BVR 0.2.0 则使用通用宿主协议；旧 opt-in 或安装状态均不继承为付费授权。
-包版本与常驻运行时适用条件见 [常驻执行兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
+「跟随账户」绑定的是所选账户和插件能力配置的模型，不跟着当前会话的聊天模型切换。
+社区包、作者仓库和外部运行时的版本及验收边界见
+[市场兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
 
 ## 主进程签发
 

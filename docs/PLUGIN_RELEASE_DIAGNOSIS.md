@@ -6,6 +6,10 @@
 常驻 Runtime 的适用边界见 [市场兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
 下面的体积、文件数和验收结果不适用于后来的市场版本。
 
+市场 `0.4.0` 的 MCP 入口是 `dist/index.mjs`，不再是下面历史记录里的 `dist/index.js`。
+安装包没有 `package.json`。如需单独运行可选 WebUI，从已安装插件根目录执行
+`node dist/webui-server.mjs`；作者源码里的 `npm run webui` 不适用于市场包。
+
 ## 进入安装包的路径
 
 2026-11-14 只读检查正式 Desktop profile 后确认：

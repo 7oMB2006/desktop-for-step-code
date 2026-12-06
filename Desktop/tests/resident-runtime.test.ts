@@ -44,12 +44,12 @@ async function fixture(t: test.TestContext) {
   return { profile, config, attempt };
 }
 
-async function installFixture(profile: string, consumer = 'bvr') {
+async function installFixture(profile: string, consumer = 'bvr', disabled = false) {
   const folder = 'bvr-market-install';
   const directory = join(profile, 'plugins', folder);
   await mkdir(join(directory, 'server'), { recursive: true });
   const manifest = { id: bvrId, version: '0.2.0',
-    mcpServers: { [consumer]: { command: 'node', args: ['server/start.mjs'] } } };
+    mcpServers: { [consumer]: { command: 'node', args: ['server/start.mjs'], ...(disabled ? { enabled: false } : {}) } } };
   const sidecar = join(directory, 'dfsc.host.json'), launcher = join(directory, 'server', 'start.mjs');
   const payload = 'throw new Error("The routing proof must not execute the plugin");\n';
   await writeFile(join(directory, 'step.plugin.json'), JSON.stringify(manifest));
@@ -127,4 +127,12 @@ test('ambiguous, differently bound and in-transaction BVR installations do not b
   await mkdir(duplicate);
   await writeFile(join(duplicate, 'step.plugin.json'), JSON.stringify(installed.manifest));
   assert.equal(await bvrRequiresDedicatedRuntime(profile), true, 'even an unrecorded second native installation is ambiguous');
+});
+
+test('a verified generic BVR with its only service disabled does not activate the legacy PID route', async t => {
+  const { profile, config, attempt } = await fixture(t);
+  await writeFile(config, legacyFollow);
+  await (await installFixture(profile, 'bvr', true)).record();
+  assert.equal(await attempt('disabled').bound, true);
+  assert.equal(await bvrFollowsSessionAccount(profile), true);
 });

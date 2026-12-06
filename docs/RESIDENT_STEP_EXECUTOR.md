@@ -24,6 +24,10 @@ neither the upstream pin nor the common `v018` manifest is replaced.
   binding. The consumer runs inside that generation's Windows Job. Its launch
   context is private to that child. A changed or ambiguous declaration cannot
   turn the consumer into ordinary MCP or reuse the previous authorization.
+  A consumer that is explicitly disabled does not need a dedicated CLI.
+  If Desktop rejects a launch after native tool publication, the runtime
+  removes the tools and closes only that consumer's invocation. An
+  unconfirmed release still requires a normal session recovery.
   Restart the affected session to apply hosted plugin changes; resident hot
   reload does not replace hosted consumers.
 - Unsupported executable extensions, OAuth MCP, unsafe launchers, and saved
@@ -76,15 +80,26 @@ distribution check, not evidence that these packages ran on the resident EXE.
 | Package | Catalog version and author pin | Execution path and setup |
 | --- | --- | --- |
 | Bilibili Video Research | `0.2.0` / `3624427c` | Hosted stdio `bvr`, declaring text, video and ASR. Select a mode in Desktop and provide Node.js 24+ and a separately prepared BVR runtime with `dfscHostApiVersion: 1`. The packaged wrapper uses the generic launch context, not the legacy PID bridge. |
-| StepAudio | `0.4.0` / `8187b9d1` | Hosted stdio `stepaudio`, declaring TTS and independent tools. Its MCP server is bundled; it still needs Node.js and a configured account or independent source as appropriate. The optional WebUI is not the resident MCP consumer. |
+| StepAudio | `0.4.0` / `8187b9d1` | Hosted stdio `stepaudio`, declaring TTS and independent tools. Its MCP server is bundled; it still needs Node.js and a configured account or independent source as appropriate. The optional WebUI is not the resident MCP consumer. `0.3.2` also uses the generic Broker. |
 | Catalyst | `0.1.0-preview.1` / `613ac8ae` | Ordinary stdio `research` with no `dfsc.host.json` or Broker integration. It requires a separately built Catalyst runtime, a configured provider, and its media tools. Any resident execution uses the existing ordinary MCP admission path. |
 
-Keep native acceptance separate. A local Marketplace harness using SDK-derived
-consumers with the same names can check Job membership, per-session approvals,
-lease revocation and recovery isolation in the packaged app. It does not
-exercise the published wrappers, their dependencies, real model rights or
-billing. Record those separately when testing with the pinned packages and
-disposable settings.
+Refresh the recorded marketplace in Plugin Center before checking for a plugin
+update. An author branch, an external runtime release and an installed
+marketplace package are three separate versions. For example, the BVR `0.2.1`
+author candidate is not the published `0.2.0` package; the Catalyst `preview.2`
+development package is not the published `preview.1` package. Do not delete a
+valid installation or reuse legacy consent to make a package appear current.
+
+Keep native acceptance separate. `verify-resident-plugin-host-electron.mjs`
+uses SDK-derived consumers to check Job membership, per-session approvals,
+lease revocation and recovery isolation in the packaged app.
+`verify-resident-published-marketplace.mjs` checks the pinned BVR and StepAudio
+payloads and their tool catalogs in a disposable profile. Set
+`DESKTOP_VERIFY_EXE` to the candidate, `DESKTOP_VERIFY_MARKET` to an extracted
+copy of the pinned catalog, `DESKTOP_VERIFY_BVR_RUNTIME` to the detached pinned
+BVR source with locked Node dependencies installed, and `DESKTOP_VERIFY_OUTPUT`
+to a new absolute evidence directory. Neither test establishes real model
+rights, billing, media processing or instantaneous switching.
 
 ## Reproduce
 

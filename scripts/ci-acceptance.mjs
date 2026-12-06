@@ -181,6 +181,8 @@ export const localOnly = [
   'verify-resident-launcher.mjs',
   'verify-resident-plugin-host-electron.mjs',
   'verify-resident-profile-guard.mjs',
+  // Exact published payloads and BVR's separately pinned Node project are local inputs.
+  'verify-resident-published-marketplace.mjs',
   'verify-resident-step-executor.mjs',
   'verify-resident-switch-performance.mjs',
   'verify-windows-resident-job.mjs',

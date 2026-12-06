@@ -3080,6 +3080,18 @@ function App() {
         customBackgroundState={data.customBackground}
         onOpenFrontendSidebar={bridge.pluginSidebarList && bridge.pluginFrontend
           ? (ref, entry) => openFrontendSidebar(async () => ({ ref, entry })) : undefined}
+        onOpenWebui={bridge.pluginWebuiOpen ? async ref => {
+          const sequence = ++openingSequence.current;
+          const owner = latestData.current.browserOwner ?? composerKey(composerOwner(latestData.current));
+          const current = () => !navigationPending.current && !switching.current && sequence === openingSequence.current
+            && owner === (latestData.current.browserOwner ?? composerKey(composerOwner(latestData.current)));
+          const before = await bridge.browserList();
+          if (!current() || before.owner !== owner) throw new Error('capability:webui-panel-failed');
+          const opened = await bridge.pluginWebuiOpen!({ ref, context: before.context });
+          if (current() && opened.owner === owner) {
+            setPluginsOpen(false); setDetails(''); setRightPanel('browser');
+          }
+        } : undefined}
         onAppearance={() => { setPluginsOpen(false); setTab('appearance'); void openSettings(); }}
         onBack={() => setPluginsOpen(false)} onOpenDesktop={openInstalledDesktop} onOpenRemote={openRemote}
         onOpenSession={async id => {

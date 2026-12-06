@@ -13,13 +13,15 @@ import type { BrowserAction, BrowserBounds, BrowserEvent, BrowserHandoffMode, Br
 
 type Tab = { view: WebContentsView; info: BrowserTab; owner: string; navigation: number; faviconRevision: number;
   faviconAbort?: AbortController; faviconPage?: URL; previewOrigin?: string;
+  pluginWebui?: { instance: string; fingerprint: string; origin: string };
   automationScope?: AutomationScope; initialLoad?: Promise<void>; playwright?: PlaywrightPreview; onPlaywrightUserStop?: () => void;
   document: number; attached?: boolean };
 type TabOptions = { local?: { path: string; origin: string }; activate?: boolean; previewOrigin?: string;
-  automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile };
+  automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile; pluginWebui?: Tab['pluginWebui'] };
 type Conversation = { activeId?: string };
 export type BrowserHandoff = { id: string; document: number; origin: string; mode: BrowserHandoffMode;
   persistentWorker?: string; worker?: string };
+const publicUrl = (tab: Tab, value: string) => tab.pluginWebui ? tab.pluginWebui.origin + '/' : value;
 
 export class BrowserTabs {
   private tabs = new Map<string, Tab>();
@@ -126,9 +128,28 @@ export class BrowserTabs {
   }
   open(address: string): BrowserSnapshot {
     const url = browserUrl(address);
-    const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && !tab.info.localFile
+    const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && !tab.info.localFile && !tab.pluginWebui
       && tab.automationScope?.kind !== 'public' && tab.info.profile !== 'agent' && tab.info.url === url);
     return existing ? this.select(existing.info.id) : this.create(url);
+  }
+  openPluginWebui(target: { url: string; instance: string; fingerprint: string; ticket: string }) {
+    const { instance, fingerprint, ticket } = target;
+    const url = new URL(browserPreviewUrl(target.url));
+    const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && tab.pluginWebui?.instance === instance
+      && tab.pluginWebui.fingerprint === fingerprint && tab.pluginWebui.origin === url.origin);
+    if (existing && !existing.info.error) return this.select(existing.info.id);
+    if (existing) this.close(existing.info.id);
+    url.hash = `dfsc-ticket=${ticket}`;
+    this.createTab(this.owner, url.href, { pluginWebui: { instance, fingerprint, origin: url.origin } });
+    return this.snapshot();
+  }
+  closePluginWebui(instance: string, port: number) {
+    for (const tab of this.tabs.values()) {
+      if (tab.pluginWebui?.instance !== instance || tab.pluginWebui.origin !== `http://127.0.0.1:${port}`) continue;
+      this.remove(tab);
+    }
+    this.render();
+    this.changed();
   }
   openPreview(owner: string, address: string) {
     this.sync();
@@ -160,7 +181,7 @@ export class BrowserTabs {
     return this.connectPlaywright(tab, worker, scope, signal, takeReveal, onUserStop);
   }
   private handoffOrigin(tab: Tab) {
-    if (tab.view.webContents.isDestroyed() || tab.info.localFile || tab.info.loading || tab.info.error || tab.playwright) return;
+    if (tab.view.webContents.isDestroyed() || tab.info.localFile || tab.info.loading || tab.info.error || tab.playwright || tab.pluginWebui) return;
     return browserHandoffOrigin(tab.view.webContents.getURL());
   }
   async chooseHandoff(id: string, context: number, fullAccessWorker: () => string | undefined): Promise<BrowserSnapshot> {
@@ -375,34 +396,39 @@ export class BrowserTabs {
     return this.snapshot();
   }
   private createTab(owner: string, address = 'about:blank',
-    { local, activate = true, previewOrigin, automationScope, publicProxy, profile }: TabOptions = {}): Tab {
+    { local, activate = true, previewOrigin, automationScope, publicProxy, profile, pluginWebui }: TabOptions = {}): Tab {
     if (this.disposed || this.window.isDestroyed()) throw new Error('Browser is closed');
     if (!owner) throw new Error('No browser conversation is active');
     if (this.tabs.size >= MAX_BROWSER_TABS) throw new Error('Browser tab limit reached');
     const url = browserUrl(address);
     const id = randomUUID();
-    profile ??= automationScope || local ? undefined : 'personal';
+    profile ??= automationScope || local || pluginWebui ? undefined : 'personal';
     const view = new WebContentsView({ webPreferences: {
-      partition: profile ? partitions[profile] : automationScope ? `browser-automation:${id}` : `local-preview:${id}`,
+      partition: profile ? partitions[profile] : automationScope ? `browser-automation:${id}`
+        : pluginWebui ? `plugin-webui:${id}` : `local-preview:${id}`,
       nodeIntegration: false, nodeIntegrationInSubFrames: false,
       contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false,
       navigateOnDragDrop: false,
-      disableDialogs: Boolean(automationScope),
+      disableDialogs: Boolean(automationScope || pluginWebui),
       backgroundThrottling: Boolean(automationScope)
         || !(process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA)),
     } });
-    const tab: Tab = { view, owner, navigation: 0, document: 0, faviconRevision: 0, previewOrigin, automationScope, info: { id, title: '', url: 'about:blank', loading: false, profile,
+    const tab: Tab = { view, owner, navigation: 0, document: 0, faviconRevision: 0, previewOrigin, automationScope, pluginWebui, info: { id, title: '', url: 'about:blank', loading: false, profile, managedPlugin: pluginWebui ? true : undefined,
       canGoBack: false, canGoForward: false, zoom: 1, localFile: local?.path } };
     this.tabs.set(id, tab);
     if (activate || !this.hasTabs(owner)) this.conversations.set(owner, { activeId: id });
     view.setVisible(false);
     this.window.contentView.addChildView(view);
     const contents = view.webContents;
-    if ((local || automationScope) && !profile) {
+    if ((local || automationScope || pluginWebui) && !profile) {
       contents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
       contents.session.setPermissionCheckHandler(() => false);
       contents.session.setDevicePermissionHandler(() => false);
-      contents.session.on('will-download', (_event, item) => item.cancel());
+      contents.session.on('will-download', (_event, item, source) => {
+        if (!pluginWebui || source !== contents || this.tabs.get(id) !== tab
+          || !item.getURL().startsWith(`${pluginWebui.origin}/`)) { item.cancel(); return; }
+        item.setSaveDialogOptions({ title: this.language() === 'zh' ? '保存下载' : 'Save download', defaultPath: item.getFilename() });
+      });
       contents.session.webRequest.onBeforeRequest((details, callback) => {
         if (automationScope) {
           const allowed = automationScope.kind === 'local'
@@ -412,7 +438,7 @@ export class BrowserTabs {
           return;
         }
         let allowed = /^(data:|blob:|about:blank$)/.test(details.url);
-        try { allowed ||= new URL(details.url).origin === local?.origin; } catch { /* Block malformed URLs. */ }
+        try { allowed ||= new URL(details.url).origin === (pluginWebui?.origin ?? local?.origin); } catch { /* Block malformed URLs. */ }
         callback({ cancel: !allowed });
       });
     }
@@ -425,11 +451,11 @@ export class BrowserTabs {
       this.changed();
     };
     const navigation = (_event: unknown, target: string) => {
-      tab.info.url = target; tab.info.error = undefined; update();
+      tab.info.url = publicUrl(tab, target); tab.info.error = undefined; update();
     };
     contents.on('did-navigate', (event, target, status) => {
       if (profile && status >= 200 && status < 400) void this.profilesReady.then(() => this.profiles.record(profile, target));
-      this.resetFavicon(tab, status >= 200 && status < 400 ? target : undefined);
+      this.resetFavicon(tab, !pluginWebui && status >= 200 && status < 400 ? target : undefined);
       navigation(event, target);
     });
     contents.on('did-finish-load', () => {
@@ -446,7 +472,7 @@ export class BrowserTabs {
     contents.on('did-stop-loading', () => {
       tab.info.loading = contents.isLoading();
       if (!tab.info.loading && !tab.info.error) {
-        tab.info.url = contents.getURL() || 'about:blank';
+        tab.info.url = publicUrl(tab, contents.getURL() || 'about:blank');
         tab.info.title = contents.getTitle().slice(0, 512);
       }
       update();
@@ -456,7 +482,7 @@ export class BrowserTabs {
     contents.on('did-fail-load', (_event, code, _description, target, mainFrame) => {
       if (!mainFrame || code === -3) return;
       this.resetFavicon(tab);
-      tab.info.loading = false; tab.info.url = target; tab.info.error = `Load failed (${code})`; update();
+      tab.info.loading = false; tab.info.url = publicUrl(tab, target); tab.info.error = `Load failed (${code})`; update();
     });
     contents.on('render-process-gone', () => {
       this.cancelHandoff(tab);
@@ -466,11 +492,11 @@ export class BrowserTabs {
     contents.on('destroyed', () => tab.playwright?.close());
     const allowsTopLevel = (target: string) => {
       if (automationScope) return automationNavigation(target, automationScope);
-      const origin = local?.origin ?? tab.previewOrigin;
+      const origin = pluginWebui?.origin ?? local?.origin ?? tab.previewOrigin;
       return browserNavigation(target) && (!origin || new URL(target).origin === origin);
     };
     const guard = (event: Electron.Event, target: string, _inPlace?: boolean, mainFrame = true) => {
-      const allowed = automationScope || mainFrame && tab.previewOrigin ? allowsTopLevel(target)
+      const allowed = automationScope || pluginWebui || mainFrame && tab.previewOrigin ? allowsTopLevel(target)
         : browserNavigation(target) && (!local || target === 'about:blank' || new URL(target).origin === local.origin);
       if (!allowed) {
         event.preventDefault();
@@ -486,11 +512,11 @@ export class BrowserTabs {
     contents.on('will-redirect', guard);
     contents.on('will-frame-navigate', event => {
       if (!browserNavigation(event.url) || (local && new URL(event.url).origin !== local.origin)
-        || (automationScope && !allowsTopLevel(event.url))) event.preventDefault();
+        || ((automationScope || pluginWebui) && !allowsTopLevel(event.url))) event.preventDefault();
     });
     contents.on('will-attach-webview', event => event.preventDefault());
     contents.setWindowOpenHandler(({ url, postBody }) => {
-      if (tab.attached) return { action: 'deny' };
+      if (tab.attached || pluginWebui) return { action: 'deny' };
       if (automationScope?.kind === 'public' && !postBody && allowsTopLevel(url)) {
         // Follow same-site links without creating a popup or focusing the tab.
         void this.load(tab, url);
@@ -513,7 +539,7 @@ export class BrowserTabs {
       if (!this.isVisible(tab)) return;
       const items: Electron.MenuItemConstructorOptions[] = [];
       const t = (cn: string, en: string) => this.language() === 'zh' ? cn : en;
-      if (!automationScope && params.linkURL && browserNavigation(params.linkURL)) {
+      if (!automationScope && !pluginWebui && params.linkURL && browserNavigation(params.linkURL)) {
         const allowed = allowsTopLevel(params.linkURL);
         items.push({ label: t('在新标签页打开链接', 'Open link in new tab'), enabled: allowed && this.tabs.size < MAX_BROWSER_TABS, click: () => { if (allowed) this.fromTab(tab, params.linkURL, local); } });
         items.push({ label: t('复制链接', 'Copy link'), click: () => { void clipboard.writeText(params.linkURL); } });
@@ -606,7 +632,7 @@ export class BrowserTabs {
     const navigation = ++tab.navigation;
     const contents = tab.view.webContents;
     this.resetFavicon(tab);
-    tab.info.url = url; tab.info.error = undefined; tab.info.loading = true; tab.info.title = '';
+    tab.info.url = publicUrl(tab, url); tab.info.error = undefined; tab.info.loading = true; tab.info.title = '';
     this.render(); this.changed();
     try { await contents.loadURL(url); }
     catch (error) {
@@ -618,7 +644,7 @@ export class BrowserTabs {
     if (this.tabs.get(tab.info.id) !== tab || contents.isDestroyed() || navigation !== tab.navigation) return;
     tab.info.loading = contents.isLoading();
     if (!tab.info.loading && !tab.info.error) {
-      tab.info.url = contents.getURL() || 'about:blank';
+      tab.info.url = publicUrl(tab, contents.getURL() || 'about:blank');
       tab.info.title = contents.getTitle().slice(0, 512);
     }
     tab.info.canGoBack = contents.navigationHistory.canGoBack();
@@ -646,16 +672,18 @@ export class BrowserTabs {
     return this.snapshot();
   }
   close(id: string): BrowserSnapshot {
-    const tab = this.require(id);
-    tab.onPlaywrightUserStop?.();
-    if (this.activeTab() === tab) {
-      const siblings = [...this.tabs.values()].filter(item => item.owner === tab.owner);
-      const index = siblings.indexOf(tab);
-      this.conversations.set(this.owner, { activeId: (siblings[index + 1] ?? siblings[index - 1])?.info.id });
-    }
-    this.destroy(tab);
+    this.remove(this.require(id));
     this.render(); this.changed();
     return this.snapshot();
+  }
+  private remove(tab: Tab) {
+    tab.onPlaywrightUserStop?.();
+    if (this.conversations.get(tab.owner)?.activeId === tab.info.id) {
+      const siblings = [...this.tabs.values()].filter(item => item.owner === tab.owner);
+      const index = siblings.indexOf(tab);
+      this.conversations.set(tab.owner, { activeId: (siblings[index + 1] ?? siblings[index - 1])?.info.id });
+    }
+    this.destroy(tab);
   }
   private destroy(tab: Tab) {
     this.cancelHandoff(tab);
@@ -683,6 +711,7 @@ export class BrowserTabs {
       case 'stopTesting': break;
       case 'navigate': {
         const url = browserUrl(address);
+        if (tab.pluginWebui) return url === tab.info.url ? this.snapshot() : this.open(url);
         if (tab.info.localFile && url !== tab.info.url) return this.open(url);
         if (tab.automationScope && !automationNavigation(url, tab.automationScope)) return this.open(url);
         // An explicit address-bar navigation can leave the local preview.
@@ -697,6 +726,7 @@ export class BrowserTabs {
       case 'zoomOut': contents.setZoomFactor(Math.max(.5, contents.getZoomFactor() - .1)); break;
       case 'zoomReset': contents.setZoomFactor(1); break;
       case 'external':
+        if (tab.pluginWebui) throw new Error('Managed WebUI tabs stay in Desktop');
         if (tab.info.localFile) {
           throw new Error('Local file opening requires a validated file permission');
         } else if (tab.info.url !== 'about:blank') await shell.openExternal(browserUrl(tab.info.url));

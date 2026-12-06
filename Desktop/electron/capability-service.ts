@@ -24,6 +24,14 @@ import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 import type { HookInstallation } from '../src/hooks-contract';
+import { PluginWebuiServices } from './plugin-webui-service';
+import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings,
+  stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
+import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
+
+type WebuiLaunch = { instance: string; fingerprint: string; port: number; ticket: string; url: string };
+type TargetAction<T> = (context: { catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
+  descriptor: ConfigurationDescriptor; scope: PackageReadScope }) => Promise<T>;
 
 const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file',
   'skill-migration-scan', 'skill-migration-preview', 'skill-migration-file']);
@@ -35,6 +43,7 @@ export class CapabilityService {
   private repositories: PluginRepositoryInfo;
   private configurations: PluginConfigurationStore;
   private hostBindings: PluginHostBindingStore;
+  private webuiServices: PluginWebuiServices;
   private mutation: Promise<unknown> = Promise.resolve();
   private startupOperations = new Set<Promise<void>>();
   private quarantined = false;
@@ -53,6 +62,7 @@ export class CapabilityService {
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
     beforeFrontendReplacement?(id: string): void;
+    onWebuiExit?(instance: string, port: number): void;
     beforeHookPluginChange?(pluginId?: string): void;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
@@ -66,6 +76,7 @@ export class CapabilityService {
     this.repositories = new PluginRepositoryInfo(options.root, { fetch: options.fetchRepository });
     this.configurations = new PluginConfigurationStore(options.root);
     this.hostBindings = new PluginHostBindingStore(options.root);
+    this.webuiServices = new PluginWebuiServices(options.root, options.node, options.onWebuiExit);
   }
   private async request(type: string, args: Record<string, unknown> = {}, protectsRuntime = false) {
     this.assertHealthy();
@@ -175,6 +186,7 @@ export class CapabilityService {
   private async recoverPending() {
     const pending = await this.pendingUpdate();
     if (!pending) return;
+    this.webuiServices.assertUnused(pending.id);
     if (!this.options.guardRecovery) throw new Error('capability:update-recovery-required');
     await this.options.guardRecovery(pending.id, async () => {
       this.desktopRevision++;
@@ -311,12 +323,12 @@ export class CapabilityService {
     }
     return { ...catalog, pluginUpdates: true };
   }
-  private async withTarget<T>(ref: string, mcp: boolean, action: (context: {
-    catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
-    descriptor: ConfigurationDescriptor; scope: PackageReadScope;
-  }) => Promise<T>, writes = false): Promise<T> {
+  private async withTarget<T>(ref: string, mcp: boolean, action: TargetAction<T>, writes = false): Promise<T> {
     if (typeof ref !== 'string' || ref.length > 80) throw new Error('capability:invalid-input');
-    const expected = this.library.referenceSnapshot(ref).descriptor;
+    return this.withTargetIdentity(this.library.referenceSnapshot(ref).descriptor, mcp, action, writes, ref);
+  }
+  private async withTargetIdentity<T>(expected: PluginReferenceSnapshot['descriptor'], mcp: boolean, action: TargetAction<T>,
+    writes: boolean, requiredRef?: string): Promise<T> {
     const identity = (descriptor: PluginReferenceSnapshot['descriptor']) => JSON.stringify([
       resolve(descriptor.root), descriptor.fingerprint, descriptor.kind, descriptor.provenance,
       descriptor.id, descriptor.name, descriptor.instance, descriptor.source, descriptor.marketplace,
@@ -330,13 +342,16 @@ export class CapabilityService {
       return raw;
     };
     let readingIdentity = true, confirmedCommitted = false, actionThrew = false, actionError: unknown;
+    let ref = requiredRef;
     try {
       const raw = await read();
       return await withVerifiedPackage(expected, async scope => {
         // Upgrade only this verified target; a navigation token itself grants no file access.
         const catalog = await this.library.project(raw, { retain: true });
         const plugin = [...catalog.plugins, ...catalog.available][0];
-        if (plugin?.package?.ref !== ref) throw new Error('capability:stale');
+        const projectedRef = plugin?.package?.ref;
+        if (!projectedRef || requiredRef !== undefined && projectedRef !== requiredRef) throw new Error('capability:stale');
+        ref = projectedRef;
         const descriptor = { ...this.library.referenceSnapshot(ref).descriptor, ref };
         readingIdentity = false;
         let result: T;
@@ -350,7 +365,9 @@ export class CapabilityService {
       });
     } catch (error) {
       if (confirmedCommitted || readingIdentity || actionThrew && error !== actionError
-        || String(error) === 'Error: capability:stale') this.library.revoke(ref);
+        || String(error) === 'Error: capability:stale') {
+        if (ref) this.library.revoke(ref);
+      }
       if (confirmedCommitted) throw new Error('capability:settings-committed-unverified');
       throw error;
     }
@@ -396,6 +413,85 @@ export class CapabilityService {
     if (!isDeepStrictEqual(projected, captured.entry)) throw new Error('capability:stale');
     return { ...owner, plugin: plugin.name, ...captured };
   })); }
+  webuiControl(input: PluginWebuiServiceAction) {
+    if (!input || typeof input.ref !== 'string') throw new Error('capability:invalid-input');
+    const { action } = input;
+    const withPort = action === 'save' || action === 'start' || action === 'restart';
+    if ((!withPort && action !== 'status' && action !== 'stop')
+      || Object.keys(input).some(key => !['ref', 'action', ...(withPort ? ['port'] : [])].includes(key))
+      || (withPort && input.port !== null && (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535)))
+      throw new Error('capability:invalid-input');
+    return this.enqueue(() => this.controlWebui(input.ref, input));
+  }
+  webuiOpen(ref: string) { return this.enqueue(() => this.controlWebui(ref)); }
+  private controlWebui(ref: string): Promise<WebuiLaunch>;
+  private controlWebui(ref: string, input: PluginWebuiServiceAction): Promise<PluginWebuiServiceState>;
+  private async controlWebui(ref: string, input?: PluginWebuiServiceAction) {
+    let started: string | undefined;
+    try {
+      return await this.withTarget(ref, false, async ({ plugin, descriptor }) => {
+        const webui = plugin.package?.webui;
+        const { id, instance, fingerprint, root } = descriptor;
+        if (!webui || descriptor.kind !== 'installed' || descriptor.provenance !== 'recorded' || !instance)
+          throw new Error('capability:stale');
+        const mayStart = !input || input.action === 'start' || input.action === 'restart';
+        if (mayStart && (!this.runtimeAvailable
+          || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined))
+          throw new Error('capability:update-recovery-required');
+        const shared = mayStart && await supportsStepAudioSettings(descriptor, webui.managedEntry);
+        const identity = shared ? this.library.referenceSnapshot(ref).descriptor : undefined;
+        const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          settings: identity ? { protocol: stepAudioSettingsProtocol,
+            request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, body, alive) } : undefined };
+        if (input) {
+          const state = await this.webuiServices.control(target, input);
+          if (mayStart) started = instance;
+          return state;
+        }
+        let launched = await this.webuiServices.ticket(instance, fingerprint);
+        if (!launched) {
+          const state = await this.webuiServices.control(target, { ref, action: 'status' });
+          await this.webuiServices.control(target, { ref, action: 'start', port: state.customPort });
+          started = instance;
+          launched = await this.webuiServices.ticket(instance, fingerprint);
+        }
+        if (!launched) throw new Error('capability:webui-offline');
+        return { instance, fingerprint, port: launched.port, ticket: launched.ticket,
+          url: `http://127.0.0.1:${launched.port}${webui.path}` };
+      });
+    } catch (error) {
+      if (started) await this.webuiServices.closeInstance(started);
+      throw error;
+    }
+  }
+  private webuiSettings(identity: PluginReferenceSnapshot['descriptor'], body: unknown, alive: () => boolean) {
+    return this.enqueue(async () => {
+      if (!alive()) throw new Error('capability:stale');
+      // An owned child outlives navigation references. Reverify its exact installation, not the current plugin ID.
+      return this.withTargetIdentity(identity, true, async ({ catalog, plugin, descriptor, scope }) => {
+        if (!alive()) throw new Error('capability:stale');
+        if (!plugin.package?.hostSettingsAvailable || !await supportsStepAudioSettings(descriptor, plugin.package.webui?.managedEntry))
+          throw new Error('capability:read-only');
+        const binding = await this.hostBindings.current(descriptor, scope);
+        const current = await this.configurations.read(descriptor, scope);
+        const consumer = current.schema.consumer.server;
+        const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${consumer}`);
+        if (binding.declaration.consumer.server !== consumer || servers.length !== 1
+          || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
+          throw new Error('capability:configuration-consumer-conflict');
+        if (!alive()) throw new Error('capability:stale');
+        if (body === undefined) return projectStepAudioSettings(current, binding);
+        if (!this.runtimeAvailable || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
+          throw new Error('capability:update-recovery-required');
+        const input = stepAudioWebuiInput(current, binding, body);
+        if (!alive()) throw new Error('capability:stale');
+        const saved = await this.configurations.save(descriptor, input,
+          activeStepAudioConfiguration(binding) ? binding.revision : undefined);
+        return projectStepAudioSettings(saved, binding);
+      }, body !== undefined);
+    });
+  }
+  closeWebui() { return this.enqueue(() => this.webuiServices.close()); }
   confirmationPlugins() { return this.enqueue(async () => {
     const catalog = await this.readCatalog();
     return catalog.plugins.filter(plugin => plugin.package?.provenance === 'recorded'
@@ -517,24 +613,28 @@ export class CapabilityService {
           throw new Error('capability:invalid-configuration');
         const independentCapabilities = routed
           ? parseHostIndependent(save.independentCapabilities, binding.declaration.independentCapabilities ?? [], models!, independentTools) : undefined;
-        if (direct) {
-          const config = await this.configurations.read(descriptor, scope);
-          if (config.schema.consumer.server !== binding.declaration.consumer.server)
-            throw new Error('capability:configuration-consumer-conflict');
-        }
-        this.options.beforePluginMutation?.(descriptor.instance);
-        const config = direct ? await this.configurations.save(descriptor, save.configuration!) : undefined;
-        try {
-          binding = await this.hostBindings.select(descriptor, { revision: save.revision,
-            mode: save.mode === 'account' ? 'follow' : save.mode,
-            ...(config ? { configurationRevision: config.revision } : {}),
-            ...(canUseAccount ? { models, account } : {}),
-            ...(independentCapabilities ? { independentCapabilities } : {}) });
-        } catch (error) {
-          // Two commit pointers are not one transaction. Never claim the old mode
-          // still works when its independent configuration was already replaced.
-          if (config) throw new Error('capability:host-selection-incomplete');
-          throw error;
+        const previous = direct ? await this.configurations.read(descriptor, scope) : undefined;
+        if (previous && previous.schema.consumer.server !== binding.declaration.consumer.server)
+          throw new Error('capability:configuration-consumer-conflict');
+        const stepAudio = previous && await supportsStepAudioSettings(descriptor, plugin.package?.webui?.managedEntry);
+        if (stepAudio) checkStepAudioConnection(previous!, save.configuration!);
+        if (stepAudio && keepsStepAudioSelection(binding, save, account?.id)) {
+          const committed = await this.configurations.save(descriptor, save.configuration!, binding.revision);
+          binding = { ...binding as HostBinding, configurationRevision: committed.revision };
+        } else {
+          this.options.beforePluginMutation?.(descriptor.instance);
+          const config = direct ? await this.configurations.save(descriptor, save.configuration!) : undefined;
+          try {
+            binding = await this.hostBindings.select(descriptor, { revision: save.revision,
+              mode: save.mode === 'account' ? 'follow' : save.mode,
+              ...(config ? { configurationRevision: config.revision } : {}),
+              ...(canUseAccount ? { models, account } : {}),
+              ...(independentCapabilities ? { independentCapabilities } : {}) });
+          } catch (error) {
+            // Two commit pointers are not one transaction.
+            if (config) throw new Error('capability:host-selection-incomplete');
+            throw error;
+          }
         }
       }
       const selected = 'mode' in binding ? binding : undefined;
@@ -596,6 +696,7 @@ export class CapabilityService {
       throw new Error('capability:invalid-input');
     input = { ...input };
     return this.enqueue(async () => {
+      this.webuiServices.assertUnused(input.id);
       const { expected, version, installed, candidate } = await this.updateExpected(input);
       const report = await this.request('plugin-update-preflight', { input: { action: 'plugin-update', ...input, ...expected } });
       const theme = await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
@@ -610,6 +711,7 @@ export class CapabilityService {
       || Object.keys(input).some(key => !['id', 'ref'].includes(key))
       || typeof input.id !== 'string' || !input.id || input.id.length > 128
       || typeof input.ref !== 'string') throw new Error('capability:invalid-input');
+    this.webuiServices.assertUnused(input.id);
     return this.withTarget(input.ref, false, async ({ plugin, descriptor }) => {
       if (descriptor.kind !== 'installed' || descriptor.id !== input.id) throw new Error('capability:stale');
       if (descriptor.id === 'agent-team' && (descriptor.provenance !== 'recorded'
@@ -660,6 +762,7 @@ export class CapabilityService {
     input = JSON.parse(request);
     return this.enqueue(async () => {
       this.assertHealthy();
+      if (input.action === 'plugin-remove' || input.action === 'plugin-update') this.webuiServices.assertUnused(input.id);
       capabilityPolicy(input.action);
       let expected: Record<string, string> | undefined;
       let themeId: string | undefined;
@@ -787,6 +890,7 @@ export class CapabilityService {
     return this.request('skill-migration-apply', { items }, true);
   }); }
   async stop() {
+    await this.closeWebui();
     await Promise.all([...this.workers].map(async worker => {
       try { await worker.stopManagement(); }
       catch (error) {

@@ -276,7 +276,8 @@ try {
   await Promise.all([join(root, 'sessions'), join(root, 'plugins'), dirname(bvrConfig), bvrRuntime,
     workspace, join(market, '.step-plugin'), join(home, 'AppData/Local'), join(home, 'AppData/Roaming'), join(profile, 'temp')]
     .map(path => mkdir(path, { recursive: true })));
-  await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
+  const execution = legacyControl ? 'legacy' : 'resident';
+  await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: execution }));
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({
     language: 'zh', theme: 'light', workspace, workspaces: [workspace], autoCheckUpdates: false,
     network: { mode: 'direct', proxyUrl: '' },
@@ -413,7 +414,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   page.on('pageerror', error => pageErrors.push(error.message));
   await page.waitForFunction(() => Boolean(window.desktop));
   const before = await snapshot();
-  if (!staged) assert.deepEqual(before.runtimeExecution, { available: true, active: 'resident', desired: 'resident' });
+  if (!staged) assert.deepEqual(before.runtimeExecution, { available: true, active: execution, desired: execution });
   for (const session of sessions) assert.equal(before.sessions.find(item => item.id === session.id)?.cwd, workspace);
   await page.evaluate(key => window.desktop.login('platform_cn', key), key);
   assert.equal(await page.evaluate(() => typeof window.require), 'undefined');

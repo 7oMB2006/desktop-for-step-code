@@ -25,6 +25,7 @@ export const acceptanceGroups = {
     'verify-capabilities.mjs',
     'verify-capability-diagnostics.mjs',
     'verify-plugin-center.mjs',
+    'verify-plugin-cards-preview.mjs',
     'verify-runtime-startup-status.mjs',
     'verify-plugin-host-settings-ui.mjs',
     'verify-plugin-host-settings-electron.mjs',

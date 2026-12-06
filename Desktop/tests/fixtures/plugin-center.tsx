@@ -21,6 +21,7 @@ import '../../src/layout.css';
 import '../../src/theme.css';
 import '../../src/capability-settings.css';
 import '../../src/plugin-center.css';
+import './plugin-center-static.css';
 
 type MainView = 'plugins' | 'usage' | 'scheduled' | 'chat';
 type CatalogTab = 'installed' | 'discover' | 'sources';

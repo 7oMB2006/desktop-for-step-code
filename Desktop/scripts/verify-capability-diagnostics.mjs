@@ -155,9 +155,13 @@ const waitForUiReady = (control, description) => poll(async () =>
 const readDiagnostic = async (expectedCode, expectedPhase, refusal, gitExitCode) => {
   let text = refusal;
   if (!text) {
-    const alert = page.getByRole('alert').filter({ hasText: '诊断编号' });
+    const notices = page.getByRole('button', { name: '插件消息', exact: true });
+    await page.locator('.pc-messages-trigger[data-level=error]').waitFor();
+    await notices.click();
+    const alert = page.getByRole('dialog', { name: '插件消息' }).locator('.cap-error').filter({ hasText: '诊断编号' });
     await alert.waitFor({ timeout: 30000 });
     text = await alert.innerText();
+    await page.getByRole('button', { name: '关闭插件消息', exact: true }).click();
   }
   const diagnosticId = /(?:诊断编号：|diagnostic:)([a-f0-9]{12})/u.exec(text)?.[1];
   assert.ok(diagnosticId, text);
@@ -725,10 +729,12 @@ try {
     await poll(() => readJsonDuringRefresh(
       join(root, 'marketplaces', healthyMarket.name, '.step-plugin/marketplace.json')),
     value => value?.description === healthyManifest.description, 'healthy source refreshed after another source failed');
-    const warning = page.locator('.plugin-center .cap-notes li').filter({ hasText: '诊断编号' });
+    const notices = page.getByRole('button', { name: '插件消息', exact: true });
+    await waitForUiReady(checkUpdates, 'partial update check completed');
+    await notices.click();
+    const warning = page.getByRole('dialog', { name: '插件消息' }).locator('.cap-notes li').filter({ hasText: '诊断编号' });
     await warning.waitFor();
     await readDiagnostic('marketplace-source-unavailable', 'mutation', await warning.innerText(), expectedGitExitCode);
-    await waitForUiReady(checkUpdates, 'partial update check completed');
     // Git checkout can temporarily remove the manifest; read only after the UI operation settles.
     assert.equal(JSON.parse(await readFile(
       join(root, 'marketplaces', healthyMarket.name, '.step-plugin/marketplace.json'), 'utf8')).description,
@@ -736,6 +742,7 @@ try {
     assert.equal(await readFile(join(root, 'plugins/stellar-cruise/step.plugin.json'), 'utf8'), installedManifest);
     await assertRemoteRetained(peer.runtimeId);
     await page.screenshot({ path: join(output, 'partial-market-refresh-diagnostic.png') });
+    await page.getByRole('button', { name: '关闭插件消息' }).click();
     checks.push('partial-update-check-advances-healthy-market-and-keeps-a-localized-correlated-failure');
   } finally {
     git('-C', marketCache, 'remote', 'set-url', 'origin', originalOrigin);
@@ -971,7 +978,8 @@ try {
     await mainWindow.evaluate(window => window.setSize(560, 780));
     await page.waitForFunction(() => innerWidth <= 740);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const alertLayout = await page.getByRole('alert').evaluate(element => {
+    await page.getByRole('button', { name: '插件消息', exact: true }).click();
+    const alertLayout = await page.getByRole('dialog', { name: '插件消息' }).locator('.cap-error').evaluate(element => {
       const bounds = element.getBoundingClientRect();
       const parent = element.closest('main').getBoundingClientRect();
       const range = document.createRange();
@@ -983,6 +991,7 @@ try {
     assert.ok(alertLayout.text.every(rect => rect.left >= alertLayout.bounds.left - 1 && rect.right <= alertLayout.bounds.right + 1),
       JSON.stringify(alertLayout));
     await page.screenshot({ path: join(output, 'locked-directory-narrow.png') });
+    await page.getByRole('button', { name: '关闭插件消息' }).click();
     await releaseDirectory();
     await mainWindow.evaluate(window => window.setSize(1440, 960));
     checks.push('windows-directory-lock-reports-filesystem-reason-without-raw-paths');

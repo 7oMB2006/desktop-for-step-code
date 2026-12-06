@@ -21,9 +21,15 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
     await add.waitFor();
     await row.locator('img').evaluate(img => img.decode());
     await add.click();
-    await page.getByRole('alert').waitFor();
+    const messages = page.getByRole('button', { name: '插件消息' });
+    await page.waitForFunction(() => document.querySelector('.pc-messages-trigger')?.dataset.level === 'error');
+    await messages.click();
+    const feedback = page.getByRole('dialog', { name: '插件消息' });
+    await feedback.locator('.cap-error').waitFor();
+    await feedback.getByRole('button', { name: '关闭插件消息' }).click();
     await add.click();
     await added.waitFor();
+    assert.notEqual(await messages.getAttribute('data-level'), 'error');
     assert.equal(await sources.getAttribute('aria-selected'), 'true');
     assert.equal(await add.count(), 0);
     await discover.click();

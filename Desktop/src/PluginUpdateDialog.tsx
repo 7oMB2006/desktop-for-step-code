@@ -3,7 +3,7 @@ import { ArrowUpRight, Check, CircleAlert, Clock, LoaderCircle, RotateCcw, Trash
 import { capabilityErrorText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure } from './CapabilitySettings';
 import { PluginInstanceRing, type PluginInstancePhase } from './PluginInstanceRing';
-import { pluginRemovalInProgress, type PluginUpdateOperation, type PluginUpdatePreflight, type PluginUpdateSessionReason } from './plugin-update';
+import { pluginRemovalInProgress, pluginUpdateSessionRecovered, type PluginUpdateOperation, type PluginUpdatePreflight, type PluginUpdateSessionReason } from './plugin-update';
 
 export interface PluginUpdatePanel {
   intent?: 'remove';
@@ -107,7 +107,7 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     if (!('restoration' in item)) return item.status === 'idle' ? 'idle' : item.status === 'busy' ? 'occupied' : 'unknown';
     if (item.restoration === 'unknown') return 'unknown';
     if (item.restoration === 'failed') return 'failed';
-    if (item.restoration === 'restored') return 'done';
+    if (pluginUpdateSessionRecovered(item)) return 'done';
     return item.restoration === 'pending' && running ? 'loading' : 'cancelled';
   });
   const count = `${phases.filter(item => item === (operation ? 'done' : 'idle')).length}/${sessions.length}`;
@@ -130,7 +130,8 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
   const version = operation?.version ?? preflight?.version ?? panel.version;
   const sessionList = <ul className="pc-update-sessions">{sessions.map(item => <li key={item.runtimeId}>
     <span>{item.name}</span><small>{!waiting && 'restoration' in item ? item.restoration === 'restored' ? t('会话已恢复', 'Session restored')
-      : item.restoration === 'failed' ? t('未恢复', 'Not restored')
+      : item.restoration === 'reconnected' ? t('已重新连接', 'Reconnected')
+        : item.restoration === 'failed' ? t('未恢复', 'Not restored')
         : item.restoration === 'unknown' ? t('状态待核对', 'Needs review')
           : item.restoration === 'untouched' ? t('未中断', 'Not interrupted') : t('待恢复', 'Pending restoration')
       : item.remotePause && item.status === 'idle' ? t('空闲，将暂停远程回传', 'Idle; Remote forwarding will pause')
@@ -192,7 +193,7 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     {removing && operation?.installation === 'unknown' && <p>{t(
       '暂不能确认卸载结果。请保留现场并核对插件和会话状态，不要重复卸载。',
       'Removal could not be confirmed. Preserve the current state and review the plugin and sessions; do not repeat removal.')}</p>}
-    {operation?.installation === 'committed' && operation.sessions.some(item => item.restoration !== 'restored') &&
+    {operation?.installation === 'committed' && operation.sessions.some(item => !pluginUpdateSessionRecovered(item)) &&
       <p>{removing ? t('插件已卸载，但部分会话未恢复。请打开对应会话处理，不要重复卸载。', 'The plugin was removed, but some sessions need recovery. Open those sessions; do not repeat removal.')
         : t('新版已安装，但部分会话未恢复。请查看对应会话并重启，不要重复更新。', 'The new version is installed, but some sessions need recovery. Open those sessions and restart them; do not repeat the update.')}</p>}
     {remoteNeedsAttention && <p>{t(

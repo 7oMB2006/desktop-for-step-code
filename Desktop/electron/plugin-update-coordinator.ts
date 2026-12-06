@@ -3,7 +3,7 @@ import { basename } from 'node:path';
 import { optionalFile, writePrivateJson } from './plugin-files.mjs';
 import type { PluginUpdateCompatibility, PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateRequest,
   PluginUpdateSession } from '../src/plugin-update';
-import { pluginUpdateSessionReasons } from '../src/plugin-update';
+import { pluginUpdateSessionReasons, pluginUpdateSessionRecovered } from '../src/plugin-update';
 import { BackgroundCommandsRunningError, BackgroundCommandStateError, RuntimeIdleError,
   runtimeUpdateTarget, sameRuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes,
   type RuntimeUpdateLease, type RuntimeUpdateTarget } from './session-runtimes';
@@ -55,6 +55,7 @@ const recordValid = (value: any): value is PluginUpdateOperation => {
 export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpdateRequest> {
   private previews = new Map<string, Preview<Request>>();
   private operation?: PluginUpdateOperation;
+  private reconnectObservation?: { operation: PluginUpdateOperation; sessionIds: Set<string> };
   private running = false;
   private waiting?: Waiting<Request>;
   private waitingResult?: PluginUpdateOperation;
@@ -245,6 +246,29 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
         this.operation!.warnings = [...this.operation!.warnings.slice(0, 99), warning];
     }
   }
+  private present(operation: PluginUpdateOperation) {
+    if (this.options.recordName === 'removal-operation.json'
+      || operation.installation !== 'committed' || operation.phase !== 'attention' || this.running) return copy(operation);
+
+    // Observe later connections without rewriting the original update result.
+    if (this.reconnectObservation?.operation !== operation)
+      this.reconnectObservation = { operation, sessionIds: new Set() };
+    const { sessionIds } = this.reconnectObservation;
+    const ready = new Set([...this.options.pool.workers.values()]
+      .filter(worker => worker.status === 'connected' && !worker.mutating && !worker.stopping && !worker.modelUnavailable
+        && worker.startupTiming && (!worker.startup || worker.startup.targetBound && worker.startup.modelReady))
+      .map(worker => worker.state?.sessionId));
+    const result = copy(operation);
+    for (const item of result.sessions) {
+      if (item.restoration !== 'failed' || !item.sessionId) continue;
+      if (ready.has(item.sessionId)) sessionIds.add(item.sessionId);
+      if (sessionIds.has(item.sessionId)) item.restoration = 'reconnected';
+    }
+    if (!result.error && result.sessions.some(item => item.restoration === 'reconnected')
+      && result.sessions.every(item => pluginUpdateSessionRecovered(item)
+      && item.remote !== 'paused' && item.remote !== 'not-restored')) result.phase = 'done';
+    return result;
+  }
   async latest(pluginId: string): Promise<PluginUpdateOperation | null> {
     if (typeof pluginId !== 'string' || pluginId.length > 128) throw new Error('capability:invalid-input');
     const waiting = () => this.waiting?.operation.pluginId === pluginId ? this.waiting.operation
@@ -270,7 +294,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       }
     }
     const current = waiting() ?? (this.operation?.pluginId === pluginId ? this.operation : undefined);
-    return current ? copy(current) : null;
+    return current ? this.present(current) : null;
   }
   async apply(input: { token: string; release: boolean }): Promise<PluginUpdateOperation> {
     if (!input || Object.keys(input).some(key => !['token', 'release'].includes(key)) || typeof input.token !== 'string'

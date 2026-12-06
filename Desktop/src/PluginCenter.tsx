@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, Globe, LoaderCircle, Plug, Plus, RefreshCw, RotateCcw, Save, Search, Settings, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
 import type { McpServer, SessionSummary } from './contracts';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, PluginFrontendInstance, PluginPackage, PluginStarSnapshot } from './capabilities';
 import type { CapabilityTarget, PluginTab } from './capability-command';
@@ -13,8 +13,9 @@ import { PluginHostSettingsForm } from './PluginHostSettingsForm';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { StepPageSettings } from './StepPageSettings';
 import { PluginDocumentation, PluginDocumentReader, PluginStars } from './PluginDocumentation';
-import { PluginAuthor, PluginCardRequirements, PluginRequirements } from './PluginMarketplaceMetadata';
-import { pluginMarketplaceSearchText } from './plugin-market-metadata';
+import { PluginAuthor, PluginCardRequirements, PluginExternalRequirementSummary, PluginRequirements, PluginVersionRequirement } from './PluginMarketplaceMetadata';
+import { pluginMarketplaceSearchText, pluginVersionStatus } from './plugin-market-metadata';
+import { PluginCompactCard } from './PluginCompactCard';
 import { RuntimeStartupStatus } from './RuntimeStartupStatus';
 import type { RuntimeStartup } from './runtime-startup';
 import { pluginCategoryLabel, pluginClassificationText, pluginPresentation, pluginSourceLabel } from './plugin-presentation';
@@ -28,6 +29,9 @@ import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import type { PluginReloadBridge } from './plugin-reload';
 import './capability-settings.css';
 import { PluginFrontendsPanel } from './PluginFrontendsPanel';
+import { PluginCatalogMessages } from './PluginCatalogMessages';
+import { WorkbenchSearch } from './WorkbenchSearch';
+import { IconButton } from './IconButton';
 import './plugin-center.css';
 import './text-tabs.css';
 
@@ -55,20 +59,25 @@ function PluginCategoryTags({ pkg, language, compact = false }: { pkg?: PluginPa
       aria-label={language === 'zh' ? `另有 ${visible.length - 2} 个分类` : `${visible.length - 2} more categories`}>+{visible.length - 2}</span>}
   </span>;
 }
+function projectUrl(entry: Entry) {
+  return entry.repository && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/u.test(entry.repository) ? entry.repository : undefined;
+}
 function ProjectLink({ entry, language }: { entry: Entry; language: string }) {
-  if (!entry.repository || !/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/u.test(entry.repository)) return null;
-  return <a className="icon-button pc-project-link" href={entry.repository} target="_blank" rel="noopener noreferrer"
+  const url = projectUrl(entry);
+  if (!url) return null;
+  return <a className="icon-button pc-project-link" href={url} target="_blank" rel="noopener noreferrer"
     aria-label={language === 'zh' ? `打开 ${entry.name} GitHub 项目` : `Open ${entry.name} on GitHub`}>
     <span className="pc-github-mark" aria-hidden="true"/></a>;
 }
 export function PluginCenter({ bridge, language, busy, active, runtimeId, currentVersion, settings, target, updates: previewUpdates, startup, startupDisabled,
   customBackgroundState, onAppearance, onChanged, onRestart, onManageMcp, onBack, onOpenDesktop, onOpenSession, onOpenRemote,
-  onOpenFrontendSidebar }: {
+  onOpenFrontendSidebar, installedCardLayout = 'compact' }: {
   bridge: PluginCenterBridge; language: string; busy: boolean; active: boolean; runtimeId?: string;
   onOpenFrontendSidebar?(ref: string, entry: string): Promise<PluginFrontendInstance[]>;
   currentVersion?: string;
   settings?: { mcp: Record<string, McpServer> }; target?: CapabilityTarget;
   updates?: PluginUpdatesPresentation;
+  installedCardLayout?: 'compact' | 'original';
   startup?: RuntimeStartup; startupDisabled?: boolean;
   customBackgroundState?: CustomBackgroundState; onAppearance?(): void;
   onChanged(): Promise<void>; onRestart(): Promise<boolean>; onManageMcp(name?: string): void; onBack(): void;
@@ -124,6 +133,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const listTrigger = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
+  const catalogScroll = useRef<HTMLDivElement>(null);
   const repositoryQueries = useRef(new Map<string, Promise<PluginStarSnapshot>>());
   const repositorySnapshots = useRef(new Map<string, PluginStarSnapshot>());
   const id = useId();
@@ -497,7 +507,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         } }));
         setWarnings(result.warnings);
         if (running) setUpdateBusy(true);
-        setUpdatePanelId(plugin.id);
+        if (running || result.installation !== 'committed') setUpdatePanelId(plugin.id);
       }).catch(() => {});
     }
     return () => { valid = false; };
@@ -579,6 +589,24 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     poll(); const timer = setInterval(poll, 500);
     return () => { valid = false; clearInterval(timer); };
   }, [bridge, nativeUpdates, updateBusy, Object.values(updatePanels).find(panel => panel.running)?.pluginId]);
+  const detailOperation = updatePanelId ? updatePanels[updatePanelId]?.operation : undefined;
+  const attentionOperationId = detailOperation?.phase === 'attention' && detailOperation.installation === 'committed'
+    ? detailOperation.id : undefined;
+  useEffect(() => {
+    if (!active || !nativeUpdates || !updatePanelId || !attentionOperationId) return;
+    const pluginId = updatePanelId, request = updateRequests.current.get(pluginId);
+    let current = true;
+    void bridge.pluginUpdateOperation!({ pluginId }).then(result => {
+      if (!current || result?.id !== attentionOperationId || result.pluginId !== pluginId
+        || updateRequests.current.get(pluginId) !== request) return;
+      setUpdatePanels(panels => {
+        const panel = panels[pluginId];
+        return panel?.operation?.id === result.id && panel.operation.version === result.version
+          ? { ...panels, [pluginId]: { ...panel, operation: result } } : panels;
+      });
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [active, nativeUpdates, bridge, updatePanelId, attentionOperationId]);
   const navigate = (action: () => void) => {
     if (pending || bvrState.pending || updating || updateBusy || checkingUpdates) return;
     if (hasConfigurationForm && bvrState.dirty) setConfirmation({ title: t('放弃未保存的插件配置？', 'Discard unsaved plugin configuration?'), action });
@@ -672,7 +700,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       disabled={operationLocked || !owned.length || owned.some(server => !server.configurable)}
       onClick={() => void perform({ action: 'plugin-toggle', id: plugin.id, enabled: !owned.every(server => server.enabled) })}><span/></button>;
   };
-  const statusLabel = (plugin: CapabilityPlugin, hideToggleLabel: boolean) => {
+  const statusLabel = (plugin: CapabilityPlugin, hideToggleLabel: boolean, compactCard: boolean) => {
     if (plugin.package?.hostConfiguration === 'custom-background-v1')
       return !backgroundState?.available ? t('本机外观', 'Local appearance') : backgroundState.issue ? t('图片不可用', 'Image unavailable')
         : !backgroundState.image ? t('尚未选择图片', 'No image selected')
@@ -682,15 +710,15 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       ? startup.tools.filter(tool => owned.some(server => server.name === tool.name)) : [];
     if (observed.some(tool => tool.cleanupConfirmed === false)) return t('当前会话清理未确认', 'Current session cleanup unconfirmed');
     if (observed.some(tool => tool.status === 'failed')) return t('当前会话不可用', 'Unavailable in current session');
-    if (!owned.length) return t('无 MCP 服务', 'No MCP services');
-    if (owned.every(server => server.enabled)) return hideToggleLabel ? undefined : t('服务已启用', 'Services enabled');
+    if (!owned.length) return compactCard ? undefined : t('无 MCP 服务', 'No MCP services');
+    if (owned.every(server => server.enabled)) return hideToggleLabel || compactCard ? undefined : t('服务已启用', 'Services enabled');
     if (owned.every(server => !server.enabled)) return hideToggleLabel ? undefined : t('服务已停用', 'Services disabled');
     return t('部分服务启用', 'Some services enabled');
   };
-  const renderStatus = (plugin: CapabilityPlugin, inCard = false) => {
+  const renderStatus = (plugin: CapabilityPlugin, inCard = false, compactCard = false) => {
     const update = inCard ? updates?.items[plugin.id] : undefined;
     const hideToggleLabel = Boolean(update && !['current', 'unavailable', 'updated'].includes(update.phase));
-    const label = statusLabel(plugin, hideToggleLabel);
+    const label = statusLabel(plugin, hideToggleLabel, compactCard);
     if (!label) return null;
     const failed = startup?.runtimeId === runtimeId
       && startup?.tools.some(tool => tool.status === 'failed' && servers(plugin).some(server => server.name === tool.name));
@@ -713,6 +741,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   };
   const matches = (item: Entry) => `${item.name} ${item.description ?? ''} ${item.installed?.id ?? item.available?.name ?? ''} ${item.source ?? ''} ${pluginClassificationText(item.package)} ${pluginMarketplaceSearchText(item.package)}`.toLocaleLowerCase().includes(query.toLocaleLowerCase());
   const shown = (tab === 'installed' ? installed : available).filter(matches);
+  const compact = installedCardLayout === 'compact' && tab === 'installed';
   const repositoryEntries = entry ? [entry] : tab === 'sources' ? [] : shown;
   const repositoryKey = JSON.stringify(repositoryEntries.filter(item => item.repository && item.package)
     .map(item => [item.repository, item.package!.ref]));
@@ -826,34 +855,45 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       : (current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
     event.preventDefault(); buttons[next]?.click(); buttons[next]?.focus();
   };
-  return <section className="plugin-center pc-center" aria-label={t('插件中心', 'Plugin center')} data-level={entry ? 'detail' : 'catalog'} hidden={!active}>
-    <header className="pc-page-header" hidden={Boolean(entry)}><div><button className="icon-button" aria-label={t('返回会话', 'Back to conversation')} onClick={onBack}><ArrowLeft size={18}/></button>
-      <Plug size={23}/><h1>{t('插件', 'Plugins')}</h1><span className="pc-count">{catalog?.plugins.length ?? ''}</span></div>
-      {updates ? <button type="button" className="pc-check-updates" disabled={operationLocked || updates.checking}
-        aria-label={t('检查插件更新', 'Check plugin updates')} onClick={() => navigate(() => void updates.onCheck()
-          .catch(error => { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }))}>
-        <RefreshCw size={14} className={updates.checking ? 'pc-spin' : undefined}/>{updates.checking ? t('正在检查', 'Checking') : t('检查更新', 'Check updates')}</button>
-        : <button type="button" className="icon-button" aria-label={t('刷新插件目录', 'Refresh plugins')} disabled={pending || loading}
-          onClick={() => void refresh(true)}><RefreshCw size={16} className={loading ? 'pc-spin' : undefined}/></button>}</header>
-    {pending && <p className="cap-pending" role="status"><LoaderCircle size={14} className="pc-spin"/>{t('正在处理', 'Working')}</p>}
-    {error && <div className="cap-error" role="alert">{error}</div>}
-    {!!warnings.length && <ul className="cap-notes">{warnings.map((value, index) => <li key={index}>{capabilityWarningText(value, language === 'zh')}</li>)}</ul>}
-    {!entry ? <div className="pc-catalog-page">
+  return <section className="plugin-center pc-center workbench-surface" aria-label={t('插件中心', 'Plugin center')} data-level={entry ? 'detail' : 'catalog'} hidden={!active}>
+    {!entry && <header className="pc-page-header workbench-heading workbench-column" data-list="true">
+      <div className="workbench-title"><IconButton title={t('返回会话', 'Back to conversation')} onClick={onBack}><ArrowLeft size={17}/></IconButton>
+        <Plug size={20} aria-hidden="true"/><h1>{t('插件', 'Plugins')}</h1>
+        {catalog && <span className="workbench-count">{installed.length}</span>}
+      </div>
+      <div className="workbench-filters pc-catalog-toolbar">
+        <div className="workbench-segmented pc-catalog-tabs" role="tablist" aria-label={t('插件目录', 'Plugin catalog')} onKeyDown={tabKeyboard}>
+          {tabs.map(([value, label]) => <button type="button" key={value} role="tab" id={`${id}-${value}`} aria-selected={tab === value}
+            tabIndex={tab === value ? 0 : -1} aria-controls={`${id}-catalog`} onClick={() => setTab(value)}>{label}</button>)}
+        </div>
+        {active && <PluginCatalogMessages language={language} error={error} warnings={warnings} catalogWarnings={catalog?.warnings}/>}
+      </div>
+      <div className="workbench-actions">
+        <WorkbenchSearch label={t('搜索插件', 'Search plugins')} clearLabel={t('清空搜索', 'Clear search')} value={query} onChange={setQuery}/>
+        {updates ? <button type="button" className="pc-check-updates" disabled={operationLocked || updates.checking}
+          aria-label={t('检查插件更新', 'Check plugin updates')} data-tooltip={t('检查插件更新', 'Check plugin updates')}
+          onClick={() => navigate(() => void updates.onCheck()
+            .catch(error => { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }))}>
+          <RefreshCw size={14} className={updates.checking || pending ? 'pc-spin' : undefined}/>
+          <span>{updates.checking ? t('正在检查', 'Checking') : t('检查更新', 'Check updates')}</span></button>
+          : <IconButton title={t('刷新插件目录', 'Refresh plugins')} disabled={pending || loading}
+            onClick={() => void refresh(true)}><RefreshCw size={16} className={loading || pending ? 'pc-spin' : undefined}/></IconButton>}
+      </div>
+    </header>}
+    {entry && <>
+      {pending && <p className="cap-pending" role="status"><LoaderCircle size={14} className="pc-spin"/>{t('正在处理', 'Working')}</p>}
+      {error && <div className="cap-error" role="alert">{error}</div>}
+      {!!warnings.length && <ul className="cap-notes">{warnings.map((value, index) => <li key={index}>{capabilityWarningText(value, language === 'zh')}</li>)}</ul>}
+    </>}
+    {!entry ? <div className="pc-catalog-page workbench-scroll-frame">
+      <div ref={catalogScroll} id={`${id}-catalog-scroll`} className="workbench-scroll pc-catalog-scroll" aria-busy={pending || undefined}>
+        <div className="workbench-column pc-catalog-content">
       {active && <RuntimeStartupStatus key={`${startup?.runtimeId}:${startup?.sessionId}:${startup?.startupEpoch}`}
         state={startup} language={language} disabled={locked || Boolean(startupDisabled)}
         settings={() => onManageMcp()}
         onStepPageSetup={preinstalledStepPage ? trigger => choose(preinstalledStepPage, trigger) : undefined}
         reconnect={runtimeId ? () => { void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))); } : undefined}/>}
-      <div className="pc-catalog-toolbar">
-        <div className="text-tabs pc-catalog-tabs" role="tablist" aria-label={t('插件目录', 'Plugin catalog')} onKeyDown={tabKeyboard}>
-          {tabs.map(([value, label]) => <button key={value} role="tab" id={`${id}-${value}`} aria-selected={tab === value}
-            tabIndex={tab === value ? 0 : -1} aria-controls={`${id}-catalog`} onClick={() => setTab(value)}>{label}
-            {value === 'installed' && catalog && <span>{installed.length}</span>}</button>)}
-        </div>
-        <label className="pc-search"><Search size={15}/><input value={query} aria-label={t('搜索插件', 'Search plugins')} placeholder={t('搜索插件', 'Search plugins')}
-          onChange={event => setQuery(event.target.value)}/>{query && <button className="icon-button" aria-label={t('清空搜索', 'Clear search')} onClick={() => setQuery('')}><X size={13}/></button>}</label>
-      </div>
-      <div className="pc-catalog-body" id={`${id}-catalog`} role="tabpanel" aria-labelledby={`${id}-${tab}`}>
+      <div className="pc-catalog-body" data-tab={tab} id={`${id}-catalog`} role="tabpanel" aria-labelledby={`${id}-${tab}`}>
         {!catalog ? <div className="pc-list-empty">{loading ? t('加载中', 'Loading') : <button onClick={() => void refresh()}>{t('重试', 'Retry')}</button>}</div>
           : tab === 'sources' ? <div className="pc-sources">
             <div className="pc-section-title"><h3>{t('市场来源', 'Marketplaces')}</h3><button disabled={operationLocked} onClick={() => setAdding(!adding)}><Plus size={15}/>{t('添加市场', 'Add marketplace')}</button></div>
@@ -879,7 +919,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               </div>;
             })}
           </div> : <div className="pc-plugin-list">
-            <div className="pc-plugin-grid">{shown.map(item => <article className="pc-plugin-row" key={item.key}>
+            <div className={`pc-plugin-grid${compact ? ' pc-compact-grid' : ''}`}>{shown.map(item => {
+              const plugin = item.installed;
+              if (!compact || !plugin) return <article className="pc-plugin-row" key={item.key}>
               <button className="pc-card-open" aria-label={t(`查看 ${item.name} 使用说明`, `Read ${item.name} guide`)} onClick={event => choose(item, event.currentTarget, 'about')}>
                 <span className="pc-card-heading"><CapabilityPluginIconView icon={item.icon}/><span><strong>{item.name}</strong>
                   <span className="pc-card-version">{item.version ? `v${item.version}` : item.installed?.id ?? item.available?.name}
@@ -911,16 +953,67 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                     onClick={() => navigate(() => void requestRemoval(item.installed!))}>
                     {watchPluginId === item.installed.id ? <Clock size={15}/> : <Trash2 size={15}/>}</button>}
                   <button className="icon-button pc-card-settings" aria-label={t(`配置 ${item.name}`, `Configure ${item.name}`)} onClick={event => choose(item, event.currentTarget)}><Settings size={16}/></button></div></footer>
-            </article>)}</div>
+              </article>;
+              const serviceSwitch = toggle(plugin);
+              const serviceStatus = renderStatus(plugin, true, true);
+              const versionStatus = pluginVersionStatus(item.package?.requirements?.dfsc, currentVersion);
+              const versionWarning = versionStatus === 'mismatch' || versionStatus === 'invalid';
+              const extra = item.package?.requirements?.external?.some(requirement => !requirement.optional);
+              const update = updates?.items[plugin.id];
+              const actionableUpdate = update && !['current', 'unavailable'].includes(update.phase)
+                && (update.phase !== 'updated' || update.restartRequired || update.detailsAvailable) ? update : undefined;
+              const hasFrontend = bridge.pluginFrontend && item.package?.provenance === 'recorded' && item.package.frontends?.length;
+              const repository = projectUrl(item);
+              const removalPending = watchPluginId === plugin.id;
+              const cannotRemove = nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: plugin.id });
+              return <PluginCompactCard key={item.key} name={item.name} icon={item.icon} description={item.description} source={item.source}
+                identityMeta={<><span>{item.version ? `v${item.version}` : plugin.id}</span>
+                  <PluginCategoryTags pkg={item.package} language={language} compact/></>}
+                state={serviceSwitch && <div className="pc-compact-mcp"><span aria-hidden="true">MCP</span>{serviceSwitch}</div>}
+                stars={repository && item.package && <PluginStars value={item.package.stars ?? { status: 'unknown' }} language={language}/>}
+                warnings={(versionWarning || extra || serviceStatus || actionableUpdate) && <>
+                  {serviceStatus}
+                  {versionWarning && <PluginVersionRequirement pkg={item.package} currentVersion={currentVersion} language={language}/>}
+                  {extra && <PluginExternalRequirementSummary pkg={item.package} language={language} active={active}/>}
+                  {actionableUpdate && <span className="pc-compact-update"><PluginUpdateBadge state={actionableUpdate} language={language}/>
+                    <PluginUpdateAction state={actionableUpdate} name={item.name} language={language}
+                      disabled={updateLocked(plugin)} onUpdate={() => updatePlugin(plugin.id)}
+                      onRestart={runtimeId && !locked ? () => void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))) : undefined}/>
+                  </span>}
+                </>}
+                actions={<>
+                  {hasFrontend ? <button className="pc-compact-open" type="button" onClick={event => choose(item, event.currentTarget, 'frontends')}>
+                    <PanelRight size={14}/>{t('界面入口', 'Open UI options')}</button> : null}
+                  {reloadControl(plugin)}
+                  <button className="icon-button pc-card-settings" aria-label={t(`配置 ${item.name}`, `Configure ${item.name}`)}
+                    data-tooltip={t('插件配置', 'Plugin settings')} onClick={event => choose(item, event.currentTarget)}><Settings size={16}/></button>
+                </>}
+                moreLabel={t(`${item.name} 更多操作`, `More actions for ${item.name}`)}
+                guideLabel={t(`查看 ${item.name} 使用说明`, `Read ${item.name} guide`)}
+                onGuide={event => choose(item, event.currentTarget, 'about')}
+                menu={[
+                  { id: 'guide', label: t('使用说明', 'View guide'), icon: <BookOpen/>, run: trigger => choose(item, trigger, 'about') },
+                  ...(repository ? [{ id: 'repository', label: t('打开 GitHub 项目', 'Open on GitHub'), icon: <span className="pc-github-mark" aria-hidden="true"/>,
+                    accessibleLabel: t(`打开 ${item.name} GitHub 项目`, `Open ${item.name} on GitHub`), href: repository }] : []),
+                  { id: 'remove', label: removalPending ? t('查看卸载进度', 'View removal progress') : t('卸载插件', 'Uninstall plugin'),
+                    accessibleLabel: removalPending ? t(`查看 ${item.name} 的卸载进度`, `View removal progress for ${item.name}`)
+                      : t(`卸载 ${item.name}`, `Uninstall ${item.name}`),
+                    disabled: cannotRemove, destructive: !removalPending, icon: removalPending ? <Clock/> : <Trash2/>,
+                    run: () => navigate(() => void requestRemoval(plugin)) },
+                ]}/>;
+            })}</div>
             {!shown.length && <div className="pc-list-empty">{t('没有匹配的插件', 'No matching plugins')}{tab === 'installed' && <button onClick={() => { setTab('discover'); setQuery(''); }}>{t('浏览插件', 'Browse plugins')}</button>}</div>}
             <p className="pc-list-footer">{t('开关控制插件 MCP 服务；技能与指令仍由运行时加载。更改已保存，现有实例待应用。', 'Switches control plugin MCP services; skills and commands remain runtime-managed. Saved changes await application to live instances.')}</p>
-            <ul className="cap-notes">{catalog.warnings.map((value, index) => <li key={index}>{value}</li>)}</ul>
             {tab === 'installed' && !catalog.plugins.some(plugin => plugin.id === 'steppage') && <CapabilityDisclosure className="cap-preparation" label={<>StepPage · {t('内置准备', 'Built-in setup')}</>}>
               <StepPageSettings bridge={bridge} language={language} config={settings?.mcp.steppage__steppage} busy={locked}
                 onPrepared={stepPagePrepared} onRestart={restart}/>
             </CapabilityDisclosure>}
           </div>}
       </div>
+        </div>
+      </div>
+      <ScrollThumb scrollRef={catalogScroll} scrollId={`${id}-catalog-scroll`} language={language === 'zh' ? 'zh' : 'en'}
+        label={t('插件目录滚动', 'Plugin catalog scroll')} className="workbench-scroll-thumb" contentSelector=".pc-catalog-content" messageCount={shown.length}/>
     </div> : <section className="pc-detail">
       <div className="pc-detail-navigation"><button onClick={back} disabled={pending || bvrState.pending}><ArrowLeft size={15}/>{t('全部插件', 'All plugins')}</button><span>/</span><span>{entry.name}</span>
         <button className="icon-button" aria-label={t('返回会话', 'Back to conversation')} onClick={onBack}><X size={16}/></button></div>

@@ -20,6 +20,10 @@
 .workbench-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .workbench-heading > .workbench-actions { margin-inline-start: auto; justify-content: flex-end; max-width: 100%; }
 .workbench-actions > button { gap: 6px; }
+.workbench-segmented { display: inline-flex; align-items: center; gap: 3px; padding: 3px; background: var(--side); border-radius: 6px; }
+.workbench-segmented > button { background: transparent; border: 0; min-height: 28px; padding: 5px 12px; font-size: 12px; white-space: nowrap; }
+.workbench-segmented > button:is([aria-pressed=true], [aria-selected=true]) { background: var(--bg); color: var(--primary); font-weight: 600; }
+.workbench-segmented > button:hover { color: var(--primary); }
 .workbench-search {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) 24px; align-items: center; gap: 7px; flex: 1;
   min-width: 0; height: 34px; padding-inline: 9px 4px;
@@ -45,6 +49,7 @@
 }
 @container workbench (max-width: 440px) {
   .workbench-heading[data-list=true] .workbench-title > svg { display: none; }
+  .workbench-segmented > button { padding-inline: 9px; }
 }
 @container workbench (max-width: 380px) {
   .workbench-heading[data-list=true] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title" "filters" "actions"; }

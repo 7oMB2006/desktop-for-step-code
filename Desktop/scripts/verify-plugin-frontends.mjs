@@ -241,7 +241,7 @@ async function install({ location, marketplace, pluginId, pluginName }) {
     await main.locator('.pc-source-form').waitFor({ state: 'detached' });
   }
   await main.getByRole('tab', { name: 'Discover', exact: true }).click();
-  await main.getByRole('textbox', { name: 'Search plugins', exact: true }).fill(pluginId);
+  await main.getByRole('searchbox', { name: 'Search plugins', exact: true }).fill(pluginId);
   await main.locator('.pc-plugin-row').filter({ hasText: pluginName })
     .getByRole('button', { name: 'Install', exact: true }).click();
   const confirmation = main.getByRole('dialog', { name: `Install ${pluginName}?`, exact: true });
@@ -450,7 +450,7 @@ async function verifyInstalledUpdate(guests, { iconPng } = {}) {
   await main.getByRole('button', { name: 'Check plugin updates', exact: true }).click();
   await main.getByRole('button', { name: `Update ${name} to v${version}`, exact: true }).click();
   await main.waitForFunction(({ name, version }) => [...document.querySelectorAll('.pc-plugin-row')].some(row =>
-    row.querySelector('.pc-card-heading strong')?.textContent === name
+    row.querySelector('.pc-card-open strong')?.textContent === name
     && row.querySelector('.pc-card-version')?.firstChild?.textContent === `v${version}`), { name, version });
   await assertClosed(...guests);
   const next = await getRef();

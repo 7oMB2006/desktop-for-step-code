@@ -631,6 +631,35 @@ test('a failed restoration does not prevent later leases from being restored', a
   assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package update');
 });
 
+for (const remote of [false, true]) {
+  test(`a later connection updates details without rewriting history${remote ? ' or confirming remote forwarding' : ''}`, async () => {
+    const f = fixture({ workers: [{ remote }], remoteHandoff: remote, failRestoreAt: 0 });
+    const preview = await f.coordinator.preflight(request);
+    const result = await f.coordinator.apply({ token: preview.token, release: true });
+    const original = f.workers[0];
+    const timing = { processReadyMs: 1, sessionRestoreMs: 1, snapshotMs: 1, modelRestoreMs: 1, totalMs: 4 };
+    const replacement: SessionRuntime = { ...original, id: randomUUID(), status: 'connected',
+      mutating: false, startup: undefined, startupTiming: undefined };
+    const workers = f.pool.workers;
+    workers.delete(original.id);
+    workers.set(replacement.id, replacement);
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'failed', 'Startup must finish first');
+    replacement.startupTiming = timing;
+    replacement.state = { ...original.state!, sessionId: randomUUID() };
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'failed', 'A different chat is not recovery');
+    replacement.state = original.state;
+    const current = await f.coordinator.latest(request.id);
+    assert.equal(current?.sessions[0].restoration, 'reconnected');
+    assert.equal(current?.phase, remote ? 'attention' : 'done');
+    assert.equal(current?.sessions[0].remote, remote ? 'not-restored' : undefined);
+    assert.equal(f.state.operation?.sessions[0].restoration, 'failed');
+    assert.equal(result.sessions[0].restoration, 'failed');
+    workers.delete(replacement.id);
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'reconnected');
+    assert.equal(f.counts().mutations, 1);
+  });
+}
+
 test('the main-process lock remains held from first interruption through the last restoration', async () => {
   const f = fixture({ workers: [{}, {}] });
   const preview = await f.coordinator.preflight(request);
@@ -686,6 +715,24 @@ async function storedRecord(record: unknown, action: (f: ReturnType<typeof fixtu
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test('a saved update failure is reconciled when its exact conversation is usable', async () => {
+  const saved = operation('attention');
+  saved.sessions[0].restoration = 'failed';
+  await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+    assert.deepEqual(await f.coordinator.latest(request.id), saved);
+    const worker = f.workers[0];
+    worker.state = { ...worker.state!, sessionId: saved.sessions[0].sessionId };
+    worker.startupTiming = { processReadyMs: 1, sessionRestoreMs: 1, snapshotMs: 1, modelRestoreMs: 1, totalMs: 4 };
+    worker.startup = undefined;
+    const current = await f.coordinator.latest(request.id);
+    assert.equal(current?.phase, 'done');
+    assert.equal(current?.sessions[0].restoration, 'reconnected');
+    assert.equal(f.counts().mutations, 0);
+    assert.deepEqual(JSON.parse(await readFile(join(root, 'desktop-plugins/update-operation.json'), 'utf8')),
+      { version: 1, operation: saved });
+  }, { workers: [{}] });
+});
 
 for (const [name, normalized] of [
   ['\u7814\u7a76\n\u6807\u9898\t\u540e\u7eed', '\u7814\u7a76 \u6807\u9898 \u540e\u7eed'],

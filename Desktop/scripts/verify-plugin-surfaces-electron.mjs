@@ -429,7 +429,7 @@ try {
   await main.getByRole('button', { name: 'Plugin marketplace', exact: true }).click();
   await center().getByRole('tab', { name: /^Discover/ }).click();
   for (const plugin of plugins) {
-    await center().getByRole('textbox', { name: 'Search plugins', exact: true }).fill(plugin.id);
+    await center().getByRole('searchbox', { name: 'Search plugins', exact: true }).fill(plugin.id);
     const row = center().locator('.pc-plugin-row').filter({ hasText: plugin.name });
     const genericFixture = fixturePlugins.includes(plugin);
     if (genericFixture) {
@@ -482,7 +482,7 @@ try {
   await main.getByRole('button', { name: 'Plugin marketplace', exact: true }).click();
   const allPlugins = center().getByRole('button', { name: 'All plugins', exact: true });
   if (await allPlugins.isVisible()) await allPlugins.click();
-  await center().getByRole('textbox', { name: 'Search plugins', exact: true }).fill('');
+  await center().getByRole('searchbox', { name: 'Search plugins', exact: true }).fill('');
   await center().getByRole('tab', { name: /^Installed/ }).click();
   await center().getByRole('button', { name: `Read ${fixturePlugins[0].name} guide`, exact: true }).click();
   await center().getByRole('button', { name: 'Open Main Surface', exact: true }).click();
@@ -729,7 +729,7 @@ try {
   if (await center().getByRole('button', { name: 'All plugins', exact: true }).isVisible())
     await center().getByRole('button', { name: 'All plugins', exact: true }).click();
   await center().getByRole('tab', { name: /^Installed/ }).click();
-  await center().getByRole('textbox', { name: 'Search plugins', exact: true }).fill(fixturePlugins[1].id);
+  await center().getByRole('searchbox', { name: 'Search plugins', exact: true }).fill(fixturePlugins[1].id);
   const removedCard = center().locator('.pc-plugin-row').filter({ hasText: fixturePlugins[1].name });
   await removedCard.locator('.pc-extra-requirement').click();
   const removedPopover = main.getByRole('dialog', { name: 'Extra requirements', exact: true });

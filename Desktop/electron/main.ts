@@ -2406,7 +2406,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     const task = await verifyTaskSession(id, target.cwd, true);
     const canonical = task?.path ?? await workspaceDirectory(target.cwd, signal);
     signal.throwIfAborted();
-    if (!task) await capabilityService.recover();
+    if (!task) await capabilityService.recover('session-navigation');
     signal.throwIfAborted();
     assertCronOwnerNotOpening(id);
     const retiring = runtimes.finishSessionRetirement(id, target.path);

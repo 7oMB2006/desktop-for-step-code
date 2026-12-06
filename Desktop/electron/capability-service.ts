@@ -36,6 +36,7 @@ export class CapabilityService {
   private configurations: PluginConfigurationStore;
   private hostBindings: PluginHostBindingStore;
   private mutation: Promise<unknown> = Promise.resolve();
+  private startupOperations = new Set<Promise<void>>();
   private quarantined = false;
   private runtimeQuarantined = false;
   private desktopUnavailable = false;
@@ -112,8 +113,20 @@ export class CapabilityService {
     if (this.quarantined) throw new Error('capability:management-unavailable');
   }
   private enqueue<T>(action: () => Promise<T>): Promise<T> {
-    const operation = this.mutation.then(action);
+    // Wait only for leases already queued. Later startups wait behind this operation.
+    const startups = [...this.startupOperations];
+    const operation = this.mutation.then(async () => {
+      if (startups.length) await Promise.all(startups);
+      return action();
+    });
     this.mutation = operation.catch(() => {});
+    return operation;
+  }
+  private enqueueStartup<T>(action: () => Promise<T>): Promise<T> {
+    const operation = this.mutation.then(action);
+    const settled = operation.then(() => {}, () => {});
+    this.startupOperations.add(settled);
+    void settled.then(() => this.startupOperations.delete(settled));
     return operation;
   }
   private async themeRemovalFingerprint(input: CapabilityMutation): Promise<string | undefined> {
@@ -144,9 +157,23 @@ export class CapabilityService {
     await this.request('initialize');
     this.initialized = true;
   }
-  recover() { return this.enqueue(async () => {
+  private async pendingUpdate() {
     this.assertHealthy();
     const pending = await inspectPluginUpdate(this.options.root);
+    this.assertHealthy();
+    return pending;
+  }
+  async recover(mode?: 'session-navigation') {
+    if (mode !== 'session-navigation') return this.enqueue(() => this.recoverPending());
+    const queued = await this.enqueueStartup(async () => {
+      if (!await this.pendingUpdate()) return;
+      // Reserve the exclusive slot, but release this startup lease before awaiting it.
+      return { recovery: this.enqueue(() => this.recoverPending()) };
+    });
+    if (queued) await queued.recovery;
+  }
+  private async recoverPending() {
+    const pending = await this.pendingUpdate();
     if (!pending) return;
     if (!this.options.guardRecovery) throw new Error('capability:update-recovery-required');
     await this.options.guardRecovery(pending.id, async () => {
@@ -163,7 +190,7 @@ export class CapabilityService {
         this.options.afterHookPluginChange?.();
       }
     });
-  }); }
+  }
   private invalidateHookInstallations(pluginId?: string) {
     if (pluginId === undefined) this.hookFingerprints.clear();
     else for (const [instance, value] of this.hookFingerprints) {
@@ -231,9 +258,10 @@ export class CapabilityService {
   // Main-only. Native discovery and the read-only management worker independently
   // identify the installed consumer without projecting the whole marketplace.
   withHostDescriptor<T>(pluginId: string, root: string, consumer: string,
-    action: (descriptor: ConfigurationDescriptor) => Promise<T>): Promise<T> {
-    return this.enqueue(async () => {
+    action: (descriptor: ConfigurationDescriptor) => Promise<T>, options?: { resident: boolean }): Promise<T> {
+    const admit = async () => {
       const descriptor = await this.request('host-descriptor', { input: { pluginId, root, consumer } });
+      this.assertHealthy();
       if (descriptor?.kind !== 'installed' || descriptor.provenance !== 'recorded' || descriptor.id !== pluginId
         || typeof descriptor.root !== 'string' || resolve(descriptor.root) !== resolve(root)
         || typeof descriptor.name !== 'string' || typeof descriptor.instance !== 'string'
@@ -241,7 +269,8 @@ export class CapabilityService {
         || typeof descriptor.fingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(descriptor.fingerprint))
         throw new Error('capability:host-unavailable');
       return action({ ...descriptor, ref: randomUUID() });
-    });
+    };
+    return options?.resident ? this.enqueueStartup(admit) : this.enqueue(admit);
   }
   private async readCatalog(): Promise<CapabilityCatalog> {
     const catalog = await this.library.project(await this.request('catalog'));

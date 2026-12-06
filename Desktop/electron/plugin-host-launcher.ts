@@ -121,6 +121,8 @@ export class PluginHostLauncher {
         let valid = true, timedOut = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
+          // Only the resident lane can clean up a rejected launch after native publication.
+          const resident = Boolean(worker.startup && rpc.isResident);
           const operation = this.options.capabilities.withHostDescriptor(record.pluginId, record.root, record.consumer, async descriptor => {
             if (!valid || !current()) throw new Error('Stale plugin launch');
             const launch = await this.broker.issue(descriptor, worker);
@@ -130,7 +132,7 @@ export class PluginHostLauncher {
               { action: 'start', requestId: record.requestId, context: JSON.stringify(launch) }, 30000);
             if (!valid || !current() || result?.started !== true) throw new Error('Plugin launch failed');
             attachment.started = true;
-          });
+          }, { resident });
           if (worker.startup) await Promise.race([operation, new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => { timedOut = true; valid = false; reject(new Error('Plugin startup timed out')); }, 120000);
           })]);

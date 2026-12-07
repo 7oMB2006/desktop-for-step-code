@@ -6,8 +6,9 @@ export const rightRailBuiltins = [
 export type RightRailBuiltin = typeof rightRailBuiltins[number];
 const builtinIds: ReadonlySet<string> = new Set(rightRailBuiltins);
 const pluginKey = /^plugin:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
+const webuiKey = /^plugin-webui:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const orderLimit = 4096;
-const isPlugin = (id: string) => id.length <= 108 && pluginKey.test(id);
+const isPlugin = (id: string) => id.length <= 108 && (pluginKey.test(id) || webuiKey.test(id));
 const isBuiltin = (id: unknown): id is RightRailBuiltin => typeof id === 'string' && builtinIds.has(id);
 const isItem = (id: unknown): id is string => typeof id === 'string' && (isBuiltin(id) || isPlugin(id));
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -18,7 +19,8 @@ export interface RightRailLayout {
   hidden: RightRailBuiltin[];
 }
 
-export const rightRailPluginKey = (installationId: string, entryId: string) => `plugin:${installationId}:${entryId}`;
+export const rightRailPluginKey = (installationId: string, entryId: string, managed?: boolean) =>
+  managed ? `plugin-webui:${installationId}` : `plugin:${installationId}:${entryId}`;
 
 export interface RightRailPluginEntry {
   id: string;
@@ -27,13 +29,19 @@ export interface RightRailPluginEntry {
   title: string;
   pluginName: string;
   icon?: CapabilityPluginIcon;
+  managed?: true;
 }
 
-export function rightRailPluginEntries(catalog: CapabilityCatalog): RightRailPluginEntry[] {
+export function rightRailPluginEntries(catalog: CapabilityCatalog, managed = false): RightRailPluginEntry[] {
   const entries = new Map<string, RightRailPluginEntry>();
   for (const plugin of catalog.plugins) {
     const pkg = plugin.package;
     if (pkg?.provenance !== 'recorded' || !pkg.installationId) continue;
+    if (managed && pkg.webui) {
+      const id = rightRailPluginKey(pkg.installationId, 'webui', true);
+      if (isPlugin(id)) entries.set(id, { id, ref: pkg.ref, entry: 'webui', title: plugin.name, pluginName: plugin.name,
+        managed: true, ...(plugin.icon && { icon: plugin.icon }) });
+    }
     for (const entry of pkg.frontends ?? []) {
       if (!entry.surfaces.includes('sidebar')) continue;
       const id = rightRailPluginKey(pkg.installationId, entry.id);

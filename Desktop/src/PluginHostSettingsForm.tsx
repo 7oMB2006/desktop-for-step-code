@@ -69,6 +69,8 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
       independentRows.includes(id) !== Boolean(saved.independentCapabilities?.includes(id))))
     || directEnabled && configuration && saved.independent
       && (!saved.independent.configured || JSON.stringify(configuration) !== JSON.stringify(editablePluginConfiguration(saved.independent)))));
+  const draftState = useRef(dirty);
+  draftState.current = dirty;
   const supported = saved?.runtime.status !== 'unsupported';
   const accountReady = Boolean(ticket && ticket === account?.ticket);
   const ready = Boolean(saved && supported && mode && (!accountEnabled || accountReady && !incomplete)
@@ -96,12 +98,15 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
     try {
       const value = await bridge.pluginHostSettings({ ref: pkg.ref });
       if (alive.current) {
-        if (!statusOnly) accept(value);
+        const changed = value.revision !== saved?.revision
+          || Boolean(pkg.webui) && value.independent?.revision !== saved?.independent?.revision;
+        const refresh = !statusOnly || changed && Boolean(pkg.webui) && !draftState.current;
+        if (refresh) accept(value);
         if (observedRuntime.current === currentRuntime) {
           setAccount(value.account);
-          setRuntime(value.revision === saved?.revision || !statusOnly ? value.runtime : { status: 'restart-required' });
+          setRuntime(!changed || refresh ? value.runtime : { status: 'restart-required' });
           setNeedsStatus(false);
-          if (statusOnly && value.revision !== saved?.revision)
+          if (statusOnly && changed && !refresh)
             setError(previous => previous || capabilityErrorText('capability:stale-configuration', zh));
         } else { setRuntime(undefined); setNeedsStatus(true); }
       }

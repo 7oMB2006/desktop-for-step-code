@@ -203,6 +203,8 @@ export const localOnly = [
   // Cross-package SDK startup diagnostics and an explicitly supplied StepAudio release.
   'verify-session-plugin-startup.mjs',
   'verify-stepaudio-release.mjs',
+  // Requires the independent managed StepAudio package from its own repository.
+  'verify-managed-stepaudio-webui.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',

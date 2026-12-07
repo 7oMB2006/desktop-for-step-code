@@ -41,12 +41,19 @@ export type PluginFrontendAction = { ref: string } & (
   | { action: 'close'; id: string }
   | { action: 'open'; entry: string; surface: PluginFrontendSurface; context?: number }
 );
+export type PluginWebuiServiceAction = { ref: string } & (
+  { action: 'status' | 'stop' } | { action: 'save' | 'start' | 'restart'; port: number | null }
+);
+export type PluginWebuiServiceState = {
+  customPort: number | null; state: 'stopped' | 'occupied'; activePort?: never;
+} | { customPort: number | null; state: 'running'; activePort: number };
 export interface PluginPackage {
   ref: string; provenance: 'recorded' | 'unknown' | 'conflict';
   installationId?: string;
   author?: string; maintainer?: string; license?: string;
   categories?: string[]; keywords?: string[];
   documentation: { readme?: string; changelog?: string };
+  webui?: { port: number; path: string; guide: string; auth: 'local-ticket-v1'; managedEntry: string };
   tutorials: { title: string; creator: string; source: string; url: string; kind: 'author' | 'community' }[];
   links: { title: string; url: string }[]; warnings: string[];
   stars?: PluginStarSnapshot;

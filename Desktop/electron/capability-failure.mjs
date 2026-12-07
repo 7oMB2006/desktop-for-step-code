@@ -11,6 +11,8 @@ const codes = new Set([
   'runtime-ownership-unknown', 'runtime-state-unknown', 'runtime-plugin-starting',
   'runtime-cleanup-unconfirmed', 'runtime-changed', 'release-unconfirmed',
   'directory-not-empty',
+  'webui-offline', 'webui-unverified', 'webui-panel-failed', 'webui-port-in-use',
+  'webui-start-failed', 'webui-stop-failed', 'webui-in-use', 'webui-key-required',
   'frontend-context', 'frontend-tab-limit', 'frontend-limit', 'frontend-load', 'frontend-unsupported',
   'management-unavailable', 'management-committed', 'management-uncertain', 'scheduled-work',
   'marketplace-network', 'marketplace-dns', 'marketplace-proxy', 'marketplace-tls',

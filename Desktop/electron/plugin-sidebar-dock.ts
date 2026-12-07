@@ -1,4 +1,5 @@
 import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
+import { randomUUID } from 'node:crypto';
 import type { BrowserBounds, PluginSidebarSnapshot } from '../src/contracts';
 import { browserBounds } from './browser-policy';
 import type { FrontendSidebar } from './plugin-frontends';
@@ -7,6 +8,7 @@ type DockTab = PluginSidebarSnapshot['tabs'][number] & {
   owner: string;
   view: WebContentsView;
   ready: boolean;
+  managedTarget?: { fingerprint: string; port: number };
 };
 
 export class PluginSidebarDock {
@@ -68,8 +70,77 @@ export class PluginSidebarDock {
       revision: this.revision, owner: this.owner || undefined, context: this.context,
       activeId: this.selected.get(this.owner),
       tabs: [...this.tabs.values()].filter(tab => tab.owner === this.owner)
-        .map(({ id, installationId, entry, title, loading, error }) => ({ id, installationId, entry, title, loading, error })),
+        .map(({ id, installationId, entry, title, loading, error, managedTarget }) =>
+          ({ id, installationId, entry, title, loading, error, ...(managedTarget && { managed: true as const }) })),
     };
+  }
+
+  async openWebui(expected: number, target: { instance: string; fingerprint: string; port: number; url: string;
+    title: string; ticket: string }, current: () => boolean, View: typeof WebContentsView) {
+    if (!current()) throw new Error('capability:frontend-context');
+    const sidebar = this.sidebar(expected);
+    const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && tab.installationId === target.instance
+      && tab.managedTarget?.fingerprint === target.fingerprint && tab.managedTarget.port === target.port);
+    if (existing && !existing.error && !existing.view.webContents.isDestroyed()) {
+      if (!existing.ready) throw new Error('capability:busy');
+      sidebar.select(existing.view.webContents);
+      return this.snapshot();
+    }
+    if (existing) this.destroy([existing]);
+    if ([...this.tabs.values()].filter(tab => tab.managedTarget).length >= 8)
+      throw new Error('capability:frontend-limit');
+    const id = randomUUID(), url = new URL(target.url), origin = `http://127.0.0.1:${target.port}`;
+    if (url.origin !== origin) throw new Error('capability:webui-panel-failed');
+    url.hash = `dfsc-ticket=${target.ticket}`;
+    const view = new View({ webPreferences: {
+      partition: `plugin-webui:${id}`, nodeIntegration: false, nodeIntegrationInSubFrames: false,
+      sandbox: true, contextIsolation: true, webSecurity: true, navigateOnDragDrop: false,
+      disableDialogs: true, disableHtmlFullscreenWindowResize: true,
+    } });
+    const contents = view.webContents, isolated = contents.session;
+    const sameOrigin = (address: string) => {
+      try { return new URL(address).origin === origin; } catch { return false; }
+    };
+    const download = (_event: Electron.Event, item: Electron.DownloadItem, source: WebContents) => {
+      if (source !== contents || !this.tabs.has(id) || !sameOrigin(item.getURL())) item.cancel();
+      else item.setSaveDialogOptions({ title: target.title, defaultPath: item.getFilename() });
+    };
+    contents.once('destroyed', () => {
+      isolated.off('will-download', download);
+      void isolated.clearStorageData().catch(() => {});
+    });
+    try {
+      isolated.setPermissionRequestHandler((_contents, _permission, answer) => answer(false));
+      isolated.setPermissionCheckHandler(() => false);
+      isolated.setDevicePermissionHandler(() => false);
+      isolated.webRequest.onBeforeRequest((details, answer) => answer({
+        cancel: !sameOrigin(details.url) && !/^(data:|blob:)/u.test(details.url),
+      }));
+      isolated.on('will-download', download);
+      contents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+      contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      contents.on('will-attach-webview', event => event.preventDefault());
+      contents.on('will-frame-navigate', event => {
+        if (!event.isMainFrame || !sameOrigin(event.url)) event.preventDefault();
+      });
+      contents.on('will-redirect', (event, address) => { if (!sameOrigin(address)) event.preventDefault(); });
+      contents.on('render-process-gone', () => { const tab = this.tabs.get(id); if (tab) this.destroy([tab]); });
+      sidebar.open(view, { id, installationId: target.instance, entry: 'webui', title: target.title });
+      this.tabs.get(id)!.managedTarget = { fingerprint: target.fingerprint, port: target.port };
+      await contents.loadURL(url.href);
+      if (!current() || !this.tabs.has(id)) throw new Error('capability:frontend-context');
+      sidebar.select(contents);
+      return this.snapshot();
+    } catch (error) {
+      sidebar.close(contents);
+      if (!contents.isDestroyed()) contents.close({ waitForBeforeUnload: false });
+      if (error instanceof Error && error.message.startsWith('capability:')) throw error;
+      throw new Error('capability:webui-panel-failed');
+    }
+  }
+
+  closeWebui(instance: string, port: number) {
+    this.destroy([...this.tabs.values()].filter(tab => tab.installationId === instance && tab.managedTarget?.port === port));
   }
 
   sidebar(expected: number): FrontendSidebar {

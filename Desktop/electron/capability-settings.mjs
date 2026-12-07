@@ -703,7 +703,7 @@ export function createCapabilitySettings(upstream, options) {
         if (!record(metadata)) continue;
         const sidebar = Array.isArray(metadata.frontends) && metadata.frontends.some(entry =>
           record(entry) && Array.isArray(entry.surfaces) && entry.surfaces.includes('sidebar'));
-        if (!metadata.desktop && !sidebar) continue;
+        if (!metadata.desktop && !sidebar && !record(metadata.webui)) continue;
         const presentation = await pluginPresentation(directory, iconBudget);
         // Navigation is inert, bounded data. The receipt supplies the expected
         // fingerprint; opening documents or performing an action still verifies it.

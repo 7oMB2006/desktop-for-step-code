@@ -4,7 +4,7 @@ import { statusAccount } from './status-account';
 import { statusBuild } from './session-status';
 import { defaultFeedbackPath, feedbackDirectory, FeedbackPreview, feedbackReport, feedbackTurnKeys, listFeedbackTurns, prepareFeedbackDirectory } from './feedback-export';
 import { bundledStepCode } from './app-build-info';
-import { app, BrowserWindow, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification } from 'electron';
+import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification } from 'electron';
 import { join, resolve, extname, basename } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
@@ -618,6 +618,7 @@ async function refreshThemePacks() {
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
   beforeFrontendReplacement: id => pluginFrontends?.invalidate(id),
+  onWebuiExit: (instance, port) => pluginSidebar?.closeWebui(instance, port),
   beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
   afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
@@ -4886,6 +4887,29 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       await pluginWindows!.open(plugin);
       return;
     }
+    case 'pluginWebuiService':
+    case 'pluginWebuiOpen': {
+      if (surface !== 'main') throw new Error('capability:invalid-input');
+      const blocked = () => quitting || quitPending || settingsMutation || updateInstalling || capabilityGate.active;
+      if (blocked()) throw new Error('capability:busy');
+      try {
+        if (method === 'pluginWebuiService') return await capabilityService.webuiControl(args[0]);
+        const input = args[0];
+        if (!input || typeof input.ref !== 'string' || !Number.isSafeInteger(input.context)
+          || Object.keys(input).some(key => key !== 'ref' && key !== 'context'))
+          throw new Error('capability:invalid-input');
+        const dock = pluginSidebar;
+        if (!dock) throw new Error('capability:webui-panel-failed');
+        const parent = window, generation = rendererGenerations.get(parent.webContents.id);
+        const context = input.context;
+        dock.assertContext(context);
+        const target = await capabilityService.webuiOpen(input.ref);
+        if (blocked()) throw new Error('capability:busy');
+        const current = () => !blocked() && pluginSidebar === dock && !parent.isDestroyed()
+          && rendererGenerations.get(parent.webContents.id) === generation;
+        return await dock.openWebui(context, target, current, WebContentsView);
+      } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
+    }
     case 'pluginFrontend': {
       if (surface !== 'main' || !pluginFrontends) throw new Error('capability:invalid-input');
       const input = args[0] as PluginFrontendAction | undefined;
@@ -5814,7 +5838,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen', 'pluginFrontend',
+      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
         'pluginRemovalWait', 'pluginRemovalCancelWait',

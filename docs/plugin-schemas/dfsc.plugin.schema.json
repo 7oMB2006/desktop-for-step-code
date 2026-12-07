@@ -20,6 +20,7 @@
     },
     "documentation": { "$ref": "#/definitions/documentation" },
     "desktop": { "$ref": "#/definitions/desktop" },
+    "webui": { "$ref": "#/definitions/webui" },
     "frontends": {
       "type": "array", "minItems": 1, "maxItems": 8,
       "description": "Offline frontend entries for recorded installations. The host checks unique entry IDs, package files and platform support.",
@@ -90,6 +91,19 @@
     }
   },
   "definitions": {
+    "webui": {
+      "type": "object",
+      "description": "An opt-in Node service opened by the user from its recorded installation.",
+      "additionalProperties": false,
+      "required": ["port", "guide", "auth", "managedEntry"],
+      "properties": {
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "path": { "type": "string", "default": "/", "maxLength": 256, "pattern": "^/(?:[a-zA-Z0-9_~.-]+/)*[a-zA-Z0-9_~.-]*(?![\\s\\S])" },
+        "guide": { "type": "string", "maxLength": 256, "pattern": "\\.[mM][dD](?![\\s\\S])" },
+        "auth": { "const": "local-ticket-v1" },
+        "managedEntry": { "type": "string", "pattern": "^dist/[A-Za-z0-9_-]{1,100}\\.mjs(?![\\s\\S])" }
+      }
+    },
     "frontend": {
       "type": "object", "required": ["id", "title", "entry", "surfaces"], "additionalProperties": false,
       "properties": {

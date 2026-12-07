@@ -111,9 +111,9 @@ export function PluginDocumentation({ presentation, description, version, langua
 
 export function PluginDocumentReader({ bridge, pkg, kind, language }: {
   bridge: { pluginDocument(input: { ref: string; path: string }): Promise<PluginDocument> };
-  pkg: PluginPackage; kind: 'readme' | 'changelog'; language: string;
+  pkg: PluginPackage; kind: 'readme' | 'changelog' | 'webui'; language: string;
 }) {
-  const [path, setPath] = useState(pkg.documentation[kind] ?? '');
+  const [path, setPath] = useState((kind === 'webui' ? pkg.webui?.guide : pkg.documentation[kind]) ?? '');
   const [history, setHistory] = useState<string[]>([]);
   const [document, setDocument] = useState<PluginDocument>();
   const [error, setError] = useState(false);

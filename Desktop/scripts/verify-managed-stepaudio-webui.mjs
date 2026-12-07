@@ -111,6 +111,10 @@ try {
   const input = controls.getByRole('textbox', { name: 'Custom port' });
   const save = controls.getByRole('button', { name: 'Save port', exact: true });
   const browserList = () => main.evaluate(() => globalThis.desktop.browserList());
+  const sidebarList = () => main.evaluate(() => globalThis.desktop.pluginSidebarList());
+  const panel = main.locator('#plugin-sidebar-panel');
+  const rail = main.getByRole('navigation', { name: 'Right tools', exact: true });
+  const shortcut = rail.getByRole('button', { name: manifest.name, exact: true });
   await webuiTab.click();
   const initial = await main.evaluate(ref => globalThis.desktop.pluginWebuiService({ ref, action: 'status' })
     .catch(error => String(error)), pkg.ref);
@@ -123,7 +127,7 @@ try {
   await open.click();
   await main.getByRole('alert').filter({ hasText: 'This port is in use.' }).waitFor();
   assert.equal(await fetch(`http://127.0.0.1:${port}/`).then(r => r.text()), 'unrelated listener');
-  assert.equal((await browserList()).tabs.some(tab => tab.managedPlugin), false);
+  assert.equal((await sidebarList()).tabs.some(tab => tab.managed), false);
   await input.fill(String(webuiPort));
   await save.click();
   await controls.getByText('Stopped', { exact: true }).waitFor();
@@ -141,15 +145,29 @@ try {
   await capture('ports-narrow.png');
   await window.evaluate(win => win.setSize(1440, 900));
   await open.click();
-  await main.locator('#browser-panel').waitFor();
+  await panel.waitFor();
   const guest = await until('native StepAudio page', () => desktop.windows().find(page => page.url().startsWith(`${origin}/`)));
   guest.setDefaultTimeout(15000);
   guest.on('pageerror', error => errors.push(error.message));
   await guest.waitForFunction(() => location.hash === '' && Boolean(sessionStorage.getItem('stepaudio-webui-token')));
-  const snapshot = await browserList();
+  const snapshot = await sidebarList();
   const tab = snapshot.tabs.find(tab => tab.id === snapshot.activeId);
-  assert.deepEqual([tab.url, tab.managedPlugin, tab.canHandoff], [`${origin}/`, true, false]);
+  assert.deepEqual([tab.installationId, tab.managed, tab.title], [pkg.installationId, true, manifest.name]);
+  assert.equal((await browserList()).tabs.some(tab => tab.url.startsWith(origin + '/')), false);
   assert.equal(await guest.evaluate(() => typeof globalThis.desktop), 'undefined');
+  assert.equal(await guest.evaluate(() => typeof globalThis.dfscFrontend), 'undefined');
+  assert.equal(await shortcut.count(), 0);
+  await rail.getByRole('button', { name: 'Configure right rail', exact: true }).click();
+  const config = main.getByRole('dialog', { name: 'Configure right rail', exact: true });
+  await config.getByRole('checkbox', { name: `Pin ${manifest.name}`, exact: true }).press('Space');
+  await main.keyboard.press('Escape');
+  await shortcut.waitFor();
+  await shortcut.click();
+  await panel.waitFor({ state: 'hidden' });
+  assert.equal(guest.isClosed(), false);
+  await shortcut.click();
+  await panel.waitFor();
+  assert.equal((await sidebarList()).activeId, tab.id);
   assert.equal(await fetch(`${origin}/api/settings`).then(r => r.status), 401);
   const otherMarket = join(profile, 'other-market');
   await mkdir(join(otherMarket, '.step-plugin'), { recursive: true });
@@ -191,25 +209,52 @@ try {
   const persisted = await main.evaluate(async ref => (await globalThis.desktop.pluginHostSettings({ ref })).independent, refreshed.ref);
   assert.deepEqual([persisted.values.base_url, persisted.values.response_format, persisted.hasSecret.api_key],
     [`http://127.0.0.1:${mockPort}/v1`, 'wav', true]);
+  const routed = await main.evaluate(async ref => {
+    const before = await globalThis.desktop.pluginHostSettings({ ref });
+    return globalThis.desktop.pluginSaveHostSettings({
+      ref, revision: before.revision, mode: 'routed', models: {}, independentCapabilities: [],
+      configuration: { ref, revision: before.independent.revision, values: before.independent.values,
+        secrets: { api_key: { action: 'keep' } } },
+    });
+  }, refreshed.ref);
+  const selections = await guest.evaluate(async () => {
+    const headers = { 'x-stepaudio-token': sessionStorage.getItem('stepaudio-webui-token'), 'content-type': 'application/json' };
+    const save = async values => {
+      const before = await (await fetch('/api/settings', { headers })).json();
+      const response = await fetch('/api/settings', { method: 'POST', headers, body: JSON.stringify({
+        revision: before.revision, selection: before.selection, values,
+      }) });
+      const after = await response.json();
+      if (!response.ok) throw new Error(JSON.stringify(after));
+      return after.selection;
+    };
+    return [await save({ instruction: 'Read naturally' }), await save({ model: 'fixture-model' })];
+  });
+  assert.equal(selections[0], routed.revision);
+  assert.notEqual(selections[1], routed.revision);
+  const latest = await main.evaluate(ref => globalThis.desktop.pluginHostSettings({ ref }), refreshed.ref);
+  assert.deepEqual([latest.revision, latest.configurationCurrent, latest.independent.values.model],
+    [selections[1], true, 'fixture-model']);
   await pluginCenter.click();
   await webuiTab.click();
   await assert.rejects(main.evaluate(({ id, ref }) => globalThis.desktop.pluginRemovalPreflight({ id, ref }),
     { id, ref: refreshed.ref }), /webui-in-use/u);
   await controls.getByRole('button', { name: 'Restart WebUI', exact: true }).click();
-  await until('previous process tab closed', () => guest.isClosed());
+  await until('previous process panel closed', () => guest.isClosed());
   await controls.getByText('Running · managed by DFSC', { exact: true }).waitFor();
-  assert.equal((await browserList()).tabs.some(tab => tab.managedPlugin), false);
+  assert.equal((await sidebarList()).tabs.some(tab => tab.managed), false);
   await controls.getByRole('button', { name: 'Stop WebUI', exact: true }).click();
   await controls.getByText('Stopped', { exact: true }).waitFor();
-  assert.equal((await browserList()).tabs.some(tab => tab.managedPlugin), false);
+  assert.equal((await sidebarList()).tabs.some(tab => tab.managed), false);
   await assert.rejects(fetch(`${origin}/api/status`));
-  await open.click();
-  await main.locator('#browser-panel').waitFor();
+  await pluginCenter.click();
+  await shortcut.click();
+  await panel.waitFor();
   await closeDesktopFixtureAndWait(desktop);
   desktop = undefined;
   await assert.rejects(fetch(`${origin}/api/status`));
   assert.deepEqual(errors, []);
-  console.log('Passed: port conflict, embedded session, catalog refresh, redacted settings, mock synthesis, uninstall guard, restart, stop, and quit cleanup.');
+  console.log('Passed: dedicated panel, pinned startup and reuse, port conflict, catalog refresh, redacted settings, connection revision, mock synthesis, uninstall guard, restart, stop, and quit cleanup.');
 } finally {
   if (desktop) await closeDesktopFixtureAndWait(desktop);
   await Promise.all([close(mock), close(occupant)]);

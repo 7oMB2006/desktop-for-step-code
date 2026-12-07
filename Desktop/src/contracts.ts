@@ -192,7 +192,7 @@ export interface PluginWindowSnapshot {
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
-  pluginWebuiOpen?(input: { ref: string; context: number }): Promise<BrowserSnapshot>;
+  pluginWebuiOpen?(input: { ref: string; context: number }): Promise<PluginSidebarSnapshot>;
   pluginWebuiService?(input: import('./capabilities').PluginWebuiServiceAction): Promise<import('./capabilities').PluginWebuiServiceState>;
   onPluginFrontendsChanged?(callback: () => void): () => void;
   pluginSidebarList?(): Promise<PluginSidebarSnapshot>;
@@ -422,7 +422,7 @@ export type BrowserAction = 'navigate' | 'back' | 'forward' | 'reload' | 'stop' 
 export interface BrowserBounds { x: number; y: number; width: number; height: number }
 export interface PluginSidebarSnapshot {
   revision: number; owner?: string; context: number; activeId?: string;
-  tabs: { id: string; installationId: string; entry: string; title: string; loading: boolean; error?: string }[];
+  tabs: { id: string; installationId: string; entry: string; title: string; loading: boolean; error?: string; managed?: true }[];
 }
 export type BrowserProfile = 'personal' | 'agent';
 export type BrowserPresetMode = 'anonymous' | 'agent';
@@ -432,7 +432,7 @@ export type BrowserProfileTarget = string | { origin: string };
 export interface BrowserProfileSite extends BrowserSite { host?: string; openOrigin?: string }
 export interface BrowserPreset extends BrowserSite { mode: BrowserPresetMode }
 export interface BrowserProfileSnapshot { sites: Record<BrowserProfile, BrowserProfileSite[]>; presets: BrowserPreset[] }
-export interface BrowserTab { id: string; title: string; url: string; loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; error?: string; localFile?: string; testing?: boolean; playwrightBusy?: boolean; favicon?: string; handoff?: BrowserHandoffMode; handoffPersistent?: boolean; canHandoff?: boolean; profile?: BrowserProfile; managedPlugin?: true }
+export interface BrowserTab { id: string; title: string; url: string; loading: boolean; canGoBack: boolean; canGoForward: boolean; zoom: number; error?: string; localFile?: string; testing?: boolean; playwrightBusy?: boolean; favicon?: string; handoff?: BrowserHandoffMode; handoffPersistent?: boolean; canHandoff?: boolean; profile?: BrowserProfile }
 export interface BrowserSnapshot {
   revision: number; owner: string; context: number; canCreate: boolean; activeId?: string; tabs: BrowserTab[];
 }

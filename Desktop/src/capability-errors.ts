@@ -6,7 +6,7 @@ export function capabilityErrorText(error: unknown, zh: boolean) {
     'already-exists': ['同名资源已存在，未覆盖已有内容。', 'This resource already exists. Existing files were not replaced.'],
     'not-found': ['资源已变化或不存在，请刷新后重试。', 'The resource changed or no longer exists. Refresh and retry.'],
     'stale': ['插件内容已变化，请刷新目录后重新打开。', 'The plugin changed. Refresh the catalog and reopen it.'],
-    'webui-panel-failed': ['无法在右栏打开 WebUI。请确认当前会话或关闭一个浏览器标签后重试。', 'Could not open WebUI in the right panel. Check the conversation or close a browser tab and retry.'],
+    'webui-panel-failed': ['无法打开插件面板，请确认当前会话后重试。', 'Could not open the plugin panel. Check the current conversation and try again.'],
     'webui-offline': ['WebUI 服务已退出，请重新打开。', 'The WebUI service exited. Open it again.'],
     'webui-port-in-use': ['端口已被占用，请在 WebUI 页换一个端口。', 'This port is in use. Choose another port in the WebUI tab.'],
     'webui-start-failed': ['无法启动或验证 WebUI 服务。请核对端口和插件安装后重试。', 'Could not start or verify WebUI. Check the port and plugin installation before retrying.'],

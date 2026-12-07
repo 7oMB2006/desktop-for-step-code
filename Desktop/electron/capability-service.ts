@@ -25,11 +25,11 @@ import { parsePluginConfirmations, validPluginConfirmationBinding } from './plug
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 import type { HookInstallation } from '../src/hooks-contract';
 import { PluginWebuiServices } from './plugin-webui-service';
-import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings,
+import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings, stepAudioConnectionChanged,
   stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 
-type WebuiLaunch = { instance: string; fingerprint: string; port: number; ticket: string; url: string };
+type WebuiLaunch = { instance: string; fingerprint: string; port: number; ticket: string; url: string; title: string };
 type TargetAction<T> = (context: { catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
   descriptor: ConfigurationDescriptor; scope: PackageReadScope }) => Promise<T>;
 
@@ -456,7 +456,7 @@ export class CapabilityService {
           launched = await this.webuiServices.ticket(instance, fingerprint);
         }
         if (!launched) throw new Error('capability:webui-offline');
-        return { instance, fingerprint, port: launched.port, ticket: launched.ticket,
+        return { instance, fingerprint, port: launched.port, ticket: launched.ticket, title: plugin.name,
           url: `http://127.0.0.1:${launched.port}${webui.path}` };
       });
     } catch (error) {
@@ -485,9 +485,15 @@ export class CapabilityService {
           throw new Error('capability:update-recovery-required');
         const input = stepAudioWebuiInput(current, binding, body);
         if (!alive()) throw new Error('capability:stale');
-        const saved = await this.configurations.save(descriptor, input,
-          activeStepAudioConfiguration(binding) ? binding.revision : undefined);
-        return projectStepAudioSettings(saved, binding);
+        const active = activeStepAudioConfiguration(binding);
+        const connectionChanged = active && stepAudioConnectionChanged(current, input);
+        const saved = await this.configurations.save(descriptor, input, active && !connectionChanged ? binding.revision : undefined);
+        const next = connectionChanged ? await this.hostBindings.select(descriptor, {
+          revision: binding.revision, mode: binding.mode, configurationRevision: saved.revision,
+          ...(binding.mode === 'routed' ? { account: binding.account, models: binding.models,
+            independentCapabilities: binding.independentCapabilities } : {}),
+        }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+        return projectStepAudioSettings(saved, next);
       }, body !== undefined);
     });
   }
@@ -618,7 +624,8 @@ export class CapabilityService {
           throw new Error('capability:configuration-consumer-conflict');
         const stepAudio = previous && await supportsStepAudioSettings(descriptor, plugin.package?.webui?.managedEntry);
         if (stepAudio) checkStepAudioConnection(previous!, save.configuration!);
-        if (stepAudio && keepsStepAudioSelection(binding, save, account?.id)) {
+        if (stepAudio && keepsStepAudioSelection(binding, save, account?.id)
+          && !stepAudioConnectionChanged(previous!, save.configuration!)) {
           const committed = await this.configurations.save(descriptor, save.configuration!, binding.revision);
           binding = { ...binding as HostBinding, configurationRevision: committed.revision };
         } else {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CapabilityCatalog, PluginPackage } from '../src/capabilities';
 import { moveRightRailItem, normalizeRightRailLayout, rightRailBuiltins, rightRailPluginEntries, rightRailPluginKey,
-  toggleRightRailItem, validateRightRailLayout } from '../src/right-rail-preferences';
+  toggleRightRailItem, validateRightRailLayout, visibleRightRailItems } from '../src/right-rail-preferences';
 
 const first = '12345678-1234-1234-1234-123456789abc';
 const replacement = '98765432-1234-1234-1234-123456789abc';
@@ -89,4 +89,16 @@ test('right rail resolves only recorded sidebar declarations, preserving pins on
   assert.notEqual(rightRailPluginEntries(catalog({ installationId: replacement }))[0].id, workbench);
   for (const patch of [{ installationId: undefined }, { provenance: 'unknown' }, { provenance: 'conflict' }] as const)
     assert.deepEqual(rightRailPluginEntries(catalog(patch)), []);
+  const mixed = catalog({
+    webui: { port: 8871, path: '/', guide: 'docs/webui.md', auth: 'local-ticket-v1', managedEntry: 'dist/webui.mjs' },
+    frontends: [{ id: 'webui', title: 'Offline help', entry: 'help.html', surfaces: ['sidebar'] }],
+  });
+  const offline = rightRailPluginKey(first, 'webui'), managed = rightRailPluginKey(first, 'webui', true);
+  assert.deepEqual(rightRailPluginEntries(mixed).map(entry => entry.id), [offline]);
+  const entries = rightRailPluginEntries(mixed, true);
+  assert.deepEqual(entries.map(entry => [entry.id, entry.managed]), [[managed, true], [offline, undefined]]);
+  const layout = toggleRightRailItem(normalizeRightRailLayout(), managed);
+  assert.deepEqual(validateRightRailLayout(layout), layout);
+  assert.deepEqual(visibleRightRailItems(layout, new Map(entries.map(entry => [entry.id, entry]))),
+    [...rightRailBuiltins, managed]);
 });

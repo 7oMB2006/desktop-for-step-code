@@ -81,7 +81,7 @@ export function PluginWebuiControls({ pkg, control, active, locked, language, on
     : state?.state === 'occupied' ? t('已选端口被占用', 'Selected port is occupied')
     : state ? t('未启动', 'Stopped') : t('待确认', 'Not yet confirmed');
   const address = `http://127.0.0.1:${state?.activePort ?? state?.customPort ?? pkg.webui.port}${pkg.webui.path}`;
-  const interruption = t('这会关闭已打开的内置 WebUI 标签，中断正在进行的合成。', 'This closes built-in WebUI tabs and can interrupt synthesis.');
+  const interruption = t('这会关闭已打开的 WebUI 面板，中断正在进行的合成。', 'This closes open WebUI panels and can interrupt synthesis.');
   return <section className="pc-webui-service" aria-label={t('WebUI 服务', 'WebUI service')}>
     <div className="pc-webui-status">
       <strong>{t('本机服务', 'Local service')}</strong>

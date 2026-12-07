@@ -35,9 +35,11 @@ listen only on `127.0.0.1` at the supplied port, and respond
 `{type:"dfsc-webui-ready",port}` or `{type:"dfsc-webui-port-in-use"}`.
 Exit on parent disconnect. Do not detach or launch persistent subprocesses.
 
-Desktop verifies the HTTP listener before showing it. Stop affects only
-the owned process and closes its managed tabs, not other tabs or MCP
-connections. Closing a tab does not stop the process. Desktop exit stops it;
+Desktop verifies the HTTP listener before showing it. The page uses the existing
+conversation-owned plugin inspector, with no browser tabs or address bar. A
+user can pin it to the right rail; pinning alone never starts the service.
+Stop affects only the owned process and closes its managed panels, not other
+plugin pages or MCP connections. Hiding a panel retains it. Desktop exit stops it;
 updates and uninstall require stopping it first. A different-port restart
 verifies the new listener before stopping the old service. A same-port restart
 must stop the old listener first. Desktop never terminates a port occupant
@@ -61,7 +63,7 @@ it did not start.
    do not use cookies shared across loopback ports. Do not log tickets.
 
 The view has no Desktop IPC, Agent handoff, permission requests or popups.
-There is no handoff of managed tabs to the system browser. Standalone command
+There is no handoff of managed panels to the system browser. Standalone command
 line launch remains independent and can use its original login flow. The
 listener proof verifies process ownership; it does not defend against native
 code already running with the user's permissions.

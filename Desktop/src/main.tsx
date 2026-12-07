@@ -615,7 +615,8 @@ function App() {
   const [receivedPluginSidebar, setPluginSidebar] = useState<PluginSidebarSnapshot>();
   const pluginSidebar = receivedPluginSidebar?.owner === panelOwner ? receivedPluginSidebar : undefined;
   const selectedPluginSidebar = pluginSidebar?.tabs.find(tab => tab.id === pluginSidebar.activeId);
-  const activePluginRailId = selectedPluginSidebar && rightRailPluginKey(selectedPluginSidebar.installationId, selectedPluginSidebar.entry);
+  const activePluginRailId = selectedPluginSidebar && rightRailPluginKey(selectedPluginSidebar.installationId,
+    selectedPluginSidebar.entry, selectedPluginSidebar.managed);
   const acceptPluginSidebar = useCallback((value: PluginSidebarSnapshot) => {
     setPluginSidebar(previous => !previous || value.revision >= previous.revision ? value : previous);
   }, []);
@@ -646,7 +647,7 @@ function App() {
         if (!alive || request !== generation) return;
         const entries = getPluginDesktopEntries(catalog);
         setPluginEntries(entries);
-        setRailPlugins(bridge.pluginSidebarList && bridge.pluginFrontend ? rightRailPluginEntries(catalog) : []);
+        setRailPlugins(bridge.pluginSidebarList && bridge.pluginFrontend ? rightRailPluginEntries(catalog, !!bridge.pluginWebuiOpen) : []);
         setDesktopMainId(id => entries.some(entry => entry.id === id && entry.desktop.surface === 'main-view') ? id : undefined);
         setDesktopSideId(id => entries.some(entry => entry.id === id && entry.desktop.surface === 'side-panel') ? id : undefined);
         setDesktopVisited(ids => new Set([...ids].filter(id => entries.some(entry => entry.id === id))));
@@ -664,7 +665,7 @@ function App() {
     refresh();
     return () => { alive = false; generation++; unsubscribe(); };
   }, [capabilityRevision]);
-  const openFrontendSidebar = async (resolveEntry: () => Promise<{ ref: string; entry: string }>) => {
+  const openFrontendSidebar = async (resolveEntry: () => Promise<{ ref: string; entry: string; managed?: true }>) => {
     if (navigationPending.current || switching.current || !bridge?.pluginSidebarList || !bridge.pluginFrontend)
       throw new Error('capability:frontend-context');
     const sequence = ++openingSequence.current;
@@ -674,7 +675,10 @@ function App() {
     const target = await resolveEntry();
     const snapshot = await bridge.pluginSidebarList();
     if (!current() || snapshot.owner !== owner) throw new Error('capability:frontend-context');
-    const opened = await bridge.pluginFrontend({ action: 'open', ...target, surface: 'sidebar', context: snapshot.context });
+    if (target.managed && !bridge.pluginWebuiOpen) throw new Error('capability:frontend-unsupported');
+    const opened = target.managed
+      ? await bridge.pluginWebuiOpen!({ ref: target.ref, context: snapshot.context })
+      : await bridge.pluginFrontend({ action: 'open', ref: target.ref, entry: target.entry, surface: 'sidebar', context: snapshot.context });
     if (current()) {
       const active = await bridge.pluginSidebarList();
       if (current() && active.owner === owner) {
@@ -2750,9 +2754,9 @@ function App() {
     try {
       await openFrontendSidebar(async () => {
         const catalog = await bridge!.pluginDesktopCatalog();
-        const target = rightRailPluginEntries(catalog).find(entry => entry.id === id);
+        const target = rightRailPluginEntries(catalog, !!bridge!.pluginWebuiOpen).find(entry => entry.id === id);
         if (!target) throw new Error('capability:stale');
-        return { ref: target.ref, entry: target.entry };
+        return target;
       });
     } catch (error) { setError(capabilityErrorText(error, zh)); }
     finally { openingPins.current.delete(key); }
@@ -3079,19 +3083,13 @@ function App() {
         runtimeId={data.runtimeId} settings={settings ?? undefined} target={capabilityTarget?.page === 'plugins' ? capabilityTarget : undefined}
         customBackgroundState={data.customBackground}
         onOpenFrontendSidebar={bridge.pluginSidebarList && bridge.pluginFrontend
-          ? (ref, entry) => openFrontendSidebar(async () => ({ ref, entry })) : undefined}
-        onOpenWebui={bridge.pluginWebuiOpen ? async ref => {
-          const sequence = ++openingSequence.current;
-          const owner = latestData.current.browserOwner ?? composerKey(composerOwner(latestData.current));
-          const current = () => !navigationPending.current && !switching.current && sequence === openingSequence.current
-            && owner === (latestData.current.browserOwner ?? composerKey(composerOwner(latestData.current)));
-          const before = await bridge.browserList();
-          if (!current() || before.owner !== owner) throw new Error('capability:webui-panel-failed');
-          const opened = await bridge.pluginWebuiOpen!({ ref, context: before.context });
-          if (current() && opened.owner === owner) {
-            setPluginsOpen(false); setDetails(''); setRightPanel('browser');
-          }
-        } : undefined}
+          ? async (ref, entry) => {
+            const opened = await openFrontendSidebar(async () => ({ ref, entry }));
+            if (!Array.isArray(opened)) throw new Error('capability:frontend-context');
+            return opened;
+          } : undefined}
+        onOpenWebui={bridge.pluginWebuiOpen && bridge.pluginSidebarList
+          ? async ref => { await openFrontendSidebar(async () => ({ ref, entry: 'webui', managed: true })); } : undefined}
         onAppearance={() => { setPluginsOpen(false); setTab('appearance'); void openSettings(); }}
         onBack={() => setPluginsOpen(false)} onOpenDesktop={openInstalledDesktop} onOpenRemote={openRemote}
         onOpenSession={async id => {

@@ -233,7 +233,7 @@ export function BrowserPanel({ owner, open, replaced, overlay, expanded, blocked
             }}/>
         </div>
         <button type="button" className="icon-button" {...label('在系统浏览器打开', 'Open in system browser')}
-          disabled={!selected || selected.managedPlugin || selected.url === 'about:blank'} onClick={() => action('external')}><ExternalLink size={15}/></button>
+          disabled={!selected || selected.url === 'about:blank'} onClick={() => action('external')}><ExternalLink size={15}/></button>
       </form>
       {error && <p className="right-webcontent-error browser-action-error" role="alert">{error}</p>}
       <div className="right-webcontent-viewport browser-page" ref={host} id="browser-page" role="tabpanel">

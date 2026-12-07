@@ -99,10 +99,16 @@ export interface PluginHostRuntime {
   status: 'unsupported' | 'no-session' | 'unconfigured' | 'disabled' | 'restart-required' | 'connected' | 'unavailable'
     | 'source-paused' | 'choose-account' | 'account-unavailable' | 'account-expired' | 'account-changed';
   source?: PluginHostSource;
+  approvalRef?: string;
   independentCapabilities?: PluginHostCapability[];
   capabilities?: { id: PluginHostCapability; available: boolean; model?: string; channel?: 'plan' | 'api';
     region?: 'cn' | 'oversea'; unavailable?: import('./step-host-catalog').StepHostUnavailable;
     authorization: 'required' | 'approved' | 'unavailable' }[];
+}
+export interface PluginHostApprovalInput {
+  ref: string;
+  approvalRef: string;
+  capability: PluginHostCapability;
 }
 export interface PluginHostSettings {
   ref: string; revision: string; mode: 'account' | 'independent' | 'paused' | 'routed' | null; consumer: string;

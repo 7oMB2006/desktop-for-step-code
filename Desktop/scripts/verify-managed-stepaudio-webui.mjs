@@ -12,6 +12,7 @@ import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 const app = await realpath(process.env.DESKTOP_VERIFY_MAIN);
 const source = await realpath(process.env.DESKTOP_STEPAUDIO_PACKAGE);
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? 'output/playwright/stepaudio-webui');
+const verifyVoiceOnboarding = process.argv.includes('--verify-voice-onboarding');
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-stepaudio-managed-')));
 const runtime = join(profile, 'step-runtime');
 const market = join(profile, 'market');
@@ -97,16 +98,27 @@ try {
   await main.locator('.pc-plugin-row').filter({ hasText: manifest.name }).getByRole('button', { name: 'Install', exact: true }).click();
   const confirmation = main.getByRole('dialog', { name: `Install ${manifest.name}?`, exact: true });
   await confirmation.getByRole('button', { name: 'Install plugin', exact: true }).click();
-  const open = main.getByRole('button', { name: 'Open WebUI', exact: true });
+  const open = main.getByRole('button', { name: 'Open workbench', exact: true });
   await open.waitFor();
   const currentPackage = () => main.evaluate(async id =>
     (await globalThis.desktop.capabilityCatalog()).plugins.find(plugin => plugin.id === id).package, id);
   const pkg = await currentPackage();
   assert.equal(pkg.provenance, 'recorded');
-  console.log('Installed the independent market payload and found the Open WebUI button.');
+  console.log('Installed the independent market payload and found its frontend shortcut.');
 
   const controls = main.getByRole('region', { name: 'WebUI service' });
-  const webuiTab = main.getByRole('tab', { name: 'WebUI', exact: true });
+  const frontendTab = main.getByRole('tab', { name: 'Frontends', exact: true });
+  const serviceSettings = main.locator('.pc-frontend-disclosure').filter({ hasText: 'Service settings' });
+  const guide = main.locator('.pc-frontend-disclosure').filter({ hasText: 'Workbench guide' });
+  const disclosureSummary = disclosure => disclosure.locator('summary');
+  const disclosureState = disclosure => disclosure.evaluate(panel => ({
+    open: panel.open, inert: panel.querySelector(':scope > div').inert,
+  }));
+  const showServiceSettings = async () => {
+    await frontendTab.click();
+    if (await disclosureSummary(serviceSettings).getAttribute('aria-expanded') === 'false')
+      await disclosureSummary(serviceSettings).click();
+  };
   const custom = controls.getByRole('button', { name: 'Custom', exact: true });
   const input = controls.getByRole('textbox', { name: 'Custom port' });
   const save = controls.getByRole('button', { name: 'Save port', exact: true });
@@ -115,7 +127,17 @@ try {
   const panel = main.locator('#plugin-sidebar-panel');
   const rail = main.getByRole('navigation', { name: 'Right tools', exact: true });
   const shortcut = rail.getByRole('button', { name: manifest.name, exact: true });
-  await webuiTab.click();
+  await showServiceSettings();
+  assert.deepEqual(await disclosureState(serviceSettings), { open: true, inert: false });
+  assert.deepEqual(await disclosureState(guide), { open: false, inert: true });
+  await main.emulateMedia({ reducedMotion: 'reduce' });
+  await disclosureSummary(guide).press('Enter');
+  assert.deepEqual(await disclosureState(guide), { open: true, inert: false });
+  await disclosureSummary(guide).press('Enter');
+  assert.deepEqual(await disclosureState(guide), { open: false, inert: true });
+  await main.emulateMedia({ reducedMotion: null });
+  assert.equal(await main.getByRole('tab', { name: 'WebUI', exact: true }).count(), 0);
+  await main.getByRole('button', { name: 'Open in right panel', exact: true }).waitFor();
   const initial = await main.evaluate(ref => globalThis.desktop.pluginWebuiService({ ref, action: 'status' })
     .catch(error => String(error)), pkg.ref);
   assert.equal(typeof initial, 'object', String(initial));
@@ -150,6 +172,16 @@ try {
   guest.setDefaultTimeout(15000);
   guest.on('pageerror', error => errors.push(error.message));
   await guest.waitForFunction(() => location.hash === '' && Boolean(sessionStorage.getItem('stepaudio-webui-token')));
+  if (verifyVoiceOnboarding) {
+    await guest.locator('.voice-card').first().waitFor();
+    assert.ok(await guest.locator('.voice-card').count() > 20, 'Unconfigured installs can browse built-in voices');
+    await guest.locator('#voice-scope').selectOption('cloned');
+    await guest.locator('#voice-connection-message').filter({ hasText: /连接 API 后/u }).waitFor();
+    assert.equal(await guest.locator('#voices-empty').isVisible(), false, 'Missing credentials are not an empty account');
+    await guest.getByRole('button', { name: '查看连接设置', exact: true }).click();
+    await guest.locator('#tab-settings').waitFor();
+    assert.equal(await guest.locator('#setting-api-key').isEditable(), true);
+  }
   const snapshot = await sidebarList();
   const tab = snapshot.tabs.find(tab => tab.id === snapshot.activeId);
   assert.deepEqual([tab.installationId, tab.managed, tab.title], [pkg.installationId, true, manifest.name]);
@@ -195,6 +227,25 @@ try {
       audioBytes: audio ? (await audio.arrayBuffer()).byteLength : 0, error: data.error };
   }, { mockPort, key });
   assert.deepEqual(result, { settingsStatus: 200, secretReturned: false, speechStatus: 200, audioBytes: wav.length, error: undefined });
+  if (verifyVoiceOnboarding) {
+    await guest.reload();
+    await guest.getByRole('button', { name: 'API 已配置', exact: true }).waitFor();
+    await guest.locator('#voice-scope').selectOption('cloned');
+    await guest.locator('#voices-empty').filter({ hasText: /^此 API 账户没有已复刻音色。$/u }).waitFor();
+    await guest.locator('#voice-scope').selectOption('official');
+    await guest.locator('.voice-card').filter({ hasText: 'cixingnansheng' })
+      .getByRole('button', { name: '用于合成', exact: true }).click();
+    await guest.locator('#synth-text').fill('Managed WebUI form acceptance');
+    assert.equal(await guest.locator('#synth-voice').inputValue(), 'cixingnansheng');
+    await guest.locator('#synth-format').selectOption('wav');
+    const generate = guest.getByRole('button', { name: '生成语音', exact: true });
+    await generate.click();
+    const download = guest.getByRole('link', { name: '下载音频', exact: true });
+    await download.waitFor();
+    await generate.waitFor();
+    assert.equal(await generate.isEnabled(), true);
+    assert.match(await download.getAttribute('download') ?? '', /^stepaudio-\d+\.wav$/u);
+  }
   assert.equal(await window.evaluate((win, origin) => win.contentView.children.some(child =>
     child.getVisible() && child.webContents?.getURL().startsWith(origin + '/')), origin), true);
   await capture('stepaudio-right-panel.png');
@@ -236,9 +287,10 @@ try {
   assert.deepEqual([latest.revision, latest.configurationCurrent, latest.independent.values.model],
     [selections[1], true, 'fixture-model']);
   await pluginCenter.click();
-  await webuiTab.click();
+  await showServiceSettings();
   await assert.rejects(main.evaluate(({ id, ref }) => globalThis.desktop.pluginRemovalPreflight({ id, ref }),
     { id, ref: refreshed.ref }), /webui-in-use/u);
+  await controls.getByText('Running · managed by DFSC', { exact: true }).waitFor();
   await controls.getByRole('button', { name: 'Restart WebUI', exact: true }).click();
   await until('previous process panel closed', () => guest.isClosed());
   await controls.getByText('Running · managed by DFSC', { exact: true }).waitFor();

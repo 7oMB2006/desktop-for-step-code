@@ -351,9 +351,12 @@ plugin code never executes in the Desktop renderer. Package Markdown and images 
 through opaque references, never renderer filesystem access. Tutorials and
 authorship remain author declarations; GitHub Stars are host-queried snapshots.
 
-Recorded installations may expose offline authored pages in a separate Frontends
-detail tab. List entries with the destinations they declare and use host controls
-to open, find, close and close all instances. Keep these controls separate from
+Recorded installations may expose authored pages and a managed WebUI in the same
+Frontends detail tab. List entries with the destinations they declare and use host
+controls to open, find or close the appropriate instances. A single entry with a
+single supported destination may open directly from the detail header. Keep WebUI
+process status, port, restart and stop under that entry without exposing them on
+offline pages. Keep these controls separate from
 the MCP switch. Installation never opens a page or chooses a destination on the
 user's behalf. The author owns the page, not first-party navigation, agent
 controls or credentials.
@@ -390,8 +393,11 @@ stored secrets never return to the renderer. The unframed
 connection/authorization list is a query snapshot, not a balance or success
 guarantee. Show actual session model, channel, region and per-capability approval
 only when confirmed. Saving, failed saves, management changes and session/restart
-changes invalidate the observation without discarding unsaved fields. Do not
-restart a session, grant access or renew a lease from this form.
+changes invalidate the observation without discarding unsaved fields. The
+existing active lease may show a highlighted authorization action for a
+confirmed and available capability. It opens the host confirmation; it does not
+invoke a provider, restart a session, or create or renew a lease. Retain the
+first-call confirmation for users who skip the advance authorization.
 
 Model connection settings share one three-source group. A plugin that only
 uses its own model provider may explicitly declare the independent connection

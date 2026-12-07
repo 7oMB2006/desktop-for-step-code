@@ -243,7 +243,9 @@ async function fixture(t: TestContext, start = true, category: WebRemoteNetwork[
   // Only replace the OS transport in this test: no LAN interface is opened.
   // All Host/Origin/source/auth checks still run through the production listener.
   const original = Server.prototype.listen;
+  let server: Server | undefined;
   const listen = t.mock.method(Server.prototype, 'listen', function (this: Server, options: any, ready: () => void) {
+    server = this;
     for (const event of ['connection', 'secureConnection']) this.prependListener(event, socket => {
       Object.defineProperty(socket, 'remoteAddress', { configurable: true, get: () => state.source });
     });
@@ -302,7 +304,7 @@ async function fixture(t: TestContext, start = true, category: WebRemoteNetwork[
     assert.notEqual(cookie(response), browser.cookie, 'claim rotates the browser credential');
     return { cookie: cookie(response), csrf: response.value.csrf, id: candidate.id, previous: browser, claim: response.value };
   }
-  return { manager, state, host, request, bootstrap, pair, authorize, workspace, other, origin, port };
+  return { manager, state, host, request, bootstrap, pair, authorize, workspace, other, origin, port, server };
 }
 
 test('Android certificate provisioning waits for explicit and still-current Public network approval', async t => {
@@ -1922,12 +1924,19 @@ test('stop during native listen initialization rejects the old start instead of 
 
 test('stop closes raw connections that have not completed a TLS handshake', { timeout: 2000 }, async t => {
   const f = await fixture(t);
+  assert.ok(f.server);
+  const accepted = once(f.server, 'connection');
   const socket = connect(f.port, '127.0.0.1');
   t.after(() => socket.destroy());
-  await once(socket, 'connect');
-  const closed = once(socket, 'close');
+  const errors: (string | undefined)[] = [];
+  socket.on('error', (error: NodeJS.ErrnoException) => errors.push(error.code));
+  // events.once would reject on the reset before observing the required close.
+  const closed = new Promise<boolean>(resolve => socket.once('close', resolve));
+  await Promise.all([accepted, once(socket, 'connect')]);
+  assert.deepEqual(errors, []);
+  assert.equal(socket.destroyed, false);
   await f.manager.stop();
-  await closed;
+  assert.deepEqual(errors, await closed ? ['ECONNRESET'] : []);
   assert.equal(socket.destroyed, true);
 });
 

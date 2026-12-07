@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, X509Certificate } from 'node:crypto';
 import { link, readFile, mkdir, realpath, rename, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Server, request as httpsRequest } from 'node:https';
-import { promisify } from 'node:util';
 import { checkServerIdentity } from 'node:tls';
 import { connect } from 'node:net';
 import { once } from 'node:events';
@@ -29,25 +27,39 @@ import { emptyUsageOverview } from '../src/usage-overview';
 let root: string, tls: WebRemoteTLS, ca: Buffer;
 before(async () => {
   root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-web-test-'));
-  const openssl = process.env.DESKTOP_TEST_OPENSSL ?? (process.platform === 'win32' ? 'C:/Program Files/Git/usr/bin/openssl.exe' : 'openssl');
-  const ssl = (args: string[]) => promisify(execFile)(openssl, args, { cwd: root, windowsHide: true, timeout: 15000 });
-  await writeFile(join(root, 'server.ext'), [
-    'basicConstraints=critical,CA:FALSE',
-    'keyUsage=critical,digitalSignature,keyEncipherment',
-    'extendedKeyUsage=serverAuth',
-    'subjectAltName=IP:10.64.0.2,IP:127.0.0.1,DNS:lan.example.test,DNS:*.wild.example.test',
-    'subjectKeyIdentifier=hash',
-    'authorityKeyIdentifier=keyid,issuer',
-  ].join('\n') + '\n');
-  await ssl(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.crt', '-days', '1',
-    '-subj', '/CN=DFSC Web Remote test CA', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
-    '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-addext', 'subjectKeyIdentifier=hash']);
-  await ssl(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.csr',
-    '-subj', '/CN=isolated-web-test']);
-  await ssl(['x509', '-req', '-in', 'server.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial',
-    '-extfile', 'server.ext', '-out', 'server.crt', '-days', '1']);
-  ca = await readFile(join(root, 'ca.crt'));
-  tls = { cert: await readFile(join(root, 'server.crt')), key: await readFile(join(root, 'server.key')) };
+  await import('reflect-metadata');
+  const { AuthorityKeyIdentifierExtension, BasicConstraintsExtension, ExtendedKeyUsage, ExtendedKeyUsageExtension,
+    KeyUsageFlags, KeyUsagesExtension, PemConverter, SubjectAlternativeNameExtension, SubjectKeyIdentifierExtension,
+    X509CertificateGenerator } = await import('@peculiar/x509');
+  // Generate the fixture independently of the runner's OpenSSL CLI and its configuration.
+  const algorithm = { name: 'ECDSA', namedCurve: 'P-256', hash: 'SHA-256' };
+  const [caKeys, serverKeys] = await Promise.all([1, 2].map(() => crypto.subtle.generateKey(algorithm, true, ['sign', 'verify'])));
+  const issuer = 'CN=DFSC Web Remote test CA';
+  const now = Date.now();
+  const validity = { notBefore: new Date(now - 60_000), notAfter: new Date(now + 86_400_000), signingAlgorithm: algorithm };
+  const anchor = await X509CertificateGenerator.createSelfSigned({
+    ...validity, serialNumber: '01', name: issuer, keys: caKeys,
+    extensions: [new BasicConstraintsExtension(true, 0, true),
+      new KeyUsagesExtension(KeyUsageFlags.keyCertSign | KeyUsageFlags.cRLSign, true),
+      await SubjectKeyIdentifierExtension.create(caKeys.publicKey)],
+  });
+  const leaf = await X509CertificateGenerator.create({
+    ...validity, serialNumber: '02', subject: 'CN=isolated-web-test', issuer,
+    publicKey: serverKeys.publicKey, signingKey: caKeys.privateKey,
+    extensions: [new BasicConstraintsExtension(false, undefined, true),
+      new KeyUsagesExtension(KeyUsageFlags.digitalSignature, true),
+      new ExtendedKeyUsageExtension([ExtendedKeyUsage.serverAuth]),
+      new SubjectAlternativeNameExtension([{ type: 'ip', value: '10.64.0.2' }, { type: 'ip', value: '127.0.0.1' },
+        { type: 'dns', value: 'lan.example.test' }, { type: 'dns', value: '*.wild.example.test' }]),
+      await AuthorityKeyIdentifierExtension.create(caKeys.publicKey)],
+  });
+  ca = Buffer.from(anchor.toString('pem'));
+  tls = { cert: Buffer.from(leaf.toString('pem')),
+    key: Buffer.from(PemConverter.encode(await crypto.subtle.exportKey('pkcs8', serverKeys.privateKey), 'PRIVATE KEY')) };
+  const caCertificate = new X509Certificate(ca), serverCertificate = new X509Certificate(tls.cert);
+  assert.ok(caCertificate.ca && serverCertificate.checkIssued(caCertificate) && serverCertificate.verify(caCertificate.publicKey),
+    'fixture leaf must chain to the disposable CA');
+  await writeFile(join(root, 'server.crt'), tls.cert);
 });
 after(async () => { if (root) await removeTestProfile(root); });
 
@@ -244,11 +256,12 @@ async function fixture(t: TestContext, start = true, category: WebRemoteNetwork[
   const origin = manager.snapshot().url, authority = origin ? new URL(origin).host : '';
   const port = origin ? Number(new URL(origin).port) : 0;
   async function request(path: string, options: { cookie?: string; csrf?: string; body?: object; headers?: Record<string, string>; method?: string;
-    signal?: AbortSignal } = {}) {
+    signal?: AbortSignal; trust?: Buffer[]; identity?: string } = {}) {
     const body = options.body ? JSON.stringify(options.body) : undefined;
     return new Promise<{ status: number; headers: Record<string, any>; value: any; text: string; bytes: Buffer }>((resolve, reject) => {
-      const req = httpsRequest({ hostname: '127.0.0.1', port, ca, rejectUnauthorized: true, agent: false, path, signal: options.signal,
-        checkServerIdentity: (_hostname, certificate) => checkServerIdentity(acceptanceHostname ?? '127.0.0.1', certificate),
+      const req = httpsRequest({ hostname: '127.0.0.1', port, ca: options.trust ?? [ca], rejectUnauthorized: true,
+        agent: false, path, signal: options.signal,
+        checkServerIdentity: (_hostname, certificate) => checkServerIdentity(options.identity ?? acceptanceHostname ?? network.address, certificate),
         method: options.method ?? (body ? 'POST' : 'GET'),
         headers: { Host: authority, ...(body ? { Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
           ...(options.cookie ? { Cookie: options.cookie } : {}), ...(options.csrf ? { 'X-DFSC-CSRF': options.csrf } : {}), ...options.headers } }, response => {
@@ -1116,6 +1129,13 @@ test('a live Public profile change revokes devices and requires confirmation on 
   assert.equal((await f.manager.start(network.id, network.signature)).status, 'listening');
   assert.equal(f.state.publicConfirmations.length, 2);
   assert.equal(f.manager.snapshot().devices.length, 0);
+});
+
+test('the loopback fixture still requires a trusted CA and the advertised LAN identity', async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.request('/api/bootstrap', { trust: [] }), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' });
+  await assert.rejects(f.request('/api/bootstrap', { identity: '10.64.0.3' }), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' });
+  assert.equal((await f.request('/api/bootstrap')).status, 200);
 });
 
 test('HTTPS pairing grants no catalog before Desktop approval and rotates a one-use browser identity', async t => {

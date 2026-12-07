@@ -266,7 +266,7 @@ export class PluginHostBroker {
     if (lease.grants.has(capability)) return;
     if (this.options.pool.activeId !== lease.worker.id) fail('AUTHORIZATION_REQUIRED');
     let confirmation = lease.confirmations.get(capability);
-    if (!confirmation || manual && confirmation.denied && confirmation.settled) {
+    if (!confirmation || manual && confirmation.settled) {
       const controller = new AbortController();
       const combined = AbortSignal.any([lease.controller.signal, controller.signal, AbortSignal.timeout(this.budgets.confirmation)]);
       const zh = this.options.language() === 'zh';

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
 import type { McpServer, SessionSummary } from './contracts';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, PluginFrontendInstance, PluginPackage, PluginStarSnapshot } from './capabilities';
@@ -34,6 +34,7 @@ import { WorkbenchSearch } from './WorkbenchSearch';
 import { IconButton } from './IconButton';
 import { PluginWebuiControls } from './PluginWebuiControls';
 import { DisclosureChevron } from './DisclosureChevron';
+import { useAnimatedDisclosure } from './useAnimatedDisclosure';
 import './plugin-center.css';
 import './text-tabs.css';
 
@@ -50,6 +51,18 @@ export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<imp
     & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'platform'>>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
+function FrontendDisclosure({ title, expanded, onToggle, children }: {
+  title: string; expanded: boolean; onToggle(): void; children: ReactNode;
+}) {
+  const { details, body } = useAnimatedDisclosure(expanded);
+  return <details className="pc-frontend-disclosure" ref={details} data-expanded={expanded}>
+    <summary aria-expanded={expanded} onClick={event => { event.preventDefault(); onToggle(); }}>
+      <DisclosureChevron/>{title}
+    </summary>
+    <div ref={body} inert={!expanded}>{children}</div>
+  </details>;
+}
+
 function PluginCategoryTags({ pkg, language, compact = false }: { pkg?: PluginPackage; language: string; compact?: boolean }) {
   const categories = (pkg?.categories ?? []).map(id => ({ id, label: pluginCategoryLabel(id, language) }));
   const visible = compact ? categories.filter(category => category.label) : categories;
@@ -95,6 +108,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [openingWebui, setOpeningWebui] = useState(false);
   const [frontendFailure, setFrontendFailure] = useState<{ ref: string; message: string }>();
   const [webuiSettingsFor, setWebuiSettingsFor] = useState<string>();
+  const [webuiGuideFor, setWebuiGuideFor] = useState<string>();
   const [error, setError] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
   const [tab, setTab] = useState<PluginTab>('installed');
@@ -1173,19 +1187,16 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                   <div className="pc-frontend-actions"><button type="button" disabled={operationLocked} aria-disabled={openingWebui}
                     onClick={() => void openFrontendShortcut(true)}><PanelRight size={14}/><span>{t('在右栏打开', 'Open in right panel')}</span></button></div>
                 </div>
-                <details className="pc-frontend-disclosure" open={webuiSettingsFor === entry.key}>
-                  <summary onClick={event => {
-                    event.preventDefault();
-                    setWebuiSettingsFor(previous => previous === entry.key ? undefined : entry.key);
-                  }}><DisclosureChevron/>{t('服务设置', 'Service settings')}</summary>
+                <FrontendDisclosure title={t('服务设置', 'Service settings')} expanded={webuiSettingsFor === entry.key}
+                  onToggle={() => setWebuiSettingsFor(previous => previous === entry.key ? undefined : entry.key)}>
                   <PluginWebuiControls pkg={{ ...configurationPackage, webui }} control={bridge.pluginWebuiService}
                     active={active && detailTab === 'frontends'} locked={operationLocked || openingWebui} language={language}
                     onSuccess={() => setFrontendFailure(undefined)}/>
-                </details>
-                <details className="pc-frontend-disclosure">
-                  <summary><DisclosureChevron/>{t('工作台使用说明', 'Workbench guide')}</summary>
+                </FrontendDisclosure>
+                <FrontendDisclosure title={t('工作台使用说明', 'Workbench guide')} expanded={webuiGuideFor === entry.key}
+                  onToggle={() => setWebuiGuideFor(previous => previous === entry.key ? undefined : entry.key)}>
                   {active && detailTab === 'frontends' && <PluginDocumentReader bridge={bridge} pkg={configurationPackage} kind="webui" language={language}/>}
-                </details>
+                </FrontendDisclosure>
               </section>}
             </PluginFrontendsPanel>
           </div>}

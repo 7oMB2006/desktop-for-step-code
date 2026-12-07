@@ -78,6 +78,27 @@ test('a declined advance authorization blocks first use until the user explicitl
   assert.equal(fixture.state.confirmations.length, 2);
 });
 
+test('only an explicit retry can reopen an expired first-use confirmation', async t => {
+  const fixture = await hostService(t, { budgets: { confirmation: 600 } });
+  const { launch, client } = await clientFor(t, fixture);
+  const { approvalRef } = await fixture.broker.status(launch);
+  const { revision } = await client.context();
+  assert.ok(approvalRef);
+  fixture.state.confirm = () => new Promise(() => {});
+  await assert.rejects(client.invoke(input(revision)), /TIMEOUT/);
+  fixture.state.confirm = undefined;
+  await assert.rejects(client.invoke(input(revision)), /TIMEOUT/);
+  assert.equal(fixture.state.confirmations.length, 1);
+  assert.equal(fixture.calls.length, 0);
+
+  assert.equal(await fixture.broker.approveFromSettings(launch, approvalRef, 'model.text', () => true), 'approved');
+  assert.equal(fixture.state.confirmations.length, 2);
+  assert.equal(fixture.calls.length, 0);
+  await client.invoke(input(revision));
+  assert.equal(fixture.state.confirmations.length, 2);
+  assert.equal(fixture.calls.length, 1);
+});
+
 test('an advance confirmation cannot approve after losing the current settings context', async t => {
   const fixture = await hostService(t);
   const { launch, client } = await clientFor(t, fixture);

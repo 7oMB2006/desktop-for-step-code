@@ -387,7 +387,8 @@
 .pc-frontend-disclosure { margin-block-start: 4px; }
 .pc-frontend-disclosure > summary { display: flex; align-items: center; gap: 6px; padding: 6px 0; width: fit-content; list-style: none; cursor: pointer; font-size: 12px; }
 .pc-frontend-disclosure > summary::-webkit-details-marker { display: none; }
-.pc-frontend-disclosure:not([open]) > summary > svg { transform: rotate(-90deg); }
+.pc-frontend-disclosure > summary > svg { transition: transform .24s var(--pc-ease); }
+.pc-frontend-disclosure[data-expanded="false"] > summary > svg { transform: rotate(-90deg); }
 .pc-frontend-disclosure > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; border-radius: 4px; }
 .pc-body-copy { font-size: 12px; line-height: 1.9; max-width: 75ch; color: var(--muted); }
 .pc-documentation { min-width: 0; }

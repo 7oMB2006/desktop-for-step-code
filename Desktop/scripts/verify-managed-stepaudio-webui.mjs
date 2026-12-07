@@ -109,9 +109,15 @@ try {
   const controls = main.getByRole('region', { name: 'WebUI service' });
   const frontendTab = main.getByRole('tab', { name: 'Frontends', exact: true });
   const serviceSettings = main.locator('.pc-frontend-disclosure').filter({ hasText: 'Service settings' });
+  const guide = main.locator('.pc-frontend-disclosure').filter({ hasText: 'Workbench guide' });
+  const disclosureSummary = disclosure => disclosure.locator('summary');
+  const disclosureState = disclosure => disclosure.evaluate(panel => ({
+    open: panel.open, inert: panel.querySelector(':scope > div').inert,
+  }));
   const showServiceSettings = async () => {
     await frontendTab.click();
-    if (!await serviceSettings.evaluate(details => details.open)) await serviceSettings.locator('summary').click();
+    if (await disclosureSummary(serviceSettings).getAttribute('aria-expanded') === 'false')
+      await disclosureSummary(serviceSettings).click();
   };
   const custom = controls.getByRole('button', { name: 'Custom', exact: true });
   const input = controls.getByRole('textbox', { name: 'Custom port' });
@@ -122,6 +128,14 @@ try {
   const rail = main.getByRole('navigation', { name: 'Right tools', exact: true });
   const shortcut = rail.getByRole('button', { name: manifest.name, exact: true });
   await showServiceSettings();
+  assert.deepEqual(await disclosureState(serviceSettings), { open: true, inert: false });
+  assert.deepEqual(await disclosureState(guide), { open: false, inert: true });
+  await main.emulateMedia({ reducedMotion: 'reduce' });
+  await disclosureSummary(guide).press('Enter');
+  assert.deepEqual(await disclosureState(guide), { open: true, inert: false });
+  await disclosureSummary(guide).press('Enter');
+  assert.deepEqual(await disclosureState(guide), { open: false, inert: true });
+  await main.emulateMedia({ reducedMotion: null });
   assert.equal(await main.getByRole('tab', { name: 'WebUI', exact: true }).count(), 0);
   await main.getByRole('button', { name: 'Open in right panel', exact: true }).waitFor();
   const initial = await main.evaluate(ref => globalThis.desktop.pluginWebuiService({ ref, action: 'status' })

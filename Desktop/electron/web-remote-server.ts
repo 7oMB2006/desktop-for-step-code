@@ -298,16 +298,20 @@ export class WebRemoteServer {
         ...(canAutoApprove ? { canAutoApprove: true } : {}), ...(canSchedule ? { canSchedule: true } : {}) } };
     this.emit(); return this.snapshot();
   }
-  async approveAndroidWorkspace(candidateId: string) {
+  approveAndroidWorkspace(candidateId: string) { return this.approveWorkspace(candidateId, 'android'); }
+  approveBrowserWorkspace(candidateId: string) { return this.approveWorkspace(candidateId); }
+  private async approveWorkspace(candidateId: string, client?: 'android') {
     const epoch = this.epoch, candidate = this.candidates.get(candidateId);
-    if (candidate?.client !== 'android' || !candidate.workspaceAccess || !candidate.workbench)
+    if (!candidate?.workspaceAccess || candidate.client !== client || client === 'android' && !candidate.workbench)
       throw new Error('web-remote:invalid-scope');
     await this.checkNetwork(epoch);
     this.assertPendingCandidate(candidate, epoch);
+    const android = client === 'android';
+    const canSend = this.host.recordSend && (android ? this.host.sendMobile : this.host.sendText);
     candidate.authorization = { access: { kind: 'workspace' }, grants: {
-      ...(this.host.sendMobile && this.host.recordSend ? { canSend: true, canAutoApprove: true } : {}),
+      ...(canSend ? { canSend: true, ...(android ? { canAutoApprove: true } : {}) } : {}),
       ...(this.host.controls ? { canControl: true } : {}),
-      ...(this.host.projectUsage && this.host.schedules && this.host.writeSchedule ? { canSchedule: true } : {}),
+      ...(android && this.host.projectUsage && this.host.schedules && this.host.writeSchedule ? { canSchedule: true } : {}),
     } };
     this.emit(); return this.snapshot();
   }
@@ -467,13 +471,14 @@ export class WebRemoteServer {
     });
     if (request.method === 'GET' && path === '/api/bootstrap') {
       if (device) return this.reply(response, 200, { phase: 'ready', csrf: device.csrf, ...device.grants, ...mobileCapabilities(device) });
+      const pairingCapabilities = { androidWorkspace: 1, ...(!this.androidOnly ? { browserWorkspace: 1 } : {}) };
       if (preauth) return this.reply(response, 200, { phase: preauth.candidateId ? 'pending' : 'pair', csrf: preauth.csrf,
-        ...(!preauth.candidateId ? { androidWorkspace: 1 } : {}) });
+        ...(!preauth.candidateId ? pairingCapabilities : {}) });
       if (this.preauth.size >= 32 || [...this.preauth.values()].filter(phase => phase.address === source).length >= 4)
         return this.reply(response, 429, { error: 'limit' });
       const token = nonce(), phase = { csrf: nonce(), address: source, expiresAt: this.now() + 300000 };
       this.preauth.set(digest(token), phase); this.cookie(response, token, 300);
-      return this.reply(response, 200, { phase: 'pair', csrf: phase.csrf, androidWorkspace: 1 });
+      return this.reply(response, 200, { phase: 'pair', csrf: phase.csrf, ...pairingCapabilities });
     }
     const transcript = /^\/api\/transcript\/([\w-]{43})(?:\/([1-9]\d{0,7})\.([\w-]{43}))?$/u.exec(path);
     const live = /^\/api\/transcript\/([\w-]{43})\/live$/u.exec(path);
@@ -494,7 +499,8 @@ export class WebRemoteServer {
     const entryFor = (session: WebSession, projectId: string) => ({ id: opaque(session), projectId,
       name: text(session.name || 'Step Code'), ...(session.modified && Number.isFinite(Date.parse(session.modified))
         ? { modified: new Date(session.modified).toISOString() } : {}) });
-    const canCreate = (cwd: string) => !!(device?.workbench ? this.host.sendMobile : this.host.createText)
+    const canCreateProjectChat = !!(device?.workbench ? this.host.sendMobile : this.host.createText);
+    const canCreate = (cwd: string) => canCreateProjectChat
       && (device?.access.kind === 'workspace' ? this.host.registeredProjects() : this.host.projects())
       .some(project => project.canCreate && webPathKey(project.workspace) === webPathKey(cwd));
     const isRegistered = (path: string) => this.host.registeredProjects()
@@ -1063,7 +1069,7 @@ export class WebRemoteServer {
             const id = projectId('workspace', path);
             projects.set(path, id);
             catalog.projects.push({ id, name: text(project.name),
-              ...(device.grants.canSend && this.host.sendMobile && project.canCreate ? { canCreate: true as const } : {}) });
+              ...(device.grants.canSend && canCreateProjectChat && project.canCreate ? { canCreate: true as const } : {}) });
           }
         } else {
           for (const root of device.access.roots) {
@@ -1106,10 +1112,12 @@ export class WebRemoteServer {
       if ((device ? this.devices.get(key) : this.preauth.get(key)) !== auth || auth.expiresAt <= this.now())
         return this.reply(response, 401, { error: 'unauthorized' });
       if (path === '/api/pair') {
-        if (!preauth || preauth.candidateId || device || Object.keys(body).some(key => !['code', 'name', 'client', 'workbench', 'androidWorkspace'].includes(key))
+        if (!preauth || preauth.candidateId || device
+          || Object.keys(body).some(key => !['code', 'name', 'client', 'workbench', 'androidWorkspace', 'browserWorkspace'].includes(key))
           || body.client !== undefined && body.client !== 'android'
           || body.workbench !== undefined && (body.client !== 'android' || body.workbench !== 1)
           || body.androidWorkspace !== undefined && (body.client !== 'android' || body.workbench !== 1 || body.androidWorkspace !== 1)
+          || body.browserWorkspace !== undefined && (body.client !== undefined || body.browserWorkspace !== 1)
           || typeof body.code !== 'string' || !/^\d{6}$/.test(body.code)
           || typeof body.name !== 'string' || !body.name.trim() || body.name.length > 60)
           return this.reply(response, 400, { error: 'invalid-input' });
@@ -1123,7 +1131,7 @@ export class WebRemoteServer {
         const id = randomUUID();
         this.candidates.set(id, { id, name: text(body.name.trim(), 60), address: source, expiresAt: preauth.expiresAt,
           preauth: key, client: pairing.client, ...(body.workbench === 1 ? { workbench: true } : {}),
-          ...(body.androidWorkspace === 1 ? { workspaceAccess: true } : {}) });
+          ...(body.androidWorkspace === 1 || body.browserWorkspace === 1 ? { workspaceAccess: true } : {}) });
         preauth.candidateId = id; this.pairing = undefined; this.emit();
         return this.reply(response, 200, { phase: 'pending' });
       }

@@ -1,8 +1,10 @@
 # LAN Web Remote: Task Takeover
 
-The first takeover slice keeps the existing project-scoped device pairing and
-adds a separate, unchecked Desktop grant for task controls. Text sending and
-takeover are independent. The phone keeps a fixed composer, a separate reading
+New browser pairings ask for one confirmation on Desktop and grant access to
+the whole workbench, including independent chats and future projects. Browser
+text sending and task takeover are included without changing chat permission
+presets. Previous scoped grants retain their separate text and takeover settings
+until the device is paired again. The phone keeps a fixed composer, a separate reading
 position and an explicit return-to-latest action. Closing the tab does not stop a
 task. Reopening does not replay any decision or stop.
 
@@ -55,7 +57,7 @@ to replay the examples.
 | Local check | What it covers |
 | --- | --- |
 | `node scripts/verify-web-remote.mjs` | Chromium light/dark desktop and narrow screens, keyboard-height simulation, pane focus, diff scrolling, first-send receipt recovery with no replay, and approval/question/Plan/stop UI against fixtures. |
-| `node scripts/verify-web-remote-electron.mjs` | Isolated Windows Electron with verified loopback HTTPS and the staged runtime. Native pairing, scoped history, first and subsequent sends to a local synthetic model, live replies, summary routes, exact stop, revocation and relaunch. Set `DESKTOP_WEB_REMOTE_HOST` to the isolated Desktop output and `DESKTOP_WEB_REMOTE_HOST_BUILD=1`. |
+| `node scripts/verify-web-remote-electron.mjs` | Isolated Windows Electron with verified loopback HTTPS and the staged runtime. One-click workspace pairing, legacy scoped history, independent chat history, first and subsequent sends to a local synthetic model, live replies, summary routes, exact stop, revocation and relaunch. Set `DESKTOP_WEB_REMOTE_HOST` to the isolated Desktop output and `DESKTOP_WEB_REMOTE_HOST_BUILD=1`. |
 | `pnpm exec tsx --test tests/web-remote*.test.ts` | Scoped protocol, ownership and revocation races, bounded projections and receipt semantics. The native question/stop test requires the staged patched runtime; point `DESKTOP_WEB_TEST_NODE` and `DESKTOP_WEB_TEST_STEP` at that runtime when it is not under `Desktop/runtime`. |
 
 The local checks do not establish physical LAN reachability, browser certificate

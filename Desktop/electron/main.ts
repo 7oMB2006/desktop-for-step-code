@@ -1599,8 +1599,8 @@ const webRemote = new WebRemoteServer({
     const detail = client === 'android'
       ? zh ? 'Windows 将此网络标记为公用。Android 设备扫码后仍需本机确认，确认后可访问整个工作台。请勿在陌生或不可信的共享网络上启用。'
         : 'Windows marks this network as Public. An Android device can access the entire workspace only after you confirm it on this computer. Do not enable this on an unfamiliar or untrusted shared network.'
-      : zh ? 'Windows 将此网络标记为公用。此网络上的设备将能申请配对；只有经本机批准后才能浏览授权项目的会话、聊天正文、任务清单和本轮工具变更。请勿在陌生或不可信的共享网络上启用。'
-        : 'Windows marks this network as Public. Devices can request pairing; only local approval grants access to the permitted projects’ sessions, conversation text, task plans and recorded edits. Do not enable this on an unfamiliar or untrusted shared network.';
+      : zh ? 'Windows 将此网络标记为公用。此网络上的浏览器可以申请配对，经本机确认后可访问整个工作台。请勿在陌生或不可信的共享网络上启用。'
+        : 'Windows marks this network as Public. Browsers on this network can request pairing and access the entire workspace only after you confirm on this computer. Do not enable this on an unfamiliar or untrusted shared network.';
     const result = await dialog.showMessageBox(window, {
       type: 'warning', title: zh ? '确认公用网络访问' : 'Confirm public network access',
       message: client === 'android' ? zh ? '仅在你信任的网络上启用局域网访问。' : 'Enable LAN access only on a network you trust.'
@@ -3150,6 +3150,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       else if (action.type === 'armPairing') return webRemote.armPairing(action.client);
       else if (action.type === 'approve') return webRemote.approve(action.candidateId, action.workspaces, action.canSend, action.canControl, action.canAutoApprove, action.canSchedule);
       else if (action.type === 'approveAndroidWorkspace') return webRemote.approveAndroidWorkspace(action.candidateId);
+      else if (action.type === 'approveBrowserWorkspace') return webRemote.approveBrowserWorkspace(action.candidateId);
     }
     // The listener and device grants do not depend on the admin session catalog.
     if (webAvailable()) await listSessions(AbortSignal.timeout(5000)).catch(() => {});

@@ -147,9 +147,11 @@ export function WebRemotePanel({ bridge, language }: { bridge: DesktopBridge; la
       {candidate && <div className="web-remote-candidate">
         <div className="remote-section-heading"><strong dir="auto">{candidate.name}</strong><span>{candidate.address}</span></div>
         {candidate.approved ? <p className="remote-inline-note" role="status">{t('已在本机批准，等待设备领取授权。', 'Approved locally. Waiting for the device to claim access.')}</p>
-          : candidate.workspaceAccess ? <p className="remote-inline-note">{t(
+          : candidate.workspaceAccess ? <p className="remote-inline-note">{candidate.client === 'android' ? t(
             '此设备可访问整个工作台，包括之后新增的项目。可发送消息、处理审批与提问、停止任务和管理定时任务；不会更改会话原有的权限。',
-            'This device can access the entire workspace, including future projects. It can send messages, answer approvals and questions, stop tasks, and manage schedules. Existing chat permissions stay unchanged.')}</p>
+            'This device can access the entire workspace, including future projects. It can send messages, answer approvals and questions, stop tasks, and manage schedules. Existing chat permissions stay unchanged.') : t(
+            '此设备可访问整个工作台，包括独立会话和之后新增的项目。可向符合条件的 Ask 会话发送消息、处理审批与提问、停止当前任务。会话权限不变。',
+            'This device can access the entire workspace, including independent chats and future projects. It can send to eligible Ask chats, handle approvals and questions, and stop eligible turns. Chat permissions stay unchanged.')}</p>
           : <><fieldset className="remote-scope"><legend>{t('允许读取的项目', 'Projects allowed to be read')} · {workspaces.length} / 20</legend>
           {state.projects.map(project => <label key={project.workspace}><input type="checkbox" checked={workspaces.includes(project.workspace)}
             disabled={!workspaces.includes(project.workspace) && workspaces.length >= 20}
@@ -178,7 +180,7 @@ export function WebRemotePanel({ bridge, language }: { bridge: DesktopBridge; la
         <div className="remote-form-actions"><button onClick={() => void act({ type: 'reject', candidateId: candidate.id })}><X size={14}/>{candidate.approved ? t('撤销申请', 'Revoke request') : t('拒绝', 'Reject')}</button>
           {!candidate.approved && <button className="primary"
             disabled={busy || candidate.expiresAt <= now || !candidate.workspaceAccess && (!reviewed || !workspaces.length)}
-            onClick={() => void act(candidate.workspaceAccess ? { type: 'approveAndroidWorkspace', candidateId: candidate.id }
+            onClick={() => void act(candidate.workspaceAccess ? { type: candidate.client === 'android' ? 'approveAndroidWorkspace' : 'approveBrowserWorkspace', candidateId: candidate.id }
               : { type: 'approve', candidateId: candidate.id, workspaces, tlsReviewed: true,
               canSend, canControl, ...(candidate.workbench && canSend && canAutoApprove ? { canAutoApprove: true } : {}),
               ...(candidate.scheduleGrantAvailable && canSchedule ? { canSchedule: true } : {}) })}><ShieldCheck size={14}/>

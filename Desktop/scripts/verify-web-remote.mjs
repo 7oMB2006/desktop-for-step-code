@@ -64,7 +64,7 @@ const otherMessages = [{ position: 1, role: 'assistant', text: 'A different conv
 async function fixture(options = {}) {
   const context = await browser.newContext({ viewport: { width: 412, height: 860 }, ...options });
   const page = await context.newPage();
-  const state = { phase: 'pair', csrf: 'preauth-csrf', failCatalog: 0, failBootstrap: 0,
+  const state = { phase: 'pair', csrf: 'preauth-csrf', browserWorkspace: true, failCatalog: 0, failBootstrap: 0,
     activity: [], activityFailure: false, live: null, liveReads: 0, rejectLive: false, canSend: false, canControl: false,
     controls: { decisions: [], localOnly: false }, actions: [], sends: [], lookups: [],
     catalogWait: undefined, claimWait: undefined, claims: 0, catalogs: 0, bootstraps: 0, disconnects: 0, transcripts: [] };
@@ -77,7 +77,8 @@ async function fixture(options = {}) {
       state.bootstraps++;
       if (state.failBootstrap-- > 0) return reply(503, { error: 'unavailable' });
       return reply(200, { phase: state.phase, csrf: state.csrf, ...(state.canSend ? { canSend: true } : {}),
-        ...(state.canControl ? { canControl: true } : {}) });
+        ...(state.canControl ? { canControl: true } : {}),
+        ...(state.phase === 'pair' && state.browserWorkspace ? { browserWorkspace: 1 } : {}) });
     }
     if (path === '/api/catalog') {
       state.catalogs++;
@@ -125,7 +126,8 @@ async function fixture(options = {}) {
     }
     assert.equal(request.headers()['x-dfsc-csrf'], state.csrf);
     if (path === '/api/pair') {
-      assert.deepEqual(request.postDataJSON(), { code: '123456', name: '我的手机' });
+      assert.deepEqual(request.postDataJSON(), { code: '123456', name: '我的手机',
+        ...(state.browserWorkspace ? { browserWorkspace: 1 } : {}) });
       state.phase = 'pending'; return reply(200, { phase: 'pending' });
     }
     if (path === '/api/claim') {
@@ -154,6 +156,10 @@ try {
   for (const [width, colorScheme] of [[320, 'light'], [412, 'dark'], [1024, 'light']]) {
     const f = await fixture({ viewport: { width, height: 860 }, colorScheme });
     f.state.failCatalog = 1;
+    f.state.catalog = { ...catalog,
+      projects: [{ id: 'independent', name: '', independent: true }, ...catalog.projects],
+      sessions: [...catalog.sessions, { id: 'other', projectId: 'independent', name: '独立测试会话' }],
+    };
     await f.open();
     await f.page.getByRole('textbox', { name: '本机配对码' }).focus();
     const focus = await f.page.getByRole('textbox', { name: '本机配对码' }).evaluate(input => {
@@ -169,6 +175,7 @@ try {
     assert.equal(f.state.catalogs, 1, 'first catalog failure must surface, not leave a hidden empty view');
     await f.page.getByRole('button', { name: '刷新目录' }).click();
     await f.page.getByText(catalog.sessions[0].name, { exact: true }).waitFor();
+    await f.page.getByRole('region', { name: '独立会话', exact: true }).getByRole('button', { name: '独立测试会话', exact: true }).waitFor();
     assert.equal(await f.page.locator('.web-project img').count(), 0, 'untrusted titles remain text');
     assert.equal(await f.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await f.page.screenshot({ path: join(output, `directory-${width}-${colorScheme}.png`) });
@@ -413,6 +420,7 @@ try {
   {
     const f = await fixture();
     let release;
+    f.state.browserWorkspace = false;
     f.state.claimWait = new Promise(resolve => { release = resolve; });
     await f.open(); await f.pair();
     while (!f.state.claims) await new Promise(resolve => setTimeout(resolve, 10));

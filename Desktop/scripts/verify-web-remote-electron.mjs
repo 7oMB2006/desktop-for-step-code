@@ -511,6 +511,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.equal((await phoneRequest('/')).status, 404, 'Automatic mode does not serve the browser client');
   await assert.rejects(action({ type: 'armPairing' }), /web-remote:unavailable/);
   const bootstrap = await phoneRequest('/api/bootstrap');
+  assert.equal(bootstrap.value.browserWorkspace, undefined);
   const phone = { cookie: bootstrap.cookie, csrf: bootstrap.value.csrf };
   const pair = body => phoneRequest('/api/pair', { ...phone, body: { code: automatic.pairing.code, name: 'Automatic fixture phone', ...body } });
   assert.equal((await pair({})).status, 403, 'A browser pairing request cannot use the Android code');
@@ -630,7 +631,8 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.ok(firstMatrix);
   await accessQr.screenshot({ path: join(output, 'native-access-qr.png') });
   const request = (path, options) => requestTo(origin, ca, path, options);
-  const authorize = async ({ write = false, control = false, android = false, localAddress = android ? '127.0.0.2' : '127.0.0.1' } = {}) => {
+  const authorize = async ({ browserWorkspace = false, android = false, localAddress = android ? '127.0.0.2' : '127.0.0.1' } = {}) => {
+    const workspaceAccess = browserWorkspace || android;
     // Simulated devices use different loopback source addresses, so each
     // retains the same real per-source request budget it would have on a LAN.
     const browser = await request('/api/bootstrap', { localAddress });
@@ -643,33 +645,32 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
     else await panel.getByText(current.pairing.code, { exact: true }).waitFor();
     assert.equal(await accessMatrix(origin), matrix, 'Arming pairing must not change the address QR code');
     assert.equal((await request('/api/pair', { ...auth, body: { code: current.pairing.code, name: 'Native fixture phone',
-      ...(android ? { client: 'android', workbench: 1, androidWorkspace: 1 } : {}) } })).value.phase, 'pending');
+      ...(android ? { client: 'android', workbench: 1, androidWorkspace: 1 } : browserWorkspace ? { browserWorkspace: 1 } : {}) } })).value.phase, 'pending');
     assert.equal((await request('/api/catalog', auth)).status, 401);
     assert.equal((await request('/api/claim', { ...auth, body: {} })).value.phase, 'pending');
     const candidate = panel.locator('.web-remote-candidate');
     await candidate.getByText('Native fixture phone', { exact: true }).waitFor();
-    const approve = panel.getByRole('button', { name: android ? '连接此设备' : '确认授权', exact: true });
-    if (android) {
-      assert.equal(browser.value.androidWorkspace, 1);
+    const approve = panel.getByRole('button', { name: workspaceAccess ? '连接此设备' : '确认授权', exact: true });
+    if (workspaceAccess) {
+      assert.equal(browser.value[android ? 'androidWorkspace' : 'browserWorkspace'], 1);
       assert.equal(await candidate.getByRole('checkbox').count(), 0, 'Confirm the device, not each project or capability');
       await candidate.getByText(/此设备可访问整个工作台/).waitFor();
+      if (browserWorkspace) await candidate.getByText(/独立会话和之后新增的项目/).waitFor();
       assert.equal(await approve.isEnabled(), true);
-      await candidate.screenshot({ path: join(output, 'android-workspace-pairing.png') });
+      await candidate.screenshot({ path: join(output, android ? 'android-workspace-pairing.png' : 'browser-workspace-pairing.png') });
     } else {
       assert.equal(await approve.isDisabled(), true);
       await panel.locator('.remote-scope label').filter({ hasText: 'Allowed project' }).getByRole('checkbox').check();
       assert.equal(await approve.isDisabled(), true, 'Selecting scope is not certificate trust confirmation');
       await panel.getByRole('checkbox', { name: /已在手机核对 HTTPS/ }).check();
-      if (write) await panel.getByRole('checkbox', { name: /允许发送文本/ }).check();
-      if (control) await panel.getByRole('checkbox', { name: /允许接手任务/ }).check();
     }
     await approve.click();
     const approved = await waitState(current => current.candidates[0]?.approved);
     const claimed = await request('/api/claim', { ...auth, body: {} });
     assert.equal(claimed.value.phase, 'ready');
     assert.equal(claimed.value.workbench, android ? 1 : undefined);
-    assert.equal(claimed.value.canSend, (android || write) || undefined);
-    assert.equal(claimed.value.canControl, (android || control) || undefined);
+    assert.equal(claimed.value.canSend, workspaceAccess || undefined);
+    assert.equal(claimed.value.canControl, workspaceAccess || undefined);
     assert.equal(claimed.value.canAutoApprove, android || undefined);
     assert.equal(claimed.value.projectTools, android ? 1 : undefined);
     assert.equal(claimed.value.canSchedule, android || undefined);
@@ -677,6 +678,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
     assert.equal(claimed.value.permissionPicker, android ? 1 : undefined);
     assert.ok(claimed.cookie !== browser.cookie, 'Claim must rotate the browser credential');
     assert.equal((await request('/api/catalog', auth)).status, 401);
+    assert.equal((await state()).devices.find(device => device.id === approved.candidates[0].id)?.workspaceAccess, workspaceAccess || undefined);
     return { cookie: claimed.cookie, csrf: claimed.value.csrf, localAddress, deviceId: approved.candidates[0].id };
   };
   phase = 'pair, local approval and real native catalog';
@@ -731,11 +733,18 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.deepEqual(after.runtimes, before.runtimes, 'Reading the native directory cannot start a session worker');
   assert.deepEqual(modelRequests, []);
   assert.equal(modelError, undefined);
-  phase = 'first browser text in a new Ask session without activating it on Desktop';
-  const writer = await authorize({ write: true, control: true });
+  phase = 'one-click browser workspace pairing and independent catalog';
+  const writer = await authorize({ browserWorkspace: true });
   const writerCatalog = (await request('/api/catalog', writer)).value;
-  assert.equal(writerCatalog.projects.length, 1);
-  const [project] = writerCatalog.projects;
+  assert.deepEqual(writerCatalog.projects.map(item => item.independent ? 'Independent chats' : item.name),
+    ['Independent chats', 'Allowed project', 'Hidden project']);
+  const [browserIndependent, project] = writerCatalog.projects;
+  assert.equal(browserIndependent.canCreate, undefined);
+  const browserIndependentChat = writerCatalog.sessions.find(item => item.name === 'Independent fixture chat');
+  assert.equal(browserIndependentChat.projectId, browserIndependent.id);
+  assert.equal((await request(`/api/transcript/${browserIndependentChat.id}`, writer)).status, 200);
+  assert.ok(!writerCatalog.sessions.some(item => ['Archived session', 'Child session'].includes(item.name)));
+  phase = 'first browser text in a new Ask session without activating it on Desktop';
   const cold = writerCatalog.sessions.find(session => session.name === 'Step Code');
   assert.equal(project.canCreate, true);
   const createPath = `/api/project/${project.id}`;
@@ -899,7 +908,6 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   const independentChat = androidCatalog.sessions.find(item => item.name === 'Independent fixture chat');
   assert.equal(independentChat.projectId, independentGroup.id);
   assert.equal((await request(`/api/transcript/${independentChat.id}`, android)).status, 200);
-  assert.equal((await request(`/api/transcript/${independentChat.id}`, writer)).status, 404);
   assert.ok(!androidCatalog.sessions.some(item => ['Archived session', 'Child session'].includes(item.name)));
   const androidProject = androidCatalog.projects.find(item => item.name === project.name);
   assert.equal(androidProject.canCreate, true);
@@ -1012,7 +1020,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   const afterIndependent = (await request('/api/catalog', android)).value;
   assert.deepEqual(afterIndependent.projects, androidCatalog.projects, 'A new independent chat does not register a project');
   assert.equal(afterIndependent.sessions.find(item => item.id === independentSend.value.session.id)?.projectId, independentGroup.id);
-  assert.equal((await request(independentTarget, writer)).status, 404);
+  assert.equal((await request(independentTarget, writer)).status, 200, 'The browser grant includes later independent chats');
   const localIndependent = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(localIndependent.runtimeId, beforeMobile.runtimeId);
   assert.equal(localIndependent.draftId, beforeMobile.draftId);
@@ -1181,6 +1189,9 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.equal((await write(create)).status, 401);
   assert.equal((await request(chartPath, androidMedia)).status, 401);
   assert.equal((await request(reportPath, { ...androidMedia, method: 'HEAD' })).status, 401);
+  await action({ type: 'revoke', deviceId: writer.deviceId });
+  assert.equal((await request('/api/catalog', writer)).status, 401);
+  assert.equal((await request(independentTarget, writer)).status, 401);
   const fixtures = await app.evaluate(() => ({ ...globalThis.webNativeFixture }));
   phase = 'actual orderly quit and relaunch';
   const previous = app; app = undefined;
@@ -1227,6 +1238,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
       'approval and trust gate', 'credential rotation',
       'real native scoped directory and saved transcript', 'no transcript leaks from catalog or before authorization',
       'read-only access starts neither a worker nor inference', 'HTTPS serves built font assets',
+      'one-click browser workspace grant, independent history, native send and takeover without Android-only privileges',
       'first-send worker creation in approved project with no takeover of Desktop selection',
       'live partial and finished reply, task and change projections, idempotent first-send receipt, exact stop',
       'browser send and exact stop in an existing Desktop-opened session, preserving its configured executor',

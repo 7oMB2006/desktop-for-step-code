@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
-import { link, readFile, mkdir, rename, symlink, truncate, writeFile } from 'node:fs/promises';
+import { link, readFile, mkdir, realpath, rename, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Server, request as httpsRequest } from 'node:https';
@@ -26,14 +26,27 @@ import type { WebRemoteNetwork, WebRemoteProject } from '../src/web-remote';
 import type { CronHost, CronTask, Message, PermissionPreset } from '../src/contracts';
 import { emptyUsageOverview } from '../src/usage-overview';
 
-let root: string, tls: WebRemoteTLS;
+let root: string, tls: WebRemoteTLS, ca: Buffer;
 before(async () => {
-  root = await mkdtemp(join(tmpdir(), 'dfsc-web-test-'));
+  root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-web-test-'));
   const openssl = process.env.DESKTOP_TEST_OPENSSL ?? (process.platform === 'win32' ? 'C:/Program Files/Git/usr/bin/openssl.exe' : 'openssl');
-  await promisify(execFile)(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-    '-keyout', join(root, 'server.key'), '-out', join(root, 'server.crt'), '-days', '1', '-subj', '/CN=isolated-web-test',
-    '-addext', 'subjectAltName=IP:10.64.0.2,IP:127.0.0.1,DNS:lan.example.test,DNS:*.wild.example.test', '-addext', 'basicConstraints=critical,CA:FALSE',
-    '-addext', 'extendedKeyUsage=serverAuth'], { windowsHide: true, timeout: 15000 });
+  const ssl = (args: string[]) => promisify(execFile)(openssl, args, { cwd: root, windowsHide: true, timeout: 15000 });
+  await writeFile(join(root, 'server.ext'), [
+    'basicConstraints=critical,CA:FALSE',
+    'keyUsage=critical,digitalSignature,keyEncipherment',
+    'extendedKeyUsage=serverAuth',
+    'subjectAltName=IP:10.64.0.2,IP:127.0.0.1,DNS:lan.example.test,DNS:*.wild.example.test',
+    'subjectKeyIdentifier=hash',
+    'authorityKeyIdentifier=keyid,issuer',
+  ].join('\n') + '\n');
+  await ssl(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.crt', '-days', '1',
+    '-subj', '/CN=DFSC Web Remote test CA', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-addext', 'subjectKeyIdentifier=hash']);
+  await ssl(['req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.csr',
+    '-subj', '/CN=isolated-web-test']);
+  await ssl(['x509', '-req', '-in', 'server.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial',
+    '-extfile', 'server.ext', '-out', 'server.crt', '-days', '1']);
+  ca = await readFile(join(root, 'ca.crt'));
   tls = { cert: await readFile(join(root, 'server.crt')), key: await readFile(join(root, 'server.key')) };
 });
 after(async () => { if (root) await removeTestProfile(root); });
@@ -47,6 +60,7 @@ test('Web IPC actions accept only bounded, explicit operations', () => {
   assert.throws(() => parseWebRemoteAction({ type: 'start', networkId: 'n', networkSignature: 'network', client: 'browser' }), /invalid-input/);
   assert.equal(parseWebRemoteAction({ type: 'approve', candidateId: 'c', workspaces: ['/project'], tlsReviewed: true }).type, 'approve');
   assert.equal(parseWebRemoteAction({ type: 'approveAndroidWorkspace', candidateId: 'c' }).type, 'approveAndroidWorkspace');
+  assert.equal(parseWebRemoteAction({ type: 'approveBrowserWorkspace', candidateId: 'c' }).type, 'approveBrowserWorkspace');
   for (const value of [null, [], { type: 'send' }, { type: 'stop', path: 'secret' }, { type: 'start', networkId: '' },
     { type: 'start', networkId: 'n' }, { type: 'start', networkId: 'n', networkSignature: '' },
     { type: 'start', networkId: 'n', networkSignature: 'x'.repeat(1025) },
@@ -56,6 +70,8 @@ test('Web IPC actions accept only bounded, explicit operations', () => {
     { type: 'approveAndroidWorkspace', candidateId: '' },
     { type: 'approveAndroidWorkspace', candidateId: 'c', workspaces: ['/project'] },
     { type: 'approveAndroidWorkspace', candidateId: 'c', canSend: true },
+    { type: 'approveBrowserWorkspace' },
+    { type: 'approveBrowserWorkspace', candidateId: 'c', canAutoApprove: true },
     { type: 'armPairing', client: 'web' }, { type: 'revoke' }, { type: '__proto__' }])
     assert.throws(() => parseWebRemoteAction(value), /invalid-input/);
 });
@@ -231,7 +247,7 @@ async function fixture(t: TestContext, start = true, category: WebRemoteNetwork[
     signal?: AbortSignal } = {}) {
     const body = options.body ? JSON.stringify(options.body) : undefined;
     return new Promise<{ status: number; headers: Record<string, any>; value: any; text: string; bytes: Buffer }>((resolve, reject) => {
-      const req = httpsRequest({ hostname: '127.0.0.1', port, ca: tls.cert, agent: false, path, signal: options.signal,
+      const req = httpsRequest({ hostname: '127.0.0.1', port, ca, rejectUnauthorized: true, agent: false, path, signal: options.signal,
         checkServerIdentity: (_hostname, certificate) => checkServerIdentity(acceptanceHostname ?? '127.0.0.1', certificate),
         method: options.method ?? (body ? 'POST' : 'GET'),
         headers: { Host: authority, ...(body ? { Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {}),
@@ -260,7 +276,7 @@ async function fixture(t: TestContext, start = true, category: WebRemoteNetwork[
     const browser = await bootstrap();
     const code = manager.armPairing(client).pairing!.code;
     const paired = await request('/api/pair', { ...browser, body: { code, name: 'Phone', ...(client ? { client, workbench: 1 } : {}),
-      ...(workspaceAccess ? { androidWorkspace: 1 } : {}) } });
+      ...(workspaceAccess ? (client === 'android' ? { androidWorkspace: 1 } : { browserWorkspace: 1 }) : {}) } });
     assert.equal(paired.status, 200);
     const candidate = manager.snapshot().candidates[0];
     return { browser, candidate };
@@ -1110,6 +1126,7 @@ test('HTTPS pairing grants no catalog before Desktop approval and rotates a one-
   assert.equal((await f.request('/api/claim', { ...a.browser, body: {} })).value.phase, 'pending');
   assert.equal(f.state.reads, 0, 'preauth does not read session metadata');
   await assert.rejects(f.manager.approveAndroidWorkspace(a.candidate.id), /invalid-scope/);
+  await assert.rejects(f.manager.approveBrowserWorkspace(a.candidate.id), /invalid-scope/);
   await f.manager.approve(a.candidate.id, [f.workspace]);
   assert.equal((await f.request('/api/claim', { ...otherBrowser, body: {} })).status, 401, 'another browser cannot claim the code');
   const response = await f.request('/api/claim', { ...a.browser, body: {} });
@@ -1128,6 +1145,90 @@ test('HTTPS pairing grants no catalog before Desktop approval and rotates a one-
   assert.match(catalog.headers['content-security-policy'], /frame-ancestors 'none'/);
   f.manager.revoke(a.candidate.id);
   assert.equal((await f.request('/api/catalog', { cookie })).status, 401);
+});
+
+test('browser workspace approval follows current projects and independent chats without granting Android capabilities', async t => {
+  const f = await fixture(t);
+  const legacy = await f.authorize();
+  const later = await mkdtemp(join(root, 'later-project-'));
+  t.after(() => removeTestProfile(later));
+  const registered: WebRemoteProject[] = [{ workspace: f.workspace, name: 'Registered project', canCreate: true }];
+  f.host.registeredProjects = () => registered;
+  f.state.sessions = [{ id: 'allowed', cwd: f.workspace, name: 'Project chat' },
+    { id: 'independent', cwd: f.other, name: 'Independent chat' }, { id: 'private', cwd: f.other, name: 'Excluded chat' }];
+  f.state.blocked.add('private');
+  f.host.createText = async (cwd, _message, recheck, valid) => {
+    await recheck(); valid();
+    assert.equal(cwd, later);
+    const session = { id: 'new', cwd, name: 'New project chat' };
+    f.state.sessions.push(session);
+    return { status: 'accepted', session };
+  };
+  let decisions = 0;
+  f.host.controls = function* (matching) {
+    if (matching('independent', f.other)) yield { id: 'independent', cwd: f.other, localOnly: false,
+      decisions: [{ id: 'native-request', kind: 'permission', title: 'Review', text: 'Fixture request', options: ['Allow', 'Deny'] }],
+      decide: (id, option) => id === 'native-request' && option === 0 && ++decisions === 1 };
+  };
+  f.host.sendMobile = async () => assert.fail('Browser sends must use the browser text adapter');
+  f.host.mobilePermission = async () => assert.fail('Browser cannot edit the permission preset');
+  f.host.mobileModels = async () => assert.fail('Browser cannot query the Android model picker');
+  f.host.projectUsage = async () => assert.fail('Browser cannot query Android project tools');
+  f.host.schedules = async () => assert.fail('Browser cannot query Android schedules');
+  f.host.writeSchedule = async () => assert.fail('Browser cannot write Android schedules');
+
+  const { browser, candidate } = await f.pair(undefined, true);
+  assert.equal(candidate.workspaceAccess, true);
+  assert.equal(candidate.workbench, undefined);
+  assert.equal((await f.request('/api/catalog', browser)).status, 401);
+  assert.deepEqual((await f.request('/api/claim', { ...browser, body: {} })).value, { phase: 'pending' });
+  await assert.rejects(f.manager.approve(candidate.id, [f.workspace], true, true), /invalid-scope/);
+  await assert.rejects(f.manager.approveAndroidWorkspace(candidate.id), /invalid-scope/);
+  await f.manager.approveBrowserWorkspace(candidate.id);
+  await assert.rejects(f.manager.approveBrowserWorkspace(candidate.id), /expired/);
+  const claim = await f.request('/api/claim', { ...browser, body: {} });
+  assert.deepEqual(claim.value, { phase: 'ready', csrf: claim.value.csrf, canSend: true, canControl: true });
+  const auth = { cookie: claim.headers['set-cookie'][0].split(';')[0], csrf: claim.value.csrf };
+  assert.notEqual(auth.cookie, browser.cookie);
+  assert.equal((await f.request('/api/catalog', browser)).status, 401);
+  assert.equal(f.manager.snapshot().devices.find(device => device.id === candidate.id)?.workspaceAccess, true);
+
+  const first = (await f.request('/api/catalog', auth)).value;
+  assert.deepEqual(first.projects, [
+    { id: first.projects[0].id, name: '', independent: true },
+    { id: first.projects[1].id, name: 'Registered project', canCreate: true },
+  ]);
+  assert.deepEqual(first.sessions.map((item: any) => [item.name, item.projectId]),
+    [['Project chat', first.projects[1].id], ['Independent chat', first.projects[0].id]]);
+  registered.push({ workspace: later, name: 'Later project', canCreate: true });
+  const second = (await f.request('/api/catalog', auth)).value;
+  assert.deepEqual(second.projects.slice(0, 2), first.projects);
+  assert.equal(second.projects[2].name, 'Later project');
+  assert.equal(second.projects[2].canCreate, true);
+  const project = `/api/project/${second.projects[2].id}`, independent = `/api/transcript/${first.sessions[1].id}`;
+  assert.equal((await f.request(independent, auth)).status, 200);
+  assert.equal((await f.request(independent, legacy)).status, 404);
+  assert.deepEqual((await f.request('/api/catalog', legacy)).value.projects.map((item: any) => item.name), ['Allowed project']);
+
+  assert.equal((await f.request(`${project}/models`, auth)).status, 403);
+  assert.equal((await f.request(`${project}/usage`, auth)).status, 403);
+  assert.equal((await f.request(`${independent}/permission`, { ...auth, body: {} })).status, 403);
+  const message = { id: randomUUID(), message: 'Browser text' };
+  assert.equal((await f.request(`${independent}/send`, { ...auth, body: { ...message, options: { permission: 'full-access' } } })).status, 400);
+  assert.deepEqual((await f.request(`${independent}/send`, { ...auth, body: message })).value, { status: 'accepted' });
+  assert.deepEqual(f.state.sends, [{ id: 'independent', message: message.message }]);
+  const created = (await f.request(`${project}/send`, { ...auth, body: { id: randomUUID(), message: 'First message' } })).value;
+  assert.equal(created.status, 'accepted');
+  assert.equal(created.session.projectId, second.projects[2].id);
+  const controls = (await f.request(`${independent}/controls`, auth)).value;
+  const decision = { id: controls.decisions[0].id, option: 0 };
+  assert.deepEqual((await f.request(`${independent}/decision`, { ...auth, body: decision })).value, { status: 'submitted' });
+  assert.equal(decisions, 1);
+  f.manager.revoke(candidate.id);
+  assert.equal((await f.request('/api/catalog', auth)).status, 401);
+  assert.equal((await f.request(`${independent}/send`, { ...auth, body: message })).status, 401);
+  assert.equal((await f.request(`${independent}/decision`, { ...auth, body: decision })).status, 401);
+  assert.equal((await f.request('/api/catalog', legacy)).status, 200);
 });
 
 test('new Android workspace pairing follows Desktop projects without upgrading an existing scoped device', async t => {
@@ -1149,6 +1250,7 @@ test('new Android workspace pairing follows Desktop projects without upgrading a
   f.state.sessions = [];
   const { browser, candidate } = await f.pair('android', true);
   assert.equal(candidate.workspaceAccess, true);
+  await assert.rejects(f.manager.approveBrowserWorkspace(candidate.id), /invalid-scope/);
   assert.equal((await f.request('/api/catalog', browser)).status, 401);
   assert.deepEqual((await f.request('/api/claim', { ...browser, body: {} })).value, { phase: 'pending' });
   await assert.rejects(f.manager.approve(candidate.id, [f.workspace]), /invalid-scope/);
@@ -1288,8 +1390,10 @@ test('Host, Origin, CSRF, Fetch Metadata and fixed asset routes are all enforced
   assert.equal((await f.request('/api/pair', { ...browser, body, headers: { 'Content-Type': 'text/plain' } })).status, 400);
   assert.equal((await f.request('/api/pair', { ...browser, body: { ...body, execute: 'bad' } })).status, 400);
   assert.equal((await f.request('/api/pair', { ...browser, body: { ...body, androidWorkspace: 1 } })).status, 400);
+  assert.equal((await f.request('/api/pair', { ...browser, body: { ...body, browserWorkspace: true } })).status, 400);
+  assert.equal((await f.request('/api/pair', { ...browser, body: { ...body, client: 'android', browserWorkspace: 1 } })).status, 400);
   assert.equal((await f.request('/api/pair', { ...browser,
-    body: { ...body, client: 'android', workbench: 1, androidWorkspace: 1 } })).status, 403, 'A browser pairing code cannot request workspace access');
+    body: { ...body, client: 'android', workbench: 1, androidWorkspace: 1 } })).status, 403, 'A browser code cannot request the Android grant');
   const index = await f.request('/');
   assert.equal(index.status, 200, 'ordinary GET need not include Origin');
   const clientStyle = numberFlowStyles.at(-1);
@@ -1322,7 +1426,7 @@ test('Android pairing is distinct, needs local approval and stays scoped and rea
   assert.equal((await f.request('/api/pair', { ...phone, body: { ...base, code: browserCode, client: 'android' } })).status, 403);
   const androidCode = f.manager.armPairing('android').pairing!.code;
   const body = { ...base, code: androidCode };
-  assert.equal((await f.request('/api/pair', { ...phone, body })).status, 403);
+  assert.equal((await f.request('/api/pair', { ...phone, body: { ...body, browserWorkspace: 1 } })).status, 403);
   assert.equal((await f.request('/api/pair', { ...phone, body: { ...body, client: 'android' } })).value.phase, 'pending');
   assert.equal((await f.request('/api/catalog', phone)).status, 401);
   assert.equal((await f.request('/api/claim', { ...phone, body: {} })).value.phase, 'pending');

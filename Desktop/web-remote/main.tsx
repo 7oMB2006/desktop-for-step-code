@@ -17,7 +17,7 @@ import '../src/theme.css';
 import '../src/tool-groups.css';
 import './style.css';
 
-type Connection = { phase: 'pair' | 'pending' | 'ready'; csrf: string; canSend?: true; canControl?: true; preview?: true; sample?: string };
+type Connection = { phase: 'pair' | 'pending' | 'ready'; csrf: string; browserWorkspace?: 1; canSend?: true; canControl?: true; preview?: true; sample?: string };
 type Session = WebRemoteCatalog['sessions'][number];
 type Project = WebRemoteCatalog['projects'][number];
 type Selection = Session & { proposal?: true };
@@ -257,7 +257,8 @@ function App() {
     {connection?.phase === 'pair' && <section className="web-pair">
       <KeyRound size={26}/><h1>连接你的 Desktop</h1>
       <form onSubmit={event => { event.preventDefault(); const version = generation.current; void run(async () => {
-        const value = await identity(version, () => request('pair', { code, name }));
+        const value = await identity(version, () => request('pair', { code, name,
+          ...(connection.browserWorkspace === 1 ? { browserWorkspace: 1 } : {}) }));
         if (!value || !mounted.current || version !== generation.current) return;
         accept({ phase: value.phase, csrf: csrf.current }, version); setCode('');
       }, version); }}>

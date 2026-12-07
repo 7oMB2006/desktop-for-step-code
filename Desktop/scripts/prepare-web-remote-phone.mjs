@@ -13,7 +13,10 @@ import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } 
 import { mkdtemp, retainTestProfile } from './test-profile.mjs';
 import { latestPhoneInput, phoneModel, phoneNote, phoneReasoningModels, replyPhoneScenario } from './web-remote-phone-scenarios.mjs';
 
-const [requestedHost, ip, hostname, certPath, keyPath] = process.argv.slice(2);
+const [requestedHost, ip, certificateHost, certPath, keyPath] = process.argv.slice(2);
+// Use "-" instead of a DNS name to reuse a certificate for the selected WLAN IP.
+const reuseIpCertificate = certificateHost === '-';
+const hostname = reuseIpCertificate ? undefined : certificateHost;
 const shutdownAfterMinutes = Number(process.env.DESKTOP_WEB_REMOTE_PHONE_MINUTES ?? 45);
 const android = process.env.DESKTOP_WEB_REMOTE_PHONE_ANDROID === '1';
 assert.equal(process.platform, 'win32');
@@ -21,8 +24,8 @@ assert.equal(process.arch, 'x64');
 assert.ok(Number.isInteger(shutdownAfterMinutes) && shutdownAfterMinutes >= 1 && shutdownAfterMinutes <= 240,
   'DESKTOP_WEB_REMOTE_PHONE_MINUTES must be a whole number from 1 to 240');
 assert.ok(requestedHost && isAbsolute(requestedHost) && isIPv4(ip), 'Pass the isolated host and verified WLAN IPv4');
-assert.ok(!android || !hostname && !certPath && !keyPath, 'The Android fixture uses automatic Desktop certificate provisioning');
-if (hostname) assert.ok(certPath && keyPath && isAbsolute(certPath) && isAbsolute(keyPath));
+assert.ok(!android || !certificateHost && !certPath && !keyPath, 'The Android fixture uses automatic Desktop certificate provisioning');
+if (certificateHost) assert.ok(certPath && keyPath && isAbsolute(certPath) && isAbsolute(keyPath));
 const host = await realpath(requestedHost);
 assert.notEqual(host, await realpath('.'), 'Refusing the shared Desktop runtime');
 const runtime = join(host, 'runtime');
@@ -49,7 +52,7 @@ for (const name of ['admin.mjs', 'usage-overview.mjs', 'usage-ledger.cjs', 'usag
   assert.equal(await sha256(join(runtime, name)), await sha256(join('electron', name)), `Restage the current ${name}`);
 const profile = await realpath(await mkdtemp(join(host, 'lan-phone-test-')));
 const workspaces = (android ? ['Phone test - first project', 'Phone test - second project']
-  : ['Phone test - allowed', 'Phone test - hidden']).map(name => join(profile, name));
+  : ['Phone test - allowed', 'Phone test - second project']).map(name => join(profile, name));
 const root = join(profile, 'step-runtime'), certs = join(profile, 'desktop-only'), transfer = join(profile, 'phone-transfer');
 const sessions = join(root, 'sessions');
 await Promise.all([mkdir(sessions, { recursive: true }), ...workspaces.map(path => mkdir(path))]);
@@ -59,21 +62,26 @@ await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefault
 for (const [i, cwd] of workspaces.entries()) {
   const timestamp = new Date().toISOString(), id = `lan-phone-fixture-${i}`;
   const turns = Array.from({ length: i === 0 ? 12 : 1 }, (_, turn) => [
-    { role: 'user', text: i === 0 ? `第 ${turn + 1} 轮：这一步要确认什么？` : android ? '第二个项目的测试正文。' : '未授权项目的测试正文。' },
+    { role: 'user', text: i === 0 ? `第 ${turn + 1} 轮：这一步要确认什么？` : '第二个项目的测试正文。' },
     { role: 'assistant', text: i === 0
       ? `第 ${turn + 1} 轮：这是保存的测试回复。\n\n- **只读正文**\n- 翻页不会启动新的任务。`
-      : android ? '配对完成后，切到这个项目无需再次授权。' : '这条回复应只在授权了该项目的设备上可见。' },
+      : '配对完成后，切到这个项目无需再次授权。' },
   ]).flat();
   const messages = [
     { type: 'session', version: 3, id, cwd, timestamp },
     ...turns.map(({ role, text }, index) => ({ type: 'message', id: `m${index}`, parentId: index ? `m${index - 1}` : null,
-      timestamp, message: { role, content: [{ type: 'text', text }], timestamp: Date.parse(timestamp) } })),
+      timestamp, message: { role, content: [{ type: 'text', text }], timestamp: Date.parse(timestamp),
+        // The pinned runtime reads usage from saved assistant turns when continuing the chat.
+        ...(role === 'assistant' ? { api: 'openai-completions', provider: 'fixture', model: phoneModel.id, stopReason: 'stop',
+          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } : {}),
+      } })),
     { type: 'session_info', id: 'title', parentId: `m${turns.length - 1}`, timestamp,
-      name: i === 0 ? android ? 'First test chat' : 'Via test session' : android ? 'Second test chat' : 'Hidden test session' },
+      name: i === 0 ? android ? 'First test chat' : 'Via test session' : 'Second test chat' },
   ];
   await writeFile(join(sessions, `${id}.jsonl`), messages.map(value => JSON.stringify(value)).join('\n') + '\n');
 }
-if (android) {
+{
   const id = 'lan-phone-fixture-independent', cwd = join(profile, 'workspaces', 'independent', '264f08f3-1ae2-4bfd-b6b2-f41a9e536493');
   const timestamp = new Date().toISOString();
   await mkdir(cwd, { recursive: true });
@@ -91,7 +99,7 @@ const publicCA = join(transfer, 'DFSC-LAN-Test-CA.cer');
 const caName = `DFSC LAN Test ${randomBytes(4).toString('hex')}`;
 const ssl = args => promisify(execFile)(process.env.DESKTOP_TEST_OPENSSL || 'C:/Program Files/Git/usr/bin/openssl.exe',
   args, { timeout: 15000, windowsHide: true });
-if (!android && !hostname) {
+if (!android && !certificateHost) {
   await Promise.all([mkdir(certs), mkdir(transfer)]);
   await ssl(['req', '-x509', '-newkey', 'rsa:2048', '-noenc', '-keyout', caKey, '-out', ca, '-days', '1', '-subj', `/CN=${caName}`,
     '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0', '-addext', 'keyUsage=critical,keyCertSign,cRLSign']);
@@ -105,8 +113,9 @@ if (!android && !hostname) {
 }
 let fingerprint;
 if (!android) {
-  const certificate = new X509Certificate(await readFile(hostname ? certPath : publicCA));
+  const certificate = new X509Certificate(await readFile(certificateHost ? certPath : publicCA));
   if (hostname) assert.equal(certificate.checkHost(hostname, { subject: 'never', wildcards: false }), hostname);
+  if (reuseIpCertificate) assert.equal(certificate.checkIP(ip), ip, 'The existing certificate must match the selected WLAN IP');
   fingerprint = certificate.fingerprint256;
 }
 
@@ -115,8 +124,8 @@ const picker = android ? '' : `
 const { dialog } = require('electron');
 const original = dialog.showOpenDialog.bind(dialog);
 const files = new Map(${JSON.stringify([
-  ['选择 HTTPS 证书 (PEM)', hostname ? certPath : leaf],
-  ['选择对应私钥 (PEM)', hostname ? keyPath : key],
+  ['选择 HTTPS 证书 (PEM)', certificateHost ? certPath : leaf],
+  ['选择对应私钥 (PEM)', certificateHost ? keyPath : key],
 ])});
 dialog.showOpenDialog = (owner, options) => {
   const file = files.get(options?.title);
@@ -230,7 +239,10 @@ try {
   } else {
     const mainWindow = await app.browserWindow(page);
     await mainWindow.evaluate(window => window.setTitle('DFSC 局域网无域名验收'));
-    console.log(JSON.stringify({ pid, ip, publicCA, caName, fingerprint, leaf, key, shutdownAfterMinutes }));
+    await enable.scrollIntoViewIfNeeded();
+    console.log(JSON.stringify({ pid, ip, ...(reuseIpCertificate
+      ? { reusedIpCertificate: true, leafFingerprint: fingerprint }
+      : { publicCA, caName, fingerprint, leaf, key }), shutdownAfterMinutes }));
   }
   if (child.exitCode === null) await Promise.race([
     once(child, 'exit'), new Promise(resolve => { timer = setTimeout(resolve, shutdownAfterMinutes * 60_000); }),

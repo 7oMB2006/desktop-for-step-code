@@ -14,8 +14,7 @@ projects, including projects added later, and open or start chats in the separat
 Independent chats group. Starting an independent draft does not create a project,
 workspace or runtime; Desktop allocates its workspace on the first send.
 Sending, task takeover, permission switching and schedule management are included where
-the host supports them. Browser and older Android grants remain scoped and are
-not upgraded automatically. The fixed composer keeps a draft
+the host supports them. The fixed composer keeps a draft
 and reading position per conversation, supports quoting and annotating
 selected text with a return-to-source action, and can launch a normal,
 Plan, Goal, Ultracode or completion-review turn. Goal runs started on the phone
@@ -29,6 +28,11 @@ runtime closes. The phone can select a model and thinking level for the next
 send. Task takeover covers visible tool approvals, structured questions,
 Plan decisions and eligible current-turn stops. Unconfirmed sends keep their
 original receipt ID; checking it does not send anything again.
+
+New browser pairings also use one local confirmation for the entire workbench,
+with browser text sending and task takeover. Browser TLS trust is separate and
+the browser cannot inherit Android's grant or change chat permission presets.
+Older scoped grants are not upgraded automatically.
 
 The gear in the chat directory opens Android settings. Theme and workbench
 language are stored only on the device. Connection shows the current Desktop

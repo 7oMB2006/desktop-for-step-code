@@ -147,7 +147,7 @@ export type WebRemoteAction =
   | { type: 'armPairing'; client?: 'android' }
   | { type: 'start'; networkId: string; networkSignature: string; client?: 'android' }
   | { type: 'approve'; candidateId: string; workspaces: string[]; tlsReviewed: true; canSend?: boolean; canControl?: boolean; canAutoApprove?: boolean; canSchedule?: boolean }
-  | { type: 'approveAndroidWorkspace'; candidateId: string }
+  | { type: 'approveAndroidWorkspace' | 'approveBrowserWorkspace'; candidateId: string }
   | { type: 'reject'; candidateId: string }
   | { type: 'revoke'; deviceId: string };
 export interface WebRemoteBridge {
@@ -161,7 +161,8 @@ export function parseWebRemoteAction(value: unknown): WebRemoteAction {
   const keys: Record<string, string[]> = {
     chooseCertificate: ['type'], stop: ['type'], armPairing: ['type', 'client'],
     start: ['type', 'networkId', 'networkSignature', 'client'], approve: ['type', 'candidateId', 'workspaces', 'tlsReviewed', 'canSend', 'canControl', 'canAutoApprove', 'canSchedule'],
-    approveAndroidWorkspace: ['type', 'candidateId'], reject: ['type', 'candidateId'], revoke: ['type', 'deviceId'],
+    approveAndroidWorkspace: ['type', 'candidateId'], approveBrowserWorkspace: ['type', 'candidateId'],
+    reject: ['type', 'candidateId'], revoke: ['type', 'deviceId'],
   };
   if (typeof input.type !== 'string' || !Object.hasOwn(keys, input.type)
     || Object.keys(input).some(key => !keys[input.type as string].includes(key)))

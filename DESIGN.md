@@ -39,6 +39,11 @@ force-stop action. Uninstall remains destructive even without runtime owners and
 always requires confirmation. Keep conversation history, unrelated MCP settings
 and production profiles outside removal scope. A failed release blocks deletion;
 an uncertain result offers review instead of an automatic retry.
+Reopening a committed update result can show a failed restoration as
+reconnected once the host observes the same conversation fully usable. This
+does not replay the update or rewrite its journal. Unresolved remote forwarding
+and other failures remain visible; a historical recovery result does not open
+itself over the catalog.
 An idle affected Remote session can pause forwarding during confirmed maintenance.
 Name the pause in the confirmation action. Preserve the channel authorization and
 show forwarding recovery separately from package and session recovery. When
@@ -323,9 +328,18 @@ still require their specific safe-application checks; editable drafts remain usa
 
 Plugins use a main-view catalog and a separate detail level, not a split sidebar
 or a small settings modal. Installed, Discover and Marketplaces share existing
-theme tokens and cubic/reduced-motion disclosure behavior. Installed cards have
-an MCP service switch without a tooltip, a verified GitHub link and an icon-only
-configuration gear. A service switch does not claim to unload skills or commands.
+theme tokens and cubic/reduced-motion disclosure behavior. The catalog shares
+the solid Workbench surface, centered column, header and scrolling used by
+Sites, Usage and Scheduled Tasks. Catalog tabs sit beside the title as a
+segmented control. The trailing messages button reveals catalog-level notices
+and errors in place without moving the grid; keep plugin-specific requirements
+on their cards and configuration errors in their forms. Installed cards use at
+most two columns and fall back to one based on available content width. Installed
+cards keep category tags beside the version and place repository stars above the
+footer, separately from installation provenance. Expose guide, verified GitHub
+and guarded uninstall as icon actions on wide cards and move them into the same
+overflow menu on narrow cards. The MCP service switch has no tooltip and does not
+claim to unload skills or commands.
 Details retain an accessible back action, sticky tabs, a shared trackless thumb
 and a persistent save/restart footer. Main navigation preserves local plugin
 configuration and conversation drafts; leaving a dirty plugin detail requires

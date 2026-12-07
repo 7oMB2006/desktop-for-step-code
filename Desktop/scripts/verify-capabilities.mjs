@@ -287,7 +287,7 @@ try {
   await page.locator('.pc-source-form').waitFor({ state: 'detached' });
   await page.getByRole('tab', { name: /^发现/ }).click();
   await page.locator('.pc-plugin-row').filter({ hasText: /steppage/i }).locator('[data-icon-kind="step"]').waitFor();
-  await page.getByRole('textbox', { name: '搜索插件' }).fill('example');
+  await page.getByRole('searchbox', { name: '搜索插件' }).fill('example');
   await page.waitForFunction(() => document.querySelector('.pc-plugin-row .cap-plugin-icon img')?.naturalWidth === 1);
   await page.locator('.pc-plugin-row').filter({ hasText: 'Example plugin' }).getByRole('button', { name: '安装', exact: true }).click();
   const installConfirmation = page.getByRole('dialog', { name: '安装 Example plugin？', exact: true });
@@ -344,7 +344,7 @@ try {
   assert.equal(installedAfter.instance, installedBefore.instance);
   assert.notEqual(installedAfter.fingerprint, installedBefore.fingerprint);
   await page.screenshot({ path: 'test-results/capabilities-plugin-updated.png' });
-  await page.getByRole('textbox', { name: '搜索插件' }).fill('');
+  await page.getByRole('searchbox', { name: '搜索插件' }).fill('');
   await page.locator('.pc-plugin-row').filter({ hasText: /steppage/i }).locator('.pc-card-settings').click();
   await page.locator('.steppage-settings').waitFor();
   await page.getByRole('button', { name: '全部插件', exact: true }).click();
@@ -628,7 +628,7 @@ try {
   await composer.fill('/plugin install filter-only-for-plugins');
   await composer.press('Escape');
   await composer.press('Enter');
-  const pluginSearch = page.getByRole('textbox', { name: '搜索插件', exact: true });
+  const pluginSearch = page.getByRole('searchbox', { name: '搜索插件', exact: true });
   await pluginSearch.waitFor();
   await page.waitForFunction(() => document.querySelector('input[aria-label="搜索插件"]')?.value === 'filter-only-for-plugins');
   assert.equal(await pluginSearch.inputValue(), 'filter-only-for-plugins');
@@ -649,7 +649,7 @@ try {
       marketplace: plugin.marketplace, ref: plugin.package.ref });
   }, resolve('../examples/plugins/resource-starter'));
   await openCategory('插件');
-  await page.getByRole('textbox', { name: '搜索插件', exact: true }).fill('');
+  await page.getByRole('searchbox', { name: '搜索插件', exact: true }).fill('');
   await page.getByRole('tab', { name: /^已安装/ }).click();
   await page.getByRole('button', { name: '检查插件更新', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('[aria-label="检查插件更新"]')?.disabled === false);
@@ -682,7 +682,7 @@ try {
       marketplace: plugin.marketplace, ref: plugin.package.ref });
   }, configMarket);
   await openCategory('插件');
-  await page.getByRole('textbox', { name: '搜索插件', exact: true }).fill('');
+  await page.getByRole('searchbox', { name: '搜索插件', exact: true }).fill('');
   await page.getByRole('tab', { name: /^已安装/ }).click();
   await page.getByRole('button', { name: '检查插件更新', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('[aria-label="检查插件更新"]')?.disabled === false);
@@ -766,7 +766,7 @@ try {
   await page.getByRole('switch', { name: '启用 refresh-mcp', exact: true }).waitFor();
   for (const [category, tab] of [['MCP'], ['插件', '发现'], ['插件', '市场来源'], ['Skills']]) {
     await openCategory(category);
-    if (category === '插件') await page.getByRole('textbox', { name: '搜索插件', exact: true }).fill('');
+    if (category === '插件') await page.getByRole('searchbox', { name: '搜索插件', exact: true }).fill('');
     if (tab) await page.getByRole('tab', { name: new RegExp(`^${tab}`) }).click();
     const currentRefresh = page.getByRole('button', { name: category === '插件' ? '刷新插件目录' : category === 'Skills' ? '刷新 Skills' : '刷新', exact: true });
     await currentRefresh.waitFor();

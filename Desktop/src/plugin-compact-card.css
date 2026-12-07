@@ -1,0 +1,154 @@
+.pc-plugin-grid.pc-compact-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 315px), 1fr));
+  gap: 12px;
+}
+
+.pc-compact-grid .pc-compact-card {
+  container: pc-compact-card / inline-size;
+  position: relative;
+  gap: 8px;
+  padding: 14px 14px 9px;
+  border-radius: 8px;
+}
+
+.pc-compact-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pc-compact-header .pc-compact-identity {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+}
+
+.pc-compact-grid .pc-compact-identity .cap-plugin-icon {
+  --pc-plugin-icon-size: 48px;
+  border-radius: 7px;
+}
+
+.pc-compact-name {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.pc-compact-name strong {
+  font-size: 14px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.pc-compact-name .pc-card-version { color: var(--muted); font-size: 11px; gap: 4px 6px; overflow-wrap: anywhere; }
+.pc-compact-name .pc-category-tags { gap: 4px; margin: 0; }
+.pc-compact-name .pc-category-tag {
+  padding: 0 6px;
+  border-color: color-mix(in srgb, var(--border) 68%, var(--primary));
+  background: color-mix(in srgb, var(--surface) 87%, var(--primary));
+  font-size: 11px;
+  font-weight: 600;
+}
+.pc-compact-mcp { display: inline-flex; align-items: center; gap: 5px; flex: none; padding-top: 3px; }
+.pc-compact-mcp > span { color: var(--muted); font-size: 10px; }
+.pc-compact-mcp .cap-switch { flex: none; }
+
+.pc-compact-description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  max-width: 74ch;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  text-wrap: pretty;
+}
+
+.pc-compact-metadata {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.pc-compact-warnings {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.pc-compact-metadata .pc-stars {
+  grid-column: 2;
+  justify-self: end;
+  min-height: 23px;
+  color: var(--ink);
+}
+
+.pc-compact-metadata .pc-stars > svg { color: var(--primary); }
+.pc-compact-metadata .pc-stars:is([data-status], [data-stale]),
+.pc-compact-metadata .pc-stars:is([data-status], [data-stale]) > svg { color: var(--muted); }
+
+.pc-compact-warnings .pc-status { white-space: normal; overflow-wrap: anywhere; }
+.pc-compact-update { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; max-width: 100%; }
+.pc-compact-warnings .pc-update-action { max-width: 100%; }
+.pc-compact-warnings .pc-update-trigger { min-height: 23px; padding-block: 0; }
+
+.pc-compact-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.pc-compact-metadata + .pc-compact-footer { margin-top: 0; }
+
+.pc-compact-source {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pc-compact-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-height: 28px;
+}
+
+.pc-compact-actions .icon-button { width: 28px; height: 28px; flex: none; }
+.pc-compact-actions .pc-compact-inline-action { display: none; }
+.pc-compact-inline-action svg { width: 16px; height: 16px; }
+.pc-compact-destructive:is(:hover, :focus-visible):not(:disabled) { color: var(--danger); }
+
+@container pc-compact-card (min-width: 390px) {
+  .pc-compact-actions .pc-compact-inline-action { display: inline-flex; }
+  .pc-compact-actions .pc-compact-overflow { display: none; }
+}
+
+.plugin-center .pc-compact-actions .pc-compact-open {
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--surface) 88%, var(--primary));
+  color: var(--ink);
+}
+.plugin-center .pc-compact-actions .pc-compact-open:hover { background: color-mix(in srgb, var(--surface) 80%, var(--primary)); }
+
+.pc-compact-actions .pc-compact-open > svg { flex: none; color: var(--primary); }

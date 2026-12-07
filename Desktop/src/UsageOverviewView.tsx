@@ -83,7 +83,7 @@ export function UsageOverviewView({ embedded = false, project = false, overview,
   const scanStatus = pending ? project ? t('正在读取统计…', 'Loading usage…') : t('正在扫描本机记录…', 'Scanning local records...')
     : overview.scannedAt ? `${t('更新于 ', 'Updated at ')}${new Date(overview.scannedAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}`
       : t('尚未读取', 'Not loaded');
-  const sourceFilters = <div className={`segmented${embedded && !project ? ' workbench-filters' : ''}`} role="group"
+  const sourceFilters = <div className={`workbench-segmented${embedded && !project ? ' workbench-filters' : ''}`} role="group"
     aria-label={t('统计来源', 'Usage source')}>{sources.map(([key, label]) =>
       <button type="button" key={key} aria-pressed={source === key} onClick={() => setSource(key)}>{label}</button>)}</div>;
   const report = error ? <section className="usage-error" role="alert"><Activity size={24}/>
@@ -147,7 +147,7 @@ export function UsageOverviewView({ embedded = false, project = false, overview,
         <section className="usage-trends" aria-labelledby="trend-title">
           <div className="section-heading trend-heading"><h2 id="trend-title">{t('用量趋势', 'Usage trend')}</h2><div className="trend-controls">
             <UsageDateRange value={currentRange} min={data[0].date} max={data.at(-1)!.date} custom={Boolean(customRange)} onChange={setCustomRange} language={language}/>
-            <div className="segmented compact" role="group" aria-label={t('趋势时间范围', 'Trend period')}>
+            <div className="workbench-segmented compact" role="group" aria-label={t('趋势时间范围', 'Trend period')}>
             {[7, 30, 90].map(value => <button key={value} aria-pressed={!customRange && period === value} onClick={() => { setPeriod(value); setCustomRange(undefined); }}>{t(`近 ${value} 天`, `${value} days`)}</button>)}</div>
             <div className="chart-switch" role="group" aria-label={t('图表类型', 'Chart type')}><button className="icon-button" aria-pressed={chart === 'bar'} aria-label={t('柱状图', 'Bar chart')} data-tooltip={t('柱状图', 'Bar chart')} onClick={() => setChart('bar')}><BarChart3 size={16}/></button><button className="icon-button" aria-pressed={chart === 'line'} aria-label={t('折线图', 'Line chart')} data-tooltip={t('折线图', 'Line chart')} onClick={() => setChart('line')}><LineChart size={16}/></button></div></div>
           </div>

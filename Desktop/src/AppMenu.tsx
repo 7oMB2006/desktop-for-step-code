@@ -5,10 +5,11 @@ import { ScrollThumb } from './ConversationScrollThumb';
 import './app-menu.css';
 
 export interface AppMenuItem { id: string; label: string; icon?: ReactNode; disabled?: boolean }
-export function AppMenu({ anchor, open, label, items, selected, onSelect, onClose, maxVisibleItems, field, id: menuId, insideDialog }: {
+export function AppMenu({ anchor, open, label, items, selected, onSelect, onClose, maxVisibleItems, field, id: menuId, insideDialog, commands }: {
   anchor: RefObject<HTMLButtonElement | null>; open: boolean; label: string;
   items: AppMenuItem[]; selected?: string; onSelect: (id: string) => void; onClose: () => void;
   maxVisibleItems?: number; id?: string; insideDialog?: boolean;
+  commands?: boolean;
   field?: { language: 'zh' | 'en'; scrollLabel: string };
 }) {
   const defaultId = useId();
@@ -50,10 +51,11 @@ export function AppMenu({ anchor, open, label, items, selected, onSelect, onClos
     });
     return () => { cancelAnimationFrame(focus); observer.disconnect(); window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true); };
   }, [open, anchor, onClose, matchField, insideDialog]);
-  const entries = items.map(item => <button type="button" key={item.id} role="menuitemradio" aria-checked={selected === item.id}
+  const entries = items.map(item => <button type="button" key={item.id} role={commands ? 'menuitem' : 'menuitemradio'}
+    aria-checked={commands ? undefined : selected === item.id}
     disabled={item.disabled} onClick={() => { onClose(); anchor.current?.focus(); onSelect(item.id); }}>
     <span className="app-menu-icon">{item.icon}</span><span className="app-menu-label">{item.label}</span>
-    <span className="app-menu-check">{selected === item.id && <Check size={14}/>}</span>
+    {!commands && <span className="app-menu-check">{selected === item.id && <Check size={14}/>}</span>}
   </button>);
   const menu = <div ref={panel} id={field ? undefined : id} popover="auto"
     className={`app-menu${maxVisibleItems ? ' app-menu-bounded' : ''}${field ? ' app-menu-field' : ''}`}

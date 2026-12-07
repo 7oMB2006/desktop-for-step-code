@@ -5,7 +5,7 @@ import { Languages, Moon, Sun } from 'lucide-react';
 import { PluginCenter, type PluginCenterBridge } from '../../src/PluginCenter';
 import type { PluginPresentation } from '../../src/PluginDocumentation';
 import { SidebarTaskActions } from '../../src/ScheduledTasks';
-import type { CapabilityCatalog, PluginPackage } from '../../src/capabilities';
+import type { CapabilityCatalog, PluginFrontendInstance, PluginPackage } from '../../src/capabilities';
 import type { PluginConfiguration, PluginHostSettings } from '../../src/capabilities';
 import type { PluginUpdateBridge, PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateRequest } from '../../src/plugin-update';
 import exampleReadme from '../../../examples/plugins/config-starter/plugins/dfsc-config-example/README.md?raw';
@@ -17,11 +17,14 @@ import { stepHostUnavailable } from '../../src/step-host-catalog';
 import bvrLogo from './plugin-center-assets/bvr.png?inline';
 import bvrUpdateLogo from './plugin-center-assets/bvr-update.png?inline';
 import { PluginUpdatePreviewControls, usePluginUpdatePreview } from './plugin-update-preview';
+import { cardsPreview, pluginCardsCatalog } from './plugin-cards-preview-data';
+import './plugin-cards-preview.css';
 import '../../src/style.css';
 import '../../src/layout.css';
 import '../../src/theme.css';
+import '../../src/first-run.css';
 
-applyTheme('light', false);
+applyTheme(cardsPreview ? 'original-dark' : 'light', false, cardsPreview ? '#d18457' : undefined);
 const metadataPreview = new URLSearchParams(location.search).get('metadata') === '1';
 const hostPreview = !metadataPreview && new URLSearchParams(location.search).get('host') === '1';
 const updatePreview = !metadataPreview && new URLSearchParams(location.search).get('updates') === '1';
@@ -155,6 +158,7 @@ for (const plugin of catalog.plugins) {
       en: { description: 'Research public videos using transcripts, audio and frames.', documentation: { readme: 'README.en.md' } },
     } : undefined };
 }
+if (cardsPreview) catalog = pluginCardsCatalog();
 if (metadataPreview) {
   const cases: {
     id: string; name: string; description: string; author?: string; maintainer?: string;
@@ -406,8 +410,28 @@ const nativeUpdateBridge: PluginUpdateBridge = {
     return latestUpdateOperation?.pluginId === input.pluginId ? structuredClone(latestUpdateOperation) : null;
   },
 };
+let frontendRuns: PluginFrontendInstance[] = [];
+const reloaded = new Set<string>();
+const previewReload = (id: string) => ({
+  pluginId: id, name: catalog.plugins.find(plugin => plugin.id === id)?.name ?? id,
+  mode: 'plugin-mcp' as const, operationId: `fixture-reload-${id}`,
+  sessions: [{ runtimeId: 'fixture-runtime', name: '预览会话', phase: 'applied' as const }],
+});
 const bridge: PluginCenterBridge = {
   ...(nativeUpdates ? nativeUpdateBridge : {}),
+  ...(cardsPreview ? {
+    pluginReloadState: async ({ id }: { id: string }) => reloaded.has(id) ? previewReload(id) : null,
+    pluginReloadStart: async ({ id }: { id: string }) => {
+      reloaded.add(id);
+      return previewReload(id);
+    },
+    pluginReloadCancel: async ({ id }: { id: string }) => previewReload(id),
+    pluginFrontend: async (input: Parameters<NonNullable<PluginCenterBridge['pluginFrontend']>>[0]) => {
+      if (input.action === 'close-all') frontendRuns = [];
+      if (input.action === 'close') frontendRuns = frontendRuns.filter(run => run.id !== input.id);
+      return structuredClone(frontendRuns);
+    },
+  } : {}),
   ...(crowdedUpdate ? {
     pluginReloadState: async ({ id }: { id: string }) => id === 'bilibili-video-research' ? {
       pluginId: id, name: 'Bilibili Video Research', mode: 'plugin-mcp' as const,
@@ -607,7 +631,8 @@ function Fixture() {
   const [active, setActive] = useState(true);
   const [revision, setRevision] = useState(0);
   const [language, setLanguage] = useState<'zh' | 'en'>('zh');
-  const [dark, setDark] = useState(false);
+  const [dark, setDark] = useState(cardsPreview);
+  const [compactCards, setCompactCards] = useState(() => !new URLSearchParams(location.search).has('original'));
   const [wide, setWide] = useState(() => matchMedia('(min-width: 1001px)').matches);
   const [message, setMessage] = useState('保留会话草稿');
   const [hostRuntime, setHostRuntime] = useState('fixture-runtime');
@@ -633,9 +658,10 @@ function Fixture() {
     const change = () => setWide(media.matches);
     media.addEventListener('change', change); return () => media.removeEventListener('change', change);
   }, []);
-  return <div className={`app pc-preview${wide ? ' pc-sidebar-open' : ''}`}><header className="pc-window">Desktop for Step Code
+  return <div className={`app pc-preview${cardsPreview ? ' pc-cards-preview' : ''}${wide ? ' pc-sidebar-open' : ''}`}><header className="pc-window">Desktop for Step Code
     <span className="pc-preview-label">{metadataPreview ? language === 'zh' ? '插件信息预览 · 模拟数据' : 'Plugin metadata · simulated data'
       : hostPreview ? language === 'zh' ? '宿主模型设置 · 模拟数据' : 'Host model settings · simulated data'
+      : cardsPreview ? language === 'zh' ? '卡片预览 · 模拟状态' : 'Card preview · Simulated states'
       : updatePreview || nativeUpdates ? language === 'zh' ? '插件更新预览 · 模拟数据' : 'Plugin updates · simulated data' : '插件文档预览'}</span>
     {hostPreview && <div className="pc-theme-select"><button type="button" onClick={() => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', false)}>
       {language === 'zh' ? '切换明暗主题' : 'Toggle theme'}</button><button type="button" onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}>{language === 'zh' ? 'English' : '中文'}</button></div>}
@@ -649,11 +675,28 @@ function Fixture() {
         data-tooltip={language === 'zh' ? '切换为英文' : 'Switch to Chinese'}
         onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}><Languages size={15}/></button>
     </div>}
-    {updatePreview && <PluginUpdatePreviewControls language={language} onLanguage={setLanguage} preview={updateState}/>}</header>
+    {updatePreview && <PluginUpdatePreviewControls language={language} onLanguage={setLanguage} preview={updateState}/>}
+    {cardsPreview && <div className="pc-cards-preview-controls">
+      <div className="first-run-segmented" role="group" aria-label={language === 'zh' ? '卡片布局' : 'Card layout'}>
+        <button type="button" aria-pressed={!compactCards} onClick={() => setCompactCards(false)}>{language === 'zh' ? '当前' : 'Current'}</button>
+        <button type="button" aria-pressed={compactCards} onClick={() => setCompactCards(true)}>{language === 'zh' ? '紧凑' : 'Compact'}</button>
+      </div>
+      <button className="icon-button" type="button" aria-label={language === 'zh' ? '切换明暗主题' : 'Toggle light and dark'}
+        onClick={() => { setDark(!dark); applyTheme(dark ? 'original-light' : 'original-dark', false, '#d18457'); }}>
+        {dark ? <Sun size={15}/> : <Moon size={15}/>}</button>
+      <button className="icon-button" type="button" aria-label={language === 'zh' ? '切换为英文' : 'Switch to Chinese'}
+        onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}><Languages size={15}/></button>
+    </div>}</header>
     <aside className="sidebar"><SidebarTaskActions selected={false} pluginsSelected={active} onNewSession={() => setActive(false)}
       onScheduledTasks={() => setActive(false)} onPlugins={() => setActive(value => !value)}/></aside>
-    <main><PluginCenter key={updatePreview ? updateState.revision : revision} bridge={bridge} active={active} language={language} busy={false}
-      currentVersion={metadataPreview ? '0.6.0' : undefined}
+    <main>
+      <PluginCenter key={updatePreview ? updateState.revision : revision} bridge={bridge} active={active} language={language} busy={false}
+      currentVersion={cardsPreview ? '1.0.5' : metadataPreview ? '0.6.0' : undefined}
+      installedCardLayout={!compactCards ? 'original' : undefined}
+      onOpenFrontendSidebar={cardsPreview ? async (_ref, entry) => {
+        frontendRuns = [{ id: 'fixture-stepaudio', entry, surface: 'sidebar' }];
+        return structuredClone(frontendRuns);
+      } : undefined}
       updates={updatePreview ? updateState.updates : undefined} runtimeId={hostRuntime} settings={{ mcp: {} }}
       onOpenSession={async id => { openedSession = id; setActive(false); }}
       onChanged={async () => { if (preparationRefresh) { preparationRefreshes++; await preparationRefresh; } }}

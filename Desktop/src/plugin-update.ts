@@ -27,11 +27,13 @@ export interface PluginUpdateOperation {
   id: string; pluginId: string; version: string;
   phase: 'waiting' | 'cancelled' | 'releasing' | 'applying' | 'restoring' | 'done' | 'attention';
   installation: 'unchanged' | 'committed' | 'unknown';
-  sessions: (PluginUpdateSession & { restoration: 'pending' | 'restored' | 'failed' | 'unknown' | 'untouched';
+  sessions: (PluginUpdateSession & { restoration: 'pending' | 'restored' | 'reconnected' | 'failed' | 'unknown' | 'untouched';
     remote?: 'paused' | 'restored' | 'not-restored' })[];
   warnings: string[];
   error?: string;
 }
+export const pluginUpdateSessionRecovered = (item: { restoration: unknown }) =>
+  item.restoration === 'restored' || item.restoration === 'reconnected';
 export const pluginRemovalInProgress = (operation?: PluginUpdateOperation) =>
   operation?.phase === 'waiting' || operation?.phase === 'releasing'
   || operation?.phase === 'applying' || operation?.phase === 'restoring';

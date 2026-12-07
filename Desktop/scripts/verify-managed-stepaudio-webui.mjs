@@ -93,7 +93,7 @@ try {
   await main.locator('.pc-source-form').getByRole('button', { name: 'Add', exact: true }).click();
   await main.locator('.pc-source-form').waitFor({ state: 'detached' });
   await main.getByRole('tab', { name: 'Discover', exact: true }).click();
-  await main.getByRole('textbox', { name: 'Search plugins', exact: true }).fill(id);
+  await main.getByRole('searchbox', { name: 'Search plugins', exact: true }).fill(id);
   await main.locator('.pc-plugin-row').filter({ hasText: manifest.name }).getByRole('button', { name: 'Install', exact: true }).click();
   const confirmation = main.getByRole('dialog', { name: `Install ${manifest.name}?`, exact: true });
   await confirmation.getByRole('button', { name: 'Install plugin', exact: true }).click();

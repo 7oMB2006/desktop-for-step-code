@@ -536,10 +536,12 @@ try {
     }
     if (width === 1440 && colorScheme === 'light') {
       const directory = page.getByRole('region', { name: '项目与会话' });
-      const fresh = directory.getByRole('button', { name: '在 发布文档 新建会话' });
+      const project = directory.getByRole('region', { name: '发布文档', exact: true });
+      const fresh = project.getByRole('button', { name: '在 发布文档 新建会话' });
+      const newChat = project.locator('button.web-session-link').filter({ has: page.getByText('新会话', { exact: true }) });
       await fresh.click();
       await page.locator('.web-home h2').getByText('发布文档', { exact: true }).waitFor();
-      assert.equal(await directory.getByRole('button', { name: '新会话', exact: true }).count(), 0, 'opening a proposal creates no session');
+      assert.equal(await newChat.count(), 0, 'opening a proposal creates no session');
       const sendPath = '**/api/project/phone-reference/send';
       let sends = 0;
       await page.route(sendPath, async route => {
@@ -556,10 +558,12 @@ try {
       await page.getByRole('button', { name: '重新连接' }).click();
       await page.getByRole('button', { name: '查回执' }).click();
       await page.getByText('这条消息只能交付一次', { exact: true }).waitFor();
+      // The row's accessible name can still include the last observed task status.
+      await newChat.and(project.locator('[aria-current="page"]')).waitFor();
       await page.getByText('核对完成。可在右侧查看任务清单与本轮变更。', { exact: true }).waitFor();
       assert.equal(await page.getByText('这条消息只能交付一次', { exact: true }).count(), 1);
       assert.equal(sends, 1);
-      assert.equal(await directory.getByRole('button', { name: '新会话', exact: true }).count(), 1);
+      assert.equal(await newChat.count(), 1);
       const switchSession = async name => {
         await directory.getByRole('searchbox').fill(name);
         // The row's accessible name also announces the current activity.

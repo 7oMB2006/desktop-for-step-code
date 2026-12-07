@@ -197,6 +197,10 @@ try {
   assert.equal(peerDeliveries, 2);
   assert.deepEqual(peerModels, ['fixture', 'fixture-next'], 'busy peer follow-up applies the pending model before its first request');
   await page.waitForFunction(async id => {
+    // The previous turn can be unread before Electron sees the queued turn start.
+    const reading = await window.desktop.sessionReading(id);
+    if (!reading?.messages?.some(message => message.role === 'assistant' && message.content.some(block =>
+      block.type === 'text' && block.text === 'Peer receipt 2'))) return false;
     const snapshot = await window.desktop.snapshot();
     return snapshot.runtimes.every(runtime => runtime.status !== 'running') && snapshot.unreadSessionIds.includes(id);
   }, targetId);

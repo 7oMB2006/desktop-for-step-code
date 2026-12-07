@@ -1,0 +1,29 @@
+.pc-center { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 28px 32px 0; }
+.pc-center[data-level=detail] { padding-top: 16px; }
+.pc-page-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+.pc-page-header > div { display: flex; align-items: center; gap: 12px; }
+.pc-page-header h1 { font-size: 23px; margin: 0; font-weight: 600; }
+.pc-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin-top: 3px; }
+.pc-catalog-toolbar { gap: 28px; border-bottom: 1px solid var(--border); flex-shrink: 0; padding: 0 4px; }
+.pc-catalog-tabs { display: flex; gap: 4px; flex-shrink: 0; padding: 4px 0 10px; --tab-indicator-bottom: -10px; }
+.pc-catalog-tabs > button { gap: 6px; font-size: 13px; }
+.pc-catalog-tabs > button > span { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.pc-search { margin: 0 0 7px auto; display: flex; align-items: center; gap: 7px; color: var(--muted); position: relative; width: 200px; }
+.pc-search input { width: 100%; padding: 7px 28px 7px 8px; background: transparent; font-size: 12px; }
+.pc-search > .icon-button { position: absolute; right: 1px; width: 26px; }
+.pc-catalog-body { display: flex; flex: 1; min-height: 0; }
+.pc-plugin-list { display: flex; flex-direction: column; width: 100%; padding: 24px 4px 20px; min-height: 0; overflow-y: auto; scroll-padding: 6px; }
+.pc-sources { flex: 1; min-height: 0; overflow-y: auto; padding: 26px 4px; }
+@media (max-width: 1200px) { .pc-center { padding: 24px 22px 0; } }
+@media (max-width: 1000px) { .pc-center { padding: 24px 24px 0; } }
+@media (max-width: 740px) {
+  .pc-center { padding: 22px 16px 0; }
+  .pc-page-header { margin-bottom: 18px; }
+  .pc-page-header h1 { font-size: 21px; }
+  .pc-catalog-toolbar { gap: 8px; flex-wrap: wrap; }
+  .pc-catalog-tabs { flex: 1; }
+  .pc-search { width: 100%; margin: 4px 0 12px; }
+  .pc-search input { background: var(--bg); }
+  .pc-plugin-list { padding-top: 20px; }
+  .pc-sources { padding-top: 22px; }
+}

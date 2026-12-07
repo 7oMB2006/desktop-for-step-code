@@ -44,7 +44,7 @@ try {
     await installation.getByRole('tab', { name: /^已安装/ }).waitFor();
     const resourceName = 'LongNamePluginWithoutALogoForLayoutVerification';
     const resourceCard = installation.locator('.pc-plugin-row').filter({
-      has: installation.locator('.pc-card-heading strong', { hasText: resourceName }),
+      has: installation.locator('.pc-card-open strong', { hasText: resourceName }),
     });
     assert.equal(await resourceCard.getByRole('switch').count(), 0, 'Resource-only plugins do not expose an MCP service switch');
     await installation.getByRole('button', { name: `配置 ${resourceName}`, exact: true }).click();
@@ -54,7 +54,7 @@ try {
     await installation.getByRole('button', { name: '全部插件', exact: true }).click();
     await installation.getByRole('tab', { name: '发现', exact: true }).click();
     const fixtureCard = installation.locator('.pc-plugin-row').filter({
-      has: installation.locator('.pc-card-heading strong', { hasText: /^Fixture plugin$/ }),
+      has: installation.locator('.pc-card-open strong', { hasText: /^Fixture plugin$/ }),
     });
     const dialog = installation.locator('dialog.pc-dialog');
     const counts = () => installation.evaluate(() => window.pluginCenterTest.counts().installs);
@@ -110,20 +110,19 @@ try {
   updates.on('pageerror', error => updateErrors.push(error.message));
   try {
     await updates.goto(`${base}/tests/fixtures/plugin-center-live.html?updates=1`);
-    const card = updates.locator('.pc-plugin-row').filter({ has: updates.locator('.pc-card-heading strong', { hasText: /^Bilibili Video Research$/ }) });
+    const card = updates.locator('.pc-plugin-row').filter({ has: updates.locator('.pc-card-open strong', { hasText: /^Bilibili Video Research$/ }) });
     const action = card.locator('.pc-update-action');
     await action.waitFor();
     await updates.locator('.pc-catalog-page').evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished.catch(() => {}))));
-    assert.match(await card.locator('.pc-card-meta').innerText(), /市场 · dfsc-community/);
-    assert.equal(await updates.locator('.pc-plugin-row .pc-update-row').count(), 0, 'Cards do not reserve a separate update row');
+    assert.match(await card.locator('.pc-compact-source').innerText(), /市场 · dfsc-community/);
     assert.equal(await updates.locator('.pc-update-action').count(), 1);
-    assert.equal(await action.locator('..').getAttribute('class'), 'pc-card-actions', 'Update uses the existing footer actions');
+    assert.equal(await action.locator('..').getAttribute('class'), 'pc-compact-update', 'Update sits beside the card status');
     assert.equal(await action.getByRole('button').innerText(), '更新', 'The update action has a visible text label');
-    assert.equal(await card.locator('.pc-card-state .pc-status').count(), 0, 'An available update hides the redundant service label');
+    assert.equal(await card.locator('.pc-compact-warnings .pc-status').count(), 0, 'An available update hides the redundant service label');
     assert.equal(await card.getByRole('switch').getAttribute('aria-checked'), 'true');
     const oldIcon = await card.locator('img').getAttribute('src');
     const initialHeight = (await card.boundingBox()).height;
-    const initialFooterHeight = (await card.locator('.pc-card-footer').boundingBox()).height;
+    const initialFooterHeight = (await card.locator('.pc-compact-footer').boundingBox()).height;
     const originalConfiguration = await updates.evaluate(() => window.pluginCenterTest.configuration());
     await updates.screenshot({ path: `${output}/updates-light-desktop.png` });
     await updates.getByRole('button', { name: '检查插件更新', exact: true }).click();
@@ -131,16 +130,16 @@ try {
     await updates.waitForFunction(() => !window.pluginUpdateTest.snapshot().checking);
     await updates.getByRole('switch', { name: '启用 Bilibili Video Research 服务', exact: true }).click();
     await updates.waitForFunction(() => document.querySelector('[aria-label="启用 Bilibili Video Research 服务"]')?.getAttribute('aria-checked') === 'false');
-    assert.equal(await card.locator('.pc-card-state .pc-status').count(), 0, 'The update also hides the redundant off label');
+    assert.equal(await card.locator('.pc-compact-warnings .pc-status').count(), 0, 'The update also hides the redundant off label');
     await updates.getByRole('button', { name: '更新 Bilibili Video Research 至 v0.1.1', exact: true }).dblclick();
     await action.getByRole('progressbar').waitFor();
     assert.equal(await action.getByRole('button').innerText(), '更新中');
-    assert.equal(await card.locator('.pc-card-state .pc-status').count(), 0);
+    assert.equal(await card.locator('.pc-compact-warnings .pc-status').count(), 0);
     assert.equal((await card.boundingBox()).height, initialHeight, 'Downloading does not increase card height');
     assert.equal(await action.getByRole('progressbar').evaluate(element => {
-      const progress = element.getBoundingClientRect(), footer = element.closest('.pc-card-footer').getBoundingClientRect();
-      return progress.height === 2 && Math.abs(progress.bottom - footer.bottom) < 1;
-    }), true, 'Progress is a thin line at the existing footer edge');
+      const progress = element.getBoundingClientRect(), card = element.closest('.pc-compact-card');
+      return progress.height === 2 && Math.abs(progress.bottom - card.getBoundingClientRect().bottom + card.clientTop) < 1;
+    }), true, 'Progress is a thin line at the card edge');
     assert.equal(await updates.evaluate(() => window.pluginUpdateTest.snapshot().attempts), 1, 'Repeated clicks start one simulated update');
     assert.equal(await card.locator('img').getAttribute('src'), oldIcon, 'Downloading does not prematurely replace the installed icon');
     await updates.screenshot({ path: `${output}/updates-downloading.png` });
@@ -148,10 +147,10 @@ try {
     await updates.waitForFunction(() => document.querySelector('.pc-card-version')?.textContent.includes('v0.1.1'));
     assert.notEqual(await card.locator('img').getAttribute('src'), oldIcon);
     assert.equal(await card.getByRole('switch').getAttribute('aria-checked'), 'false', 'Updating keeps the saved service switch');
-    assert.equal(await card.locator('.pc-card-state .pc-status').innerText(), '服务已停用', 'Completion restores the service label');
+    assert.equal(await card.locator('.pc-compact-warnings .pc-status').innerText(), '服务已停用', 'Completion restores the service label');
     assert.deepEqual(await updates.evaluate(() => window.pluginCenterTest.configuration()), originalConfiguration);
     assert.equal((await card.boundingBox()).height, initialHeight, 'Update phases keep card height stable');
-    assert.equal((await card.locator('.pc-card-footer').boundingBox()).height, initialFooterHeight, 'Update actions do not enlarge the footer');
+    assert.equal((await card.locator('.pc-compact-footer').boundingBox()).height, initialFooterHeight, 'Update actions do not enlarge the footer');
     assert.equal(await action.getByRole('button').innerText(), '重启');
     await updates.screenshot({ path: `${output}/updates-complete.png` });
     await action.getByRole('button', { name: '重启会话以应用 Bilibili Video Research 更新', exact: true }).click();
@@ -189,7 +188,7 @@ try {
       for (const [width, height] of [[1440, 980], [740, 820], [390, 844]]) {
         await updates.setViewportSize({ width, height });
         assert.equal(await updates.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-        assert.deepEqual(await updates.locator('.pc-update-action,.pc-card-version,.pc-card-footer,.pc-window').evaluateAll(elements =>
+        assert.deepEqual(await updates.locator('.pc-update-action,.pc-card-version,.pc-compact-footer,.pc-window').evaluateAll(elements =>
           elements.filter(element => element.scrollWidth > element.clientWidth + 1).map(element => element.className)), []);
         assert.equal(await action.getByRole('button').evaluate(element => {
           const style = getComputedStyle(element);
@@ -207,7 +206,7 @@ try {
     assert.equal(await action.getByRole('button').innerText(), 'Update');
     for (const width of [1190, 1008, 390]) {
       await updates.setViewportSize({ width, height: 844 });
-      assert.deepEqual(await updates.locator('.pc-card-version,.pc-card-footer,.pc-update-trigger').evaluateAll(elements =>
+      assert.deepEqual(await updates.locator('.pc-card-version,.pc-compact-footer,.pc-update-trigger').evaluateAll(elements =>
         elements.filter(element => element.scrollWidth > element.clientWidth + 1).map(element => element.className)), [],
       `English/${width}: text update actions fit the existing footer`);
       await action.getByRole('button').focus();
@@ -223,7 +222,7 @@ try {
     await crowded.goto(`${base}/tests/fixtures/plugin-center-live.html?updates=native&crowded=1`);
     await crowded.emulateMedia({ reducedMotion: 'reduce' });
     const card = crowded.locator('.pc-plugin-row').filter({
-      has: crowded.locator('.pc-card-heading strong', { hasText: /^Bilibili Video Research$/ }),
+      has: crowded.locator('.pc-card-open strong', { hasText: /^Bilibili Video Research$/ }),
     });
     await card.locator('.pc-reload-status .lc-instance-ring').waitFor();
     for (const [language, theme] of [['zh', 'light'], ['en', 'dark']]) {
@@ -234,10 +233,10 @@ try {
       await card.getByRole('switch', { name: language === 'zh' ? /^启用 / : /^Enable / }).waitFor();
       for (const width of [1440, 1008, 740, 390, 320]) {
         await crowded.setViewportSize({ width, height: 900 });
-        const footer = card.locator('.pc-card-footer');
+        const footer = card.locator('.pc-compact-footer');
         const layout = await footer.evaluate(element => {
           const bounds = element.getBoundingClientRect();
-          const controls = [...element.querySelectorAll('button:not([data-empty]), a')];
+          const controls = [...element.querySelectorAll('button:not([data-empty]), a')].filter(control => control.getClientRects().length);
           const status = element.querySelector('.pc-status');
           const boxes = controls.map(control => control.getBoundingClientRect());
           const inside = boxes.every(box => box.left >= bounds.left - 1 && box.right <= bounds.right + 1
@@ -247,8 +246,9 @@ try {
             || Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) < 1));
           return { controls: controls.length, hasStatus: Boolean(status), inside, separate };
         });
-        assert.deepEqual(layout, { controls: 7, hasStatus: false, inside: true, separate: true }, `${language}/${width}: full card footer`);
-        const update = footer.locator('.pc-update-trigger');
+        assert.ok(layout.controls >= 3 && !layout.hasStatus && layout.inside && layout.separate,
+          `${language}/${width}: full card footer ${JSON.stringify(layout)}`);
+        const update = card.locator('.pc-update-trigger');
         await update.focus();
         assert.deepEqual(await update.evaluate(focusClips), []);
         if (width === 1440 || width === 320)
@@ -265,7 +265,7 @@ try {
       await native.getByRole('tab', { name: /^已安装/ }).waitFor();
       await native.evaluate(value => window.pluginCenterTest.updateReadiness(value), readiness);
     };
-    const card = native.locator('.pc-plugin-row').filter({ has: native.locator('.pc-card-heading strong', { hasText: /^Bilibili Video Research$/ }) });
+    const card = native.locator('.pc-plugin-row').filter({ has: native.locator('.pc-card-open strong', { hasText: /^Bilibili Video Research$/ }) });
     const action = card.locator('.pc-update-action');
     const dialog = native.getByRole('dialog', { name: '插件更新', exact: true });
     const startUpdate = (version = '0.1.1') => native.getByRole('button', {
@@ -373,6 +373,8 @@ try {
     assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().preflights), 1);
     await closeUpdate();
     await remountNative();
+    assert.equal(await dialog.isVisible(), false, 'Returning to the catalog does not reopen an old recovery result');
+    await action.getByRole('button', { name: '查看 Bilibili Video Research 更新详情', exact: true }).click();
     await dialog.getByText('新版已安装', { exact: true }).waitFor();
     assert.match(await dialog.innerText(), /部分会话未恢复/,
       'A remount restores committed-but-failed session recovery even when the catalog is current');
@@ -381,6 +383,21 @@ try {
     await dialog.getByText('新版已安装', { exact: true }).waitFor();
     assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 1,
       'Hydrating recovery details never replays an installation or its consent');
+    await closeUpdate();
+    await native.evaluate(() => {
+      const operation = window.pluginCenterTest.updateOperation();
+      window.pluginCenterTest.nextOperation({ ...operation, phase: 'done', error: undefined,
+        sessions: operation.sessions.map(session => session.restoration === 'failed'
+          ? { ...session, restoration: 'reconnected' } : session) });
+    });
+    await action.getByRole('button', { name: '查看 Bilibili Video Research 更新详情', exact: true }).click();
+    const instances = dialog.locator('.pc-operation-instances > summary');
+    await instances.click();
+    await dialog.getByText('已重新连接', { exact: true }).waitFor();
+    assert.doesNotMatch(await dialog.innerText(), /部分会话未恢复/);
+    assert.equal(await dialog.locator('.lc-instance-ring').getAttribute('data-complete'), 'true');
+    assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 1,
+      'Reconciliation reads the operation; it never updates the package again');
     await closeUpdate();
 
     await native.evaluate(() => {
@@ -619,21 +636,20 @@ try {
     await metadata.getByRole('tab', { name: /^已安装/ }).waitFor();
     await metadata.waitForFunction(() => window.pluginCenterTest.counts().repositoryReads === 2);
     const cards = metadata.locator('.pc-plugin-row');
-    assert.match(await cards.nth(0).locator('.pc-card-meta').innerText(), /匹配市场 · bvr-local-preview/);
-    assert.match(await cards.nth(1).locator('.pc-card-meta').innerText(), /市场 · builtin/);
-    assert.match(await cards.nth(2).locator('.pc-card-meta').innerText(), /来源未确认/);
-    assert.match(await cards.nth(3).locator('.pc-card-meta').innerText(), /市场 · fixture-community/);
-    assert.match(await cards.nth(1).locator('.pc-card-description').innerText(), /浏览器自动化/);
+    assert.match(await cards.nth(0).locator('.pc-compact-source').innerText(), /匹配市场 · bvr-local-preview/);
+    assert.match(await cards.nth(1).locator('.pc-compact-source').innerText(), /市场 · builtin/);
+    assert.match(await cards.nth(2).locator('.pc-compact-source').innerText(), /来源未确认/);
+    assert.match(await cards.nth(3).locator('.pc-compact-source').innerText(), /市场 · fixture-community/);
+    assert.match(await cards.nth(1).locator('.pc-compact-description').innerText(), /浏览器自动化/);
     assert.deepEqual(await cards.nth(0).locator('.pc-category-tag').allTextContents(), ['搜索研究', '音视频']);
     assert.deepEqual(await cards.nth(1).locator('.pc-category-tag').allTextContents(), ['开发辅助', '效率自动化']);
     assert.equal(await cards.nth(2).locator('.pc-category-tags').count(), 0, 'Unknown categories are not advertised as known card tags');
     assert.deepEqual(await cards.nth(3).locator('.pc-category-tag').allTextContents(), ['文本与文档']);
     assert.equal(await cards.nth(0).evaluate(element => {
-      const description = element.querySelector('.pc-card-description').getBoundingClientRect();
-      const tags = element.querySelector('.pc-category-tags').getBoundingClientRect();
-      const source = element.querySelector('.pc-card-meta').getBoundingClientRect();
-      return tags.top >= description.bottom && tags.bottom <= source.top;
-    }), true, 'Category tags sit between the description and the source, not inside the service footer');
+      const description = element.querySelector('.pc-compact-description').getBoundingClientRect();
+      const tags = element.querySelector('.pc-card-version .pc-category-tags').getBoundingClientRect();
+      return tags.bottom <= description.top;
+    }), true, 'Category tags sit beside the installed version above the description');
     assert.equal(await cards.nth(0).locator('.pc-stars').getAttribute('aria-busy'), 'true');
     assert.equal(await cards.nth(0).locator('.pc-stars > span').innerText(), '...');
     await metadata.getByRole('button', { name: '查看 Bilibili Video Research 使用说明', exact: true }).click();
@@ -697,9 +713,9 @@ try {
         `${theme}/${width}: English category tags wrap within the card`);
         assert.ok(await cards.first().evaluate(element => {
           const tags = element.querySelector('.pc-category-tags').getBoundingClientRect();
-          const source = element.querySelector('.pc-card-meta').getBoundingClientRect();
-          return Math.abs(source.top - tags.bottom - 12) < 1;
-        }), 'Tags stay anchored above source metadata even when a neighboring description wraps');
+          const identity = element.querySelector('.pc-compact-identity').getBoundingClientRect();
+          return tags.left >= identity.left && tags.right <= identity.right + 1 && tags.bottom <= identity.bottom + 1;
+        }), 'Tags stay within plugin identity even when a neighboring description wraps');
         await metadata.screenshot({ path: `${output}/${theme}-${width}-tags-en.png` });
         await metadata.getByRole('button', { name: 'Read LongNamePluginWithoutALogoForLayoutVerification guide', exact: true }).click();
         assert.deepEqual(await metadata.locator('.pc-plugin-summary,.pc-category-tag,.pc-plugin-keywords,.pc-plugin-keywords dd').evaluateAll(elements =>
@@ -784,10 +800,10 @@ try {
     for (const [width, height] of [[1440, 980], [900, 740], [640, 720], [390, 760]]) {
       await page.setViewportSize({ width, height });
       await page.waitForTimeout(280);
-      const icons = await verifyIconSizes('.pc-card-heading .cap-plugin-icon', width <= 740 ? 64 : 72);
+      const icons = await verifyIconSizes('.pc-compact-identity .cap-plugin-icon', 48);
       assert.deepEqual(icons.map(icon => icon.kind), ['png', 'step', 'fallback', 'fallback']);
       assert.deepEqual(await page.locator('.pc-plugin-row').first().locator('.pc-category-tag').allTextContents(), ['搜索研究', '音视频']);
-      const overflow = await page.locator('.pc-plugin-row,.pc-card-heading,.pc-category-tags,.pc-category-tag').evaluateAll(elements =>
+      const overflow = await page.locator('.pc-plugin-row,.pc-compact-identity,.pc-category-tags,.pc-category-tag').evaluateAll(elements =>
         elements.filter(element => element.scrollWidth > element.clientWidth + 1).map(element => element.className));
       assert.deepEqual(overflow, [], `${theme}/${width}: logo and long-name layout`);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

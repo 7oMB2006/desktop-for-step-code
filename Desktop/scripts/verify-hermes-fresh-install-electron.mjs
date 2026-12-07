@@ -237,7 +237,7 @@ try {
   assertPackage(available.package, 'marketplace');
   await main.getByRole('button', { name: '插件市场', exact: true }).click();
   await center().getByRole('tab', { name: /^发现/u }).click();
-  await center().getByRole('textbox', { name: '搜索插件', exact: true }).fill(manifest.id);
+  await center().getByRole('searchbox', { name: '搜索插件', exact: true }).fill(manifest.id);
   const card = center().locator('.pc-plugin-row').filter({ hasText: manifest.name });
   await assertMetadata(card, 'card');
   await assertImage(card.locator('.cap-plugin-icon img:visible'), manifest.icon, 'marketplace-avatar', 72);
@@ -267,7 +267,7 @@ try {
   assert.equal(await dependencyButton.getAttribute('aria-controls'), await dependencyPopover.getAttribute('id'));
   assert.equal(await dependencyPopover.evaluate(element => element.matches(':popover-open')), true);
   const directClickEvents = await main.evaluate(() => globalThis.freshInstallDisclosureEvents);
-  await center().getByRole('textbox', { name: '搜索插件', exact: true })
+  await center().getByRole('searchbox', { name: '搜索插件', exact: true })
     .evaluate(element => element.dispatchEvent(new Event('scroll')));
   await settleLayout(dependencyPopover);
   assert.equal(await dependencyPopover.isVisible(), true, 'Unrelated input scrolling must not dismiss the dependency dialog');

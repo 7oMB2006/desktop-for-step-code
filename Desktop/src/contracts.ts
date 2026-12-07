@@ -192,6 +192,8 @@ export interface PluginWindowSnapshot {
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
+  pluginWebuiOpen?(input: { ref: string; context: number }): Promise<PluginSidebarSnapshot>;
+  pluginWebuiService?(input: import('./capabilities').PluginWebuiServiceAction): Promise<import('./capabilities').PluginWebuiServiceState>;
   onPluginFrontendsChanged?(callback: () => void): () => void;
   pluginSidebarList?(): Promise<PluginSidebarSnapshot>;
   pluginSidebarLayout?(bounds: BrowserBounds | null, context: number): Promise<void>;
@@ -420,7 +422,7 @@ export type BrowserAction = 'navigate' | 'back' | 'forward' | 'reload' | 'stop' 
 export interface BrowserBounds { x: number; y: number; width: number; height: number }
 export interface PluginSidebarSnapshot {
   revision: number; owner?: string; context: number; activeId?: string;
-  tabs: { id: string; installationId: string; entry: string; title: string; loading: boolean; error?: string }[];
+  tabs: { id: string; installationId: string; entry: string; title: string; loading: boolean; error?: string; managed?: true }[];
 }
 export type BrowserProfile = 'personal' | 'agent';
 export type BrowserPresetMode = 'anonymous' | 'agent';

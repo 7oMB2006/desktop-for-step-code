@@ -1,0 +1,203 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { connect } from 'node:net';
+import { join } from 'node:path';
+import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
+import { optionalFile, plainFile, writePrivateData } from './plugin-files.mjs';
+import { issuePluginWebuiTicket } from './plugin-webui-launch';
+import { capabilityFailureCode } from './capability-failure.mjs';
+
+type Target = { id: string; instance: string; fingerprint: string; root: string; port: number; entry: string;
+  settings?: { protocol: string; request: (body: unknown, alive: () => boolean) => Promise<unknown> } };
+type Service = { target: Target; port: number; key: Buffer; child: ChildProcess; exited: Promise<void> };
+const fail = (code: string) => new Error(`capability:${code}`);
+const validPort = (port: unknown): port is number => typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
+const validInstance = (value: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(value);
+
+function occupied(port: number) {
+  return new Promise<boolean>(resolve => {
+    const socket = connect({ host: '127.0.0.1', port, timeout: 500 });
+    const finish = (value: boolean) => { socket.destroy(); resolve(value); };
+    socket.once('connect', () => finish(true));
+    socket.once('error', error => finish((error as NodeJS.ErrnoException).code !== 'ECONNREFUSED'));
+    socket.once('timeout', () => finish(true));
+  });
+}
+
+async function waitForExit(service: Service, timeout: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([service.exited.then(() => true),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeout); })]);
+  } finally { clearTimeout(timer); }
+}
+
+// CapabilityService serializes operations with verified installation reads and package mutations.
+export class PluginWebuiServices {
+  private readonly active = new Map<string, Service>();
+  private readonly owned = new Set<Service>();
+  constructor(private readonly root: string, private readonly node: string,
+    private readonly onExit?: (instance: string, port: number) => void) {}
+
+  private directory(instance: string) {
+    if (!validInstance(instance)) throw fail('stale');
+    return `desktop-plugins/webui-managed/${instance}`;
+  }
+
+  private async saved(target: Target) {
+    const path = `${this.directory(target.instance)}/port.json`;
+    const bytes = await optionalFile(this.root, path, 256);
+    if (!bytes) return { path, port: null, exists: false };
+    let record;
+    try { record = JSON.parse(bytes.toString('utf8')); } catch { throw fail('storage'); }
+    if (record?.version !== 1 || record.port !== null && !validPort(record.port)) throw fail('storage');
+    return { path, port: record.port as number | null, exists: true };
+  }
+
+  private current(instance: string, fingerprint: string) {
+    const service = this.active.get(instance);
+    if (service && service.target.fingerprint !== fingerprint) throw fail('stale');
+    if (service && service.child.exitCode === null && service.child.signalCode === null) return service;
+  }
+
+  async ticket(instance: string, fingerprint: string) {
+    const service = this.current(instance, fingerprint);
+    if (!service) return;
+    return { port: service.port, ticket: await issuePluginWebuiTicket(instance, service.port, service.key) };
+  }
+
+  assertUnused(id: string) {
+    if ([...this.owned].some(service => service.target.id === id)) throw fail('webui-in-use');
+  }
+
+  private async spawn(target: Target, port: number) {
+    await plainFile(target.root, target.entry, 16 * 1024 * 1024);
+    const profile = join(this.root, this.directory(target.instance), 'profile');
+    await mkdir(profile, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
+    const info = await lstat(profile);
+    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(profile) !== profile) throw fail('invalid-path');
+    const allowed = /^(?:systemroot|windir|path|tmp|temp|tmpdir|lang|lc_all|lc_ctype)$/iu;
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name)));
+    const key = randomBytes(32);
+    const child = spawn(this.node, [join(target.root, target.entry), '--dfsc-managed', '--port', String(port), '--profile', profile], {
+      cwd: target.root, windowsHide: true, env: { ...env, HOME: this.root, USERPROFILE: this.root },
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+    const exited = new Promise<void>(resolve => {
+      child.once('exit', () => resolve());
+      child.on('error', () => { if (child.pid === undefined) resolve(); });
+    });
+    const service = { child, target, port, key, exited };
+    this.owned.add(service);
+    child.on('error', () => {});
+    if (target.settings) {
+      let pending = false;
+      const alive = () => child.connected && child.exitCode === null && child.signalCode === null
+        && this.active.get(target.instance) === service;
+      child.on('message', value => {
+        const message = value as { type?: string; id?: number; body?: unknown } | null;
+        if (message?.type !== 'dfsc-webui-settings' || !Number.isSafeInteger(message.id)
+          || Object.keys(message).some(key => !['type', 'id', 'body'].includes(key))) return;
+        const send = (result: { data: unknown } | { error: string }) => {
+          if (child.connected) child.send({ type: 'dfsc-webui-settings-result', id: message.id, ...result }, () => {});
+        };
+        if (pending || !alive()) { send({ error: pending ? 'busy' : 'stale' }); return; }
+        pending = true;
+        void target.settings!.request(message.body, alive).then(data => send({ data }), error =>
+          send({ error: capabilityFailureCode(error) })).finally(() => { pending = false; });
+      });
+    }
+    void exited.then(() => {
+      this.owned.delete(service);
+      if (this.active.get(target.instance) === service) {
+        this.active.delete(target.instance);
+        this.onExit?.(target.instance, port);
+      }
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const startupError = () => finish('webui-start-failed');
+        const timeout = setTimeout(startupError, 10000);
+        const finish = (error?: string) => {
+          clearTimeout(timeout);
+          child.off('message', reply);
+          if (error) reject(fail(error)); else resolve();
+        };
+        const reply = (value: unknown) => {
+          const message = value as { type?: string; port?: number } | null;
+          if (message?.type === 'dfsc-webui-ready' && message.port === port) finish();
+          else if (message?.type === 'dfsc-webui-port-in-use') finish('webui-port-in-use');
+          else startupError();
+        };
+        child.on('message', reply);
+        void exited.then(startupError);
+        child.send({ type: 'dfsc-webui-init', instance: target.instance, fingerprint: target.fingerprint,
+          key: key.toString('base64url'), ...(target.settings ? { settings: target.settings.protocol } : {}) },
+        error => { if (error) startupError(); });
+      });
+      // Verify the actual HTTP listener, not just a claim on the child channel.
+      await issuePluginWebuiTicket(target.instance, port, key).catch(() => { throw fail('webui-start-failed'); });
+      return service;
+    } catch (error) { await this.stop(service); throw error; }
+  }
+
+  private async stop(service: Service) {
+    if (service.child.connected) service.child.disconnect();
+    if (await waitForExit(service, 1200)) return;
+    if (service.child.exitCode === null && service.child.signalCode === null) service.child.kill('SIGKILL');
+    if (!await waitForExit(service, 3000)) throw fail('webui-stop-failed');
+  }
+
+  close() { return Promise.all([...this.owned].map(service => this.stop(service))); }
+  closeInstance(instance: string) {
+    return Promise.all([...this.owned].filter(service => service.target.instance === instance).map(service => this.stop(service)));
+  }
+
+  async control(target: Target, input: PluginWebuiServiceAction): Promise<PluginWebuiServiceState> {
+    const { instance, fingerprint } = target;
+    let running = this.current(instance, fingerprint);
+    if (input.action === 'stop' && running) {
+      await this.stop(running);
+      running = undefined;
+    }
+    const saved = await this.saved(target);
+    const persist = (port: number | null) => writePrivateData(this.root, saved.path, { version: 1, port });
+    let customPort = saved.port;
+    if ('port' in input) {
+      if (input.port !== null && !validPort(input.port)) throw fail('invalid-input');
+      const port = input.port ?? target.port;
+      if (input.action === 'save') {
+        if (running) throw fail('busy');
+        await persist(input.port);
+      } else {
+        if (input.action === 'start' && running) throw fail('busy');
+        if (input.action === 'restart' && !running) throw fail('webui-offline');
+        if (!saved.exists) await persist(saved.port);
+        if (running?.port === port) {
+          await this.stop(running);
+          running = undefined;
+        }
+        const candidate = await this.spawn(target, port);
+        try {
+          if (input.port !== saved.port) await persist(input.port);
+          if (running) await this.stop(running);
+        } catch (error) {
+          await this.stop(candidate);
+          if (input.port !== saved.port) await persist(saved.port);
+          throw error;
+        }
+        this.active.set(instance, candidate);
+        running = this.current(instance, fingerprint);
+        if (!running) {
+          this.active.delete(instance);
+          throw fail('webui-start-failed');
+        }
+      }
+      customPort = input.port;
+    }
+    if (running) return { customPort, state: 'running', activePort: running.port };
+    const selected = customPort ?? target.port;
+    return { customPort, state: await occupied(selected) ? 'occupied' : 'stopped' };
+  }
+}

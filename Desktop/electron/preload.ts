@@ -48,6 +48,8 @@ const bridge: DesktopBridge = {
   surface: process.argv.includes('--desktop-plugin-window') ? 'plugin' : process.argv.includes('--desktop-mini-chat') ? 'mini' : 'main',
   pluginWindowOpen: input => invoke('pluginWindowOpen', input),
   pluginFrontend: input => invoke('pluginFrontend', input),
+  pluginWebuiOpen: input => invoke('pluginWebuiOpen', input),
+  pluginWebuiService: input => invoke('pluginWebuiService', input),
   pluginSidebarList: () => invoke('pluginSidebarList'),
   pluginSidebarLayout: (bounds, context) => invoke('pluginSidebarLayout', bounds, context),
   onPluginSidebarChanged: callback => {

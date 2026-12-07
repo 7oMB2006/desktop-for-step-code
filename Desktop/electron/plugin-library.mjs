@@ -148,6 +148,19 @@ function parseRequirements(value) {
   });
   return requirements;
 }
+export function parseWebui(value) {
+  onlyKeys(value, ['port', 'path', 'guide', 'auth', 'managedEntry']);
+  const { port, path = '/', guide, auth, managedEntry } = value;
+  if (!Number.isInteger(port) || port < 1 || port > 65535
+    || typeof path !== 'string' || path.length > 256 || /[^/a-zA-Z0-9_.~-]/u.test(path)
+    || !/^\/(?:[a-zA-Z0-9_.~-]+\/)*[a-zA-Z0-9_.~-]*$/u.test(path)
+    || path.split('/').some(segment => segment === '.' || segment === '..')
+    || auth !== 'local-ticket-v1' || typeof managedEntry !== 'string'
+    || !/^dist\/[a-zA-Z0-9_-]{1,100}\.mjs(?![\s\S])/u.test(managedEntry))
+    throw new PluginFileError('invalid-presentation');
+  return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry };
+}
+
 export function parsePresentation(value) {
   if (!object(value) || value.schemaVersion !== 1) throw new PluginFileError('invalid-presentation');
   const names = items => list(items).map(item => {
@@ -270,8 +283,17 @@ export class PluginLibrary {
           if (bytes) {
             const value = JSON.parse(bytes.toString('utf8'));
             if (!object(value)) throw new PluginFileError('invalid-presentation');
-            const { desktop, requirements, frontends, ...presentation } = value;
+            const { desktop, requirements, frontends, webui, ...presentation } = value;
             metadata = parsePresentation(presentation);
+            if (webui !== undefined && descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance) {
+              try {
+                const entry = parseWebui(webui);
+                await plainFile(root, entry.guide, 256 * 1024);
+                await plainFile(root, entry.managedEntry, 16 * 1024 * 1024);
+                metadata.webui = entry;
+                if (!partial) reference.allowed.add(entry.guide);
+              } catch { warnings.push('Invalid or unavailable managed WebUI.'); }
+            }
             if (frontends !== undefined) {
               try {
                 const entries = parseFrontends(frontends);

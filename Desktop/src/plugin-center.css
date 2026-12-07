@@ -556,3 +556,14 @@
 @media (prefers-reduced-motion: reduce) {
   .pc-preview *, .plugin-center *, .pc-dialog, .pc-dialog *, .pc-requirements-popover, .pc-requirements-popover * { animation: none!important; transition: none!important; }
 }
+.pc-webui-service { display: grid; gap: 12px; padding: 0 4px 16px; margin: 0 0 16px; border-bottom: 1px solid var(--border); }
+.pc-webui-status, .pc-webui-fields, .pc-webui-field, .pc-webui-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.pc-webui-status, .pc-webui-fields { font-size: 12px; }
+.pc-webui-status > span, .pc-webui-status code { color: var(--muted); overflow-wrap: anywhere; }
+.pc-webui-status > span[data-state="running"] { color: var(--ink); }
+.pc-webui-status code { margin-inline-start: auto; font-size: 11px; }
+.pc-webui-field.pc-field { margin: 0; }
+.pc-webui-field input { width: 6.5em; font-variant-numeric: tabular-nums; }
+.pc-webui-actions button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+.pc-webui-actions button[aria-disabled="true"] { opacity: .6; cursor: default; }
+.pc-webui-service .cap-error { margin: 0; }

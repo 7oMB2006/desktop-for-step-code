@@ -103,14 +103,17 @@ export class PluginHostBindingStore {
       if (!declaration.independentTools && snapshot.account && !Object.keys(snapshot.models).length) fail();
     }
     let configurationCurrent = snapshot.mode === 'follow' && snapshot.version === 2;
+    let configurationRevision = snapshot.configurationRevision;
     if (direct) {
       try {
         const configuration = await this.configurations.context(descriptor, scope);
         configurationCurrent = configuration.schema.consumer.server === snapshot.consumer
-          && configuration.committed && configuration.saved.revision === snapshot.configurationRevision;
+          && configuration.committed && (configuration.saved.revision === snapshot.configurationRevision
+            || receipt.id === 'dfsc-stepaudio' && configuration.saved.hostSelection === snapshot.revision);
+        if (configurationCurrent) configurationRevision = configuration.saved.revision;
       } catch { configurationCurrent = false; }
     }
-    return { ...snapshot, ...identity, configurationCurrent };
+    return { ...snapshot, ...identity, configurationCurrent, configurationRevision };
   }
   select(descriptor, input) {
     const operation = this.queue.then(() => this.write(descriptor, input));

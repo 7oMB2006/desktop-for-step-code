@@ -15,3 +15,4 @@ export class PluginLibrary {
   customBackgroundContext(ref: string): Promise<{ ref: string; instance: string }>;
   document(input: unknown, scope?: PackageReadScope): Promise<PluginDocument>;
 }
+export function parseWebui(value: unknown): NonNullable<import('../src/capabilities').PluginPackage['webui']>;

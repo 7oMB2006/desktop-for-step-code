@@ -48,6 +48,7 @@ import { createWebSearch, nativeStepSearch } from './web-search-service';
 import { BvrBridge } from './bvr-bridge';
 import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
+import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, withPluginHostAccount } from './plugin-host-account';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
@@ -5015,6 +5016,30 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try { return await capabilityService.hostSettings(args[0], method === 'pluginSaveHostSettings' ? args[0] : undefined); }
       catch (error) { throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed'); }
     }
+    case 'pluginHostApprove': {
+      const input = args[0];
+      if (surface !== 'main' || !input || typeof input !== 'object' || Array.isArray(input)
+        || Object.keys(input).some(key => key !== 'ref' && key !== 'approvalRef' && key !== 'capability')
+        || typeof input.ref !== 'string' || !input.ref || input.ref.length > 80
+        || typeof input.approvalRef !== 'string' || !/^[a-f0-9]{64}$/u.test(input.approvalRef)
+        || !CAPABILITIES.includes(input.capability)) throw new Error('capability:invalid-input');
+      const parent = window, generation = rendererGenerations.get(parent.webContents.id);
+      const current = () => !quitting && !quitPending && !settingsMutation && !updateInstalling
+        && !capabilityGate.active && !parent.isDestroyed() && rendererGenerations.get(parent.webContents.id) === generation;
+      if (!current()) throw new Error('capability:busy');
+      try {
+        const { binding } = await capabilityService.hostApprovalTarget(input.ref);
+        return await pluginHosts.approve(binding, input.approvalRef, input.capability, current);
+      } catch (error) {
+        if (error instanceof HostClientError) {
+          if (error.code === 'BUSY') throw new Error('capability:busy');
+          if (error.code === 'STALE_CONTEXT' || error.code === 'CAPABILITY_UNAVAILABLE' || error.code === 'AUTHORIZATION_REQUIRED')
+            throw new Error('capability:host-approval-stale');
+          if (error.code === 'TIMEOUT' || error.code === 'CANCELLED') throw new Error('capability:host-approval-expired');
+        }
+        throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed');
+      }
+    }
     case 'bvrConfiguration':
     case 'bvrSaveConfiguration':
     case 'bvrCheckEnvironment': {
@@ -5838,7 +5863,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
         'pluginRemovalWait', 'pluginRemovalCancelWait',

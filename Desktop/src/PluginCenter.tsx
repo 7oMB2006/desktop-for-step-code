@@ -33,6 +33,7 @@ import { PluginCatalogMessages } from './PluginCatalogMessages';
 import { WorkbenchSearch } from './WorkbenchSearch';
 import { IconButton } from './IconButton';
 import { PluginWebuiControls } from './PluginWebuiControls';
+import { DisclosureChevron } from './DisclosureChevron';
 import './plugin-center.css';
 import './text-tabs.css';
 
@@ -46,7 +47,7 @@ export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<imp
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
   | 'pluginHostSettings' | 'pluginSaveHostSettings'>
   & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge
-    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'platform'>>;
+    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'platform'>>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function PluginCategoryTags({ pkg, language, compact = false }: { pkg?: PluginPackage; language: string; compact?: boolean }) {
@@ -92,7 +93,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [loading, setLoading] = useState(false);
   const [pending, setPending] = useState(false);
   const [openingWebui, setOpeningWebui] = useState(false);
-  const [webuiFailure, setWebuiFailure] = useState<{ ref: string; message: string }>();
+  const [frontendFailure, setFrontendFailure] = useState<{ ref: string; message: string }>();
+  const [webuiSettingsFor, setWebuiSettingsFor] = useState<string>();
   const [error, setError] = useState('');
   const [warnings, setWarnings] = useState<string[]>([]);
   const [tab, setTab] = useState<PluginTab>('installed');
@@ -466,18 +468,30 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const configurationPackage = entry?.installed?.package;
   const webui = !entry?.available?.blocked && configurationPackage?.provenance === 'recorded'
     && bridge.pluginWebuiService && onOpenWebui ? configurationPackage.webui : undefined;
-  const openWebui = async () => {
-    if (!configurationPackage || !webui || !onOpenWebui || openingWebui || operationLocked) return;
-    setWebuiFailure(undefined);
-    setOpeningWebui(true);
-    try { await onOpenWebui(configurationPackage.ref); }
-    catch (failure) {
-      setWebuiFailure({ ref: configurationPackage.ref, message: capabilityErrorText(failure, language === 'zh') });
-      setDetailTab('webui');
-    } finally { setOpeningWebui(false); }
-  };
   const frontendPackage = bridge.pluginFrontend && !entry?.available?.blocked && configurationPackage?.provenance === 'recorded'
     && configurationPackage.frontends?.length ? configurationPackage : undefined;
+  const packagedEntries = frontendPackage?.frontends ?? [];
+  const frontendCount = packagedEntries.length + (webui ? 1 : 0);
+  const singleStatic = frontendCount === 1 && packagedEntries.length === 1 ? packagedEntries[0] : undefined;
+  const destinations = singleStatic?.surfaces.filter(surface =>
+    surface === 'sidebar' ? Boolean(onOpenFrontendSidebar) : surface !== 'floating' || bridge.platform === 'win32');
+  const openFrontendShortcut = async (web: boolean) => {
+    if (!configurationPackage || openingWebui || operationLocked) return;
+    if (!web && (!singleStatic || destinations?.length !== 1)) { setDetailTab('frontends'); return; }
+    setFrontendFailure(undefined);
+    setOpeningWebui(true);
+    try {
+      const ref = configurationPackage.ref;
+      const surface = destinations?.[0];
+      if (web && onOpenWebui) await onOpenWebui(ref);
+      else if (surface === 'sidebar' && singleStatic) await onOpenFrontendSidebar?.(ref, singleStatic.id);
+      else if (surface && singleStatic) await bridge.pluginFrontend?.({ action: 'open', ref, entry: singleStatic.id, surface });
+    }
+    catch (failure) {
+      setFrontendFailure({ ref: configurationPackage.ref, message: capabilityErrorText(failure, language === 'zh') });
+      setDetailTab('frontends');
+    } finally { setOpeningWebui(false); }
+  };
   const configurationLocked = operationLocked || busy && Boolean(isBvr || configurationPackage?.hostSettingsAvailable);
   const hasConfigurationForm = Boolean(isBvr || configurationPackage?.configurationAvailable || configurationPackage?.hostSettingsAvailable);
   const canEditBvr = Boolean(hasConfigurationForm && bvrState.ready);
@@ -855,16 +869,14 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
     ...(showHooksTab ? [['hooks', 'Hooks']] : []),
-    ...(frontendPackage ? [['frontends', t('前端', 'Frontends')]] : []),
-    ...(webui ? [['webui', 'WebUI']] : []),
+    ...(frontendCount ? [['frontends', t('前端', 'Frontends')]] : []),
     ...(entry?.package?.documentation.changelog ? [['updates', t('更新记录', 'Changelog')]] : [])];
   useEffect(() => {
     if (detailTab === 'updates' && !entry?.package?.documentation.changelog) setDetailTab('about');
     if (detailTab === 'capabilities' && isCustomBackground) setDetailTab('config');
     if (detailTab === 'hooks' && !showHooksTab) setDetailTab('config');
-    if (detailTab === 'frontends' && !frontendPackage) setDetailTab('about');
-    if (detailTab === 'webui' && !webui) setDetailTab('about');
-  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab, frontendPackage, webui]);
+    if (detailTab === 'frontends' && !frontendCount) setDetailTab('about');
+  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab, frontendCount]);
   const tabKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]'));
@@ -980,7 +992,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               const update = updates?.items[plugin.id];
               const actionableUpdate = update && !['current', 'unavailable'].includes(update.phase)
                 && (update.phase !== 'updated' || update.restartRequired || update.detailsAvailable) ? update : undefined;
-              const hasFrontend = bridge.pluginFrontend && item.package?.provenance === 'recorded' && item.package.frontends?.length;
+              const hasFrontend = !item.available?.blocked && item.package?.provenance === 'recorded'
+                && (bridge.pluginFrontend && item.package.frontends?.length || bridge.pluginWebuiService && onOpenWebui && item.package.webui);
               const repository = projectUrl(item);
               const removalPending = watchPluginId === plugin.id;
               const cannotRemove = nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: plugin.id });
@@ -1050,8 +1063,11 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             {onOpenDesktop && entry.installed.package?.provenance === 'recorded' && entry.installed.package.desktop &&
               <button type="button" disabled={operationLocked} onClick={() => navigate(() => onOpenDesktop(entry.installed!))}>
                 <ExternalLink size={15}/>{t('打开', 'Open')} {entry.installed.package.desktop.title}</button>}
-            {webui && <button type="button" disabled={operationLocked} aria-disabled={openingWebui}
-              onClick={() => void openWebui()}><Globe size={15}/>{openingWebui ? t('正在打开 WebUI', 'Opening WebUI') : t('打开 WebUI', 'Open WebUI')}</button>}
+            {frontendCount > 0 && <button type="button" disabled={operationLocked} aria-disabled={openingWebui}
+              onClick={() => void openFrontendShortcut(frontendCount === 1 && Boolean(webui))}>
+              <PanelRight size={15}/>{openingWebui ? t('正在打开', 'Opening')
+                : frontendCount === 1 && webui ? t('打开工作台', 'Open workbench')
+                  : singleStatic && destinations?.length === 1 ? `${t('打开', 'Open')} ${singleStatic.title}` : t('选择前端', 'Choose frontend')}</button>}
             {toggle(entry.installed)}{reloadControl(entry.installed)}<button className={`icon-button${watchPluginId === entry.installed.id ? '' : ' pc-danger-button'}`}
               disabled={nativeRemovals ? operationLocked : mutationLocked({ action: 'plugin-remove', id: entry.installed.id })}
               aria-label={watchPluginId === entry.installed.id ? t('查看卸载进度', 'View removal progress') : t('卸载插件', 'Uninstall plugin')}
@@ -1143,20 +1159,35 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
                 : <p className="pc-body-copy" role="status">{t('当前视图无法配置声明式规则。', 'Declarative rules cannot be configured from this view.')}</p>)}
             </div>}
           </div>}
-          {webui && configurationPackage && bridge.pluginWebuiService && <div id={`${id}-webui-panel`} role="tabpanel"
-            aria-labelledby={`${id}-detail-webui`} hidden={detailTab !== 'webui'}>
-            {webuiFailure?.ref === configurationPackage.ref && <p className="cap-error" role="alert">{webuiFailure.message}</p>}
-            <PluginWebuiControls key={`service:${configurationPackage.ref}`} pkg={{ ...configurationPackage, webui }} control={bridge.pluginWebuiService}
-              active={active && detailTab === 'webui'} locked={operationLocked || openingWebui} language={language}
-              onSuccess={() => setWebuiFailure(undefined)}/>
-            {active && detailTab === 'webui' && <PluginDocumentReader key={`guide:${configurationPackage.ref}`}
-              bridge={bridge} pkg={configurationPackage} kind="webui" language={language}/>}
-          </div>}
-          {frontendPackage && bridge.pluginFrontend && <div id={`${id}-frontends-panel`} role="tabpanel" aria-labelledby={`${id}-detail-frontends`}
+          {frontendCount > 0 && configurationPackage && <div id={`${id}-frontends-panel`} role="tabpanel" aria-labelledby={`${id}-detail-frontends`}
             hidden={detailTab !== 'frontends'}>
-            <PluginFrontendsPanel key={frontendPackage.ref} pkg={frontendPackage} control={bridge.pluginFrontend}
+            {frontendFailure?.ref === configurationPackage.ref && <p className="cap-error" role="alert">{frontendFailure.message}</p>}
+            <PluginFrontendsPanel key={configurationPackage.ref} pkg={configurationPackage} control={frontendPackage ? bridge.pluginFrontend : undefined}
               subscribe={bridge.onPluginFrontendsChanged} openSidebar={onOpenFrontendSidebar}
-              active={active && detailTab === 'frontends'} locked={operationLocked} windows={bridge.platform === 'win32'} language={language}/>
+              active={active && detailTab === 'frontends'} locked={operationLocked} windows={bridge.platform === 'win32'} language={language}>
+              {webui && bridge.pluginWebuiService && <section className="pc-frontend-row" aria-label={`${entry.name} ${t('工作台', 'workbench')}`}>
+                <h4>{entry.name} {t('工作台', 'workbench')}</h4>
+                <div className="pc-capability-row pc-frontend-placement">
+                  <PanelRight size={16} aria-hidden="true"/>
+                  <div><strong>{t('右栏', 'Right panel')}</strong><p>{t('托管 WebUI', 'Managed WebUI')}</p></div>
+                  <div className="pc-frontend-actions"><button type="button" disabled={operationLocked} aria-disabled={openingWebui}
+                    onClick={() => void openFrontendShortcut(true)}><PanelRight size={14}/><span>{t('在右栏打开', 'Open in right panel')}</span></button></div>
+                </div>
+                <details className="pc-frontend-disclosure" open={webuiSettingsFor === entry.key}>
+                  <summary onClick={event => {
+                    event.preventDefault();
+                    setWebuiSettingsFor(previous => previous === entry.key ? undefined : entry.key);
+                  }}><DisclosureChevron/>{t('服务设置', 'Service settings')}</summary>
+                  <PluginWebuiControls pkg={{ ...configurationPackage, webui }} control={bridge.pluginWebuiService}
+                    active={active && detailTab === 'frontends'} locked={operationLocked || openingWebui} language={language}
+                    onSuccess={() => setFrontendFailure(undefined)}/>
+                </details>
+                <details className="pc-frontend-disclosure">
+                  <summary><DisclosureChevron/>{t('工作台使用说明', 'Workbench guide')}</summary>
+                  {active && detailTab === 'frontends' && <PluginDocumentReader bridge={bridge} pkg={configurationPackage} kind="webui" language={language}/>}
+                </details>
+              </section>}
+            </PluginFrontendsPanel>
           </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>
@@ -1165,7 +1196,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
       </div></div><ScrollThumb scrollRef={scroll} language={language === 'zh' ? 'zh' : 'en'} sessionId={`${entry.key}-${detailTab}`} messageCount={1}
         scrollId={`${id}-scroll`} label={t('插件详情滚动', 'Scroll plugin details')} className="pc-detail-scroll-track" contentSelector=".pc-detail-document" compact/></div>
-      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends', 'webui'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
+      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
         : changed ? t('已保存，运行实例待应用', 'Saved; live instances await application') : t('Desktop 独立配置', 'Desktop profile')}</span>
         <div>{hasConfigurationForm && detailTab === 'config' && <button className="primary" type="submit" form={formId}
           disabled={!canEditBvr || !bvrState.dirty || configurationLocked}

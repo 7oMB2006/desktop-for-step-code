@@ -7,7 +7,8 @@ import type { DesktopBridge } from './contracts';
 import type { PluginConfigurationInput, PluginHostCapability, PluginHostModels, PluginHostRuntime, PluginHostSettings, PluginPackage } from './capabilities';
 import { stepHostModels, stepHostUnavailable, type StepHostUnavailable } from './step-host-catalog';
 
-type Bridge = Pick<DesktopBridge, 'pluginHostSettings' | 'pluginSaveHostSettings' | 'pluginChoosePath'>;
+type Bridge = Pick<DesktopBridge, 'pluginHostSettings' | 'pluginSaveHostSettings' | 'pluginChoosePath'>
+  & Partial<Pick<DesktopBridge, 'pluginHostApprove'>>;
 const labels: Record<PluginHostCapability, [string, string]> = {
   'model.text': ['文本', 'Text'], 'model.video': ['视频理解', 'Video understanding'],
   'model.asr': ['语音识别', 'Speech recognition'], 'model.tts': ['语音合成', 'Speech synthesis'],
@@ -53,6 +54,8 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
   const [runtime, setRuntime] = useState<PluginHostRuntime>(), [pending, setPending] = useState(false);
   const [needsStatus, setNeedsStatus] = useState(false);
   const [error, setError] = useState(''), [reloadReview, setReloadReview] = useState(false);
+  const [authorizing, setAuthorizing] = useState<PluginHostCapability>();
+  const [declined, setDeclined] = useState<PluginHostCapability>();
   const operation = useRef(false), alive = useRef(true), callback = useRef(onState), observedRuntime = useRef(runtimeKey);
   observedRuntime.current = runtimeKey;
   callback.current = onState;
@@ -122,6 +125,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
   useEffect(() => {
     setRuntime(undefined);
     setNeedsStatus(true);
+    setDeclined(undefined);
   }, [runtimeKey, visible]);
   useEffect(() => {
     if (saved && visible && needsStatus && !busy && !pending && !operation.current) void read(true);
@@ -154,6 +158,20 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
       if (path !== null && alive.current) setConfiguration(previous => previous && ({ ...previous, values: { ...previous.values, [field.id]: path } }));
     } catch (error) { if (alive.current) setError(capabilityErrorText(error, zh)); }
     finally { operation.current = false; if (alive.current) setPending(false); }
+  };
+  const authorize = async (capability: PluginHostCapability) => {
+    if (!bridge.pluginHostApprove || !runtime?.approvalRef || dirty || locked || operation.current) return;
+    const currentRuntime = runtimeKey;
+    operation.current = true; setPending(true); setAuthorizing(capability); setError(''); setDeclined(undefined);
+    try {
+      const result = await bridge.pluginHostApprove({ ref: pkg.ref, approvalRef: runtime.approvalRef, capability });
+      if (alive.current && observedRuntime.current === currentRuntime && result === 'declined') setDeclined(capability);
+    } catch (error) {
+      if (alive.current && observedRuntime.current === currentRuntime) setError(capabilityErrorText(error, zh));
+    } finally {
+      operation.current = false;
+      if (alive.current) { setRuntime(undefined); setNeedsStatus(true); setAuthorizing(undefined); setPending(false); }
+    }
   };
   const chooseAccount = () => {
     if (!saved || !account) return;
@@ -263,15 +281,21 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
               }} value={direct ? 'independent' : models[id] ?? ''} disabled={!editableAccount || !selected}
                 onChange={value => setModels(previous => ({ ...previous, [id]: value }))}/></div>
               <div className="pc-host-route-state">
-                <span className={state?.authorization === 'approved' ? 'pc-host-approved' : undefined}>
+                <span role="status" className={state?.authorization === 'approved' ? 'pc-host-approved'
+                  : state?.authorization === 'required' && runtime?.approvalRef ? 'pc-host-approval-required' : undefined}>
                   {runningDirect ? t('插件独立直连', 'Plugin connects directly')
                     : state?.authorization === 'approved' ? t('本次启动已授权', 'Approved for this launch')
-                    : state?.authorization === 'required' ? t('首次调用需确认', 'First use needs confirmation')
+                    : state?.authorization === 'required' ? declined === id ? t('已拒绝授权', 'Authorization declined')
+                      : runtime?.approvalRef ? t('待授权', 'Awaiting authorization') : t('首次调用需确认', 'First use needs confirmation')
                       : state?.unavailable ? unavailable(state.unavailable)
                         : state ? t('不可用', 'Unavailable')
                           : runtime?.status === 'connected' && (saved.mode === 'routed' || independentTools) ? t('未启用', 'Not enabled')
                             : t('未确认授权', 'Authorization unconfirmed')}</span>
                 {state?.available && state.channel && state.region && <small>{channelName(state.channel)} · {regionName(state.region)} · {state.model}</small>}
+                {state?.authorization === 'required' && runtime?.approvalRef && bridge.pluginHostApprove && <button type="button"
+                  className="pc-host-approve" disabled={dirty || locked} aria-label={t(`立即授权：${label}`, `Authorize now: ${label}`)}
+                  onClick={() => void authorize(id)}><ShieldCheck size={13}/>
+                  {authorizing === id ? t('等待确认', 'Waiting for confirmation') : t('立即授权', 'Authorize now')}</button>}
               </div>
             </li>;
           })}</ul>
@@ -280,7 +304,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
             'Assign at least one capability to each enabled source.')}</p>}
           {accountEnabled && (!independentTools || selectedRows.length > 0) && <div className="pc-permission-row"><ShieldCheck size={17}/><div>
             <strong>{t('逐项调用前确认', 'Per-capability request confirmation')}</strong>
-            <p>{t('使用官方账户的能力，首次调用仍需确认。', 'First use of each capability routed to the official account requires confirmation.')}</p></div></div>}
+            <p>{t('可提前授权；未提前授权时，首次调用会请求确认。', 'Authorize in advance, or confirm when the capability is first used.')}</p></div></div>}
         </section>
         {directEnabled && saved.independent && configuration && <div className="pc-entrance">
           <p className="pc-body-copy">{t('独立配置由插件直连，不经过 Broker，不使用 DFSC 额度。', 'Independent calls go directly through the plugin, without Broker or DFSC quota.')}</p>

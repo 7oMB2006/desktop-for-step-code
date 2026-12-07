@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { fixtureRuntimeChildren } from './fixture-runtime-children.mjs';
+import { waitForSessionFixtureTools } from './session-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -77,7 +78,7 @@ await publish('0.0.1');
 await mkdir(join(root, 'plugins'), { recursive: true });
 await writeFile(join(root, 'plugins/.stepcode-preinstalled'), '["steppage"]');
 await writeFile(join(root, 'config.toml'),
-  'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n');
+  'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "full-access"\nfullAccessAcknowledged = true\n[telemetry]\nenabled = false\n');
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   language: 'en', theme: 'light', workspaces: [], autoCheckUpdates: false, autoGenerateSessionTitles: false,
 }));
@@ -199,6 +200,7 @@ const historyFixtures = ['background', 'foreground'].map(role => ({
   id: `update-${role}-history`, cwd: join(profile, 'workspaces/independent', `update-${role}-history`),
   name: `${role === 'background' ? 'Background' : 'Foreground'} update history`,
   text: `Persisted offline ${role} history retained across plugin update.`,
+  permissionPreset: role === 'background' ? 'ask' : 'full-access',
 }));
 const writeHistoryFixtures = async () => {
   await mkdir(join(root, 'sessions'), { recursive: true });
@@ -345,11 +347,18 @@ try {
   app = undefined;
   await writeHistoryFixtures();
   await launch();
+  const rememberedDefaults = await readFile(join(root, 'config.toml'));
   for (const fixture of historyFixtures) {
     await ipc('navigateSession', fixture.id);
     const loaded = await until(snapshot, value => value.status === 'connected' && value.state?.sessionId === fixture.id,
       `The real ${fixture.id} runtime did not connect`);
     assert.ok(JSON.stringify(loaded.messages).includes(fixture.text), 'The explicit offline transcript is loaded by the real runtime');
+    assert.equal(loaded.permissionPreset, 'full-access', 'The new runtime loaded the remembered, acknowledged default');
+    if (fixture.permissionPreset === 'ask') {
+      await waitForSessionFixtureTools(page, loaded.runtimeId, 60000);
+      await page.evaluate(runtimeId => window.desktop.command('prompt', { message: '/permissions ask --session' }, runtimeId), loaded.runtimeId);
+      await until(snapshot, value => value.permissionPreset === 'ask', 'The background fixture did not adopt its session-only tier');
+    }
   }
   const before = await snapshot();
   assert.equal(before.state.sessionId, historyFixtures[1].id);
@@ -409,6 +418,7 @@ try {
   const restored = await snapshot();
   assert.equal(restored.runtimeId, before.runtimeId, 'Restoring a background worker does not steal the active selection');
   assert.equal(restored.state.sessionId, before.state.sessionId);
+  assert.deepEqual(await readFile(join(root, 'config.toml')), rememberedDefaults, 'Update never persists the session-only tier');
   assert.ok(JSON.stringify(restored.messages).includes(historyFixtures[1].text));
   assert.deepEqual(identities(restored), beforeIdentities, 'All original session and runtime identities survive');
   const restoredPids = pids();
@@ -424,6 +434,7 @@ try {
     await ipc('navigateSession', fixture.id);
     const inspected = await snapshot();
     assert.ok(JSON.stringify(inspected.messages).includes(fixture.text), 'Both persisted transcripts remain available after restoration');
+    assert.equal(inspected.permissionPreset, fixture.permissionPreset);
   }
   assert.equal((await snapshot()).runtimeId, before.runtimeId);
   checks.push('release apply terminates both old real worker PIDs, reconnects MCP and preserves foreground/background history, runtime and session IDs');
@@ -558,7 +569,9 @@ try {
   assert.ok(afterRemovalPids.every(pid => !restoredPids.includes(pid)));
   for (const [index, fixture] of historyFixtures.entries()) {
     await ipc('navigateSession', fixture.id);
-    assert.ok(JSON.stringify((await snapshot()).messages).includes(fixture.text));
+    const inspected = await snapshot();
+    assert.ok(JSON.stringify(inspected.messages).includes(fixture.text));
+    assert.equal(inspected.permissionPreset, fixture.permissionPreset);
     const entries = await historyEntries(fixture);
     for (const entry of removalHistory[index])
       assert.ok(entries.some(candidate => JSON.stringify(candidate) === JSON.stringify(entry)),
@@ -568,6 +581,7 @@ try {
     const summary = await ipc('summary', runtime.runtimeId);
     assert.ok(!summary.mcp?.some(server => server.name === service));
   }
+  assert.deepEqual(await readFile(join(root, 'config.toml')), rememberedDefaults, 'Uninstall never persists the session-only tier');
   await assert.rejects(ipc('pluginRemovalApply', { token: removed.id, release: true }), /stale/);
   checks.push('after the fixture turn finishes, real scheduled uninstall commits without a second click, replaces both worker PIDs, preserves session history and removes its MCP');
 

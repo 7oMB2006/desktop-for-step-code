@@ -397,9 +397,10 @@ const nativeUpdateBridge: PluginUpdateBridge = {
     plugin.icon = { kind: 'png', dataUrl: bvrUpdateLogo };
     updateApplied++;
     latestUpdateOperation = { ...latestUpdateOperation, phase: result === 'restoration' ? 'attention' : 'done',
-      installation: 'committed', ...(result === 'restoration' ? { error: 'capability:runtime-unavailable' } : {}),
+      installation: 'committed',
       sessions: latestUpdateOperation.sessions.map((session, index) =>
-        ({ ...session, restoration: result === 'restoration' && index === 0 ? 'failed' : 'restored' })) };
+        result === 'restoration' && index === 0 ? { ...session, restoration: 'failed', restorationFailure: 'permission' }
+          : { ...session, restoration: 'restored' }) };
     return structuredClone(latestUpdateOperation);
   },
   pluginUpdateOperation: async input => {

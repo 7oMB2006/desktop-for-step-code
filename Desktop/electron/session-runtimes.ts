@@ -30,6 +30,7 @@ import { runtimeStartup, startupBlocked, type RuntimeStartup } from '../src/runt
 import type { HookOrigin } from '../src/hook-runtime-contract';
 import { normalizedWorkspaceKey } from '../src/workspace-key';
 import type { TaskWorkspace } from './task-workspaces';
+import type { PluginUpdateRestorationFailure } from '../src/plugin-update';
 
 export interface BoundRuntimeStart {
   node: string;
@@ -137,6 +138,12 @@ export interface RuntimeUpdateLease {
   readonly models: Model[];
   readonly stats?: SessionStats;
   readonly launch?: LaunchState;
+}
+export class RuntimeUpdateRestoreError extends Error {
+  constructor(readonly code: PluginUpdateRestorationFailure, options?: ErrorOptions) {
+    super(`Runtime update restoration failed: ${code}`, options);
+    this.name = 'RuntimeUpdateRestoreError';
+  }
 }
 export interface RuntimeStartupDiagnostic {
   runtimeId: string;
@@ -256,6 +263,7 @@ export class SessionRuntimes {
   private launchDirty = new Set<SessionRuntime>();
   private confirmations = new Map<string, { worker: SessionRuntime; resolve: (approved: boolean) => void }>();
   private nativeUIOwners = new WeakMap<UIRequest, WorkerTransport>();
+  private restoringUpdates = new WeakSet<SessionRuntime>();
   private backgroundVersions = new WeakMap<SessionRuntime, number>();
   private backgroundObservations = new WeakMap<SessionRuntime, { rpc: WorkerTransport; sessionId: string;
     version: number; activity: BackgroundLaneActivity }>();
@@ -275,6 +283,7 @@ export class SessionRuntimes {
       event?: (worker: SessionRuntime, event: RuntimeEvent) => RuntimeEvent;
       messages?: (worker: SessionRuntime, messages: Message[]) => Promise<Message[]>;
       initializeModel?: (worker: SessionRuntime, restoring: boolean) => Promise<void>;
+      hasRememberedFullAccess?: (cwd: string, projectTrusted: boolean) => Promise<boolean>;
       pluginsReady?: (worker: SessionRuntime) => Promise<void>;
       pluginsReset?: (worker: SessionRuntime) => void;
       snapshotSettled?: () => void;
@@ -930,6 +939,12 @@ export class SessionRuntimes {
         }
         if (['select', 'confirm', 'input', 'editor'].includes(event.method)) {
           if (typeof event.id !== 'string' || !event.id) return;
+          // Plugin maintenance is not consent to a new Full Access grant.
+          if (this.restoringUpdates.has(worker)
+            && isFullAccessRisk({ method: event.method, title: event.title, options: event.options })) {
+            try { transport.respond({ id: event.id, cancelled: true }); } catch { /* Transport already stopping. */ }
+            return;
+          }
           const existingRequest = worker.pendingUI.get(event.id);
           if (existingRequest && !this.nativeUIOwners.has(existingRequest)) {
             try { transport.respond({ id: event.id, cancelled: true }); } catch { /* The transport may already be stopping. */ }
@@ -1679,44 +1694,92 @@ export class SessionRuntimes {
           || row.customType === 'step.activity' && row.data.kind === 'skill' && row.data.stage === 'discovered');
     })) throw new Error('Runtime history restoration is unconfirmed');
   }
+  private async verifyUpdatePermission(lease: RuntimeUpdateLease, replacement: RuntimeUpdateTarget, initial?: PermissionPreset) {
+    const { worker, rpc } = replacement;
+    const expected = lease.permissionPreset;
+    if (expected && expected !== 'full-access') {
+      if (worker.permissionPreset !== expected) throw new Error('Session permission was not restored');
+      return;
+    }
+    if (worker.permissionPreset !== 'full-access') return;
+    // A fresh lane may use its own remembered default. An old live grant and
+    // the new footer alone do not prove that Full Access was remembered.
+    if (expected !== 'full-access' || initial !== 'full-access' || !this.hooks.hasRememberedFullAccess)
+      throw new Error('Unexpected Full Access');
+    const summary = await rpc.request('get_desktop_summary', {}, 3000);
+    const trusted: unknown = summary?.status?.trusted;
+    if (summary?.sessionId !== lease.sessionId || typeof trusted !== 'boolean'
+      || !this.isUpdateTargetCurrent(replacement)
+      || await this.hooks.hasRememberedFullAccess(worker.cwd, trusted) !== true
+      || !this.isUpdateTargetCurrent(replacement) || worker.permissionPreset !== initial)
+      throw new Error('Remembered Full Access could not be verified');
+  }
   async restoreAfterUpdate(lease: RuntimeUpdateLease, node: string, entry: string, env: NodeJS.ProcessEnv) {
-    if (!this.isReleasedForUpdate(lease)) throw new Error('capability:release-unconfirmed');
+    if (!this.isReleasedForUpdate(lease)) throw new RuntimeUpdateRestoreError('release-unconfirmed');
     const { worker } = lease;
     const unavailable = worker.modelUnavailable;
     this.updateLeases.delete(lease);
+    this.restoringUpdates.add(worker);
     this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
+    let failure: PluginUpdateRestorationFailure = 'runtime-open';
     try {
       worker.modelUnavailable = undefined;
       worker.permissionPreset = undefined;
       await this.openWorker(node, entry, worker.cwd, env, lease.sessionFile, undefined, false, worker);
-      if (worker.state?.sessionId !== lease.sessionId) throw new Error('Runtime changed session identity');
+      const replacement = runtimeUpdateTarget(worker);
+      const { rpc } = replacement;
+      const initial = worker.permissionPreset;
+      const assertIdentity = () => {
+        if (!this.isUpdateTargetCurrent(replacement) || worker.status !== 'connected' || worker.state?.sessionId !== lease.sessionId)
+          throw new RuntimeUpdateRestoreError('session-identity');
+      };
+      assertIdentity();
+      failure = 'model';
       await restoreSelectedModel(worker, lease.model);
       if (lease.model && lease.thinkingLevel) {
-        const { levels } = await worker.rpc.request('get_available_thinking_levels');
+        const { levels } = await rpc.request('get_available_thinking_levels');
         if (!levels?.includes(lease.thinkingLevel)) throw new Error('Runtime effort is unavailable');
-        await worker.rpc.request('set_thinking_level', { level: lease.thinkingLevel });
+        await rpc.request('set_thinking_level', { level: lease.thinkingLevel });
       }
-      if (lease.permissionPreset && lease.permissionPreset !== 'full-access')
-        await worker.rpc.request('prompt', { message: `/permissions ${lease.permissionPreset}` });
+      assertIdentity();
+      failure = 'permission';
+      if (lease.permissionPreset && lease.permissionPreset !== 'full-access' && worker.permissionPreset !== lease.permissionPreset) {
+        const { commands } = await rpc.request('get_commands');
+        if (!Array.isArray(commands) || !commands.some(command => command?.name === 'permissions' && command.source === 'extension'))
+          throw new Error('Session permission command is unavailable');
+        assertIdentity();
+        await rpc.request('prompt', { message: `/permissions ${lease.permissionPreset} --session` });
+      }
+      failure = 'runtime-open';
       this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
       await this.read(worker);
+      assertIdentity();
+      failure = 'history';
       await this.assertUpdateHistory(lease);
+      if (worker.messages.length !== lease.messages.length) throw new Error('Runtime history restoration is unconfirmed');
+      failure = 'model';
+      if (lease.model && (worker.state?.model?.provider !== lease.model.provider || worker.state?.model?.id !== lease.model.id)
+        || lease.thinkingLevel && worker.state?.thinkingLevel !== lease.thinkingLevel) throw new Error('Runtime model restoration is unconfirmed');
+      failure = 'permission';
+      const verifiedPermission = worker.permissionPreset;
+      await this.verifyUpdatePermission(lease, replacement, initial);
+      assertIdentity();
+      failure = 'model';
       await this.modelReady(worker);
-      if (this.workers.get(worker.id) !== worker || worker.state?.sessionId !== lease.sessionId
-        || worker.messages.length !== lease.messages.length
-        || lease.model && (worker.state.model?.provider !== lease.model.provider || worker.state.model.id !== lease.model.id)
-        || lease.thinkingLevel && worker.state?.thinkingLevel !== lease.thinkingLevel
-        || lease.permissionPreset && lease.permissionPreset !== 'full-access' && worker.permissionPreset !== lease.permissionPreset
-        || worker.permissionPreset === 'full-access') throw new Error('Runtime state restoration is unconfirmed');
+      assertIdentity();
+      failure = 'permission';
+      if (worker.permissionPreset !== verifiedPermission) throw new Error('Runtime permission changed after verification');
     } catch (error) {
       worker.state = lease.state;
       worker.modelUnavailable = error instanceof UnavailableModelError ? error.issue : unavailable;
       worker.messages = lease.messages; worker.leafId = lease.leafId;
       worker.models = lease.models; worker.stats = lease.stats; worker.launch = lease.launch;
       worker.permissionPreset = lease.permissionPreset === 'full-access' ? undefined : lease.permissionPreset;
-      await this.suspend([worker]);
-      throw error;
+      // stopTracked retains an unconfirmed cleanup; report the original failure.
+      await this.suspend([worker]).catch(() => {});
+      throw error instanceof RuntimeUpdateRestoreError ? error : new RuntimeUpdateRestoreError(failure, { cause: error });
     } finally {
+      this.restoringUpdates.delete(worker);
       this.snapshotEpochs.set(worker, (this.snapshotEpochs.get(worker) ?? 0) + 1);
       worker.pendingModel = lease.pendingModel;
       worker.touched = lease.touched;

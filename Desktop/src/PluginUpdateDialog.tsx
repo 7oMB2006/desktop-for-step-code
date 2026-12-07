@@ -3,7 +3,8 @@ import { ArrowUpRight, Check, CircleAlert, Clock, LoaderCircle, RotateCcw, Trash
 import { capabilityErrorText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure } from './CapabilitySettings';
 import { PluginInstanceRing, type PluginInstancePhase } from './PluginInstanceRing';
-import { pluginRemovalInProgress, pluginUpdateSessionRecovered, type PluginUpdateOperation, type PluginUpdatePreflight, type PluginUpdateSessionReason } from './plugin-update';
+import { pluginRemovalInProgress, pluginUpdateSessionRecovered, type PluginUpdateOperation, type PluginUpdatePreflight,
+  type PluginUpdateRestorationFailure, type PluginUpdateSession, type PluginUpdateSessionReason } from './plugin-update';
 
 export interface PluginUpdatePanel {
   intent?: 'remove';
@@ -65,6 +66,15 @@ const sessionReasons: Record<PluginUpdateSessionReason, [string, string]> = {
   'remote-task-active': ['远程任务正在运行', 'Remote task running'],
   'remote-unavailable': ['暂无法暂停远程回传', 'Remote forwarding cannot be paused yet'],
 };
+const restorationReasons: Record<PluginUpdateRestorationFailure, [string, string]> = {
+  'release-unconfirmed': ['无法确认旧运行时已释放', 'Previous runtime release unverified'],
+  'runtime-open': ['新运行时连接未确认', 'New runtime connection unverified'],
+  'session-identity': ['未能接回原会话', 'Original session could not be reopened'],
+  history: ['会话记录校验未通过', 'Conversation history did not match'],
+  model: ['模型或思考档位未恢复', 'Model or thinking level could not be restored'],
+  permission: ['无法确认会话权限', 'Session permissions could not be verified'],
+  unconfirmed: ['运行时恢复未确认', 'Runtime recovery unverified'],
+};
 export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession, onRemote, onWait, onCancelWait }: {
   panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(): void; onCheck(): void;
   onSession?(sessionId: string): void;
@@ -97,7 +107,7 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
   const blocked = preflight?.readiness === 'blocked';
   const canWait = removing && preflight?.canWaitForIdle && onWait;
   const ready = preflight?.readiness === 'ready';
-  const sessions = operation?.sessions ?? preflight?.sessions ?? [];
+  const sessions: (PluginUpdateSession | PluginUpdateOperation['sessions'][number])[] = operation?.sessions ?? preflight?.sessions ?? [];
   const backgroundCommandsRunning = sessions.some(item => item.reason === 'background-commands-running');
   const pauseRemote = (needsRelease || canWait) && sessions.some(item => item.remotePause);
   const remoteNeedsAttention = operation?.sessions.some(item => item.remote === 'not-restored');
@@ -132,6 +142,7 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     <span>{item.name}</span><small>{!waiting && 'restoration' in item ? item.restoration === 'restored' ? t('会话已恢复', 'Session restored')
       : item.restoration === 'reconnected' ? t('已重新连接', 'Reconnected')
         : item.restoration === 'failed' ? t('未恢复', 'Not restored')
+          + (item.restorationFailure ? t('：', ': ') + restorationReasons[item.restorationFailure][zh ? 0 : 1] : '')
         : item.restoration === 'unknown' ? t('状态待核对', 'Needs review')
           : item.restoration === 'untouched' ? t('未中断', 'Not interrupted') : t('待恢复', 'Pending restoration')
       : item.remotePause && item.status === 'idle' ? t('空闲，将暂停远程回传', 'Idle; Remote forwarding will pause')
@@ -195,7 +206,8 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
       'Removal could not be confirmed. Preserve the current state and review the plugin and sessions; do not repeat removal.')}</p>}
     {operation?.installation === 'committed' && operation.sessions.some(item => !pluginUpdateSessionRecovered(item)) &&
       <p>{removing ? t('插件已卸载，但部分会话未恢复。请打开对应会话处理，不要重复卸载。', 'The plugin was removed, but some sessions need recovery. Open those sessions; do not repeat removal.')
-        : t('新版已安装，但部分会话未恢复。请查看对应会话并重启，不要重复更新。', 'The new version is installed, but some sessions need recovery. Open those sessions and restart them; do not repeat the update.')}</p>}
+        : t('新版已安装，但部分会话未恢复。请从侧栏或「运行实例」打开对应会话，不要重复更新。',
+          'The new version is installed, but some sessions need recovery. Open them from the sidebar or Running instances; do not repeat the update.')}</p>}
     {remoteNeedsAttention && <p>{t(
       '远程回传未恢复。请在远程访问中检查对应会话，不必重复插件操作。',
       'Remote forwarding did not resume. Check the affected session in Remote Access; do not repeat the plugin operation.')}</p>}

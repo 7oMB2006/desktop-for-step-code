@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { PluginHostBroker, type HostProvider } from './plugin-host-broker';
 import { plainFile } from './plugin-files.mjs';
 import { usesHostBroker, type HostBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
-import type { PluginHostRuntime } from '../src/capabilities';
+import type { PluginHostCapability, PluginHostRuntime } from '../src/capabilities';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import type { CapabilityService } from './capability-service';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
@@ -192,6 +192,16 @@ export class PluginHostLauncher {
       return { status: 'unavailable' };
     return status.status === 'connected' && attachment.launch.independentCapabilities
       ? { ...status, independentCapabilities: [...attachment.launch.independentCapabilities] } : status;
+  }
+  async approve(binding: HostBinding, approvalRef: string, capability: PluginHostCapability, isCurrent: () => boolean) {
+    const worker = this.options.pool.workers.get(this.options.pool.activeId ?? '');
+    const attachment = worker && [...this.attachments.get(worker)?.values() ?? []].find(item =>
+      item.started && item.rpc === worker.rpc && item.record.sessionId === worker.state?.sessionId
+      && item.launch?.instance === binding.instance && item.launch.revision === binding.revision);
+    if (!worker || attachment?.launch?.mode !== 'follow') throw new HostClientError('STALE_CONTEXT');
+    return this.broker.approveFromSettings(attachment.launch, approvalRef, capability, () =>
+      isCurrent() && this.options.pool.activeId === worker.id
+      && this.attachments.get(worker)?.get(attachment.record.requestId) === attachment);
   }
   private async validate(descriptor: ConfigurationDescriptor, binding: HostBinding, worker: SessionRuntime, connected = false) {
     if (!this.options.available()) throw new HostClientError('BUSY');

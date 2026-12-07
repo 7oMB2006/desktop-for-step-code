@@ -129,6 +129,7 @@ const bridge: DesktopBridge = {
   pluginConfiguration: input => invoke('pluginConfiguration', input),
   pluginSaveConfiguration: input => invoke('pluginSaveConfiguration', input),
   pluginHostSettings: input => invoke('pluginHostSettings', input),
+  pluginHostApprove: input => invoke('pluginHostApprove', input),
   pluginSaveHostSettings: input => invoke('pluginSaveHostSettings', input),
   pluginChoosePath: input => invoke('pluginChoosePath', input),
   themeScene: id => invoke('themeScene', id),

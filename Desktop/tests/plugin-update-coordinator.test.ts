@@ -6,7 +6,8 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
 import { PluginUpdateCoordinator } from '../electron/plugin-update-coordinator';
-import { BackgroundCommandStateError, BackgroundCommandsRunningError, RuntimeIdleError, runtimeUpdateTarget, sameRuntimeUpdateTarget,
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, RuntimeIdleError, RuntimeUpdateRestoreError,
+  runtimeUpdateTarget, sameRuntimeUpdateTarget,
   type RuntimeUpdateLease, type RuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes } from '../electron/session-runtimes';
 import type { PluginUpdateOperation, PluginUpdateRequest } from '../src/plugin-update';
 import type { ToolStartup } from '../src/runtime-startup';
@@ -17,6 +18,7 @@ type PrivateState = {
   operation?: PluginUpdateOperation;
   previews: Map<string, { expires: number }>;
   persist(): Promise<void>;
+  readRestorationDiagnostics(operation: PluginUpdateOperation): Promise<void>;
 };
 type Event = { kind: string; locked: boolean; runtimeId?: string; phase?: PluginUpdateOperation['phase'] };
 const request: PluginUpdateRequest = { id: 'example', ref: 'installed-ref', candidate: 'candidate-ref' };
@@ -34,7 +36,7 @@ function fixture(config: {
     backgroundCommands?: number | 'unknown';
     mcpStatus?: ToolStartup['status']; jobEmpty?: boolean; remote?: boolean }[];
   failReleaseAt?: number;
-  failRestoreAt?: number;
+  restoreFailures?: (Error | undefined)[];
   pauseMutation?: boolean;
   realPersistence?: boolean;
   warnings?: string[];
@@ -48,7 +50,7 @@ function fixture(config: {
   const events: Event[] = [], restored: string[] = [], released: string[] = [];
   const enteredMutation = deferred(), finishMutation = deferred();
   const confirmed = new Set<RuntimeUpdateLease>(), gate = new CapabilityGate();
-  let locked = false, queries = 0, mutations = 0, checks = 0, refreshes = 0, restores = 0;
+  let locked = false, queries = 0, mutations = 0, checks = 0, refreshes = 0;
   const record = (kind: string, extra: Partial<Event> = {}) => events.push({ kind, locked, ...extra });
   const workers = (config.workers ?? [{ used: true }]).map((input, index) => {
     const worker = {
@@ -159,7 +161,8 @@ function fixture(config: {
       record('restore', { runtimeId: lease.worker.id });
       restored.push(lease.worker.id);
       lease.worker.mutating = false;
-      if (restores++ === config.failRestoreAt) throw new Error('Restoration failed');
+      const error = config.restoreFailures?.[restored.length - 1];
+      if (error) throw error;
       lease.worker.status = 'connected';
       confirmed.delete(lease);
     },
@@ -620,20 +623,51 @@ for (const checkpoint of ['before-restoration', 'between-restorations'] as const
   });
 }
 
-test('a failed restoration does not prevent later leases from being restored', async () => {
-  const f = fixture({ workers: [{}, {}, {}], failRestoreAt: 0 });
-  const preview = await f.coordinator.preflight(request);
-  const result = await f.coordinator.apply({ token: preview.token, release: true });
-  assert.deepEqual(f.restored, f.workers.map(worker => worker.id));
-  assert.deepEqual(result.sessions.map(session => session.restoration), ['failed', 'restored', 'restored']);
-  assert.equal(result.installation, 'committed');
-  assert.equal(result.phase, 'attention');
-  assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package update');
-});
+for (const removal of [false, true]) {
+  test(`${removal ? 'removal' : 'update'} records safe reasons and restores unaffected peers`, async () => {
+    const privateDetail = 'C:/private/project/auth.json';
+    const restoreFailures = [
+      new RuntimeUpdateRestoreError('history', { cause: new Error(privateDetail) }),
+      new RuntimeUpdateRestoreError('model'),
+      Object.assign(new Error(`capability:runtime-open ${privateDetail}`), { code: 'runtime-open' }),
+    ];
+    await storedRecord({ version: 1, operation: operation() }, async (f, root) => {
+      const preview = await f.coordinator.preflight(request);
+      const result = await f.coordinator.apply({ token: preview.token, release: true });
+      assert.deepEqual(f.restored, f.workers.map(worker => worker.id));
+      assert.deepEqual(result.sessions.map(item => [item.restoration, item.restorationFailure]), [
+        ['failed', 'history'], ['failed', 'model'], ['failed', 'unconfirmed'], ['restored', undefined],
+      ]);
+      assert.equal(result.installation, 'committed');
+      assert.equal(result.phase, 'attention');
+      assert.equal(result.error, undefined, 'The package mutation succeeded');
+      const kind = removal ? 'removal' : 'update';
+      const disk = await readFile(join(root, 'desktop-plugins', `${kind}-operation.json`), 'utf8');
+      const diagnostics = await readFile(join(root, 'desktop-plugins', `${kind}-restoration-diagnostics.json`), 'utf8');
+      assert.ok([disk, diagnostics, JSON.stringify(result)].every(value => !value.includes(privateDetail)));
+      assert.deepEqual(JSON.parse(disk), { version: 1, operation: {
+        id: preview.token, pluginId: request.id, version: '2.0.0', phase: 'attention', installation: 'committed', warnings: [],
+        sessions: f.workers.map((worker, index) => ({
+          runtimeId: worker.id, sessionId: worker.state!.sessionId, name: worker.state!.sessionName, status: 'idle',
+          restoration: index < 3 ? 'failed' : 'restored',
+        })),
+      } }, 'The previous build strictly validates this journal before selecting a plugin');
+      assert.deepEqual(JSON.parse(diagnostics), {
+        version: 1, operationId: result.id,
+        failures: ['history', 'model', 'unconfirmed'].map((code, index) => ({
+          runtimeId: f.workers[index].id, sessionId: f.workers[index].state!.sessionId, code,
+        })),
+      });
+      assert.deepEqual(await fixture({ root, workers: [], removal }).coordinator.latest(request.id), result);
+      assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package mutation');
+    }, { workers: [{}, {}, {}, {}], realPersistence: true, removal, restoreFailures });
+  });
+}
 
 for (const remote of [false, true]) {
   test(`a later connection updates details without rewriting history${remote ? ' or confirming remote forwarding' : ''}`, async () => {
-    const f = fixture({ workers: [{ remote }], remoteHandoff: remote, failRestoreAt: 0 });
+    const f = fixture({ workers: [{ remote }], remoteHandoff: remote,
+      restoreFailures: [new RuntimeUpdateRestoreError('runtime-open')] });
     const preview = await f.coordinator.preflight(request);
     const result = await f.coordinator.apply({ token: preview.token, release: true });
     const original = f.workers[0];
@@ -650,9 +684,11 @@ for (const remote of [false, true]) {
     replacement.state = original.state;
     const current = await f.coordinator.latest(request.id);
     assert.equal(current?.sessions[0].restoration, 'reconnected');
+    assert.equal(current?.sessions[0].restorationFailure, undefined);
     assert.equal(current?.phase, remote ? 'attention' : 'done');
     assert.equal(current?.sessions[0].remote, remote ? 'not-restored' : undefined);
     assert.equal(f.state.operation?.sessions[0].restoration, 'failed');
+    assert.equal(f.state.operation?.sessions[0].restorationFailure, 'runtime-open');
     assert.equal(result.sessions[0].restoration, 'failed');
     workers.delete(replacement.id);
     assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'reconnected');
@@ -708,7 +744,8 @@ async function storedRecord(record: unknown, action: (f: ReturnType<typeof fixtu
   const root = await realpath(await mkdtemp(join(temporary, 'dfsc-plugin-update-coordinator-')));
   try {
     await mkdir(join(root, 'desktop-plugins'));
-    await writeFile(join(root, 'desktop-plugins/update-operation.json'), JSON.stringify(record));
+    await writeFile(join(root, 'desktop-plugins', config.removal ? 'removal-operation.json' : 'update-operation.json'),
+      JSON.stringify(record));
     await action(fixture({ ...config, root }), root);
   } finally {
     assert.equal(dirname(root), temporary);
@@ -716,11 +753,19 @@ async function storedRecord(record: unknown, action: (f: ReturnType<typeof fixtu
   }
 }
 
+function restorationDiagnostics(saved: PluginUpdateOperation, code = 'permission') {
+  return { version: 1, operationId: saved.id, failures: saved.sessions.filter(item => item.restoration === 'failed')
+    .map(({ runtimeId, sessionId }) => ({ runtimeId, sessionId, code })) };
+}
+
 test('a saved update failure is reconciled when its exact conversation is usable', async () => {
   const saved = operation('attention');
   saved.sessions[0].restoration = 'failed';
   await storedRecord({ version: 1, operation: saved }, async (f, root) => {
-    assert.deepEqual(await f.coordinator.latest(request.id), saved);
+    const diagnosticsPath = join(root, 'desktop-plugins/update-restoration-diagnostics.json');
+    const diagnostics = restorationDiagnostics(saved);
+    await writeFile(diagnosticsPath, JSON.stringify(diagnostics));
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restorationFailure, 'permission');
     const worker = f.workers[0];
     worker.state = { ...worker.state!, sessionId: saved.sessions[0].sessionId };
     worker.startupTiming = { processReadyMs: 1, sessionRestoreMs: 1, snapshotMs: 1, modelRestoreMs: 1, totalMs: 4 };
@@ -728,10 +773,56 @@ test('a saved update failure is reconciled when its exact conversation is usable
     const current = await f.coordinator.latest(request.id);
     assert.equal(current?.phase, 'done');
     assert.equal(current?.sessions[0].restoration, 'reconnected');
+    assert.equal(current?.sessions[0].restorationFailure, undefined);
     assert.equal(f.counts().mutations, 0);
     assert.deepEqual(JSON.parse(await readFile(join(root, 'desktop-plugins/update-operation.json'), 'utf8')),
       { version: 1, operation: saved });
+    assert.deepEqual(JSON.parse(await readFile(diagnosticsPath, 'utf8')), diagnostics);
   }, { workers: [{}] });
+});
+
+for (const [name, bytes] of [
+  ['stale operation', (record) => JSON.stringify({ ...record, operationId: randomUUID() })],
+  ['unknown version', (record) => JSON.stringify({ ...record, version: 2 })],
+  ['malformed JSON', () => '{"failures":'],
+  ['oversized record', () => ' '.repeat(65537)],
+  ['wrong runtime', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], runtimeId: randomUUID() }] })],
+  ['wrong conversation', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], sessionId: randomUUID() }] })],
+  ['restored row', (record, op) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], runtimeId: op.sessions[2].runtimeId, sessionId: op.sessions[2].sessionId }] })],
+  ['duplicate row', (record) => JSON.stringify({ ...record, failures: [record.failures[0], record.failures[0]] })],
+  ['unknown reason', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], code: 'injected' }] })],
+  ['private detail', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], path: 'C:/private' }] })],
+] satisfies [string, (record: ReturnType<typeof restorationDiagnostics>, op: PluginUpdateOperation) => string][]) {
+  test(`${name} diagnostics do not hide or partially modify a saved removal result`, async () => {
+    const saved = operation('attention');
+    saved.sessions[0].restoration = 'failed';
+    saved.sessions.push({ ...operation().sessions[0], restoration: 'failed' }, operation().sessions[0]);
+    await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+      await writeFile(join(root, 'desktop-plugins/removal-restoration-diagnostics.json'), bytes(restorationDiagnostics(saved), saved));
+      assert.deepEqual(await f.coordinator.latest(request.id), saved);
+      assert.equal(await f.coordinator.latest('another-plugin'), null);
+    }, { workers: [], removal: true });
+  });
+}
+
+test('unwritable diagnostics leave removal progress and the canonical operation intact', async () => {
+  await storedRecord({ version: 1, operation: operation() }, async (f, root) => {
+    await mkdir(join(root, 'desktop-plugins/removal-restoration-diagnostics.json'));
+    const preview = await f.coordinator.preflight(request);
+    const result = await f.coordinator.apply({ token: preview.token, release: true });
+    assert.equal(result.phase, 'attention');
+    assert.equal(result.installation, 'committed');
+    assert.equal(result.sessions[0].restorationFailure, 'permission');
+    assert.deepEqual(result.warnings, []);
+    const canonical = structuredClone(result);
+    delete canonical.sessions[0].restorationFailure;
+    assert.deepEqual(await fixture({ root, workers: [], removal: true }).coordinator.latest(request.id), canonical);
+  }, { workers: [{}], realPersistence: true, removal: true, restoreFailures: [new RuntimeUpdateRestoreError('permission')] });
 });
 
 for (const [name, normalized] of [
@@ -823,8 +914,39 @@ for (const historical of ['terminal', 'invalid'] as const) {
   });
 }
 
+test('a delayed diagnostics read cannot replace a newly started operation', { timeout: 10000 }, async () => {
+  const saved = operation('attention');
+  saved.sessions[0].restoration = 'failed';
+  await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+    await writeFile(join(root, 'desktop-plugins/update-restoration-diagnostics.json'), JSON.stringify(restorationDiagnostics(saved)));
+    const enteredRead = deferred(), finishRead = deferred();
+    const read = f.state.readRestorationDiagnostics.bind(f.state);
+    f.state.readRestorationDiagnostics = async operation => {
+      enteredRead.resolve();
+      await finishRead.promise;
+      await read(operation);
+    };
+    const preview = await f.coordinator.preflight(request);
+    const reading = f.coordinator.latest(request.id);
+    await enteredRead.promise;
+    const applying = f.coordinator.apply({ token: preview.token, release: true });
+    try {
+      await f.enteredMutation.promise;
+      finishRead.resolve();
+      const current = await reading;
+      assert.equal(current?.id, preview.token);
+      assert.equal(current?.phase, 'applying');
+      assert.equal(current?.sessions[0].restorationFailure, undefined);
+    } finally {
+      finishRead.resolve();
+      f.finishMutation.resolve();
+      await applying;
+    }
+  }, { workers: [{}], pauseMutation: true });
+});
+
 for (const phase of ['done', 'attention'] as const) {
-  test(`terminal ${phase} records remain historical facts after reopening`, async () => {
+  test(`legacy terminal ${phase} records without failure codes remain readable`, async () => {
     const saved = operation(phase);
     if (phase === 'attention') {
       saved.sessions[0].restoration = 'failed';
@@ -842,13 +964,18 @@ for (const phase of ['done', 'attention'] as const) {
 for (const phase of ['releasing', 'applying', 'restoring'] as const) {
   test(`interrupted ${phase} records do not replay consent or claim confirmed restoration`, async () => {
     const saved = operation(phase);
-    await storedRecord({ version: 1, operation: saved }, async f => {
+    if (phase === 'restoring') saved.sessions[0].restoration = 'failed';
+    await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+      if (phase === 'restoring') await writeFile(join(root, 'desktop-plugins/update-restoration-diagnostics.json'),
+        JSON.stringify(restorationDiagnostics(saved, 'session-identity')));
       const loaded = await f.coordinator.latest(request.id);
       assert.equal(loaded?.id, saved.id);
       assert.equal(loaded?.phase, 'attention');
       assert.equal(loaded?.installation, 'unknown');
       assert.equal(loaded?.error, 'capability:update-operation-interrupted');
-      assert.ok(loaded?.sessions.every(session => session.restoration === 'unknown'));
+      assert.ok(loaded?.sessions.every(session => session.restoration === 'unknown' && session.restorationFailure === undefined));
+      assert.deepEqual(JSON.parse(await readFile(join(root, 'desktop-plugins/update-operation.json'), 'utf8')),
+        { version: 1, operation: saved });
       assert.deepEqual(f.restored, []);
       assert.equal(f.counts().mutations, 0);
       assert.equal(f.locked(), false);
@@ -863,6 +990,9 @@ for (const [name, alter] of [
   ['non-string version', (record: any) => { record.operation.version = {}; }],
   ['null session', (record: any) => { record.operation.sessions = [null]; }],
   ['unknown restoration state', (record: any) => { record.operation.sessions[0].restoration = 'invented'; }],
+  ['non-v1 row field', (record: any) => {
+    Object.assign(record.operation.sessions[0], { restoration: 'failed', restorationFailure: 'history' });
+  }],
   ['non-string warning', (record: any) => { record.operation.warnings = [{ secret: 'not-for-renderer' }]; }],
   ['unexpected private data', (record: any) => { record.operation.secret = 'not-for-renderer'; }],
 ] as const) {

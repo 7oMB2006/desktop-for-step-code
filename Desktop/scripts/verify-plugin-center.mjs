@@ -364,6 +364,13 @@ try {
     await native.evaluate(() => window.pluginCenterTest.releaseUpdate());
     await dialog.getByText('新版已安装', { exact: true }).waitFor();
     assert.match(await dialog.innerText(), /部分会话未恢复/);
+    assert.doesNotMatch(await dialog.innerText(), /查看对应会话并重启/);
+    const instances = dialog.locator('.pc-operation-instances > summary');
+    await instances.click();
+    await dialog.getByText('未恢复：无法确认会话权限', { exact: true }).waitFor();
+    await native.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await dialog.evaluate(element => element.scrollWidth > element.clientWidth + 1), false);
+    await native.setViewportSize({ width: 1440, height: 980 });
     assert.equal(await dialog.getByRole('button', { name: '重新检查', exact: true }).count(), 0,
       'A committed installation is not offered another package update as runtime recovery');
     await closeUpdate();
@@ -387,13 +394,13 @@ try {
     await native.evaluate(() => {
       const operation = window.pluginCenterTest.updateOperation();
       window.pluginCenterTest.nextOperation({ ...operation, phase: 'done', error: undefined,
-        sessions: operation.sessions.map(session => session.restoration === 'failed'
+         sessions: operation.sessions.map(({ restorationFailure, ...session }) => session.restoration === 'failed'
           ? { ...session, restoration: 'reconnected' } : session) });
     });
     await action.getByRole('button', { name: '查看 Bilibili Video Research 更新详情', exact: true }).click();
-    const instances = dialog.locator('.pc-operation-instances > summary');
-    await instances.click();
+    if (!await dialog.getByText('已重新连接', { exact: true }).isVisible()) await instances.click();
     await dialog.getByText('已重新连接', { exact: true }).waitFor();
+    assert.equal(await dialog.getByText('无法确认会话权限', { exact: false }).count(), 0);
     assert.doesNotMatch(await dialog.innerText(), /部分会话未恢复/);
     assert.equal(await dialog.locator('.lc-instance-ring').getAttribute('data-complete'), 'true');
     assert.equal(await native.evaluate(() => window.pluginCenterTest.updateCounts().attempts), 1,

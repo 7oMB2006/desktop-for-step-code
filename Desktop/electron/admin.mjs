@@ -147,6 +147,15 @@ async function dispatch(message) {
         throw new Error('Desktop project trust requires an isolated profile and folder');
       return new upstream.ProjectTrustStore(agentDir).get(message.cwd) === true;
     }
+    case 'has_remembered_full_access': {
+      if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim()
+        || message.cwd.length > 32768 || typeof message.projectTrusted !== 'boolean')
+        throw new Error('Invalid permission settings scope');
+      const settings = upstream.createStepSettingsManager(message.cwd, agentDir, {
+        configDirName: '.stepcode', projectTrusted: message.projectTrusted,
+      }).getStepSettings();
+      return settings.permissionPreset === 'full-access' && settings.fullAccessAcknowledged === true;
+    }
     case 'trust_project': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim())
         throw new Error('Desktop project trust requires an isolated profile and folder');

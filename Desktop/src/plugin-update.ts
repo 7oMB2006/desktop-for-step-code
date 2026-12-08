@@ -10,6 +10,10 @@ export const pluginUpdateSessionReasons = [
   'background-commands-running',
 ] as const;
 export type PluginUpdateSessionReason = typeof pluginUpdateSessionReasons[number];
+export const pluginUpdateRestorationFailures = [
+  'release-unconfirmed', 'runtime-open', 'session-identity', 'history', 'model', 'permission', 'unconfirmed',
+] as const;
+export type PluginUpdateRestorationFailure = typeof pluginUpdateRestorationFailures[number];
 export interface PluginUpdateSession {
   runtimeId: string; sessionId?: string; name: string;
   status: 'idle' | 'busy' | 'unknown';
@@ -28,6 +32,7 @@ export interface PluginUpdateOperation {
   phase: 'waiting' | 'cancelled' | 'releasing' | 'applying' | 'restoring' | 'done' | 'attention';
   installation: 'unchanged' | 'committed' | 'unknown';
   sessions: (PluginUpdateSession & { restoration: 'pending' | 'restored' | 'reconnected' | 'failed' | 'unknown' | 'untouched';
+    restorationFailure?: PluginUpdateRestorationFailure;
     remote?: 'paused' | 'restored' | 'not-restored' })[];
   warnings: string[];
   error?: string;

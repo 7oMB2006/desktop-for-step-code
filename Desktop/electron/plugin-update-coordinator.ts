@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { optionalFile, writePrivateJson } from './plugin-files.mjs';
-import type { PluginUpdateCompatibility, PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateRequest,
+import type { PluginUpdateCompatibility, PluginUpdateOperation, PluginUpdatePreflight, PluginUpdateRequest, PluginUpdateRestorationFailure,
   PluginUpdateSession } from '../src/plugin-update';
-import { pluginUpdateSessionReasons, pluginUpdateSessionRecovered } from '../src/plugin-update';
-import { BackgroundCommandsRunningError, BackgroundCommandStateError, RuntimeIdleError,
+import { pluginUpdateRestorationFailures, pluginUpdateSessionReasons, pluginUpdateSessionRecovered } from '../src/plugin-update';
+import { BackgroundCommandsRunningError, BackgroundCommandStateError, RuntimeIdleError, RuntimeUpdateRestoreError,
   runtimeUpdateTarget, sameRuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes,
   type RuntimeUpdateLease, type RuntimeUpdateTarget } from './session-runtimes';
 import { assertPluginUnused, inspectPluginHolding } from './plugin-ownership';
@@ -22,8 +22,11 @@ const waitMs = 30 * 60_000;
 const idleBlockers = new Set(['session-busy', 'background-commands-running']);
 const waitingBlockers = new Set([...idleBlockers, 'runtime-changed', 'runtime-plugin-starting']);
 const retryBeforeRelease = new Set(['capability:busy', 'capability:session-busy', 'capability:background-commands-running', 'capability:scheduled-work']);
+const restorationDiagnosticsLimit = 65536;
 const copy = <T>(value: T): T => structuredClone(value);
 const failure = (error: unknown) => /capability:[a-z-]+/u.exec(String(error))?.[0] ?? 'capability:operation-failed';
+const restorationCode = (value: unknown): value is PluginUpdateRestorationFailure =>
+  pluginUpdateRestorationFailures.some(code => code === value);
 const text = (value: unknown, max: number) => typeof value === 'string' && value.length > 0
   && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
 const displayText = (value: string, max: number) => value.replace(/[\u0000-\u001f\u007f]+/gu, ' ').trim().slice(0, max);
@@ -234,8 +237,47 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       return false;
     } finally { this.checkingWait = false; }
   }
+  private get restorationDiagnosticsName() {
+    return this.options.recordName === 'removal-operation.json'
+      ? 'removal-restoration-diagnostics.json' : 'update-restoration-diagnostics.json';
+  }
+  private async readRestorationDiagnostics(operation: PluginUpdateOperation) {
+    if (operation.phase !== 'attention') return;
+    const failed = new Map(operation.sessions.filter(item => item.restoration === 'failed').map(item => [item.runtimeId, item]));
+    if (!failed.size) return;
+    try {
+      const bytes = await optionalFile(this.options.root, `desktop-plugins/${this.restorationDiagnosticsName}`, restorationDiagnosticsLimit);
+      if (!bytes) return;
+      const record = JSON.parse(bytes.toString('utf8'));
+      if (record?.version !== 1 || record.operationId !== operation.id
+        || Object.keys(record).some(key => !['version', 'operationId', 'failures'].includes(key))
+        || !Array.isArray(record.failures) || !record.failures.length || record.failures.length > failed.size) return;
+      const codes = new Map<string, PluginUpdateRestorationFailure>();
+      for (const entry of record.failures) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+          || Object.keys(entry).some(key => !['runtimeId', 'sessionId', 'code'].includes(key))
+          || !restorationCode(entry.code) || codes.has(entry.runtimeId)) return;
+        const row = failed.get(entry.runtimeId);
+        if (!row || row.sessionId !== entry.sessionId) return;
+        codes.set(entry.runtimeId, entry.code);
+      }
+      for (const [id, code] of codes) failed.get(id)!.restorationFailure = code;
+    } catch { /* The canonical result does not depend on diagnostics. */ }
+  }
   private async persist() {
-    await writePrivateJson(this.options.root, this.options.recordName ?? 'update-operation.json', { version: 1, operation: this.operation });
+    const operation = this.operation!;
+    // Older builds reject new fields in the shared mutation journal.
+    const sessions = operation.sessions.map(({ restorationFailure: _failure, ...item }) => item);
+    await writePrivateJson(this.options.root, this.options.recordName ?? 'update-operation.json', { version: 1, operation: { ...operation, sessions } });
+    if (operation.phase !== 'attention') return;
+    try {
+      const failures = operation.sessions.flatMap(({ runtimeId, sessionId, restoration, restorationFailure: code }) =>
+        restoration === 'failed' && restorationCode(code) ? [{ runtimeId, sessionId, code }] : []);
+      if (!failures.length || failures.length > 100) return;
+      const record = { version: 1, operationId: operation.id, failures };
+      if (Buffer.byteLength(JSON.stringify(record)) < restorationDiagnosticsLimit)
+        await writePrivateJson(this.options.root, this.restorationDiagnosticsName, record);
+    } catch { /* A diagnostic write failure must not mark the mutation journal as failed. */ }
   }
   private async persistProgress() {
     try { await this.persist(); }
@@ -262,7 +304,10 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     for (const item of result.sessions) {
       if (item.restoration !== 'failed' || !item.sessionId) continue;
       if (ready.has(item.sessionId)) sessionIds.add(item.sessionId);
-      if (sessionIds.has(item.sessionId)) item.restoration = 'reconnected';
+      if (sessionIds.has(item.sessionId)) {
+        item.restoration = 'reconnected';
+        delete item.restorationFailure;
+      }
     }
     if (!result.error && result.sessions.some(item => item.restoration === 'reconnected')
       && result.sessions.every(item => pluginUpdateSessionRecovered(item)
@@ -286,11 +331,15 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
         if (record?.version !== 1 || Object.keys(record).some(key => !['version', 'operation'].includes(key))
           || !recordValid(op)) throw new Error(recordError);
         // A prior process cannot attest restoration or replay a user's restart consent.
-        this.operation = ['done', 'attention'].includes(op.phase) ? op : { ...op, phase: 'attention', installation: 'unknown',
-          sessions: op.sessions.map((item: PluginUpdateOperation['sessions'][number]) => ({ ...item, restoration: 'unknown',
-            ...(item.remote === 'paused' ? { remote: 'not-restored' } : {}) })),
-          error: this.options.recordName === 'removal-operation.json'
-            ? 'capability:removal-operation-interrupted' : 'capability:update-operation-interrupted' };
+        if (op.phase === 'done' || op.phase === 'attention') {
+          await this.readRestorationDiagnostics(op);
+          if (!this.operation) this.operation = op;
+        } else {
+          this.operation = { ...op, phase: 'attention', installation: 'unknown', sessions: op.sessions.map(item => ({
+            ...item, restoration: 'unknown', ...(item.remote === 'paused' ? { remote: 'not-restored' } : {}) })),
+            error: this.options.recordName === 'removal-operation.json'
+              ? 'capability:removal-operation-interrupted' : 'capability:update-operation-interrupted' };
+        }
       }
     }
     const current = waiting() ?? (this.operation?.pluginId === pluginId ? this.operation : undefined);
@@ -398,7 +447,11 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
               if (!item) continue;
               if (!this.options.canRestore()) { item.restoration = 'unknown'; continue; }
               try { await this.options.restore(lease); item.restoration = 'restored'; }
-              catch { item.restoration = 'failed'; }
+              catch (error) {
+                item.restoration = 'failed';
+                item.restorationFailure = error instanceof RuntimeUpdateRestoreError && restorationCode(error.code)
+                  ? error.code : 'unconfirmed';
+              }
               await this.persistProgress();
             }
             for (const item of this.operation!.sessions) {

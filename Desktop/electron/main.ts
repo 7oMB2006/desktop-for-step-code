@@ -1065,6 +1065,8 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     return decorateSessionMessages(worker.state.sessionId, worker.cwd, messages);
   },
   beforePrompt: (worker, message) => modelSelections.prepare(worker, message),
+  hasRememberedFullAccess: async (cwd, projectTrusted) =>
+    await admin.request('has_remembered_full_access', { cwd, projectTrusted }, 3000) === true,
   pluginsReady: worker => pluginHosts.attach(worker),
   pluginsReset: worker => pluginHosts.invalidate(worker),
   language: () => preferences.language,

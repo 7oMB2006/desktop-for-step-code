@@ -205,6 +205,40 @@ test('upstream busy state is rechecked before application and concurrent mutatio
     await assert.rejects(selections.apply(worker), /operation/);
   } finally { await close(); }
 });
+
+test('an explicitly reserved turn applies without queuing a Desktop choice and observes delivery once', async () => {
+  const { selections, worker, calls, close } = await fixture();
+  try {
+    await assert.rejects(selections.applyForTurn(worker, { model: b, thinkingLevel: 'high' }, () => {}), /operation/);
+    worker.mutating = true;
+    await selections.applyForTurn(worker, { model: b, thinkingLevel: 'high' }, () => assert.equal(worker.mutating, true));
+    assert.equal(worker.mutating, true);
+    assert.equal(worker.pendingModel, undefined);
+    assert.equal(worker.state?.model?.id, 'b');
+    assert.equal(worker.state?.thinkingLevel, 'high');
+    assert.deepEqual(calls.filter(call => call.type !== 'get_state'), [
+      { type: 'set_model', args: { provider: 'fixture', modelId: 'b' } },
+      { type: 'set_thinking_level', args: { level: 'high' } },
+    ]);
+    assert.equal(selections.delivered(worker, 'mobile task', 1), false);
+    selections.observePrompt(worker, 'mobile task');
+    assert.equal(selections.delivered(worker, 'mobile task', 2), true);
+    assert.equal(selections.delivered(worker, 'mobile task', 2), false);
+  } finally { await close(); }
+});
+
+test('revoking a reserved turn after model mutation prevents the remaining effort write', async () => {
+  const { selections, worker, calls, close } = await fixture();
+  try {
+    worker.mutating = true;
+    await assert.rejects(selections.applyForTurn(worker, { model: b, thinkingLevel: 'high' }, () => {
+      if (calls.some(call => call.type === 'set_model')) throw new Error('revoked');
+    }), /revoked/);
+    assert.equal(calls.filter(call => call.type === 'set_model').length, 1);
+    assert.equal(calls.some(call => call.type === 'set_thinking_level'), false);
+    assert.equal(worker.pendingModel, undefined);
+  } finally { await close(); }
+});
 test('effort capabilities follow declared maps, not model names', () => {
   assert.deepEqual(modelThinkingLevels({ ...a, thinkingLevels: undefined, reasoning: false }), ['off']);
   assert.deepEqual(modelThinkingLevels({ ...a, thinkingLevels: undefined, thinkingLevelMap: { low: null, xhigh: 'high' } } as Model),

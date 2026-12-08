@@ -292,3 +292,59 @@ test('An owner change under the host lock prevents an inspected command from rea
   assert.equal(f.calls.length, 0);
   assert.equal(f.worker.mutating, false);
 });
+
+test('Scoped Cron listings never query other projects and reject a host changed during parallel reads', async () => {
+  const f = fixture();
+  const slow = { ...f.worker, id: 'slow' } as SessionRuntime;
+  const other = { ...f.worker, id: 'other', cwd: 'D:/another-project', rpc: { request: async () => {
+    assert.fail('A remote project list must not query another project');
+  } } } as unknown as SessionRuntime;
+  f.pool.workers.set(slow.id, slow);
+  f.pool.workers.set(other.id, other);
+  let release!: (value: { jobs: unknown[]; trusted: boolean }) => void;
+  const pending = new Promise<{ jobs: unknown[]; trusted: boolean }>(resolve => { release = resolve; });
+  slow.rpc = { ...slow.rpc, request: () => pending } as SessionRuntime['rpc'];
+  const result = f.service.list([f.worker.cwd], () => true);
+  await new Promise(resolve => setImmediate(resolve));
+  f.worker.state = { ...f.worker.state, isStreaming: false, sessionId: 'changed' };
+  release({ jobs: [], trusted: true });
+  const view = await result;
+  assert.deepEqual(view.hosts.map(host => host.runtimeId), ['slow']);
+  assert.deepEqual(view.tasks, []);
+  assert.deepEqual(view.issues.map(issue => issue.reason), ['unavailable']);
+});
+test('Remote Cron writes require the live native revision and recheck authority after update preflight', async () => {
+  const f = fixture();
+  const expected = cronRevision(job), input = { runtimeId: 'one', jobId: job.id, expected, paused: true };
+  const gate = { assertHost: () => {}, expected, recheck: async () => {} };
+  const listActions = () => f.calls.map(call => call.args?.action);
+  await assert.rejects(f.service.delete('one', job.id, undefined, { ...gate, expected: 'out-of-date' }), /task changed/);
+  assert.deepEqual(listActions(), ['list']);
+  let allowed = true;
+  const service = new CronManagement(f.pool, async () => ({ jobs: [], trusted: true }), () => {}, undefined,
+    async () => { allowed = false; });
+  await assert.rejects(service.update(input, { ...gate, recheck: async () => { if (!allowed) throw new Error('revoked'); } }), /revoked/);
+  assert.deepEqual(listActions(), ['list', 'list'], 'Neither early nor late invalidation dispatches a mutation');
+  assert.equal(f.worker.mutating, false);
+});
+
+test('Scoped session-owned Cron writes forward the verified digest and cannot replay a stale remote revision', async () => {
+  const f = ownedFixture();
+  const expected = f.home.revision;
+  const input = { runtimeId: 'one', jobId: f.home.id, expected, paused: true };
+  const overview = await f.service.list([f.worker.cwd], () => true);
+  assert.equal(overview.tasks.find(task => task.id === f.home.id)?.revision, expected);
+  f.calls.length = 0;
+  f.worker.rpc.request = async (type, args) => {
+    f.calls.push({ type, args });
+    if (args?.action === 'list') return { jobs: [f.home], trusted: true };
+    return { jobs: [], result: { ...f.home, revision: 'd'.repeat(64) } };
+  };
+  const gate = { assertHost: () => {}, expected, recheck: async () => {} };
+  await assert.rejects(f.service.update(input, { ...gate, expected: 'd'.repeat(64) }), /task changed/);
+  assert.deepEqual(f.calls.map(call => call.args), [{ action: 'list', sessionId: 'session' }]);
+  f.calls.length = 0;
+  await f.service.update(input, gate);
+  assert.deepEqual(f.calls.map(call => call.args?.sessionId), ['session', 'session']);
+  assert.equal(f.calls[1].args?.expected, expected);
+});

@@ -1,0 +1,25 @@
+.web-remote-section { border-top: 1px solid var(--border); margin-top: 24px; padding: 20px 4px 4px; }
+.web-remote-section .scheduled-select { width: 100%; }
+.web-remote-advanced { margin: 12px 4px 0; }
+.web-remote-advanced > summary { min-height: 30px; justify-content: space-between; font-size: 12px; }
+.web-remote-advanced > summary > .cap-chevron { transform: rotate(0); }
+.web-remote-advanced[data-expanded="true"] > summary > .cap-chevron { transform: rotate(180deg); }
+.web-remote-advanced-body { padding: 4px; }
+.web-remote-network dd { overflow-wrap: anywhere; }
+.web-remote-fingerprint { font-size: 10px; overflow-wrap: anywhere; }
+.web-remote-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; margin-top: 16px; padding: 8px 4px; }
+.web-remote-qr { display: block; flex: none; border-radius: 4px; forced-color-adjust: none; }
+.web-remote-address { flex: 1 1 180px; min-width: 0; }
+.web-remote-url { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.web-remote-url code { min-width: 0; overflow-wrap: anywhere; }
+.web-remote-url button { flex: none; }
+.web-remote-candidate { padding: 16px 4px 4px; }
+.web-remote-candidate .remote-section-heading > strong, .web-remote-setup .remote-authorized-info > strong { display: block; min-width: 0; overflow-wrap: anywhere; }
+.web-remote-candidate .remote-section-heading > span { flex-shrink: 0; }
+.web-remote-candidate .checkbox { display: flex; flex-direction: row; }
+.web-remote-candidate small { display: block; font-size: 10px; color: var(--muted); margin-top: 4px; }
+.web-remote-setup .remote-properties dt { flex-shrink: 0; max-width: 40%; overflow-wrap: anywhere; }
+.web-remote-setup .remote-properties dd { flex: 1; }
+.web-remote-fingerprint { font-size: 11px; }
+.web-remote-pair-heading { flex-wrap: wrap; }
+.web-remote-pair-heading .remote-form-actions { margin: 0; flex-wrap: wrap; }

@@ -21,6 +21,41 @@ test('v0.1.8 pins the ordinary Desktop role discovery overlay', async () => {
   assert.match(await readFile(resolve('scripts/stage-runtime.mjs'), 'utf8'), /cp\('electron\/subagent-definitions\.mjs'/);
 });
 
+test('v0.1.8 exact-turn stop is pinned after the shared patches and before the resident overlay', async () => {
+  const root = resolve('../patches/v018');
+  const manifest = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8'));
+  const overlay = JSON.parse(await readFile(join(root, 'resident-executor.json'), 'utf8'));
+  const name = 'step-code-desktop-web-takeover.patch';
+  const readPatch = async (file: string, expected: string) => {
+    const text = (await readFile(join(root, file), 'utf8')).replace(/\r\n/g, '\n');
+    const bytes = Buffer.from(text);
+    assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), expected, file);
+    return text;
+  };
+  assert.equal(Object.keys(manifest.patches).at(-1), name);
+  assert.ok(manifest.patchIds.includes('desktop-web-takeover'));
+  assert.equal(overlay.commit, manifest.commit);
+  const sharedPatch = await readPatch(name, manifest.patches[name]);
+  const residentPatch = await readPatch('step-code-desktop-resident.patch', overlay.patch);
+  const files = ['rpc-mode.ts', 'rpc-types.ts'].map(file => `packages/coding-agent/src/modes/rpc/${file}`);
+  assert.deepEqual([...sharedPatch.matchAll(/^\+\+\+ b\/(.+)$/gm)].map(match => match[1]), files);
+  for (const file of files) {
+    const preimage = manifest.patchedSources[file];
+    const postimage = overlay.patchedSources[file];
+    assert.match(preimage, /^[a-f0-9]{40}$/);
+    assert.match(postimage, /^[a-f0-9]{40}$/);
+    assert.notEqual(preimage, postimage);
+    const index = sharedPatch.split(`diff --git a/${file} b/${file}\n`)[1]?.split('\n', 1)[0] ?? '';
+    assert.match(index, new RegExp(`^index [a-f0-9]{40}\\.\\.${preimage} 100644$`));
+    assert.ok(residentPatch.includes(`diff --git a/${file} b/${file}\nindex ${preimage}..${postimage} 100644\n`));
+  }
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    const { manifest: resident } = await (await import('../scripts/runtime-baseline.mjs')).readRuntimeBaseline('v018-resident');
+    assert.ok(resident.patchIds?.includes('desktop-web-takeover'));
+    for (const file of files) assert.equal(resident.patchedSources[file], overlay.patchedSources[file]);
+  }
+});
+
 test('v0.1.7 retains the complete Desktop patch inventory without duplicate upstream overlays', async () => {
   const root = resolve('../patches/v017');
   const manifest = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8'));

@@ -100,7 +100,8 @@ export class LaunchControls {
       || action === 'edit' && next.objective !== String(value).trim().replace(/\s+/gu, ' '))
       throw new Error('Goal change was not confirmed; check its current state');
   }
-  async startGoal(worker: SessionRuntime, payload: Record<string, unknown>, selected?: LaunchState) {
+  async startGoal(worker: SessionRuntime, payload: Record<string, unknown>, selected?: LaunchState,
+    gate?: { recheck: () => Promise<void>; beforeWrite: () => void }) {
     const target = runtimeUpdateTarget(worker);
     const assertCurrent = () => {
       if (worker.status !== 'connected' || worker.stopping || !this.pool.isUpdateTargetCurrent(target))
@@ -124,8 +125,16 @@ export class LaunchControls {
     const previousId = worker.launch.goal?.id;
     assertCurrent();
     if (!selected) this.consume(worker);
-    await worker.rpc.request('prompt', { message: `/_desktop_goal_input ${JSON.stringify({ message: payload.message, images: payload.images })}` });
-    await this.command(worker, 'goal', `start ${objective}`, assertCurrent, true);
+    if (gate) { await gate.recheck(); assertCurrent(); gate.beforeWrite(); }
+    await worker.rpc.request('prompt', { message: `/_desktop_goal_input ${JSON.stringify({ message: payload.message, images: payload.images })}`,
+      ...(gate && { desktopHookOrigin: 'remote' }) });
+    if (gate) {
+      await gate.recheck();
+      assertCurrent();
+      gate.beforeWrite();
+      await worker.rpc.request('prompt', { message: `/goal start ${objective}`, desktopHookOrigin: 'remote', desktopHookUnattended: true }, 60000);
+      await this.pool.readLaunch(worker);
+    } else await this.command(worker, 'goal', `start ${objective}`, assertCurrent, true);
     if (!worker.launch.goal || worker.launch.goal.id === previousId
       || worker.launch.goal.objective !== payload.message.trim().replace(/\s+/gu, ' ')) throw new Error('Goal creation was not confirmed');
     this.pool.publishLaunch(worker);

@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUpRight, Bot, Check, CircleAlert, Copy, Globe2, Info, Link2, LockKeyhole, Monitor, Radio, RefreshCw, Server, ShieldCheck, Smartphone, Square, Unlink } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUpRight, Bot, Check, CircleAlert, Copy, Globe2, Info, Link2, LockKeyhole, Radio, RefreshCw, Server, ShieldCheck, Smartphone, Square, Unlink } from 'lucide-react';
 import { ExternalConnectorPanel } from './ExternalConnectorPanel';
+import { WebRemotePanel } from './WebRemotePanel';
 import type { DesktopBridge } from './contracts';
 import { remoteCommands, remoteWorkspaceLimit, type RemoteAction, type RemoteSnapshot } from './remote';
 import { ScheduledTaskSelect } from './ScheduledTasks';
@@ -12,6 +13,8 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
   bridge: DesktopBridge; language: string; onBack: () => void; focusSessionId?: string;
 }) {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+  const lanAvailable = bridge.platform === 'win32';
+  const lanUnavailable = t('此平台不可用（仅限 Windows）', 'Unavailable on this platform (Windows only)');
   const [state, setState] = useState<RemoteSnapshot>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -88,7 +91,7 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
     <header><button onClick={onBack}><ArrowLeft size={15}/>{focusSessionId ? t('返回插件', 'Back to plugin') : t('返回会话', 'Back to conversation')}</button><span>{t('远程访问', 'Remote access')}</span></header>
     <div className="remote-scroll"><div className="remote-page">
       <header className="remote-header"><div className="remote-page-title"><Smartphone size={23}/><h1>{t('远程访问', 'Remote access')}</h1><span className="remote-tag">Beta</span></div>
-        <span className={`remote-status ${connected ? 'is-online' : ''}`}><i/>{status}</span></header>
+        {channel !== 'web' && <span className={`remote-status ${connected ? 'is-online' : ''}`}><i/>{status}</span>}</header>
       <nav className="remote-tabs text-tabs" role="tablist" aria-label={t('远程访问页面', 'Remote access pages')}>
         {pages.map((item, index) => <button ref={element => { tabs.current[index] = element; }} key={item.id} role="tab" aria-label={item.label}
           id={`${id}-${item.id}`} aria-controls={`${id}-panel`} aria-selected={page === item.id} tabIndex={page === item.id ? 0 : -1}
@@ -99,7 +102,7 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
       </nav>
       <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${page}`} className="remote-tab-content">
         {page === 'channels' && !channel && <section className="remote-channel-overview">
-          <div className="remote-section-heading"><h2>{t('接入渠道', 'Channels')}</h2><span className="remote-section-subtitle">{t('2 个可用 · 1 个规划中', '2 available · 1 planned')}</span></div>
+          <div className="remote-section-heading"><h2>{t('接入渠道', 'Channels')}</h2><span className="remote-section-subtitle">{t('局域网访问 Beta · 仅限 Windows', 'LAN access: Windows-only Beta')}</span></div>
           <div className="remote-channel-options">
             <button className="remote-channel-option" onClick={() => { setChannel('feishu'); setStep(0); }}>{feishu(34)}
               <span className="remote-option-info"><strong>{t('飞书', 'Feishu')}</strong><span>{t('私聊远程访问 · 多会话 Beta', 'Private-chat access · Multi-session Beta')}</span>
@@ -108,20 +111,26 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
             <button className="remote-channel-option" onClick={() => setChannel('external')}><Bot size={32}/>
               <span className="remote-option-info"><strong>{t('外部 Agent', 'External agents')}</strong><span>{t('本机委托 · 独立授权', 'Local delegation · Explicit access')}</span></span>
               <span className="remote-option-action">{t('管理连接', 'Manage')}<ArrowRight size={15}/></span></button>
-            <button className="remote-channel-option is-planned" onClick={() => setChannel('web')}><Globe2 size={32}/>
-              <span className="remote-option-info"><strong>{t('浏览器访问', 'Browser access')}</strong><span>{t('手机或电脑通过 URL 访问', 'Access from a phone or computer via URL')}</span><span>{t('规划中', 'Planned')}</span></span><ArrowRight size={15}/></button>
+            <button className="remote-channel-option" disabled={!lanAvailable} onClick={() => setChannel('web')}><Globe2 size={32}/>
+              <span className="remote-option-info"><strong>{t('局域网访问', 'LAN access')}</strong>
+                <span>{lanAvailable ? t('Android App · 浏览器', 'Android app · Browser') : lanUnavailable}</span></span>
+              {lanAvailable && <ArrowRight size={15}/>}</button>
           </div>
         </section>}
         {page === 'channels' && channel === 'external' && <div className="remote-channel-flow">
           <button className="remote-text-action remote-channel-back" onClick={() => setChannel(undefined)}><ArrowLeft size={14}/>{t('返回接入渠道', 'Back to channels')}</button>
           <ExternalConnectorPanel bridge={bridge} language={language}/>
         </div>}
-        {page === 'channels' && channel && channel !== 'external' && <div className="remote-channel-flow">
+        {page === 'channels' && channel === 'web' && lanAvailable && <div className="remote-channel-flow">
+          <button className="remote-text-action remote-channel-back" onClick={() => setChannel(undefined)}><ArrowLeft size={14}/>{t('返回接入渠道', 'Back to channels')}</button>
+          <WebRemotePanel bridge={bridge} language={language}/>
+        </div>}
+        {page === 'channels' && channel === 'feishu' && <div className="remote-channel-flow">
           <button className="remote-text-action remote-channel-back" onClick={() => { setChannel(undefined); setConfirmation(undefined); }}><ArrowLeft size={14}/>{t('返回接入渠道', 'Back to channels')}</button>
           <div className="remote-channel-detail"><div className="remote-detail-heading"><div className="remote-channel-name">
-            {channel === 'feishu' ? feishu(23) : <Globe2 size={23}/>}<div><h2>{channel === 'feishu' ? t('飞书', 'Feishu') : t('浏览器访问', 'Browser access')}</h2><p>{t('远程渠道', 'Remote channel')}</p></div>
-          </div><span className={`remote-status ${connected && channel === 'feishu' ? 'is-online' : ''}`}><i/>{channel === 'feishu' ? status : t('规划中', 'Planned')}</span></div>
-          {channel === 'web' ? <div className="remote-web-placeholder"><Smartphone size={33}/><Monitor size={44}/><div><strong>{t('浏览器服务尚未接入', 'Browser service is not integrated')}</strong><span>{t('访问地址未生成', 'No access URL has been created')}</span></div></div> : <>
+            {feishu(23)}<div><h2>{t('飞书', 'Feishu')}</h2><p>{t('远程渠道', 'Remote channel')}</p></div>
+          </div><span className={`remote-status ${connected ? 'is-online' : ''}`}><i/>{status}</span></div>
+          <>
             <nav className="remote-setup-steps" aria-label={t('飞书配置步骤', 'Feishu setup steps')}>
               {[t('连接授权', 'Connection'), t('访问范围', 'Access scope'), t('就绪检查', 'Readiness')].map((label, index) =>
                 <button key={label} aria-current={step === index ? 'step' : undefined} disabled={index > 0 && !connected || index === 2 && !authorized}
@@ -197,7 +206,7 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
             </section>
             <footer className="remote-setup-footer"><button onClick={() => step ? setStep(step - 1) : setChannel(undefined)}><ArrowLeft size={14}/>{step ? t('上一步', 'Back') : t('渠道总览', 'Channels')}</button>
               <button className="primary" disabled={step < 2 && (!connected || step === 1 && !authorized)} onClick={() => step === 2 ? setChannel(undefined) : setStep(step + 1)}>{step === 2 ? t('完成', 'Done') : t('继续', 'Continue')}<ArrowRight size={14}/></button></footer>
-          </>}</div>
+          </></div>
         </div>}
         {page === 'connections' && <section className="remote-connections"><div className="remote-section-heading"><h2>{t('已授权连接', 'Authorized connections')}</h2><ShieldCheck size={19}/></div>
           {authorized ? <div className="remote-authorized-row">{feishu(22)}<div className="remote-authorized-info"><strong>{t('飞书私聊', 'Feishu private chat')}</strong><span>{binding?.name ?? t('未选择会话', 'No session selected')}</span><small>{authorized.workspaces.length} {t('个授权项目', 'authorized project(s)')}</small></div>
@@ -216,8 +225,15 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
         </section>}
         {page === 'runtime' && <section className="remote-runtime"><div className="remote-section-heading"><h2>{t('本机宿主', 'Local host')}</h2><Server size={21}/></div>
           <dl className="remote-properties"><div><dt>{t('运行方式', 'Hosting')}</dt><dd>{t('随 Desktop 运行', 'Hosted by Desktop')}</dd></div><div><dt>{t('飞书', 'Feishu')}</dt><dd>{status}</dd></div>
-            <div><dt>{t('浏览器与常驻服务', 'Browser and standalone service')}</dt><dd>{t('尚未接入', 'Not integrated')}</dd></div></dl>
-          <p className="remote-runtime-note"><Info size={15}/>{t('退出 Desktop 将断开渠道，并结束由它托管的任务。重新打开后恢复已保存的连接和授权，不重放离线消息、中断任务或旧审批。手动断开连接会删除本机保存的连接。', 'Quitting Desktop disconnects channels and ends hosted tasks. Reopening restores saved connections and access, not offline messages, interrupted tasks or old approvals. Manually disconnecting removes the saved connection.')}</p>
+            <div><dt>{t('局域网访问 Beta', 'LAN access Beta')}</dt><dd>{lanAvailable
+              ? t('仅限 Windows。在接入渠道中管理设备与授权范围。', 'Windows only. Manage devices and their access under Channels.')
+              : lanUnavailable}</dd></div>
+            <div><dt>{t('独立常驻服务', 'Standalone service')}</dt><dd>{t('尚未接入', 'Not integrated')}</dd></div></dl>
+          <p className="remote-runtime-note"><Info size={15}/><span>
+            {t('退出 Desktop 将断开渠道，并结束由它托管的任务。飞书重开后恢复已保存的连接和授权，不重放离线消息、中断任务或旧审批。手动断开飞书会删除本机保存的连接。',
+              'Quitting Desktop disconnects channels and ends hosted tasks. Feishu restores saved connections and access, not offline messages, interrupted tasks or old approvals. Manually disconnecting Feishu removes the saved connection.')}
+            {lanAvailable && t('局域网入口不自动重开，设备需重新配对。', ' LAN access stays off after restart and devices must pair again.')}
+          </span></p>
           {state && state.status !== 'idle' && disconnectButton}
         </section>}
         <details className="remote-confirmation" ref={disclosure.details} onKeyDown={event => { if (event.key === 'Escape' && confirmation) { event.preventDefault(); closeConfirmation(); } }}>

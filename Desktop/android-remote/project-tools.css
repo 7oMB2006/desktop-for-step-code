@@ -1,0 +1,87 @@
+.android-preview-phone .web-directory[data-utilities=true] {
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+}
+.android-directory-tools {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin: -3px 5px 7px;
+  padding: 3px 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+.android-directory-tools button {
+  justify-content: center;
+  min-width: 0;
+  min-height: 44px;
+  padding: 4px 5px;
+  gap: 6px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.android-directory-tools button svg { flex-shrink: 0; color: var(--muted); }
+.android-directory-tools button:hover, .android-directory-tools button[aria-current=page] { background: var(--surface); }
+.android-directory-tools button[aria-current=page], .android-directory-tools button[aria-current=page] svg { color: var(--primary); }
+.android-conversation[data-obscured=true] { visibility: hidden; }
+.android-project-tool {
+  grid-column: conversation-start / inspector-end;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+.android-tool-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 56px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.android-tool-header h1 {
+  flex: 1;
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  outline: none;
+}
+.android-project-tool :is(.android-tool-header, .scheduled-heading) .icon-button { width: 44px; min-height: 44px; }
+.android-tool-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scroll-padding: 8px; }
+.android-tool-scroll > .android-tool-scope { margin: 14px 16px 2px; }
+.android-tool-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 44px;
+  padding: 2px 4px;
+  font-size: 13px;
+}
+.android-tool-scope > div { display: flex; align-items: center; gap: 6px; color: var(--muted); flex-shrink: 0; }
+.android-tool-scope > strong, .android-tool-scope .scheduled-select { min-width: 0; max-width: 76%; }
+.android-tool-scope > strong { overflow-wrap: anywhere; font-weight: 550; }
+.android-tool-scope .scheduled-select > button { min-height: 40px; }
+.android-tool-state, .android-tool-receipt, .android-tool-timezone { margin: 12px 16px; font-size: 12px; color: var(--muted); }
+.android-tool-receipt { margin: 0; padding: 8px 16px; border-top: 1px solid var(--border); }
+.android-tool-timezone { margin: 3px 4px 18px; overflow-wrap: anywhere; }
+.android-project-tool .scheduled-tasks { --workbench-gutter: 16px; }
+.android-project-tool .scheduled-scroll { overscroll-behavior: contain; }
+.android-project-tool .scheduled-heading { min-height: 56px; gap: 4px 8px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
+.android-project-tool .scheduled-heading .workbench-title { flex-basis: 148px; gap: 5px; min-height: 44px; }
+.android-project-tool .scheduled-heading h1 { font-size: 16px; }
+.android-project-tool .scheduled-heading .workbench-actions { gap: 2px; }
+.android-project-tool .workbench-actions > button { min-height: 44px; }
+.android-project-tool .scheduled-content > .workbench-search { height: 44px; margin: 0 4px 10px; }
+.android-project-tool .scheduled-row { padding-block: 15px; }
+.android-project-tool .scheduled-detail-footer button { min-height: 44px; }
+.android-project-tool .scheduled-host-link.icon-button { width: 44px; min-height: 44px; }
+.android-project-tool .scheduled-editor { padding-inline: 4px; }
+.android-project-tool .scheduled-editor :is(input:not([type=checkbox],[type=radio]), textarea) { font-size: 16px; }
+.android-project-tool .scheduled-history-chat { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.android-project-tool .scheduled-history-chat svg { flex-shrink: 0; }
+.android-project-tool .scheduled-boundary { overflow-wrap: anywhere; }
+.android-project-tool .scheduled-boundary svg { flex-shrink: 0; }

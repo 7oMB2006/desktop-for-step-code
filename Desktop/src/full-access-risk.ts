@@ -14,6 +14,10 @@ export function isFullAccessRisk(request: { method?: unknown; title?: unknown; o
 
 export function fullAccessRiskPresentation(request: UIRequest | undefined, language: string) {
   if (!request || !isFullAccessRisk(request)) return undefined;
+  return fullAccessRiskCopy(language);
+}
+
+export function fullAccessRiskCopy(language: string) {
   const zh = language === 'zh';
   return {
     title: zh ? '启用完全访问？' : 'Enable full access?',

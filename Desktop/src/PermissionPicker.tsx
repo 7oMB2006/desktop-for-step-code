@@ -15,6 +15,7 @@ interface Props {
   language: 'zh' | 'en';
   disabled: boolean;
   supported: boolean;
+  presetRestrictions?: Partial<Record<PermissionPreset, string>>;
   onSelect: (preset: PermissionPreset) => Promise<unknown>;
   onReview?: () => void;
   launch?: LaunchState;
@@ -23,7 +24,7 @@ interface Props {
   onLaunch?: (mode: LaunchMode, enabled: boolean) => Promise<unknown>;
 }
 
-export function PermissionPicker({ preset, language, disabled, supported, onSelect, onReview,
+export function PermissionPicker({ preset, language, disabled, supported, presetRestrictions, onSelect, onReview,
   launch = emptyLaunch(), launchSupported, busy, onLaunch }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
@@ -90,14 +91,15 @@ export function PermissionPicker({ preset, language, disabled, supported, onSele
       </>}
       {presets.map(item => {
         const Icon = icons[item.id];
-        return <button type="button" role="menuitemradio" aria-checked={item.id === preset} className={`permission-option-${item.id}`} key={item.id} disabled={pending} onClick={async () => {
+        const restriction = presetRestrictions?.[item.id];
+        return <button type="button" role="menuitemradio" aria-checked={item.id === preset} className={`permission-option-${item.id}`} key={item.id} disabled={pending || Boolean(restriction)} onClick={async () => {
           setOpen(false);
           if (item.id === preset) return;
           setPending(true);
           try { await onSelect(item.id); } finally { setPending(false); }
         }}>
           <Icon size={17}/>
-          <span className="permission-option"><strong>{zh ? item.zh : item.en}</strong><small>{zh ? item.descriptionZh : item.descriptionEn}</small></span>
+          <span className="permission-option"><strong>{zh ? item.zh : item.en}</strong><small>{restriction ?? (zh ? item.descriptionZh : item.descriptionEn)}</small></span>
           {item.id === preset && <Check size={15}/>}
         </button>;
       })}

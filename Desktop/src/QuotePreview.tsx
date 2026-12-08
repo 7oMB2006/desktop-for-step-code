@@ -1,15 +1,16 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { PencilLine, X } from 'lucide-react';
+import { LocateFixed, PencilLine, X } from 'lucide-react';
 import { MAX_ANNOTATION_LENGTH, type ChatQuote } from './chat-quotes';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { mermaidDiagnosticText } from './mermaid-diagnostics';
 
-function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight }: {
+function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight, sourceIcon }: {
   quote: ChatQuote; index: number; language: 'zh' | 'en';
   remove: () => void; reveal: () => void;
   annotate: (text: string) => void;
   highlight?: (active: boolean) => void;
+  sourceIcon?: boolean;
 }) {
   const zh = language === 'zh';
   const annotated = quote.annotation !== undefined;
@@ -24,7 +25,7 @@ function QuoteItem({ quote, index, language, remove, reveal, annotate, highlight
     }}>
     <button type="button" className="quote-number" onClick={reveal}
       aria-label={zh ? `查看${name} ${index + 1} 的原文` : `Show source of ${name.toLowerCase()} ${index + 1}`}
-      data-tooltip={zh ? '查看原文' : 'Show source'}>{index + 1}.</button>
+      data-tooltip={zh ? '查看原文' : 'Show source'}>{sourceIcon ? <LocateFixed size={16}/> : `${index + 1}.`}</button>
     <div ref={scroll} id={scrollId} className="quote-excerpt" tabIndex={0}
       role="region" aria-label={`${name} ${index + 1}`}>
       <div className="quote-excerpt-content">
@@ -54,6 +55,9 @@ type QuotePreviewProps = {
   quotes: ChatQuote[]; language: 'zh' | 'en';
   inline?: boolean;
   active?: boolean;
+  anchorBounds?: RefObject<HTMLElement | null>;
+  sourceIcon?: boolean;
+  hideSingleCount?: boolean;
   remove: (id: string) => void; reveal: (quote: ChatQuote) => void; clear: () => void;
   annotate: (id: string, text: string) => void;
   onHighlight?: (id: string | null) => void;
@@ -66,6 +70,7 @@ export function QuotePreview(props: QuotePreviewProps) {
     {props.quotes.map((quote, index) => <QuoteItem key={quote.id} quote={quote} index={index} language={props.language}
       remove={() => props.remove(quote.id)} reveal={() => props.reveal(quote)}
       annotate={text => props.annotate(quote.id, text)}
+      sourceIcon={props.sourceIcon}
       highlight={active => props.onHighlight?.(active ? quote.id : null)}/>)}
   </div>;
   return <div className="composer-quotes" aria-label={props.language === 'zh' ? '待发送引用与批注' : 'Pending quotes and annotations'}>
@@ -74,7 +79,7 @@ export function QuotePreview(props: QuotePreviewProps) {
   </div>;
 }
 
-function QuoteGroup({ quotes, language, remove, reveal, annotate, onHighlight, annotated, active = true }: QuotePreviewProps & { annotated: boolean }) {
+function QuoteGroup({ quotes, language, remove, reveal, annotate, onHighlight, annotated, anchorBounds, sourceIcon, hideSingleCount, active = true }: QuotePreviewProps & { annotated: boolean }) {
   const zh = language === 'zh';
   const id = useId();
   const anchor = useRef<HTMLButtonElement>(null);
@@ -97,10 +102,27 @@ function QuoteGroup({ quotes, language, remove, reveal, annotate, onHighlight, a
   }, [open]);
   useLayoutEffect(() => {
     if (!open) { setPosition(null); return; }
+    const element = panel.current;
+    if (!element) return;
     const place = () => {
       const trigger = anchor.current?.getBoundingClientRect();
-      const box = panel.current?.getBoundingClientRect();
-      if (!trigger || !box) return;
+      if (!trigger) return;
+      const bounds = anchorBounds?.current?.getBoundingClientRect();
+      if (bounds) {
+        const leftEdge = Math.max(8, bounds.left + 8);
+        const rightEdge = Math.min(innerWidth - 8, bounds.right - 8);
+        // On short viewports, borrow a little header space before covering the trigger.
+        const topEdge = Math.max(8, Math.min(bounds.top + 8, trigger.top - 128));
+        element.style.maxWidth = `${Math.max(0, rightEdge - leftEdge)}px`;
+        element.style.maxHeight = `${Math.min(320, Math.max(0, trigger.top - topEdge - 8))}px`;
+        const box = element.getBoundingClientRect();
+        setPosition({
+          left: Math.max(leftEdge, Math.min(trigger.left, rightEdge - box.width)),
+          top: trigger.top - box.height - 8,
+        });
+        return;
+      }
+      const box = element.getBoundingClientRect();
       const titlebar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--window-bar-height')) || 46;
       const left = Math.max(12, Math.min(trigger.left, innerWidth - box.width - 12));
       const above = trigger.top - box.height - 8;
@@ -110,28 +132,38 @@ function QuoteGroup({ quotes, language, remove, reveal, annotate, onHighlight, a
     };
     place();
     const observer = new ResizeObserver(place);
-    if (panel.current) observer.observe(panel.current);
+    observer.observe(element);
+    if (anchorBounds?.current) observer.observe(anchorBounds.current);
     window.addEventListener('resize', place);
     document.addEventListener('scroll', place, true);
     return () => {
       observer.disconnect();
+      element.style.removeProperty('max-width');
+      element.style.removeProperty('max-height');
       window.removeEventListener('resize', place);
       document.removeEventListener('scroll', place, true);
     };
-  }, [open]);
+  }, [anchorBounds, open]);
   if (!quotes.length) return null;
   const viewLabel = annotated ? (zh ? '查看批注' : 'View annotations') : (zh ? '查看引用' : 'View quotes');
   const clearLabel = annotated ? (zh ? '清空批注' : 'Clear annotations') : (zh ? '清空引用' : 'Clear quotes');
+  const label = annotated ? (zh ? '批注' : 'Annotation') : (zh ? '引用' : 'Quote');
+  const count = quotes.length;
+  const chipLabel = hideSingleCount && count === 1 ? label
+    : zh ? `${count} 条${label}` : `${count} ${label.toLowerCase()}${count === 1 ? '' : 's'}`;
   return <><div className="quote-chip">
       <button ref={anchor} type="button" popoverTarget={id} aria-expanded={open} aria-controls={id}
         aria-label={viewLabel}>
         {annotated && <PencilLine size={15}/>}
-        {zh ? `${quotes.length} 条${annotated ? '批注' : '引用'}` : `${quotes.length} ${annotated ? 'annotation' : 'quote'}${quotes.length === 1 ? '' : 's'}`}</button>
+        {chipLabel}</button>
       <button type="button" className="quote-clear" aria-label={clearLabel}
         data-tooltip={clearLabel} onClick={() => quotes.forEach(quote => remove(quote.id))}><X size={13}/></button>
     </div>
   {createPortal(<div id={id} ref={panel} popover="auto" className="quote-popover"
     role="dialog" aria-label={annotated ? (zh ? '批注预览' : 'Annotation preview') : (zh ? '引用预览' : 'Quote preview')}
+    onFocusCapture={event => {
+      if (anchorBounds) event.target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }}
     onToggle={event => {
       const visible = event.currentTarget.matches(':popover-open');
       setOpen(visible); if (!visible) onHighlight?.(null);
@@ -139,6 +171,7 @@ function QuoteGroup({ quotes, language, remove, reveal, annotate, onHighlight, a
     style={{ left: position?.left ?? 0, top: position?.top ?? 0, visibility: position ? 'visible' : 'hidden' }}>
     {quotes.map((quote, index) => <QuoteItem key={quote.id} quote={quote} index={index} language={language}
       annotate={text => annotate(quote.id, text)}
+      sourceIcon={sourceIcon}
       highlight={active => onHighlight?.(active ? quote.id : null)}
       remove={() => remove(quote.id)} reveal={() => { panel.current?.hidePopover(); reveal(quote); }}/>)}
   </div>, document.body)}</>;

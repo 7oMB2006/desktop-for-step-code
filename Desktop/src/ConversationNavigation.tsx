@@ -51,6 +51,21 @@ export function scrollToTurn(scroll: HTMLDivElement | null, index: number) {
   });
 }
 
+export function ConversationTurnList({ turns, readingIndex, language, onSelect, newestFirst = false }: {
+  turns: ConversationTurn[]; readingIndex?: number | null; language: 'zh' | 'en'; onSelect(index: number): void; newestFirst?: boolean;
+}) {
+  const zh = language === 'zh';
+  return <nav className="conversation-turn-list" aria-label={zh ? '会话轮次' : 'Conversation turns'}>
+    {(newestFirst ? [...turns].reverse() : turns).map((turn, number) => <button key={turn.index} type="button"
+      aria-current={turn.index === readingIndex ? 'location' : undefined} onClick={() => onSelect(turn.index)}>
+      <span className="nav-turn-number">{newestFirst ? turns.length - number : number + 1}</span><span className="nav-turn-content"><span className="nav-turn-preview">{turn.preview}</span>
+        {turnTime(turn.timestamp, language) && <time className="nav-turn-time" dateTime={new Date(turn.timestamp!).toISOString()}>{turnTime(turn.timestamp, language)}</time>}
+      </span>
+    </button>)}
+    {!turns.length && <p className="panel-empty">{zh ? '暂无会话轮次' : 'No turns yet'}</p>}
+  </nav>;
+}
+
 export function ConversationNavigationPanel({ open, replaced, overlay, turns, scrollRef, language, onClose, onSelect }: {
   open: boolean; replaced: boolean; overlay: boolean; turns: ConversationTurn[]; language: 'zh' | 'en';
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -93,15 +108,7 @@ export function ConversationNavigationPanel({ open, replaced, overlay, turns, sc
         <span className="nav-turn-count">{turns.length} {zh ? '轮' : 'turns'}</span>
         <button type="button" className="icon-button" aria-label={zh ? '关闭侧栏' : 'Close panel'}
           data-tooltip={zh ? '关闭侧栏' : 'Close panel'} onClick={onClose}><X size={16}/></button></header>
-      <nav aria-label={zh ? '会话轮次' : 'Conversation turns'}>
-        {[...turns].reverse().map((turn, number) => <button key={turn.index} type="button"
-          aria-current={turn.index === readingIndex ? 'location' : undefined} onClick={() => onSelect(turn.index)}>
-          <span className="nav-turn-number">{turns.length - number}</span><span className="nav-turn-content"><span className="nav-turn-preview">{turn.preview}</span>
-            {turnTime(turn.timestamp, language) && <time className="nav-turn-time" dateTime={new Date(turn.timestamp!).toISOString()}>{turnTime(turn.timestamp, language)}</time>}
-          </span>
-        </button>)}
-        {!turns.length && <p className="panel-empty">{zh ? '暂无会话轮次' : 'No turns yet'}</p>}
-      </nav>
+      <ConversationTurnList turns={turns} readingIndex={readingIndex} language={language} onSelect={onSelect} newestFirst/>
     </aside>
   </div>;
 }

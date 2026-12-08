@@ -12,7 +12,7 @@ import { summaryTasks } from './summary-tasks';
 import { StellarTaskRoute } from './StellarTaskRoute';
 import './summary-board.css';
 
-function TaskRow({ task, visible, language, animateEntrance, reveal }: { task: SummaryTask; visible: boolean; language: 'zh' | 'en'; animateEntrance: boolean; reveal?: object }) {
+export function TaskRow({ task, visible, language, animateEntrance, reveal }: { task: SummaryTask; visible: boolean; language: 'zh' | 'en'; animateEntrance: boolean; reveal?: object }) {
   const [open, setOpen] = useState(false);
   const [entering] = useState(animateEntrance);
   const id = useId();
@@ -43,7 +43,7 @@ function TaskRow({ task, visible, language, animateEntrance, reveal }: { task: S
   </li>;
 }
 
-function TaskHistory({ plans, partial, language }: { plans: SummaryPlan[]; partial: boolean; language: 'zh' | 'en' }) {
+export function TaskHistory({ plans, partial, language }: { plans: SummaryPlan[]; partial: boolean; language: 'zh' | 'en' }) {
   const [open, setOpen] = useState(false);
   const id = useId();
   const completed = plans.length === 1 && plans[0].tasks.every(task => task.status === 'completed');

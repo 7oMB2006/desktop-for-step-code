@@ -51,7 +51,7 @@ export function findQuotedDiagram(message: HTMLElement, quote: ChatQuote) {
   if (diagram?.dataset.mermaidSource === quote.text) return diagram;
 }
 
-function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = true) {
+export function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = true) {
   const [near, setNear] = useState(false);
   useEffect(() => {
     const element = ref.current;
@@ -62,7 +62,7 @@ function useNearViewport(ref: RefObject<HTMLElement | null>, enabled = true) {
         observer.disconnect();
         setNear(true);
       }
-    }, { root: element.closest('.conversation'), rootMargin: '250px 0px' });
+    }, { root: element.closest('.conversation, [data-quote-viewport]'), rootMargin: '250px 0px' });
     observer.observe(element);
     return () => observer.disconnect();
   }, [enabled, near, ref]);

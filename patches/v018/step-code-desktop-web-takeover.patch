@@ -1,0 +1,74 @@
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 89841a550c8287c5a86d683cd348f06bbfc0192f..44e6b25c7886c7b0947cc666c4f1b241ca54eedd 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -146,6 +146,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 	const backgroundReplies = new Map<string, { digest: string; promise?: Promise<RpcResponse> }>();
+ 	let desktopUltracode = false;
+ 	let desktopBackgroundWork = false;
++	let desktopWebTurn: string | undefined;
+ 	const review = new DesktopCompletionReview(
+ 		() => session,
+ 		output,
+@@ -461,6 +462,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 		unsubscribeBackpressure?.();
+ 		unsubscribeStartup?.();
+ 		session = nextSession;
++		desktopWebTurn = undefined;
+ 		prepareDesktopStartup(session.sessionManager, "rpc");
+ 		unsubscribeStartup = observeDesktopStartup(session.sessionManager, (startup) => {
+ 			output({ type: "desktop_startup_changed", startup });
+@@ -469,7 +471,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 			// The projection owns the record policy (frames are opt-in); filtering
+ 			// here as well would let the two decisions drift.
+ 			const projected = toJsonEvent(event, { includeLiveEvents });
+-			if (projected) output(projected);
++			if (event.type === "agent_start") desktopWebTurn = crypto.randomUUID();
++			if (event.type === "agent_end") desktopWebTurn = undefined;
++			if (projected) output(event.type === "agent_start" ? { ...projected, desktopWebTurn } : projected);
+ 			if (event.type === "agent_settled") {
+ 				void checkShutdownRequested();
+ 			}
+@@ -669,6 +673,22 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+ 				return success(id, "abort");
+ 			}
+ 
++			case "desktop_interrupt_turn": {
++				if (
++					typeof command.turn !== "string" || command.turn !== desktopWebTurn ||
++					command.sessionId !== session.sessionId || !session.isStreaming ||
++					session.isCompacting || session.pendingMessageCount !== 0 || review.running
++				) {
++					return success(id, "desktop_interrupt_turn", { stopped: false });
++				}
++				// Consume the exact turn before invoking any cancellation.
++				desktopWebTurn = undefined;
++				output({ type: "desktop_web_stopping", desktopWebTurn: command.turn });
++				desktopHooks?.cancel();
++				await session.abort();
++				return success(id, "desktop_interrupt_turn", { stopped: true });
++			}
++
+ 			case "clear_queue": {
+ 				return success(id, "clear_queue", session.clearQueue());
+ 			}
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index 8ff1b5a4131f9ac5ea5374e7e00876c11dc4ad9d..cad34d289939969479ad466eac477d32c08b2d1c 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -77,6 +77,7 @@ export type RpcCommand =
+ 			desktopHookChildRunId?: string;
+ 	  }
+ 	| { id?: string; type: "abort" }
++	| { id?: string; type: "desktop_interrupt_turn"; sessionId: string; turn: string }
+ 	| { id?: string; type: "clear_queue" }
+ 	| { id?: string; type: "new_session"; parentSession?: string }
+ 	| { id?: string; type: "get_desktop_clm"; entryId?: string }
+@@ -211,6 +212,7 @@ export type RpcResponse =
+ 	| { id?: string; type: "response"; command: "steer"; success: true }
+ 	| { id?: string; type: "response"; command: "follow_up"; success: true }
+ 	| { id?: string; type: "response"; command: "abort"; success: true }
++	| { id?: string; type: "response"; command: "desktop_interrupt_turn"; success: true; data: { stopped: boolean } }
+ 	| {
+ 			id?: string;
+ 			type: "response";

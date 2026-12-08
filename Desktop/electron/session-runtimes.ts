@@ -14,7 +14,7 @@ import { applyMessageEvent } from '../src/message-events';
 import { activeHistory, type BranchOperation } from './session-branching';
 import { feedbackHistory, type FeedbackHistory } from './feedback-history';
 import { sessionTranscript } from './session-transcript';
-import type { BackgroundLaneActivity, Message, Model, ModelSelection, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, SessionStats, UIRequest } from '../src/contracts';
+import type { BackgroundLaneActivity, Message, Model, ModelSelection, PermissionPreset, RuntimeEvent, RuntimeState, RuntimeStartupTiming, RuntimeSummary, SessionStats, UIRequest } from '../src/contracts';
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
 import { backgroundSubagentStates, toolPresentation } from '../src/conversation-presentation';
@@ -31,6 +31,7 @@ import type { HookOrigin } from '../src/hook-runtime-contract';
 import { normalizedWorkspaceKey } from '../src/workspace-key';
 import type { TaskWorkspace } from './task-workspaces';
 import type { PluginUpdateRestorationFailure } from '../src/plugin-update';
+import type { MobilePermissionInteraction } from './web-remote-permission';
 
 export interface BoundRuntimeStart {
   node: string;
@@ -44,6 +45,7 @@ export interface BoundRuntimeStart {
   remote: boolean;
 }
 
+const fullAccessTimeout = (timeout?: number) => Math.min(Number.isFinite(timeout) && timeout! > 0 ? timeout! : 120000, 120000);
 export interface WorkerTransport {
   // Only a process dedicated to this session can expose its PID here.
   readonly pid?: number;
@@ -168,6 +170,7 @@ export interface SessionRuntime {
   leafId?: string;
   permissionPreset?: PermissionPreset;
   fullAccessCancellationRevision?: number;
+  mobileProposal?: true;
   launch?: LaunchState;
   messages: Message[];
   models: Model[];
@@ -179,6 +182,7 @@ export interface SessionRuntime {
   failed: boolean;
   interrupted: boolean;
   runActive: boolean;
+  webTurn?: string;
   revision: number;
   touched: number;
   createdAt?: number;
@@ -264,6 +268,7 @@ export class SessionRuntimes {
   private confirmations = new Map<string, { worker: SessionRuntime; resolve: (approved: boolean) => void }>();
   private nativeUIOwners = new WeakMap<UIRequest, WorkerTransport>();
   private restoringUpdates = new WeakSet<SessionRuntime>();
+  private mobilePermissionPrompts = new WeakMap<SessionRuntime, { rpc: WorkerTransport; receive(request: UIRequest): void }>();
   private backgroundVersions = new WeakMap<SessionRuntime, number>();
   private backgroundObservations = new WeakMap<SessionRuntime, { rpc: WorkerTransport; sessionId: string;
     version: number; activity: BackgroundLaneActivity }>();
@@ -646,19 +651,28 @@ export class SessionRuntimes {
       throw new Error('Stop background agents before changing this session runtime');
     await this.assertIdle(worker, idle);
   }
+  activityStatus(worker: SessionRuntime): RuntimeSummary['status'] {
+    if (worker.status === 'disconnected') return 'failed';
+    if (worker.pendingUI.size) return 'waiting';
+    if (this.isBusy(worker) || hasBackgroundWork(worker)) return 'running';
+    if (worker.failed) return 'failed';
+    if (worker.interrupted || taskOutcome(worker.messages) === 'interrupted') return 'interrupted';
+    return worker.state?.sessionId && this.unreadSessionIds.has(worker.state.sessionId) ? 'completed' : 'idle';
+  }
   summaries() {
-    return [...this.workers.values()].filter(worker => worker.state?.sessionId && !worker.cronGated).map(worker => ({
+    return [...this.workers.values()].filter(worker => worker.state?.sessionId && !worker.cronGated && !worker.mobileProposal).map(worker => ({
       runtimeId: worker.id, sessionId: worker.state!.sessionId!, cwd: worker.cwd,
       firstMessage: firstUserText(worker.messages), name: worker.state?.sessionName,
       automaticTitle: worker.automaticTitle && worker.automaticTitle.sessionId === worker.state?.sessionId
         && worker.automaticTitle.name === worker.state.sessionName ? worker.automaticTitle.name : undefined,
       backgroundCount: worker.status === 'connected' ? worker.backgroundLanes?.length : undefined,
       background: this.backgroundActivity(worker),
-      status: worker.status === 'disconnected' ? 'failed' as const : worker.pendingUI.size ? 'waiting' as const : this.isBusy(worker) || hasBackgroundWork(worker) ? 'running' as const : worker.failed ? 'failed' as const : worker.interrupted || taskOutcome(worker.messages) === 'interrupted' ? 'interrupted' as const : this.unreadSessionIds.has(worker.state!.sessionId!) ? 'completed' as const : 'idle' as const,
+      status: this.activityStatus(worker),
     }));
   }
   publish() { this.emit({ type: 'desktop_runtimes', runtimes: this.summaries(), unreadSessionIds: [...this.unreadSessionIds] }); }
   activate(worker: SessionRuntime) {
+    if (worker.mobileProposal) throw new Error('This mobile draft has not been sent');
     this.activeId = worker.id;
     if (worker.state?.sessionId) this.unreadSessionIds.delete(worker.state.sessionId);
     worker.touched = Date.now();
@@ -666,7 +680,7 @@ export class SessionRuntimes {
   }
   require(id = this.activeId) {
     const worker = id && this.workers.get(id);
-    if (!worker || worker.status !== 'connected' || worker.cronGated) throw new Error('This session runtime is not connected');
+    if (!worker || worker.status !== 'connected' || worker.cronGated || worker.mobileProposal) throw new Error('This session runtime is not connected');
     this.assertSessionReleased(worker.state?.sessionId, worker.state?.sessionFile);
     return worker;
   }
@@ -680,7 +694,7 @@ export class SessionRuntimes {
       const candidates = [...this.workers.values()].filter(worker =>
         workspaceKey(worker.cwd) === key && worker.status === 'connected' && worker.state?.sessionId &&
         !worker.messages.length && !worker.state.isStreaming && !this.isBusy(worker) && !hasBackgroundWork(worker) && !worker.mutating &&
-        !worker.failed && !worker.modelUnavailable && !worker.interrupted && !worker.remoteAttached && !this.hooks.retain?.(worker) &&
+        !worker.mobileProposal && !worker.failed && !worker.modelUnavailable && !worker.interrupted && !worker.remoteAttached && !this.hooks.retain?.(worker) &&
         (this.hooks.canReuseEmpty?.(worker) ?? true) && canReuse(worker));
       const empty = candidates.find(worker => !worker.operations);
       if (empty) {
@@ -704,21 +718,22 @@ export class SessionRuntimes {
     finally { if (this.openingEmpty.get(key) === opening) this.openingEmpty.delete(key); }
   }
   prepare(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
-    recoverModel = false, task?: TaskWorkspaceStart) {
-    return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task);
+    recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
+    return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task, mobileProposal);
   }
   private assertStartupOwner(worker: SessionRuntime, transport: WorkerTransport) {
     if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected')
       throw new Error('Session runtime stopped during startup');
   }
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
-    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart) {
+    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
     const targetSessionId = task?.sessionId ?? existing?.state?.sessionId ?? (branch?.kind === 'open-copy' ? branch.sessionId : undefined);
     const assertTargetReleased = () => this.assertSessionReleased(targetSessionId, sessionPath);
     assertTargetReleased();
     const worker: SessionRuntime = existing ?? {
       id: randomUUID(), cwd, rpc: undefined!, status: 'connecting', busy: false,
       submissions: 0, operations: 0, mutating: false, messages: [], models: [], pendingUI: new Map(), uiTimers: new Map(), fullAccessCancellationRevision: 0, failed: false, interrupted: false, runActive: false, revision: 0, touched: Date.now(), createdAt: Date.now(),
+      mobileProposal,
     };
     if (existing) this.clearHookState(worker);
     worker.cronScopeDirectory = env.DESKTOP_CRON_SCOPE_DIR ?? existing?.cronScopeDirectory;
@@ -823,7 +838,13 @@ export class SessionRuntimes {
         this.publishLaunch(worker);
       }
       const reviewing = reviewActive(worker.launch?.review);
+      if (event.type === 'desktop_web_stopping' && worker.webTurn && worker.webTurn === event.desktopWebTurn) {
+        worker.webTurn = undefined;
+        worker.interrupted = true;
+      }
+      if (event.type === 'agent_end' || event.type === 'desktop_exit') worker.webTurn = undefined;
       if (event.type === 'agent_start') {
+        worker.webTurn = typeof event.desktopWebTurn === 'string' ? event.desktopWebTurn : undefined;
         if (!worker.runActive) this.startHookRun(worker, transport, ++runGeneration);
         worker.busy = true; worker.runActive = true; worker.failed = false;
         if (!event.desktopRecoveryContinuation) worker.interrupted = false;
@@ -950,12 +971,17 @@ export class SessionRuntimes {
             try { transport.respond({ id: event.id, cancelled: true }); } catch { /* The transport may already be stopping. */ }
             return;
           }
-          this.clearRequest(worker, event.id);
           const request = { ...event, runtimeId: worker.id } as UIRequest;
+          const risk = isFullAccessRisk(request);
+          const mobile = risk && this.mobilePermissionPrompts.get(worker);
+          if (mobile && mobile.rpc === transport) {
+            mobile.receive(request);
+            return;
+          }
+          this.clearRequest(worker, event.id);
           worker.pendingUI.set(event.id, request);
           this.nativeUIOwners.set(request, transport);
-          const timeout = isFullAccessRisk({ method: event.method, title: event.title, options: event.options })
-            ? Math.min(Number.isFinite(event.timeout) && event.timeout > 0 ? event.timeout : 120000, 120000) : event.timeout;
+          const timeout = risk ? fullAccessTimeout(event.timeout) : event.timeout;
           if (Number.isFinite(timeout) && timeout > 0) worker.uiTimers.set(event.id, setTimeout(() => {
             if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected'
               || worker.pendingUI.get(event.id) !== request || this.nativeUIOwners.get(request) !== transport) return;
@@ -1855,6 +1881,62 @@ export class SessionRuntimes {
     this.clearRequest(worker, id);
     worker.revision++;
     this.publish();
+  }
+  async setPermissionPreset(worker: SessionRuntime, preset: PermissionPreset, mobile?: {
+    consent?: MobilePermissionInteraction;
+    recheck(): Promise<void>;
+  }) {
+    const zh = this.hooks.language?.() === 'zh';
+    if (this.mobilePermissionPrompts.has(worker) || [...worker.pendingUI.values()].some(isFullAccessRisk))
+      throw new Error(zh ? '请先完成已有的权限风险确认，再重新发送。' : 'Resolve the existing permission acknowledgment before sending again.');
+    const rpc = worker.rpc, sessionId = worker.state?.sessionId;
+    const current = () => this.workers.get(worker.id) === worker && worker.rpc === rpc
+      && worker.status === 'connected' && worker.state?.sessionId === sessionId;
+    const cancellationRevision = worker.fullAccessCancellationRevision ?? 0;
+    // Switching affects later approvals, including during an active turn.
+    const { commands } = await rpc.request('get_commands');
+    if (!Array.isArray(commands) || !commands.some((command: { name?: string; source?: string }) => command.name === 'permissions' && command.source === 'extension'))
+      throw new Error('This Step Code runtime does not support permission switching');
+    if (mobile) {
+      await mobile.recheck();
+      if (!current()) throw new Error('Permission target changed');
+    }
+    const lifetime = new AbortController();
+    let cancelled = false, requestId: string | undefined;
+    if (mobile && preset === 'full-access') {
+      const consent = mobile.consent;
+      this.mobilePermissionPrompts.set(worker, { rpc, receive: request => {
+        if (request.id === requestId) return;
+        const alreadyRequested = requestId !== undefined;
+        requestId ??= request.id;
+        // Keep the native request private to the transport that initiated this change.
+        void (async () => {
+          let choice = 'cancel';
+          try {
+            if (consent && !alreadyRequested) {
+              choice = await consent.prompt(fullAccessTimeout(request.timeout), lifetime.signal);
+              if (choice !== 'cancel') {
+                await mobile.recheck();
+                consent.signal.throwIfAborted();
+              }
+            }
+          } catch { choice = 'cancel'; }
+          if (choice === 'cancel') cancelled = true;
+          if (current() && !lifetime.signal.aborted)
+            rpc.respond({ id: request.id, value: request.options![choice === 'session' ? 0 : choice === 'remember' ? 1 : 2] });
+        })().catch(() => {});
+      } });
+    }
+    try {
+      await rpc.request('prompt', { message: `/permissions ${preset}` }, 125000);
+      if (preset === 'full-access' && (cancelled || (worker.fullAccessCancellationRevision ?? 0) !== cancellationRevision))
+        return { cancelled: true as const };
+      if (!current() || worker.permissionPreset !== preset)
+        throw new Error(zh ? '未启用所选权限。' : 'The selected permission tier was not enabled.');
+    } finally {
+      lifetime.abort();
+      if (this.mobilePermissionPrompts.get(worker)?.rpc === rpc) this.mobilePermissionPrompts.delete(worker);
+    }
   }
   async remove(worker: SessionRuntime) {
     const transport = worker.rpc;

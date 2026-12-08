@@ -112,6 +112,20 @@ h1,h2,p{margin:0}h1{font-size:21px;font-weight:600}h2{font-size:14px;font-weight
 .model-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 18px;min-width:0;flex:1}.model-row{display:flex;align-items:flex-start;gap:7px;width:100%;text-align:left;border:0;background:transparent;padding:5px 3px;border-radius:4px}
 .model-row:hover,.model-row[aria-pressed=true]{background:var(--side)}.model-row>i{width:6px;height:6px;border-radius:1px;flex:0 0 6px;margin-top:4px}.model-row>span{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}.model-row strong{font-size:10px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.model-row small{font-size:10px;color:var(--muted)}.model-row>b{font-size:10px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}.model-share-track{height:2px;background:var(--surface);width:100%;margin-top:2px}.model-share-track i{display:block;height:2px}
 .model-empty{font-size:12px;color:var(--muted)}
+:scope.is-project{background:var(--bg)}
+:scope.is-project .usage-page{padding:8px 16px 24px}
+:scope.is-project .usage-toolbar{margin-top:8px;gap:8px;flex-wrap:wrap}
+:scope.is-project .usage-summary{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:16px;margin-block:20px 24px}
+:scope.is-project .usage-summary>div:nth-child(3){border:0;padding-left:0}
+:scope.is-project .usage-summary strong{font-size:23px}
+:scope.is-project .heat-scroll{--heat-cell-size:22px;--heat-gap:5px;padding-inline:6px;overscroll-behavior-inline:contain}
+.project-usage-day{margin-top:18px;padding:14px 0;border-block:1px solid var(--border)}
+.project-usage-day header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 12px}
+.project-usage-day header span,.project-usage-day dt{color:var(--muted);font-size:12px}
+.project-usage-day dl{margin:10px 0 0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px}
+.project-usage-day dl div:first-child{grid-column:1 / -1}
+.project-usage-day dd{margin:0;font-variant-numeric:tabular-nums;font-weight:600;overflow-wrap:anywhere}
+.project-usage-day dl div:first-child dd{font-size:19px}
 @media(max-width:1050px){.daily-summary{gap:20px}.daily-date{flex-basis:175px}.model-list{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 12px}.model-distribution{gap:15px}.model-ring{width:100px;height:100px;flex-basis:100px}}
 @media(max-width:700px){.daily-summary{flex-direction:column;align-items:stretch;gap:18px}.daily-date{flex-basis:auto}.daily-date h2{display:inline-block;margin:0 12px}.daily-date p{display:inline-block;margin-right:12px}.daily-date-label{display:block;margin-bottom:8px}.model-list{grid-template-columns:repeat(2,minmax(0,1fr))}.daily-time-heading{align-items:flex-start;flex-wrap:wrap}.daily-legend{gap:10px;font-size:10px}.model-distribution{gap:18px}}
 }

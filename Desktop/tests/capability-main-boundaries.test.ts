@@ -1085,7 +1085,7 @@ for (const exitConfirmed of [true, false]) {
       const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0,
         externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0, frontendsClosed: 0 };
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
-      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop, network = stop;
+      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop, network = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
@@ -1151,7 +1151,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
-      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop;
+      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop;
       const network = { async stop() { events.push('network-stopped'); } };
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;

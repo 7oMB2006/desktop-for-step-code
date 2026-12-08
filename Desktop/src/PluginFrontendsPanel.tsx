@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AppWindow, LocateFixed, Monitor, PanelRight, X } from 'lucide-react';
 import type { PluginFrontendAction, PluginFrontendInstance, PluginFrontendSurface, PluginPackage } from './capabilities';
 import { capabilityErrorText } from './capability-errors';
 
-export function PluginFrontendsPanel({ pkg, control, subscribe, openSidebar, active, locked, windows, language }: {
+export function PluginFrontendsPanel({ pkg, control, subscribe, openSidebar, active, locked, windows, language, children }: {
   pkg: PluginPackage;
-  control(input: PluginFrontendAction): Promise<PluginFrontendInstance[]>;
+  control?(input: PluginFrontendAction): Promise<PluginFrontendInstance[]>;
   subscribe?(callback: () => void): () => void;
   openSidebar?: (ref: string, entry: string) => Promise<PluginFrontendInstance[]>;
   active: boolean; locked: boolean; windows: boolean; language: string;
+  children?: ReactNode;
 }) {
   const [instances, setInstances] = useState<PluginFrontendInstance[]>([]);
   const [pending, setPending] = useState(false);
@@ -20,7 +21,7 @@ export function PluginFrontendsPanel({ pkg, control, subscribe, openSidebar, act
   const t = (cn: string, en: string) => zh ? cn : en;
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || !control) return;
     let live = true;
     const refresh = () => {
       const id = ++sequence.current;
@@ -36,7 +37,7 @@ export function PluginFrontendsPanel({ pkg, control, subscribe, openSidebar, act
   }, [active, control, pkg.ref, subscribe]);
 
   async function act(input: PluginFrontendAction) {
-    if (flight.current || locked) return;
+    if (flight.current || locked || !control) return;
     flight.current = true;
     setPending(true);
     setActionError(undefined);
@@ -59,11 +60,12 @@ export function PluginFrontendsPanel({ pkg, control, subscribe, openSidebar, act
     <header className="pc-section-title">
       <h3>{t('前端入口', 'Frontend entries')}</h3>
       {instances.length > 0 && <button type="button" className="pc-check-updates" disabled={disabled}
-        onClick={() => void act({ action: 'close-all', ref: pkg.ref })}><X size={14}/>{t('关闭全部前端', 'Close all frontends')}</button>}
+        onClick={() => void act({ action: 'close-all', ref: pkg.ref })}><X size={14}/>
+        {children ? t('关闭随包页面', 'Close packaged pages') : t('关闭全部前端', 'Close all frontends')}</button>}
     </header>
     {(actionError !== undefined || readError !== undefined) && <p role="alert" className="cap-error">
       {capabilityErrorText(actionError ?? readError, zh)}</p>}
-    {pkg.frontends?.map(entry => <section className="pc-frontend-row" aria-label={entry.title} key={entry.id}>
+    {control && pkg.frontends?.map(entry => <section className="pc-frontend-row" aria-label={entry.title} key={entry.id}>
       <h4>{entry.title}</h4>
       {entry.surfaces.map(surface => {
         const runs = instances.filter(run => run.entry === entry.id && run.surface === surface);
@@ -99,5 +101,6 @@ export function PluginFrontendsPanel({ pkg, control, subscribe, openSidebar, act
         </div>;
       })}
     </section>)}
+    {children}
   </section>;
 }

@@ -65,43 +65,71 @@ export class ModelSelections {
     worker.mutating = true;
     const selection = worker.pendingModel;
     try {
-      const current = await worker.rpc.request('get_state');
-      worker.state = current;
-      if (current.isStreaming || current.isCompacting) throw new Error('Wait for the current task to finish');
-      if (!current.sessionId) throw new Error('Session identity unavailable');
-      const records = await this.load(current.sessionId);
-      if (!sameModel(selection.model, current.model)) {
-        const previousModel = current.model ? identity(current.model) : undefined;
-        this.beforeModelChange(worker);
-        await worker.rpc.request('set_model', { provider: selection.model.provider, modelId: selection.model.id });
-        const actual = await worker.rpc.request('get_state');
-        worker.state = actual;
-        if (!sameModel(selection.model, actual.model)) throw new Error('Runtime did not apply the selected model');
-        if (previousModel && worker.messages.some(message => message.role === 'assistant' && message.display !== false)) {
-          const from = records.awaiting?.from ?? previousModel;
-          records.awaiting = sameModel(from, actual.model) ? undefined : { from, to: identity(selection.model) };
-          this.save(current.sessionId);
-        }
-      }
-      if (selection.thinkingLevel !== undefined && selection.thinkingLevel !== worker.state?.thinkingLevel) {
-        await worker.rpc.request('set_thinking_level', { level: selection.thinkingLevel });
-        worker.state = await worker.rpc.request('get_state');
-        if (worker.state?.thinkingLevel !== selection.thinkingLevel) throw new Error('Runtime did not apply the selected thinking level');
-      }
+      await this.applySelection(worker, selection);
       if (worker.pendingModel === selection) worker.pendingModel = undefined;
     } finally {
       worker.mutating = false;
       this.changed(worker);
     }
   }
+  async applyForTurn(worker: SessionRuntime, selection: ModelSelection, guard: () => void) {
+    // The caller holds the send reservation through model configuration and dispatch.
+    if (!worker.mutating || worker.pendingModel) throw new Error('Session operation in progress');
+    try { await this.applySelection(worker, selection, guard, 5000); }
+    finally { this.changed(worker); }
+  }
+  private async applySelection(worker: SessionRuntime, selection: ModelSelection, guard = () => {}, timeout?: number) {
+    const rpc = worker.rpc, sessionId = worker.state?.sessionId;
+    if (!sessionId) throw new Error('Session identity unavailable');
+    const check = () => {
+      guard();
+      if (worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw new Error('Session identity changed');
+    };
+    const state = async () => {
+      const actual = await rpc.request('get_state', {}, timeout);
+      check();
+      if (actual.sessionId !== sessionId) throw new Error('Session identity changed');
+      worker.state = actual;
+      if (actual.isStreaming || actual.isCompacting) throw new Error('Wait for the current task to finish');
+      return actual;
+    };
+    const current = await state();
+    if (!sameModel(selection.model, current.model)) {
+      const records = await this.load(sessionId);
+      const previousModel = current.model ? identity(current.model) : undefined;
+      check();
+      this.beforeModelChange(worker);
+      await rpc.request('set_model', { provider: selection.model.provider, modelId: selection.model.id }, timeout);
+      const actual = await state();
+      if (!sameModel(selection.model, actual.model)) throw new Error('Runtime did not apply the selected model');
+      if (previousModel && worker.messages.some(message => message.role === 'assistant' && message.display !== false)) {
+        const from = records.awaiting?.from ?? previousModel;
+        records.awaiting = sameModel(from, actual.model) ? undefined : { from, to: identity(selection.model) };
+        this.save(sessionId);
+      }
+    }
+    if (selection.thinkingLevel !== undefined && selection.thinkingLevel !== worker.state?.thinkingLevel) {
+      check();
+      await rpc.request('set_thinking_level', { level: selection.thinkingLevel }, timeout);
+      const actual = await state();
+      if (!sameModel(selection.model, actual.model) || actual.thinkingLevel !== selection.thinkingLevel)
+        throw new Error('Runtime did not apply the selected thinking level');
+    }
+  }
   async prepare(worker: SessionRuntime, message: string) {
     if (message.trimStart().startsWith('/')) return;
     await this.apply(worker);
+    this.observePrompt(worker, message);
+  }
+  observePrompt(worker: SessionRuntime, message: string) {
     const id = worker.state?.sessionId;
     const records = id ? this.records.get(id) : undefined;
     if (id && records?.awaiting && !worker.busy && !worker.runActive) {
-      records.awaiting.promptHash = hash(message);
-      this.save(id);
+      const promptHash = hash(message);
+      if (records.awaiting.promptHash !== promptHash) {
+        records.awaiting.promptHash = promptHash;
+        this.save(id);
+      }
     }
   }
   delivered(worker: SessionRuntime, content: Message['content'], timestamp?: number) {

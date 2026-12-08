@@ -4,11 +4,11 @@ import { statusAccount } from './status-account';
 import { statusBuild } from './session-status';
 import { defaultFeedbackPath, feedbackDirectory, FeedbackPreview, feedbackReport, feedbackTurnKeys, listFeedbackTurns, prepareFeedbackDirectory } from './feedback-export';
 import { bundledStepCode } from './app-build-info';
-import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification } from 'electron';
-import { join, resolve, extname, basename } from 'node:path';
+import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification, safeStorage } from 'electron';
+import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdir, readFile, writeFile, rename, realpath, stat } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, writeFile, rename, realpath, rmdir, stat } from 'node:fs/promises';
 import { freemem, homedir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
@@ -17,7 +17,7 @@ import { residentPreviewProfile } from './resident-preview-profile';
 import { ResidentRuntime } from './resident-runtime';
 import { SessionImports, importedProjectDirectory, localSkillRoots } from './session-import';
 import { hasLocalSkills } from '../src/skill-migration';
-import { BackgroundCommandsRunningError, BackgroundCommandStateError, SessionRuntimes, firstUserText, hookToolCategory,
+import { BackgroundCommandsRunningError, BackgroundCommandStateError, SessionRuntimes, firstUserText, hookToolCategory, taskOutcome,
   runtimeUpdateTarget, type DesktopHookRuntimeEvent, type RuntimeRestartApproval, type SessionRuntime } from './session-runtimes';
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
@@ -48,6 +48,7 @@ import { createWebSearch, nativeStepSearch } from './web-search-service';
 import { BvrBridge } from './bvr-bridge';
 import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
+import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, withPluginHostAccount } from './plugin-host-account';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
@@ -105,8 +106,7 @@ import { ModelCatalog } from './model-catalog';
 import { testProvider } from './provider-diagnostic';
 let providerTestController: AbortController | undefined;
 import { installCrashLog } from './crash-log';
-import { permissionPresets } from './permission-status';
-import { isFullAccessRisk } from '../src/full-access-risk';
+import { isPermissionPreset } from './permission-status';
 import { TurnUndoStore } from './turn-undo';
 import { repositoryDiff, repositoryFileDiff } from './repository-diff';
 import { sessionSummary } from './session-summary';
@@ -115,6 +115,19 @@ import { clmSnapshot } from './clm';
 import { BackgroundAgents } from './background-agents';
 import { RemoteManager, parseRemoteAction } from './remote-manager';
 import { pauseRemoteForAccountChange } from './account-remote';
+import { WebRemoteCertificateStore } from './web-remote-certificate';
+import { WebRemoteServer } from './web-remote-server';
+import { webDirectory } from './web-remote-scope';
+import { webRemoteNetworks } from './web-remote-network';
+import { readWebRemoteTLSFile, webRemoteAssets } from './web-remote-tls';
+import { webRemoteDecision } from './web-remote-decisions';
+import { assertRemoteCronStorage, remoteCronRevision, schedulePermission, type RemoteCronOverview } from './web-remote-schedules';
+import type { RemoteScheduleWrite } from '../src/web-remote-project-tools';
+import type { CronHost, CronTask } from '../src/contracts';
+import { mobileLaunch, mobileModelChoice, mobileModelSelection, mobilePrompt } from './web-remote-compose';
+import type { MobilePermissionInteraction } from './web-remote-permission';
+import { webTaskAgentActivity, webTasks } from './web-remote-inspector';
+import { parseWebRemoteAction, type WebRemoteMobileCompose, type WebRemotePermissionResult, type WebRemoteSendStatus } from '../src/web-remote';
 import type { RemoteNavigationWait, RemotePreparationSource } from '../src/remote-navigation';
 import { ExternalConnectorTasks } from './external-connector-tasks';
 import { ConnectorJsonStore, ExternalConnectorGateway } from './external-connector-gateway';
@@ -942,6 +955,8 @@ function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent
   }).catch(() => {});
 }
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
+  const queueWorker = runtimes.workers.get(event.runtimeId);
+  if (queueWorker?.mobileProposal) return;
   if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); }
   notifications.handle(event);
   if (event.desktopHookRunId) {
@@ -956,7 +971,6 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     } else if (event.type === 'desktop_runtimes') taskbarBadge.sync();
   }
   if (event.type === 'desktop_task_completed') event = { ...event, playSound: preferences.completionSound === true };
-  const queueWorker = runtimes.workers.get(event.runtimeId);
   if (queueWorker && event.type === 'desktop_permission' && queueWorker.permissionPreset !== 'full-access')
     browser?.revokePersistentHandoff(queueWorker.id);
   if (queueWorker && (event.type === 'agent_end' || event.type === 'desktop_exit')) {
@@ -1016,7 +1030,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   desktopHookLocalGoalApproval: (worker, transport) => desktopHookBridge.issueLocalGoalApproval(worker, transport),
   backgroundAvailable: () => runtimeManifest.patches?.includes('desktop-subagent-redaction') === true,
   backgroundCommandsAvailable: () => runtimeManifest.patches?.includes('desktop-background-command-state') === true,
-  retain: worker => worker.cronGated || worker.id === miniView.runtimeId || openingSessions.has(worker.state?.sessionId ?? '')
+  retain: worker => worker.mobileProposal || worker.cronGated || worker.id === miniView.runtimeId || openingSessions.has(worker.state?.sessionId ?? '')
     || miniNavigation.pending(worker.state?.sessionId) || externalPreparing.has(worker) || externalTasks.retains(worker),
   event: (worker, event) => {
     try {
@@ -1425,6 +1439,442 @@ const remote: RemoteManager = new RemoteManager({
   channel.start(nodePath, join(runtimeRoot, 'remote-channel.mjs'), dataRoot, env);
   return channel;
 }, state => emit({ type: 'desktop_remote', state }), Date.now, new RemoteStore(join(app.getPath('userData'), 'remote')));
+const webEnvironmentReady = () => !(sessionNavigation.busy || settingsMutation || undoBusy || deletingArchived
+  || quitting || quitPending || updateInstalling || providerSettingsPending || providerApplication)
+  && externalTasks.sessionIndexAvailable;
+const webAvailable = () => !transition && webEnvironmentReady();
+const webWorker = (id: string, cwd: string) => [...runtimes.workers.values()].find(worker =>
+  worker.state?.sessionId === id && pathKey(worker.cwd) === pathKey(cwd) && worker.status === 'connected' && !worker.cronGated);
+const webCanSend = (worker: SessionRuntime) => {
+  const status = runtimes.activityStatus(worker), launch = worker.launch;
+  return runtimes.workers.get(worker.id) === worker && worker.status === 'connected'
+    && worker.permissionPreset === 'ask' && !worker.remoteAttached && !externallyOwned(worker)
+    && !worker.queued && !worker.operations && !worker.mutating && !worker.stopping && !worker.state?.isStreaming
+    && !worker.pendingModel && !launch?.plan && !launch?.planArmed && !launch?.ultracode && !launch?.ultracodeArmed
+    && !launch?.reviewArmed && !['pending', 'reviewing'].includes(launch?.review?.status ?? '')
+    && !launch?.goalArmed && (!launch?.goal || launch.goal.status === 'complete')
+    && (status === 'idle' || status === 'completed');
+};
+function mobileIdle(worker: SessionRuntime, reserved = false) {
+  const launch = worker.launch, status = runtimes.activityStatus(worker);
+  return runtimes.workers.get(worker.id) === worker && worker.status === 'connected'
+    && !worker.remoteAttached && !externallyOwned(worker) && !runtimes.isBusy(worker) && !worker.runActive && !worker.btwActive
+    && !worker.queued && !worker.operations && worker.mutating === reserved && !worker.stopping
+    && !hasBackgroundWork(worker) && !hasScheduledCron(worker.cron)
+    && !worker.state?.isStreaming && !worker.pendingModel && !launch?.planArmed && !launch?.goalArmed
+    && !launch?.ultracode && !launch?.ultracodeArmed && !launch?.ultracodeTurn
+    && (!launch?.goal || launch.goal.status === 'complete')
+    && !launch?.reviewArmed && !['pending', 'reviewing'].includes(launch?.review?.status ?? '')
+    && (status === 'idle' || status === 'completed');
+}
+const mobilePermissionReady = (worker: SessionRuntime, reserved = false) =>
+  worker.status === 'connected' && !worker.remoteAttached && !externallyOwned(worker)
+  && worker.mutating === reserved && !worker.stopping && isPermissionPreset(worker.permissionPreset);
+
+async function setMobilePermission(worker: SessionRuntime, id: string, cwd: string, expected: PermissionPreset, preset: PermissionPreset,
+  recheck: () => Promise<void>, valid: () => void, consent?: MobilePermissionInteraction): Promise<Exclude<WebRemotePermissionResult['status'], 'pending'>> {
+  if (!mobilePermissionReady(worker) || worker.permissionPreset !== expected || preset === 'full-access' && !consent) return 'not-ready';
+  const rpc = worker.rpc;
+  const owner = () => {
+    valid();
+    if (!webAvailable() || webWorker(id, cwd) !== worker || worker.rpc !== rpc || !mobilePermissionReady(worker, true))
+      throw new Error('Mobile permission target changed');
+  };
+  const beforeChange = async () => {
+    await recheck(); owner();
+    if (worker.permissionPreset !== expected) throw new Error('Mobile permission preset changed');
+  };
+  worker.mutating = true;
+  try {
+    await beforeChange();
+    if (expected !== preset) {
+      const result = await runtimes.setPermissionPreset(worker, preset, { consent, recheck: beforeChange });
+      if (result?.cancelled) return 'cancelled';
+    }
+    owner();
+    return 'applied';
+  } catch { return consent?.signal.aborted ? 'cancelled' : 'not-ready'; }
+  finally {
+    worker.mutating = false;
+    runtimes.publish();
+    void pendingMessages.drain(worker);
+  }
+}
+
+async function submitMobileTurn(worker: SessionRuntime, id: string, cwd: string, message: string, options: WebRemoteMobileCompose,
+  recheck: () => Promise<void>, valid: () => void, onDispatch?: () => void): Promise<Exclude<WebRemoteSendStatus, 'pending'>> {
+  if (!mobileIdle(worker) || worker.permissionPreset !== options.permission) return 'not-ready';
+  const rpc = worker.rpc, selected = mobileLaunch(options);
+  const validate = (plan?: boolean) => {
+    valid();
+    if (!webAvailable() || webWorker(id, cwd) !== worker || worker.rpc !== rpc
+      || !mobileIdle(worker, true) || worker.permissionPreset !== options.permission
+      || plan !== undefined && !!worker.launch?.plan !== plan) throw new Error('Mobile target changed');
+  };
+  let wrote = false;
+  worker.mutating = true;
+  try {
+    validate();
+    await runtimes.assertExecutionReady(worker);
+    await runtimes.assertDesktopHookAdmission(worker, 'remote');
+    if (selected.goalArmed) await runtimes.assertDesktopHookAdmission(worker, 'goal');
+    await runtimes.readLaunch(worker);
+    validate(options.expectedPlan);
+    const setPlan = options.expectedPlan !== selected.plan;
+    const commands = setPlan || selected.goalArmed || selected.ultracodeArmed
+      ? (await rpc.request('get_commands')).commands : [];
+    const has = (name: string) => Array.isArray(commands) && commands.some(item => item?.name === name && item.source === 'extension');
+    if (setPlan && !has('plan') || selected.goalArmed && (!has('goal') || !has('_desktop_goal_input'))
+      || selected.ultracodeArmed && !has('ultraloop')) return 'not-ready';
+    let payload = { message: mobilePrompt(message, options, preferences.language) };
+    if (selected.goalArmed && payload.message.length + (selected.ultracodeArmed ? 11 : 0) > 16000) return 'not-ready';
+    payload = reviewPayload(worker, payload, selected) as typeof payload;
+    await recheck(); validate(options.expectedPlan);
+    if (options.model) {
+      try {
+        const { models } = await rpc.request('get_available_models', {}, 5000);
+        await recheck(); validate(options.expectedPlan);
+        if (providerApplyFailed) return 'model-unavailable';
+        const choice = mobileModelSelection(providerModelNames(models, appliedAuthData), options.model);
+        if (!choice) return 'model-unavailable';
+        if (worker.state?.model?.provider !== choice.model.provider || worker.state.model.id !== choice.model.id)
+          bvrBridge.detach(worker);
+        await modelSelections.applyForTurn(worker, choice, () => validate(options.expectedPlan));
+      } catch {
+        validate(options.expectedPlan);
+        return 'model-unavailable';
+      }
+      await recheck(); validate(options.expectedPlan);
+    }
+    if (setPlan) {
+      wrote = true;
+      await rpc.request('prompt', { message: selected.plan ? '/plan on' : '/plan off' }, 7000);
+      await runtimes.readLaunch(worker);
+      if (!!worker.launch?.plan !== selected.plan) return 'unknown';
+      await recheck(); validate(selected.plan);
+    }
+    if (selected.goalArmed) {
+      return await launchControls.startGoal(worker, payload, selected, {
+        recheck, beforeWrite: () => {
+          validate(false);
+          modelSelections.observePrompt(worker, payload.message);
+          onDispatch?.();
+          wrote = true;
+        },
+      })
+        ? 'accepted' : wrote ? 'unknown' : 'not-ready';
+    }
+    validate(selected.plan);
+    const input = launchControls.input(worker, payload, selected);
+    if (typeof input.message === 'string') modelSelections.observePrompt(worker, input.message);
+    onDispatch?.();
+    wrote = true;
+    return await dispatchWebText(worker, input);
+  } catch { return wrote ? 'unknown' : 'not-ready'; }
+  finally {
+    worker.mutating = false;
+    runtimes.publish();
+    void pendingMessages.drain(worker);
+  }
+}
+async function dispatchWebText(worker: SessionRuntime, input: string | Record<string, unknown>) {
+  worker.submissions++;
+  try {
+    const submitted = worker.rpc.request('prompt', {
+      ...(typeof input === 'string' ? { message: input } : input), desktopHookOrigin: 'remote',
+    }, 30000);
+    runtimes.publish();
+    await submitted;
+    return 'accepted' as const;
+  } catch { return 'unknown' as const; }
+  finally { worker.submissions--; runtimes.publish(); void pendingMessages.drain(worker); }
+}
+const readWebHistory = historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot);
+let webSendJournal = Promise.resolve(), webSendIntents = 0;
+const androidLanCertificate = new WebRemoteCertificateStore(app.getPath('userData'), safeStorage);
+const webRemote = new WebRemoteServer({
+  acceptanceHostname: !app.isPackaged && process.env.DESKTOP_TEST_USER_DATA
+    ? process.env.DESKTOP_TEST_WEB_REMOTE_HOSTNAME : undefined,
+  androidCertificate: address => androidLanCertificate.forAddress(address),
+  networks: webRemoteNetworks, projects: webProjects, registeredProjects: webRegisteredProjects, available: webAvailable,
+  confirmPublicNetwork: async (network, client) => {
+    if (!window || window.isDestroyed()) return false;
+    const zh = preferences.language === 'zh';
+    const detail = client === 'android'
+      ? zh ? 'Windows 将此网络标记为公用。Android 设备扫码后仍需本机确认，确认后可访问整个工作台。请勿在陌生或不可信的共享网络上启用。'
+        : 'Windows marks this network as Public. An Android device can access the entire workspace only after you confirm it on this computer. Do not enable this on an unfamiliar or untrusted shared network.'
+      : zh ? 'Windows 将此网络标记为公用。此网络上的浏览器可以申请配对，经本机确认后可访问整个工作台。请勿在陌生或不可信的共享网络上启用。'
+        : 'Windows marks this network as Public. Browsers on this network can request pairing and access the entire workspace only after you confirm on this computer. Do not enable this on an unfamiliar or untrusted shared network.';
+    const result = await dialog.showMessageBox(window, {
+      type: 'warning', title: zh ? '确认公用网络访问' : 'Confirm public network access',
+      message: client === 'android' ? zh ? '仅在你信任的网络上启用局域网访问。' : 'Enable LAN access only on a network you trust.'
+        : zh ? '仅在你信任的网络上启用浏览器访问。' : 'Enable browser access only on a network you trust.',
+      detail: `${network.profileName} · ${network.name}\n${network.address}/${network.prefixLength}\n\n${detail}\n\n` +
+        (zh ? '此次不修改 Windows 网络类别或防火墙规则。关闭入口或网络变化后需重新确认。'
+          : 'This does not change Windows network categories or firewall rules. Stopping access or changing networks requires a new confirmation.'),
+      buttons: zh ? ['取消', '仅本次启用'] : ['Cancel', 'Enable this time'],
+      defaultId: 0, cancelId: 0, noLink: true,
+    });
+    return result.response === 1;
+  },
+  refreshSessions: async signal => { await externalTasks.initialize(); await listSessions(signal); },
+  sessions: webSessions,
+  projectUsage: cwd => admin.request('project_usage', { cwd }, 35000),
+  schedules: webCronOverview,
+  writeSchedule: webCronWrite,
+  activity: function* () {
+    const archived = new Set(preferences.archivedSessionIds);
+    const workers = [...runtimes.workers.values()];
+    const excluded = new Set(workers.filter(externallyOwned).map(worker => worker.state?.sessionId));
+    for (const worker of workers) {
+      const id = worker.state?.sessionId;
+      if (!id || worker.mobileProposal || worker.cronGated || archived.has(id) || isChildSession(id) || excluded.has(id) || externalTasks.ownsSession(id)
+        || !['connected', 'disconnected'].includes(worker.status)) continue;
+      yield { id, cwd: worker.cwd, status: runtimes.activityStatus(worker) };
+    }
+  },
+  liveTranscripts: function* () {
+    for (const worker of runtimes.workers.values()) {
+      const id = worker.state?.sessionId;
+      if (id && !worker.mobileProposal && !worker.cronGated && worker.status === 'connected' && !externallyOwned(worker))
+        yield { id, cwd: worker.cwd, messages: worker.messages, running: worker.runActive && !worker.stopping, sendReady: webCanSend(worker) };
+    }
+  },
+  mobileState: (id, cwd) => {
+    const worker = webWorker(id, cwd);
+    if (!worker) {
+      const opening = [...runtimes.workers.values()].some(item => item.state?.sessionId === id && item.status !== 'disconnected');
+      return { ready: !opening, running: false, plan: false, permission: 'ask', ...(!opening ? { permissionReady: true } : {}) };
+    }
+    const permission = worker.permissionPreset;
+    return { ready: mobileIdle(worker) && isPermissionPreset(permission),
+      running: worker.runActive && !worker.stopping, plan: !!worker.launch?.plan, permission,
+      ...(mobilePermissionReady(worker) ? { permissionReady: true } : {}),
+      model: mobileModelChoice(worker.state?.model, worker.state?.thinkingLevel) };
+  },
+  mobilePermission: async (id, cwd, expected, preset, recheck, valid, consent) => {
+    try {
+      let worker = webWorker(id, cwd);
+      if (!worker && expected === 'ask') worker = await withRemotePreparation('web-session', async () => {
+        await recheck(); valid();
+        return webWorker(id, cwd) ?? prepareRemoteWorker(id, cwd);
+      });
+      return worker ? await setMobilePermission(worker, id, cwd, expected, preset, recheck, valid, consent) : 'not-ready';
+    } catch { return consent.signal.aborted ? 'cancelled' : 'not-ready'; }
+  },
+  mobileModels: async (id, cwd) => {
+    const auth = appliedAuthData;
+    if (providerApplyFailed) throw new Error('Provider configuration unavailable');
+    const resident = () => {
+      const worker = id && cwd ? webWorker(id, cwd) : undefined;
+      return worker && { models: providerModelNames(worker.models, auth),
+        current: mobileModelChoice(worker.state?.model, worker.state?.thinkingLevel) };
+    };
+    const live = resident();
+    if (live) return live;
+    // Cold chats and proposals only read the management catalog, never start a worker.
+    const options = await admin.request('session_options', { cwd: cwd ?? app.getPath('documents') }, 9500);
+    if (auth !== appliedAuthData || providerApplyFailed) throw new Error('Provider configuration changed');
+    const models = providerModelNames(options.models, auth);
+    const defaultModel = id ? undefined : preferredModel(models, preferences.preferredModel, options.model);
+    const model = models.find(item => item.provider === defaultModel?.provider && item.id === defaultModel.id);
+    const current = mobileModelChoice(model, model?.thinkingServiceDefault ? undefined : options.thinkingLevel);
+    return resident() ?? { models, current };
+  },
+  tasks: async (id, cwd, signal, includeAgentActivity) => {
+    const worker = webWorker(id, cwd);
+    if (!worker || externallyOwned(worker)) return null;
+    const rpc = worker.rpc;
+    const result = await rpc.request('get_desktop_summary', {}, 4200);
+    signal.throwIfAborted();
+    if (webWorker(id, cwd) !== worker || worker.rpc !== rpc || externallyOwned(worker)) return null;
+    const status = runtimes.activityStatus(worker);
+    const outcome = ['running', 'waiting'].includes(status) ? 'running'
+      : ['idle', 'completed'].includes(status) && taskOutcome(worker.messages) === 'completed' ? 'completed' : 'unknown';
+    const tasks = webTasks(sessionSummary(result, id), worker.messages, outcome);
+    if (includeAgentActivity) tasks.agents = webTaskAgentActivity(worker.messages, outcome === 'running',
+      worker.backgroundLanes && { status: 'known', lanes: worker.backgroundLanes });
+    return tasks;
+  },
+  controls: function* (matching) {
+    for (const worker of runtimes.workers.values()) {
+      const id = worker.state?.sessionId, cwd = worker.cwd, rpc = worker.rpc;
+      if (!id || !matching(id, cwd) || worker.status !== 'connected' || worker.mobileProposal
+        || worker.cronGated || worker.remoteAttached || externallyOwned(worker)) continue;
+      const current = () => webAvailable() && webWorker(id, cwd) === worker && worker.rpc === rpc
+        && !worker.mobileProposal && !worker.remoteAttached && !externallyOwned(worker);
+      const canStop = () => current() && worker.runActive && worker.webTurn && !worker.stopping
+        && !worker.queued && !worker.mutating && !worker.state?.isCompacting && !worker.state?.pendingMessageCount
+        && worker.launch?.goal?.status !== 'active' && !worker.launch?.ultracode && !worker.launch?.ultracodeTurn
+        && !['pending', 'reviewing'].includes(worker.launch?.review?.status ?? '');
+      const decisions = (worker.runActive && !worker.stopping ? [...worker.pendingUI.values()].slice(0, 4) : []).flatMap(request => {
+        const decision = webRemoteDecision(request, worker);
+        return decision ? [{ request, ...decision }] : [];
+      });
+      yield { id, cwd, decisions: decisions.map(decision => decision.view),
+        localOnly: worker.pendingUI.size > decisions.length,
+        stop: canStop() ? worker.webTurn : undefined,
+        interrupt: async turn => {
+          if (!canStop() || worker.webTurn !== turn) return false;
+          worker.stopping = true;
+          worker.operations++;
+          try {
+            const result = await rpc.request('desktop_interrupt_turn', { sessionId: id, turn }, 9000);
+            if (typeof result?.stopped !== 'boolean') throw new Error('Unconfirmed interruption');
+            return result.stopped;
+          } finally {
+            worker.stopping = false;
+            worker.operations--;
+            runtimes.publish();
+          }
+        },
+        decide: (token, option, form) => {
+          const decision = decisions.find(item => item.view.id === token);
+          if (!decision || !current() || !worker.runActive || worker.stopping
+            || worker.pendingUI.get(decision.request.id) !== decision.request) return false;
+          const answer = decision.answer(option, form);
+          if (!answer) return false;
+          runtimes.respondToRequest(worker, answer);
+          remote.runtimeEvent(worker, { type: 'desktop_ui_expired' });
+          externalTasks.event(worker, { type: 'desktop_ui_expired', runtimeId: worker.id });
+          return true;
+        },
+      };
+    }
+  },
+  recordSend: (id, status) => {
+    if (status === 'pending' && webSendIntents >= 256) return Promise.reject(new Error('web-remote:send-limit'));
+    const first = status === 'pending' && webSendIntents++ === 0;
+    const path = join(app.getPath('userData'), 'web-send-receipts.jsonl');
+    const line = JSON.stringify({ id, status }) + '\n';
+    // A new process has no authorized device or reusable browser receipt. Keep only its bounded journal.
+    const write = webSendJournal.then(() => (first ? writeFile : appendFile)(path, line, { flush: true, mode: 0o600 }));
+    webSendJournal = write.catch(() => {});
+    return write;
+  },
+  sendText: async (id, cwd, message, recheck, valid) => {
+    const worker = webWorker(id, cwd);
+    if (!worker) return 'not-ready';
+    const rpc = worker.rpc, launch = worker.launch;
+    const ready = () => webAvailable() && webSessions().some(session => session.id === id && pathKey(session.cwd) === pathKey(cwd))
+      && webWorker(id, cwd) === worker && worker.rpc === rpc && worker.launch === launch && webCanSend(worker);
+    // Keep dispatch on the current existing Ask runtime. Do not activate a cold session
+    // or consume local composer options. All asynchronous checks precede the final gate.
+    try {
+      if (!ready()) return 'not-ready';
+      await runtimes.assertExecutionReady(worker);
+      await runtimes.assertDesktopHookAdmission(worker, 'remote');
+      await recheck();
+      valid();
+      if (!ready()) return 'not-ready';
+    } catch { return 'not-ready'; }
+    return dispatchWebText(worker, message);
+  },
+  createText: async (cwd, message, recheck, valid) => {
+    let submission: ReturnType<typeof dispatchWebText> | undefined;
+    let session: { id: string; cwd: string; name?: string } | undefined;
+    try {
+      await withRemotePreparation('web-session', async () => {
+        await recheck(); valid();
+        const worker = await prepareRemoteWorker(undefined, cwd);
+        const id = worker.state?.sessionId, rpc = worker.rpc;
+        try {
+          await runtimes.waitForTools(worker, 6500);
+          await runtimes.assertDesktopHookAdmission(worker, 'remote');
+          await recheck(); valid();
+          if (!id || !webEnvironmentReady() || webWorker(id, cwd) !== worker || worker.rpc !== rpc
+            || !webCanSend(worker) || worker.messages.length) throw new Error('New session not ready');
+          session = { id, cwd, name: worker.state?.sessionName };
+          submission = dispatchWebText(worker, message);
+          emit({ type: 'desktop_sessions_changed' });
+        } catch (error) {
+          if (!submission) await runtimes.remove(worker);
+          throw error;
+        }
+      });
+    } catch { /* A request that has reached the runtime must not be retried. */ }
+    return submission ? { status: await submission, session } : { status: 'not-ready' };
+  },
+  sendMobile: async (id, workspace, message, options, checkAccess, valid, consent) => {
+    if (id) {
+      if (!workspace) return { status: 'not-ready' };
+      const existing = webWorker(id, workspace);
+      if (existing) return { status: await submitMobileTurn(existing, id, workspace, message, options, checkAccess, valid) };
+      if (options.permission !== 'ask') return { status: 'not-ready' };
+    }
+    let prepared: SessionRuntime | undefined;
+    let independent: Awaited<ReturnType<typeof webDirectory>> | undefined;
+    const checkIndependent = async () => {
+      if (!independent) return;
+      const current = await webDirectory(independent.path);
+      if (current.dev !== independent.dev || current.ino !== independent.ino)
+        throw new Error('Independent Remote workspace changed');
+    };
+    const recheck = async () => { await checkAccess(); await checkIndependent(); valid(); };
+    try {
+      await withRemotePreparation('web-session', async () => {
+        await recheck();
+        // A worker opened since the original check is not ours to discard or reconfigure.
+        if (id && workspace && webWorker(id, workspace)) throw new Error('Session was opened');
+        if (workspace === undefined) {
+          const parent = dirname(independentRoot);
+          await webDirectory(app.getPath('userData'));
+          await mkdir(parent, { recursive: true });
+          await webDirectory(parent);
+          await mkdir(independentRoot, { recursive: true });
+          await webDirectory(independentRoot);
+          valid();
+          const cwd = join(independentRoot, randomUUID());
+          await mkdir(cwd);
+          independent = await webDirectory(cwd);
+          await recheck();
+        }
+        prepared = await prepareRemoteWorker(id, workspace ?? independent?.path, 'ask', !id ? true : undefined,
+          independent ? true : undefined);
+        await runtimes.waitForTools(prepared, 6500);
+      });
+      const worker = prepared, workerId = worker?.state?.sessionId, cwd = workspace ?? independent?.path;
+      await recheck(); valid();
+      if (!worker || !workerId || !cwd || !webAvailable() || webWorker(workerId, cwd) !== worker
+        || !mobileIdle(worker) || !id && worker.messages.length) return { status: 'not-ready' };
+      if (!id && options.permission !== 'ask') {
+        const switched = await setMobilePermission(worker, workerId, cwd, 'ask', options.permission, recheck, valid, consent);
+        if (switched !== 'applied') return { status: switched === 'cancelled' ? 'cancelled' : 'not-ready' };
+      }
+      const session = { id: workerId, cwd, name: worker.state?.sessionName };
+      const status = await submitMobileTurn(worker, workerId, cwd, message, options, recheck, valid, () => {
+        worker.mobileProposal = undefined;
+        emit({ type: 'desktop_sessions_changed' });
+      });
+      return { status: status === 'not-ready' && consent?.signal.aborted ? 'cancelled' : status, session };
+    } catch { return { status: consent?.signal.aborted ? 'cancelled' : 'not-ready' }; }
+    finally {
+      if (prepared?.mobileProposal && runtimes.workers.get(prepared.id) === prepared)
+        await runtimes.remove(prepared).catch(() => {});
+      if (independent && (!prepared || prepared.mobileProposal)) {
+        const { path } = independent;
+        if (![...runtimes.workers.values()].some(worker => pathKey(worker.cwd) === pathKey(path))) {
+          // Failed proposals can drop the empty directory, never any files left in it.
+          await checkIndependent().then(() => rmdir(path)).catch(() => {});
+        }
+      }
+    }
+  },
+  sessionVisible: (id, cwd) => webSessions().some(session => session.id === id && pathKey(session.cwd) === pathKey(cwd)),
+  transcript: async (sessionId, cwd, signal) => {
+    const session = cachedSessions().find(row => row.id === sessionId && pathKey(row.cwd) === pathKey(cwd));
+    if (!session?.path) return { sessionId, unavailable: 'unavailable' };
+    const result = await readWebHistory({ root: join(dataRoot, 'sessions'), profile: app.getPath('userData'),
+      file: session.path, sessionId, cwd }, signal);
+    if (!cachedSessions().some(row => row.id === sessionId && row.path === session.path && pathKey(row.cwd) === pathKey(cwd)))
+      return null;
+    return 'unavailable' in result ? { sessionId, unavailable: result.unavailable } : result;
+  },
+  assets: () => webRemoteAssets(join(__dirname, 'web-remote')),
+}, state => {
+  if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+    window.webContents.send('runtime-event', { type: 'desktop_web_remote', state });
+});
 const externalRoot = join(app.getPath('userData'), 'external-connectors');
 const pluginConfirmations = new PluginConfirmations(externalRoot, {
   resolve: binding => capabilityService.confirmationSource(binding),
@@ -1561,6 +2011,44 @@ const inspectCronOwnerHistory = (workspace: string, sessionId: string): Pick<Cro
   }
   return { automaticUnavailable: 'history-unavailable' };
 };
+function remoteCronHost(worker: SessionRuntime) {
+  const id = worker.state?.sessionId;
+  return !!id && worker.status === 'connected' && !worker.stopping && !worker.mobileProposal && !worker.cronGated
+    && !isTaskWorktreePath(worker.cwd) && !worker.remoteAttached && !externallyOwned(worker)
+    && !isChildSession(id) && !preferences.archivedSessionIds?.includes(id) && !externalTasks.ownsSession(id);
+}
+async function webCronOverview(cwd: string): Promise<RemoteCronOverview> {
+  await assertRemoteCronStorage(cwd);
+  const overview = await cronManagement.list([cwd], remoteCronHost);
+  await assertRemoteCronStorage(cwd);
+  const visible = new Set(webSessions().filter(session => pathKey(session.cwd) === pathKey(cwd)).map(session => session.id));
+  if (overview.sessionOwned) overview.tasks = overview.tasks
+    .filter(task => !task.association || visible.has(task.association.sessionId));
+  let entries: ReturnType<CronHistory['list']> = [];
+  try { entries = cronHistory.list(cwd).filter(entry => visible.has(entry.sessionId)).slice(-30).reverse(); }
+  catch { overview.issues.push({ workspace: cwd, reason: 'unavailable' }); }
+  return { ...overview, entries };
+}
+async function webCronWrite(cwd: string, host: CronHost, task: CronTask | undefined, input: RemoteScheduleWrite,
+  autoApprove: boolean, recheck: () => Promise<void>, valid: () => void) {
+  const worker = cronManagement.host(host.runtimeId), rpc = worker.rpc;
+  const assertHost = (current: SessionRuntime) => {
+    valid();
+    if (current !== worker || worker.rpc !== rpc || worker.state?.sessionId !== host.sessionId
+      || pathKey(worker.cwd) !== pathKey(cwd) || !remoteCronHost(worker) || !schedulePermission({ permission: worker.permissionPreset }, autoApprove)
+      || host.permission !== worker.permissionPreset || host.model !== (worker.state?.model?.name ?? worker.state?.model?.id)
+      || worker.queued || runtimes.isBusy(worker) || worker.launch?.goal?.status === 'active')
+      throw new Error('Cron host changed');
+  };
+  const expected = task && remoteCronRevision(task);
+  const gate = { assertHost, expected, recheck: async () => { await assertRemoteCronStorage(cwd); await recheck(); } };
+  if (input.kind === 'create') return cronManagement.create({ ...input, runtimeId: host.runtimeId, expectedSessionId: host.sessionId }, gate);
+  if (!task || !expected || task.runtimeId !== host.runtimeId) throw new Error('Cron task changed');
+  if (input.kind === 'delete') return cronManagement.delete(host.runtimeId, task.id, expected, gate);
+  if (!runtimeManifest.patches?.includes('desktop-cron-management-beta')) throw new Error('Cron editing is not supported');
+  return cronManagement.update({ runtimeId: host.runtimeId, jobId: task.id, expected,
+    cron: input.cron, prompt: input.prompt, paused: input.paused }, gate);
+}
 const inspectCronRecovery = async (key: string, sessionId: string, wakeWorkspace?: string): Promise<CronRecoveryPlan> => {
   if (!wakeWorkspace) assertCronOwnerNotOpening(sessionId);
   assertRecoveryQueues(runtimes.workers.values(), sessionId);
@@ -2022,12 +2510,15 @@ async function projectPrimaryHasTaskSessions(primary: string) {
 // Upstream spawns one real session per subagent so it can resume the child transcript.
 // Those are an implementation detail of the subagent feature, not sessions the user opened,
 // so they are kept out of the Desktop session list. The files stay on disk.
-async function listSessions(): Promise<Session[]> {
-  const upstream: Session[] = await admin.request('sessions');
+async function listSessions(signal?: AbortSignal): Promise<Session[]> {
+  signal?.throwIfAborted();
+  const upstream: Session[] = await admin.request('sessions', {}, signal ? 5000 : undefined);
+  signal?.throwIfAborted();
   const taskBindings = await taskWorkspaces.associations().catch(() => undefined);
+  const proposals = new Set([...runtimes.workers.values()].filter(worker => worker.mobileProposal).map(worker => worker.state?.sessionId));
   const visible = (id: string, cwd: string) => {
     const workspace = taskBindings?.get(id);
-    return !isChildSession(id) && (workspace ? pathKey(workspace.path) === pathKey(cwd) : !isTaskWorktreePath(cwd));
+    return !proposals.has(id) && !isChildSession(id) && (workspace ? pathKey(workspace.path) === pathKey(cwd) : !isTaskWorktreePath(cwd));
   };
   const sessions: Session[] = upstream
     .filter(session => visible(String(session.id ?? ''), session.cwd))
@@ -2035,26 +2526,28 @@ async function listSessions(): Promise<Session[]> {
   // Empty upstream sessions are persisted lazily, but must remain navigable.
   for (const worker of runtimes.workers.values()) {
     const id = worker.state?.sessionId;
-    if (id && visible(id, worker.cwd) && !sessions.some(session => session.id === id)) sessions.unshift({
+    if (id && !worker.mobileProposal && visible(id, worker.cwd) && !sessions.some(session => session.id === id)) sessions.unshift({
       id, path: worker.state?.sessionFile ?? '', cwd: worker.cwd,
       name: worker.state?.sessionName, firstMessage: firstUserText(worker.messages), created: new Date(worker.createdAt ?? worker.touched).toISOString(),
       modified: new Date(worker.touched).toISOString(), messageCount: worker.messages.length,
     });
   }
-  sessionCatalog = await Promise.all(sessions.map(async s => {
+  const catalog = await Promise.all(sessions.map(async s => {
     const task = taskBindings?.get(s.id);
     const cwd = task || isTaskWorktreePath(s.cwd) ? s.cwd : relocatedWorkspace(s.cwd, preferences, s.id);
     const workspacePath = task && pathKey(task.path) === pathKey(cwd)
       ? sessionProject(preferences, s.id, task.project) : await sessionWorkspacePath(cwd, s.id);
     return { ...s, cwd, workspacePath, independent: !workspacePath };
   }));
+  signal?.throwIfAborted();
+  sessionCatalog = catalog;
   return sessionCatalog;
 }
 function cachedSessions(): Session[] {
   const sessions = new Map(sessionCatalog.map(session => [session.id, { ...session }]));
   for (const worker of runtimes.workers.values()) {
     const id = worker.state?.sessionId;
-    if (!id || isChildSession(id)) continue;
+    if (!id || worker.mobileProposal || isChildSession(id)) continue;
     const previous = sessions.get(id);
     if (!previous && isTaskWorktreePath(worker.cwd) && !preferences.workspaceSessionProjects?.[id]) continue;
     const workspacePath = workerProject(worker);
@@ -2067,6 +2560,8 @@ function cachedSessions(): Session[] {
       independent: !workspacePath, workspacePath,
     });
   }
+  for (const worker of runtimes.workers.values())
+    if (worker.mobileProposal && worker.state?.sessionId) sessions.delete(worker.state.sessionId);
   return [...sessions.values()];
 }
 function remoteSessions() {
@@ -2086,16 +2581,44 @@ function remoteProjects() {
       || sessions.find(session => session.workspace === workspace)?.workspaceName || basename(workspace),
   }));
 }
+function webSessions() {
+  if (!externalTasks.sessionIndexAvailable) return [];
+  return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
+    && !preferences.archivedSessionIds?.includes(session.id) && !externalTasks.ownsSession(session.id)
+    && ![...runtimes.workers.values()].some(worker => worker.state?.sessionId === session.id && externallyOwned(worker)))
+    .map(({ id, cwd, name, modified }) => ({ id, cwd, name, modified }));
+}
+function webProjects() {
+  return [...new Set([...preferences.workspaces.filter(path => !isTaskWorktreePath(path)), ...webSessions().map(session => session.cwd)])].map(workspace => ({
+    workspace, name: preferences.workspaceNames?.[pathKey(workspace)] || basename(workspace),
+    ...(preferences.workspaces.some(root => pathKey(root) === pathKey(workspace)) ? { canCreate: true as const } : {}),
+  }));
+}
+function webRegisteredProjects() {
+  return preferences.workspaces.filter(path => !isTaskWorktreePath(path)).map(workspace => ({ workspace,
+    name: preferences.workspaceNames?.[pathKey(workspace)] || basename(workspace), canCreate: true as const }));
+}
 async function prepareRemoteSession(sessionId: string | undefined, workspace: string | undefined, source: RemotePreparationSource,
   externalPreset: 'ask' | 'approve-for-me' = 'ask'): Promise<SessionRuntime> {
+  return withRemotePreparation(source, async () => {
+    const worker = await prepareRemoteWorker(sessionId, workspace, externalPreset);
+    emit({ type: 'desktop_sessions_changed' });
+    return worker;
+  });
+}
+async function withRemotePreparation<T>(source: RemotePreparationSource, prepare: () => Promise<T>): Promise<T> {
   if (transition || sessionNavigation.busy || settingsMutation || undoBusy || deletingArchived || quitting || quitPending
     || updateInstalling || providerSettingsPending) throw new Error('Desktop operation in progress');
-  if (sessionId) assertCronOwnerNotOpening(sessionId);
   transition = true;
   let release!: () => void;
   remotePreparation = { id: ++remotePreparationSequence, source,
     done: new Promise<void>(resolve => { release = resolve; }) };
-  try {
+  try { return await prepare(); }
+  finally { transition = false; remotePreparation = undefined; release(); }
+}
+async function prepareRemoteWorker(sessionId: string | undefined, workspace: string | undefined,
+  externalPreset: 'ask' | 'approve-for-me' = 'ask', mobileProposal?: true, independentProposal?: true): Promise<SessionRuntime> {
+    if (sessionId) assertCronOwnerNotOpening(sessionId);
     const target = sessionId ? remoteSessions().find(session => session.sessionId === sessionId) : undefined;
     if (sessionId && !target) throw new Error('Session is unavailable');
     const pending = sessionId ? openingSessions.get(sessionId) : undefined;
@@ -2114,7 +2637,9 @@ async function prepareRemoteSession(sessionId: string | undefined, workspace: st
     const saved = sessionId ? cachedSessions().find(session => session.id === sessionId) : undefined;
     if (sessionId && !saved?.path) throw new Error('Session history is unavailable');
     const cwd = target?.workspace ?? workspace;
-    if (!cwd || !remoteProjects().some(project => project.workspace === cwd)) throw new Error('Unknown Remote workspace');
+    const newIndependent = cwd && !sessionId && mobileProposal && independentProposal
+      && pathKey(dirname(cwd)) === pathKey(independentRoot);
+    if (!cwd || !newIndependent && !remoteProjects().some(project => project.workspace === cwd)) throw new Error('Unknown Remote workspace');
     const canonical = await workspaceDirectory(cwd);
     if (pathKey(canonical) !== pathKey(cwd)) throw new Error('Open the canonical project locally before authorizing Remote');
     const sessionPath = saved?.path ? await managedSessionFile(join(dataRoot, 'sessions'), saved.path) : undefined;
@@ -2123,7 +2648,7 @@ async function prepareRemoteSession(sessionId: string | undefined, workspace: st
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
     const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd,
-      { ...authEnvironment(), ...movedSessionEnvironment() }, sessionPath);
+      { ...authEnvironment(), ...movedSessionEnvironment() }, sessionPath, undefined, false, undefined, mobileProposal);
     if ((sessionId && worker.state?.sessionId !== sessionId) || worker.permissionPreset !== 'ask') {
       await runtimes.remove(worker);
       throw new Error('Could not verify the Remote session identity and Ask policy');
@@ -2134,9 +2659,7 @@ async function prepareRemoteSession(sessionId: string | undefined, workspace: st
         if ((worker.permissionPreset as string) !== externalPreset) throw new Error('connector:unavailable');
       } catch (error) { await runtimes.remove(worker); throw error; }
     }
-    emit({ type: 'desktop_sessions_changed' });
     return worker;
-  } finally { transition = false; remotePreparation = undefined; release(); }
 }
 async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = false, surface: Surface = 'main'): Promise<Snapshot> {
   const draft = ignoreDraft ? undefined : selectedDraft(surface);
@@ -2393,7 +2916,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
   }
   const pending = openingSessions.get(id);
   if (pending) return navigationSnapshot(await pending);
-  let worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id);
+  let worker = [...runtimes.workers.values()].find(worker => !worker.mobileProposal && worker.state?.sessionId === id);
   if (worker?.status === 'disconnected') {
     if (worker.mutating || worker.stopping) throw new Error('Session operation in progress');
     await runtimes.remove(worker);
@@ -2419,7 +2942,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
       return prepareSession(id, signal);
     }
     let opening = openingSessions.get(id);
-    const resident = [...runtimes.workers.values()].find(item => item.state?.sessionId === id);
+    const resident = [...runtimes.workers.values()].find(item => !item.mobileProposal && item.state?.sessionId === id);
     if (!opening && resident?.status === 'disconnected') return prepareSession(id, signal);
     if (!opening && resident?.status === 'connected') {
       if (task) await verifyTaskSession(id, resident.cwd, true);
@@ -2448,7 +2971,7 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
 }, {
   reuse: id => {
     if (cronWakeLaunches.has(id) || runtimes.hasSessionRetirement(id)) return;
-    const worker = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id && worker.status === 'connected');
+    const worker = [...runtimes.workers.values()].find(worker => !worker.mobileProposal && worker.state?.sessionId === id && worker.status === 'connected');
     return worker ? verifyTaskSession(id, worker.cwd, true).then(() => navigationSnapshot(worker)) : undefined;
   },
   settled: recycleSessionRuntimes,
@@ -2606,6 +3129,37 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     && (!args[0] || Object.keys(args[0]).some(key => key !== 'modelFavorite')))
     throw new Error('Shared preferences are edited in the main window');
   if (method === 'remoteState') { await listSessions(); return remote.snapshot(); }
+  if (method === 'webRemoteState' || method === 'webRemoteAction') {
+    if (surface !== 'main') throw new Error('web-remote:unavailable');
+    if (method === 'webRemoteAction') {
+      const action = parseWebRemoteAction(args[0]);
+      if (action.type === 'stop') return webRemote.stop();
+      if (action.type === 'revoke') return webRemote.revoke(action.deviceId);
+      if (action.type === 'reject') return webRemote.reject(action.candidateId);
+      if (!webAvailable()) throw new Error('web-remote:busy');
+      if (action.type === 'chooseCertificate') {
+        if (webRemote.snapshot().status !== 'off') throw new Error('web-remote:busy');
+        const zh = preferences.language === 'zh';
+        const certificate = await dialog.showOpenDialog(window, { title: zh ? '选择 HTTPS 证书 (PEM)' : 'Choose HTTPS certificate (PEM)',
+          properties: ['openFile'], filters: [{ name: 'PEM', extensions: ['pem', 'crt', 'cer'] }] });
+        if (certificate.canceled || !certificate.filePaths.length) return webRemote.snapshot();
+        const key = await dialog.showOpenDialog(window, { title: zh ? '选择对应私钥 (PEM)' : 'Choose matching private key (PEM)',
+          properties: ['openFile'], filters: [{ name: 'PEM', extensions: ['pem', 'key'] }] });
+        if (key.canceled || !key.filePaths.length) return webRemote.snapshot();
+        const [cert, privateKey] = await Promise.all([readWebRemoteTLSFile(certificate.filePaths[0], 256 * 1024),
+          readWebRemoteTLSFile(key.filePaths[0], 64 * 1024)]);
+        if (!webAvailable()) throw new Error('web-remote:busy');
+        webRemote.setCertificate({ cert, key: privateKey });
+      } else if (action.type === 'start') return webRemote.start(action.networkId, action.networkSignature, action.client);
+      else if (action.type === 'armPairing') return webRemote.armPairing(action.client);
+      else if (action.type === 'approve') return webRemote.approve(action.candidateId, action.workspaces, action.canSend, action.canControl, action.canAutoApprove, action.canSchedule);
+      else if (action.type === 'approveAndroidWorkspace') return webRemote.approveAndroidWorkspace(action.candidateId);
+      else if (action.type === 'approveBrowserWorkspace') return webRemote.approveBrowserWorkspace(action.candidateId);
+    }
+    // The listener and device grants do not depend on the admin session catalog.
+    if (webAvailable()) await listSessions(AbortSignal.timeout(5000)).catch(() => {});
+    return webRemote.refresh();
+  }
   if (method === 'externalConnectorState' || method === 'externalConnectorAction') {
     if (surface !== 'main') throw new Error('connector:unavailable');
     await externalReady;
@@ -2918,6 +3472,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           await terminals.stopAll();
           await sessionImports.close();
           await remote.shutdown();
+          await webRemote.stop();
           await externalConnectors.shutdown();
           await pluginReloads.close();
           pluginFrontends?.invalidate();
@@ -3931,7 +4486,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (isChildSession(id)) throw new Error('Child sessions belong to their parent task');
       assertCronOwnerNotOpening(id);
       if (openingSessions.has(id) || miniNavigation.pending(id)) throw new Error('Session is opening');
-      const resident = [...runtimes.workers.values()].find(worker => worker.state?.sessionId === id);
+      const resident = [...runtimes.workers.values()].find(worker => !worker.mobileProposal && worker.state?.sessionId === id);
       if (resident) {
         const task = await verifyTaskSession(id, resident.cwd, true);
         selectRuntime(surface, resident);
@@ -4215,7 +4770,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (creatingDrafts.has(sessionDraft.id)) throw new Error('This draft is being created; wait before changing its options');
         if (modelCommand) return setDraftModel(sessionDraft, type, data);
         if (type === 'set_permission_preset') {
-          if (!permissionPresets.includes(data.preset)) throw new Error('Unknown permission preset');
+          if (!isPermissionPreset(data.preset)) throw new Error('Unknown permission preset');
           sessionDraft.permissionPreset = data.preset; sessionDraft.permissionChanged = true;
           emit({ type: 'desktop_draft_changed', draftId: sessionDraft.id });
           return;
@@ -4392,22 +4947,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (!allowed.includes(type)) throw new Error('Unsupported command');
         if (type === 'set_permission_preset') {
           const preset = text(data.preset, 30);
-          if (!permissionPresets.includes(preset as typeof permissionPresets[number])) throw new Error('Unknown permission preset');
-          if ([...pendingUI.values()].some(isFullAccessRisk)) throw new Error(preferences.language === 'zh'
-            ? '请先完成已有的权限风险确认，再重新发送。' : 'Resolve the existing permission acknowledgment before sending again.');
-          const cancellationRevision = worker.fullAccessCancellationRevision ?? 0;
-          // Preset switching stays allowed while a turn runs: it only governs
-          // later approvals, so it must not assert an idle session.
-          const { commands } = await rpc.request('get_commands');
-          if (!Array.isArray(commands) || !commands.some((command: { name?: string; source?: string }) => command.name === 'permissions' && command.source === 'extension')) {
-            throw new Error('This Step Code runtime does not support permission switching');
-          }
-          await rpc.request('prompt', { message: `/permissions ${preset}` }, 125000);
-          if (preset === 'full-access' && (worker.fullAccessCancellationRevision ?? 0) !== cancellationRevision)
-            return { cancelled: true };
-          if (worker.permissionPreset !== preset) throw new Error(preferences.language === 'zh'
-            ? '未启用所选权限。' : 'The selected permission tier was not enabled.');
-          return;
+          if (!isPermissionPreset(preset)) throw new Error('Unknown permission preset');
+          return await runtimes.setPermissionPreset(worker, preset);
         }
         let payload: Record<string, unknown> = {};
         let promptLaunch: LaunchState | undefined;
@@ -5017,6 +5558,30 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try { return await capabilityService.hostSettings(args[0], method === 'pluginSaveHostSettings' ? args[0] : undefined); }
       catch (error) { throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed'); }
     }
+    case 'pluginHostApprove': {
+      const input = args[0];
+      if (surface !== 'main' || !input || typeof input !== 'object' || Array.isArray(input)
+        || Object.keys(input).some(key => key !== 'ref' && key !== 'approvalRef' && key !== 'capability')
+        || typeof input.ref !== 'string' || !input.ref || input.ref.length > 80
+        || typeof input.approvalRef !== 'string' || !/^[a-f0-9]{64}$/u.test(input.approvalRef)
+        || !CAPABILITIES.includes(input.capability)) throw new Error('capability:invalid-input');
+      const parent = window, generation = rendererGenerations.get(parent.webContents.id);
+      const current = () => !quitting && !quitPending && !settingsMutation && !updateInstalling
+        && !capabilityGate.active && !parent.isDestroyed() && rendererGenerations.get(parent.webContents.id) === generation;
+      if (!current()) throw new Error('capability:busy');
+      try {
+        const { binding } = await capabilityService.hostApprovalTarget(input.ref);
+        return await pluginHosts.approve(binding, input.approvalRef, input.capability, current);
+      } catch (error) {
+        if (error instanceof HostClientError) {
+          if (error.code === 'BUSY') throw new Error('capability:busy');
+          if (error.code === 'STALE_CONTEXT' || error.code === 'CAPABILITY_UNAVAILABLE' || error.code === 'AUTHORIZATION_REQUIRED')
+            throw new Error('capability:host-approval-stale');
+          if (error.code === 'TIMEOUT' || error.code === 'CANCELLED') throw new Error('capability:host-approval-expired');
+        }
+        throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed');
+      }
+    }
     case 'bvrConfiguration':
     case 'bvrSaveConfiguration':
     case 'bvrCheckEnvironment': {
@@ -5428,6 +5993,7 @@ app.on('before-quit', event => {
       await sessionImports.close();
       quitStage = 'remote';
       await remote.shutdown();
+      await webRemote.stop();
       quitStage = 'external-connectors';
       await externalConnectors.shutdown();
       quitStage = 'services';
@@ -5805,6 +6371,9 @@ else app.whenReady().then(async () => {
       if (method === 'quitRespond' || method === 'windowControl' || method === 'appBuildInfo'
         || method === 'browserLayout' || method === 'pluginSidebarList' || method === 'pluginSidebarLayout'
         || method === 'listFeedbackTurns' || method === 'previewFeedback' || method === 'saveFeedback') return handle(method, args, surface);
+      if (method === 'webRemoteState'
+        || (method === 'webRemoteAction' && ['stop', 'revoke', 'reject'].includes(parseWebRemoteAction(args[0]).type)))
+        return handle(method, args, surface);
       if (['changeSessionLabel', 'editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources', 'revokePluginSubagentRole'].includes(method)) {
         // Project sources and labels are Desktop metadata, independent of provider restarts.
         if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
@@ -5840,7 +6409,8 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+        'webRemoteAction',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
         'pluginRemovalWait', 'pluginRemovalCancelWait',
@@ -5953,5 +6523,5 @@ else app.whenReady().then(async () => {
   if (!backgroundAcceptance) dialog.showErrorBox('Desktop for Step Code',
     startupFailure === 'PLUGIN_UPDATE_RECOVERY_REQUIRED' ? startupPluginUpdateRecoveryNotice : String(error));
   pluginFrontends?.invalidate();
-  quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
+  quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), webRemote.stop(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
 });

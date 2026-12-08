@@ -28,6 +28,10 @@ There is no automatic startup, inherited account environment or Broker grant.
 Like a native MCP, the child runs with the OS user's permissions, not in the
 browser sandbox.
 
+The plugin details list managed WebUI and packaged pages together under
+Frontends. This does not change the manifest keys or privileges. Port and
+service lifecycle controls belong to the managed WebUI entry.
+
 Desktop sends `{type:"dfsc-webui-init",instance,fingerprint,key}` through the
 private child IPC channel. `key` is 32 random bytes encoded in base64url and
 is never logged or written to disk. Verify the recorded installation identity,

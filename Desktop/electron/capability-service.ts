@@ -7,7 +7,7 @@ import { withVerifiedPackage, type PackageReadScope } from './plugin-read-scope.
 import { PluginRepositoryInfo } from './plugin-repository.mjs';
 import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
-import { PluginHostBindingStore, parseHostIndependent, parseHostModels, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
+import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
 import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, PluginFileError, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
@@ -568,6 +568,20 @@ export class CapabilityService {
         return;
       }
     });
+  }
+  hostApprovalTarget(ref: string) {
+    return this.enqueue(() => this.withTarget(ref, true, async ({ catalog, descriptor, scope }) => {
+      if (descriptor.kind !== 'installed' || descriptor.provenance !== 'recorded')
+        throw new Error('capability:host-unavailable');
+      const binding = await this.hostBindings.current(descriptor, scope);
+      if (!('mode' in binding) || !binding.configurationCurrent || !usesHostBroker(binding))
+        throw new Error('capability:host-approval-stale');
+      const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${binding.consumer}`);
+      if (servers.length !== 1 || !servers[0].enabled || servers[0].source !== 'plugin'
+        || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
+        throw new Error('capability:host-approval-stale');
+      return { binding };
+    }));
   }
   hostSettings(input: { ref: string }, save?: PluginHostSettingsInput): Promise<PluginHostSettings> {
     return this.enqueue(async () => {

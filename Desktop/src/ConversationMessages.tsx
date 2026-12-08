@@ -98,6 +98,8 @@ type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutCha
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
 const MarkdownPreparation = createContext<PreparedMarkdown | undefined>(undefined);
+export const BrowserConversation = createContext(false);
+export const RemoteMarkdownImage = createContext<((reference?: string, alt?: string) => ReactNode) | undefined>(undefined);
 const MarkdownSource = createContext({ text: '', stableEnd: true });
 
 function useMessageTimeFormat(language: Props['language']) {
@@ -108,13 +110,18 @@ function useMessageTimeFormat(language: Props['language']) {
 }
 
 function CopyButton({ text, getText, language, onError, label }: { text: string; getText?: () => string; label?: string } & Pick<Props, 'language' | 'onError'>) {
+  const browser = useContext(BrowserConversation);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const copy = async () => {
     try {
-      if (!window.desktop) throw new Error('Desktop clipboard unavailable');
-      await window.desktop.copyText(getText ? getText() : text);
+      const value = getText ? getText() : text;
+      if (browser) await navigator.clipboard.writeText(value);
+      else {
+        if (!window.desktop) throw new Error('Desktop clipboard unavailable');
+        await window.desktop.copyText(value);
+      }
       setCopied(true);
       clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1600);
@@ -177,7 +184,10 @@ function LargeText({ text, language, onError, searchTarget }: { text: string } &
     <pre>{text.slice(start, Math.max(end, matchEnd))}</pre>
   </div>;
 }
-function RevealedText({ text, streaming = false, commands, richMedia, ...props }: { text: string } & TextOptions & BodyProps) {
+function RevealedText({ text, streaming = false, commands, richMedia: localMedia, ...props }: { text: string } & TextOptions & BodyProps) {
+  const browser = useContext(BrowserConversation);
+  const remoteImage = useContext(RemoteMarkdownImage);
+  const richMedia = browser ? Boolean(remoteImage) : localMedia;
   const [reveal, setReveal] = useState<RevealState>({ text: '', active: false, nextId: 0, batches: [] });
   const [segmented, setSegmented] = useState(streaming);
   if (streaming && !segmented) setSegmented(true);
@@ -229,15 +239,17 @@ const MarkdownText = memo(function MarkdownText({ text, language, openImage, onE
   stableEnd: boolean;
   prepared?: [typeof remarkPreparedBlock, MarkdownBlock['tree']];
 } & Pick<TextOptions, 'commands' | 'richMedia'> & Pick<BodyProps, 'language' | 'openImage' | 'onError'>) {
+  const browser = useContext(BrowserConversation);
+  const remoteImage = useContext(RemoteMarkdownImage);
   const trees = useContext(MarkdownPreparation);
   const tree = trees?.get(text);
   const source = useMemo<typeof prepared>(() => prepared ?? (tree ? [remarkPreparedBlock, tree] : undefined), [prepared, tree]);
   const mediaSource = useMemo(() => ({ text: richMedia ? text : '', stableEnd }), [richMedia, stableEnd, text]);
   const remarkPlugins = useMemo<ComponentProps<typeof Markdown>['remarkPlugins']>(() => [
     ...(source ? [source] : []), ...messageRemarkPlugins!,
-    ...(commands ? [[remarkCommandReferences, commands] as [typeof remarkCommandReferences, ComposerCommand[]]] : []),
+    ...(!browser && commands ? [[remarkCommandReferences, commands] as [typeof remarkCommandReferences, ComposerCommand[]]] : []),
     remarkSessionReferences,
-  ], [commands, source]);
+  ], [browser, commands, source]);
   const components = useMemo<ComponentProps<typeof Markdown>['components']>(() => ({
     ...(richMedia ? { pre: ({ node, children }) => <MediaPre node={node} language={language} openImage={openImage} onError={onError}>{children}</MediaPre> } : {}),
     span: ({ node, children, ...props }) => typeof node?.properties['data-command'] === 'string'
@@ -246,12 +258,16 @@ const MarkdownText = memo(function MarkdownText({ text, language, openImage, onE
     code: ({ children, className, node }) => className
       ? <Code node={node} className={className} language={language} onError={onError}>{children}</Code> : <code>{children}</code>,
     a: ({ children, href }) => {
+      if (browser) return <span>{children}</span>;
       const sessionId = sessionLinkId(href);
       return sessionId ? <SessionReferenceLabel id={sessionId} fallback={children}/>
         : localReference(href) ? <FileReference href={href!}>{children}</FileReference> : <MessageLink href={href} language={language}>{children}</MessageLink>;
     },
-    img: ({ src, alt }) => richMedia ? <ConversationMarkdownImage reference={src} alt={alt} language={language} openImage={openImage}/> : <span>{alt}</span>,
-  }), [language, onError, openImage, richMedia]);
+    img: ({ src, alt }) => {
+      if (browser) return remoteImage?.(src, alt) ?? <span>{alt}</span>;
+      return richMedia ? <ConversationMarkdownImage reference={src} alt={alt} language={language} openImage={openImage}/> : <span>{alt}</span>;
+    },
+  }), [browser, language, onError, openImage, remoteImage, richMedia]);
   return <MarkdownSource.Provider value={mediaSource}><Markdown skipHtml urlTransform={(url, key) => localReference(url) || key === 'href' && sessionLinkId(url) ? url : defaultUrlTransform(url)} remarkPlugins={remarkPlugins} rehypePlugins={plugins}
     components={components}>{text}</Markdown></MarkdownSource.Provider>;
 });
@@ -260,8 +276,9 @@ function Body({ blocks, ...props }: { blocks: Content[] } & BodyProps) {
     block.type === 'text' ? <UserText key={index} text={block.text ?? ''} {...props}/>
       : block.type === 'image' ? <Image key={index} block={block} {...props}/> : null)}</div>;
 }
-function UserText({ text, ...props }: { text: string } & BodyProps) {
-  const attachments = useMemo(() => attachmentPresentation(text), [text]);
+export function UserText({ text, ...props }: { text: string } & BodyProps) {
+  const browser = useContext(BrowserConversation);
+  const attachments = useMemo(() => browser ? undefined : attachmentPresentation(text), [browser, text]);
   if (!attachments) return <UserProse text={text} {...props}/>;
   return <>
     {attachments.draft && <UserProse text={attachments.draft} {...props}/>}

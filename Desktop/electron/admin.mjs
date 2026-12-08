@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanDesktopUsage } from './usage-overview.mjs';
 import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.mjs';
@@ -37,6 +37,33 @@ const prepareUsage = () => {
   });
   return usageMigration;
 };
+let sessionListing;
+let usageScan;
+const scanProjectUsage = project => {
+  if (!sessions || !agentDir) throw new Error('Desktop usage requires an isolated profile');
+  if (usageScan) {
+    if (usageScan.project === project) return usageScan.result;
+    throw new Error('A usage scan is already in progress');
+  }
+  const cache = join(agentDir, 'desktop-project-usage-cache');
+  const result = scanDesktopUsage(upstream, sessions, cache, new Date(), project).finally(() => { usageScan = undefined; });
+  usageScan = { project, result };
+  return result;
+};
+function listDesktopSessions() {
+  if (!sessions) return Promise.reject(new Error('Desktop sessions require an isolated profile'));
+  return sessionListing ??= (async () => {
+    // A timed-out caller cannot start another scan while either tree is still reading.
+    const results = await Promise.allSettled([
+      upstream.SessionManager.listAll(sessions),
+      upstream.SessionManager.listAll(join(sessions, 'imported')),
+    ]);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    return results.flatMap(result => result.value).sort((a, b) => new Date(b.modified) - new Date(a.modified))
+      .map(({ allMessagesText, ...session }) => session);
+  })().finally(() => { sessionListing = undefined; });
+}
 const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name, item]) => [name, {
   command: item.command, args: item.args, cwd: item.cwd, url: item.url, enabled: item.enabled !== false,
   configuredSecrets: [...Object.keys(item.env ?? {}), ...Object.keys(item.http_headers ?? {})],
@@ -92,6 +119,11 @@ async function dispatch(message) {
         return readUsage(usageRoot, new Date(), recovered);
       }
       return scanDesktopUsage(upstream, sessions, join(agentDir, 'desktop-usage-cache'));
+    }
+    case 'project_usage': {
+      if (typeof message.cwd !== 'string' || message.cwd.length > 4096 || !isAbsolute(message.cwd))
+        throw new Error('Invalid usage project');
+      return scanProjectUsage(message.cwd);
     }
     case 'cron_saved': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim()) throw new Error('Invalid Cron project');
@@ -189,17 +221,7 @@ async function dispatch(message) {
         }),
       };
     }
-    case 'sessions': {
-      if (!sessions) throw new Error('Desktop sessions require an isolated profile');
-      // A custom native root lists only its direct files. Imported copies live
-      // in a separate child directory, not in the personal CLI session tree.
-      const lists = await Promise.all([
-        upstream.SessionManager.listAll(sessions),
-        upstream.SessionManager.listAll(join(sessions, 'imported')),
-      ]);
-      return lists.flat().sort((a, b) => new Date(b.modified) - new Date(a.modified))
-        .map(({ allMessagesText, ...s }) => s);
-    }
+    case 'sessions': return listDesktopSessions();
     case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId);
     case 'rename_session': {
       const { sessionPath, sessionId, name } = message;

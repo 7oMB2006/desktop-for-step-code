@@ -149,6 +149,21 @@ test('write failure before side effect cannot create a session or enqueue', asyn
   assert.equal(g.counts().submissions, 0);
 });
 
+test('session ownership index is unavailable before initialization and after storage failures', async () => {
+  const f = fixture();
+  assert.equal(f.core.sessionIndexAvailable, false);
+  await f.core.initialize();
+  assert.equal(f.core.sessionIndexAvailable, true, 'an empty successfully loaded store is reliable');
+  const task = await f.create();
+  assert.equal(f.core.ownsSession(f.workers[0].state!.sessionId!), true);
+  f.store.save = async () => { throw new Error('disk unavailable'); };
+  await assert.rejects(f.submit(task.id), /connector:storage/);
+  assert.equal(f.core.sessionIndexAvailable, false);
+  const invalid = fixture({ version: 1, tasks: 'corrupt' });
+  await assert.rejects(invalid.core.initialize(), /connector:storage/);
+  assert.equal(invalid.core.sessionIndexAvailable, false);
+});
+
 test('control commands, invalid fields and excessive input never reach native prompt', async () => {
   const f = fixture(), task = await f.create();
   for (const input of ['/permissions full-access', ' \n/permissions fast', '/init', '/model another', 'ultracode:\n\nDo this']) {

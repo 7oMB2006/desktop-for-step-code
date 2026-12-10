@@ -1,7 +1,7 @@
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, truncate, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -199,7 +199,7 @@ try {
   await link('旧版 DOC').click();
   const legacyOptions = await page.evaluate(runtimeId => window.desktop.fileOpenOptions({ runtimeId, path: './legacy.doc' }), runtimeId);
   assert.equal(legacyOptions.choices.some(choice => choice.id === 'internal'), false);
-  assert.deepEqual(await app.evaluate(() => globalThis.visualPreviewFixture.opens), [picked, legacy]);
+  assert.deepEqual(await app.evaluate(() => globalThis.visualPreviewFixture.opens), [await realpath(picked), legacy]);
   if (process.platform === 'win32') {
     const lookups = await app.evaluate(() => globalThis.visualPreviewFixture.lookups);
     assert.deepEqual(lookups, [{ action: 'list', extension: '.docx' }, { action: 'list', extension: '.doc' }]);

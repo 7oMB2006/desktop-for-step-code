@@ -60,7 +60,7 @@ try {
       '[DOCX 交付](./report.docx)', '[损坏 DOCX](./broken.docx)', '[大文件 DOCX](./large.docx)', '[旧版 DOC](./legacy.doc)',
     ].join('\n\n') },
   ];
-  // Inject conversation input and native picker/external-action observations only.
+  // Keep production file IPC and isolate the host-dependent native services.
   await app.evaluate(({ ipcMain, dialog, shell }, { snapshot, messages, picked }) => {
     const original = ipcMain._invokeHandlers.get('desktop');
     ipcMain.removeHandler('desktop');
@@ -77,6 +77,33 @@ try {
     };
     shell.openPath = async path => { globalThis.visualPreviewFixture.opens.push(path); return ''; };
   }, { snapshot, messages, picked });
+  if (process.platform === 'win32') {
+    await app.evaluate(() => {
+      const childProcess = process.getBuiltinModule('child_process');
+      const { EventEmitter } = process.getBuiltinModule('events');
+      const { PassThrough } = process.getBuiltinModule('stream');
+      const spawn = childProcess.spawn;
+      const fixture = globalThis.visualPreviewFixture;
+      fixture.lookups = [];
+      childProcess.spawn = (...args) => {
+        if (!args[1]?.some(arg => typeof arg === 'string' && arg.endsWith('file-associations.ps1'))) return spawn(...args);
+        const child = new EventEmitter();
+        child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+        child.kill = () => true;
+        let input = '';
+        child.stdin.on('data', part => { input += part; });
+        child.stdin.on('finish', () => {
+          const { action, extension } = JSON.parse(input);
+          fixture.lookups.push({ action, extension });
+          // Installed handlers are not part of the DOCX fallback contract.
+          const listed = action === 'list' && ['.docx', '.doc'].includes(extension);
+          child.stdout.end(listed ? '[]' : '');
+          child.emit('close', listed ? 0 : 1);
+        });
+        return child;
+      };
+    });
+  }
   await page.reload();
   const panel = page.locator('#file-panel');
   const link = name => page.getByRole('link', { name, exact: true });
@@ -148,13 +175,17 @@ try {
     await panel.getByRole('status').filter({ hasText: notice }).waitFor();
     assert.equal(await panel.locator('article').count(), 0);
     await button('选择打开方式').click();
-    await page.getByRole('menuitemradio', { name: '系统默认应用', exact: true }).waitFor();
+    const menu = page.getByRole('menu', { name: '打开方式', exact: true });
+    await menu.getByRole('menuitemradio', { name: '系统默认应用', exact: true }).waitFor();
+    assert.equal(await menu.getByRole('menuitemradio', { name: '文件预览', exact: true }).getAttribute('aria-checked'), 'true');
     await page.keyboard.press('Escape');
   }
+  assert.deepEqual(await app.evaluate(() => globalThis.visualPreviewFixture.opens), [], 'fallback must not launch an external app');
 
   stage = 'chooser-and-external';
   await assert.rejects(page.evaluate(({ runtimeId, picked }) => window.desktop.fileOpen({ runtimeId, path: picked }), { runtimeId, picked }), /outside/);
   await assert.rejects(page.evaluate(() => window.desktop.fileOpen({ grantId: 'not-a-file-grant' })), /Unknown file permission/);
+  await assert.rejects(page.evaluate(() => window.desktop.fileOpenOptions({ grantId: 'not-a-file-grant' })), /Unknown file permission/);
   await button('打开文件').click();
   await panel.locator('.file-preview-identity strong').filter({ hasText: 'picked.docx' }).waitFor();
   await assertDecoded('内嵌插图', 2);
@@ -169,6 +200,10 @@ try {
   const legacyOptions = await page.evaluate(runtimeId => window.desktop.fileOpenOptions({ runtimeId, path: './legacy.doc' }), runtimeId);
   assert.equal(legacyOptions.choices.some(choice => choice.id === 'internal'), false);
   assert.deepEqual(await app.evaluate(() => globalThis.visualPreviewFixture.opens), [picked, legacy]);
+  if (process.platform === 'win32') {
+    const lookups = await app.evaluate(() => globalThis.visualPreviewFixture.lookups);
+    assert.deepEqual(lookups, [{ action: 'list', extension: '.docx' }, { action: 'list', extension: '.doc' }]);
+  }
   assert.deepEqual(requests, [], 'DOCX must not request external relationships or SVG subresources');
   assert.equal(await page.locator('.messages pre').filter({ hasText: '<svg' }).count(), 1, 'chat source stays a code block');
   assert.deepEqual(errors, []);

@@ -62,6 +62,13 @@ test('LAN browser checks use Chromium CI on both platforms while native host che
   assert.ok(!macosGroupScripts('all').includes(native));
 });
 
+test('file preview fixtures run in interface acceptance on both platforms', () => {
+  for (const script of ['verify-file-preview.mjs', 'verify-visual-file-preview.mjs', 'verify-file-preview-interaction.mjs']) {
+    assert.ok(groupScripts('interface').includes(script));
+    assert.ok(macosGroupScripts('interface').includes(script));
+  }
+});
+
 test('context virtualization runs in interface CI while comparative timing stays local', () => {
   const functional = 'verify-context-virtualization.mjs';
   const benchmark = 'verify-context-performance.mjs';

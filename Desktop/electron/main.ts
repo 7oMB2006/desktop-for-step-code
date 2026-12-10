@@ -6389,6 +6389,8 @@ else app.whenReady().then(async () => {
       const { value } = item.receipt;
       const ready = (async () => {
         const [bound, expected] = await Promise.all([coldNav.result, intent]);
+        if (!bound || bound.state?.sessionId !== id) throw new Error('Conversation did not bind');
+        item.failure = 'selection';
         const worker = bound?.runtimeId ? runtimes.workers.get(bound.runtimeId) : undefined;
         const model = bound?.state?.model;
         if (!worker || !model || bound?.state?.sessionId !== id || bound.state.modelAvailabilityIssue || expected.unavailable
@@ -6418,6 +6420,7 @@ else app.whenReady().then(async () => {
             && !providerApplication && !providerSettingsPending && !capabilityGate.active;
         };
         const deadline = Date.now() + 190000;
+        item.failure = 'readiness';
         for (;;) {
           if (!valid()) throw new Error('Target is no longer safe for automatic submission');
           const state = await runtimes.readStartup(worker);
@@ -6428,12 +6431,13 @@ else app.whenReady().then(async () => {
             || Date.now() >= deadline) throw new Error('Target startup did not become ready');
           await delay(100, undefined, { signal: item.abort.signal });
         }
-        if (worker.submissions || worker.operations || runtimes.isBusy(worker))
+        if (worker.submissions || runtimes.isBusy(worker))
           throw new Error('Target became busy');
         return { worker, valid, epoch };
       })();
       void coldSubmissions.run(item, async () => { await ready; }, async dispatched => {
         const { worker, valid, epoch } = await ready;
+        item.failure = 'admission';
         if (!valid()) throw new Error('Target changed before submission');
         await handle('command', ['prompt', {
           message: quotePrompt(value.text, value.quotes, preferences.language),

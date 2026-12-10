@@ -1,4 +1,4 @@
-import type { ColdSubmissionStatus, ColdSubmissionUpdate } from '../src/contracts';
+import type { ColdSubmissionFailure, ColdSubmissionStatus, ColdSubmissionUpdate } from '../src/contracts';
 import type { ComposerReceipt } from '../src/window-conversation';
 import type { ComposerStore } from './composer-store';
 
@@ -8,6 +8,7 @@ export type ColdSubmission = {
   receipt: ComposerReceipt;
   phase: 'waiting' | 'submitting' | 'uncertain';
   dispatched: boolean;
+  failure: ColdSubmissionFailure;
   abort: AbortController;
 };
 
@@ -27,7 +28,7 @@ export class ColdSubmissions {
     // cancels pending work but cannot restore already dispatched input.
     const taken = this.composers.take({ sessionId }, revision);
     const item: ColdSubmission = { sessionId, receipt: taken.receipt, issuer, phase: 'waiting',
-      dispatched: false, abort: new AbortController() };
+      dispatched: false, failure: 'binding', abort: new AbortController() };
     this.pending.set(sessionId, item);
     this.publish({ sessionId, status: 'waiting' });
     return { item, snapshot: taken.snapshot };
@@ -35,7 +36,7 @@ export class ColdSubmissions {
   private finish(item: ColdSubmission, status: ColdSubmissionStatus) {
     if (this.pending.get(item.sessionId) !== item) return;
     this.pending.delete(item.sessionId);
-    this.publish({ sessionId: item.sessionId, status });
+    this.publish({ sessionId: item.sessionId, status, ...(status === 'failed' ? { reason: item.failure } : {}) });
   }
   async run(item: ColdSubmission, prepare: () => Promise<void>, send: (dispatched: () => void) => Promise<unknown>) {
     const { sessionId, receipt, abort } = item;

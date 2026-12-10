@@ -46,7 +46,8 @@ export interface Session { id: string; path: string; cwd: string; workspacePath?
 export interface SessionReading { sessionId: string; version?: string; messages: Message[]; modelChanges?: ModelChange[] }
 export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider' | 'name'>; thinkingLevel?: string; unavailable?: boolean }
 export type ColdSubmissionStatus = 'waiting' | 'submitting' | 'uncertain' | 'accepted' | 'cancelled' | 'restored' | 'discarded' | 'failed';
-export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus }
+export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission';
+export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus; reason?: ColdSubmissionFailure }
 export interface SessionReadingUnavailable {
   sessionId: string;
   unavailable: 'source-limit' | 'response-limit' | 'node-limit' | 'future-format' | 'changed' | 'queue-timeout' | 'timeout' | 'unavailable';

@@ -434,6 +434,7 @@ function App() {
   } | null>(null);
   const [navigationSummary, setNavigationSummary] = useState(false);
   const previewSummary = useRef(false);
+  const previewSummaryChanged = useRef(false);
   const coldRequests = useRef(new Map<string, AbortController>());
   const [coldStates, setColdStates] = useState<Record<string, ColdSubmissionStatus>>({});
   const coldUpdates = useRef(0);
@@ -1088,7 +1089,7 @@ function App() {
     const selector = document.getElementById('plugin-sidebar-panel')?.getAttribute('aria-hidden') === 'false'
       ? '[aria-controls="plugin-sidebar-panel"][aria-pressed="true"]' : '[aria-pressed="true"]';
     setExpandedRightPanel(null);
-    if (navigationPending.current) { previewSummary.current = false; setNavigationSummary(false); }
+    if (navigationPending.current) { previewSummaryChanged.current = true; previewSummary.current = false; setNavigationSummary(false); }
     else setRightPanel(null);
     (rightRail.current?.querySelector<HTMLButtonElement>(selector)
       ?? rightRail.current?.querySelector<HTMLButtonElement>('.right-rail-config-trigger'))?.focus();
@@ -1383,12 +1384,14 @@ function App() {
     composer.client.track({ sessionId: session.id });
     previewSummary.current = visibleRightPanel === 'summary'
       || panelState.remembered.get(composerKey({ sessionId: session.id })) === 'summary';
+    previewSummaryChanged.current = false;
     setNavigationSummary(previewSummary.current);
     previewPosition.current = composerBySession.current.get(session.id) ?? { follow: true, top: 0 };
     readingRestore.current = undefined;
     switching.current = true; setLoading(true);
     setNavigationTarget({ session, reading, local: !cronRuntimeId && Boolean(session.path) });
     setError(''); setDetails(''); setDesktopSideId(undefined); setExpandedRightPanel(null); setWorkspaceAttemptIssue(null); setRequests([]);
+    setReferencesOpen(false);
     setSelectedSubagent(null); setSelectedBackgroundLane(undefined); setSelectedBackgroundAgent(undefined); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); setContextMenu(null);
     setQueuePreviewOpen(false); setLiveChangesOpen(false);
     if (!reading && !cronRuntimeId && bridge.sessionReading) void bridge.sessionReading(session.id, sequence).then(async value => {
@@ -1435,7 +1438,7 @@ function App() {
         if (latest.state?.sessionId !== session.id || !installSnapshot(latest)) throw new Error(t('会话状态已变化，请重试', 'Conversation state changed; try again'));
       }
       if (cronRuntimeId) setScheduledOpen(false);
-      if (previewSummary.current) setRightPanel('summary');
+      if (previewSummary.current || previewSummaryChanged.current) setRightPanel(previewSummary.current ? 'summary' : null);
     } catch (error) {
       if (navigationPending.current?.sequence !== sequence) return false;
       failed = true;
@@ -2142,7 +2145,8 @@ function App() {
     const updateRevision = coldUpdates.current;
     coldRequests.current.set(id, attempt);
     coldUpdate({ sessionId: id, status: 'waiting' });
-    const current = () => !attempt.signal.aborted && navigationPending.current?.sequence === pending.sequence;
+    const current = () => !attempt.signal.aborted && (navigationPending.current?.sequence === pending.sequence
+      || !navigationPending.current && navigationSequence.current === pending.sequence && latestData.current.state?.sessionId === id);
     try {
       await composer.client.takeCold({ sessionId: id }, pending.sequence, navigationInput, current);
       if (attempt.signal.aborted) {
@@ -2699,6 +2703,7 @@ function App() {
   const confirmRemoveProject = (path: string) => { setError(''); setRemoveProject(path); };
   const toggleSidebar = () => compactSidebar ? setCompactSidebarOpen(open => !open) : setSidebar(open => !open);
   const toggleTerminal = () => {
+    if (navigationPending.current) return;
     setSitesOpen(false);
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); setFulltextOpen(false);
     setDetails('');
@@ -2793,7 +2798,10 @@ function App() {
   });
   const railTools = {
     summary: { ...railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>), action: () => {
-      if (navigationPending.current) { previewSummary.current = !previewSummary.current; setNavigationSummary(previewSummary.current); }
+      if (navigationPending.current) {
+        previewSummaryChanged.current = true;
+        previewSummary.current = !previewSummary.current; setNavigationSummary(previewSummary.current);
+      }
       else { setDetails(''); setRightPanel(!details && visibleRightPanel === 'summary' ? null : 'summary'); }
     } },
     context: { ...railTool('context', t('上下文', 'Context'), 'context-panel', <ScanLine size={18}/>),
@@ -3229,7 +3237,7 @@ function App() {
       onPointerDownCapture={() => { readingRestore.current = undefined; }}
       onWheelCapture={() => { readingRestore.current = undefined; }}
       onKeyDownCapture={() => { readingRestore.current = undefined; }}>
-      {composer.conflict && <div className="composer-conflict" role="alert">
+      {!navigationTarget && composer.conflict && <div className="composer-conflict" role="alert">
         <span>{t('另一窗口也修改了这份输入，请选择要保留的版本。', 'This draft changed in another window. Choose which version to keep.')}</span>
         <button onClick={() => void run(() => composer.client.resolveConflict(true))}>{t('保留本窗草稿', 'Keep this draft')}</button>
         <button onClick={() => void run(() => composer.client.resolveConflict(false))}>{t('采用另一窗口', 'Use other window')}</button>

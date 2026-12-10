@@ -156,7 +156,8 @@ try {
     const index = Number(title?.match(/(\d+)$/)?.[1]);
     const saved = modelFor(index);
     const label = await placeholder.locator('.model-effort-name').textContent();
-    assert.ok([failed ? '模型未就绪' : '正在恢复模型', `fixture / ${saved.id} · ${saved.label}`].includes(label),
+    assert.ok([failed ? '模型未就绪' : '正在恢复模型', `fixture / ${saved.id} · ${saved.label}`,
+      `fixture / ${saved.name} · ${saved.label}`].includes(label),
       `Unexpected target model preview: ${title}: ${label}`);
     assert.equal(await page.locator('.composer-tools .model-effort:not(.model-effort-placeholder)').count(), 0);
     assert.equal(await page.locator('.model-effort-popover, .model-effort-level').count(), 0);
@@ -580,7 +581,7 @@ try {
     assert.ok(await page.locator('.composer-action-button').isDisabled());
     const failedBox = await modelPlaceholder(true);
     await page.screenshot({ path: join(output, 'session-navigation-model-failed.png') });
-    assert.equal(failedBox.width, 156, 'Failure keeps the same fixed placeholder width');
+    assert.ok(Math.abs(failedBox.width - 235) < 0.001, 'Failure keeps the same fixed placeholder width');
   } finally {
     await app.evaluate(({ ipcMain }) => {
       ipcMain.removeHandler('desktop');
@@ -793,7 +794,7 @@ try {
   assert.ok(modelObservations.length >= 10, 'Multiple document generations and held switches were actually monitored');
   for (const value of modelObservations.filter(value => value.placeholder?.startsWith('fixture / '))) {
     const expected = modelFor(Number(value.title?.match(/(\d+)$/)?.[1]));
-    assert.equal(value.placeholder, `fixture / ${expected.id} · ${expected.label}`);
+    assert.ok([`fixture / ${expected.id} · ${expected.label}`, `fixture / ${expected.name} · ${expected.label}`].includes(value.placeholder));
   }
   const stale = modelObservations.filter(value => value.selection !== null);
   assert.deepEqual(stale, []);

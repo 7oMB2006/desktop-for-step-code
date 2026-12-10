@@ -247,6 +247,7 @@ export function BrowserPanel({ owner, open, replaced, overlay, expanded, blocked
       <footer className="browser-footer"><span>{selected?.loading ? t('加载中', 'Loading') : selected?.error ? t('加载失败', 'Load failed')
         : selected?.playwrightBusy ? t('Playwright 验收中', 'Playwright testing')
         : selected?.testing ? t('Playwright 已连接', 'Playwright connected')
+        : selected?.handoff === 'control' ? t('持续共享 · 可操作', 'Kept shared · Can interact')
         : selected?.handoff === 'read' ? selected.handoffPersistent ? t('持续共享 · 仅查看', 'Kept shared · View only') : t('下轮共享 · 仅查看', 'Shared next turn · View only')
         : selected?.profile === 'agent' ? t('Agent 专用资料', 'Agent profile')
         : selected?.localFile ? t('本地预览', 'Local preview') : t('就绪', 'Ready')}</span>

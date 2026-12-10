@@ -2277,11 +2277,12 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
         persistent: Boolean(run?.handoff?.persistentWorker) };
+    const localRunCurrent = () => Boolean(browser && !quitting && !quitPending && owner && run && localPreviewRuns.get(worker) === run
+      && worker.runActive && !worker.stopping && !worker.mutating && !worker.remoteAttached && !worker.cronGated
+      && !hasScheduledCron(worker.cron)
+      && runtimes.workers.get(worker.id) === worker && browserOwner(undefined, worker) === owner);
     const requireLocalRun = () => {
-      if (!browser || quitting || quitPending || !owner || !run || localPreviewRuns.get(worker) !== run
-        || !worker.runActive || worker.stopping || worker.mutating || worker.remoteAttached || worker.cronGated
-        || hasScheduledCron(worker.cron)
-        || runtimes.workers.get(worker.id) !== worker || browserOwner(undefined, worker) !== owner || signal?.aborted)
+      if (!browser || !localRunCurrent() || signal?.aborted)
         throw new Error('Built-in Playwright requires an active local Desktop conversation');
       return browser;
     };
@@ -2292,10 +2293,14 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       if (!run || !grant || run.stoppedByUser || run.handoffAttempted)
         throw new Error('No tab is available to attach for this turn. Ask the user to share the intended tab from Browser.');
       run.handoffAttempted = true;
-      if (grant.persistentWorker && worker.permissionPreset !== 'full-access')
+      const grantAuthorized = () => localRunCurrent() && !run.stoppedByUser
+        && (grant.mode === 'read' || (grant.persistentWorker === worker.id && worker.permissionPreset === 'full-access'));
+      if (!grantAuthorized())
         throw new Error('The shared tab is no longer available');
-      await tabs.attachPlaywright(owner, worker.id, grant, signal, () => { run.stoppedByUser = true; });
-      return { content: [{ type: 'text', text: 'Attached to the original shared page in view-only mode, without navigating. Use snapshot or screenshot.' }] };
+      await tabs.attachPlaywright(owner, worker.id, grant, grantAuthorized, signal, () => { run.stoppedByUser = true; });
+      return { content: [{ type: 'text', text: grant.mode === 'control'
+        ? 'Attached to the original shared page with Full Access tab control, without navigating. Inspect it before acting. Navigation stays on this origin. Submit only when the user’s task authorizes it; if the user will submit, fill only.'
+        : 'Attached to the original shared page in view-only mode, without navigating. Use snapshot or screenshot.' }] };
     }
     if (input.action !== 'start') return tabs.controlPlaywright(worker.id, owner, input, signal);
     if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');

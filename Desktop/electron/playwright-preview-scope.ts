@@ -54,23 +54,24 @@ export class PreviewProtocolScope {
   private viewport?: string;
   private readonly debugger;
 
-  constructor(private guest: WebContents, private scope: AutomationScope, private send: Sender, private onDetach: () => void) {
+  constructor(private guest: WebContents, private scope: AutomationScope, private send: Sender, private onDetach: () => void,
+    private authorized: () => boolean = () => true) {
     this.debugger = guest.debugger;
   }
 
   async attach() {
-    if (this.closed || this.debugger.isAttached()) throw new Error('Preview debugger is unavailable');
+    if (this.closed || !this.authorized() || this.debugger.isAttached()) throw new Error('Preview debugger is unavailable');
     this.debugger.attach('1.3');
     this.attached = true;
     this.debugger.on('message', this.message);
     this.debugger.on('detach', this.detached);
     try {
       const { frameTree } = await this.debugger.sendCommand('Page.getFrameTree');
-      if (!frameTree?.frame?.id || !this.allowsNavigation(this.guest.getURL()) || this.closed)
+      if (!frameTree?.frame?.id || !this.allowsNavigation(this.guest.getURL()) || this.closed || !this.authorized())
         throw new Error('Preview page is unavailable');
       // Suppress the OS picker instead of allowing the helper to select host files.
       await this.debugger.sendCommand('Page.setInterceptFileChooserDialog', { enabled: true });
-      if (this.closed) throw new Error('Preview permission ended');
+      if (this.closed || !this.authorized()) throw new Error('Preview permission ended');
       this.target = frameTree.frame.id;
     } catch (error) {
       this.close();
@@ -83,7 +84,7 @@ export class PreviewProtocolScope {
   }
 
   private message = (_event: unknown, method: string, params: unknown, childSession?: string) => {
-    if (!this.closed && this.announced && !childSession && events.has(method))
+    if (!this.closed && this.authorized() && this.announced && !childSession && events.has(method))
       this.send({ method, params, sessionId: this.pageSession });
   };
 
@@ -99,7 +100,7 @@ export class PreviewProtocolScope {
 
   async dispatch({ sessionId, method, params = {} }: Command): Promise<unknown> {
     const deny = () => { throw new Error('Command unavailable in this preview'); };
-    if (this.closed || !this.target || !this.allowsNavigation(this.guest.getURL())) return deny();
+    if (this.closed || !this.authorized() || !this.target || !this.allowsNavigation(this.guest.getURL())) return deny();
     if (!sessionId) {
       switch (method) {
         case 'Browser.getVersion':
@@ -122,7 +123,8 @@ export class PreviewProtocolScope {
       }
     }
     if (sessionId !== this.pageSession) return deny();
-    if (this.scope.kind === 'attached' && method.startsWith('Input.')) return deny();
+    const readOnly = this.scope.kind === 'attached' && this.scope.mode === 'read';
+    if (readOnly && (method.startsWith('Input.') || method === 'DOM.scrollIntoViewIfNeeded')) return deny();
     switch (method) {
       case 'Page.bringToFront':
       case 'Target.setAutoAttach':
@@ -133,7 +135,7 @@ export class PreviewProtocolScope {
         if (params.enabled === false) return {};
         return deny();
       case 'Page.navigate':
-        if (this.scope.kind === 'attached' || this.scope.kind === 'public' && this.scope.signedIn
+        if (readOnly || this.scope.kind === 'public' && this.scope.signedIn
           || (params.frameId && params.frameId !== this.target) || !this.allowsNavigation(params.url)) return deny();
         break;
       case 'Page.createIsolatedWorld':

@@ -443,7 +443,7 @@ export interface PluginSidebarSnapshot {
 }
 export type BrowserProfile = 'personal' | 'agent';
 export type BrowserPresetMode = 'anonymous' | 'agent';
-export type BrowserHandoffMode = 'read';
+export type BrowserHandoffMode = 'read' | 'control';
 export interface BrowserSite { domain: string; favicon?: string }
 export type BrowserProfileTarget = string | { origin: string };
 export interface BrowserProfileSite extends BrowserSite { host?: string; openOrigin?: string }

@@ -123,14 +123,15 @@ try {
       const value = {
         title: document.querySelector('.window-session-title')?.textContent,
         selection: document.querySelector('.composer-tools .model-effort:not(.model-effort-placeholder)')?.textContent ?? null,
-        placeholder: document.querySelector('.model-effort-placeholder')?.textContent,
+        placeholder: document.querySelector('.model-effort-placeholder .model-effort-name')?.textContent,
+        readiness: document.querySelector('.session-reading-status')?.textContent,
       };
       const signature = JSON.stringify(value);
       if (signature === previous) return;
       previous = signature;
       window.navigationModelReports.push(window.recordNavigationModel(value));
     });
-    window.navigationModelObserver.observe(document, { subtree: true, childList: true, attributes: true });
+    window.navigationModelObserver.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   };
   await page.addInitScript(observeModels);
   await page.evaluate(observeModels);
@@ -790,7 +791,8 @@ try {
     await Promise.all(window.navigationModelReports);
     window.navigationModelObserver.disconnect();
   });
-  assert.ok(modelObservations.some(value => value.placeholder === '模型未就绪'), 'Failure observations survive reload');
+  assert.ok(modelObservations.some(value => value.readiness?.includes('运行时未连接 · 模型未就绪')),
+    'Failure stays observable even when the saved model label is still shown');
   assert.ok(modelObservations.length >= 10, 'Multiple document generations and held switches were actually monitored');
   for (const value of modelObservations.filter(value => value.placeholder?.startsWith('fixture / '))) {
     const expected = modelFor(Number(value.title?.match(/(\d+)$/)?.[1]));

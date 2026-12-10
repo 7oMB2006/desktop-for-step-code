@@ -30,7 +30,7 @@ const server = createServer(async (req, res) => {
     const token = contents?.match(/TOKEN-[A-Z-]+/)?.[0];
     assert.ok(token, 'Fixture received an unrecognized prompt');
     requests.push({ token, time: Date.now(), model: body.model, effort: body.reasoning_effort,
-      history: ['A', 'B', 'C', 'D'].filter(id => JSON.stringify(body.messages).includes(`history-${id}`)) });
+      history: ['A', 'B', 'C', 'D', 'E'].filter(id => JSON.stringify(body.messages).includes(`history-${id}`)) });
     res.setHeader('content-type', 'text/event-stream');
     const frame = (delta, finish_reason = null) => `data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk',
       created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
@@ -44,6 +44,7 @@ try {
   for (const path of [root, project, join(root, 'sessions'), join(scratch, 'AppData/Roaming'), join(scratch, 'AppData/Local')])
     await mkdir(path, { recursive: true });
   await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
+  await writeFile(join(scratch, 'requested-gate'), '');
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'light',
     workspace: project, workspaces: [project, missing], autoCheckUpdates: false, network: { mode: 'direct', proxyUrl: '' } }));
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
@@ -52,19 +53,18 @@ try {
       thinkingLevelMap: { minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: null } })),
   } } }));
   await writeFile(probe, `
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 const dir = process.argv[2];
-const context = JSON.parse(process.env.DFSC_LAUNCH_CONTEXT ?? '{}');
-const id = context.sessionId;
 for await (const line of createInterface({ input: process.stdin })) {
   const packet = JSON.parse(line);
   if (packet.id === undefined) continue;
   let result;
   if (packet.method === 'initialize') {
-    if (['cold-a', 'cold-b', 'cold-c'].includes(id)) {
+    const id = readFileSync(join(dir, 'requested-gate'), 'utf8').trim();
+    if (['cold-a', 'cold-b', 'cold-c', 'cold-e'].includes(id)) {
       writeFileSync(join(dir, id + '.held'), '');
       for (let i = 0; i < 500 && !existsSync(join(dir, id + '.release')); i++) await delay(20);
       if (!existsSync(join(dir, id + '.release'))) process.exit(1);
@@ -80,7 +80,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false',
     '[mcp_servers.held_fixture]', `command = ${JSON.stringify(node)}`, `args = ${JSON.stringify([probe, scratch])}`, 'enabled = true',
   ].join('\n'));
-  for (const id of ['A', 'B', 'C', 'D']) {
+  for (const id of ['A', 'B', 'C', 'D', 'E']) {
     const session = `cold-${id.toLowerCase()}`, timestamp = new Date().toISOString();
     const modelId = id === 'B' ? 'model-b' : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
     const entries = [{ type: 'session', id: session, version: 3, timestamp, cwd: id === 'D' ? missing : project },
@@ -182,6 +182,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       sendToFeedbackMs: observed.feedback - observed.sent, sendToProviderMs: accepted[0].time - observed.sent });
   }
   const release = id => writeFile(join(scratch, `cold-${id.toLowerCase()}.release`), '');
+  const selectGate = id => writeFile(join(scratch, 'requested-gate'), id ? `cold-${id.toLowerCase()}` : '');
   const held = async id => {
     const deadline = Date.now() + 8000;
     while (!await stat(join(scratch, `cold-${id.toLowerCase()}.held`)).catch(() => undefined)) {
@@ -191,6 +192,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   };
   const pending = page.getByText('Waiting for conversation · Not sent', { exact: true }).last();
   phase = 'cold enter, rapid repeat';
+  await selectGate('A');
   await clickNav('A'); await trigger('enter', 'TOKEN-COLD-A');
   await pending.waitFor();
   await held('A');
@@ -199,6 +201,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   await release('A'); await sample('cold-enter', 'TOKEN-COLD-A', 'model-a', 'A');
   checks.push('held readiness and rapid duplicate Enter');
   phase = 'cold button and summary';
+  await selectGate('B');
   await clickNav('B');
   await page.locator('.model-effort-placeholder[data-selection="saved"]').waitFor();
   assert.match(await page.locator('.model-effort-placeholder').innerText(), /fixture \/ model-b · high/);
@@ -215,20 +218,29 @@ for await (const line of createInterface({ input: process.stdin })) {
   await release('B'); await sample('cold-button', 'TOKEN-COLD-B', 'model-b', 'B');
   checks.push('target model and effort, Summary-only rail and duplicate button fence');
   phase = 'warm A';
+  await selectGate();
   await clickNav('A'); await ready('A'); await trigger('enter', 'TOKEN-WARM');
   await sample('warm-enter', 'TOKEN-WARM', 'model-a', 'A');
   phase = 'cancel and detach';
+  await selectGate('C');
   await clickNav('C'); await trigger('enter', 'TOKEN-CANCEL'); await pending.waitFor();
   await held('C');
   await page.getByRole('button', { name: 'Cancel pending send' }).click();
   await page.waitForFunction(() => document.querySelector('.composer-input')?.value === 'TOKEN-CANCEL');
+  await release('C');
+  await selectGate('E');
+  await clickNav('E');
   await trigger('button', 'TOKEN-DETACH'); await pending.waitFor();
+  await held('E');
   await clickNav('A'); await ready('A');
-  await release('C'); await clickNav('C'); await ready('C');
+  await release('E'); await clickNav('E'); await ready('E');
   assert.equal(await textbox.evaluate(element => element.value), 'TOKEN-DETACH');
+  await clickNav('C'); await ready('C');
+  assert.equal(await textbox.evaluate(element => element.value), 'TOKEN-CANCEL');
   assert.ok(!requests.some(item => ['TOKEN-DETACH', 'TOKEN-CANCEL'].includes(item.token)));
   checks.push('cancel, navigate away, late readiness, revisit restores precisely once');
   phase = 'failed readiness and draft recovery';
+  await selectGate();
   await clickNav('D'); await trigger('enter', 'TOKEN-FAILED');
   await page.getByText('Not sent. Draft retained; review the conversation before retrying.').waitFor();
   assert.equal(await textbox.evaluate(element => element.value), 'TOKEN-FAILED');
@@ -251,7 +263,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.deepEqual(pageErrors, []);
 } catch (error) { failure = `${phase}: ${error.stack}`; }
 finally {
-  for (const id of ['a', 'b', 'c']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
+  for (const id of ['a', 'b', 'c', 'e']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
   if (app) {
     try { await closeDesktopFixtureAndWait(app); }
     catch (error) { retainTestProfile(scratch); failure = `${failure ?? ''}\nShutdown: ${error.message}`; }

@@ -259,6 +259,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   onUpdateEvent(callback: (state: AppUpdateState) => void): () => void;
   fileOpen(target?: FileTarget, destination?: string, browserContext?: number): Promise<FileOpenResult | null>;
   fileOpenOptions(target: FileTarget): Promise<FileOpeningOptions>;
+  onFilePreviewDrop?(callback: (event: FilePreviewDropEvent) => void): () => void;
+  releaseFilePreviewDrops?(ids: string[]): Promise<void>;
   browserOpenLink(address: string, context?: number): Promise<BrowserSnapshot>;
   artifactFiles(runtimeId: string, paths: string[]): Promise<ArtifactFile[]>;
   conversationImage(runtimeId: string, sessionId: string, reference: string): Promise<string | null>;
@@ -412,13 +414,25 @@ export interface ArtifactFile { path: string; exists: boolean; canOpen: boolean;
 export type FileTarget = { runtimeId: string; path: string } | { grantId: string } | { pastedTextId: string; owner: ComposerOwner };
 export interface FileDestination { id: string; label: string; icon?: string }
 export interface FileOpeningOptions { choices: FileDestination[]; selected: string }
+export type DocxInline =
+  | { kind: 'text'; text: string; bold?: boolean; italic?: boolean; underline?: boolean }
+  | { kind: 'image'; resource?: string; alt: string };
+export type DocxBlock =
+  | { kind: 'paragraph'; heading?: number; content: DocxInline[] }
+  | { kind: 'table'; rows: { cells: { span: number; blocks: DocxBlock[] }[] }[] };
+export interface DocxContent { blocks: DocxBlock[]; images: Record<string, string> }
 export type FilePreviewContent = { path: string; name: string; size: number; pastedText?: true } & (
   { mode: 'markdown' | 'text'; text: string; language?: string }
   | { mode: 'table'; text: string; format: 'CSV' | 'TSV'; language?: never }
   | { mode: 'image'; image: string; format: string; text?: string; language?: string }
   | { mode: 'pdf'; bytes: Uint8Array; text?: never; language?: never }
+  | ({ mode: 'docx'; text?: never; language?: never } &
+    ({ document: DocxContent; reason?: never } | { document?: never; reason: 'size' | 'document' }))
 );
 export type FilePreviewData = FilePreviewContent & { id: string };
+export type DroppedFilePreview = { id: string; path: string; name: string };
+export type FilePreviewDropIssue = { name?: string; reason: 'native' | 'too-many' | 'regular' | 'unsupported' | 'sensitive' | 'unreadable' | 'context' };
+export type FilePreviewDropEvent = { id: number; result?: { files: DroppedFilePreview[]; issues: FilePreviewDropIssue[] } };
 export type FileOpenResult = { destination: 'preview'; file: FilePreviewData }
   | { destination: 'browser'; browser: BrowserSnapshot } | { destination: 'external' };
 export type BrowserAction = 'navigate' | 'back' | 'forward' | 'reload' | 'stop' | 'stopTesting' | 'external' | 'zoomIn' | 'zoomOut' | 'zoomReset';
@@ -429,7 +443,7 @@ export interface PluginSidebarSnapshot {
 }
 export type BrowserProfile = 'personal' | 'agent';
 export type BrowserPresetMode = 'anonymous' | 'agent';
-export type BrowserHandoffMode = 'read';
+export type BrowserHandoffMode = 'read' | 'control';
 export interface BrowserSite { domain: string; favicon?: string }
 export type BrowserProfileTarget = string | { origin: string };
 export interface BrowserProfileSite extends BrowserSite { host?: string; openOrigin?: string }

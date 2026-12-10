@@ -313,6 +313,7 @@ const bridge: Partial<DesktopBridge> = {
   terminalList: async () => [], onTerminalEvent: () => () => {},
   settings: async () => ({ account: { loggedIn: false, validity: 'unknown' }, profiles: [], providers: [], mcp: {}, skills: [] }),
   copyText: async text => navigator.clipboard.writeText(text),
+  onFilePreviewDrop: undefined,
   fileOpen: async (target, destination) => openThemePreviewFile(target, destination),
   chooseAttachments: async () => [{ kind: 'file', id: themePreviewFile.id,
     name: '离线样例-stellar-notes.md', size: themePreviewFile.size }],

@@ -6,7 +6,7 @@ import { PreviewProtocolScope, previewNetworkSummary, previewResourceAllowed } f
 
 const origin = 'http://127.0.0.1:5173';
 const home = `${origin}/preview`;
-const fixture = (kind: 'local' | 'attached' = 'local') => {
+const fixture = (mode?: 'read' | 'control') => {
   class Debugger extends EventEmitter {
     active = false;
     forwarded: Array<[string, unknown]> = [];
@@ -24,8 +24,11 @@ const fixture = (kind: 'local' | 'attached' = 'local') => {
   let url = home;
   const guest = { debugger: debuggerClient, getURL: () => url, getTitle: () => 'Test preview',
     getUserAgent: () => 'Chrome fixture' } as unknown as WebContents;
-  const scope = new PreviewProtocolScope(guest, { kind, origin }, value => forwarded.push(value), () => scope.close());
-  return { scope, debuggerClient, forwarded, redirect: () => { url = 'https://example.invalid'; } };
+  let authorized = true;
+  const scope = new PreviewProtocolScope(guest, mode ? { kind: 'attached', origin, mode } : { kind: 'local', origin },
+    value => forwarded.push(value), () => scope.close(), () => authorized);
+  return { scope, debuggerClient, forwarded, redirect: () => { url = 'https://example.invalid'; },
+    revoke: () => { authorized = false; } };
 };
 
 test('the preview only makes same-origin requests and allows same-port HMR and passive data/blob assets', () => {
@@ -81,20 +84,28 @@ test('only one real target is announced and unknown targets, global storage, foc
   assert.equal(debuggerClient.isAttached(), false);
 });
 
-test('attached previews reject browser input while isolated previews keep it', async () => {
-  for (const kind of ['attached', 'local'] as const) {
-    const { scope, debuggerClient, forwarded } = fixture(kind);
+test('only a control grant or existing isolated preview forwards page input and same-origin navigation', async () => {
+  for (const mode of ['read', 'control', undefined] as const) {
+    const { scope, debuggerClient, forwarded, revoke } = fixture(mode);
     await scope.attach();
     try {
       await scope.dispatch({ id: 1, method: 'Target.setAutoAttach', params: { autoAttach: true, flatten: true } });
       const sessionId = forwarded[0].params.sessionId;
       await scope.dispatch({ id: 2, sessionId, method: 'Page.captureScreenshot' });
       const input = { id: 3, sessionId, method: 'Input.insertText', params: { text: 'test draft' } };
-      if (kind === 'attached') await assert.rejects(scope.dispatch(input), /unavailable/);
-      else await scope.dispatch(input);
+      const navigate = { id: 4, sessionId, method: 'Page.navigate', params: { url: `${origin}/next` } };
+      for (const command of [input, navigate]) {
+        if (mode === 'read') await assert.rejects(scope.dispatch(command), /unavailable/);
+        else await scope.dispatch(command);
+      }
+      await assert.rejects(scope.dispatch({ ...navigate, params: { url: 'https://example.invalid' } }), /unavailable/);
+      revoke();
+      await assert.rejects(scope.dispatch(input), /unavailable/);
+      await assert.rejects(scope.dispatch(navigate), /unavailable/);
       const methods = debuggerClient.forwarded.map(([method]) => method);
       assert.ok(methods.includes('Page.captureScreenshot'));
-      assert.equal(methods.includes('Input.insertText'), kind === 'local');
+      assert.equal(methods.filter(method => method === 'Input.insertText').length, mode === 'read' ? 0 : 1);
+      assert.equal(methods.filter(method => method === 'Page.navigate').length, mode === 'read' ? 0 : 1);
     } finally { scope.close(); }
   }
 });

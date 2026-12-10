@@ -1,11 +1,111 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, mkdir, rm, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FilePreviews, readPreview, fileMode, canOpenExternally, inlineFileExtensions } from '../electron/file-previews';
 import { LocalPagePreview } from '../electron/local-page-preview';
 import { parsePreviewTable, tableColumnLimit, tableRowLimit } from '../src/file-preview-table';
+import { readDocx } from '../electron/docx-preview';
+import { createPreviewWheelZoom, previewTabPathHint, previewZoomAction, stepPreviewZoom, type FilePreviewTab } from '../src/file-preview-interaction';
+import { createDocx, createZip, png } from './fixtures/docx-preview.mjs';
+
+test('drop permission is read-only and confined to the active preview owner', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-preview-drop-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const code = join(root, 'sample.c');
+  await Promise.all([
+    writeFile(code, 'int main(void) { return 0; }'),
+    writeFile(join(root, '.env'), 'KEY=fixture'),
+    writeFile(join(root, 'page.html'), '<p>not a file preview</p>'),
+    writeFile(join(root, 'bad.docx'), 'not DOCX'),
+  ]);
+  const files = new FilePreviews(() => root);
+  const open = (path: string) => files.acceptDrop(path, 'a', () => true);
+  files.selectDropOwner('a');
+  if (process.platform === 'win32') {
+    const remote = await open('\\\\invalid.example\\share\\sample.c');
+    assert.equal('reason' in remote && remote.reason, 'native');
+  }
+  for (const [path, reason] of [[root, 'regular'], ['sample.c', 'native'], [join(root, '.env'), 'sensitive'],
+    [join(root, 'page.html'), 'unsupported'], [join(root, 'bad.docx'), 'unreadable']] as const) {
+    const result = await open(path);
+    assert.equal('reason' in result && result.reason, reason);
+  }
+  const grant = await open(code);
+  assert.ok('id' in grant);
+  assert.deepEqual(await open(code), grant);
+  assert.equal((await files.resolve({ grantId: grant.id }, 'a')).dropped, true);
+  await assert.rejects(files.resolve({ grantId: grant.id }), /Unknown file permission/);
+  await assert.rejects(files.resolve({ grantId: grant.id }, 'b'), /Unknown file permission/);
+  const picker = await files.grant(code);
+  assert.notEqual(picker.id, grant.id);
+  files.releaseDrops([grant.id]);
+  await assert.rejects(files.resolve({ grantId: grant.id }, 'a'), /Unknown file permission/);
+  assert.equal((await files.resolve({ grantId: picker.id })).path, picker.path);
+  const grant2 = await open(code);
+  assert.ok('id' in grant2);
+  files.selectDropOwner('b');
+  files.selectDropOwner('a');
+  await assert.rejects(files.resolve({ grantId: grant2.id }, 'a'), /Unknown file permission/);
+  const stale = await files.acceptDrop(code, 'a', () => false);
+  assert.equal('reason' in stale && stale.reason, 'context');
+});
+
+test('preview zoom uses platform modifiers, bounded steps, and an exact reset', () => {
+  const key = { key: '+', ctrlKey: true, metaKey: false, altKey: false, isComposing: false };
+  assert.equal(previewZoomAction(key, false), 'in');
+  assert.equal(previewZoomAction({ ...key, key: '=' }, false), 'in');
+  assert.equal(previewZoomAction({ ...key, key: '-' }, false), 'out');
+  assert.equal(previewZoomAction({ ...key, key: '0' }, false), 'reset');
+  assert.equal(previewZoomAction({ ...key, altKey: true }, false), undefined);
+  assert.equal(previewZoomAction({ ...key, isComposing: true }, false), undefined);
+  assert.equal(previewZoomAction(key, true), undefined);
+  assert.equal(previewZoomAction({ ...key, ctrlKey: false, metaKey: true }, true), 'in');
+  assert.equal(stepPreviewZoom(100, 'in'), 110);
+  assert.equal(stepPreviewZoom(110, 'in'), 125);
+  assert.equal(stepPreviewZoom(125, 'out'), 110);
+  assert.equal(stepPreviewZoom(80, 'out'), 80);
+  assert.equal(stepPreviewZoom(200, 'in'), 200);
+  assert.equal(stepPreviewZoom(200, 'reset'), 100);
+});
+
+test('preview wheel zoom consumes each Ctrl gesture but limits high-resolution steps', () => {
+  let zoom = 100;
+  const handleWheel = createPreviewWheelZoom(direction => { zoom = stepPreviewZoom(zoom, direction); });
+  const wheel = (timeStamp: number, deltaY: number, overrides = {}) => {
+    let prevented = false, stopped = false;
+    handleWheel({ ctrlKey: true, altKey: false, metaKey: false, shiftKey: false, cancelable: true,
+      defaultPrevented: false, timeStamp, deltaY, preventDefault: () => { prevented = true; },
+      stopPropagation: () => { stopped = true; }, ...overrides });
+    return { prevented, stopped, zoom };
+  };
+  for (const overrides of [{ ctrlKey: false }, { altKey: true }, { metaKey: true }, { shiftKey: true },
+    { cancelable: false }, { defaultPrevented: true }]) {
+    assert.deepEqual(wheel(0, -1, overrides), { prevented: false, stopped: false, zoom: 100 });
+  }
+  for (const delta of [0, Infinity, NaN]) {
+    assert.deepEqual(wheel(0, delta), { prevented: false, stopped: false, zoom: 100 });
+  }
+  assert.deepEqual(wheel(0, -.125), { prevented: true, stopped: true, zoom: 110 });
+  for (let ms = 1; ms < 120; ms++) {
+    assert.deepEqual(wheel(ms, -.125), { prevented: true, stopped: true, zoom: 110 });
+  }
+  assert.deepEqual(wheel(120, 500), { prevented: true, stopped: true, zoom: 100 });
+  assert.equal(wheel(240, 500).zoom, 90);
+  assert.equal(wheel(360, 500).zoom, 80);
+  assert.deepEqual(wheel(480, 500), { prevented: true, stopped: true, zoom: 80 });
+  for (let ms = 600; ms <= 1440; ms += 120) assert.equal(wheel(ms, -500).prevented, true);
+  assert.deepEqual(wheel(1560, -500), { prevented: true, stopped: true, zoom: 200 });
+});
+
+test('same-name tabs use the shortest directory suffix that distinguishes them', () => {
+  const tabs: FilePreviewTab[] = ['C:\\project\\client\\src\\example.c', 'C:\\project\\server\\src\\example.c',
+    'C:\\project\\docs\\example.c', 'C:\\project\\example.txt'].map((path, index) => ({
+    key: path, path, name: path.split('\\').at(-1)!, target: { grantId: String(index) },
+  }));
+  assert.deepEqual(tabs.map(tab => previewTabPathHint(tab, tabs)), ['client/src', 'server/src', 'docs', undefined]);
+});
 
 test('file chooser permissions do not grant arbitrary reference paths', async () => {
   const root = await mkdtemp(join(tmpdir(), 'file-preview-boundary-'));
@@ -109,6 +209,68 @@ test('PDF and table previews preserve granted content and enforce file limits', 
   assert.equal(table.mode, 'table');
   assert.equal(table.format, 'TSV');
   assert.equal(table.text, '值\t备注\n0001\t=1+1');
+});
+
+test('DOCX is previewable and retains explicit external open; legacy DOC stays external', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-preview-docx-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'report.DOCX');
+  assert.equal(fileMode(path), 'docx');
+  assert.ok(inlineFileExtensions.includes('docx'));
+  assert.ok(canOpenExternally(path));
+  await writeFile(path, createDocx());
+  const preview = await readPreview(path);
+  assert.equal(preview.mode, 'docx');
+  assert.ok(preview.document);
+  assert.equal(preview.text, undefined);
+  await writeFile(path, 'Not a Word package');
+  assert.deepEqual(await readPreview(path), { path, name: 'report.DOCX', mode: 'docx', size: 18, reason: 'document' });
+  const oversized = 16 * 1024 * 1024 + 1;
+  await truncate(path, oversized);
+  assert.deepEqual(await readPreview(path), { path, name: 'report.DOCX', mode: 'docx', size: oversized, reason: 'size' });
+  const legacy = join(root, 'report.doc');
+  assert.equal(fileMode(legacy), 'external');
+  assert.equal(canOpenExternally(legacy), true);
+  assert.ok(!inlineFileExtensions.includes('doc'));
+  await assert.rejects(readPreview(legacy), /no inline preview/);
+});
+
+test('DOCX emits bounded reading content, inert link text and only embedded images', async () => {
+  const { blocks, images } = await readDocx(createDocx());
+  assert.deepEqual(blocks.map(item => item.kind), ['paragraph', 'paragraph', 'table', 'paragraph', 'paragraph', 'paragraph', 'paragraph']);
+  const [title, paragraph, table, image, , hyperlink, remote] = blocks;
+  assert.equal(title.kind, 'paragraph');
+  assert.equal(title.heading, 1);
+  assert.equal(paragraph.kind, 'paragraph');
+  assert.ok(paragraph.content.some(part => part.kind === 'text' && part.bold && part.text === '重点内容加粗'));
+  assert.equal(table.kind, 'table');
+  assert.equal(table.rows[1].cells.length, 2);
+  assert.equal(image.kind, 'paragraph');
+  assert.equal(hyperlink.kind, 'paragraph');
+  assert.equal(remote.kind, 'paragraph');
+  assert.deepEqual(image.content, [{ kind: 'image', resource: 'image-1', alt: '内嵌插图' }]);
+  assert.deepEqual(hyperlink.content, [{ kind: 'text', text: '只显示链接文字', bold: false, italic: false, underline: false }]);
+  assert.deepEqual(remote.content, [{ kind: 'image', alt: '外部插图' }]);
+  assert.deepEqual(Object.keys(images), ['image-1']);
+  assert.match(images['image-1'], /^data:image\/svg\+xml;base64,/);
+  const raster = await readDocx(createDocx({ imageExtension: 'png', drawingImage: png }));
+  assert.equal(raster.images['image-1'], `data:image/png;base64,${png.toString('base64')}`);
+  const spoofed = await readDocx(createDocx({ imageExtension: 'png' }));
+  assert.deepEqual(spoofed.images, {});
+  const excessiveDimensions = Buffer.from(png);
+  excessiveDimensions.writeUInt32BE(8193, 16);
+  assert.deepEqual((await readDocx(createDocx({ imageExtension: 'png', drawingImage: excessiveDimensions }))).images, {});
+});
+
+test('DOCX bounds decompressed XML and embedded assets without reading outside the package', async () => {
+  await assert.rejects(readDocx(createDocx({ header: '<!DOCTYPE w:document>' })), /DOCTYPE/);
+  await assert.rejects(readDocx(createDocx({ body: 'x'.repeat(2 * 1024 * 1024 + 1) })), /document unavailable/);
+  await assert.rejects(readDocx(createZip([['word/document.xml', 'first'], ['word/document.xml', 'second']])), /Duplicate Office part/);
+  await assert.rejects(readDocx(createZip([['word/document.xml', 'No Office document relationship']])), /Missing Word document/);
+  const deep = '<w:sdt>'.repeat(71) + '</w:sdt>'.repeat(71);
+  await assert.rejects(readDocx(createDocx({ body: deep })), /too complex/);
+  const oversizedSvg = await readDocx(createDocx({ drawingImage: 'x'.repeat(1024 * 1024 + 1) }));
+  assert.deepEqual(oversizedSvg.images, {});
 });
 
 test('delimited preview handles quotes, blank fields and multiline values without executing or coercing text', () => {

@@ -14,11 +14,46 @@
 .file-preview-identity strong { font-size: 12px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-preview-identity span[title] { font-size: 10px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-preview-identity .file-open-control { flex-shrink: 0; max-width: 47%; }
+.file-preview-close-single { flex: none; }
+.file-preview-tabs {
+  display: flex; flex: none; gap: 4px; padding: 4px 8px 5px; overflow-x: auto; overflow-y: hidden;
+  scroll-padding-inline: 8px; scrollbar-width: thin; border-bottom: 1px solid var(--border);
+}
+.file-preview-tab { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; max-width: 188px; }
+.file-preview-tab > .text-tab {
+  --tab-padding-inline: 8px; --tab-indicator-bottom: -3px;
+  min-width: 0; min-height: 26px; font-size: 12px; text-align: start; display: grid; gap: 1px;
+}
+.file-preview-tab :is(span, small) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-preview-tab small { font-size: 10px; color: var(--muted); }
+.file-preview-tab > .icon-button { width: 24px; height: 24px; min-height: 24px; flex: none; }
+.file-preview-tabpanel { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.file-preview-tabpanel:focus-visible, .file-preview-scroll:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.file-preview-drop-target {
+  position: absolute; z-index: 2; inset: 5px; display: grid; place-items: center; pointer-events: none;
+  outline: 2px dashed var(--primary); outline-offset: -2px; border-radius: 6px;
+  background: color-mix(in srgb, var(--primary) 9%, transparent);
+}
+.file-preview-drop-target > span {
+  display: flex; align-items: center; gap: 7px; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 12px;
+}
+.file-preview-drop-notice {
+  display: flex; align-items: start; justify-content: space-between; gap: 8px;
+  flex: none; padding: 6px 8px 6px 14px; border-bottom: 1px solid var(--border);
+  color: var(--ink); background: var(--surface); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.file-preview-drop-notice .icon-button { flex: none; width: 24px; height: 24px; min-height: 24px; }
 .file-preview-toolbar { display: flex; align-items: center; gap: 5px; padding: 7px 12px; border-bottom: 1px solid var(--border); min-height: 40px; }
+.file-preview-toolbar:has(.file-preview-actions) { flex-wrap: wrap; }
 .file-preview-toolbar .icon-button { width: 26px; height: 26px; min-height: 26px; }
+.file-preview-actions, .file-preview-zoom { flex: none; display: flex; align-items: center; gap: 3px; }
+.file-preview-actions { margin-inline-start: auto; }
+.file-preview-zoom { padding-inline: 3px; border-inline: 1px solid var(--border); }
+.file-preview-toolbar .file-preview-zoom-reset { width: 42px; font-size: 11px; font-variant-numeric: tabular-nums; }
 .file-preview-modes { display: flex; padding: 2px; border: 1px solid var(--border); border-radius: 5px; gap: 2px; }
 .file-preview-toolbar button[aria-pressed=true] { background: var(--surface); color: var(--primary); }
-.file-preview-type { flex: 1; padding-left: 4px; font-size: 10px; color: var(--muted); }
+.file-preview-type { flex: 1 1 60px; min-width: 0; padding-left: 4px; font-size: 10px; color: var(--muted); }
 .file-preview-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .file-preview-scroll.is-image { container-type: size; }
 .file-preview-image { display: grid; place-items: center; min-height: 100%; padding: 16px; }
@@ -33,7 +68,7 @@
   display: grid; align-content: center; justify-items: center; min-height: 100%; gap: 8px;
   padding: 20px; color: var(--muted); text-align: center; font-size: 12px;
 }
-.file-preview-panel > .file-preview-document-state { flex: 1; min-height: 0; }
+.file-preview-tabpanel > .file-preview-document-state { flex: 1; min-height: 0; }
 .file-preview-pagination { display: flex; align-items: center; gap: 4px; font-size: 11px; font-variant-numeric: tabular-nums; }
 .file-preview-pagination > span { white-space: nowrap; padding-inline: 2px; min-width: 24px; }
 .file-preview-page-input { width: 48px; height: 26px; padding: 2px 4px; text-align: center; }
@@ -53,7 +88,7 @@
 .file-preview-data-limit { padding: 6px 12px; color: var(--muted); font-size: 11px; border-bottom: 1px solid var(--border); }
 .file-preview-data-scroll { overflow: auto; min-height: 0; flex: 1; }
 .file-preview-data-scroll:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
-.file-preview-data table { width: max-content; min-width: 100%; border-spacing: 0; font-size: 12px; line-height: 1.5; }
+.file-preview-data table { width: max-content; min-width: 100%; border-spacing: 0; font-size: calc(12px * var(--file-preview-text-scale, 1)); line-height: 1.5; }
 .file-preview-data :is(th, td) {
   border: 0; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
   max-width: 300px; padding: 6px 9px; vertical-align: top; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -62,11 +97,24 @@
 .file-preview-data thead th { background: var(--surface); font-weight: 600; }
 .file-preview-data tbody th { background: var(--side); color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 .file-preview-data tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--surface) 45%, var(--bg)); }
-.file-preview-markdown { padding: 16px 20px; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+.file-preview-markdown.message-body { padding: 16px 20px; font-size: calc(var(--body-size, 15px) * var(--file-preview-text-scale, 1)); overflow-wrap: anywhere; }
+.file-preview-markdown.message-body pre, .file-preview-markdown.message-body pre code { font-size: calc(var(--code-size, 13px) * var(--file-preview-text-scale, 1)); }
 .file-preview-markdown > :first-child { margin-top: 0; }
-.file-preview-markdown h1 { font-size: 23px; } .file-preview-markdown h2 { font-size: 19px; } .file-preview-markdown h3 { font-size: 16px; }
 .file-preview-markdown table { display: block; overflow-x: auto; }
-.file-preview-source { min-width: 100%; width: max-content; padding: 14px 18px; margin: 0; border: 0; border-radius: 0; background: transparent; font: 12px/1.75 "Cascadia Code", Consolas, monospace; tab-size: 2; }
+.file-preview-docx { max-width: 74ch; margin: 0 auto; padding: 20px clamp(14px, 4%, 32px); color: var(--text); font-size: calc(14px * var(--file-preview-text-scale, 1)); line-height: 1.65; overflow-wrap: anywhere; }
+.file-preview-docx :is(p, h1, h2, h3, h4, h5, h6) { margin: 0 0 .8em; white-space: pre-wrap; tab-size: 4; }
+.file-preview-docx h1 { font-size: 1.5em; line-height: 1.25; }
+.file-preview-docx h2 { font-size: 1.285714em; line-height: 1.3; }
+.file-preview-docx :is(h3, h4, h5, h6) { font-size: 1.142857em; line-height: 1.4; }
+.file-preview-docx-table { overflow: auto; margin: 0 0 1em; }
+.file-preview-docx-table:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.file-preview-docx table { width: 100%; border-collapse: collapse; }
+.file-preview-docx td { min-width: 6ch; padding: 6px 9px; border: 1px solid var(--border); vertical-align: top; }
+.file-preview-docx td > :last-child { margin-bottom: 0; }
+.file-preview-docx-image { max-width: 100%; max-height: 65vh; width: auto; height: auto; vertical-align: middle; object-fit: contain; }
+.file-preview-docx-image-missing { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.file-preview-docx-image-missing svg { flex-shrink: 0; }
+.file-preview-scroll .file-preview-source { min-width: 100%; width: max-content; padding: 14px 18px; margin: 0; border: 0; border-radius: 0; background: transparent; font-size: calc(var(--code-size, 13px) * var(--file-preview-text-scale, 1)); tab-size: 2; }
 .file-preview-source > code { background: transparent; padding: 0; font: inherit; }
 .file-preview-source.is-wrapped { width: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .file-preview-footer { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--border); padding: 8px 14px; font-size: 10px; color: var(--muted); }

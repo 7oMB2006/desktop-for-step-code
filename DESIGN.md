@@ -71,6 +71,31 @@ and themed hover and keyboard focus. Keep the selection underline separate from
 the hover surface; browser and terminal close buttons remain separate targets.
 Compact inspectors can reduce horizontal padding without removing the focus ring.
 
+## Right-Rail File Preview
+
+Keep a single file in the existing compact identity row. Show the shared text
+tabs when more than one file is open. Reopening a file selects its existing tab;
+same-name tabs display the shortest distinguishing folder suffix. Arrow keys,
+Home and End select tabs, and Delete closes the focused tab. Closing the active
+tab selects its next neighbor, otherwise the previous one. Closing the last
+returns focus to the chooser. Retain metadata and reading state per tab, but load
+only the selected file's content. A different conversation or project starts
+with an empty preview context; no tabs or text scale persist across restarts.
+
+An open File Preview accepts trusted native, local regular file drops in either
+the empty or occupied state. Highlight only during a file drag and report
+skipped files in the panel. Drops are read-only, do not route to the browser or
+composer, and do not launch file associations. The existing chooser and chat
+and delivery links retain their opening policies. At most 16 tabs are open per
+context. Preview text, including SVG source, CSV/TSV cells and DOCX text, can be
+scaled from 80% to 200% without changing the chat typography. The toolbar's
+percentage resets to 100%. Ctrl on Windows or Cmd on macOS plus `+`, `=`, `-`,
+or `0` applies only while the text preview owns focus. On Windows, Ctrl+wheel
+over the plain text/code, Markdown (rendered or source), or DOCX reading area
+uses the same steps without moving focus or scrolling the preview. Unmodified
+wheel scrolling is unchanged. PDF and image sizes are controlled by their
+existing preview modes.
+
 ## Desktop Hooks
 
 Settings > Hooks lists project-scoped event handlers and required protections,
@@ -1181,9 +1206,9 @@ The Desktop Agent tool `desktop_open_preview` opens an explicit loopback HTTP UR
 
 Browser and Terminal offer Standard, Wide and Fullscreen widths through native header menus. Standard retains the existing width; Wide uses approximately 60% of the available main view while leaving at least 480 pixels for the conversation when docked. Narrow overlays converge Standard and Wide rather than squeezing the conversation further. Fullscreen/restore retains the previous non-fullscreen width. Their selection survives panel and conversation switches within the renderer lifetime, but is not persisted across relaunch/reload. Width changes use the existing cubic animation, with the native page following the measured viewport. The compact trigger includes its layout icon, label and shared DisclosureChevron in one hit area. Chinese uses an 84-pixel trigger; English retains 126 pixels for its longer labels. An Electron native menu opens above the WebContentsView without hiding or reloading the page.
 
-Public HTTPS browsing leaves the panel and its current selection alone when another tab is already selected. The new tab remains in the owning conversation and uses the same activity state and Stop control. The default is anonymous; a configured Agent profile opens in view-only mode. The toolbar's Share with Agent button offers view-only sharing for the selected existing page. Show the pending mode and a cancel action until the Agent connects; then use the existing tab accent, activity icon and Stop control. Do not switch the selected tab or open the panel when connecting to an existing page.
+Public HTTPS browsing leaves the panel and its current selection alone when another tab is already selected. The new tab remains in the owning conversation and uses the same activity state and Stop control. The default is anonymous; a configured Agent profile opens in view-only mode. The toolbar's Share with Agent button explicitly grants the selected existing page. Show the pending mode and a cancel action until the Agent connects; then use the existing tab accent, activity icon and Stop control. Do not switch the selected tab or open the panel when connecting to an existing page.
 
-In Full Access, the same menu and footer explicitly say the tab is kept shared. Retain the idle share status and cancel action between turns, without displaying the connected treatment. Other permission tiers label the grant as next-turn only.
+In Full Access, explicitly sharing offers control and the footer shows that the tab is kept shared and can be interacted with. Retain the idle share status and cancel action between turns, without displaying the connected treatment. Other permission tiers share for the next turn only, in view-only mode. Raising the permission tier does not change an existing grant.
 
 While connected, the Agent's tab uses the shared full [TaskProgressFill](Desktop/src/TaskProgressFill.tsx) in the existing two-pixel underline slot. The flowing line stays between tool calls, follows the connection when the Agent changes tabs, and disappears on disconnect or turn end. It indicates ownership during the turn, not a percentage or successful completion. Only an in-flight operation replaces the favicon with MatrixPulse. Manual selection stays independent: an ordinary selected tab keeps its accent underline even if the Agent works in a different tab. Reduced motion keeps a static gradient; forced colors use a solid system highlight.
 
@@ -1196,6 +1221,8 @@ Web references open in the built-in browser by default; their hover preview reta
 SVG, PNG, JPEG, WebP and GIF open as passive images on a theme-aware transparency grid. Images fit within the available panel without upscaling; the toolbar can show actual size with scrolling. SVG retains a source mode using the Markdown preview's view switch. SVG is loaded only as an image, not mounted as DOM or opened as a document, so imported resources and scripts are not executed by the image preview. Invalid images show an inline error without leaving the panel. The preview chooser filters for supported in-app formats and never launches a system application.
 
 PDF opens as a read-only, paged canvas with previous/next controls, a page number field and a fit-width/actual-size toggle. Rendering uses bundled assets and does not activate links, scripts, forms or annotations. Encrypted files and files too large to preview remain available through the explicit system opener. CSV and TSV open in a read-only grid with sticky column headings, optional first-row headers, paging and a source toggle. Cell values remain text, including leading zeros and formulas. The grid reports when its bounded preview omits records or columns.
+
+DOCX opens as a read-only flow of main-document text, headings, tables and supported embedded images. It does not reproduce original pagination or full Word styling. Linked media is not fetched and hyperlinks display as text. Corrupt or oversized documents retain explicit external opening; legacy `.doc` is external only.
 
 File Preview is an independent right-rail tool with an empty state and a native Windows file chooser. It offers Standard, Wide and Fullscreen through an application-styled anchored menu. The last Standard/Wide preference survives relaunch; fullscreen restores that underlying preference. Narrow overlays retain a bounded width. Its width, fullscreen/restore and enter/exit use the existing cubic right-panel transitions. Opening a file does not attach its contents to the conversation or give the model access to it. Renderer requests carry a workspace-scoped reference or opaque file permission, never unrestricted filesystem reads.
 

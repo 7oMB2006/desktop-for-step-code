@@ -1,4 +1,4 @@
-import { lazy, Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Code2, Copy, FileText, FolderOpen, Image as ImageIcon, ImageOff, Minus, Plus, RefreshCw, Scan, Table2, WrapText, X } from 'lucide-react';
 import Markdown from 'react-markdown';
 import hljs from 'highlight.js/lib/common';
@@ -10,7 +10,7 @@ import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthC
 import { FilePreviewTable } from './FilePreviewTable';
 import { DocxPreview } from './file-preview-document';
 import type { FilePreviewData, FilePreviewDropIssue } from './contracts';
-import { FILE_PREVIEW_ZOOM_LEVELS, newPreviewReading, previewTabPathHint, previewZoomAction, stepPreviewZoom, type FilePreviewReading, type FilePreviewTab } from './file-preview-interaction';
+import { createPreviewWheelZoom, FILE_PREVIEW_ZOOM_LEVELS, newPreviewReading, previewTabPathHint, previewZoomAction, stepPreviewZoom, type FilePreviewReading, type FilePreviewTab } from './file-preview-interaction';
 import { pastedTextName } from './PastedTextAttachment';
 import './file-preview-panel.css';
 
@@ -66,12 +66,14 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
   let reading = active ? readings.current.get(active) : undefined;
   if (active && !reading) { reading = newPreviewReading(); readings.current.set(active, reading); }
   const canZoom = open && Boolean(file && file.mode !== 'pdf' && (file.mode !== 'image' || svgSource && file.text !== undefined));
+  const wheelZoom = open && window.desktop?.platform === 'win32'
+    && (file?.mode === 'text' || file?.mode === 'markdown' || file?.mode === 'docx' && Boolean(file.document));
   const run = async (operation: () => Promise<unknown>) => {
     setBusy(true);
     try { await operation(); } catch (error) { onError(String(error instanceof Error ? error.message : error)); }
     finally { setBusy(false); }
   };
-  const zoomBy = (action: 'in' | 'out' | 'reset') => setZoom(value => stepPreviewZoom(value, action));
+  const zoomBy = useCallback((action: 'in' | 'out' | 'reset') => setZoom(value => stepPreviewZoom(value, action)), []);
   const handleZoom = (event: KeyboardEvent<HTMLElement>) => {
     if (!canZoom || !event.currentTarget.contains(event.target as Node)) return;
     const action = previewZoomAction(event.nativeEvent, window.desktop?.platform === 'darwin');
@@ -172,7 +174,7 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
     {tabs.length > 0 ? <div id={tabPanelId} className="file-preview-tabpanel" role={hasStrip ? 'tabpanel' : undefined}
       aria-labelledby={hasStrip && activeIndex >= 0 ? `${tabPanelId}-${activeIndex}` : undefined} tabIndex={-1}>
       {file && reading && present && !replaced ? <FilePreviewBody key={active} file={file} reading={reading} language={language} t={t}
-        zoom={zoom} setSvgSource={setSvgSource} zoomBy={zoomBy} busy={busy} run={run} onError={onError} closeSingle={closeSingle}/>
+        zoom={zoom} wheelZoom={wheelZoom} setSvgSource={setSvgSource} zoomBy={zoomBy} busy={busy} run={run} onError={onError} closeSingle={closeSingle}/>
         : loading || loadError ? <><div className="file-preview-identity"><div><strong>{activeIndex >= 0 && displayName(tabs[activeIndex])}</strong></div>{closeSingle}</div><div className="file-preview-document-state" role="status">
           {loading ? t('正在读取文件…', 'Loading file\u2026') : loadError}
           {loadError && <button onClick={() => void onSelectTab(tabs[activeIndex])}>{t('重试', 'Retry')}</button>}
@@ -183,8 +185,8 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
   </aside>;
 }
 
-function FilePreviewBody({ file, reading, language, t, zoom, setSvgSource, zoomBy, busy, run, onError, closeSingle }: {
-  file: FilePreviewData; reading: FilePreviewReading; language: 'zh' | 'en'; t: Translate; zoom: number;
+function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSource, zoomBy, busy, run, onError, closeSingle }: {
+  file: FilePreviewData; reading: FilePreviewReading; language: 'zh' | 'en'; t: Translate; zoom: number; wheelZoom: boolean;
   setSvgSource: (value: boolean) => void; zoomBy: (action: 'in' | 'out' | 'reset') => void;
   busy: boolean; run: (operation: () => Promise<unknown>) => Promise<void>; onError: (error: string) => void; closeSingle: ReactNode;
 }) {
@@ -207,6 +209,13 @@ function FilePreviewBody({ file, reading, language, t, zoom, setSvgSource, zoomB
     const prior = reading.offsets[scrollKey];
     if (element && prior) element.scrollTo(prior.left, prior.top);
   }, [reading, scrollKey]);
+  useLayoutEffect(() => {
+    const element = scroll.current;
+    if (!wheelZoom || !element) return;
+    const handleWheel = createPreviewWheelZoom(zoomBy);
+    element.addEventListener('wheel', handleWheel, { passive: false });
+    return () => element.removeEventListener('wheel', handleWheel);
+  }, [scrollKey, wheelZoom, zoomBy]);
   useLayoutEffect(() => { setSvgSource(file.mode === 'image' && showSource); }, [file.mode, showSource, setSvgSource]);
   const label = (cn: string, en: string) => ({ 'aria-label': t(cn, en), 'data-tooltip': t(cn, en) });
   const changeSource = (value: boolean) => { reading.source = value; setSource(value); };

@@ -7,7 +7,7 @@ import { FilePreviews, readPreview, fileMode, canOpenExternally, inlineFileExten
 import { LocalPagePreview } from '../electron/local-page-preview';
 import { parsePreviewTable, tableColumnLimit, tableRowLimit } from '../src/file-preview-table';
 import { readDocx } from '../electron/docx-preview';
-import { previewTabPathHint, previewZoomAction, stepPreviewZoom, type FilePreviewTab } from '../src/file-preview-interaction';
+import { createPreviewWheelZoom, previewTabPathHint, previewZoomAction, stepPreviewZoom, type FilePreviewTab } from '../src/file-preview-interaction';
 import { createDocx, createZip, png } from './fixtures/docx-preview.mjs';
 
 test('drop permission is read-only and confined to the active preview owner', async t => {
@@ -68,6 +68,35 @@ test('preview zoom uses platform modifiers, bounded steps, and an exact reset', 
   assert.equal(stepPreviewZoom(80, 'out'), 80);
   assert.equal(stepPreviewZoom(200, 'in'), 200);
   assert.equal(stepPreviewZoom(200, 'reset'), 100);
+});
+
+test('preview wheel zoom consumes each Ctrl gesture but limits high-resolution steps', () => {
+  let zoom = 100;
+  const handleWheel = createPreviewWheelZoom(direction => { zoom = stepPreviewZoom(zoom, direction); });
+  const wheel = (timeStamp: number, deltaY: number, overrides = {}) => {
+    let prevented = false, stopped = false;
+    handleWheel({ ctrlKey: true, altKey: false, metaKey: false, shiftKey: false, cancelable: true,
+      defaultPrevented: false, timeStamp, deltaY, preventDefault: () => { prevented = true; },
+      stopPropagation: () => { stopped = true; }, ...overrides });
+    return { prevented, stopped, zoom };
+  };
+  for (const overrides of [{ ctrlKey: false }, { altKey: true }, { metaKey: true }, { shiftKey: true },
+    { cancelable: false }, { defaultPrevented: true }]) {
+    assert.deepEqual(wheel(0, -1, overrides), { prevented: false, stopped: false, zoom: 100 });
+  }
+  for (const delta of [0, Infinity, NaN]) {
+    assert.deepEqual(wheel(0, delta), { prevented: false, stopped: false, zoom: 100 });
+  }
+  assert.deepEqual(wheel(0, -.125), { prevented: true, stopped: true, zoom: 110 });
+  for (let ms = 1; ms < 120; ms++) {
+    assert.deepEqual(wheel(ms, -.125), { prevented: true, stopped: true, zoom: 110 });
+  }
+  assert.deepEqual(wheel(120, 500), { prevented: true, stopped: true, zoom: 100 });
+  assert.equal(wheel(240, 500).zoom, 90);
+  assert.equal(wheel(360, 500).zoom, 80);
+  assert.deepEqual(wheel(480, 500), { prevented: true, stopped: true, zoom: 80 });
+  for (let ms = 600; ms <= 1440; ms += 120) assert.equal(wheel(ms, -500).prevented, true);
+  assert.deepEqual(wheel(1560, -500), { prevented: true, stopped: true, zoom: 200 });
 });
 
 test('same-name tabs use the shortest directory suffix that distinguishes them', () => {

@@ -90,8 +90,11 @@ and delivery links retain their opening policies. At most 16 tabs are open per
 context. Preview text, including SVG source, CSV/TSV cells and DOCX text, can be
 scaled from 80% to 200% without changing the chat typography. The toolbar's
 percentage resets to 100%. Ctrl on Windows or Cmd on macOS plus `+`, `=`, `-`,
-or `0` applies only while the text preview owns focus. PDF and image sizes are
-controlled by their existing preview modes.
+or `0` applies only while the text preview owns focus. On Windows, Ctrl+wheel
+over the plain text/code, Markdown (rendered or source), or DOCX reading area
+uses the same steps without moving focus or scrolling the preview. Unmodified
+wheel scrolling is unchanged. PDF and image sizes are controlled by their
+existing preview modes.
 
 ## Desktop Hooks
 

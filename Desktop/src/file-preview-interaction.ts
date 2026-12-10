@@ -9,6 +9,24 @@ export function previewZoomAction(event: PreviewKey, mac: boolean) {
   if (event.key === '0') return 'reset';
 }
 
+type PreviewWheel = Pick<WheelEvent, 'ctrlKey' | 'metaKey' | 'altKey' | 'shiftKey' | 'deltaY' | 'timeStamp'
+  | 'cancelable' | 'defaultPrevented' | 'preventDefault' | 'stopPropagation'>;
+const WHEEL_ZOOM_STEP_INTERVAL_MS = 120;
+
+export function createPreviewWheelZoom(step: (direction: 'in' | 'out') => void) {
+  let lastStep = -Infinity;
+  return (event: PreviewWheel) => {
+    if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || !event.cancelable || event.defaultPrevented
+      || !Number.isFinite(event.deltaY) || event.deltaY === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Consume the whole gesture without allowing high-resolution events to race through the steps.
+    if (event.timeStamp - lastStep < WHEEL_ZOOM_STEP_INTERVAL_MS) return;
+    lastStep = event.timeStamp;
+    step(event.deltaY < 0 ? 'in' : 'out');
+  };
+}
+
 export function stepPreviewZoom(current: number, action: 'in' | 'out' | 'reset') {
   if (action === 'reset') return 100;
   if (action === 'in') return FILE_PREVIEW_ZOOM_LEVELS.find(level => level > current) ?? FILE_PREVIEW_ZOOM_LEVELS.at(-1)!;

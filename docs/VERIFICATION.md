@@ -14446,6 +14446,15 @@ The test also covers folder and malformed skips, scoped grants, narrow/wide tab
 layout, restored reading mode and position, keyboard focus and close behavior,
 text scale and resets, and unchanged chat and PDF sizing.
 
+On Windows the interaction script also uses Chromium CDP trusted wheel events
+with the pointer over the reading viewport and focus still in the composer.
+It verifies both zoom directions in code, plain text, Markdown rendered/source
+and DOCX; ordinary scrolling; and isolation from the toolbar, PDF, images, SVG
+source, CSV table, closed/replaced preview, chat, the loopback embedded webpage
+and window zoom. A constructed DOM-event burst checks fractional input
+throttling alongside the timed unit test. These checks do not exercise a
+physical mouse, trackpad or Windows foreground wheel routing.
+
 ### Proposed Session and Greetings
 
 The 2026-10-07 new-session page holds an in-memory proposal. Opening New inherits the viewed project, and the searchable picker offers remembered projects, a native directory chooser and independent mode. Leaving before the first send creates neither a worker nor a persisted conversation or independent folder. Model, permission and thinking selections are available before creation.

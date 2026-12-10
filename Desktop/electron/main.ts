@@ -472,9 +472,11 @@ async function importSelectedAttachments(paths: string[]) {
 const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
+const residentPlaywrightMcp = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
+  'playwright-preview', 'node_modules', '@playwright', 'mcp', 'cli.js');
 if (residentRequested && (!residentPreview || !matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256)))
   refuseResidentPackage('Resident preview requires the matching staged runtime and Windows Job helper');
-let residentRuntime = residentRequested ? new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier) : undefined;
+let residentRuntime = residentRequested ? new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp) : undefined;
 let runtimeExecution: RuntimeExecutionPreference | undefined;
 const subagentRoleStore = new SubagentRoleStore(join(dataRoot, 'desktop-subagent-models.json'));
 const pluginConnections = new PluginConnections(dataRoot);
@@ -6043,7 +6045,7 @@ else app.whenReady().then(async () => {
     runtimeExecution = await RuntimeExecutionPreference.load(join(app.getPath('userData'), 'runtime-execution.json'),
       matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256));
     if (runtimeExecution.snapshot().active === 'resident')
-      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier);
+      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp);
   }
   await firstRun.initialize();
   startupCheckpoint('storage');

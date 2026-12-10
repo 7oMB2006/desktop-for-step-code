@@ -269,6 +269,9 @@ try {
     }
   }
 
+  assert.equal(await page.evaluate(() => typeof window.desktop.onFilePreviewDrop), 'undefined');
+  await assert.rejects(page.evaluate(() => window.desktop.releaseFilePreviewDrops(['offline-test-grant'])),
+    /离线样例不执行系统、账户或文件操作/);
   await page.goto(`${origin}/tests/fixtures/usage-overview.html`);
   await page.getByRole('link', { name: '套餐与余额', exact: true }).waitFor();
   assert.equal(await page.getByRole('navigation', { name: '用量页面' }).count(), 1, 'The standalone preview retains its account navigation');

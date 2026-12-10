@@ -4,6 +4,7 @@ import { basename, extname } from 'node:path';
 import { artifactFile } from './artifact-files';
 import { imageMime } from './attachment-utils';
 import { rasterPreviewWithinBudget } from './raster-preview-budget';
+import { readDocx } from './docx-preview';
 import { sensitiveDiffPath } from '../src/review-source';
 import type { FilePreviewContent, FileTarget } from '../src/contracts';
 
@@ -25,7 +26,7 @@ const imageTypes = new Map(Object.entries({
 }));
 const browserTypes = new Set(['.html', '.htm']);
 const tableTypes = new Map<string, 'CSV' | 'TSV'>([['.csv', 'CSV'], ['.tsv', 'TSV']]);
-export const inlineFileExtensions = [...browserTypes, '.pdf', ...tableTypes.keys(), ...imageTypes.keys(), ...textTypes.keys(), ...additionalTextTypes.keys()]
+export const inlineFileExtensions = [...browserTypes, '.pdf', '.docx', ...tableTypes.keys(), ...imageTypes.keys(), ...textTypes.keys(), ...additionalTextTypes.keys()]
   .map(ext => ext.slice(1));
 const externalTypes = new Set(['.html', '.htm', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg',
   '.pdf', ...tableTypes.keys(), '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.wav', '.mp3', '.ogg', '.flac',
@@ -36,6 +37,7 @@ export function fileMode(path: string): FilePreviewContent['mode'] | 'browser' |
   if (ext === '.md' || ext === '.markdown') return 'markdown';
   if (tableTypes.has(ext)) return 'table';
   if (ext === '.pdf') return 'pdf';
+  if (ext === '.docx') return 'docx';
   if (imageTypes.has(ext)) return 'image';
   return textTypes.has(ext) || additionalTextTypes.has(ext) ? 'text' : 'external';
 }
@@ -56,11 +58,13 @@ export async function readPreview(path: string): Promise<FilePreviewContent> {
   if (mode === 'browser' || mode === 'external') throw new Error('This file type has no inline preview');
   const ext = extname(path).toLowerCase();
   const raster = mode === 'image' && ext !== '.svg';
-  const limitMiB = mode === 'pdf' ? 25 : raster ? 10 : 1;
+  const limitMiB = mode === 'pdf' ? 25 : mode === 'docx' ? 16 : raster ? 10 : 1;
   const handle = await open(path, 'r');
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > limitMiB * 1024 * 1024) {
+    if (!info.isFile()) throw new Error('Not a regular file');
+    if (info.size > limitMiB * 1024 * 1024) {
+      if (mode === 'docx') return { path, name: basename(path), size: info.size, mode, reason: 'size' };
       const kind = mode === 'pdf' ? 'PDF' : raster ? 'Image' : 'Text, table and SVG';
       throw new Error(`${kind} preview is limited to ${limitMiB} MiB`);
     }
@@ -77,6 +81,10 @@ export async function readPreview(path: string): Promise<FilePreviewContent> {
     if (mode === 'pdf') {
       if (!bytes.subarray(0, 1024).includes('%PDF-')) throw new Error('File contents do not match the PDF format');
       return { ...identity, mode, bytes: new Uint8Array(bytes) };
+    }
+    if (mode === 'docx') {
+      try { return { ...identity, mode, document: await readDocx(bytes) }; }
+      catch { return { ...identity, mode, reason: 'document' }; }
     }
     if (mode === 'image') {
       const mime = imageTypes.get(ext)!;

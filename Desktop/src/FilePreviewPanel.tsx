@@ -8,6 +8,7 @@ import { FileOpeningContext, FileOpenButton } from './FileOpening';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { FilePreviewTable } from './FilePreviewTable';
+import { DocxPreview } from './file-preview-document';
 import type { FilePreviewData } from './contracts';
 import { pastedTextName } from './PastedTextAttachment';
 import './file-preview-panel.css';
@@ -81,7 +82,8 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
           </div>}
           {showSource && <button className="icon-button" {...label('自动换行', 'Wrap lines')} aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={15}/></button>}
           {showImage && <button className="icon-button" {...label('原始尺寸', 'Actual size')} aria-pressed={actualSize} onClick={() => setActualSize(!actualSize)}><Scan size={15}/></button>}
-          <span className="file-preview-type">{file.mode === 'table' || showImage ? file.format : file.language ?? 'text'}</span>
+          <span className="file-preview-type">{file.mode === 'table' || showImage ? file.format : file.mode === 'docx'
+            ? t('DOCX 内容预览 · 不保留原始分页', 'DOCX content preview · Original pagination not retained') : file.language ?? 'text'}</span>
           {sourceText !== undefined && (file.mode !== 'image' || showSource) && <button className="icon-button" {...label('复制文件内容', 'Copy file content')} disabled={busy} onClick={() => void run(() => window.desktop!.copyText(sourceText))}><Copy size={15}/></button>}
           {refresh}
         </div>
@@ -90,6 +92,8 @@ export function FilePreviewPanel({ file, open, replaced, overlay, expanded, lang
             ? <PreviewImage src={file.image} name={file.name} actualSize={actualSize} error={t('无法显示此图像', 'Could not display this image')}/>
             : file.mode === 'table' && showTable
             ? <FilePreviewTable text={file.text} format={file.format} language={language}/>
+            : file.mode === 'docx'
+            ? <DocxPreview file={file} t={t}/>
             : file.mode === 'markdown' && !showSource
             ? <div className="file-preview-markdown message-body"><Markdown skipHtml remarkPlugins={messageRemarkPlugins} rehypePlugins={messageRehypePlugins}
               components={{

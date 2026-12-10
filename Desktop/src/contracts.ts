@@ -412,11 +412,20 @@ export interface ArtifactFile { path: string; exists: boolean; canOpen: boolean;
 export type FileTarget = { runtimeId: string; path: string } | { grantId: string } | { pastedTextId: string; owner: ComposerOwner };
 export interface FileDestination { id: string; label: string; icon?: string }
 export interface FileOpeningOptions { choices: FileDestination[]; selected: string }
+export type DocxInline =
+  | { kind: 'text'; text: string; bold?: boolean; italic?: boolean; underline?: boolean }
+  | { kind: 'image'; resource?: string; alt: string };
+export type DocxBlock =
+  | { kind: 'paragraph'; heading?: number; content: DocxInline[] }
+  | { kind: 'table'; rows: { cells: { span: number; blocks: DocxBlock[] }[] }[] };
+export interface DocxContent { blocks: DocxBlock[]; images: Record<string, string> }
 export type FilePreviewContent = { path: string; name: string; size: number; pastedText?: true } & (
   { mode: 'markdown' | 'text'; text: string; language?: string }
   | { mode: 'table'; text: string; format: 'CSV' | 'TSV'; language?: never }
   | { mode: 'image'; image: string; format: string; text?: string; language?: string }
   | { mode: 'pdf'; bytes: Uint8Array; text?: never; language?: never }
+  | ({ mode: 'docx'; text?: never; language?: never } &
+    ({ document: DocxContent; reason?: never } | { document?: never; reason: 'size' | 'document' }))
 );
 export type FilePreviewData = FilePreviewContent & { id: string };
 export type FileOpenResult = { destination: 'preview'; file: FilePreviewData }

@@ -14403,6 +14403,31 @@ The split opening control uses application-rendered anchored menus. Selecting an
 
 Source and packaged checks passed for links, deliveries, File Preview and general Electron behavior. File Preview tests exercise real file IPC, association enumeration and preference persistence, but intercept third-party application launches. HTML checks cover moving nonblank content, declared local assets, denied neighboring files, blocked external network, tab reuse and renderer isolation. Screenshots cover light/dark, narrow, wide and fullscreen layouts. These checks do not establish paid-model behavior, third-party editor compatibility or installer lifecycle acceptance. The Step Code upstream checkout and pinned runtime baseline are unchanged.
 
+#### DOCX visual preview
+
+From `Desktop/`, install locked dependencies, stage the pinned runtime and run
+`corepack pnpm build`. Run `node scripts/verify-visual-file-preview.mjs` for DOCX
+and `node scripts/verify-file-preview.mjs` for the existing SVG/image, PDF,
+table, opening and local HTML regressions. For the DOCX script, set
+`DESKTOP_VISUAL_PREVIEW_EVIDENCE` to a dedicated evidence root; otherwise it
+writes a unique run directory under `test-results/`. For a separate packaged
+check, either script accepts `DESKTOP_VERIFY_EXE`.
+
+The DOCX fixture uses the production renderer, typed file IPC and an isolated
+profile. It supplies synthetic chat messages and intercepts only the native
+picker response and external launches. It checks body, tables, embedded SVG and
+PNG, the pagination notice, dark/narrow layout and keyboard focus, delivery card
+and chat link routes, refresh, picker scope, corrupt/oversized fallback and
+legacy `.doc`. The loopback resource counter must stay at zero. This verifies
+read-only viewing, not Word layout fidelity, Windows file associations or an
+installer. The compressed DOCX limit is 16 MiB; XML, ZIP entry counts and
+embedded media are separately bounded. Static PNG/JPEG/GIF/WebP and passive SVG
+are supported; other embedded media may show an unavailable image placeholder.
+
+On December 10, 2026, both checks passed on Windows x64 source Electron 44.4.5
+with the freshly staged pinned v018 runtime. This handoff did not build or test
+a packaged candidate, run a real model, or verify macOS.
+
 ### Proposed Session and Greetings
 
 The 2026-10-07 new-session page holds an in-memory proposal. Opening New inherits the viewed project, and the searchable picker offers remembered projects, a native directory chooser and independent mode. Leaving before the first send creates neither a worker nor a persisted conversation or independent folder. Model, permission and thinking selections are available before creation.

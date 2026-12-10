@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, mkdir, rm, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FilePreviews, readPreview, fileMode, canOpenExternally, inlineFileExtensions } from '../electron/file-previews';
 import { LocalPagePreview } from '../electron/local-page-preview';
 import { parsePreviewTable, tableColumnLimit, tableRowLimit } from '../src/file-preview-table';
+import { readDocx } from '../electron/docx-preview';
+import { createDocx, createZip, png } from './fixtures/docx-preview.mjs';
 
 test('file chooser permissions do not grant arbitrary reference paths', async () => {
   const root = await mkdtemp(join(tmpdir(), 'file-preview-boundary-'));
@@ -109,6 +111,68 @@ test('PDF and table previews preserve granted content and enforce file limits', 
   assert.equal(table.mode, 'table');
   assert.equal(table.format, 'TSV');
   assert.equal(table.text, '值\t备注\n0001\t=1+1');
+});
+
+test('DOCX is previewable and retains explicit external open; legacy DOC stays external', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-preview-docx-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'report.DOCX');
+  assert.equal(fileMode(path), 'docx');
+  assert.ok(inlineFileExtensions.includes('docx'));
+  assert.ok(canOpenExternally(path));
+  await writeFile(path, createDocx());
+  const preview = await readPreview(path);
+  assert.equal(preview.mode, 'docx');
+  assert.ok(preview.document);
+  assert.equal(preview.text, undefined);
+  await writeFile(path, 'Not a Word package');
+  assert.deepEqual(await readPreview(path), { path, name: 'report.DOCX', mode: 'docx', size: 18, reason: 'document' });
+  const oversized = 16 * 1024 * 1024 + 1;
+  await truncate(path, oversized);
+  assert.deepEqual(await readPreview(path), { path, name: 'report.DOCX', mode: 'docx', size: oversized, reason: 'size' });
+  const legacy = join(root, 'report.doc');
+  assert.equal(fileMode(legacy), 'external');
+  assert.equal(canOpenExternally(legacy), true);
+  assert.ok(!inlineFileExtensions.includes('doc'));
+  await assert.rejects(readPreview(legacy), /no inline preview/);
+});
+
+test('DOCX emits bounded reading content, inert link text and only embedded images', async () => {
+  const { blocks, images } = await readDocx(createDocx());
+  assert.deepEqual(blocks.map(item => item.kind), ['paragraph', 'paragraph', 'table', 'paragraph', 'paragraph', 'paragraph', 'paragraph']);
+  const [title, paragraph, table, image, , hyperlink, remote] = blocks;
+  assert.equal(title.kind, 'paragraph');
+  assert.equal(title.heading, 1);
+  assert.equal(paragraph.kind, 'paragraph');
+  assert.ok(paragraph.content.some(part => part.kind === 'text' && part.bold && part.text === '重点内容加粗'));
+  assert.equal(table.kind, 'table');
+  assert.equal(table.rows[1].cells.length, 2);
+  assert.equal(image.kind, 'paragraph');
+  assert.equal(hyperlink.kind, 'paragraph');
+  assert.equal(remote.kind, 'paragraph');
+  assert.deepEqual(image.content, [{ kind: 'image', resource: 'image-1', alt: '内嵌插图' }]);
+  assert.deepEqual(hyperlink.content, [{ kind: 'text', text: '只显示链接文字', bold: false, italic: false, underline: false }]);
+  assert.deepEqual(remote.content, [{ kind: 'image', alt: '外部插图' }]);
+  assert.deepEqual(Object.keys(images), ['image-1']);
+  assert.match(images['image-1'], /^data:image\/svg\+xml;base64,/);
+  const raster = await readDocx(createDocx({ imageExtension: 'png', drawingImage: png }));
+  assert.equal(raster.images['image-1'], `data:image/png;base64,${png.toString('base64')}`);
+  const spoofed = await readDocx(createDocx({ imageExtension: 'png' }));
+  assert.deepEqual(spoofed.images, {});
+  const excessiveDimensions = Buffer.from(png);
+  excessiveDimensions.writeUInt32BE(8193, 16);
+  assert.deepEqual((await readDocx(createDocx({ imageExtension: 'png', drawingImage: excessiveDimensions }))).images, {});
+});
+
+test('DOCX bounds decompressed XML and embedded assets without reading outside the package', async () => {
+  await assert.rejects(readDocx(createDocx({ header: '<!DOCTYPE w:document>' })), /DOCTYPE/);
+  await assert.rejects(readDocx(createDocx({ body: 'x'.repeat(2 * 1024 * 1024 + 1) })), /document unavailable/);
+  await assert.rejects(readDocx(createZip([['word/document.xml', 'first'], ['word/document.xml', 'second']])), /Duplicate Office part/);
+  await assert.rejects(readDocx(createZip([['word/document.xml', 'No Office document relationship']])), /Missing Word document/);
+  const deep = '<w:sdt>'.repeat(71) + '</w:sdt>'.repeat(71);
+  await assert.rejects(readDocx(createDocx({ body: deep })), /too complex/);
+  const oversizedSvg = await readDocx(createDocx({ drawingImage: 'x'.repeat(1024 * 1024 + 1) }));
+  assert.deepEqual(oversizedSvg.images, {});
 });
 
 test('delimited preview handles quotes, blank fields and multiline values without executing or coercing text', () => {

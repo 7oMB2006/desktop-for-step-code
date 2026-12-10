@@ -19,7 +19,7 @@ import { flushSync } from 'react-dom';
 import { Plus, Folder, FolderOpen, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Trash2, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, SunMoon, ExternalLink, FileCode2, Archive, GitBranch, MoreHorizontal, ListTree, Layers3, FileText, ZoomIn, ZoomOut, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
 import { McpIcon } from './McpIcon';
 import { WorldSearchIcon } from './WorldSearchIcon';
-import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState } from './contracts';
+import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState, SessionSelectionPreview, ColdSubmissionStatus, ColdSubmissionUpdate } from './contracts';
 import { fullAccessRiskPresentation } from './full-access-risk';
 import { pendingPlanReview, planReview } from './plan-review';
 import { conversationEntries } from './conversation-presentation';
@@ -430,8 +430,22 @@ function App() {
   const [loading, setLoading] = useState(true);
   useEffect(() => { window.dispatchEvent(new Event('desktop-shell-ready')); }, []);
   const [navigationTarget, setNavigationTarget] = useState<{
-    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean;
+    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean; selection?: SessionSelectionPreview; local?: boolean;
   } | null>(null);
+  const [navigationSummary, setNavigationSummary] = useState(false);
+  const previewSummary = useRef(false);
+  const coldRequests = useRef(new Map<string, AbortController>());
+  const [coldStates, setColdStates] = useState<Record<string, ColdSubmissionStatus>>({});
+  const coldUpdates = useRef(0);
+  const coldUpdate = (update: ColdSubmissionUpdate) => setColdStates(previous => {
+    const values = { ...previous };
+    if (['accepted', 'cancelled', 'restored', 'discarded'].includes(update.status)) delete values[update.sessionId];
+    else values[update.sessionId] = update.status;
+    return values;
+  });
+  useEffect(() => bridge?.onEvent(event => {
+    if (event.type === 'desktop_cold_submission' && event.update) { coldUpdates.current++; coldUpdate(event.update); }
+  }), [bridge]);
   const [remoteWait, setRemoteWait] = useState<RemoteNavigationWait>();
   const [preparedMarkdown, setPreparedMarkdown] = useState<{ sessionId: string; trees?: PreparedMarkdown }>();
   const markdownPreparation = useRef<AbortController | undefined>(undefined);
@@ -903,7 +917,22 @@ function App() {
   const switching = useRef(false);
   const metricsBySession = useRef(new Map<string, RunMetrics | null>());
   const composerBySession = useRef(new Map<string, { draft: string; quotes: ChatQuote[]; attachments: ComposerAttachment[]; follow: boolean; top: number; anchor?: ReadingPosition['anchor'] }>());
-  const [navigationDraft, setNavigationDraft] = useState('');
+  const navigationOwner = navigationTarget ? { sessionId: navigationTarget.session.id } : undefined;
+  const navigationInput = navigationOwner ? composer.client.peek(navigationOwner) : undefined;
+  const navigationDraft = navigationInput?.text ?? '';
+  const visibleSessionId = navigationOwner?.sessionId ?? data.state?.sessionId;
+  const coldStatus = visibleSessionId ? coldStates[visibleSessionId] : undefined;
+  const coldWaiting = coldStatus === 'waiting' || coldStatus === 'submitting';
+  const coldBlocked = coldWaiting || coldStatus === 'uncertain';
+  useEffect(() => {
+    if (!visibleSessionId || !bridge?.coldSubmissionState) return;
+    let current = true;
+    const revision = coldUpdates.current;
+    void bridge.coldSubmissionState(visibleSessionId).then(value => {
+      if (current && value && revision === coldUpdates.current) coldUpdate(value);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [visibleSessionId]);
   const changeComposerDraft = (text: string) => {
     const pending = navigationPending.current;
     if (!pending) {
@@ -916,7 +945,7 @@ function App() {
     composerBySession.current.set(pending.session.id, {
       quotes: [], attachments: [], follow: true, top: 0, ...saved, draft: text,
     });
-    setNavigationDraft(text);
+    if (coldStates[pending.session.id] === 'failed') coldUpdate({ sessionId: pending.session.id, status: 'restored' });
   };
   const errorsBySession = useRef(new Map<string, string>());
   const view = useRef({ runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments });
@@ -985,14 +1014,15 @@ function App() {
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
     && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
   const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
-    || (rightPanel === 'plugin-sidebar' && !selectedPluginSidebar) ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
+  const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
+    ? null : navigationTarget ? navigationSummary ? 'summary' : null
+      : rightPanel === 'plugin-sidebar' && !selectedPluginSidebar ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
     (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
       || visibleRightPanel === 'plugin-sidebar' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
-  const terminalOpen = !isMini && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
+  const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
     ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
   useEffect(() => {
@@ -1058,7 +1088,8 @@ function App() {
     const selector = document.getElementById('plugin-sidebar-panel')?.getAttribute('aria-hidden') === 'false'
       ? '[aria-controls="plugin-sidebar-panel"][aria-pressed="true"]' : '[aria-pressed="true"]';
     setExpandedRightPanel(null);
-    setRightPanel(null);
+    if (navigationPending.current) { previewSummary.current = false; setNavigationSummary(false); }
+    else setRightPanel(null);
     (rightRail.current?.querySelector<HTMLButtonElement>(selector)
       ?? rightRail.current?.querySelector<HTMLButtonElement>('.right-rail-config-trigger'))?.focus();
   }, [setRightPanel]);
@@ -1133,6 +1164,8 @@ function App() {
     && !composer.client.active?.conflict;
   const hasUnresolvedPaste = () => Boolean(pastedText.find(composer.client.active?.owner));
   const preparationLabel = t('正在准备会话', 'Preparing session');
+  const coldPreparationLabel = coldStatus === 'submitting' ? t('正在提交，尚未确认', 'Submitting, awaiting confirmation')
+    : t('等待会话就绪，尚未发送', 'Waiting for conversation · Not sent');
   const current = data.sessions.find(s => s.id === data.state?.sessionId);
   const sessionReferenceTitles = useMemo(() => new Map(data.sessions.flatMap(session => {
     const name = sessionTitle(session, '').trim().replace(/\s+/g, ' ');
@@ -1289,6 +1322,8 @@ function App() {
   const leaveReading = () => {
     const pending = navigationPending.current;
     if (!pending) return;
+    coldRequests.current.get(pending.session.id)?.abort();
+    if (bridge?.coldCancel) void bridge.coldCancel(pending.session.id).catch(() => {});
     if (pending.reading && previewPosition.current) {
       const saved = composerBySession.current.get(pending.session.id);
       composerBySession.current.set(pending.session.id, {
@@ -1345,11 +1380,15 @@ function App() {
     const prepare = (messages: Message[]) => parsing ??= prepareHistoryMarkdown(messages, preparation.signal);
     navigationPending.current = { sequence, session, reading };
     if (cronRuntimeId) setRemoteWait(undefined);
-    setNavigationDraft(composer.client.peek({ sessionId: session.id })?.text ?? '');
+    composer.client.track({ sessionId: session.id });
+    previewSummary.current = visibleRightPanel === 'summary'
+      || panelState.remembered.get(composerKey({ sessionId: session.id })) === 'summary';
+    setNavigationSummary(previewSummary.current);
     previewPosition.current = composerBySession.current.get(session.id) ?? { follow: true, top: 0 };
     readingRestore.current = undefined;
     switching.current = true; setLoading(true);
-    setNavigationTarget({ session, reading }); setError(''); setWorkspaceAttemptIssue(null); setRequests([]);
+    setNavigationTarget({ session, reading, local: !cronRuntimeId && Boolean(session.path) });
+    setError(''); setDetails(''); setDesktopSideId(undefined); setExpandedRightPanel(null); setWorkspaceAttemptIssue(null); setRequests([]);
     setSelectedSubagent(null); setSelectedBackgroundLane(undefined); setSelectedBackgroundAgent(undefined); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); setContextMenu(null);
     setQueuePreviewOpen(false); setLiveChangesOpen(false);
     if (!reading && !cronRuntimeId && bridge.sessionReading) void bridge.sessionReading(session.id, sequence).then(async value => {
@@ -1375,7 +1414,12 @@ function App() {
     });
     let failed = false;
     try {
-      const result = cronRuntimeId ? await bridge.cronOpenHost(cronRuntimeId) : await bridge.navigateSession(session.id, sequence);
+      const navigation = cronRuntimeId ? bridge.cronOpenHost(cronRuntimeId) : bridge.navigateSession(session.id, sequence);
+      if (!cronRuntimeId && bridge.sessionSelectionPreview) void bridge.sessionSelectionPreview(session.id).then(selection => {
+        if (navigationPending.current?.sequence === sequence && selection.sessionId === session.id)
+          setNavigationTarget(current => current ? { ...current, selection } : current);
+      }).catch(() => {});
+      const result = await navigation;
       if (navigationPending.current?.sequence !== sequence) return false;
       if (!result) throw new Error(t('会话切换已取消', 'Session navigation was cancelled'));
       const trees = await prepare(result.messages);
@@ -1391,6 +1435,7 @@ function App() {
         if (latest.state?.sessionId !== session.id || !installSnapshot(latest)) throw new Error(t('会话状态已变化，请重试', 'Conversation state changed; try again'));
       }
       if (cronRuntimeId) setScheduledOpen(false);
+      if (previewSummary.current) setRightPanel('summary');
     } catch (error) {
       if (navigationPending.current?.sequence !== sequence) return false;
       failed = true;
@@ -2082,7 +2127,39 @@ function App() {
       catch (error) { if (viewId.current === id) { stoppingRef.current = false; setStopping(false); throw error; } }
     });
   };
+  const earlyInput = navigationInput && (navigationInput.text.trim() || navigationInput.attachments.length || navigationInput.quotes.length);
+  const canSendCold = Boolean(bridge?.coldComposerTake && navigationOwner && navigationTarget?.local && !navigationTarget.failed
+    && !navigationTarget.selection?.unavailable && !remoteWait && !speechActive && !pasteRecovery
+    && !composer.client.conflict(navigationOwner) && !coldBlocked && earlyInput && !navigationDraft.trimStart().startsWith('/'));
+  const cancelCold = (sessionId: string) => {
+    coldRequests.current.get(sessionId)?.abort();
+    void bridge?.coldCancel?.(sessionId).catch(() => {});
+  };
+  const sendCold = async () => {
+    const pending = navigationPending.current;
+    if (!pending || !canSendCold || !navigationInput || coldRequests.current.has(pending.session.id)) return;
+    const id = pending.session.id, attempt = new AbortController();
+    const updateRevision = coldUpdates.current;
+    coldRequests.current.set(id, attempt);
+    coldUpdate({ sessionId: id, status: 'waiting' });
+    const current = () => !attempt.signal.aborted && navigationPending.current?.sequence === pending.sequence;
+    try {
+      await composer.client.takeCold({ sessionId: id }, pending.sequence, navigationInput, current);
+      if (attempt.signal.aborted) {
+        // Cancel could arrive before the reserve IPC replied. The host fences
+        // it independently; this covers an attempt still flushing its draft.
+        await bridge!.coldCancel(id);
+        if (coldUpdates.current === updateRevision) coldUpdate({ sessionId: id, status: 'cancelled' });
+      } else if (!current() && coldUpdates.current === updateRevision) coldUpdate({ sessionId: id, status: 'failed' });
+    } catch (error) {
+      coldUpdate({ sessionId: id, status: attempt.signal.aborted ? 'cancelled' : 'failed' });
+      if (current()) setError(composerErrorText(error, data.preferences.language));
+    } finally { if (coldRequests.current.get(id) === attempt) coldRequests.current.delete(id); }
+  };
   const send = async () => {
+    if (navigationPending.current) { await sendCold(); return; }
+    if (coldBlocked) return;
+    if (visibleSessionId && coldStatus === 'failed') coldUpdate({ sessionId: visibleSessionId, status: 'restored' });
     if (speechActive || firstSend.current || pendingFirstSend.current || hasUnresolvedPaste()) return;
     const capability = capabilityCommand(draft, attachments.length, quotes.length);
     if (!navigationPending.current && !loading && capability) {
@@ -2705,7 +2782,7 @@ function App() {
     ] },
   ];
   const railHidden = sitesOpen || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen;
-  const railInert = railHidden || Boolean(navigationTarget) || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
+  const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
     || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
     || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming
@@ -2715,7 +2792,10 @@ function App() {
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
   });
   const railTools = {
-    summary: railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>),
+    summary: { ...railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>), action: () => {
+      if (navigationPending.current) { previewSummary.current = !previewSummary.current; setNavigationSummary(previewSummary.current); }
+      else { setDetails(''); setRightPanel(!details && visibleRightPanel === 'summary' ? null : 'summary'); }
+    } },
     context: { ...railTool('context', t('上下文', 'Context'), 'context-panel', <ScanLine size={18}/>),
       action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'context' && contextView === 'context' ? null : 'context'); } },
     btw: { ...railTool('btw', t('旁问', 'Side question'), 'btw-panel', <MessageCircleQuestion size={18}/>),
@@ -3315,6 +3395,23 @@ function App() {
       </div>
       <div className={`composer-wrap${navigationTarget ? ' session-navigation-pending' : ''}`} aria-busy={Boolean(navigationTarget && !navigationTarget.failed)}>
         <div className="composer-underlay" inert={Boolean(permissionApproval && approvalOpen)}>
+        {(navigationTarget || coldWaiting || coldStatus === 'uncertain' || coldStatus === 'failed') && <div className="cold-submission-row">
+          {coldWaiting && <><span className="composer-prepare-announcement" role="status">{coldPreparationLabel}</span>
+            <ComposerPreparationStatus active label={coldPreparationLabel}/>
+            {coldStatus === 'waiting' && visibleSessionId && <IconButton title={t('取消待发送消息', 'Cancel pending send')}
+              onClick={() => cancelCold(visibleSessionId)}><X size={14}/></IconButton>}</>}
+          {coldStatus === 'failed' && <span role="status">{t('未发送，草稿已保留。请核对会话后重试。', 'Not sent. Draft retained; review the conversation before retrying.')}</span>}
+          {coldStatus === 'uncertain' && <><span role="status">{t('发送结果未知。请先检查会话是否已收到消息。', 'Send unconfirmed. Check the conversation for the message first.')}</span>
+            {!navigationTarget && visibleSessionId && <div>
+              <button type="button" onClick={() => void run(() => bridge!.coldResolve(visibleSessionId, true))}>{t('恢复为草稿', 'Restore as draft')}</button>
+              <button type="button" onClick={() => void run(() => bridge!.coldResolve(visibleSessionId, false))}>{t('不恢复', 'Discard receipt')}</button>
+            </div>}</>}
+          {navigationTarget && !coldBlocked && (navigationDraft.trimStart().startsWith('/') || pasteRecovery) && <span>
+            {t('连接后可提交命令或处理粘贴恢复。', 'Commands and paste recovery require a connected conversation.')}</span>}
+          {navigationTarget && Boolean(navigationInput?.quotes.length || navigationInput?.attachments.length) && <span>
+            {t(`此草稿包含 ${navigationInput?.quotes.length ?? 0} 条引用及 ${navigationInput?.attachments.length ?? 0} 个附件`,
+              `Draft includes ${navigationInput?.quotes.length ?? 0} quotes and ${navigationInput?.attachments.length ?? 0} attachments`)}</span>}
+        </div>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
         <span className="composer-prepare-announcement" role="status">{preparingFirstSend ? preparationLabel : ''}</span>
         <QuotePreview quotes={quotes} language={data.preferences.language}
@@ -3415,12 +3512,22 @@ function App() {
             }
             if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.repeat) return;
             e.preventDefault();
-            if (navigationPending.current || speechActive || pendingFirstSend.current || hasUnresolvedPaste()) return;
+            if (navigationPending.current) { void sendCold(); return; }
+            if (coldBlocked || speechActive || pendingFirstSend.current || hasUnresolvedPaste()) return;
             if (!draft.trim() && !attachments.length && !quotes.length && !loading && connected && !stopping) {
               void shortcutSteer();
             } else void send();
           }}/>
-          <div className="composer-tools" inert={Boolean(navigationTarget)} aria-hidden={Boolean(navigationTarget)}>
+          {navigationTarget ? <div className="composer-tools">
+            <div className="spacer"/>
+            <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed} selection={navigationTarget.selection}/>
+            <IconButton title={t('发送', 'Send')} className="composer-action-button" data-action="send" disabled={!canSendCold}
+              onClick={event => {
+                if (document.activeElement === event.currentTarget)
+                  event.currentTarget.closest('.composer')?.querySelector<HTMLElement>('.composer-input')?.focus({ preventScroll: true });
+                void sendCold();
+              }}><ComposerActionIcon stop={false}/></IconButton>
+          </div> : <div className="composer-tools">
             <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen} disabled={!connected || loading} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
             <PermissionPicker preset={data.permissionPreset} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)} supported={Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension')} onSelect={preset => command('set_permission_preset', { preset })}
               launch={data.launch} busy={busy} launchSupported={{
@@ -3449,14 +3556,13 @@ function App() {
                 setDraft(value => appendSpeechText(value, text, continuation));
               }}
               onConfigure={() => { setTab('general'); void openSettings(); }}/>}
-            {navigationTarget ? <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed}/>
-              : <ModelEffortPicker model={data.modelSelection?.model ?? data.state?.model} models={data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={levels} pending={Boolean(data.modelSelection)} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend} availabilityIssue={data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
+            <ModelEffortPicker model={data.modelSelection?.model ?? data.state?.model} models={data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={levels} pending={Boolean(data.modelSelection)} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || coldWaiting} availabilityIssue={data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
               if (isMini) void run(() => handoff('settings', 'providers'));
               else { setTab('providers'); void openSettings(); }
-            }}/>}
+            }}/>
             <IconButton title={preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
               className="composer-action-button" data-action={preparingFirstSend ? 'cancel' : action.mode}
-              disabled={Boolean(navigationTarget) || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
+              disabled={(coldBlocked && action.mode !== 'stop') || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
                 || (action.mode === 'stop' ? stopping : Boolean(pasteRecovery) || Boolean(data.state?.modelAvailabilityIssue) || startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
               onClick={event => {
                 if (pendingFirstSend.current) { cancelFirstSend(); return; }
@@ -3466,7 +3572,7 @@ function App() {
                   event.currentTarget.closest('.composer')?.querySelector<HTMLElement>('.composer-input')?.focus({ preventScroll: true });
                 void send();
               }}><ComposerActionIcon stop={preparingFirstSend || action.mode === 'stop'}/></IconButton>
-          </div>
+          </div>}
         </div></ComposerMenu>{!isMini && interfaceSettings.performanceVisible && <PerformanceBar run={runMetrics} stats={data.stats} connected={connected} language={data.preferences.language} now={clock}/>}
         </div>
         <PermissionApproval key={data.runtimeId ?? 'empty'} requestId={requests[0]?.id} presentation={permissionApproval} open={Boolean(permissionApproval && approvalOpen && !navigationTarget)}
@@ -3624,13 +3730,17 @@ function App() {
     <div className={`summary-track ${visibleRightPanel === 'context' && contextWidth === 'wide' ? 'is-context-wide' : ''} ${inspectionOpen && summarySpace && !details ? 'is-docked' : ''} ${visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || details ? 'is-replaced' : ''}`}>
       {visibleRightPanel === 'summary' && !details && <div className="summary-region">
         <aside className="summary-board" aria-label={t('摘要', 'Summary')} id="summary-board">
-          <SummaryBoard key={`${data.runtimeId ?? 'empty'}:${data.state?.sessionId ?? ''}`} runtimeId={data.runtimeId} sessionId={data.state?.sessionId}
+          <SummaryBoard key={navigationTarget ? `reading:${navigationTarget.session.id}` : `${data.runtimeId ?? 'empty'}:${data.state?.sessionId ?? ''}`}
+            runtimeId={navigationTarget ? undefined : data.runtimeId} sessionId={navigationTarget?.session.id ?? data.state?.sessionId}
+            reading={navigationTarget ? navigationTarget.reading ? 'available' : navigationTarget.readingUnavailable || navigationTarget.failed ? 'unavailable' : 'loading' : undefined}
             tasksRequest={tasksRequest?.runtimeId === data.runtimeId && tasksRequest?.sessionId === data.state?.sessionId
               && tasksRequest?.draftId === data.draftId ? tasksRequest?.sequence : undefined}
             onTasksRequestHandled={sequence => setTasksRequest(value => value?.sequence === sequence ? undefined : value)}
             showTaskMap={data.preferences.stellarTaskMap !== false
               && hasStellarUi(data.themePacks?.find(pack => pack.id === data.preferences.theme))}
-            messages={data.messages} backgroundActivity={backgroundActivity} busy={busy} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow} onClose={closeRightPanel}
+            messages={navigationTarget ? navigationTarget.reading?.messages : data.messages}
+            backgroundActivity={navigationTarget ? undefined : backgroundActivity} busy={!navigationTarget && busy}
+            onOpenSubagent={navigationTarget ? undefined : openSubagent} onOpenWorkflow={navigationTarget ? undefined : openWorkflow} onClose={closeRightPanel}
             mcpBusy={anyBusy || busy || loading || !connected} capabilityRevision={capabilityRevision}
             onMcpChanged={async () => { setSettings(await bridge!.settings()); setCapabilityRevision(value => value + 1); }}
             onManageMcp={() => { setCapabilityTarget(undefined); setTab('mcp'); void openSettings(); }}
@@ -3662,19 +3772,19 @@ function App() {
       <div className="right-tool-rail-list" onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
         {railOrder.map(id => {
           const plugin = pluginsByRailId.get(id);
-          if (plugin) return <IconButton key={id} title={plugin.title} data-tooltip-side="left"
+          if (plugin) return <IconButton key={id} title={plugin.title} data-tooltip-side="left" disabled={Boolean(navigationTarget)}
             aria-controls="plugin-sidebar-panel" aria-pressed={!details && visibleRightPanel === 'plugin-sidebar' && activePluginRailId === id}
             onClick={() => void openPinnedFrontend(id)}><PluginShortcutIcon icon={plugin.icon} size={18}/></IconButton>;
           const tool = railTools[id as RightRailBuiltin];
           if (!tool) return null;
           return <IconButton key={id} title={tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
-            disabled={'disabled' in tool && tool.disabled}
+            disabled={Boolean(navigationTarget) && id !== 'summary' || 'disabled' in tool && tool.disabled}
             data-workflow-running={(id === 'subagent' && Boolean(runningWorkflow || data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount))) || undefined}
             onClick={tool.action}>{tool.icon}</IconButton>;
         })}
       </div>
-      <RightRailCustomization language={data.preferences.language} items={configItems} active={!railInert}
-        disabled={!bridge} onOpenChange={setRailConfigOpen}
+      <RightRailCustomization language={data.preferences.language} items={configItems} active={!railInert && !navigationTarget}
+        disabled={!bridge || Boolean(navigationTarget)} onOpenChange={setRailConfigOpen}
         onToggle={id => saveRightRail(layout => toggleRightRailItem(layout, id))}
         onMove={(id, target, after) => saveRightRail(layout =>
           moveRightRailItem(layout, id, visibleRightRailItems(layout, pluginsByRailId), target, after))}

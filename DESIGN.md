@@ -552,9 +552,19 @@ execution readiness. A cold preview supports text selection, copying and
 historical disclosures; it never authorizes runtime mutations. Text edits are
 stored against the selected session, including overtaken or failed navigation.
 The editor keeps its identity, focus and caret through authoritative handoff.
-Sending, attachments, permissions and runtime-dependent controls remain gated
-until the target runtime is confirmed. Do not dim or disable the whole composer
-to express execution startup; only unavailable tools are subdued.
+A supported local draft can be reserved before binding. Reuse the first-send
+preparation chip and offer a separate Cancel; the shared Send action must not
+become a cancel action on a double click. The host waits for the exact selected
+runtime, verifies its model, approval mode and tool readiness, and restores
+unsent input without discarding newer edits. Navigation or closing the owning
+window cancels until dispatch; a dispatched request is never replayed
+automatically. An unconfirmed reply must be reviewed before restoring the
+draft. The pending draft is in memory like other composer drafts; explicit app
+quit warns that unresolved input will not survive. No permissions, commands or
+new file imports run from the preview. The read-only model row shows verified
+saved identity when available, not execution readiness. Summary alone can
+open during navigation; only verified target history is shown until binding.
+Do not dim or disable the whole composer to express execution startup.
 
 The sidebar Schedules icon toggles its view without replacing the active
 conversation or its draft. Its pressed state and return tooltip reflect the

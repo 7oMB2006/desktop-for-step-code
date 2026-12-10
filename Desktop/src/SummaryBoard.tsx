@@ -66,13 +66,14 @@ export function TaskHistory({ plans, partial, language }: { plans: SummaryPlan[]
 }
 
 export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, messages = [], backgroundActivity, busy = false, showTaskMap = false, onOpenSubagent, onOpenWorkflow, onClose,
-  mcpBusy = busy, capabilityRevision, onMcpChanged, onRestart, onManageMcp, onManageSkills, tasksRequest, onTasksRequestHandled }: {
+  mcpBusy = busy, capabilityRevision, onMcpChanged, onRestart, onManageMcp, onManageSkills, tasksRequest, onTasksRequestHandled, reading }: {
   runtimeId?: string; sessionId?: string; language: 'zh' | 'en'; onOpenChanges: () => void;
   tasksRequest?: number; onTasksRequestHandled?: (sequence: number) => void;
   messages?: Message[]; backgroundActivity?: import('./contracts').BackgroundLaneActivity; busy?: boolean; onOpenSubagent?: (task: SubagentDisplayTask) => void; onOpenWorkflow?: (id: string) => void; onClose?: () => void;
   mcpBusy?: boolean; capabilityRevision?: number; onMcpChanged?: () => Promise<void>; onRestart?: () => Promise<boolean>; onManageMcp?: () => void;
   onManageSkills?: () => void;
   showTaskMap?: boolean;
+  reading?: 'available' | 'loading' | 'unavailable';
 }) {
   const [model, setModel] = useState<SessionSummary>();
   const [repository, setRepository] = useState<RepositoryDiff>();
@@ -150,7 +151,9 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
     const timer = setTimeout(() => setRecent([]), 1100);
     return () => clearTimeout(timer);
   }, [recent]);
-  const agents = useMemo(() => sessionId ? summaryAgents(messages, busy, backgroundActivity) : [], [messages, busy, backgroundActivity, sessionId]);
+  const agents = useMemo(() => sessionId ? summaryAgents(messages, busy, backgroundActivity).map(agent =>
+    reading && ['queued', 'running'].includes(agent.status) ? { ...agent, status: 'unknown' as const } : agent) : [],
+  [messages, busy, backgroundActivity, sessionId, reading]);
   const activity = summaryActivity(model ? tasks : undefined, agents, failed, busy);
   const done = tasks.filter(task => task.status === 'completed');
   const root = repository?.root?.replace(/\\/g, '/').split('/').at(-1);
@@ -183,7 +186,8 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         partial={!!tasks.length && taskView.history.some(plan => plan.id === (model?.plan?.id ?? 'legacy-plan'))} language={language}/>}
       {!!tasks.length && model?.plan && <p className="sb-plan-title">{model.plan.title}</p>}
       {failed && <p className="sb-state" role="status">{t('暂时无法读取，正在重试', 'Could not refresh. Retrying.')}</p>}
-      {!tasks.length && <p className="sb-state">{!runtimeId || !sessionId ? t('请先打开一个会话', 'Open a session first') : model ? t('本轮暂无任务清单', 'No task plan this turn') : t('读取中', 'Loading')}</p>}
+      {!tasks.length && <p className="sb-state">{reading ? t('连接后可查看实时任务清单', 'Live task plan unavailable until connected')
+        : !runtimeId || !sessionId ? t('请先打开一个会话', 'Open a session first') : model ? t('本轮暂无任务清单', 'No task plan this turn') : t('读取中', 'Loading')}</p>}
       {!!done.length && <button className="sb-completed-trigger" type="button" aria-expanded={completedOpen} onClick={() => setCompletedOpen(!completedOpen)}>
         <Check size={13}/><span>{t(`已完成 ${done.length} 项`, `${done.length} completed`)}</span><span className={`sb-fold-icon${completedOpen ? ' is-open' : ''}`}><DisclosureChevron/></span>
       </button>}
@@ -196,7 +200,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         runtimeId={runtimeId} sessionId={sessionId} total={tasks.length} completed={done.length} busy={busy} language={language}/>}
     </section>
     <section className="sb-agents" aria-label={t('代理记录', 'Agent records')}>
-      <div className="sb-section-heading"><h4>{t('代理记录', 'Agent records')}</h4><span className="sb-step-count">{agents.length}</span></div>
+      <div className="sb-section-heading"><h4>{t('代理记录', 'Agent records')}</h4><span className="sb-step-count">{reading && reading !== 'available' ? '--' : agents.length}</span></div>
       <ul>{agents.map(agent => {
         const state = ({ queued: 'pending', running: 'running', completed: 'done', failed: 'failed', aborted: 'stopped', skipped: 'skipped', cached: 'done', unknown: 'unknown' } as const)[agent.status];
         const statusLabel = { queued: t('待执行', 'Queued'), running: t('进行中', 'Running'), completed: t('已完成', 'Completed'),
@@ -212,14 +216,16 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
           <span className="sb-agent-chevron"><DisclosureChevron/></span>
         </button></li>;
       })}</ul>
-      {!agents.length && <p className="sb-state">{t(sessionId ? '本轮暂无代理记录' : '请先打开一个会话', sessionId ? 'No agent records this turn' : 'Open a session first')}</p>}
+      {!agents.length && <p className="sb-state">{reading === 'loading' ? t('正在读取会话记录', 'Loading conversation history')
+        : reading === 'unavailable' ? t('会话记录暂不可用', 'Conversation history unavailable')
+          : t(sessionId ? '本轮暂无代理记录' : '请先打开一个会话', sessionId ? 'No agent records this turn' : 'Open a session first')}</p>}
     </section>
-    <SummaryMcp servers={model?.mcp} language={language} busy={mcpBusy} revision={capabilityRevision}
+    {!reading && <><SummaryMcp servers={model?.mcp} language={language} busy={mcpBusy} revision={capabilityRevision}
       onChanged={onMcpChanged} onRestart={onRestart} onManage={onManageMcp}/>
     <section className="sb-skills">
       <Layers3 size={14}/><span>{t('可用 Skills', 'Available Skills')}</span><strong>{model?.skillCount ?? '--'}</strong>
       {onManageSkills && <button type="button" className="icon-button" aria-label={t('Skills 设置', 'Skills settings')}
         data-tooltip={t('Skills 设置', 'Skills settings')} onClick={onManageSkills}><Settings2 size={13}/></button>}
-    </section>
+    </section></>}
   </div></div></>;
 }

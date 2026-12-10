@@ -36,11 +36,16 @@
 }
 .session-reading-placeholder span:first-child { width: 34%; margin-left: auto; }
 .session-reading-placeholder span:last-child { width: 52%; }
-.session-navigation-pending .composer-tools > :not(.composer-action-button):not(.model-effort-placeholder) { visibility: hidden; }
-.model-effort-placeholder { width: 156px; flex: 0 1 156px; }
+.model-effort-placeholder { width: 235px; flex: 0 1 235px; min-width: 0; }
 .model-effort-placeholder .model-effort-trigger { width: 100%; opacity: 1; color: var(--muted); }
 .model-effort-placeholder svg { flex: none; }
 .model-effort-loading-icon { animation: session-navigation-spin 850ms linear infinite; }
+.cold-submission-row { display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
+  gap: 4px 8px; padding: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.cold-submission-row:empty { display: none; }
+.cold-submission-row .composer-prepare-status { position: static; max-width: 100%; transform: none; }
+.cold-submission-row .composer-context-chip { white-space: normal; }
+.cold-submission-row > div:not(.composer-prepare-status) { display: flex; gap: 6px; }
 .conversation[aria-busy="false"] > .messages { animation: session-reading-enter 120ms cubic-bezier(.215, .61, .355, 1); }
 @keyframes session-navigation-spin { to { transform: rotate(360deg); } }
 @keyframes session-reading-enter { from { opacity: .8; } to { opacity: 1; } }

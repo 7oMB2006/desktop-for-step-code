@@ -152,7 +152,12 @@ try {
     const placeholder = page.locator('.model-effort-placeholder');
     await placeholder.waitFor({ state: 'visible' });
     assert.ok(await placeholder.locator('button').isDisabled());
-    assert.equal(await placeholder.locator('.model-effort-name').textContent(), failed ? '模型未就绪' : '正在恢复模型');
+    const title = await page.locator('.window-session-title').textContent();
+    const index = Number(title?.match(/(\d+)$/)?.[1]);
+    const saved = modelFor(index);
+    const label = await placeholder.locator('.model-effort-name').textContent();
+    assert.ok([failed ? '模型未就绪' : '正在恢复模型', `fixture / ${saved.id} · ${saved.label}`].includes(label),
+      `Unexpected target model preview: ${title}: ${label}`);
     assert.equal(await page.locator('.composer-tools .model-effort:not(.model-effort-placeholder)').count(), 0);
     assert.equal(await page.locator('.model-effort-popover, .model-effort-level').count(), 0);
     assert.equal(await page.getByRole('button', { name: '模型与思考强度', exact: true }).count(), 0,
@@ -163,8 +168,7 @@ try {
       const style = getComputedStyle(element);
       return { width: Number.parseFloat(style.width), height: Number.parseFloat(style.height) };
     });
-    // CDP's float coordinates can yield 156.00003 for a 156px box at fractional scale.
-    assert.ok(layout.width > 80 && layout.width <= 156 && layout.height === 29
+    assert.ok(layout.width > 80 && layout.width <= 235 && layout.height === 29
       && Math.abs(box.width - layout.width) < 0.001 && Math.abs(box.height - layout.height) < 0.001,
     `Model placeholder must retain its fixed geometry: ${JSON.stringify({ box, layout })}`);
     assert.ok(await placeholder.evaluate(element => {
@@ -195,9 +199,8 @@ try {
     assert.equal(await page.locator('.composer > .composer-input').isDisabled(), false);
     const composer = page.getByRole('textbox', { name: '消息', exact: true });
     await composer.fill('Draft entered during cold recovery');
-    await composer.press('Enter');
     assert.equal(await composer.evaluate(element => element.value), 'Draft entered during cold recovery');
-    assert.ok(await page.locator('.composer-action-button').isDisabled(), 'Execution remains gated');
+    assert.ok(await page.locator('.composer-action-button').isEnabled(), 'Cold text can be pending before execution');
     const previewUser = page.locator('.session-reading-preview .message.user').last();
     await previewUser.hover();
     await previewUser.locator('.icon-button[aria-label="复制"]').click();
@@ -787,8 +790,11 @@ try {
     window.navigationModelObserver.disconnect();
   });
   assert.ok(modelObservations.some(value => value.placeholder === '模型未就绪'), 'Failure observations survive reload');
-  assert.ok(modelObservations.filter(value => value.placeholder === '正在恢复模型').length >= 10,
-    'Multiple document generations and held switches were actually monitored');
+  assert.ok(modelObservations.length >= 10, 'Multiple document generations and held switches were actually monitored');
+  for (const value of modelObservations.filter(value => value.placeholder?.startsWith('fixture / '))) {
+    const expected = modelFor(Number(value.title?.match(/(\d+)$/)?.[1]));
+    assert.equal(value.placeholder, `fixture / ${expected.id} · ${expected.label}`);
+  }
   const stale = modelObservations.filter(value => value.selection !== null);
   assert.deepEqual(stale, []);
   assert.deepEqual(errors, []);

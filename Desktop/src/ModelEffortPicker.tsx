@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { ChevronLeft, SlidersHorizontal, Type, Image, AudioLines, Video, File, LoaderCircle, CircleHelp, CircleAlert } from 'lucide-react';
-import type { Model, ModelAvailabilityIssue } from './contracts';
+import type { Model, ModelAvailabilityIssue, SessionSelectionPreview } from './contracts';
 import { ProviderBrand } from './ProviderBrand';
 import { ModelPickerList } from './ModelPickerList';
 import type { ModelIdentity } from './model-favorites';
@@ -87,14 +87,19 @@ interface Props {
   onConfigure?: () => void;
 }
 
-export function ModelEffortPlaceholder({ language, failed }: { language: 'zh' | 'en'; failed?: boolean }) {
-  const label = failed ? language === 'zh' ? '模型未就绪' : 'Model unavailable'
+export function ModelEffortPlaceholder({ language, failed, selection }: { language: 'zh' | 'en'; failed?: boolean; selection?: SessionSelectionPreview }) {
+  const unavailable = failed || selection?.unavailable;
+  const label = unavailable ? language === 'zh' ? '模型未就绪' : 'Model unavailable'
     : language === 'zh' ? '正在恢复模型' : 'Restoring model';
-  const Icon = failed ? CircleHelp : LoaderCircle;
-  return <div className="model-effort model-effort-placeholder" aria-hidden="true">
+  const Icon = unavailable ? CircleHelp : LoaderCircle;
+  const model = selection?.model;
+  const level = selection?.thinkingLevel ? effortLabel(selection.thinkingLevel, language) : '';
+  const identity = model ? `${model.provider} / ${model.name}` : '';
+  return <div className="model-effort model-effort-placeholder" data-selection={model ? 'saved' : 'unconfirmed'}>
     <button type="button" className="model-effort-trigger" disabled>
-      <Icon size={13} className={failed ? undefined : 'model-effort-loading-icon'}/>
-      <span className="model-effort-name">{label}</span>
+      <Icon size={13} className={unavailable ? undefined : 'model-effort-loading-icon'}/>
+      <span className="model-effort-name" title={`${identity || label}${level ? ` · ${level}` : ''}${identity ? ` · ${label}` : ''}`}>
+        {identity || label}{level ? ` · ${level}` : ''}</span>
     </button>
   </div>;
 }

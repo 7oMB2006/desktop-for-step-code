@@ -166,6 +166,26 @@ export class WindowComposerClient {
       if (record.dirty) void this.flushRecord(record).catch(reason => this.error(String(reason)));
     }
   }
+  track(owner: ComposerOwner) { this.record(owner); }
+  conflict(owner: ComposerOwner) { return this.records.get(composerKey(owner))?.conflict; }
+  async takeCold(owner: ComposerOwner, navigation: number, expected: ComposerValue, valid: () => boolean) {
+    const record = this.record(owner);
+    const version = record.version;
+    await this.flushRecord(record);
+    if (!valid()) return;
+    if (record.version !== version || !same(record.value, expected) || !record.confirmed
+      || record.taking || !this.bridge?.coldComposerTake)
+      throw new Error('Composer changed; review the current draft before sending');
+    record.taking = { revision: record.confirmed.revision, version };
+    try {
+      const result = await this.bridge.coldComposerTake(record.owner, record.confirmed.revision, navigation);
+      this.accept(result.snapshot, record);
+    } finally {
+      record.taking = undefined;
+      this.changed();
+      if (record.dirty) void this.flushRecord(record).catch(reason => this.error(String(reason)));
+    }
+  }
   async restore(receipt: ComposerReceipt) {
     const record = this.record(receipt.owner);
     await this.flushRecord(record).catch(() => {});

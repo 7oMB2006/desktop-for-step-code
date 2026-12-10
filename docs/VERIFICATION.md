@@ -14428,6 +14428,24 @@ On December 10, 2026, both checks passed on Windows x64 source Electron 44.4.5
 with the freshly staged pinned v018 runtime. This handoff did not build or test
 a packaged candidate, run a real model, or verify macOS.
 
+#### File preview drop, tabs, and text zoom
+
+From `Desktop/` after the source build and runtime staging, run
+`node scripts/verify-file-preview-interaction.mjs`. Set
+`DESKTOP_FILE_PREVIEW_EVIDENCE` to a dedicated evidence root. The interaction
+script creates a unique run directory; for `verify-file-preview.mjs`, provide
+a different, empty evidence directory because that script uses fixed filenames.
+
+This test launches the real Electron app with a disposable no-focus profile.
+Chromium CDP `Input.dispatchDragEvent` supplies real disk paths outside the
+test workspace and delivers a trusted file event to the production preload,
+IPC and reader. A separately constructed script `File` and a URL-only drag must
+not open a preview. This does not certify a Windows Explorer or macOS Finder
+drag; verify that with a manual drag to the isolated app, not the daily app.
+The test also covers folder and malformed skips, scoped grants, narrow/wide tab
+layout, restored reading mode and position, keyboard focus and close behavior,
+text scale and resets, and unchanged chat and PDF sizing.
+
 ### Proposed Session and Greetings
 
 The 2026-10-07 new-session page holds an in-memory proposal. Opening New inherits the viewed project, and the searchable picker offers remembered projects, a native directory chooser and independent mode. Leaving before the first send creates neither a worker nor a persisted conversation or independent folder. Model, permission and thinking selections are available before creation.

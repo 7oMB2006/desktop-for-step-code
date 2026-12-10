@@ -156,7 +156,7 @@ try {
   await assert.rejects(page.evaluate(({ runtimeId, picked }) => window.desktop.fileOpen({ runtimeId, path: picked }), { runtimeId, picked }), /outside/);
   await assert.rejects(page.evaluate(() => window.desktop.fileOpen({ grantId: 'not-a-file-grant' })), /Unknown file permission/);
   await button('打开文件').click();
-  await panel.getByText('picked.docx', { exact: true }).waitFor();
+  await panel.locator('.file-preview-identity strong').filter({ hasText: 'picked.docx' }).waitFor();
   await assertDecoded('内嵌插图', 2);
   assert.deepEqual(await readFile(picked), pickedBytes);
   const filters = await app.evaluate(() => globalThis.visualPreviewFixture.filters);

@@ -170,7 +170,8 @@ import { FilePreviewPanel } from './FilePreviewPanel';
 import { FileOpeningContext } from './FileOpening';
 import { RightPanelHandle } from './RightPanelHandle';
 import type { RightPanelWidth } from './RightPanelWidthControl';
-import type { FilePreviewData, FileTarget } from './contracts';
+import type { FilePreviewData, FilePreviewDropIssue, FileTarget } from './contracts';
+import { MAX_FILE_PREVIEW_TABS, type FilePreviewTab } from './file-preview-interaction';
 import { SubagentPanel } from './SubagentPanel';
 import { backgroundAgentPresentation } from './BackgroundAgentPresentation';
 import type { BackgroundAgentSelection } from './background-agents';
@@ -607,9 +608,27 @@ function App() {
   const [statusRevision, setStatusRevision] = useState(0);
   type ExpandableRightPanel = 'context' | 'review' | 'terminal' | 'browser' | 'plugin-sidebar' | 'file' | 'subagent' | 'btw';
   const [expandedRightPanel, setExpandedRightPanel] = useState<ExpandableRightPanel | null>(null);
-  const [filePreview, setFilePreview] = useState<{ file: FilePreviewData; owner?: string }>();
-  const previewFile = filePreview?.file.pastedText && (navigationTarget || filePreview.owner !== panelOwner)
-    ? undefined : filePreview?.file;
+  const previewOwnerFor = (snapshot: Snapshot) => JSON.stringify([composerKey(composerOwner(snapshot)),
+    workspaceKey(snapshot.projectPath ?? snapshot.preferences.workspace ?? '')]);
+  const previewOwner = previewOwnerFor(data);
+  type FileTabs = { owner: string; tabs: FilePreviewTab[]; active?: string; file?: FilePreviewData; loading?: boolean; error?: string };
+  const [fileTabs, setFileTabs] = useState<FileTabs>(() => ({ owner: previewOwner, tabs: [] }));
+  const fileTabsRef = useRef(fileTabs);
+  const tabReadSequence = useRef(0);
+  const saveFileTabs = useCallback((state: FileTabs) => {
+    fileTabsRef.current = state;
+    setFileTabs(state);
+  }, []);
+  const releaseDrops = useCallback((ids: string[]) => {
+    if (ids.length) void bridge?.releaseFilePreviewDrops?.(ids).catch(() => {});
+  }, []);
+  useLayoutEffect(() => {
+    if (fileTabsRef.current.owner === previewOwner) return;
+    releaseDrops(fileTabsRef.current.tabs.flatMap(tab => tab.dropId ? [tab.dropId] : []));
+    saveFileTabs({ owner: previewOwner, tabs: [] });
+  }, [previewOwner, releaseDrops, saveFileTabs]);
+  const currentFileTabs = !navigationTarget && fileTabs.owner === previewOwner ? fileTabs : undefined;
+  const previewFile = currentFileTabs?.file;
   const [browserWidth, setBrowserWidth] = useState<'standard' | 'wide'>('standard');
   const [pluginSidebarWidth, setPluginSidebarWidth] = useState<'standard' | 'wide'>('standard');
   const [receivedPluginSidebar, setPluginSidebar] = useState<PluginSidebarSnapshot>();
@@ -688,6 +707,78 @@ function App() {
     }
     return opened;
   };
+  const selectFilePreviewTab = useCallback(async (tab?: FilePreviewTab) => {
+    const before = fileTabsRef.current;
+    if (!bridge || !tab || !before.tabs.includes(tab) || navigationPending.current
+      || before.owner !== previewOwnerFor(latestData.current) || (before.active === tab.key && before.file)) return;
+    const sequence = ++tabReadSequence.current;
+    const current = () => !navigationPending.current && before.owner === previewOwnerFor(latestData.current)
+      && sequence === tabReadSequence.current && fileTabsRef.current.active === tab.key && fileTabsRef.current.loading;
+    saveFileTabs({ ...before, active: tab.key, file: undefined, loading: true, error: undefined });
+    try {
+      const result = await bridge.fileOpen(tab.target, 'preview');
+      if (current() && result?.destination === 'preview') saveFileTabs({ ...fileTabsRef.current, file: result.file, loading: false });
+    } catch (error) {
+      if (current()) saveFileTabs({ ...fileTabsRef.current, loading: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  }, [saveFileTabs]);
+  const closeFilePreviewTab = useCallback((key: string) => {
+    const state = fileTabsRef.current;
+    const index = state.tabs.findIndex(tab => tab.key === key);
+    if (index < 0) return;
+    const removed = state.tabs[index];
+    const tabs = state.tabs.filter(tab => tab !== removed);
+    const active = state.active === key;
+    if (active) tabReadSequence.current++;
+    saveFileTabs(active ? { owner: state.owner, tabs } : { ...state, tabs });
+    if (removed.dropId) releaseDrops([removed.dropId]);
+    if (active) void selectFilePreviewTab(tabs[index] ?? tabs[index - 1]);
+  }, [saveFileTabs, selectFilePreviewTab, releaseDrops]);
+  const [fileDropFeedback, setFileDropFeedback] = useState<{ owner: string; issues: FilePreviewDropIssue[] }>();
+  const acceptFileDrop = useRef<(event: import('./contracts').FilePreviewDropEvent) => void>(() => {});
+  const pendingFileDrops = useRef(new Map<number, string>());
+  useLayoutEffect(() => {
+    pendingFileDrops.current.clear();
+  }, [previewOwner, navigationTarget, rightPanel, details]);
+  acceptFileDrop.current = ({ id, result }) => {
+    if (!result) {
+      if (!navigationPending.current && rightPanel === 'file' && !details)
+        pendingFileDrops.current.set(id, previewOwnerFor(latestData.current));
+      setFileDropFeedback(undefined);
+      return;
+    }
+    const owner = pendingFileDrops.current.get(id);
+    pendingFileDrops.current.delete(id);
+    const state = fileTabsRef.current;
+    const discarded = new Set(result.files.map(file => file.id));
+    if (!owner || navigationPending.current || owner !== previewOwnerFor(latestData.current)
+      || state.owner !== owner || rightPanel !== 'file' || details) {
+      releaseDrops([...discarded].filter(id => !state.tabs.some(tab => tab.dropId === id)));
+      return;
+    }
+    const tabs = [...state.tabs];
+    const issues = [...result.issues];
+    let next: FilePreviewTab | undefined;
+    for (const file of result.files) {
+      const key = workspaceKey(file.path);
+      const existing = tabs.find(tab => tab.key === key);
+      if (existing) {
+        if (existing.dropId === file.id) discarded.delete(file.id);
+        next = existing;
+      } else if (tabs.length < MAX_FILE_PREVIEW_TABS) {
+        next = { key, name: file.name, path: file.path, target: { grantId: file.id }, dropId: file.id };
+        tabs.push(next);
+        discarded.delete(file.id);
+      } else issues.push({ name: file.name, reason: 'too-many' });
+    }
+    releaseDrops([...discarded]);
+    if (issues.length) setFileDropFeedback({ owner, issues });
+    if (next) {
+      saveFileTabs({ ...state, tabs });
+      void selectFilePreviewTab(next);
+    }
+  };
+  useEffect(() => bridge?.onFilePreviewDrop?.(event => acceptFileDrop.current(event)), []);
   const openFile = useCallback(async (target?: FileTarget, destination?: string, toggle = true) => {
     if (navigationPending.current) return;
     if (isMini) { await handoff('file', { target, destination }); return; }
@@ -703,16 +794,25 @@ function App() {
     if (!stillCurrent() || !result || result.destination === 'external') return;
     setDetails('');
     if (result.destination === 'preview') {
-      const same = previewFile && (previewFile.pastedText || result.file.pastedText
-        ? previewFile.id === result.file.id : workspaceKey(previewFile.path) === workspaceKey(result.file.path));
-      if (toggle && target && same && rightPanel === 'file' && !details) { setRightPanel(null); return; }
-      setFilePreview({ file: result.file, owner: result.file.pastedText ? composerKey(composerOwner(source)) : undefined });
+      const state = fileTabsRef.current;
+      if (state.owner !== previewOwnerFor(source) || state.owner !== previewOwnerFor(latestData.current)) return;
+      const file = result.file;
+      const key = file.pastedText ? `paste:${file.id}` : workspaceKey(file.path);
+      const existing = state.tabs.find(tab => tab.key === key);
+      if (!existing && state.tabs.length === MAX_FILE_PREVIEW_TABS)
+        throw new Error(source.preferences.language === 'zh' ? '文件标签已满，请先关闭一个标签。' : 'File tabs are full. Close a tab first.');
+      if (file.pastedText && toggle && existing && state.active === key && rightPanel === 'file' && !details) { setRightPanel(null); return; }
+      const tab: FilePreviewTab = { key, name: file.name, path: file.pastedText ? undefined : file.path,
+        target: file.pastedText ? target! : { grantId: file.id }, dropId: existing?.dropId === file.id ? file.id : undefined };
+      if (existing?.dropId && existing.dropId !== tab.dropId) releaseDrops([existing.dropId]);
+      tabReadSequence.current++;
+      saveFileTabs({ owner: state.owner, tabs: existing ? state.tabs.map(item => item === existing ? tab : item) : [...state.tabs, tab], active: key, file });
       setRightPanel('file');
     } else {
       const same = before?.activeId === result.browser.activeId;
       setRightPanel(toggle && same && rightPanel === 'browser' && !details ? null : 'browser');
     }
-  }, [rightPanel, details, previewFile]);
+  }, [rightPanel, details, releaseDrops, saveFileTabs]);
   const openWeb = useCallback(async (address: string, toggle = true) => {
     if (navigationPending.current) return;
     if (isMini) { await handoff('web', { address }); return; }
@@ -2013,10 +2113,7 @@ function App() {
   const removeAttachment = (item: ComposerAttachment, index: number) => {
     setAttachments(value => value.filter((entry, n) => item.kind === 'file' ? entry.kind !== 'file' || entry.id !== item.id : n !== index));
     if (item.kind === 'file' && item.source === 'paste' && pasteOwner) {
-      if (previewFile?.pastedText && previewFile.id === item.id) {
-        setFilePreview(undefined);
-        if (rightPanel === 'file') closeRightPanel();
-      }
+      closeFilePreviewTab(`paste:${item.id}`);
       void pastedText.release(pasteOwner, item.id).catch(() => {});
     }
   };
@@ -3562,7 +3659,10 @@ function App() {
         if (value !== 'fullscreen') setPluginSidebarWidth(value);
         setExpandedRightPanel(value === 'fullscreen' ? 'plugin-sidebar' : null);
       }}/>
-    <FilePreviewPanel file={previewFile} open={visibleRightPanel === 'file' && !details}
+    <FilePreviewPanel file={previewFile} tabs={currentFileTabs?.tabs ?? []} active={currentFileTabs?.active} owner={previewOwner}
+      loading={currentFileTabs?.loading} loadError={currentFileTabs?.error} onSelectTab={selectFilePreviewTab} onCloseTab={closeFilePreviewTab}
+      dropIssues={fileDropFeedback?.owner === previewOwner ? fileDropFeedback.issues : undefined}
+      clearDropIssues={() => setFileDropFeedback(undefined)} open={visibleRightPanel === 'file' && !details}
       replaced={Boolean(details) || (visibleRightPanel !== null && visibleRightPanel !== 'file')}
       overlay={!summarySpace} expanded={inspectorExpanded && visibleRightPanel === 'file'} language={data.preferences.language}
       width={data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}

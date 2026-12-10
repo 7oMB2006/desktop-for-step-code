@@ -259,6 +259,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   onUpdateEvent(callback: (state: AppUpdateState) => void): () => void;
   fileOpen(target?: FileTarget, destination?: string, browserContext?: number): Promise<FileOpenResult | null>;
   fileOpenOptions(target: FileTarget): Promise<FileOpeningOptions>;
+  onFilePreviewDrop?(callback: (event: FilePreviewDropEvent) => void): () => void;
+  releaseFilePreviewDrops?(ids: string[]): Promise<void>;
   browserOpenLink(address: string, context?: number): Promise<BrowserSnapshot>;
   artifactFiles(runtimeId: string, paths: string[]): Promise<ArtifactFile[]>;
   conversationImage(runtimeId: string, sessionId: string, reference: string): Promise<string | null>;
@@ -428,6 +430,9 @@ export type FilePreviewContent = { path: string; name: string; size: number; pas
     ({ document: DocxContent; reason?: never } | { document?: never; reason: 'size' | 'document' }))
 );
 export type FilePreviewData = FilePreviewContent & { id: string };
+export type DroppedFilePreview = { id: string; path: string; name: string };
+export type FilePreviewDropIssue = { name?: string; reason: 'native' | 'too-many' | 'regular' | 'unsupported' | 'sensitive' | 'unreadable' | 'context' };
+export type FilePreviewDropEvent = { id: number; result?: { files: DroppedFilePreview[]; issues: FilePreviewDropIssue[] } };
 export type FileOpenResult = { destination: 'preview'; file: FilePreviewData }
   | { destination: 'browser'; browser: BrowserSnapshot } | { destination: 'external' };
 export type BrowserAction = 'navigate' | 'back' | 'forward' | 'reload' | 'stop' | 'stopTesting' | 'external' | 'zoomIn' | 'zoomOut' | 'zoomReset';

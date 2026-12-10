@@ -7,7 +7,76 @@ import { FilePreviews, readPreview, fileMode, canOpenExternally, inlineFileExten
 import { LocalPagePreview } from '../electron/local-page-preview';
 import { parsePreviewTable, tableColumnLimit, tableRowLimit } from '../src/file-preview-table';
 import { readDocx } from '../electron/docx-preview';
+import { previewTabPathHint, previewZoomAction, stepPreviewZoom, type FilePreviewTab } from '../src/file-preview-interaction';
 import { createDocx, createZip, png } from './fixtures/docx-preview.mjs';
+
+test('drop permission is read-only and confined to the active preview owner', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'file-preview-drop-'));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const code = join(root, 'sample.c');
+  await Promise.all([
+    writeFile(code, 'int main(void) { return 0; }'),
+    writeFile(join(root, '.env'), 'KEY=fixture'),
+    writeFile(join(root, 'page.html'), '<p>not a file preview</p>'),
+    writeFile(join(root, 'bad.docx'), 'not DOCX'),
+  ]);
+  const files = new FilePreviews(() => root);
+  const open = (path: string) => files.acceptDrop(path, 'a', () => true);
+  files.selectDropOwner('a');
+  if (process.platform === 'win32') {
+    const remote = await open('\\\\invalid.example\\share\\sample.c');
+    assert.equal('reason' in remote && remote.reason, 'native');
+  }
+  for (const [path, reason] of [[root, 'regular'], ['sample.c', 'native'], [join(root, '.env'), 'sensitive'],
+    [join(root, 'page.html'), 'unsupported'], [join(root, 'bad.docx'), 'unreadable']] as const) {
+    const result = await open(path);
+    assert.equal('reason' in result && result.reason, reason);
+  }
+  const grant = await open(code);
+  assert.ok('id' in grant);
+  assert.deepEqual(await open(code), grant);
+  assert.equal((await files.resolve({ grantId: grant.id }, 'a')).dropped, true);
+  await assert.rejects(files.resolve({ grantId: grant.id }), /Unknown file permission/);
+  await assert.rejects(files.resolve({ grantId: grant.id }, 'b'), /Unknown file permission/);
+  const picker = await files.grant(code);
+  assert.notEqual(picker.id, grant.id);
+  files.releaseDrops([grant.id]);
+  await assert.rejects(files.resolve({ grantId: grant.id }, 'a'), /Unknown file permission/);
+  assert.equal((await files.resolve({ grantId: picker.id })).path, picker.path);
+  const grant2 = await open(code);
+  assert.ok('id' in grant2);
+  files.selectDropOwner('b');
+  files.selectDropOwner('a');
+  await assert.rejects(files.resolve({ grantId: grant2.id }, 'a'), /Unknown file permission/);
+  const stale = await files.acceptDrop(code, 'a', () => false);
+  assert.equal('reason' in stale && stale.reason, 'context');
+});
+
+test('preview zoom uses platform modifiers, bounded steps, and an exact reset', () => {
+  const key = { key: '+', ctrlKey: true, metaKey: false, altKey: false, isComposing: false };
+  assert.equal(previewZoomAction(key, false), 'in');
+  assert.equal(previewZoomAction({ ...key, key: '=' }, false), 'in');
+  assert.equal(previewZoomAction({ ...key, key: '-' }, false), 'out');
+  assert.equal(previewZoomAction({ ...key, key: '0' }, false), 'reset');
+  assert.equal(previewZoomAction({ ...key, altKey: true }, false), undefined);
+  assert.equal(previewZoomAction({ ...key, isComposing: true }, false), undefined);
+  assert.equal(previewZoomAction(key, true), undefined);
+  assert.equal(previewZoomAction({ ...key, ctrlKey: false, metaKey: true }, true), 'in');
+  assert.equal(stepPreviewZoom(100, 'in'), 110);
+  assert.equal(stepPreviewZoom(110, 'in'), 125);
+  assert.equal(stepPreviewZoom(125, 'out'), 110);
+  assert.equal(stepPreviewZoom(80, 'out'), 80);
+  assert.equal(stepPreviewZoom(200, 'in'), 200);
+  assert.equal(stepPreviewZoom(200, 'reset'), 100);
+});
+
+test('same-name tabs use the shortest directory suffix that distinguishes them', () => {
+  const tabs: FilePreviewTab[] = ['C:\\project\\client\\src\\example.c', 'C:\\project\\server\\src\\example.c',
+    'C:\\project\\docs\\example.c', 'C:\\project\\example.txt'].map((path, index) => ({
+    key: path, path, name: path.split('\\').at(-1)!, target: { grantId: String(index) },
+  }));
+  assert.deepEqual(tabs.map(tab => previewTabPathHint(tab, tabs)), ['client/src', 'server/src', 'docs', undefined]);
+});
 
 test('file chooser permissions do not grant arbitrary reference paths', async () => {
   const root = await mkdtemp(join(tmpdir(), 'file-preview-boundary-'));

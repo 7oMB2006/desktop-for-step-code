@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat, open } from 'node:fs/promises';
-import { basename, extname } from 'node:path';
+import { basename, extname, isAbsolute } from 'node:path';
 import { artifactFile } from './artifact-files';
 import { imageMime } from './attachment-utils';
 import { rasterPreviewWithinBudget } from './raster-preview-budget';
 import { readDocx } from './docx-preview';
 import { sensitiveDiffPath } from '../src/review-source';
-import type { FilePreviewContent, FileTarget } from '../src/contracts';
+import { MAX_FILE_PREVIEW_TABS } from '../src/file-preview-interaction';
+import type { DroppedFilePreview, FilePreviewContent, FilePreviewDropIssue, FileTarget } from '../src/contracts';
 
 const textTypes = new Map(Object.entries({
   '.md': 'markdown', '.markdown': 'markdown', '.txt': 'text', '.json': 'json', '.jsonl': 'json',
@@ -105,7 +106,48 @@ export async function readPreview(path: string): Promise<FilePreviewContent> {
 
 export class FilePreviews {
   private grants = new Map<string, { path: string; cwd?: string; reference?: string }>();
+  private drops = new Map<string, DroppedFilePreview>();
+  private dropOwner?: string;
   constructor(private workspace: (runtimeId: string) => string) {}
+  selectDropOwner(owner?: string) {
+    if (owner === this.dropOwner) return;
+    this.dropOwner = owner;
+    this.drops.clear();
+  }
+  releaseDrops(ids: string[]) {
+    for (const id of ids) this.drops.delete(id);
+  }
+  async acceptDrop(path: string, owner: string, current: () => boolean): Promise<DroppedFilePreview | FilePreviewDropIssue> {
+    const name = basename(path);
+    // Windows UNC and device paths are not local drive file selections.
+    const localPath = (value: string) => isAbsolute(value) && (process.platform !== 'win32' || /^[a-z]:[\\/]/i.test(value));
+    if (!localPath(path)) return { name, reason: 'native' };
+    let canonical: string;
+    try {
+      canonical = await realpath(path);
+      if (!localPath(canonical)) return { name, reason: 'native' };
+      if (!(await stat(canonical)).isFile()) return { name, reason: 'regular' };
+    } catch { return { name, reason: 'unreadable' }; }
+    if (sensitiveDiffPath(path) || sensitiveDiffPath(canonical)) return { name, reason: 'sensitive' };
+    const mode = fileMode(canonical);
+    if (mode === 'browser' || mode === 'external') return { name, reason: 'unsupported' };
+    if (!current() || this.dropOwner !== owner) return { name, reason: 'context' };
+    const already = [...this.drops.values()].find(file => file.path === canonical);
+    if (already) return already;
+    try {
+      const file = await readPreview(canonical);
+      if (file.mode === 'docx' && !file.document) return { name, reason: 'unreadable' };
+    }
+    catch { return { name, reason: 'unreadable' }; }
+    if (!current() || this.dropOwner !== owner) return { name, reason: 'context' };
+    const existing = [...this.drops.values()].find(file => file.path === canonical);
+    if (existing) return existing;
+    // Allow room for one incoming batch before the renderer reconciles its tab limit.
+    if (this.drops.size >= MAX_FILE_PREVIEW_TABS * 2) return { name, reason: 'too-many' };
+    const file = { id: randomUUID(), path: canonical, name: basename(canonical) };
+    this.drops.set(file.id, file);
+    return file;
+  }
   async grant(path: string, scope?: { cwd: string; reference: string }) {
     const canonical = await realpath(path);
     if (!(await stat(canonical)).isFile()) throw new Error('Not a regular file');
@@ -116,10 +158,17 @@ export class FilePreviews {
     this.grants.set(id, { path: canonical, ...scope });
     return { id, path: canonical };
   }
-  async resolve(target: FileTarget) {
+  async resolve(target: FileTarget, dropOwner?: string): Promise<{ id: string; path: string; dropped?: true }> {
     if (!target || typeof target !== 'object') throw new Error('Invalid file target');
     if ('pastedTextId' in target) throw new Error('Pasted text only supports the attachment preview');
     if ('grantId' in target) {
+      const dropped = dropOwner !== undefined && dropOwner === this.dropOwner && this.drops.get(target.grantId);
+      if (dropped) {
+        if (await realpath(dropped.path) !== dropped.path || !(await stat(dropped.path)).isFile())
+          throw new Error('Selected file target changed');
+        if (dropOwner !== this.dropOwner || this.drops.get(dropped.id) !== dropped) throw new Error('Unknown file permission');
+        return { id: dropped.id, path: dropped.path, dropped: true };
+      }
       const grant = typeof target.grantId === 'string' && this.grants.get(target.grantId);
       if (!grant) throw new Error('Unknown file permission');
       if (grant.cwd && grant.reference) {

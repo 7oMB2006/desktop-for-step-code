@@ -71,6 +71,28 @@ and themed hover and keyboard focus. Keep the selection underline separate from
 the hover surface; browser and terminal close buttons remain separate targets.
 Compact inspectors can reduce horizontal padding without removing the focus ring.
 
+## Right-Rail File Preview
+
+Keep a single file in the existing compact identity row. Show the shared text
+tabs when more than one file is open. Reopening a file selects its existing tab;
+same-name tabs display the shortest distinguishing folder suffix. Arrow keys,
+Home and End select tabs, and Delete closes the focused tab. Closing the active
+tab selects its next neighbor, otherwise the previous one. Closing the last
+returns focus to the chooser. Retain metadata and reading state per tab, but load
+only the selected file's content. A different conversation or project starts
+with an empty preview context; no tabs or text scale persist across restarts.
+
+An open File Preview accepts trusted native, local regular file drops in either
+the empty or occupied state. Highlight only during a file drag and report
+skipped files in the panel. Drops are read-only, do not route to the browser or
+composer, and do not launch file associations. The existing chooser and chat
+and delivery links retain their opening policies. At most 16 tabs are open per
+context. Preview text, including SVG source, CSV/TSV cells and DOCX text, can be
+scaled from 80% to 200% without changing the chat typography. The toolbar's
+percentage resets to 100%. Ctrl on Windows or Cmd on macOS plus `+`, `=`, `-`,
+or `0` applies only while the text preview owns focus. PDF and image sizes are
+controlled by their existing preview modes.
+
 ## Desktop Hooks
 
 Settings > Hooks lists project-scoped event handlers and required protections,

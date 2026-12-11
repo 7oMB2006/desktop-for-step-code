@@ -14,7 +14,10 @@ import { executeWithLog } from './ci-macos.mjs';
 const files = readdirSync(new URL('../Desktop/scripts/', import.meta.url)).filter(file => /^verify-.*\.mjs$/.test(file));
 test('macOS inherits shared feature coverage with only explicit native exclusions', () => {
   validateMacosInventory(files);
-  assert.deepEqual(Object.keys(macosExclusions), ['verify-windows-commands.mjs', 'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs']);
+  assert.deepEqual(Object.keys(macosExclusions), ['verify-cold-submission-electron.mjs', 'verify-windows-commands.mjs',
+    'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs']);
+  assert.ok(acceptanceGroups.sessions.includes('verify-cold-submission-electron.mjs'));
+  assert.match(macosExclusions['verify-cold-submission-electron.mjs'], /Windows x64 resident-runtime package/);
   assert.match(macosExclusions['verify-plugin-update-electron.mjs'], /Windows Job Object/);
   assert.match(macosExclusions['verify-task-workspaces.mjs'], /packaged macOS app/);
   const scripts = macosGroupScripts('all');

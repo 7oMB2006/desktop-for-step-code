@@ -231,8 +231,8 @@ export function SpeechInput({ bridge, language, disabled, statusTarget, onText, 
       <p>{t('录音期间，音频按停顿或约 4 秒的短片段发送至选定服务，每段可能消耗额度或产生费用；失败不自动切换计费渠道。DFSC 不保存录音，识别文字陆续追加到草稿，不自动发送。取消会丢弃未完成的片段，保留已写入文字。', 'While recording, audio is sent to the selected service in short segments at pauses or about every 4 seconds. Each request may consume quota or incur charges; there is no billing fallback. DFSC does not save recordings. Text is appended to your draft without being sent automatically. Cancel discards unfinished segments and keeps inserted text.')}</p>
       {consent?.source === 'follow' && consent.followAvailable && <p>{t(`当前使用 ${consent.followChannel === 'plan' ? 'Step Plan' : 'API'}（${consent.followRegion === 'global' ? '海外' : '国内'}），识别模型 stepaudio-2.5-asr。`,
         `Current route: ${consent.followChannel === 'plan' ? 'Step Plan' : 'API'} (${consent.followRegion === 'global' ? 'overseas' : 'China'}), model stepaudio-2.5-asr.`)}</p>}
-      <div className="button-row"><button disabled={accepting} onClick={() => { setConsent(undefined); trigger.current?.focus(); }}>{t('取消', 'Cancel')}</button>
-        <button className="primary" disabled={accepting} onClick={() => {
+      <div className="button-row"><button disabled={disabled || accepting} onClick={() => { setConsent(undefined); trigger.current?.focus(); }}>{t('取消', 'Cancel')}</button>
+        <button className="primary" disabled={disabled || accepting} onClick={() => {
           if (!consent || accepting) return;
           setAccepting(true);
           void bridge.acknowledgeSpeech(consent.revision).then(next => {

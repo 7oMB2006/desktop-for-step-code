@@ -94,6 +94,7 @@ export const acceptanceGroups = {
     'verify-session-concurrency.mjs',
     'verify-task-workspaces.mjs',
     'verify-session-navigation.mjs',
+    'verify-cold-submission-electron.mjs',
     'verify-feedback-electron.mjs',
     'verify-session-reading.mjs',
     'verify-session-startup.mjs',
@@ -367,6 +368,7 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
 // macOS inherits shared coverage except explicit native or source-only probes.
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
+  'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
   'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',

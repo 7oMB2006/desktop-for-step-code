@@ -158,6 +158,8 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
     const rendererGenerations = { get: () => state.generation };
     const miniNavigation = { get busy() { return state.miniBusy; } };
     const runtimes = { workers: new Map() }, selectedRuntime = () => undefined, text = value => value;
+    const coldNavigations = new Map();
+    const detachColdNavigation = surface => coldNavigations.delete(surface);
     const composers = { submit: async (_receipt, _owner, execute) => { state.submissions++; return execute(); } };
     const canApplyProviders = () => true;
     const diagnoseCapabilityMutation = async (_method, _input, action) => {
@@ -1082,8 +1084,10 @@ for (const exitConfirmed of [true, false]) {
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
-      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0,
+      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], detached: [], externalShutdowns: 0,
         externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0, frontendsClosed: 0 };
+      const coldSubmissions = { count: 0 };
+      const detachColdNavigation = surface => state.detached.push(surface);
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop, network = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
@@ -1111,6 +1115,7 @@ for (const exitConfirmed of [true, false]) {
     f.start();
     await settled;
     assert.equal(f.state.prevented, 1);
+    assert.deepEqual(f.state.detached, ['main', 'mini']);
     assert.equal(f.state.quits, exitConfirmed ? 1 : 0);
     assert.equal(f.state.errors, exitConfirmed ? 0 : 1);
     assert.deepEqual(f.state.diagnostics, exitConfirmed ? [] : [{ kind: 'quit-failure', stage: 'services' }]);
@@ -1150,6 +1155,8 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
+      const detached = [], coldSubmissions = { count: 0 };
+      const detachColdNavigation = surface => detached.push(surface);
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop;
       const network = { async stop() { events.push('network-stopped'); } };
@@ -1177,12 +1184,13 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       const emit = () => { events.push('error'); finished(); };
       const app = { quit() { events.push('quit'); finished(); } };
       const handler = ${beforeQuit.arguments[1].getText(file)};
-      return { start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
+      return { detached, start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
     const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution);
     f.start();
     assert.equal(f.pending(), true);
+    assert.deepEqual(f.detached, ['main', 'mini'], 'Close cold navigation on both surfaces before draining the writer');
     await Promise.resolve();
     assert.equal(events.length, 0, 'No service may stop while a capability write is pending');
     release();

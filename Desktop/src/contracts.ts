@@ -44,6 +44,10 @@ export interface Snapshot { statusAccount?: StatusAccount }
 export interface Snapshot { estimate?: import('./usage-estimates').SessionEstimate; quitReview?: import('./quit-confirmation').QuitReviewState }
 export interface Session { id: string; path: string; cwd: string; workspacePath?: string; name?: string; automaticTitle?: string; firstMessage: string; created?: string; modified: string; messageCount: number; independent?: boolean }
 export interface SessionReading { sessionId: string; version?: string; messages: Message[]; modelChanges?: ModelChange[] }
+export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider'>; modelName?: string; thinkingLevel?: string; permissionPreset?: PermissionPreset; unavailable?: boolean }
+export type ColdSubmissionStatus = 'waiting' | 'submitting' | 'uncertain' | 'accepted' | 'cancelled' | 'restored' | 'discarded' | 'failed';
+export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission';
+export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus; reason?: ColdSubmissionFailure }
 export interface SessionReadingUnavailable {
   sessionId: string;
   unavailable: 'source-limit' | 'response-limit' | 'node-limit' | 'future-format' | 'changed' | 'queue-timeout' | 'timeout' | 'unavailable';
@@ -333,6 +337,11 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   renameSession(id: string, name: string): Promise<void>;
   changeSessionLabel(id: string, action: import('./session-labels').SessionLabelAction): Promise<string>;
   navigateSession(id: string, selectionRevision?: number): Promise<Snapshot | null>;
+  sessionSelectionPreview(id: string, revision: number): Promise<SessionSelectionPreview>;
+  coldComposerTake(owner: import('./window-conversation').ComposerOwner, revision: number, navigation: number): Promise<{ snapshot: import('./window-conversation').ComposerSnapshot }>;
+  coldCancel(sessionId: string): Promise<void>;
+  coldSubmissionState(sessionId: string): Promise<ColdSubmissionUpdate | undefined>;
+  coldResolve(sessionId: string, restore: boolean): Promise<void>;
   sessionReading(id: string): Promise<SessionReading | null>;
   sessionReading(id: string, selectionRevision: number): Promise<SessionReadingResult>;
   cancelSessionReading(selectionRevision: number): Promise<void>;

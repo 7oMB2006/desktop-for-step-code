@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { parseHTML } from 'linkedom';
 
 const assets = new URL('../src/assets/providers/', import.meta.url).href;
-const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPlaceholder, wheeledEffortIndex } = await (async () => {
+const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPicker, wheeledEffortIndex } = await (async () => {
   const hook = registerHooks({ load(url, context, next) {
     if (!url.startsWith(assets) || !url.endsWith('.svg')) return next(url, context);
     const asset = `data:image/svg+xml;base64,${readFileSync(new URL(url)).toString('base64')}`;
@@ -16,20 +16,43 @@ const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPlaceho
   try { return await import('../src/ModelEffortPicker'); }
   finally { hook.deregister(); }
 })();
+const renderPicker = (options: Partial<Parameters<typeof ModelEffortPicker>[0]>) =>
+  parseHTML(renderToStaticMarkup(createElement(ModelEffortPicker, { language: 'en', models: [], levels: [],
+    disabled: false, onModel: async () => {}, onEffort: async () => {}, ...options }))).document;
 
-test('navigation placeholders are disabled, localized and contain no model or effort selection', () => {
+test('only an in-flight local lookup spins; an unknown or failed model remains unconfirmed', () => {
   for (const language of ['zh', 'en'] as const) {
-    for (const failed of [false, true]) {
-      const { document } = parseHTML(renderToStaticMarkup(createElement(ModelEffortPlaceholder, { language, failed })));
-      const root = document.querySelector('.model-effort-placeholder')!;
-      assert.equal(root.getAttribute('aria-hidden'), 'true', 'The shared navigation status announces restoration');
+    for (const [failed, loading] of [[false, true], [false, false], [true, true]]) {
+      const root = renderPicker({ language, preview: { failed, loading } }).querySelector('.model-effort')!;
       assert.ok(root.querySelector('button[disabled]'));
-      assert.equal(root.textContent, language === 'zh' ? failed ? '模型未就绪' : '正在恢复模型'
-        : failed ? 'Model unavailable' : 'Restoring model');
-      assert.equal(root.querySelector('.model-effort-loading-icon') !== null, !failed);
+      assert.equal(root.textContent, language === 'zh' ? failed ? '模型未就绪' : loading ? '正在读取模型' : '模型待确认'
+        : failed ? 'Model unavailable' : loading ? 'Reading saved model' : 'Model not confirmed');
+      assert.equal(root.querySelector('.model-effort-loading-icon') !== null, loading && !failed);
       assert.equal(root.querySelector('.model-effort-level, .model-effort-popover'), null);
     }
   }
+});
+
+test('persisted model and effort display independently of connection or composer readiness', () => {
+  const model = { id: 'target', provider: 'desktop-custom-target' };
+  for (const [selection, name, level] of [
+    [{ model, modelName: 'Target', sessionId: 'b' }, 'Target', undefined],
+    [{ model, thinkingLevel: 'high', sessionId: 'b' }, 'Model not confirmed', 'high'],
+    [{ model, modelName: 'Target', thinkingLevel: 'low', sessionId: 'b' }, 'Target', 'low'],
+  ] as const) {
+    const document = renderPicker({ preview: { selection }, level: 'max' });
+    assert.equal(document.querySelector('.model-effort-name')?.textContent, name);
+    assert.equal(document.querySelector('.model-effort-name')?.getAttribute('title'), name);
+    assert.equal(document.querySelector('.model-effort-level')?.textContent, level);
+    assert.equal(document.querySelector('.model-effort-loading-icon'), null);
+  }
+});
+
+test('a custom model without a friendly name never exposes its ID in the live picker trigger', () => {
+  const model = { id: 'hidden-id', provider: 'desktop-custom-target', name: 'hidden-id' } as Parameters<typeof ModelEffortPicker>[0]['model'];
+  const name = renderPicker({ model }).querySelector('.model-effort-name');
+  assert.equal(name?.textContent, 'Model not confirmed');
+  assert.equal(name?.getAttribute('title'), 'Model not confirmed');
 });
 
 test('localized effort labels preserve every upstream level and unknown values', () => {

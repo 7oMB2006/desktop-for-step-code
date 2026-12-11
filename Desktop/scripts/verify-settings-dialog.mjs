@@ -104,11 +104,16 @@ try {
     await tooltip.waitFor({ state: 'hidden' });
     await help.hover();
     await tooltip.waitFor();
-    await titleSwitch.uncheck();
-    await page.waitForFunction(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles === false);
-    assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, false);
-    await titleSwitch.check();
-    await page.waitForFunction(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles === true);
+    for (const enabled of [false, true]) {
+      await titleSwitch.setChecked(enabled);
+      // A snapshot can see the in-memory value while the atomic file replacement is still pending.
+      await page.waitForFunction(async expected => {
+        const input = document.querySelector('[data-settings-anchor="auto-session-title"] input');
+        return input?.checked === expected && !input.hasAttribute('aria-disabled')
+          && (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles === expected;
+      }, enabled);
+      assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, enabled);
+    }
     const threshold = page.getByRole('spinbutton', { name: '触发比例百分比', exact: true });
     await threshold.waitFor();
     const before = await page.evaluate(() => window.desktop.compactionSettings());

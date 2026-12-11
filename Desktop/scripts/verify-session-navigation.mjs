@@ -71,6 +71,7 @@ const app = await electron.launch({ ...(executablePath ? { executablePath } : { 
 const errors = [];
 const modelChecks = [];
 const modelObservations = [];
+let readingHandoff;
 let phase = 'startup';
 const waitForTrimmedResidents = async page => {
   const deadline = Date.now() + 15000;
@@ -122,15 +123,17 @@ try {
       if (!document.querySelector('.session-navigation-pending')) { previous = undefined; return; }
       const value = {
         title: document.querySelector('.window-session-title')?.textContent,
-        selection: document.querySelector('.composer-tools .model-effort:not(.model-effort-placeholder)')?.textContent ?? null,
-        placeholder: document.querySelector('.model-effort-placeholder')?.textContent,
+        selection: document.querySelector('.composer-tools .model-effort:not([data-selection])')?.textContent ?? null,
+        placeholder: document.querySelector('.model-effort[data-selection] .model-effort-name')?.textContent,
+        effort: document.querySelector('.model-effort[data-selection] .model-effort-level')?.textContent,
+        readiness: document.querySelector('.session-reading-status')?.textContent,
       };
       const signature = JSON.stringify(value);
       if (signature === previous) return;
       previous = signature;
       window.navigationModelReports.push(window.recordNavigationModel(value));
     });
-    window.navigationModelObserver.observe(document, { subtree: true, childList: true, attributes: true });
+    window.navigationModelObserver.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
   };
   await page.addInitScript(observeModels);
   await page.evaluate(observeModels);
@@ -145,26 +148,33 @@ try {
     assert.equal(state.thinkingLevel, expected.level);
     assert.equal(await page.locator('.model-effort-trigger .model-effort-name').textContent(), expected.name);
     assert.equal(await page.locator('.model-effort-trigger .model-effort-level').textContent(), expected.label);
-    assert.equal(await page.locator('.model-effort-placeholder').count(), 0);
+    assert.equal(await page.locator('.model-effort[data-selection]').count(), 0);
     modelChecks.push(index);
   };
   const modelPlaceholder = async (failed = false) => {
-    const placeholder = page.locator('.model-effort-placeholder');
+    const placeholder = page.locator('.model-effort[data-selection]');
     await placeholder.waitFor({ state: 'visible' });
     assert.ok(await placeholder.locator('button').isDisabled());
-    assert.equal(await placeholder.locator('.model-effort-name').textContent(), failed ? '模型未就绪' : '正在恢复模型');
-    assert.equal(await page.locator('.composer-tools .model-effort:not(.model-effort-placeholder)').count(), 0);
-    assert.equal(await page.locator('.model-effort-popover, .model-effort-level').count(), 0);
-    assert.equal(await page.getByRole('button', { name: '模型与思考强度', exact: true }).count(), 0,
-      'The stale selection is absent from the accessibility tree too');
-    assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '正在恢复模型'));
+    const title = await page.locator('.window-session-title').textContent();
+    const index = Number(title?.match(/(\d+)$/)?.[1]);
+    const saved = modelFor(index);
+    const label = await placeholder.locator('.model-effort-name').textContent();
+    assert.ok([...(failed ? ['模型未就绪'] : ['正在读取模型', '模型待确认']), saved.name].includes(label),
+      `Unexpected target model preview: ${title}: ${label}`);
+    assert.equal(await page.locator('.composer-tools .model-effort:not([data-selection])').count(), 0);
+    assert.equal(await page.locator('.model-effort-popover').count(), 0);
+    assert.ok(await page.getByRole('button', { name: '模型与思考强度', exact: true }).isDisabled());
+    const level = await placeholder.locator('.model-effort-level').allTextContents();
+    if (level.length) assert.deepEqual(level, [saved.label]);
+    assert.ok(await page.getByRole('button', { name: '访问权限', exact: true }).isDisabled());
+    assert.ok(await page.getByRole('button', { name: '添加附件', exact: true }).isDisabled());
+    assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '运行时连接中'));
     const box = await placeholder.boundingBox();
     const layout = await placeholder.evaluate(element => {
       const style = getComputedStyle(element);
       return { width: Number.parseFloat(style.width), height: Number.parseFloat(style.height) };
     });
-    // CDP's float coordinates can yield 156.00003 for a 156px box at fractional scale.
-    assert.ok(layout.width > 80 && layout.width <= 156 && layout.height === 29
+    assert.ok(layout.width > 80 && layout.width <= 176 && layout.height === 29
       && Math.abs(box.width - layout.width) < 0.001 && Math.abs(box.height - layout.height) < 0.001,
     `Model placeholder must retain its fixed geometry: ${JSON.stringify({ box, layout })}`);
     assert.ok(await placeholder.evaluate(element => {
@@ -195,9 +205,8 @@ try {
     assert.equal(await page.locator('.composer > .composer-input').isDisabled(), false);
     const composer = page.getByRole('textbox', { name: '消息', exact: true });
     await composer.fill('Draft entered during cold recovery');
-    await composer.press('Enter');
     assert.equal(await composer.evaluate(element => element.value), 'Draft entered during cold recovery');
-    assert.ok(await page.locator('.composer-action-button').isDisabled(), 'Execution remains gated');
+    assert.ok(await page.locator('.composer-action-button').isEnabled(), 'Cold text can be pending before execution');
     const previewUser = page.locator('.session-reading-preview .message.user').last();
     await previewUser.hover();
     await previewUser.locator('.icon-button[aria-label="复制"]').click();
@@ -215,7 +224,8 @@ try {
       viewport.dispatchEvent(new WheelEvent('wheel'));
       viewport.scrollTop += article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 35;
       viewport.dispatchEvent(new Event('scroll'));
-      return article.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      return { top: article.getBoundingClientRect().top, viewportTop: viewport.getBoundingClientRect().top,
+        scrollTop: viewport.scrollTop };
     });
     const timestamp = new Date().toISOString();
     const extra = [
@@ -275,11 +285,17 @@ try {
         && saved.getAttribute('data-expanded') === 'true'
         && saved.textContent.includes('Saved reasoning stays readable');
     }), 'An expanded historical disclosure must stay expanded after handoff');
-    assert.ok(await page.evaluate(position => {
+    const after = await page.evaluate(() => {
       const viewport = document.querySelector('#conversation-scroll');
       const article = document.querySelector('.messages > article[data-message-index="12"]');
-      return Math.abs(article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - position) < 3;
-    }, position), 'First cold preview retains its reading anchor through runtime handoff');
+      return { top: article.getBoundingClientRect().top, viewportTop: viewport.getBoundingClientRect().top,
+        scrollTop: viewport.scrollTop };
+    });
+    readingHandoff = { before: position, after };
+    console.log('First cold reading positions:', JSON.stringify(readingHandoff));
+    // The readiness banner may move the viewport edge; the visible message
+    // stays at the same screen position, not at the same offset from that edge.
+    assert.ok(Math.abs(after.top - position.top) < 3, 'First cold preview retains its screen anchor through runtime handoff');
   } finally {
     await app.evaluate(({ ipcMain }) => {
       globalThis.navigationRelease?.();
@@ -505,7 +521,8 @@ try {
     viewport.dispatchEvent(new WheelEvent('wheel'));
     viewport.scrollTop += article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 35;
     viewport.dispatchEvent(new Event('scroll'));
-    return { offset: article.getBoundingClientRect().top - viewport.getBoundingClientRect().top };
+    return { screenTop: article.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top, scrollTop: viewport.scrollTop };
   });
   for (const index of [1, 2, 3, 4]) { await row(index).click(); await opened(index); }
   assert.ok(!(await page.evaluate(() => window.desktop.snapshot())).runtimes.some(runtime => runtime.sessionId === 'navigation-0'), 'Old idle worker must actually be recycled');
@@ -514,9 +531,11 @@ try {
     window.previewEvidence = [];
     const observer = new MutationObserver(() => {
       const preview = document.querySelector('.session-reading-preview');
+      const anchor = preview?.querySelector('article[data-message-index="12"]');
       if (preview) window.previewEvidence.push({
         inert: preview.inert, disabled: document.querySelector('.composer > .composer-input').disabled,
         text: preview.textContent.includes('Answer 0/'),
+        screenTop: anchor?.getBoundingClientRect().top,
       });
     });
     observer.observe(document.body, { subtree: true, childList: true, attributes: true });
@@ -530,9 +549,14 @@ try {
   const restored = await page.evaluate(() => {
     const viewport = document.querySelector('#conversation-scroll');
     const article = document.querySelector('.messages > article[data-message-index="12"]');
-    return article.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+    return { screenTop: article.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top, scrollTop: viewport.scrollTop };
   });
-  assert.ok(Math.abs(restored - reading.offset) < 3, `Reading anchor drifted: ${restored} vs ${reading.offset}`);
+  const previewTop = preview.findLast(value => value.text && Number.isFinite(value.screenTop))?.screenTop;
+  const recycledReading = { previous: reading, previewTop, restored };
+  console.log('Recycled reading positions:', JSON.stringify(recycledReading));
+  assert.ok(Number.isFinite(previewTop) && Math.abs(previewTop - reading.screenTop) < 3
+    && Math.abs(restored.screenTop - reading.screenTop) < 3, 'Recycled session retains its screen anchor in preview and live');
   await page.screenshot({ path: join(output, 'session-navigation-light.png') });
   phase = 'controlled draft preview and dual navigation/snapshot failure';
   await row(1).click();
@@ -577,7 +601,7 @@ try {
     assert.ok(await page.locator('.composer-action-button').isDisabled());
     const failedBox = await modelPlaceholder(true);
     await page.screenshot({ path: join(output, 'session-navigation-model-failed.png') });
-    assert.equal(failedBox.width, 156, 'Failure keeps the same fixed placeholder width');
+    assert.ok(Math.abs(failedBox.width - 176) < 0.001, 'Failure retains the standard picker width');
   } finally {
     await app.evaluate(({ ipcMain }) => {
       ipcMain.removeHandler('desktop');
@@ -726,10 +750,13 @@ try {
   await app.evaluate(({ ipcMain }) => {
     globalThis.navigationOriginalHandler = ipcMain._invokeHandlers.get('desktop');
     globalThis.navigationModelReleases = [];
+    globalThis.navigationPreviewReleases = [];
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
       if (method === 'navigateSession')
         await new Promise(resolve => globalThis.navigationModelReleases.push(resolve));
+      if (method === 'sessionSelectionPreview' && args[0] === 'navigation-4')
+        await new Promise(resolve => globalThis.navigationPreviewReleases.push(resolve));
       return globalThis.navigationOriginalHandler(event, method, ...args);
     });
   });
@@ -768,6 +795,7 @@ try {
   } finally {
     await app.evaluate(({ ipcMain }) => {
       for (const release of globalThis.navigationModelReleases) release();
+      for (const release of globalThis.navigationPreviewReleases) release();
       ipcMain.removeHandler('desktop');
       ipcMain.handle('desktop', globalThis.navigationOriginalHandler);
     });
@@ -786,14 +814,19 @@ try {
     await Promise.all(window.navigationModelReports);
     window.navigationModelObserver.disconnect();
   });
-  assert.ok(modelObservations.some(value => value.placeholder === '模型未就绪'), 'Failure observations survive reload');
-  assert.ok(modelObservations.filter(value => value.placeholder === '正在恢复模型').length >= 10,
-    'Multiple document generations and held switches were actually monitored');
+  assert.ok(modelObservations.some(value => value.readiness?.includes('运行时未连接 · 模型未就绪')),
+    'Failure stays observable even when the saved model label is still shown');
+  assert.ok(modelObservations.length >= 10, 'Multiple document generations and held switches were actually monitored');
+  for (const value of modelObservations.filter(value => value.effort)) {
+    const expected = modelFor(Number(value.title?.match(/(\d+)$/)?.[1]));
+    assert.equal(value.effort, expected.label);
+    assert.ok([expected.name, '模型待确认', '模型未就绪'].includes(value.placeholder));
+  }
   const stale = modelObservations.filter(value => value.selection !== null);
   assert.deepEqual(stale, []);
   assert.deepEqual(errors, []);
   await writeFile(join(output, 'session-navigation-results.json'), JSON.stringify({
-    modelChecks, modelObservations, staleModels: stale, errors,
+    modelChecks, modelObservations, staleModels: stale, errors, readingHandoff, recycledReading,
     bidirectionalModelRestoration: true, heldRapidSwitches: true, failurePlaceholder: true,
     lightDarkNarrowReducedMotion: true, compactedTurns: { transcript: 100, modelContext: 52 },
   }, null, 2));

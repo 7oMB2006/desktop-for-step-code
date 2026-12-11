@@ -34,6 +34,10 @@ import { reserveReview, reviewPayload } from './completion-review';
 import { isChildSession } from './session-visibility';
 import { SessionNavigation } from './session-navigation';
 import { ComposerStore, parseComposerOwner } from './composer-store';
+import { ColdSubmissions } from './cold-submission';
+import { readSessionSelection } from './session-selection-preview';
+import { quotePrompt, MAX_PROMPT_LENGTH } from '../src/chat-quotes';
+import { startupBlocked, startupWaiting } from '../src/runtime-startup';
 import { PastedTextAttachments } from './pasted-text-attachments';
 import { MiniChatWindow } from './mini-chat-window';
 import { PluginWindows } from './plugin-windows';
@@ -103,6 +107,7 @@ import { providerInfos, providerModelNames, runtimeAuth, mergeRuntimeAuth, saveP
 import { SubagentRoleStore } from './subagent-role-store';
 import { DesktopNetwork, validateNetwork } from './network';
 import { ModelCatalog } from './model-catalog';
+import { friendlyModelName } from '../src/model-display-name';
 import { testProvider } from './provider-diagnostic';
 let providerTestController: AbortController | undefined;
 import { installCrashLog } from './crash-log';
@@ -176,7 +181,7 @@ import type { FileTarget, FileDestination, FileOpenResult, FileOpeningOptions } 
 import type { BrowserAction } from '../src/contracts';
 import { conversationEntries } from '../src/conversation-presentation';
 import { turnChanges } from '../src/turn-changes';
-import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, Session, SessionReadingResult, Snapshot } from '../src/contracts';
+import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
 import { SessionHistoryReaders, historyProcessRunner } from './session-history-readers';
 import { assertReadingBudget } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
@@ -473,9 +478,11 @@ async function importSelectedAttachments(paths: string[]) {
 const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
+const residentPlaywrightMcp = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
+  'playwright-preview', 'node_modules', '@playwright', 'mcp', 'cli.js');
 if (residentRequested && (!residentPreview || !matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256)))
   refuseResidentPackage('Resident preview requires the matching staged runtime and Windows Job helper');
-let residentRuntime = residentRequested ? new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier) : undefined;
+let residentRuntime = residentRequested ? new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp) : undefined;
 let runtimeExecution: RuntimeExecutionPreference | undefined;
 const subagentRoleStore = new SubagentRoleStore(join(dataRoot, 'desktop-subagent-models.json'));
 const pluginConnections = new PluginConnections(dataRoot);
@@ -825,6 +832,44 @@ const emit = (event: unknown) => {
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
   (owner, attachment) => pastedText.accepts(owner, attachment));
+const coldSubmissions = new ColdSubmissions(composers, update => emit({ type: 'desktop_cold_submission', update }));
+type ColdNavigation = { sessionId: string; revision: number; issuer: string; result: Promise<Snapshot | null>;
+  intent: ReturnType<typeof savedSelection>; previewAbort: AbortController };
+const coldNavigations = new Map<Surface, ColdNavigation>();
+function detachColdNavigation(surface: Surface) {
+  const current = coldNavigations.get(surface);
+  if (current) {
+    current.previewAbort.abort();
+    coldSubmissions.detach(current.issuer);
+  }
+  coldNavigations.delete(surface);
+}
+async function savedSelection(id: string, signal: AbortSignal): Promise<SessionSelectionPreview> {
+  const target = cachedSessions().find(value => value.id === id);
+  const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id
+    && value.status === 'connected' && !value.cronGated && !value.mobileProposal);
+  if (worker) {
+    const model = worker.modelUnavailable?.model ?? worker.state?.model;
+    return { sessionId: id, model: model && { id: model.id, provider: model.provider }, modelName: friendlyModelName(model),
+      thinkingLevel: worker.modelUnavailable ? undefined : worker.state?.thinkingLevel, unavailable: Boolean(worker.modelUnavailable),
+      permissionPreset: worker.permissionPreset };
+  }
+  return target?.path && !isChildSession(id) ? readSessionSelection(join(dataRoot, 'sessions'), target.path, id, signal) : { sessionId: id };
+}
+async function previewModelName(model: NonNullable<SessionSelectionPreview['model']>, sessionId: string, signal: AbortSignal) {
+  const auth = appliedAuthData;
+  const matching = (item: Pick<Model, 'id' | 'provider'>) => item.provider === model.provider && item.id === model.id;
+  const configured = providerInfos(auth).find(provider => provider.enabled && provider.id === model.provider)
+    ?.models.find(item => item.id === model.id);
+  if (configured) return friendlyModelName({ ...model, name: configured.name });
+  const target = cachedSessions().find(value => value.id === sessionId);
+  if (!target || signal.aborted || providerApplyFailed) return;
+  try {
+    const { models } = await admin.request('session_options', { cwd: target.cwd }, 1000);
+    if (signal.aborted || auth !== appliedAuthData || providerApplyFailed) return;
+    return friendlyModelName((models as Model[]).find(matching));
+  } catch { return undefined; }
+}
 const rendererGenerations = new Map<number, number>();
 const historyReaders = new SessionHistoryReaders(historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot));
 const historyReadingOwners = new Map<string, { serial: number; revision?: number }>();
@@ -840,6 +885,8 @@ function watchComposerWindow(view: BrowserWindow) {
   const contents = view.webContents, id = contents.id;
   rendererGenerations.set(id, 0);
   const reset = () => {
+    const surface = view === window ? 'main' : 'mini';
+    if (coldNavigations.get(surface)?.issuer.startsWith(`${id}:`)) detachColdNavigation(surface);
     if (view === window) { speech.cancel(); filePreviews.selectDropOwner(); }
     for (const owner of historyReadingOwners.keys()) if (owner.startsWith(`${id}:`)) {
       cancelHistoryReading(owner);
@@ -852,6 +899,10 @@ function watchComposerWindow(view: BrowserWindow) {
   contents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) reset(); });
   contents.on('render-process-gone', reset);
   contents.once('destroyed', () => { reset(); rendererGenerations.delete(id); });
+  view.on('close', () => {
+    const surface = view === window ? 'main' : 'mini';
+    if (coldNavigations.get(surface)?.issuer.startsWith(`${id}:`)) detachColdNavigation(surface);
+  });
 }
 const createdDrafts = new Map<string, string>();
 const creatingDrafts = new Set<string>();
@@ -859,6 +910,7 @@ const miniMethods = new Set([
   'snapshot', 'windowControl', 'miniChatState', 'miniChatPin', 'miniChatReturn', 'miniChatMainAction',
   'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore', 'setPasteRecovery',
   'beginSession', 'chooseSessionProject', 'createDraftSession', 'sessionStartup', 'navigateSession', 'sessionReading', 'cancelSessionReading', 'renameSession',
+  'sessionSelectionPreview', 'coldComposerTake', 'coldCancel', 'coldSubmissionState', 'coldResolve',
   'command', 'projectInstructions', 'branchSession', 'retryMessage', 'preferences',
   'chooseAttachments', 'importFile', 'importClipboardImage', 'importPastedText', 'discardPastedText', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
   'fileOpen', 'fileOpenOptions', 'browserOpenLink', 'artifactFiles', 'conversationImage', 'artifactAction', 'backgroundAgents',
@@ -3130,7 +3182,10 @@ function sitePreviewKey(value: unknown) {
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
-  { hookAdminCurrent = () => true, configuringTask }: { hookAdminCurrent?: () => boolean; configuringTask?: SessionRuntime } = {}) {
+  { hookAdminCurrent = () => true, configuringTask, cold }: {
+    hookAdminCurrent?: () => boolean; configuringTask?: SessionRuntime;
+    cold?: { valid: () => boolean; dispatched: () => void };
+  } = {}) {
   const originWindow = () => surface === 'mini' ? miniChat!.window! : window;
   const readingOwner = () => {
     const id = originWindow().webContents.id;
@@ -3335,6 +3390,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'composerWrite': return composers.write({ ...args[0], owner: requireComposerOwner(args[0]?.owner) });
     case 'composerTake': {
       const owner = requireComposerOwner(args[0]);
+      if ('sessionId' in owner && coldSubmissions.state(owner.sessionId)) throw new Error('Resolve the pending submission first');
       if (pastedText.importing(owner)) throw new Error('Pasted text is still being attached');
       return composers.take(owner, args[1], originWindow().webContents.id);
     }
@@ -4090,7 +4146,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       } finally { for (const peer of lockedPeers) peer.mutating = false; undoBusy = false; }
     }
     case 'quitRespond': {
-      if (args[1] === true) quitReview.refresh(quitReasons(runtimes, transition));
+      if (args[1] === true) quitReview.refresh({ ...quitReasons(runtimes, transition), coldSubmissions: coldSubmissions.count });
       quitReview.respond(args[0], args[1]);
       return;
     }
@@ -4818,13 +4874,15 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (surface === 'mini' && runtimeId !== miniView.runtimeId) throw new Error('MiniChat conversation changed');
       const worker = ['queue_edit', 'queue_remove'].includes(type) ? runtimes.workers.get(runtimeId!) : runtimes.require(runtimeId);
       if (!worker) throw new Error('This session runtime is unavailable');
+      if (type === 'prompt' && worker.state?.sessionId && coldSubmissions.state(worker.state.sessionId) && !cold)
+        throw new Error('Resolve the pending submission first');
       if (worker.modelUnavailable && ['prompt', 'queue_steer', 'queue_steer_first', 'queue_recover', 'compact',
         'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'set_thinking_level', 'set_permission_preset'].includes(type))
         await runtimes.assertExecutionReady(worker);
       const preparedEpoch = type === 'prompt' && data.preparedStartupEpoch !== undefined
         ? text(data.preparedStartupEpoch, 80) : undefined;
-      const preparationCurrent = () => preparedEpoch === undefined || (selectedRuntime(surface) === worker.id
-        && runtimes.workers.get(worker.id) === worker && worker.startup?.startupEpoch === preparedEpoch);
+      const preparationCurrent = () => (!cold || cold.valid()) && (preparedEpoch === undefined || (selectedRuntime(surface) === worker.id
+        && runtimes.workers.get(worker.id) === worker && worker.startup?.startupEpoch === preparedEpoch));
       if (!preparationCurrent()) throw new Error('STARTUP_NOT_READY: submission context changed');
       if (externalTasks.retains(worker) && !externalSessionCommandAllowed(type))
         throw new Error(preferences.language === 'zh'
@@ -5014,7 +5072,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             payload.message = fileReferenceMessage(payload.message as string, filePaths, preferences.language);
           }
           if (wasStreaming || worker.state?.isCompacting) {
-            if (preparedEpoch !== undefined) throw new Error('STARTUP_NOT_READY: submission context changed');
+            if (preparedEpoch !== undefined || cold) throw new Error('STARTUP_NOT_READY: submission context changed');
             await runtimes.assertExecutionReady(worker);
             if (worker.launch?.goalArmed) throw new Error('Finish the current task before starting a new goal');
             if (worker.state?.desktopCompletionReview === 1)
@@ -5069,7 +5127,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
-            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, undefined, hookLocal)
+            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;
             if (type === 'prompt') { restoreReview = undefined; runtimes.publishLaunch(worker); }
@@ -5985,7 +6043,7 @@ app.on('before-quit', event => {
   void (async () => {
     let quitStage = 'review';
     try {
-      const reasons = quitReasons(runtimes, transition);
+      const reasons = { ...quitReasons(runtimes, transition), coldSubmissions: coldSubmissions.count };
       if (!sessionEnding && needsQuitReview(reasons) && window && !window.isDestroyed()) {
         showMainWindow();
         if (window.webContents.isCrashed() || startupCancelled) {
@@ -6005,6 +6063,7 @@ app.on('before-quit', event => {
         } else if (!await quitReview.ask(reasons)) { quitPending = false; restartAfterStartupQuit = false; return; }
       }
       quitStage = 'capability-writer';
+      detachColdNavigation('main'); detachColdNavigation('mini');
       await capabilityGate.whenIdle();
       quitStage = 'terminals';
       await terminals.stopAll();
@@ -6066,7 +6125,7 @@ else app.whenReady().then(async () => {
     runtimeExecution = await RuntimeExecutionPreference.load(join(app.getPath('userData'), 'runtime-execution.json'),
       matchesResidentAsset(residentJobPath, runtimeManifest.windowsResidentJobSha256));
     if (runtimeExecution.snapshot().active === 'resident')
-      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier);
+      residentRuntime = new ResidentRuntime(dataRoot, residentJobPath, residentJobVerifier, residentPlaywrightMcp);
   }
   await firstRun.initialize();
   startupCheckpoint('storage');
@@ -6375,6 +6434,108 @@ else app.whenReady().then(async () => {
     if (surface === 'main' && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) throw new Error('Untrusted sender');
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
+    const currentRenderer = () => !event.sender.isDestroyed() && rendererGenerations.get(senderId) === generation;
+    const coldNav = coldNavigations.get(surface);
+    const issuer = `${senderId}:${generation}:${surface}:`;
+    if (method === 'sessionSelectionPreview') {
+      const id = text(args[0], 300);
+      if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
+        return { sessionId: id };
+      const preview = await coldNav.intent;
+      const modelName = preview.modelName ?? (preview.model && await previewModelName(preview.model, id, coldNav.previewAbort.signal));
+      return currentRenderer() && coldNavigations.get(surface) === coldNav ? { ...preview, modelName } : { sessionId: id };
+    }
+    if (method === 'coldSubmissionState' || method === 'coldCancel' || method === 'coldResolve') {
+      const id = text(args[0], 300);
+      if (method === 'coldSubmissionState') return coldSubmissions.state(id);
+      if (method === 'coldCancel' && coldNav?.issuer.startsWith(issuer)) coldSubmissions.cancel(id, coldNav.issuer);
+      if (method === 'coldResolve' && typeof args[1] === 'boolean' && !selectedDraft(surface)
+        && runtimes.workers.get(selectedRuntime(surface)!)?.state?.sessionId === id
+        && !readingSelections.has(`${senderId}:${generation}:${surface}`)) coldSubmissions.resolve(id, args[1]);
+      return;
+    }
+    if (method === 'coldComposerTake') {
+      const owner = requireComposerOwner(args[0]);
+      if (!('sessionId' in owner) || !coldNav?.result || coldNav.sessionId !== owner.sessionId || coldNav.revision !== args[2]
+        || !coldNav.issuer.startsWith(issuer) || generation === undefined || quitting || quitPending)
+        throw new Error('The selected conversation changed');
+      const id = owner.sessionId;
+      if (pastedText.importing(owner)) throw new Error('Pasted text is still being attached');
+      const { item, snapshot } = coldSubmissions.reserve(id, args[1], coldNav.issuer, value => {
+        if (value.text.trimStart().startsWith('/')) throw new Error('Wait until connected to run commands');
+        if (quotePrompt(value.text, value.quotes, preferences.language).length > MAX_PROMPT_LENGTH)
+          throw new Error('Message and quotes are too long');
+      });
+      const intent = coldNav.intent;
+      const { value } = item.receipt;
+      const ready = (async () => {
+        const [bound, expected] = await Promise.all([coldNav.result, intent]);
+        if (!bound || bound.state?.sessionId !== id) throw new Error('Conversation did not bind');
+        item.failure = 'selection';
+        const worker = bound?.runtimeId ? runtimes.workers.get(bound.runtimeId) : undefined;
+        const model = bound?.state?.model;
+        if (!worker || !model || bound?.state?.sessionId !== id || bound.state.modelAvailabilityIssue || expected.unavailable
+          || expected.model && (model.id !== expected.model.id || model.provider !== expected.model.provider)
+          || expected.thinkingLevel !== undefined && expected.thinkingLevel !== bound.state.thinkingLevel
+          || expected.permissionPreset !== undefined && expected.permissionPreset !== bound.permissionPreset)
+          throw new Error('Target model is unavailable or changed');
+        const rpc = worker.rpc, epoch = worker.startup?.startupEpoch, config = worker.startup?.configurationRevision;
+        const preset = bound.permissionPreset;
+        const valid = () => {
+          const launch = worker.launch;
+          return !item.abort.signal.aborted && currentRenderer() && coldNavigations.get(surface) === coldNav
+            && !selectedDraft(surface) && selectedRuntime(surface) === worker.id
+            && presentationRevisions[surface] === bound.windowPresentationRevision
+            && runtimes.workers.get(worker.id) === worker && worker.rpc === rpc && worker.status === 'connected'
+            && worker.state?.sessionId === id && !worker.modelUnavailable && !worker.pendingModel
+            && worker.state?.model?.id === model.id && worker.state.model.provider === model.provider
+            && worker.state.thinkingLevel === bound.state?.thinkingLevel && worker.permissionPreset === preset
+            && (preset === 'ask' || preset === 'approve-for-me') && !worker.remoteAttached && !externallyOwned(worker)
+            && !worker.pendingUI.size && !worker.stopping && !worker.mutating && !worker.cronGated
+            && !worker.busy && !worker.state.isStreaming && !worker.state.isCompacting && !worker.state.pendingMessageCount && !worker.queued
+            && !launch?.plan && !launch?.planArmed && !launch?.goalArmed && (!launch?.goal || launch.goal.status === 'complete')
+            && !launch?.reviewArmed && !['pending', 'reviewing'].includes(launch?.review?.status ?? '')
+            && !launch?.ultracode && !launch?.ultracodeArmed
+            && worker.startup?.startupEpoch === epoch && worker.startup?.configurationRevision === config
+            && !quitting && !quitPending && !updateInstalling && !deletingArchived && !undoBusy && !settingsMutation
+            && !providerApplication && !providerSettingsPending && !capabilityGate.active;
+        };
+        const deadline = Date.now() + 190000;
+        item.failure = 'readiness';
+        for (;;) {
+          if (!valid()) throw new Error('Target is no longer safe for automatic submission');
+          const state = await runtimes.readStartup(worker);
+          if (!valid() || (epoch !== undefined && (!state || state.startupEpoch !== epoch || state.configurationRevision !== config)))
+            throw new Error('Target startup changed');
+          if (!startupBlocked(state)) break;
+          if (!startupWaiting(state) || !state?.cleanupConfirmed || state.tools.some(tool => tool.cleanupConfirmed === false)
+            || Date.now() >= deadline) throw new Error('Target startup did not become ready');
+          await delay(100, undefined, { signal: item.abort.signal });
+        }
+        if (worker.submissions || runtimes.isBusy(worker))
+          throw new Error('Target became busy');
+        return { worker, valid, epoch };
+      })();
+      void coldSubmissions.run(item, async () => { await ready; }, async dispatched => {
+        const { worker, valid, epoch } = await ready;
+        item.failure = 'admission';
+        if (!valid()) throw new Error('Target changed before submission');
+        await handle('command', ['prompt', {
+          message: quotePrompt(value.text, value.quotes, preferences.language),
+          composerReceipt: item.receipt.token, preparedStartupEpoch: epoch,
+          images: value.attachments.flatMap(attachment => attachment.kind === 'image' ? [attachment.content] : []),
+          files: value.attachments.flatMap(attachment => attachment.kind === 'file' ? [attachment.id] : []),
+        }, worker.id], surface, undefined, { cold: { valid, dispatched } });
+      }).finally(() => {
+        for (const file of value.attachments) if (file.kind === 'file' && file.source === 'paste')
+          pastedText.settle(owner, file.id, () => composers.hasPastedText(owner, file.id));
+      });
+      return { snapshot };
+    }
+    if (method === 'navigateSession') detachColdNavigation(surface);
+    if (['beginSession', 'chooseSessionProject', 'createDraftSession', 'switchSession', 'newIndependentSession', 'workspace',
+      'chooseWorkspace', 'restart', 'miniChatOpen', 'miniChatReturn', 'miniChatMainAction'].includes(method))
+      detachColdNavigation(surface);
     if (['siteList', 'siteFavicon', 'siteDetail', 'sitePreview', 'sitePreviewLayout', 'sitePreviewClose', 'siteOpenExternal'].includes(method)) {
       if (surface !== 'main' || quitting || quitPending || generation === undefined) throw new Error('Site workbench unavailable');
       const preview = sitePreview!;
@@ -6525,7 +6686,13 @@ else app.whenReady().then(async () => {
       }
       return result;
     }
-    return execute();
+    const result = execute();
+    if (method === 'navigateSession' && typeof args[0] === 'string' && Number.isSafeInteger(args[1]) && args[1] > 0) {
+      const previewAbort = new AbortController();
+      coldNavigations.set(surface, { sessionId: args[0], revision: args[1], issuer: issuer + args[1], result,
+        intent: savedSelection(args[0], previewAbort.signal), previewAbort });
+    }
+    return result;
   });
   {
     startup = (async () => {

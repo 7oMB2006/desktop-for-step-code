@@ -313,7 +313,7 @@ class ResidentLane {
 export class ResidentRuntime {
   private engine?: ResidentEngine;
   private generation = 0;
-  constructor(private profileRoot: string, private helper: string, private previewVerifier: string) {}
+  constructor(private profileRoot: string, private helper: string, private previewVerifier: string, private playwrightMcp?: string) {}
 
   create(receive: (event: RuntimeEvent) => void): WorkerTransport {
     const legacy = new RpcProcess(receive, recordLimit, true);
@@ -336,6 +336,7 @@ export class ResidentRuntime {
         ));
         env.DFSC_RESIDENT_JOB_EXE = this.helper;
         env.DFSC_RESIDENT_DESKTOP_ADDONS = '1';
+        if (this.playwrightMcp) env.DFSC_RUNTIME_HOST_PLAYWRIGHT_MCP = this.playwrightMcp;
         const identity = createHash('sha256').update(JSON.stringify([input.node, input.entry, Object.entries(env).sort()])).digest('hex');
         for (;;) {
           const current = this.engine;

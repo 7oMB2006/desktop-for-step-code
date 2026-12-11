@@ -50,13 +50,13 @@ export function PermissionPicker({ preset, language, disabled, supported, preset
   const ActiveIcon = onReview ? Hand : preset ? icons[preset] : Shield;
   return <div className="permission-picker" ref={root}>
     <button ref={trigger} type="button" className={`permission-trigger${onReview ? ' permission-review' : preset ? ` permission-${preset}` : ''}`}
-      aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open}
+      aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open && !disabled && supported}
       aria-label={onReview ? (zh ? '处理审批' : 'Review approval') : (zh ? '访问权限' : 'Access permissions')}
       data-tooltip={!onReview && !supported ? (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
       disabled={disabled || (!onReview && (!supported || pending))} onClick={() => onReview ? onReview() : setOpen(value => !value)}>
       <ActiveIcon size={16}/><span>{onReview ? (zh ? '处理审批' : 'Review approval') : active ? (zh ? active.zh : active.en) : (zh ? '访问权限' : 'Permissions')}</span>
     </button>
-    {open && !onReview && <div className="permission-menu" role="menu" aria-label={zh ? '访问权限' : 'Access permissions'}
+    {open && !disabled && supported && !onReview && <div className="permission-menu" role="menu" aria-label={zh ? '访问权限' : 'Access permissions'}
       onKeyDown={event => {
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement);

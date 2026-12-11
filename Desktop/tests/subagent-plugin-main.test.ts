@@ -177,6 +177,7 @@ test('revocation IPC remains main-only and bypasses pending provider application
     const miniChat = { owns: event => event.sender === mini && event.senderFrame === mini.mainFrame };
     const miniMethods = ${miniMethods.initializer!.getText(file)};
     const rendererGenerations = { get: () => state.generation };
+    const coldNavigations = new Map();
     const diagnoseCapabilityMutation = async (_method, _input, action) => {
       if (state.reload) state.generation++;
       return action(() => {});

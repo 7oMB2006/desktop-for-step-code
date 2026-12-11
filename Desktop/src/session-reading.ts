@@ -6,6 +6,14 @@ export interface ReadingPosition {
   top: number;
   anchor?: { entryId?: string; index: number; role: string; timestamp?: number; offset: number };
 }
+
+export type VisibleReadingPosition = ReadingPosition & { viewportTop?: number };
+
+// Keep viewport geometry in renderer memory, not in the saved window presentation.
+export function captureVisibleReadingPosition(viewport: HTMLElement | null, messages: Message[], follow: boolean): VisibleReadingPosition {
+  const position = captureReadingPosition(viewport, messages, follow);
+  return position.anchor && viewport ? { ...position, viewportTop: viewport.getBoundingClientRect().top } : position;
+}
 /** A bounded, disposable reading cache. No runtime, credentials, approvals or actions. */
 export class SessionReadingCache {
   private entries = new Map<string, { reading: SessionReading; modified: string; count: number; bytes: number }>();
@@ -59,7 +67,7 @@ export function captureReadingPosition(viewport: HTMLElement | null, messages: M
   return position;
 }
 
-export function restoreReadingPosition(viewport: HTMLElement, messages: Message[], position: ReadingPosition) {
+export function restoreReadingPosition(viewport: HTMLElement, messages: Message[], position: ReadingPosition, handoffTop?: number) {
   if (position.follow) { viewport.scrollTop = viewport.scrollHeight; return; }
   const anchor = position.anchor;
   const index = anchor?.entryId ? messages.findIndex(message => message.entryId === anchor.entryId) : anchor?.index;
@@ -67,6 +75,6 @@ export function restoreReadingPosition(viewport: HTMLElement, messages: Message[
   const article = index === undefined ? null
     : viewport.querySelector<HTMLElement>(`.messages > article[data-message-index="${index}"]`);
   if (anchor && article && message?.role === anchor.role && message.timestamp === anchor.timestamp) {
-    viewport.scrollTop += article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - anchor.offset;
+    viewport.scrollTop += article.getBoundingClientRect().top - (handoffTop ?? viewport.getBoundingClientRect().top) - anchor.offset;
   } else viewport.scrollTop = position.top;
 }

@@ -172,6 +172,7 @@ async function submissionFixture(cwd: string, isResident = false) {
   runtimes.preparePrompt = async () => {};
   const controls = new LaunchControls(runtimes);
   const pendingMessages = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)));
+  const coldStates = new Map<string, { status: 'waiting' }>();
   const externallyOwned = (value: SessionRuntime) => externalWorkers.has(value);
   const handle = runInNewContext(javascript + '\nhandle', {
     Error,
@@ -180,6 +181,7 @@ async function submissionFixture(cwd: string, isResident = false) {
     updateInstalling: false, transition: false, sessionNavigation: {}, sessionDraft: null, runtimes,
     settingsMutation: false, undoBusy: false, deletingArchived: false, quitting: false, quitPending: false,
     selectedDraft: () => undefined, selectedRuntime: () => runtimes.activeId,
+    coldSubmissions: { state: (id: string) => coldStates.get(id) },
     workerProject: () => cwd, primaryWorkspace: (project: string) => project,
     connect: async (...args: unknown[]) => { freshOpenings.push(args); return freshSession; },
     text: (value: string) => value, isProjectInstructionsCommand, projectInstructionsMessage, promptNeedsQueue,
@@ -190,7 +192,7 @@ async function submissionFixture(cwd: string, isResident = false) {
     externallyOwned, externalTasks: { retains: externallyOwned },
     externalSessionCommandAllowed,
   });
-  return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, externalWorkers, hookWorkspace, state, freshSession, freshOpenings,
+  return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, coldStates, externalWorkers, hookWorkspace, state, freshSession, freshOpenings,
     hold: (read: typeof hold) => { hold = read; },
     edit: (id: string, message: string) => handle('command', ['queue_edit', { id, version: 0, message }, worker.id]),
     send: (message: string, attachments?: Record<string, unknown>) => handle('command', ['prompt', { message, ...attachments }, worker.id]) };
@@ -233,6 +235,18 @@ test('actual IPC does not dispatch or queue a prompt while the saved model is un
   assert.deepEqual(f.sent, []);
   assert.equal(f.worker.queued, undefined);
   assert.equal(f.worker.submissions, 0);
+}));
+
+test('actual IPC fences another prompt while the same session has a cold submission', () => fixture(async cwd => {
+  const f = await submissionFixture(cwd);
+  f.coldStates.set(f.state.sessionId, { status: 'waiting' });
+  await assert.rejects(f.send('/init'), /Resolve the pending submission first/);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.worker.queued, undefined);
+  assert.equal(f.worker.submissions, 0);
+  f.coldStates.delete(f.state.sessionId);
+  await f.send('ordinary task after cancellation');
+  assert.deepEqual(f.sent, ['ordinary task after cancellation']);
 }));
 
 for (const reason of ['wait for tools', 'submission was not accepted']) {

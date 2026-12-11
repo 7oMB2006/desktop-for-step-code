@@ -171,7 +171,7 @@ export class ComposerStore {
         this.restore({ owner: receipt.owner, token, value: receipt.value });
     }
   }
-  async submit<T>(token: string, owner: ComposerOwner | undefined, operation: () => Promise<T>): Promise<T> {
+  async submit<T>(token: string, owner: ComposerOwner | undefined, operation: () => Promise<T>, holdOnFailure = () => false): Promise<T> {
     const receipt = this.receipts.get(token);
     if (!receipt || receipt.submitting) throw new Error('This draft submission has expired');
     receipt.submitting = true;
@@ -183,9 +183,15 @@ export class ComposerStore {
       return result;
     } catch (error) {
       receipt.submitting = false;
-      this.restore({ owner: receipt.owner, token, value: receipt.value });
+      if (!holdOnFailure()) this.restore({ owner: receipt.owner, token, value: receipt.value });
       throw error;
     }
+  }
+  restorePending(receipt: ComposerReceipt) {
+    const saved = this.receipts.get(receipt.token);
+    if (!saved || saved.submitting) return false;
+    this.restore(receipt);
+    return true;
   }
   restore(receipt: ComposerReceipt) {
     if (!receipt || typeof receipt.token !== 'string') throw new Error('Invalid draft restoration');

@@ -139,6 +139,7 @@ test('the actual renderer installer rejects late pre-transfer snapshots and rest
     messageRevision: { current: { acceptSnapshot: () => true } }, registerPluginThemes: () => {},
     view: { current: { runtimeId: 'worker', sessionId: 'one' } }, composerKey, composerErrorText,
     composerOwner: () => ({ sessionId: 'one' }), navigationPending: { current: null },
+    scroll: { current: undefined }, transcript: { current: undefined },
     rememberView: () => {}, composerBySession: { current: new Map() },
     composer: { client }, setArrivingUser: () => {}, setError: (value: string) => { errors.push(value); }, setNotice: () => {},
     setDetails: () => {}, errorsBySession: { current: new Map([['one', refused]]) }, stoppingRef: { current: false }, setStopping: () => {},

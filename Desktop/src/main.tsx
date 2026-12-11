@@ -19,7 +19,7 @@ import { flushSync } from 'react-dom';
 import { Plus, Folder, FolderOpen, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Trash2, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, SunMoon, ExternalLink, FileCode2, Archive, GitBranch, MoreHorizontal, ListTree, Layers3, FileText, ZoomIn, ZoomOut, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
 import { McpIcon } from './McpIcon';
 import { WorldSearchIcon } from './WorldSearchIcon';
-import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState } from './contracts';
+import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState, SessionSelectionPreview, ColdSubmissionStatus, ColdSubmissionUpdate } from './contracts';
 import { fullAccessRiskPresentation } from './full-access-risk';
 import { pendingPlanReview, planReview } from './plan-review';
 import { conversationEntries } from './conversation-presentation';
@@ -38,7 +38,8 @@ import './text-tabs.css';
 import './model-picker-list.css';
 import { applyMessageEvent, applyToolResult } from './message-events';
 import { MessageRevision } from './message-revision';
-import { SessionReadingCache, captureReadingPosition, restoreReadingPosition, type ReadingPosition, type SessionReading } from './session-reading';
+import { SessionReadingCache, captureReadingPosition, captureVisibleReadingPosition, restoreReadingPosition,
+  type ReadingPosition, type SessionReading, type VisibleReadingPosition } from './session-reading';
 import { ScrollToBottomButton } from './ScrollToBottomButton';
 import { MiniChatFrame } from './MiniChatFrame';
 import { appShortcut, shortcutLabel } from './app-shortcuts';
@@ -58,7 +59,7 @@ import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import { unavailableDirectory } from './workspace-directory-error';
 import { PerformanceBar } from './PerformanceBar';
 import { WorkingIndicator } from './WorkingIndicator';
-import { ModelEffortPicker, ModelEffortPlaceholder } from './ModelEffortPicker';
+import { ModelEffortPicker } from './ModelEffortPicker';
 import { PermissionPicker } from './PermissionPicker';
 import { LaunchStatus } from './LaunchStatus';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
@@ -431,8 +432,23 @@ function App() {
   const [loading, setLoading] = useState(true);
   useEffect(() => { window.dispatchEvent(new Event('desktop-shell-ready')); }, []);
   const [navigationTarget, setNavigationTarget] = useState<{
-    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean;
+    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean; selection?: SessionSelectionPreview; local?: boolean;
   } | null>(null);
+  const [navigationSummary, setNavigationSummary] = useState(false);
+  const previewSummary = useRef(false);
+  const previewSummaryChanged = useRef(false);
+  const coldRequests = useRef(new Map<string, AbortController>());
+  const [coldStates, setColdStates] = useState<Record<string, ColdSubmissionStatus>>({});
+  const coldUpdates = useRef(0);
+  const coldUpdate = (update: ColdSubmissionUpdate) => setColdStates(previous => {
+    const values = { ...previous };
+    if (['accepted', 'cancelled', 'restored', 'discarded'].includes(update.status)) delete values[update.sessionId];
+    else values[update.sessionId] = update.status;
+    return values;
+  });
+  useEffect(() => bridge?.onEvent(event => {
+    if (event.type === 'desktop_cold_submission' && event.update) { coldUpdates.current++; coldUpdate(event.update); }
+  }), [bridge]);
   const [remoteWait, setRemoteWait] = useState<RemoteNavigationWait>();
   const [preparedMarkdown, setPreparedMarkdown] = useState<{ sessionId: string; trees?: PreparedMarkdown }>();
   const markdownPreparation = useRef<AbortController | undefined>(undefined);
@@ -445,8 +461,8 @@ function App() {
     if (pending) void bridge?.cancelSessionReading?.(pending.sequence).catch(() => {});
   }, []);
   const readingCache = useRef(new SessionReadingCache());
-  const previewPosition = useRef<ReadingPosition | undefined>(undefined);
-  const readingRestore = useRef<{ runtimeId?: string; position: ReadingPosition; expectedTop?: number } | undefined>(undefined);
+  const previewPosition = useRef<VisibleReadingPosition | undefined>(undefined);
+  const readingRestore = useRef<{ runtimeId?: string; position: ReadingPosition; expectedTop?: number; handoffTop?: number } | undefined>(undefined);
   const pendingPresentationRestores = useRef(0);
   const presentationRevision = useRef(data.windowPresentationRevision ?? 0);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
@@ -1002,8 +1018,23 @@ function App() {
   const viewId = useRef<string | undefined>(undefined);
   const switching = useRef(false);
   const metricsBySession = useRef(new Map<string, RunMetrics | null>());
-  const composerBySession = useRef(new Map<string, { draft: string; quotes: ChatQuote[]; attachments: ComposerAttachment[]; follow: boolean; top: number; anchor?: ReadingPosition['anchor'] }>());
-  const [navigationDraft, setNavigationDraft] = useState('');
+  const composerBySession = useRef(new Map<string, { draft: string; quotes: ChatQuote[]; attachments: ComposerAttachment[] } & VisibleReadingPosition>());
+  const navigationOwner = navigationTarget ? { sessionId: navigationTarget.session.id } : undefined;
+  const navigationInput = navigationOwner ? composer.client.peek(navigationOwner) : undefined;
+  const navigationDraft = navigationInput?.text ?? '';
+  const visibleSessionId = navigationOwner?.sessionId ?? data.state?.sessionId;
+  const coldStatus = visibleSessionId ? coldStates[visibleSessionId] : undefined;
+  const coldWaiting = coldStatus === 'waiting' || coldStatus === 'submitting';
+  const coldBlocked = coldWaiting || coldStatus === 'uncertain';
+  useEffect(() => {
+    if (!visibleSessionId || !bridge?.coldSubmissionState) return;
+    let current = true;
+    const revision = coldUpdates.current;
+    void bridge.coldSubmissionState(visibleSessionId).then(value => {
+      if (current && value && revision === coldUpdates.current) coldUpdate(value);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [visibleSessionId]);
   const changeComposerDraft = (text: string) => {
     const pending = navigationPending.current;
     if (!pending) {
@@ -1016,7 +1047,7 @@ function App() {
     composerBySession.current.set(pending.session.id, {
       quotes: [], attachments: [], follow: true, top: 0, ...saved, draft: text,
     });
-    setNavigationDraft(text);
+    if (coldStates[pending.session.id] === 'failed') coldUpdate({ sessionId: pending.session.id, status: 'restored' });
   };
   const errorsBySession = useRef(new Map<string, string>());
   const view = useRef({ runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments });
@@ -1039,11 +1070,12 @@ function App() {
     if (viewport?.hasAttribute('data-process-collapse-scroll')) return;
     if (viewport && navigationPending.current) {
       const pending = navigationPending.current;
-      if (pending.reading && previewPosition.current) restoreReadingPosition(viewport, pending.reading.messages, previewPosition.current);
+      const position = previewPosition.current;
+      if (pending.reading && position) restoreReadingPosition(viewport, pending.reading.messages, position, position.viewportTop);
       return;
     }
     if (viewport && readingRestore.current?.runtimeId === viewId.current && readingRestore.current) {
-      restoreReadingPosition(viewport, latestData.current.messages, readingRestore.current.position);
+      restoreReadingPosition(viewport, latestData.current.messages, readingRestore.current.position, readingRestore.current.handoffTop);
       readingRestore.current.expectedTop = viewport.scrollTop;
       return;
     }
@@ -1085,14 +1117,15 @@ function App() {
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
     && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
   const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || navigationTarget || desktopSideOpen || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
-    || (rightPanel === 'plugin-sidebar' && !selectedPluginSidebar) ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
+  const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
+    ? null : navigationTarget ? navigationSummary ? 'summary' : null
+      : rightPanel === 'plugin-sidebar' && !selectedPluginSidebar ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
     (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
       || visibleRightPanel === 'plugin-sidebar' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
-  const terminalOpen = !isMini && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
+  const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
     ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
   useEffect(() => {
@@ -1158,7 +1191,8 @@ function App() {
     const selector = document.getElementById('plugin-sidebar-panel')?.getAttribute('aria-hidden') === 'false'
       ? '[aria-controls="plugin-sidebar-panel"][aria-pressed="true"]' : '[aria-pressed="true"]';
     setExpandedRightPanel(null);
-    setRightPanel(null);
+    if (navigationPending.current) { previewSummaryChanged.current = true; previewSummary.current = false; setNavigationSummary(false); }
+    else setRightPanel(null);
     (rightRail.current?.querySelector<HTMLButtonElement>(selector)
       ?? rightRail.current?.querySelector<HTMLButtonElement>('.right-rail-config-trigger'))?.focus();
   }, [setRightPanel]);
@@ -1224,15 +1258,25 @@ function App() {
   const zh = data.preferences.language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   const connected = data.status === 'connected' || data.status === 'ready';
+  const composerOwnerBlocked = Boolean(navigationTarget || !connected || loading);
+  const startup = data.state?.desktopStartup;
+  const composerToolsBlocked = composerOwnerBlocked || (!data.draftId && startupWaiting(startup));
+  // Recovery supplies the missing model before startup can resume. It is not send readiness.
+  const canRecoverModel = Boolean(data.status === 'connected' && !data.draftId && data.runtimeId
+    && data.state?.sessionId && data.state.modelAvailabilityIssue
+    && (!startup || (startup.targetBound && startup.runtimeId === data.runtimeId
+      && startup.sessionId === data.state.sessionId && startup.discovery !== 'failed')));
   const anyBusy = data.runtimes?.some(runtime => runtime.status === 'running' || runtime.status === 'waiting') ?? busy;
   const composerBusy = busy || Boolean(data.state?.isCompacting);
   const action = composerAction(composerBusy, draft, attachments.length + quotes.length, speechActive);
   const pasteOwner: ComposerOwner | undefined = navigationTarget ? { sessionId: navigationTarget.session.id } : composer.client.active?.owner;
   const pasteRecovery = pastedText.find(pasteOwner);
-  const canSavePaste = () => !navigationPending.current && !switching.current && connected && !loading && !firstSend.current
+  const canSavePaste = () => !navigationPending.current && !switching.current && !composerToolsBlocked && !firstSend.current
     && !composer.client.active?.conflict;
   const hasUnresolvedPaste = () => Boolean(pastedText.find(composer.client.active?.owner));
   const preparationLabel = t('正在准备会话', 'Preparing session');
+  const coldPreparationLabel = coldStatus === 'submitting' ? t('正在提交，尚未确认', 'Submitting, awaiting confirmation')
+    : t('等待会话就绪，尚未发送', 'Waiting for conversation · Not sent');
   const current = data.sessions.find(s => s.id === data.state?.sessionId);
   const sessionReferenceTitles = useMemo(() => new Map(data.sessions.flatMap(session => {
     const name = sessionTitle(session, '').trim().replace(/\s+/g, ' ');
@@ -1285,7 +1329,7 @@ function App() {
     const previous = view.current;
     if (previous.sessionId) composerBySession.current.set(previous.sessionId, {
       draft: previous.draft, quotes: previous.quotes, attachments: previous.attachments,
-      ...captureReadingPosition(scroll.current, latestData.current.messages, follow.current),
+      ...captureVisibleReadingPosition(scroll.current, latestData.current.messages, follow.current),
     });
     const session = latestData.current.sessions.find(session => session.id === previous.sessionId);
     if (session) readingCache.current.set(session, latestData.current.messages, latestData.current.modelChanges);
@@ -1324,7 +1368,7 @@ function App() {
     if (action) await bridge!.miniChatMainAction(action, payload);
     else await bridge!.miniChatReturn(currentPresentation());
   };
-  const restoreWindowPresentation = (value: Snapshot, navigationPosition?: ReadingPosition) => {
+  const restoreWindowPresentation = (value: Snapshot, navigationPosition?: ReadingPosition, handoffTop?: number) => {
     const key = composerKey(composerOwner(value));
     let memory = disclosuresByOwner.current.get(key);
     if (value.windowPresentation) memory = new Map(value.windowPresentation.disclosures);
@@ -1336,7 +1380,7 @@ function App() {
     if (position) {
       follow.current = position.follow;
       scrollIntent.current = position.follow ? undefined : 'backward';
-      readingRestore.current = { runtimeId: value.runtimeId, position };
+      readingRestore.current = { runtimeId: value.runtimeId, position, handoffTop };
       setAwayFromBottom(!position.follow);
     }
   };
@@ -1352,7 +1396,13 @@ function App() {
       || revision !== presentationRevision.current) {
       setWorkspaceAttemptIssue(null);
       if (!navigationPending.current) rememberView();
-      const saved = value.state?.sessionId ? composerBySession.current.get(value.state.sessionId) : undefined;
+      const sessionId = value.state?.sessionId;
+      const saved = sessionId ? composerBySession.current.get(sessionId) : undefined;
+      const pending = navigationPending.current;
+      const viewport = scroll.current;
+      const painted = pending?.session.id === sessionId && pending?.reading && viewport
+        && transcript.current?.dataset.transcriptSession === sessionId;
+      const handoff = painted ? captureReadingPosition(viewport, pending.reading!.messages, follow.current) : undefined;
       composer.client.select(composerOwner(value));
       setArrivingUser(null);
       setError(composerErrorText(value.state?.sessionId ? errorsBySession.current.get(value.state.sessionId) ?? '' : '', value.preferences.language));
@@ -1365,7 +1415,8 @@ function App() {
       touchY.current = undefined;
       setAwayFromBottom(!follow.current);
       readingRestore.current = saved && !saved.follow ? { runtimeId: value.runtimeId, position: saved } : undefined;
-      restoreWindowPresentation(value, navigationPending.current?.reading ? saved : undefined);
+      restoreWindowPresentation(value, handoff ?? (pending?.session.id === sessionId && pending?.reading ? saved : undefined),
+        handoff?.anchor ? viewport?.getBoundingClientRect().top : undefined);
     }
     viewId.current = value.runtimeId;
     setPreparedMarkdown(previous => previous?.sessionId === value.state?.sessionId ? previous : undefined);
@@ -1389,6 +1440,8 @@ function App() {
   const leaveReading = () => {
     const pending = navigationPending.current;
     if (!pending) return;
+    coldRequests.current.get(pending.session.id)?.abort();
+    if (bridge?.coldCancel) void bridge.coldCancel(pending.session.id).catch(() => {});
     if (pending.reading && previewPosition.current) {
       const saved = composerBySession.current.get(pending.session.id);
       composerBySession.current.set(pending.session.id, {
@@ -1445,11 +1498,22 @@ function App() {
     const prepare = (messages: Message[]) => parsing ??= prepareHistoryMarkdown(messages, preparation.signal);
     navigationPending.current = { sequence, session, reading };
     if (cronRuntimeId) setRemoteWait(undefined);
-    setNavigationDraft(composer.client.peek({ sessionId: session.id })?.text ?? '');
+    composer.client.track({ sessionId: session.id });
+    const targetPanelOwner = composerKey({ sessionId: session.id });
+    const targetPanel = panelState.remembered.has(targetPanelOwner) ? panelState.remembered.get(targetPanelOwner) : 'auto';
+    previewSummary.current = targetPanel === 'summary' || targetPanel === 'auto' && summarySpace;
+    previewSummaryChanged.current = false;
+    setNavigationSummary(previewSummary.current);
     previewPosition.current = composerBySession.current.get(session.id) ?? { follow: true, top: 0 };
+    follow.current = previewPosition.current.follow;
+    followedLayout.current = undefined;
+    scrollIntent.current = follow.current ? undefined : 'backward';
+    setAwayFromBottom(!follow.current);
     readingRestore.current = undefined;
     switching.current = true; setLoading(true);
-    setNavigationTarget({ session, reading }); setError(''); setWorkspaceAttemptIssue(null); setRequests([]);
+    setNavigationTarget({ session, reading, local: !cronRuntimeId && Boolean(session.path) });
+    setError(''); setDetails(''); setDesktopSideId(undefined); setExpandedRightPanel(null); setWorkspaceAttemptIssue(null); setRequests([]);
+    setReferencesOpen(false);
     setSelectedSubagent(null); setSelectedBackgroundLane(undefined); setSelectedBackgroundAgent(undefined); setSelectedWorkflow(null); setSelectedWorkflowAgent(null); setSubagentView('agent'); setContextMenu(null);
     setQueuePreviewOpen(false); setLiveChangesOpen(false);
     if (!reading && !cronRuntimeId && bridge.sessionReading) void bridge.sessionReading(session.id, sequence).then(async value => {
@@ -1475,7 +1539,16 @@ function App() {
     });
     let failed = false;
     try {
-      const result = cronRuntimeId ? await bridge.cronOpenHost(cronRuntimeId) : await bridge.navigateSession(session.id, sequence);
+      const navigation = cronRuntimeId ? bridge.cronOpenHost(cronRuntimeId) : bridge.navigateSession(session.id, sequence);
+      if (!cronRuntimeId && bridge.sessionSelectionPreview) {
+        const installSelection = (selection: SessionSelectionPreview) => {
+          if (navigationPending.current?.sequence !== sequence || selection.sessionId !== session.id) return;
+          setNavigationTarget(current => current?.session.id === session.id && navigationPending.current?.sequence === sequence
+            ? { ...current, selection } : current);
+        };
+        void bridge.sessionSelectionPreview(session.id, sequence).then(installSelection, () => installSelection({ sessionId: session.id }));
+      }
+      const result = await navigation;
       if (navigationPending.current?.sequence !== sequence) return false;
       if (!result) throw new Error(t('会话切换已取消', 'Session navigation was cancelled'));
       const trees = await prepare(result.messages);
@@ -1491,6 +1564,7 @@ function App() {
         if (latest.state?.sessionId !== session.id || !installSnapshot(latest)) throw new Error(t('会话状态已变化，请重试', 'Conversation state changed; try again'));
       }
       if (cronRuntimeId) setScheduledOpen(false);
+      if (previewSummaryChanged.current) setRightPanel(previewSummary.current ? 'summary' : null);
     } catch (error) {
       if (navigationPending.current?.sequence !== sequence) return false;
       failed = true;
@@ -2139,7 +2213,7 @@ function App() {
     }
     addAttachments(added, id);
   });
-  const canDropFiles = connected && !loading && !navigationTarget && !settingsOpen && !preview
+  const canDropFiles = !composerToolsBlocked && !settingsOpen && !preview
     && !(approvalOpen && requests.length);
   useEffect(() => {
     dragDepth.current = 0;
@@ -2179,7 +2253,40 @@ function App() {
       catch (error) { if (viewId.current === id) { stoppingRef.current = false; setStopping(false); throw error; } }
     });
   };
+  const earlyInput = navigationInput && (navigationInput.text.trim() || navigationInput.attachments.length || navigationInput.quotes.length);
+  const canSendCold = Boolean(bridge?.coldComposerTake && navigationOwner && navigationTarget?.local && !navigationTarget.failed
+    && !navigationTarget.selection?.unavailable && !remoteWait && !speechActive && !pasteRecovery
+    && !composer.client.conflict(navigationOwner) && !coldBlocked && earlyInput && !navigationDraft.trimStart().startsWith('/'));
+  const cancelCold = (sessionId: string) => {
+    coldRequests.current.get(sessionId)?.abort();
+    void bridge?.coldCancel?.(sessionId).catch(() => {});
+  };
+  const sendCold = async () => {
+    const pending = navigationPending.current;
+    if (!pending || !canSendCold || !navigationInput || coldRequests.current.has(pending.session.id)) return;
+    const id = pending.session.id, attempt = new AbortController();
+    const updateRevision = coldUpdates.current;
+    coldRequests.current.set(id, attempt);
+    coldUpdate({ sessionId: id, status: 'waiting' });
+    const current = () => !attempt.signal.aborted && (navigationPending.current?.sequence === pending.sequence
+      || !navigationPending.current && navigationSequence.current === pending.sequence && latestData.current.state?.sessionId === id);
+    try {
+      await composer.client.takeCold({ sessionId: id }, pending.sequence, navigationInput, current);
+      if (attempt.signal.aborted) {
+        // Cancel could arrive before the reserve IPC replied. The host fences
+        // it independently; this covers an attempt still flushing its draft.
+        await bridge!.coldCancel(id);
+        if (coldUpdates.current === updateRevision) coldUpdate({ sessionId: id, status: 'cancelled' });
+      } else if (!current() && coldUpdates.current === updateRevision) coldUpdate({ sessionId: id, status: 'failed' });
+    } catch (error) {
+      coldUpdate({ sessionId: id, status: attempt.signal.aborted ? 'cancelled' : 'failed' });
+      if (current()) setError(composerErrorText(error, data.preferences.language));
+    } finally { if (coldRequests.current.get(id) === attempt) coldRequests.current.delete(id); }
+  };
   const send = async () => {
+    if (navigationPending.current) { await sendCold(); return; }
+    if (coldBlocked) return;
+    if (visibleSessionId && coldStatus === 'failed') coldUpdate({ sessionId: visibleSessionId, status: 'restored' });
     if (speechActive || firstSend.current || pendingFirstSend.current || hasUnresolvedPaste()) return;
     const capability = capabilityCommand(draft, attachments.length, quotes.length);
     if (!navigationPending.current && !loading && capability) {
@@ -2719,6 +2826,7 @@ function App() {
   const confirmRemoveProject = (path: string) => { setError(''); setRemoveProject(path); };
   const toggleSidebar = () => compactSidebar ? setCompactSidebarOpen(open => !open) : setSidebar(open => !open);
   const toggleTerminal = () => {
+    if (navigationPending.current) return;
     setSitesOpen(false);
     setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); setFulltextOpen(false);
     setDetails('');
@@ -2802,7 +2910,7 @@ function App() {
     ] },
   ];
   const railHidden = sitesOpen || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen;
-  const railInert = railHidden || Boolean(navigationTarget) || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
+  const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
     || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
     || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming
@@ -2812,7 +2920,13 @@ function App() {
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
   });
   const railTools = {
-    summary: railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>),
+    summary: { ...railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>), action: () => {
+      if (navigationPending.current) {
+        previewSummaryChanged.current = true;
+        previewSummary.current = !previewSummary.current; setNavigationSummary(previewSummary.current);
+      }
+      else { setDetails(''); setRightPanel(!details && visibleRightPanel === 'summary' ? null : 'summary'); }
+    } },
     context: { ...railTool('context', t('上下文', 'Context'), 'context-panel', <ScanLine size={18}/>),
       action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === 'context' && contextView === 'context' ? null : 'context'); } },
     btw: { ...railTool('btw', t('旁问', 'Side question'), 'btw-panel', <MessageCircleQuestion size={18}/>),
@@ -2883,6 +2997,8 @@ function App() {
     open: openQuestion,
   }), [requests, openQuestion]);
   const readingQuestionContext = useMemo(() => ({ pending: [], open: () => {} }), []);
+  const savedReading = navigationTarget?.reading;
+  const transcriptSession = navigationTarget?.session.id ?? data.state?.sessionId ?? data.runtimeId;
   const respondQuestion = async (value: { value: string } | { cancelled: true }) => {
     const request = requests[0], owner = data.runtimeId;
     if (!request || !questionnaire(request) || !owner || navigationPending.current
@@ -3246,7 +3362,7 @@ function App() {
       onPointerDownCapture={() => { readingRestore.current = undefined; }}
       onWheelCapture={() => { readingRestore.current = undefined; }}
       onKeyDownCapture={() => { readingRestore.current = undefined; }}>
-      {composer.conflict && <div className="composer-conflict" role="alert">
+      {!navigationTarget && composer.conflict && <div className="composer-conflict" role="alert">
         <span>{t('另一窗口也修改了这份输入，请选择要保留的版本。', 'This draft changed in another window. Choose which version to keep.')}</span>
         <button onClick={() => void run(() => composer.client.resolveConflict(true))}>{t('保留本窗草稿', 'Keep this draft')}</button>
         <button onClick={() => void run(() => composer.client.resolveConflict(false))}>{t('采用另一窗口', 'Use other window')}</button>
@@ -3291,7 +3407,7 @@ function App() {
         onOpenChanges={openRepositoryChanges}/>}
       {navigationTarget && <div className="session-reading-status" role="status">
         {navigationTarget.failed ? t('运行时未连接 · 模型未就绪', 'Runtime disconnected · Model unavailable')
-          : t('运行时连接中 · 正在恢复模型', 'Connecting runtime · Restoring model')}
+          : t('运行时连接中', 'Connecting runtime')}
         {navigationTarget.readingUnavailable && !navigationTarget.reading
           ? t(' · 历史预览不可用', ' · History preview unavailable') : ''}
       </div>}
@@ -3333,7 +3449,7 @@ function App() {
             const collapsing = viewport.hasAttribute('data-process-collapse-scroll');
             if (pending) {
               if (!collapsing) follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
-              if (pending.reading) previewPosition.current = captureReadingPosition(scroll.current, pending.reading.messages, follow.current);
+              if (pending.reading) previewPosition.current = captureVisibleReadingPosition(viewport, pending.reading.messages, follow.current);
               return;
             }
             if (collapsing) return;
@@ -3352,20 +3468,10 @@ function App() {
               setAwayFromBottom(!follow.current && height > clientHeight);
             }
           }}>
-          {navigationTarget ? navigationTarget.reading ? <div className="messages session-reading-preview" ref={transcript}>
-            {/* Match the live hierarchy without exposing another session's pending questions. */}
-            <QuestionContext.Provider value={readingQuestionContext}>
-            <ConversationMessages key={`session-${navigationTarget.session.id}`} messages={navigationTarget.reading.messages} modelChanges={navigationTarget.reading.modelChanges}
-              transcriptViewport={scroll} readingAnchor={previewPosition.current?.anchor}
-              preparedMarkdown={preparedMarkdown?.sessionId === navigationTarget.session.id ? preparedMarkdown.trees : undefined}
-              language={data.preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
-              openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError}
-              onLayoutChange={scheduleFollowLayout} onProcessCollapse={prepareProcessCollapse} arrivingUser={null} onOpenSubagent={() => setError(t('请等待会话打开', 'Wait for the conversation to open'))}/>
-            </QuestionContext.Provider>
-          </div> : navigationTarget.readingUnavailable
+          {navigationTarget && !savedReading ? navigationTarget.readingUnavailable
             ? <div className="session-reading-unavailable">{t('未能读取历史', 'Could not read history')}</div>
             : <div className="session-reading-placeholder" aria-hidden="true"><span/><span/><span/></div>
-          : !data.messages.length && !hasPendingReceipt ? <NewSession language={data.preferences.language}
+          : !savedReading && !data.messages.length && !hasPendingReceipt ? <NewSession language={data.preferences.language}
             emblem={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
               ? <StellarEmblem motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
             renderGreeting={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
@@ -3375,22 +3481,33 @@ function App() {
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
             taskWorkspace={taskWorkspaceOption}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
-            onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div className="messages" ref={transcript}>
-            <QuestionContext.Provider value={questionContext}>
-              <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
+            onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div
+              key={transcriptSession} className={`messages${savedReading ? ' session-reading-preview' : ''}`} ref={transcript}
+              data-transcript-session={transcriptSession}>
+            <QuestionContext.Provider value={savedReading ? readingQuestionContext : questionContext}>
+              <ConversationMessages runtimeId={savedReading ? undefined : data.runtimeId} messages={savedReading?.messages ?? data.messages}
+                backgroundActivity={savedReading ? undefined : backgroundActivity} modelChanges={savedReading ? savedReading.modelChanges : data.modelChanges}
+                awaitingToolCalls={savedReading ? undefined : requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })}
+                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !loading}
+                openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout}
+                arrivingUser={savedReading ? null : arrivingUser}
+                onOpenSubagent={savedReading ? () => setError(t('请等待会话打开', 'Wait for the conversation to open')) : openSubagent}
+                onOpenWorkflow={savedReading ? undefined : openWorkflow}
                 onProcessCollapse={prepareProcessCollapse}
-                transcriptViewport={scroll} readingAnchor={readingRestore.current?.position.anchor}
-                preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
-                mediaSessionId={connected ? data.state?.sessionId : undefined}
-                onQuoteDiagram={canQuoteDiagram ? anchor => {
+                transcriptViewport={scroll} readingAnchor={savedReading ? previewPosition.current?.anchor : readingRestore.current?.position.anchor}
+                preparedMarkdown={preparedMarkdown?.sessionId === transcriptSession ? preparedMarkdown?.trees : undefined}
+                mediaSessionId={!savedReading && connected ? data.state?.sessionId : undefined}
+                onQuoteDiagram={!savedReading && canQuoteDiagram ? anchor => {
                   const error = addDiagramQuote(anchor);
                   if (error) setError(error);
                   else document.querySelector<HTMLElement>('main .composer-input')?.focus({ preventScroll: true });
                 } : undefined}
-                searchTarget={searchLocation && searchLocation.sessionId === data.state?.sessionId ? { ...searchLocation, requestId: searchLocateRequest } : undefined}
-                interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision} settledStatus={!busy && hasTaskStatus ? taskStatusControls : undefined} completedStatus={completedStatus}/>
+                searchTarget={!savedReading && searchLocation && searchLocation.sessionId === data.state?.sessionId ? { ...searchLocation, requestId: searchLocateRequest } : undefined}
+                interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
+                settledStatus={!savedReading && !busy && hasTaskStatus ? taskStatusControls : undefined}
+                completedStatus={savedReading ? undefined : completedStatus}/>
             </QuestionContext.Provider>
-            {(busy || data.state?.isCompacting) && <div className="working">
+            {!savedReading && (busy || data.state?.isCompacting) && <div className="working">
               <WorkingIndicator language={data.preferences.language} mode={requests.length || reviewPlan || planFeedback ? 'waiting' : data.state?.isCompacting ? 'compacting' : runMetrics?.phase ?? 'executing'}
                 elapsedMs={runMetrics && runMetrics.finishedAt === undefined ? clock - runMetrics.startedAt : undefined}>
                 {reviewPlan || planFeedback ? <button className="plan-review-trigger" onClick={() => setApprovalOpen(v => !v)}>{t('等待批阅', 'Awaiting plan review')}</button> : <span className="working-label">{reviewQuestion ? t('等待回答', 'Awaiting answers') : requests.length ? t('等待你的确认', 'Awaiting your decision') : data.state?.isCompacting ? t('正在整理上下文', 'Organizing context') : runMetrics?.phase === 'responding' ? t('等待响应', 'Awaiting response') : runMetrics?.phase === 'thinking' ? t('正在思考', 'Thinking') : t('正在阶跃', 'Working')}</span>}
@@ -3399,10 +3516,10 @@ function App() {
               {activePlanExecution && <PlanExecution key={lastConversationEntry?.type === 'response' ? lastConversationEntry.index : undefined}
                 plan={activePlanExecution.plan} state="running" language={data.preferences.language}/>}
             </div>}
-            <PendingUserMessages messages={data.pendingMessages ?? []} connected={connected} busy={busy}
+            {!savedReading && <PendingUserMessages messages={data.pendingMessages ?? []} connected={connected} busy={busy}
               pastedTextSessionId={connected ? data.state?.sessionId : undefined}
               onRecover={() => bridge!.command('queue_recover', undefined, data.runtimeId)}
-              language={data.preferences.language} openImage={openImage} onError={setError} onLayoutChange={scheduleFollowLayout}/>
+              language={data.preferences.language} openImage={openImage} onError={setError} onLayoutChange={scheduleFollowLayout}/>}
           </div>}
         </div>
         {!navigationTarget && <ConversationMarkers scrollRef={scroll} turns={turns} language={data.preferences.language}
@@ -3412,6 +3529,23 @@ function App() {
       </div>
       <div className={`composer-wrap${navigationTarget ? ' session-navigation-pending' : ''}`} aria-busy={Boolean(navigationTarget && !navigationTarget.failed)}>
         <div className="composer-underlay" inert={Boolean(permissionApproval && approvalOpen)}>
+        {(navigationTarget || coldWaiting || coldStatus === 'uncertain' || coldStatus === 'failed') && <div className="cold-submission-row">
+          {coldWaiting && <><span className="composer-prepare-announcement" role="status">{coldPreparationLabel}</span>
+            <ComposerPreparationStatus active label={coldPreparationLabel}/>
+            {coldStatus === 'waiting' && visibleSessionId && <IconButton title={t('取消待发送消息', 'Cancel pending send')}
+              onClick={() => cancelCold(visibleSessionId)}><X size={14}/></IconButton>}</>}
+          {coldStatus === 'failed' && <span role="status">{t('未发送，草稿已保留。请核对会话后重试。', 'Not sent. Draft retained; review the conversation before retrying.')}</span>}
+          {coldStatus === 'uncertain' && <><span role="status">{t('发送结果未知。请先检查会话是否已收到消息。', 'Send unconfirmed. Check the conversation for the message first.')}</span>
+            {!navigationTarget && visibleSessionId && <div>
+              <button type="button" onClick={() => void run(() => bridge!.coldResolve(visibleSessionId, true))}>{t('恢复为草稿', 'Restore as draft')}</button>
+              <button type="button" onClick={() => void run(() => bridge!.coldResolve(visibleSessionId, false))}>{t('不恢复', 'Discard receipt')}</button>
+            </div>}</>}
+          {navigationTarget && !coldBlocked && (navigationDraft.trimStart().startsWith('/') || pasteRecovery) && <span>
+            {t('连接后可提交命令或处理粘贴恢复。', 'Commands and paste recovery require a connected conversation.')}</span>}
+          {navigationTarget && Boolean(navigationInput?.quotes.length || navigationInput?.attachments.length) && <span>
+            {t(`此草稿包含 ${navigationInput?.quotes.length ?? 0} 条引用及 ${navigationInput?.attachments.length ?? 0} 个附件`,
+              `Draft includes ${navigationInput?.quotes.length ?? 0} quotes and ${navigationInput?.attachments.length ?? 0} attachments`)}</span>}
+        </div>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
         <span className="composer-prepare-announcement" role="status">{preparingFirstSend ? preparationLabel : ''}</span>
         <QuotePreview quotes={quotes} language={data.preferences.language}
@@ -3447,8 +3581,8 @@ function App() {
         </div>
         {awayFromBottom && <ScrollToBottomButton language={data.preferences.language} onClick={returnToBottom}/>}
         </ComposerContextBar>}
-        <ComposerMenu key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? ''} draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
-          scope={data.state?.sessionId ?? data.draftId ?? ''} disabled={!connected || loading || Boolean(navigationTarget)}
+        <ComposerMenu draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
+          scope={visibleSessionId ?? data.draftId ?? ''} disabled={composerToolsBlocked}
           referencesOpen={referencesOpen} setReferencesOpen={setReferencesOpen} messages={data.messages}
           canAddFiles={attachments.length < MAX_ATTACHMENTS}
           inspectProjectInstructions={() => bridge!.projectInstructions(data.draftId ? { draftId: data.draftId }
@@ -3502,7 +3636,7 @@ function App() {
               }}><X size={14}/></IconButton>
             </div>}
           </div>}
-          <ComposerInput key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
+          <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!composerToolsBlocked && !navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
             // ProseMirror consumes Escape before the workflow panel's document listener.
             if (e.key === 'Escape' && workflowCatalogOpen && !e.defaultPrevented
               && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.repeat) {
@@ -3512,57 +3646,61 @@ function App() {
             }
             if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || e.repeat) return;
             e.preventDefault();
-            if (navigationPending.current || speechActive || pendingFirstSend.current || hasUnresolvedPaste()) return;
+            if (navigationPending.current) { void sendCold(); return; }
+            if (coldBlocked || speechActive || pendingFirstSend.current || hasUnresolvedPaste()) return;
             if (!draft.trim() && !attachments.length && !quotes.length && !loading && connected && !stopping) {
               void shortcutSteer();
             } else void send();
           }}/>
-          <div className="composer-tools" inert={Boolean(navigationTarget)} aria-hidden={Boolean(navigationTarget)}>
-            <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen} disabled={!connected || loading} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
-            <PermissionPicker preset={data.permissionPreset} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)} supported={Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension')} onSelect={preset => command('set_permission_preset', { preset })}
-              launch={data.launch} busy={busy} launchSupported={{
+          <div className="composer-tools">
+            <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen && !composerToolsBlocked} disabled={composerToolsBlocked} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
+            <PermissionPicker preset={navigationTarget ? navigationTarget.selection?.permissionPreset : data.permissionPreset} language={data.preferences.language}
+              disabled={composerToolsBlocked || preparingFirstSend || coldWaiting || Boolean(data.state?.modelAvailabilityIssue)}
+              supported={!navigationTarget && (Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension'))} onSelect={preset => command('set_permission_preset', { preset })}
+              launch={navigationTarget ? undefined : data.launch} busy={!navigationTarget && busy} launchSupported={{
                 plan: Boolean(data.draftId) || commands.some(c => c.name === 'plan' && c.source === 'extension'),
                 goal: Boolean(data.draftId) || commands.some(c => c.name === 'goal' && c.source === 'extension'),
                 ultracode: Boolean(data.draftId) || commands.some(c => c.name === 'ultraloop' && c.source === 'extension'),
                 review: Boolean(data.draftId) || data.state?.desktopCompletionReview === 1,
               }} onLaunch={(mode, enabled) => command('set_launch_mode', { mode, enabled })}
-              onReview={requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
-            {(reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
-            {!requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={!connected || loading || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
-            <LaunchStatus key={data.runtimeId ?? data.draftId}
+              onReview={!navigationTarget && requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
+            {!navigationTarget && (reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
+            {!navigationTarget && !requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
+            {!navigationTarget && <LaunchStatus key={data.runtimeId ?? data.draftId}
               state={{ plan: Boolean(data.launch?.planArmed), ultracode: Boolean(data.launch?.ultracodeArmed), goalArmed: Boolean(data.launch?.goalArmed),
                 reviewArmed: data.launch?.reviewArmed }}
-              language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)}
+              language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)}
               onMode={(mode, enabled) => rawCommand('set_launch_mode', { mode, enabled })}
-              onAction={(action, value) => rawCommand('goal_action', { action, value })}/>
+              onAction={(action, value) => rawCommand('goal_action', { action, value })}/>}
             <div className="spacer"/>
-            <ContextRing usage={data.stats?.contextUsage} language={data.preferences.language}/>
-            {!isMini && bridge && <SpeechInput key={`speech-${data.draftId ?? data.state?.sessionId ?? data.runtimeId ?? 'none'}`} bridge={bridge}
-              statusTarget={speechStatusTarget}
-              language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || composer.conflict || Boolean(navigationTarget) || settingsOpen || pluginsOpen || projectPickerOpen || Boolean(quitReview.request)}
+            <ContextRing usage={contextUsage} decorative={Boolean(navigationTarget)} language={data.preferences.language}/>
+            {!isMini && bridge && <SpeechInput key={`speech-${visibleSessionId ?? data.draftId ?? data.runtimeId ?? 'none'}`} bridge={bridge}
+              statusTarget={navigationTarget ? null : speechStatusTarget}
+              language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || composer.conflict || settingsOpen || pluginsOpen || projectPickerOpen || Boolean(quitReview.request)}
               onActiveChange={setSpeechActive} onConsentChange={setSpeechConsentOpen} onText={(text, continuation) => {
                 const latest = latestData.current;
                 if (navigationPending.current || (latest.draftId ?? latest.state?.sessionId ?? latest.runtimeId) !== (data.draftId ?? data.state?.sessionId ?? data.runtimeId)) return;
                 setDraft(value => appendSpeechText(value, text, continuation));
               }}
               onConfigure={() => { setTab('general'); void openSettings(); }}/>}
-            {navigationTarget ? <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed}/>
-              : <ModelEffortPicker model={data.modelSelection?.model ?? data.state?.model} models={data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={levels} pending={Boolean(data.modelSelection)} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend} availabilityIssue={data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
+            <ModelEffortPicker model={navigationTarget ? undefined : data.modelSelection?.model ?? data.state?.model} models={navigationTarget ? [] : data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={navigationTarget ? undefined : data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={navigationTarget ? [] : levels} pending={!navigationTarget && Boolean(data.modelSelection)}
+              preview={navigationTarget ? { selection: navigationTarget.selection, failed: navigationTarget.failed, loading: navigationTarget.local && !navigationTarget.selection } : undefined}
+              language={data.preferences.language} disabled={composerOwnerBlocked || (data.state?.modelAvailabilityIssue ? !canRecoverModel : composerToolsBlocked) || preparingFirstSend || coldWaiting} availabilityIssue={navigationTarget ? undefined : data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
               if (isMini) void run(() => handoff('settings', 'providers'));
               else { setTab('providers'); void openSettings(); }
-            }}/>}
-            <IconButton title={preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
-              className="composer-action-button" data-action={preparingFirstSend ? 'cancel' : action.mode}
-              disabled={Boolean(navigationTarget) || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
+            }}/>
+            <IconButton title={navigationTarget ? t('发送', 'Send') : preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
+              className="composer-action-button" data-action={navigationTarget ? 'send' : preparingFirstSend ? 'cancel' : action.mode}
+              disabled={navigationTarget ? !canSendCold : (coldBlocked && action.mode !== 'stop') || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
                 || (action.mode === 'stop' ? stopping : Boolean(pasteRecovery) || Boolean(data.state?.modelAvailabilityIssue) || startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
               onClick={event => {
-                if (pendingFirstSend.current) { cancelFirstSend(); return; }
-                if (action.mode === 'stop') { void stop(); return; }
+                if (!navigationTarget && pendingFirstSend.current) { cancelFirstSend(); return; }
+                if (!navigationTarget && action.mode === 'stop') { void stop(); return; }
                 // The same button can become Stop when the draft clears. Do not leave it focused.
                 if (document.activeElement === event.currentTarget)
                   event.currentTarget.closest('.composer')?.querySelector<HTMLElement>('.composer-input')?.focus({ preventScroll: true });
-                void send();
-              }}><ComposerActionIcon stop={preparingFirstSend || action.mode === 'stop'}/></IconButton>
+                if (navigationTarget) void sendCold(); else void send();
+              }}><ComposerActionIcon stop={!navigationTarget && (preparingFirstSend || action.mode === 'stop')}/></IconButton>
           </div>
         </div></ComposerMenu>{!isMini && interfaceSettings.performanceVisible && <PerformanceBar run={runMetrics} stats={data.stats} connected={connected} language={data.preferences.language} now={clock}/>}
         </div>
@@ -3724,13 +3862,17 @@ function App() {
     <div className={`summary-track ${visibleRightPanel === 'context' && contextWidth === 'wide' ? 'is-context-wide' : ''} ${inspectionOpen && summarySpace && !details ? 'is-docked' : ''} ${visibleRightPanel === 'turns' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || details ? 'is-replaced' : ''}`}>
       {visibleRightPanel === 'summary' && !details && <div className="summary-region">
         <aside className="summary-board" aria-label={t('摘要', 'Summary')} id="summary-board">
-          <SummaryBoard key={`${data.runtimeId ?? 'empty'}:${data.state?.sessionId ?? ''}`} runtimeId={data.runtimeId} sessionId={data.state?.sessionId}
+          <SummaryBoard key={navigationTarget ? `reading:${navigationTarget.session.id}` : `${data.runtimeId ?? 'empty'}:${data.state?.sessionId ?? ''}`}
+            runtimeId={navigationTarget ? undefined : data.runtimeId} sessionId={navigationTarget?.session.id ?? data.state?.sessionId}
+            reading={navigationTarget ? navigationTarget.reading ? 'available' : navigationTarget.readingUnavailable || navigationTarget.failed ? 'unavailable' : 'loading' : undefined}
             tasksRequest={tasksRequest?.runtimeId === data.runtimeId && tasksRequest?.sessionId === data.state?.sessionId
               && tasksRequest?.draftId === data.draftId ? tasksRequest?.sequence : undefined}
             onTasksRequestHandled={sequence => setTasksRequest(value => value?.sequence === sequence ? undefined : value)}
             showTaskMap={data.preferences.stellarTaskMap !== false
               && hasStellarUi(data.themePacks?.find(pack => pack.id === data.preferences.theme))}
-            messages={data.messages} backgroundActivity={backgroundActivity} busy={busy} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow} onClose={closeRightPanel}
+            messages={navigationTarget ? navigationTarget.reading?.messages : data.messages}
+            backgroundActivity={navigationTarget ? undefined : backgroundActivity} busy={!navigationTarget && busy}
+            onOpenSubagent={navigationTarget ? undefined : openSubagent} onOpenWorkflow={navigationTarget ? undefined : openWorkflow} onClose={closeRightPanel}
             mcpBusy={anyBusy || busy || loading || !connected} capabilityRevision={capabilityRevision}
             onMcpChanged={async () => { setSettings(await bridge!.settings()); setCapabilityRevision(value => value + 1); }}
             onManageMcp={() => { setCapabilityTarget(undefined); setTab('mcp'); void openSettings(); }}
@@ -3762,19 +3904,19 @@ function App() {
       <div className="right-tool-rail-list" onClickCapture={() => { if (bottomTerminalExpanded) setExpandedRightPanel(null); }}>
         {railOrder.map(id => {
           const plugin = pluginsByRailId.get(id);
-          if (plugin) return <IconButton key={id} title={plugin.title} data-tooltip-side="left"
+          if (plugin) return <IconButton key={id} title={plugin.title} data-tooltip-side="left" disabled={Boolean(navigationTarget)}
             aria-controls="plugin-sidebar-panel" aria-pressed={!details && visibleRightPanel === 'plugin-sidebar' && activePluginRailId === id}
             onClick={() => void openPinnedFrontend(id)}><PluginShortcutIcon icon={plugin.icon} size={18}/></IconButton>;
           const tool = railTools[id as RightRailBuiltin];
           if (!tool) return null;
           return <IconButton key={id} title={tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
-            disabled={'disabled' in tool && tool.disabled}
+            disabled={Boolean(navigationTarget) && id !== 'summary' || 'disabled' in tool && tool.disabled}
             data-workflow-running={(id === 'subagent' && Boolean(runningWorkflow || data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount))) || undefined}
             onClick={tool.action}>{tool.icon}</IconButton>;
         })}
       </div>
-      <RightRailCustomization language={data.preferences.language} items={configItems} active={!railInert}
-        disabled={!bridge} onOpenChange={setRailConfigOpen}
+      <RightRailCustomization language={data.preferences.language} items={configItems} active={!railInert && !navigationTarget}
+        disabled={!bridge || Boolean(navigationTarget)} onOpenChange={setRailConfigOpen}
         onToggle={id => saveRightRail(layout => toggleRightRailItem(layout, id))}
         onMove={(id, target, after) => saveRightRail(layout =>
           moveRightRailItem(layout, id, visibleRightRailItems(layout, pluginsByRailId), target, after))}

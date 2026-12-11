@@ -73,9 +73,15 @@ try {
   await page.waitForFunction(() => document.querySelector('.new-chat')?.disabled === false);
   const before = await page.evaluate(id => window.desktop.navigateSession(id), sessionId);
   assert.ok(before && before.runtimeId && before.state?.sessionId === sessionId, 'Native navigation returns the exact saved session');
-  const owner = before.runtimes?.find(runtime => runtime.runtimeId === before.runtimeId && runtime.sessionId === sessionId);
-  assert.ok(owner, 'The navigated host is present in the runtime roster');
-  assert.deepEqual(owner.background, { status: 'known', lanes: [] });
+  const owner = snapshot => snapshot.runtimes.find(runtime => runtime.runtimeId === before.runtimeId && runtime.sessionId === sessionId);
+  assert.ok(owner(before), 'The navigated host is present in the runtime roster');
+  // Startup events can invalidate the first liveness observation before navigation commits.
+  const observed = await waitForSessionFixtureSnapshot(page, snapshot => {
+    assert.equal(snapshot.runtimeId, before.runtimeId, 'Liveness refresh cannot switch runtimes');
+    assert.equal(snapshot.state?.sessionId, sessionId, 'Liveness refresh cannot switch sessions');
+    return snapshot.status === 'connected' && owner(snapshot)?.background.status === 'known';
+  }, 'authoritative background liveness for the navigated session');
+  assert.deepEqual(owner(observed).background, { status: 'known', lanes: [] });
   const native = await page.evaluate(({ runtimeId, sessionId }) => window.desktop.backgroundAgents(runtimeId, sessionId),
     { runtimeId: before.runtimeId, sessionId });
   assert.deepEqual(native.lanes, []);
@@ -103,6 +109,7 @@ try {
   await page.locator('.sb-agent-row[data-agent-status="unknown"]').waitFor();
   await page.getByRole('button', { name: 'Close panel', exact: true }).click();
   await waitForSessionFixtureTools(page, moved.runtimeId);
+  assert.equal(modelRequests, 0, 'Reopening and inspecting saved history never calls the model');
   await page.evaluate(runtimeId => window.desktop.command('set_permission_preset', { preset: 'approve-for-me' }, runtimeId), moved.runtimeId);
   await page.evaluate(runtimeId => window.desktop.command('prompt', { message: 'LIVENESS-PARENT' }, runtimeId), moved.runtimeId);
   const deadline = Date.now() + 30000;
@@ -114,7 +121,8 @@ try {
     assert.ok(Date.now() < deadline, `The real background child reaches its held provider request (${modelRequests} requests)`);
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  const running = await waitForSessionFixtureSnapshot(page, value => value.state?.isStreaming === false
+  const running = await waitForSessionFixtureSnapshot(page, value => value.runtimeId === moved.runtimeId
+    && value.state?.sessionId === sessionId && value.state.isStreaming === false
     && value.runtimes.some(runtime => runtime.runtimeId === value.runtimeId && runtime.backgroundCount === 1),
   'the parent turn to finish with its real child still running');
   const redirects = running.preferences.workspaceSessionRedirects;

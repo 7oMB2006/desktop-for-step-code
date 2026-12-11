@@ -577,9 +577,19 @@ execution readiness. A cold preview supports text selection, copying and
 historical disclosures; it never authorizes runtime mutations. Text edits are
 stored against the selected session, including overtaken or failed navigation.
 The editor keeps its identity, focus and caret through authoritative handoff.
-Sending, attachments, permissions and runtime-dependent controls remain gated
-until the target runtime is confirmed. Do not dim or disable the whole composer
-to express execution startup; only unavailable tools are subdued.
+A supported local draft can be reserved before binding. Reuse the first-send
+preparation chip and offer a separate Cancel; the shared Send action must not
+become a cancel action on a double click. The host waits for the exact selected
+runtime, verifies its model, approval mode and tool readiness, and restores
+unsent input without discarding newer edits. Navigation or closing the owning
+window cancels until dispatch; a dispatched request is never replayed
+automatically. An unconfirmed reply must be reviewed before restoring the
+draft. The pending draft is in memory like other composer drafts; explicit app
+quit warns that unresolved input will not survive. No permissions, commands or
+new file imports run from the preview. The read-only model row shows verified
+saved identity when available, not execution readiness. Summary alone can
+open during navigation; only verified target history is shown until binding.
+Do not dim or disable the whole composer to express execution startup.
 
 The sidebar Schedules icon toggles its view without replacing the active
 conversation or its draft. Its pressed state and return tooltip reflect the
@@ -892,7 +902,18 @@ outside the picker.
 
 Automatic continuation shares that timeline-event styling, with a 14px RotateCcw icon, an accent semibold upright label and a muted interruption reason. It records a requested attempt, never confirmed recovery or a specific network diagnosis. The Windows runtime preserves the original input/start pipeline and model instruction but stores a structured `step-auto-resume` custom message, not a human-authored turn. Rendering and replay require its versioned source metadata; no English-text matching rewrites old history. The note has no user bubble, editing controls, disclosure or activity animation, and its internal instruction is excluded from copied assistant prose.
 
-Session selection uses a latest-target queue in the main process. Preparing cold history does not activate it or clear unread state; only the newest prepared target may commit. The sidebar and title identify the pending target immediately, while an uncached target shows neutral transcript placeholders. Recently viewed histories may appear from a bounded, disposable, inert reading cache during reconnection. That cache never restores runtime controls or approval requests. The composer and session tools stay unavailable until an authoritative identity is installed. Loading indication appears only after a short delay; confirmed content uses a brief cubic fade and respects reduced motion. Reading position uses a persisted message anchor plus relative offset, with scroll-top fallback and user-scroll override. Background task output invalidates cached history rather than presenting cached runtime state as live.
+Session selection uses a latest-target queue in the main process. Preparing cold history does not activate it or clear unread state; only the newest prepared target may commit. The sidebar and title identify the pending target immediately, while an uncached target shows neutral transcript placeholders. Recently viewed histories may appear from a bounded, disposable, inert reading cache during reconnection. That cache never restores runtime controls or approval requests. Once painted, the same target transcript takes the live snapshot in place with no second entrance animation. Retain the visible message at its pixel offset across bind and reflow, or follow the tail if it was already followed. Reading position uses a persisted message anchor plus relative offset, with scroll-top fallback and user-scroll override. Background task output invalidates cached history rather than presenting cached runtime state as live.
+
+Saved model and effort are per-target, independently resolved from explicit
+selections on the active branch. The preview stops spinning as soon as the
+bounded lookup settles. Without a saved value, report it as unconfirmed until
+the runtime supplies it. The standard composer toolbar stays mounted across
+reading and runtime bind. Attachment, permission and model controls keep their
+slots while disabled during startup. Show only permission confirmed for that
+target runtime and a friendly name matched by provider and model identity;
+an unknown value stays neutral. The preview does not grant execution readiness.
+If the bound session's saved model is unavailable, the model picker can select
+a replacement without making the composer ready to send.
 
 The delayed sidebar loading ring stays fixed at 12px and cannot inherit title-span flex growth. Closing the browser preserves the shared cubic layout-reservation transition so the conversation returns smoothly. Native webpage content hides immediately because its opaque surface cannot follow the shell fade; switching to another panel still releases the outgoing reservation immediately.
 

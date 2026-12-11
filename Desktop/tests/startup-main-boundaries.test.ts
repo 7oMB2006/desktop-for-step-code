@@ -465,12 +465,14 @@ function rendererHandoffFixture() {
   const pending = { current: { sequence: 7, session: { id: 'session-b' }, reading: { messages: [] } } as object | null };
   const switching = { current: false }, preview = { current: { follow: false, top: 180 } as object | undefined };
   const saved = { current: new Map([['session-b', { draft: 'Unsent B', quotes: [], attachments: [] }]]) };
+  const coldRequests = { current: new Map([['session-b', new AbortController()], ['session-a', new AbortController()]]) };
   const state = { snapshot: {} as object, target: { sessionId: 'session-b', failed: true } as object | null,
-    installed: [] as object[], cancelled: [] as number[], aborted: 0, loading: false, remembered: 0, restored: 0, sendsCancelled: 0,
+    installed: [] as object[], cancelled: [] as number[], cancelledCold: [] as string[], aborted: 0, loading: false, remembered: 0, restored: 0, sendsCancelled: 0,
     sitesOpen: true };
-  const create = new Function('navigationPending', 'switching', 'previewPosition', 'composerBySession', 'state', javascript(`
+  const create = new Function('navigationPending', 'switching', 'previewPosition', 'composerBySession', 'coldRequests', 'state', javascript(`
     const isMini = false, pendingPresentationRestores = { current: 0 }, viewId = { current: 'runtime-a' };
     const bridge = { snapshot: async () => state.snapshot,
+      coldCancel: async id => { state.cancelledCold.push(id); },
       cancelSessionReading: async sequence => { state.cancelled.push(sequence); } };
     const markdownPreparation = { current: { abort: () => { state.aborted++; } } };
     const setPreparedMarkdown = () => {};
@@ -489,10 +491,10 @@ function rendererHandoffFixture() {
     ${declaration('refresh')}
     return { receive: ${registration.arguments[0].getText(renderer)}, refresh, settle: () => Promise.all(running) };
   `));
-  const handler = create(pending, switching, preview, saved, state) as {
+  const handler = create(pending, switching, preview, saved, coldRequests, state) as {
     receive(event: Record<string, unknown>): void; refresh(): Promise<void>; settle(): Promise<unknown>;
   };
-  return { ...handler, pending, switching, preview, saved, state };
+  return { ...handler, pending, switching, preview, saved, coldRequests, state };
 }
 for (const draft of [false, true]) {
   test(`authoritative ${draft ? 'draft' : 'session'} view handoff leaves failed reading and preserves its draft`, async () => {
@@ -508,6 +510,9 @@ for (const draft of [false, true]) {
     assert.equal(f.state.loading, false);
     assert.equal(f.state.sitesOpen, false);
     assert.deepEqual(f.state.cancelled, [7]);
+    assert.deepEqual(f.state.cancelledCold, ['session-b']);
+    assert.ok(f.coldRequests.current.get('session-b')?.signal.aborted);
+    assert.equal(f.coldRequests.current.get('session-a')?.signal.aborted, false);
     assert.equal(f.state.aborted, 1);
     assert.deepEqual(f.state.installed, [snapshot]);
     assert.equal(f.state.sendsCancelled, 1);
@@ -525,6 +530,8 @@ test('an ordinary refresh cannot abandon a failed reading or release its pending
   assert.notEqual(f.state.target, null);
   assert.equal(f.state.installed.length, 0);
   assert.equal(f.state.cancelled.length, 0);
+  assert.equal(f.state.cancelledCold.length, 0);
+  assert.equal(f.coldRequests.current.get('session-b')?.signal.aborted, false);
   assert.equal(f.state.aborted, 0);
   assert.equal(f.state.sitesOpen, true);
 });

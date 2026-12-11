@@ -850,24 +850,28 @@ async function savedSelection(id: string, signal: AbortSignal): Promise<SessionS
     && value.status === 'connected' && !value.cronGated && !value.mobileProposal);
   if (worker) {
     const model = worker.modelUnavailable?.model ?? worker.state?.model;
-    return { sessionId: id, model: model && { id: model.id, provider: model.provider }, modelName: friendlyModelName(model),
+    return { sessionId: id, model: model && { id: model.id, provider: model.provider }, ...previewModelPresentation(model),
       thinkingLevel: worker.modelUnavailable ? undefined : worker.state?.thinkingLevel, unavailable: Boolean(worker.modelUnavailable),
-      permissionPreset: worker.permissionPreset };
+      permissionPreset: worker.permissionPreset, contextUsage: worker.stats?.contextUsage };
   }
   return target?.path && !isChildSession(id) ? readSessionSelection(join(dataRoot, 'sessions'), target.path, id, signal) : { sessionId: id };
 }
-async function previewModelName(model: NonNullable<SessionSelectionPreview['model']>, sessionId: string, signal: AbortSignal) {
+function previewModelPresentation(model?: Model) {
+  const display = model && providerModelNames([model], appliedAuthData)[0];
+  return { modelName: friendlyModelName(display), thinkingServiceDefault: display?.thinkingServiceDefault };
+}
+async function savedModelPresentation(model: NonNullable<SessionSelectionPreview['model']>, sessionId: string, signal: AbortSignal) {
   const auth = appliedAuthData;
   const matching = (item: Pick<Model, 'id' | 'provider'>) => item.provider === model.provider && item.id === model.id;
   const configured = providerInfos(auth).find(provider => provider.enabled && provider.id === model.provider)
     ?.models.find(item => item.id === model.id);
-  if (configured) return friendlyModelName({ ...model, name: configured.name });
+  if (configured) return previewModelPresentation({ ...model, name: configured.name });
   const target = cachedSessions().find(value => value.id === sessionId);
   if (!target || signal.aborted || providerApplyFailed) return;
   try {
     const { models } = await admin.request('session_options', { cwd: target.cwd }, 1000);
     if (signal.aborted || auth !== appliedAuthData || providerApplyFailed) return;
-    return friendlyModelName((models as Model[]).find(matching));
+    return previewModelPresentation((models as Model[]).find(matching));
   } catch { return undefined; }
 }
 const rendererGenerations = new Map<number, number>();
@@ -6442,8 +6446,9 @@ else app.whenReady().then(async () => {
       if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
         return { sessionId: id };
       const preview = await coldNav.intent;
-      const modelName = preview.modelName ?? (preview.model && await previewModelName(preview.model, id, coldNav.previewAbort.signal));
-      return currentRenderer() && coldNavigations.get(surface) === coldNav ? { ...preview, modelName } : { sessionId: id };
+      const model = !preview.modelName && preview.model && !preview.unavailable
+        ? await savedModelPresentation(preview.model, id, coldNav.previewAbort.signal) : undefined;
+      return currentRenderer() && coldNavigations.get(surface) === coldNav ? { ...preview, ...model } : { sessionId: id };
     }
     if (method === 'coldSubmissionState' || method === 'coldCancel' || method === 'coldResolve') {
       const id = text(args[0], 300);
@@ -6481,6 +6486,10 @@ else app.whenReady().then(async () => {
           throw new Error('Target model is unavailable or changed');
         const rpc = worker.rpc, epoch = worker.startup?.startupEpoch, config = worker.startup?.configurationRevision;
         const preset = bound.permissionPreset;
+        if (preset === 'full-access') {
+          item.failure = 'full-access';
+          throw new Error('Send manually after Full Access is ready');
+        }
         const valid = () => {
           const launch = worker.launch;
           return !item.abort.signal.aborted && currentRenderer() && coldNavigations.get(surface) === coldNav

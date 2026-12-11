@@ -44,9 +44,9 @@ export interface Snapshot { statusAccount?: StatusAccount }
 export interface Snapshot { estimate?: import('./usage-estimates').SessionEstimate; quitReview?: import('./quit-confirmation').QuitReviewState }
 export interface Session { id: string; path: string; cwd: string; workspacePath?: string; name?: string; automaticTitle?: string; firstMessage: string; created?: string; modified: string; messageCount: number; independent?: boolean }
 export interface SessionReading { sessionId: string; version?: string; messages: Message[]; modelChanges?: ModelChange[] }
-export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider'>; modelName?: string; thinkingLevel?: string; permissionPreset?: PermissionPreset; unavailable?: boolean }
+export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider'>; modelName?: string; thinkingLevel?: string; thinkingServiceDefault?: boolean; permissionPreset?: PermissionPreset; contextUsage?: SessionStats['contextUsage']; unavailable?: boolean }
 export type ColdSubmissionStatus = 'waiting' | 'submitting' | 'uncertain' | 'accepted' | 'cancelled' | 'restored' | 'discarded' | 'failed';
-export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission';
+export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission' | 'full-access';
 export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus; reason?: ColdSubmissionFailure }
 export interface SessionReadingUnavailable {
   sessionId: string;

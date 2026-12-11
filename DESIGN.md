@@ -586,10 +586,13 @@ window cancels until dispatch; a dispatched request is never replayed
 automatically. An unconfirmed reply must be reviewed before restoring the
 draft. The pending draft is in memory like other composer drafts; explicit app
 quit warns that unresolved input will not survive. No permissions, commands or
-new file imports run from the preview. The read-only model row shows verified
-saved identity when available, not execution readiness. Summary alone can
-open during navigation; only verified target history is shown until binding.
-Do not dim or disable the whole composer to express execution startup.
+new file imports run from the preview. Full Access never auto-sends a cold
+draft; retain it for a manual send after readiness. Use the same toolbar
+components and resting paint through binding. Show only the target's known
+model, effort, permission and context usage. An unknown value stays neutral;
+it does not spin or borrow from another conversation. Preparing Send does
+not visually dim the rest of the toolbar. Summary alone can open during
+navigation; only verified target history is shown until binding.
 
 The sidebar Schedules icon toggles its view without replacing the active
 conversation or its draft. Its pressed state and return tooltip reflect the

@@ -438,12 +438,12 @@ function App() {
   const previewSummary = useRef(false);
   const previewSummaryChanged = useRef(false);
   const coldRequests = useRef(new Map<string, AbortController>());
-  const [coldStates, setColdStates] = useState<Record<string, ColdSubmissionStatus>>({});
+  const [coldStates, setColdStates] = useState<Record<string, ColdSubmissionStatus | 'manual-send'>>({});
   const coldUpdates = useRef(0);
   const coldUpdate = (update: ColdSubmissionUpdate) => setColdStates(previous => {
     const values = { ...previous };
     if (['accepted', 'cancelled', 'restored', 'discarded'].includes(update.status)) delete values[update.sessionId];
-    else values[update.sessionId] = update.status;
+    else values[update.sessionId] = update.status === 'failed' && update.reason === 'full-access' ? 'manual-send' : update.status;
     return values;
   });
   useEffect(() => bridge?.onEvent(event => {
@@ -1039,6 +1039,7 @@ function App() {
     const pending = navigationPending.current;
     if (!pending) {
       if (pendingFirstSend.current && text !== composer.client.active?.value.text) cancelFirstSend();
+      if (visibleSessionId && coldStatus === 'manual-send') coldUpdate({ sessionId: visibleSessionId, status: 'restored' });
       setDraft(text);
       return;
     }
@@ -1047,7 +1048,8 @@ function App() {
     composerBySession.current.set(pending.session.id, {
       quotes: [], attachments: [], follow: true, top: 0, ...saved, draft: text,
     });
-    if (coldStates[pending.session.id] === 'failed') coldUpdate({ sessionId: pending.session.id, status: 'restored' });
+    if (coldStates[pending.session.id] === 'failed' || coldStates[pending.session.id] === 'manual-send')
+      coldUpdate({ sessionId: pending.session.id, status: 'restored' });
   };
   const errorsBySession = useRef(new Map<string, string>());
   const view = useRef({ runtimeId: data.runtimeId, sessionId: data.state?.sessionId, draftId: data.draftId, draft, quotes, attachments });
@@ -1261,6 +1263,9 @@ function App() {
   const composerOwnerBlocked = Boolean(navigationTarget || !connected || loading);
   const startup = data.state?.desktopStartup;
   const composerToolsBlocked = composerOwnerBlocked || (!data.draftId && startupWaiting(startup));
+  const awaitingRuntime = navigationTarget ? !navigationTarget.failed
+    : connected && !data.state?.modelAvailabilityIssue && (coldWaiting || !data.draftId && startupWaiting(startup));
+  const manualColdWaiting = coldStatus === 'manual-send' && awaitingRuntime;
   // Recovery supplies the missing model before startup can resume. It is not send readiness.
   const canRecoverModel = Boolean(data.status === 'connected' && !data.draftId && data.runtimeId
     && data.state?.sessionId && data.state.modelAvailabilityIssue
@@ -1287,7 +1292,7 @@ function App() {
   const activeTitle = sessionTitle(navigationTarget?.session ?? current ?? (data.state?.sessionName ? { name: data.state.sessionName, firstMessage: '' } : undefined), t('新会话', 'New session'));
   const readTurns = useMemo(createConversationTurnsReader, [data.runtimeId, data.state?.sessionId, data.draftId]);
   const turns = useMemo(() => readTurns(data.messages, data.preferences.language), [data.messages, data.preferences.language, readTurns]);
-  const contextUsage = navigationTarget ? undefined : data.stats?.contextUsage;
+  const contextUsage = navigationTarget ? navigationTarget.selection?.contextUsage : data.stats?.contextUsage;
   const commandContext = useMemo(() => ({ usage: contextUsage, language: data.preferences.language }),
     [contextUsage, data.preferences.language]);
   const workspaceTitle = (path: string) => data.preferences.workspaceNames?.[workspaceKey(path)] || basename(path);
@@ -2256,7 +2261,8 @@ function App() {
   const earlyInput = navigationInput && (navigationInput.text.trim() || navigationInput.attachments.length || navigationInput.quotes.length);
   const canSendCold = Boolean(bridge?.coldComposerTake && navigationOwner && navigationTarget?.local && !navigationTarget.failed
     && !navigationTarget.selection?.unavailable && !remoteWait && !speechActive && !pasteRecovery
-    && !composer.client.conflict(navigationOwner) && !coldBlocked && earlyInput && !navigationDraft.trimStart().startsWith('/'));
+    && !composer.client.conflict(navigationOwner) && !coldBlocked && coldStatus !== 'manual-send'
+    && earlyInput && !navigationDraft.trimStart().startsWith('/'));
   const cancelCold = (sessionId: string) => {
     coldRequests.current.get(sessionId)?.abort();
     void bridge?.coldCancel?.(sessionId).catch(() => {});
@@ -2264,6 +2270,10 @@ function App() {
   const sendCold = async () => {
     const pending = navigationPending.current;
     if (!pending || !canSendCold || !navigationInput || coldRequests.current.has(pending.session.id)) return;
+    if (navigationTarget?.selection?.permissionPreset === 'full-access') {
+      coldUpdate({ sessionId: pending.session.id, status: 'failed', reason: 'full-access' });
+      return;
+    }
     const id = pending.session.id, attempt = new AbortController();
     const updateRevision = coldUpdates.current;
     coldRequests.current.set(id, attempt);
@@ -2286,7 +2296,8 @@ function App() {
   const send = async () => {
     if (navigationPending.current) { await sendCold(); return; }
     if (coldBlocked) return;
-    if (visibleSessionId && coldStatus === 'failed') coldUpdate({ sessionId: visibleSessionId, status: 'restored' });
+    if (visibleSessionId && (coldStatus === 'failed' || coldStatus === 'manual-send' && !manualColdWaiting))
+      coldUpdate({ sessionId: visibleSessionId, status: 'restored' });
     if (speechActive || firstSend.current || pendingFirstSend.current || hasUnresolvedPaste()) return;
     const capability = capabilityCommand(draft, attachments.length, quotes.length);
     if (!navigationPending.current && !loading && capability) {
@@ -3529,11 +3540,12 @@ function App() {
       </div>
       <div className={`composer-wrap${navigationTarget ? ' session-navigation-pending' : ''}`} aria-busy={Boolean(navigationTarget && !navigationTarget.failed)}>
         <div className="composer-underlay" inert={Boolean(permissionApproval && approvalOpen)}>
-        {(navigationTarget || coldWaiting || coldStatus === 'uncertain' || coldStatus === 'failed') && <div className="cold-submission-row">
-          {coldWaiting && <><span className="composer-prepare-announcement" role="status">{coldPreparationLabel}</span>
+        {(navigationTarget || coldWaiting || coldStatus === 'uncertain' || coldStatus === 'failed' || coldStatus === 'manual-send') && <div className="cold-submission-row">
+          {(coldWaiting || manualColdWaiting) && <><span className="composer-prepare-announcement" role="status">{coldPreparationLabel}</span>
             <ComposerPreparationStatus active label={coldPreparationLabel}/>
             {coldStatus === 'waiting' && visibleSessionId && <IconButton title={t('取消待发送消息', 'Cancel pending send')}
               onClick={() => cancelCold(visibleSessionId)}><X size={14}/></IconButton>}</>}
+          {coldStatus === 'manual-send' && !manualColdWaiting && <span role="status">{t('完全访问：草稿已保留，需手动发送。', 'Full Access: draft retained. Send it manually.')}</span>}
           {coldStatus === 'failed' && <span role="status">{t('未发送，草稿已保留。请核对会话后重试。', 'Not sent. Draft retained; review the conversation before retrying.')}</span>}
           {coldStatus === 'uncertain' && <><span role="status">{t('发送结果未知。请先检查会话是否已收到消息。', 'Send unconfirmed. Check the conversation for the message first.')}</span>
             {!navigationTarget && visibleSessionId && <div>
@@ -3652,10 +3664,10 @@ function App() {
               void shortcutSteer();
             } else void send();
           }}/>
-          <div className="composer-tools">
+          <div className="composer-tools" data-awaiting-runtime={awaitingRuntime || undefined}>
             <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen && !composerToolsBlocked} disabled={composerToolsBlocked} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
             <PermissionPicker preset={navigationTarget ? navigationTarget.selection?.permissionPreset : data.permissionPreset} language={data.preferences.language}
-              disabled={composerToolsBlocked || preparingFirstSend || coldWaiting || Boolean(data.state?.modelAvailabilityIssue)}
+              disabled={composerToolsBlocked || preparingFirstSend || coldWaiting || Boolean(data.state?.modelAvailabilityIssue)} preparing={Boolean(navigationTarget && !navigationTarget.failed)}
               supported={!navigationTarget && (Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension'))} onSelect={preset => command('set_permission_preset', { preset })}
               launch={navigationTarget ? undefined : data.launch} busy={!navigationTarget && busy} launchSupported={{
                 plan: Boolean(data.draftId) || commands.some(c => c.name === 'plan' && c.source === 'extension'),
@@ -3673,7 +3685,7 @@ function App() {
               onMode={(mode, enabled) => rawCommand('set_launch_mode', { mode, enabled })}
               onAction={(action, value) => rawCommand('goal_action', { action, value })}/>}
             <div className="spacer"/>
-            <ContextRing usage={contextUsage} decorative={Boolean(navigationTarget)} language={data.preferences.language}/>
+            <ContextRing usage={contextUsage} language={data.preferences.language}/>
             {!isMini && bridge && <SpeechInput key={`speech-${visibleSessionId ?? data.draftId ?? data.runtimeId ?? 'none'}`} bridge={bridge}
               statusTarget={navigationTarget ? null : speechStatusTarget}
               language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || composer.conflict || settingsOpen || pluginsOpen || projectPickerOpen || Boolean(quitReview.request)}

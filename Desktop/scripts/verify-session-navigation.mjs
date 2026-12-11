@@ -159,11 +159,11 @@ try {
     const index = Number(title?.match(/(\d+)$/)?.[1]);
     const saved = modelFor(index);
     const label = await placeholder.locator('.model-effort-name').textContent();
-    assert.ok([...(failed ? ['模型未就绪'] : ['正在读取模型', '模型待确认']), saved.name].includes(label),
+    assert.ok((failed ? ['模型未就绪'] : ['模型待确认', saved.name]).includes(label),
       `Unexpected target model preview: ${title}: ${label}`);
     assert.equal(await page.locator('.composer-tools .model-effort:not([data-selection])').count(), 0);
     assert.equal(await page.locator('.model-effort-popover').count(), 0);
-    assert.ok(await page.getByRole('button', { name: '模型与思考强度', exact: true }).isDisabled());
+    assert.ok(await page.getByRole('button', { name: failed ? '模型未就绪' : '模型与思考强度', exact: true }).isDisabled());
     const level = await placeholder.locator('.model-effort-level').allTextContents();
     if (level.length) assert.deepEqual(level, [saved.label]);
     assert.ok(await page.getByRole('button', { name: '访问权限', exact: true }).isDisabled());
@@ -775,7 +775,7 @@ try {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(700, 700));
     await modelPlaceholder();
-    assert.equal(await page.locator('.model-effort-loading-icon').evaluate(element => getComputedStyle(element).animationName), 'none');
+    assert.equal(await page.locator('.model-effort-loading-icon').count(), 0, 'Only sending indicates preparation');
     await page.screenshot({ path: join(output, 'session-navigation-model-loading-dark-narrow.png') });
     await app.evaluate(() => globalThis.navigationModelReleases.shift()());
     await opened(4);
@@ -815,7 +815,7 @@ try {
     window.navigationModelObserver.disconnect();
   });
   assert.ok(modelObservations.some(value => value.readiness?.includes('运行时未连接 · 模型未就绪')),
-    'Failure stays observable even when the saved model label is still shown');
+    'Failure remains observable without presenting an unavailable model as ready');
   assert.ok(modelObservations.length >= 10, 'Multiple document generations and held switches were actually monitored');
   for (const value of modelObservations.filter(value => value.effort)) {
     const expected = modelFor(Number(value.title?.match(/(\d+)$/)?.[1]));

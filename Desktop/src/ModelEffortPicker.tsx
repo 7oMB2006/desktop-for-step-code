@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { ChevronLeft, SlidersHorizontal, Type, Image, AudioLines, Video, File, LoaderCircle, CircleAlert } from 'lucide-react';
+import { ChevronLeft, SlidersHorizontal, Type, Image, AudioLines, Video, File, CircleAlert } from 'lucide-react';
 import type { Model, ModelAvailabilityIssue, SessionSelectionPreview } from './contracts';
 import { ProviderBrand } from './ProviderBrand';
 import { ModelPickerList } from './ModelPickerList';
 import type { ModelIdentity } from './model-favorites';
-import { friendlyModelName } from './model-display-name';
+import { friendlyModelName, unconfirmedModelName } from './model-display-name';
 
 const DRAG_THRESHOLD = 0.62;
 const THUMB_SIZE = 38;
@@ -113,17 +113,15 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
   const submitted = useRef<string | undefined>(undefined);
   const zh = language === 'zh';
   const unavailableLabel = zh ? '模型不可用' : 'Model unavailable';
-  const neutralName = zh ? '模型待确认' : 'Model not confirmed';
-  const modelName = friendlyModelName(model) ?? (model ? neutralName : zh ? '选择模型' : 'Select model');
-  const previewUnavailable = preview?.failed || preview?.selection?.unavailable;
-  const resolving = preview?.loading && !previewUnavailable;
-  const previewName = preview?.selection?.modelName ?? (previewUnavailable ? zh ? '模型未就绪' : unavailableLabel
-    : resolving ? zh ? '正在读取模型' : 'Reading saved model' : neutralName);
-  const shownLevel = preview ? preview.selection?.thinkingLevel : availabilityIssue ? undefined : level;
-  const serviceDefault = !preview && !availabilityIssue && model?.thinkingServiceDefault;
-  const displayName = preview ? previewName : availabilityIssue ? unavailableLabel : modelName;
-  const blocked = disabled || Boolean(preview);
+  const neutralName = unconfirmedModelName(language);
   const parameters = models.find(m => m.id === model?.id && m.provider === model?.provider) ?? model;
+  const modelName = friendlyModelName(parameters) ?? (model ? neutralName : zh ? '选择模型' : 'Select model');
+  const unavailable = preview ? preview.failed || preview.selection?.unavailable : Boolean(availabilityIssue);
+  const shownLevel = unavailable ? undefined : preview ? preview.selection?.thinkingLevel : level;
+  const serviceDefault = !unavailable && (preview ? preview.selection?.thinkingServiceDefault : parameters?.thinkingServiceDefault);
+  const displayName = unavailable ? preview?.failed && zh ? '模型未就绪' : unavailableLabel
+    : preview ? preview.selection?.modelName ?? neutralName : modelName;
+  const blocked = disabled || Boolean(preview);
   const modalities: Record<string, { icon: typeof Type; label: string }> = {
     text: { icon: Type, label: zh ? '文本' : 'Text' }, image: { icon: Image, label: zh ? '图片' : 'Image' },
     audio: { icon: AudioLines, label: zh ? '音频' : 'Audio' }, video: { icon: Video, label: zh ? '视频' : 'Video' }, file: { icon: File, label: zh ? '文件' : 'File' },
@@ -277,10 +275,10 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
     {recoveryFailed && <div role="alert">{zh ? '切换未完成。请重试、选择其他模型，或检查供应商配置。' : 'The switch did not complete. Try again, choose another model, or check provider settings.'}</div>}
     {onConfigure && <button type="button" onClick={() => { setOpen(false); onConfigure(); }}><SlidersHorizontal size={13}/>{zh ? '供应商设置' : 'Provider settings'}</button>}
   </div>;
-  return <div className="model-effort" ref={root} data-selection={preview ? preview.selection?.modelName ? 'saved' : 'unconfirmed' : undefined}>
-    <button ref={trigger} type="button" className="model-effort-trigger" aria-label={availabilityIssue && !preview ? unavailableLabel : zh ? '模型与思考强度' : 'Model and thinking level'} aria-expanded={open && !blocked} aria-haspopup="dialog" disabled={blocked} onClick={() => { setOpen(value => !value); setView(availabilityIssue ? 'models' : 'effort'); }}>
-      {resolving && <LoaderCircle size={13} aria-hidden="true" className="model-effort-loading-icon"/>}
-      {availabilityIssue && !preview && <CircleAlert size={13} aria-hidden="true"/>}
+  return <div className="model-effort" ref={root} data-selection={preview ? unavailable ? 'unavailable'
+    : preview.selection?.modelName ? 'saved' : preview.loading ? 'reading' : 'unconfirmed' : undefined}>
+    <button ref={trigger} type="button" className="model-effort-trigger" aria-label={unavailable ? displayName : zh ? '模型与思考强度' : 'Model and thinking level'} aria-expanded={open && !blocked} aria-haspopup="dialog" disabled={blocked} onClick={() => { setOpen(value => !value); setView(availabilityIssue ? 'models' : 'effort'); }}>
+      {unavailable && <CircleAlert size={13} aria-hidden="true"/>}
       <span className="model-effort-name" title={displayName}>{displayName}</span>
       {(shownLevel || serviceDefault) && <span className={`model-effort-level${shownLevel === 'ultra' && !serviceDefault ? ' model-effort-ultra-text' : ''}`}>{serviceDefault ? zh ? '服务默认' : 'Service default' : effortLabel(shownLevel!, language)}</span>}
     </button>

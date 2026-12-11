@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 
 const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
 const output = process.env.DESKTOP_VERIFY_OUTPUT ?? process.env.CI_COLD_SUBMISSION_OUTPUT;
@@ -603,12 +604,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   await stellarSelected.locator('.model-picker-check svg').waitFor();
   assert.equal(await stellarSelected.getAttribute('data-model-key'), JSON.stringify([targetProvider, gpt]));
   assert.notEqual(await stellarSelected.evaluate(element => getComputedStyle(element).backgroundColor), 'rgba(0, 0, 0, 0)');
+  await settleLayout(page.locator('.model-effort-popover'));
   await page.screenshot({ path: join(output, 'picker-stellar-selected.png') });
   await page.keyboard.press('Escape');
   const visit = async id => {
     if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
     await clickNav(id);
     if (await sidebar.getAttribute('aria-expanded') === 'true') await sidebar.click();
+    await page.locator('.sidebar').waitFor({ state: 'hidden' });
     await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
   };
   for (const withhold of [false, true]) {
@@ -632,13 +635,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(await modelPreview.getAttribute('data-selection'), 'reading', 'The combined preview is still withheld');
       const early = await toolbar('B Full Access before model preview in Stellar');
       assert.equal(early[1].text, 'Full Access');
-      assert.equal(early[1].width, liveFull[1].width);
-      assert.equal(early[1].offset, liveFull[1].offset);
+      sameSlots([liveFull[1]], [early[1]]);
       assert.equal(early[1].disabled, true);
       parity.push({ stage: 'Stellar Full Access color before model lookup', actual: early[1].color, expected: liveFull[1].color });
       await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-before-model.png') });
     }
     const token = withhold ? 'TOKEN-FULL-WITHHELD' : 'TOKEN-FULL-KNOWN';
+    const updateStart = updates.length;
     await textbox.fill(token);
     await send.click();
     await page.waitForFunction(() => document.querySelector('.composer-prepare-status, .cold-submission-row [role="status"]'));
@@ -647,11 +650,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-wait.png') });
     } else {
       const deadline = Date.now() + 8000;
-      while (!updates.some(update => update.sessionId === 'cold-b' && update.status === 'failed')) {
+      while (!updates.slice(updateStart).some(update => update.sessionId === 'cold-b' && update.status === 'failed')) {
         assert.ok(Date.now() < deadline, 'The withheld preview must still reach the native permission fence');
         await delay(25);
       }
-      parity.push({ stage: 'known native permission is not a provider failure', actual: updates
+      parity.push({ stage: 'known native permission is not a provider failure', actual: updates.slice(updateStart)
         .some(update => update.sessionId === 'cold-b' && update.reason === 'full-access'), expected: true });
       await releaseHandoff('preview-b');
     }
@@ -700,6 +703,7 @@ finally {
   for (const id of ['a', 'b', 'c', 'e', 'n']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
   if (app) {
     await app.evaluate(() => {
+      globalThis.releaseColdBStartup?.();
       for (const key of globalThis.coldHandoffGates?.keys() ?? []) globalThis.releaseColdHandoff(key);
     }).catch(() => {});
     try {

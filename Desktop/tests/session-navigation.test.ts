@@ -315,6 +315,9 @@ test('reading anchors survive inserted history and reflow, but never borrow a de
   article.getBoundingClientRect = () => ({ top: 190, bottom: 365 } as DOMRect);
   restoreReadingPosition(viewport, [{ role: 'user', content: 'inserted' }, message], position);
   assert.equal(viewport.scrollTop, 565);
+  viewport.scrollTop = 500;
+  restoreReadingPosition(viewport, [{ role: 'user', content: 'inserted' }, message], position, 130);
+  assert.equal(viewport.scrollTop, 535, 'Handoff compensates for a disappearing header without moving the painted message');
   viewport.scrollTop = 0;
   restoreReadingPosition(viewport, [{ role: 'user', content: 'replacement', timestamp: 1 }], position);
   assert.equal(viewport.scrollTop, 500, 'Missing stable entry falls back to stored scroll top, not another question');

@@ -59,7 +59,7 @@ export function captureReadingPosition(viewport: HTMLElement | null, messages: M
   return position;
 }
 
-export function restoreReadingPosition(viewport: HTMLElement, messages: Message[], position: ReadingPosition) {
+export function restoreReadingPosition(viewport: HTMLElement, messages: Message[], position: ReadingPosition, handoffTop?: number) {
   if (position.follow) { viewport.scrollTop = viewport.scrollHeight; return; }
   const anchor = position.anchor;
   const index = anchor?.entryId ? messages.findIndex(message => message.entryId === anchor.entryId) : anchor?.index;
@@ -67,6 +67,6 @@ export function restoreReadingPosition(viewport: HTMLElement, messages: Message[
   const article = index === undefined ? null
     : viewport.querySelector<HTMLElement>(`.messages > article[data-message-index="${index}"]`);
   if (anchor && article && message?.role === anchor.role && message.timestamp === anchor.timestamp) {
-    viewport.scrollTop += article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - anchor.offset;
+    viewport.scrollTop += article.getBoundingClientRect().top - (handoffTop ?? viewport.getBoundingClientRect().top) - anchor.offset;
   } else viewport.scrollTop = position.top;
 }

@@ -17,18 +17,30 @@ const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPlaceho
   finally { hook.deregister(); }
 })();
 
-test('navigation placeholders are disabled, localized and contain no model or effort selection', () => {
+test('only an in-flight local lookup spins; an unknown or failed model remains unconfirmed', () => {
   for (const language of ['zh', 'en'] as const) {
-    for (const failed of [false, true]) {
-      const { document } = parseHTML(renderToStaticMarkup(createElement(ModelEffortPlaceholder, { language, failed })));
+    for (const [failed, loading] of [[false, true], [false, false], [true, true]]) {
+      const { document } = parseHTML(renderToStaticMarkup(createElement(ModelEffortPlaceholder, { language, failed, loading })));
       const root = document.querySelector('.model-effort-placeholder')!;
-      assert.equal(root.getAttribute('aria-hidden'), 'true', 'The shared navigation status announces restoration');
       assert.ok(root.querySelector('button[disabled]'));
-      assert.equal(root.textContent, language === 'zh' ? failed ? '模型未就绪' : '正在恢复模型'
-        : failed ? 'Model unavailable' : 'Restoring model');
-      assert.equal(root.querySelector('.model-effort-loading-icon') !== null, !failed);
+      assert.equal(root.textContent, language === 'zh' ? failed ? '模型未就绪' : loading ? '正在读取模型' : '模型待确认'
+        : failed ? 'Model unavailable' : loading ? 'Reading saved model' : 'Model not confirmed');
+      assert.equal(root.querySelector('.model-effort-loading-icon') !== null, loading && !failed);
       assert.equal(root.querySelector('.model-effort-level, .model-effort-popover'), null);
     }
+  }
+});
+
+test('persisted model and effort display independently of connection or composer readiness', () => {
+  const model = { id: 'target', name: 'Target', provider: 'fixture' };
+  for (const [selection, text] of [
+    [{ model, sessionId: 'b' }, 'fixture / Target'],
+    [{ thinkingLevel: 'high', sessionId: 'b' }, 'Model not confirmed · high'],
+    [{ model, thinkingLevel: 'low', sessionId: 'b' }, 'fixture / Target · low'],
+  ] as const) {
+    const { document } = parseHTML(renderToStaticMarkup(createElement(ModelEffortPlaceholder, { language: 'en', selection })));
+    assert.equal(document.querySelector('.model-effort-placeholder')?.textContent, text);
+    assert.equal(document.querySelector('.model-effort-loading-icon'), null);
   }
 });
 

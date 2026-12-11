@@ -225,10 +225,45 @@ jobs:
           node --test scripts/motion-helpers.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Browser motion regressions failed' }
 
+      - name: Prepare Windows resident cold-submission package
+        id: cold_submission_package
+        if: inputs.group == 'sessions'
+        env:
+          npm_config_canvas_local_prebuilds: ${{ runner.temp }}/dfsc-canvas-prebuilds
+          DESKTOP_RUNTIME_BASELINE: v018-resident
+        run: |
+          $scratch = (Resolve-Path $env:RUNNER_TEMP).Path
+          $upstream = Join-Path $scratch 'dfsc-cold-resident-upstream'
+          $env:DESKTOP_VERIFY_RUNTIME = Join-Path $scratch 'dfsc-cold-resident-runtime'
+          $package = Join-Path $scratch 'dfsc-cold-resident-package'
+          git -C Step-Code worktree add --detach $upstream HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Resident checkout failed' }
+          node scripts/apply-step-code-desktop-patch.mjs $upstream patches/v018/step-code-desktop-resident.patch
+          if ($LASTEXITCODE -ne 0) { throw 'Resident overlay failed' }
+          Push-Location $upstream
+          try {
+            corepack pnpm install --frozen-lockfile
+            if ($LASTEXITCODE -ne 0) { throw 'Resident upstream install failed' }
+            corepack pnpm build:offline
+            if ($LASTEXITCODE -ne 0) { throw 'Resident upstream build failed' }
+          } finally { Pop-Location }
+          Push-Location Desktop
+          try {
+            node scripts/stage-runtime.mjs $upstream $env:DESKTOP_VERIFY_RUNTIME
+            if ($LASTEXITCODE -ne 0) { throw 'Resident runtime staging failed' }
+            node scripts/package-verification.mjs $package --dir --resident-candidate
+            if ($LASTEXITCODE -ne 0) { throw 'Resident package preparation failed' }
+          } finally { Pop-Location }
+          $exe = Join-Path $package 'package/win-unpacked/Desktop for Step Code.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Resident executable missing' }
+          "exe=$exe" >> $env:GITHUB_OUTPUT
+
       - name: Serial Electron acceptance
         id: acceptance
         env:
           CI_WINDOWS_GROUP: ${{ inputs.group }}
+          CI_COLD_SUBMISSION_EXE: ${{ steps.cold_submission_package.outputs.exe }}
+          CI_COLD_SUBMISSION_OUTPUT: ${{ github.workspace }}/Desktop/test-results/cold-submission
         run: node scripts/ci-windows.mjs
 
       - name: Cron manager browser regressions
@@ -264,6 +299,7 @@ jobs:
               "protocol": "${{ steps.protocol.outcome }}",
               "shared": "${{ steps.shared.outcome }}",
               "desktop_build": "${{ steps.desktop_build.outcome }}",
+              "cold_submission_package": "${{ steps.cold_submission_package.outcome }}",
               "motion_browser": "${{ steps.motion_browser.outcome }}",
               "acceptance": "${{ steps.acceptance.outcome }}",
               "cron_browser": "${{ steps.cron_browser.outcome }}"
@@ -278,6 +314,7 @@ jobs:
           path: |
             Desktop/test-results/ci-${{ inputs.group }}.json
             Desktop/test-results/ci-windows-${{ inputs.group }}-summary.md
+            Desktop/test-results/cold-submission/results.json
           if-no-files-found: ignore
           retention-days: 7
 

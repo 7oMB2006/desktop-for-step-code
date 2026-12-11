@@ -8,8 +8,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
-const { DESKTOP_VERIFY_EXE: exe, DESKTOP_VERIFY_OUTPUT: output } = process.env;
+const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
+const output = process.env.DESKTOP_VERIFY_OUTPUT ?? process.env.CI_COLD_SUBMISSION_OUTPUT;
+assert.equal(process.platform, 'win32', 'This fixture requires a packaged Windows resident runtime');
 assert.ok(exe && output && isAbsolute(exe) && isAbsolute(output));
+await mkdir(dirname(output), { recursive: true });
 await mkdir(output);
 const scratch = await realpath(await mkdtemp(join(tmpdir(), 'cold-submit-fixture-')));
 const profile = join(scratch, 'profile');
@@ -18,7 +21,7 @@ const project = join(scratch, 'project');
 const missing = join(scratch, 'initially-missing');
 const probe = join(scratch, 'mcp.mjs');
 const node = join(dirname(exe), 'resources/runtime/node/node.exe');
-const requests = [], errors = [], pageErrors = [], timings = [], checks = [], updates = [];
+const requests = [], errors = [], pageErrors = [], timings = [], checks = [], updates = [], handoffs = [];
 let app, phase = 'setup', failure;
 const server = createServer(async (req, res) => {
   try {
@@ -80,7 +83,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false',
     '[mcp_servers.held_fixture]', `command = ${JSON.stringify(node)}`, `args = ${JSON.stringify([probe, scratch])}`, 'enabled = true',
   ].join('\n'));
-  for (const id of ['A', 'B', 'C', 'D', 'E']) {
+  for (const id of ['A', 'B', 'C', 'D', 'E', 'F', 'G']) {
     const session = `cold-${id.toLowerCase()}`, timestamp = new Date().toISOString();
     const modelId = id === 'B' ? 'model-b' : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
     const entries = [{ type: 'session', id: session, version: 3, timestamp, cwd: id === 'D' ? missing : project },
@@ -97,7 +100,33 @@ for await (const line of createInterface({ input: process.stdin })) {
       role: 'toolResult', toolName: 'subagent', toolCallId: `agent-${id}`, content: [{ type: 'text', text: 'Completed' }],
       details: { results: [{ agent: 'reader', task: `record-${id}`, status: 'completed' }] }, timestamp: Date.now(),
     } });
-    await writeFile(join(root, 'sessions', `${session}.jsonl`), entries.map(value => JSON.stringify(value)).join('\n') + '\n');
+    if (id === 'B') {
+      entries.pop();
+      let parentId = 'l';
+      for (let turn = 0; turn < 32; turn++) {
+        const user = `scroll-user-${turn}`, assistant = `scroll-reply-${turn}`;
+        entries.push({ type: 'custom', id: `padding-${turn}`, parentId, timestamp, customType: 'fixture-padding',
+          data: '0123456789'.repeat(530) });
+        entries.push({ type: 'message', id: user, parentId: `padding-${turn}`, timestamp,
+          message: { role: 'user', content: `scroll-marker-${turn}`, timestamp: Date.now() } });
+        entries.push({ ...entries[2], id: assistant, parentId: user,
+          message: { ...entries[2].message, content: [
+            { type: 'thinking', thinking: `Offline fixture reasoning ${turn}. `.repeat(8) },
+            { type: 'text', text: `Saved scroll response ${turn}. ` + 'A representative wrapped paragraph. '.repeat(12) },
+          ] } });
+        parentId = assistant;
+      }
+      entries.push({ type: 'model_change', id: 'sibling', parentId: 'a', timestamp, provider: 'fixture', modelId: 'model-a' });
+      entries.push({ type: 'thinking_level_change', id: 'sibling-effort', parentId: 'sibling', timestamp, thinkingLevel: 'max' });
+      entries.push({ type: 'session_info', id: 'n', parentId, timestamp, name: `Cold ${id}` });
+    }
+    if (id === 'G') {
+      entries.splice(entries.findIndex(entry => entry.id === 'm'), 1);
+      entries.find(entry => entry.id === 'l').parentId = 't';
+    }
+    const lines = entries.map(value => JSON.stringify(value));
+    if (id === 'B') assert.ok(Buffer.byteLength(lines.slice(entries.findIndex(entry => entry.id === 'l') + 1).join('\n')) > 128 * 1024);
+    await writeFile(join(root, 'sessions', `${session}.jsonl`), lines.join('\n') + '\n');
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture)$/i.test(key)));
@@ -116,8 +145,28 @@ for await (const line of createInterface({ input: process.stdin })) {
   const identity = await app.evaluate(({ app }) => ({ pack: app.isPackaged, exe: process.execPath, profile: app.getPath('userData') }));
   assert.equal(identity.pack, true); assert.equal(relative(await realpath(exe), await realpath(identity.exe)), '');
   assert.equal(relative(await realpath(profile), await realpath(identity.profile)), '');
+  assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).runtimeExecution?.active), 'resident');
   await app.evaluate(({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); view.showInactive();
+  });
+  await app.evaluate(({ ipcMain }) => {
+    const original = ipcMain._invokeHandlers.get('desktop');
+    globalThis.coldHandoffGates = new Map();
+    globalThis.releaseColdHandoff = key => {
+      const release = globalThis.coldHandoffGates.get(key);
+      globalThis.coldHandoffGates.set(key, true);
+      if (typeof release === 'function') release();
+    };
+    ipcMain.removeHandler('desktop');
+    ipcMain.handle('desktop', async (event, method, ...args) => {
+      const result = await original(event, method, ...args);
+      const id = args[0];
+      const key = method === 'navigateSession' && ['cold-a', 'cold-b', 'cold-f', 'cold-g'].includes(id) ? id
+        : method === 'sessionSelectionPreview' && id === 'cold-f' ? 'preview-f' : undefined;
+      if (key && globalThis.coldHandoffGates.get(key) !== true)
+        await new Promise(resolve => globalThis.coldHandoffGates.set(key, resolve));
+      return result;
+    });
   });
   const textbox = page.getByRole('textbox', { name: 'Message', exact: true });
   const send = page.locator('.composer-action-button[data-action="send"]');
@@ -191,6 +240,49 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   };
   const pending = page.getByText('Waiting for conversation · Not sent', { exact: true }).last();
+  const body = page.locator('#conversation-scroll > .messages');
+  const modelPreview = page.locator('.model-effort-placeholder');
+  const releaseHandoff = key => app.evaluate(key => globalThis.releaseColdHandoff(key), key);
+  async function sampleHandoff(id, follow) {
+    const session = `cold-${id.toLowerCase()}`;
+    await page.evaluate(({ session, follow }) => {
+      const viewport = document.querySelector('#conversation-scroll');
+      const host = viewport.querySelector('.messages.session-reading-preview');
+      if (!host || host.dataset.transcriptSession !== session) throw new Error('Expected painted target preview');
+      const first = () => Array.from(host.querySelectorAll(':scope > article[data-message-index]'))
+        .find(article => article.getBoundingClientRect().bottom > viewport.getBoundingClientRect().top);
+      const anchor = first();
+      if (!anchor || anchor.hasAttribute('data-history-placeholder')) throw new Error('Expected a painted message anchor');
+      const frames = [];
+      let live = 0;
+      const capture = timestamp => {
+        const current = viewport.querySelector(':scope > .messages');
+        const preview = current?.classList.contains('session-reading-preview');
+        frames.push({ timestamp, preview: Boolean(preview), session: current?.dataset.transcriptSession,
+          sameHost: host === current, sameAnchor: anchor.isConnected, index: anchor.dataset.messageIndex,
+          top: anchor.getBoundingClientRect().top, viewportTop: viewport.getBoundingClientRect().top,
+          opacity: current && +getComputedStyle(current).opacity, distance: viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop });
+        if (!preview && ++live >= 12 || frames.length >= 240) { window.coldHandoffFrames = frames; return; }
+        requestAnimationFrame(capture);
+      };
+      window.coldHandoffFrames = undefined;
+      requestAnimationFrame(capture);
+    }, { session, follow });
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    await releaseHandoff(session);
+    await page.waitForFunction(() => window.coldHandoffFrames?.some(frame => !frame.preview));
+    const frames = await page.evaluate(() => window.coldHandoffFrames);
+    const previous = frames.filter(frame => frame.preview).at(-1);
+    const after = frames.filter(frame => !frame.preview);
+    assert.ok(previous && after.length >= 12, 'Both sides of the handoff were sampled');
+    assert.ok(frames.every(frame => frame.session === session && frame.sameHost && frame.opacity === 1),
+      `Unexpected remount, wrong session or opacity: ${JSON.stringify(frames.slice(-15))}`);
+    const maxDelta = follow ? Math.max(...frames.map(frame => Math.abs(frame.distance)))
+      : Math.max(...after.map(frame => Math.abs(frame.top - previous.top)));
+    if (!follow) assert.ok(after.every(frame => frame.sameAnchor), 'Reading anchor survived binding');
+    assert.ok(maxDelta <= 2, `Transcript moved ${maxDelta}px at handoff: ${JSON.stringify(frames.slice(-15))}`);
+    handoffs.push({ id, mode: follow ? 'tail' : 'anchor', maxDelta, frames });
+  }
   phase = 'cold enter, rapid repeat';
   await selectGate('A');
   await clickNav('A'); await trigger('enter', 'TOKEN-COLD-A');
@@ -198,13 +290,18 @@ for await (const line of createInterface({ input: process.stdin })) {
   await held('A');
   await textbox.press('Enter');
   assert.equal(requests.length, 0);
+  await body.locator('article').first().waitFor();
+  await sampleHandoff('A', true);
+  assert.equal(requests.length, 0, 'Binding and painting do not release the MCP gate');
   await release('A'); await sample('cold-enter', 'TOKEN-COLD-A', 'model-a', 'A');
   checks.push('held readiness and rapid duplicate Enter');
   phase = 'cold button and summary';
   await selectGate('B');
   await clickNav('B');
-  await page.locator('.model-effort-placeholder[data-selection="saved"]').waitFor();
-  assert.match(await page.locator('.model-effort-placeholder').innerText(), /fixture \/ model-b · high/);
+  await modelPreview.locator('.model-effort-name').filter({ hasText: 'fixture / model-b · high' }).waitFor();
+  assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
+  await held('B');
+  assert.equal(requests.length, 1);
   const summary = page.locator('#summary-board');
   if (!(await summary.isVisible())) await page.locator('.right-tool-rail [aria-controls="summary-board"]').click();
   assert.ok(await summary.isVisible());
@@ -212,15 +309,53 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(await summary.getByText('record-A', { exact: true }).count(), 0);
   assert.equal(await summary.getByText('Available Skills').count(), 0);
   await page.screenshot({ path: join(output, 'preview-summary.png') });
+  const middle = body.locator('article[data-message-index="32"]');
+  await middle.evaluate(element => {
+    const viewport = element.closest('#conversation-scroll');
+    viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -100 }));
+    viewport.scrollTop += element.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 50;
+  });
+  await middle.locator('details.thinking > summary').waitFor();
+  const disclosure = middle.locator('details.thinking');
+  const toggle = disclosure.locator('summary');
+  await toggle.click();
+  await page.waitForFunction(() => document.querySelector('article[data-message-index="32"] details.thinking')?.dataset.expanded === 'true');
+  await toggle.click();
+  await page.waitForFunction(() => document.querySelector('article[data-message-index="32"] details.thinking')?.dataset.expanded === 'false');
+  await page.evaluate(() => Promise.all(document.getAnimations().filter(animation => animation.effect?.getComputedTiming().iterations === 1)
+    .map(animation => animation.finished.catch(() => {}))));
+  assert.ok(await summary.isVisible());
   await trigger('button', 'TOKEN-COLD-B'); await pending.waitFor();
-  await held('B');
   assert.equal(await send.isDisabled(), true);
+  await sampleHandoff('B', false);
+  assert.equal(await disclosure.getAttribute('data-expanded'), 'false');
+  assert.ok(await summary.isVisible());
+  assert.equal(requests.length, 1);
   await release('B'); await sample('cold-button', 'TOKEN-COLD-B', 'model-b', 'B');
   checks.push('target model and effort, Summary-only rail and duplicate button fence');
   phase = 'warm A';
   await selectGate();
   await clickNav('A'); await ready('A'); await trigger('enter', 'TOKEN-WARM');
   await sample('warm-enter', 'TOKEN-WARM', 'model-a', 'A');
+  phase = 'late model preview after a switch';
+  await clickNav('F');
+  await page.waitForFunction(() => Boolean(document.querySelector('.session-reading-preview[data-transcript-session="cold-f"]')));
+  const lateDeadline = Date.now() + 5000;
+  while (!await app.evaluate(() => typeof globalThis.coldHandoffGates.get('preview-f') === 'function')) {
+    assert.ok(Date.now() < lateDeadline, 'The abandoned preview did not reach its reply gate');
+    await delay(25);
+  }
+  await clickNav('G');
+  await modelPreview.locator('.model-effort-name').filter({ hasText: 'Model not confirmed · low' }).waitFor();
+  await releaseHandoff('preview-f');
+  await releaseHandoff('cold-f');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await modelPreview.locator('.model-effort-name').innerText(), 'Model not confirmed · low');
+  assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
+  assert.equal(await body.getAttribute('data-transcript-session'), 'cold-g');
+  await releaseHandoff('cold-g');
+  await ready('G');
+  checks.push('late preview and bind results cannot paint over another session; unknown model stays unconfirmed');
   phase = 'cancel and detach';
   await selectGate('C');
   await clickNav('C'); await trigger('enter', 'TOKEN-CANCEL'); await pending.waitFor();
@@ -265,11 +400,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 finally {
   for (const id of ['a', 'b', 'c', 'e']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
   if (app) {
+    await app.evaluate(() => {
+      for (const key of globalThis.coldHandoffGates?.keys() ?? []) globalThis.releaseColdHandoff(key);
+    }).catch(() => {});
     try { await closeDesktopFixtureAndWait(app); }
     catch (error) { retainTestProfile(scratch); failure = `${failure ?? ''}\nShutdown: ${error.message}`; }
   }
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, requests, updates, errors, pageErrors, failure }, null, 2));
+  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, requests, updates, errors, pageErrors, failure }, null, 2));
 }
 assert.ok(!failure, failure);

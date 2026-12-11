@@ -157,14 +157,14 @@ try {
     const index = Number(title?.match(/(\d+)$/)?.[1]);
     const saved = modelFor(index);
     const label = await placeholder.locator('.model-effort-name').textContent();
-    assert.ok([failed ? '模型未就绪' : '正在恢复模型', `fixture / ${saved.id} · ${saved.label}`,
+    assert.ok([...(failed ? ['模型未就绪'] : ['正在读取模型', '模型待确认']), `fixture / ${saved.id} · ${saved.label}`,
       `fixture / ${saved.name} · ${saved.label}`].includes(label),
       `Unexpected target model preview: ${title}: ${label}`);
     assert.equal(await page.locator('.composer-tools .model-effort:not(.model-effort-placeholder)').count(), 0);
     assert.equal(await page.locator('.model-effort-popover, .model-effort-level').count(), 0);
     assert.equal(await page.getByRole('button', { name: '模型与思考强度', exact: true }).count(), 0,
       'The stale selection is absent from the accessibility tree too');
-    assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '正在恢复模型'));
+    assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '运行时连接中'));
     const box = await placeholder.boundingBox();
     const layout = await placeholder.evaluate(element => {
       const style = getComputedStyle(element);
@@ -731,10 +731,13 @@ try {
   await app.evaluate(({ ipcMain }) => {
     globalThis.navigationOriginalHandler = ipcMain._invokeHandlers.get('desktop');
     globalThis.navigationModelReleases = [];
+    globalThis.navigationPreviewReleases = [];
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
       if (method === 'navigateSession')
         await new Promise(resolve => globalThis.navigationModelReleases.push(resolve));
+      if (method === 'sessionSelectionPreview' && args[0] === 'navigation-4')
+        await new Promise(resolve => globalThis.navigationPreviewReleases.push(resolve));
       return globalThis.navigationOriginalHandler(event, method, ...args);
     });
   });
@@ -773,6 +776,7 @@ try {
   } finally {
     await app.evaluate(({ ipcMain }) => {
       for (const release of globalThis.navigationModelReleases) release();
+      for (const release of globalThis.navigationPreviewReleases) release();
       ipcMain.removeHandler('desktop');
       ipcMain.handle('desktop', globalThis.navigationOriginalHandler);
     });

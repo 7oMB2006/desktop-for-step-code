@@ -337,7 +337,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   renameSession(id: string, name: string): Promise<void>;
   changeSessionLabel(id: string, action: import('./session-labels').SessionLabelAction): Promise<string>;
   navigateSession(id: string, selectionRevision?: number): Promise<Snapshot | null>;
-  sessionSelectionPreview(id: string): Promise<SessionSelectionPreview>;
+  sessionSelectionPreview(id: string, revision: number): Promise<SessionSelectionPreview>;
   coldComposerTake(owner: import('./window-conversation').ComposerOwner, revision: number, navigation: number): Promise<{ snapshot: import('./window-conversation').ComposerSnapshot }>;
   coldCancel(sessionId: string): Promise<void>;
   coldSubmissionState(sessionId: string): Promise<ColdSubmissionUpdate | undefined>;

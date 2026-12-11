@@ -87,18 +87,22 @@ interface Props {
   onConfigure?: () => void;
 }
 
-export function ModelEffortPlaceholder({ language, failed, selection }: { language: 'zh' | 'en'; failed?: boolean; selection?: SessionSelectionPreview }) {
+export function ModelEffortPlaceholder({ language, failed, loading, selection }: {
+  language: 'zh' | 'en'; failed?: boolean; loading?: boolean; selection?: SessionSelectionPreview;
+}) {
   const unavailable = failed || selection?.unavailable;
-  const label = unavailable ? language === 'zh' ? '模型未就绪' : 'Model unavailable'
-    : language === 'zh' ? '正在恢复模型' : 'Restoring model';
-  const Icon = unavailable ? CircleHelp : LoaderCircle;
   const model = selection?.model;
+  const pending = loading && !unavailable;
+  const label = unavailable ? language === 'zh' ? '模型未就绪' : 'Model unavailable'
+    : pending ? language === 'zh' ? '正在读取模型' : 'Reading saved model'
+    : language === 'zh' ? '模型待确认' : 'Model not confirmed';
+  const Icon = pending ? LoaderCircle : unavailable || !model ? CircleHelp : SlidersHorizontal;
   const level = selection?.thinkingLevel ? effortLabel(selection.thinkingLevel, language) : '';
   const identity = model ? `${model.provider} / ${model.name}` : '';
   return <div className="model-effort model-effort-placeholder" data-selection={model ? 'saved' : 'unconfirmed'}>
     <button type="button" className="model-effort-trigger" disabled>
-      <Icon size={13} className={unavailable ? undefined : 'model-effort-loading-icon'}/>
-      <span className="model-effort-name" title={`${identity || label}${level ? ` · ${level}` : ''}${identity ? ` · ${label}` : ''}`}>
+      <Icon size={13} className={pending ? 'model-effort-loading-icon' : undefined}/>
+      <span className="model-effort-name" title={`${identity || label}${level ? ` · ${level}` : ''}${identity && unavailable ? ` · ${label}` : ''}`}>
         {identity || label}{level ? ` · ${level}` : ''}</span>
     </button>
   </div>;

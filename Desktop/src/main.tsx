@@ -461,7 +461,7 @@ function App() {
   }, []);
   const readingCache = useRef(new SessionReadingCache());
   const previewPosition = useRef<ReadingPosition | undefined>(undefined);
-  const readingRestore = useRef<{ runtimeId?: string; position: ReadingPosition; expectedTop?: number } | undefined>(undefined);
+  const readingRestore = useRef<{ runtimeId?: string; position: ReadingPosition; expectedTop?: number; handoffTop?: number } | undefined>(undefined);
   const pendingPresentationRestores = useRef(0);
   const presentationRevision = useRef(data.windowPresentationRevision ?? 0);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
@@ -1073,7 +1073,7 @@ function App() {
       return;
     }
     if (viewport && readingRestore.current?.runtimeId === viewId.current && readingRestore.current) {
-      restoreReadingPosition(viewport, latestData.current.messages, readingRestore.current.position);
+      restoreReadingPosition(viewport, latestData.current.messages, readingRestore.current.position, readingRestore.current.handoffTop);
       readingRestore.current.expectedTop = viewport.scrollTop;
       return;
     }
@@ -1358,7 +1358,7 @@ function App() {
     if (action) await bridge!.miniChatMainAction(action, payload);
     else await bridge!.miniChatReturn(currentPresentation());
   };
-  const restoreWindowPresentation = (value: Snapshot, navigationPosition?: ReadingPosition) => {
+  const restoreWindowPresentation = (value: Snapshot, navigationPosition?: ReadingPosition, handoffTop?: number) => {
     const key = composerKey(composerOwner(value));
     let memory = disclosuresByOwner.current.get(key);
     if (value.windowPresentation) memory = new Map(value.windowPresentation.disclosures);
@@ -1370,7 +1370,7 @@ function App() {
     if (position) {
       follow.current = position.follow;
       scrollIntent.current = position.follow ? undefined : 'backward';
-      readingRestore.current = { runtimeId: value.runtimeId, position };
+      readingRestore.current = { runtimeId: value.runtimeId, position, handoffTop };
       setAwayFromBottom(!position.follow);
     }
   };
@@ -1386,7 +1386,13 @@ function App() {
       || revision !== presentationRevision.current) {
       setWorkspaceAttemptIssue(null);
       if (!navigationPending.current) rememberView();
-      const saved = value.state?.sessionId ? composerBySession.current.get(value.state.sessionId) : undefined;
+      const sessionId = value.state?.sessionId;
+      const saved = sessionId ? composerBySession.current.get(sessionId) : undefined;
+      const pending = navigationPending.current;
+      const viewport = scroll.current;
+      const painted = pending?.session.id === sessionId && pending?.reading && viewport
+        && transcript.current?.dataset.transcriptSession === sessionId;
+      const handoff = painted ? captureReadingPosition(viewport, pending.reading!.messages, follow.current) : undefined;
       composer.client.select(composerOwner(value));
       setArrivingUser(null);
       setError(composerErrorText(value.state?.sessionId ? errorsBySession.current.get(value.state.sessionId) ?? '' : '', value.preferences.language));
@@ -1399,7 +1405,8 @@ function App() {
       touchY.current = undefined;
       setAwayFromBottom(!follow.current);
       readingRestore.current = saved && !saved.follow ? { runtimeId: value.runtimeId, position: saved } : undefined;
-      restoreWindowPresentation(value, navigationPending.current?.reading ? saved : undefined);
+      restoreWindowPresentation(value, handoff ?? (pending?.session.id === sessionId && pending?.reading ? saved : undefined),
+        handoff?.anchor ? viewport?.getBoundingClientRect().top : undefined);
     }
     viewId.current = value.runtimeId;
     setPreparedMarkdown(previous => previous?.sessionId === value.state?.sessionId ? previous : undefined);
@@ -1487,6 +1494,10 @@ function App() {
     previewSummaryChanged.current = false;
     setNavigationSummary(previewSummary.current);
     previewPosition.current = composerBySession.current.get(session.id) ?? { follow: true, top: 0 };
+    follow.current = previewPosition.current.follow;
+    followedLayout.current = undefined;
+    scrollIntent.current = follow.current ? undefined : 'backward';
+    setAwayFromBottom(!follow.current);
     readingRestore.current = undefined;
     switching.current = true; setLoading(true);
     setNavigationTarget({ session, reading, local: !cronRuntimeId && Boolean(session.path) });
@@ -1518,10 +1529,14 @@ function App() {
     let failed = false;
     try {
       const navigation = cronRuntimeId ? bridge.cronOpenHost(cronRuntimeId) : bridge.navigateSession(session.id, sequence);
-      if (!cronRuntimeId && bridge.sessionSelectionPreview) void bridge.sessionSelectionPreview(session.id).then(selection => {
-        if (navigationPending.current?.sequence === sequence && selection.sessionId === session.id)
-          setNavigationTarget(current => current ? { ...current, selection } : current);
-      }).catch(() => {});
+      if (!cronRuntimeId && bridge.sessionSelectionPreview) {
+        const installSelection = (selection: SessionSelectionPreview) => {
+          if (navigationPending.current?.sequence !== sequence || selection.sessionId !== session.id) return;
+          setNavigationTarget(current => current?.session.id === session.id && navigationPending.current?.sequence === sequence
+            ? { ...current, selection } : current);
+        };
+        void bridge.sessionSelectionPreview(session.id, sequence).then(installSelection, () => installSelection({ sessionId: session.id }));
+      }
       const result = await navigation;
       if (navigationPending.current?.sequence !== sequence) return false;
       if (!result) throw new Error(t('会话切换已取消', 'Session navigation was cancelled'));
@@ -2971,6 +2986,8 @@ function App() {
     open: openQuestion,
   }), [requests, openQuestion]);
   const readingQuestionContext = useMemo(() => ({ pending: [], open: () => {} }), []);
+  const savedReading = navigationTarget?.reading;
+  const transcriptSession = navigationTarget?.session.id ?? data.state?.sessionId ?? data.runtimeId;
   const respondQuestion = async (value: { value: string } | { cancelled: true }) => {
     const request = requests[0], owner = data.runtimeId;
     if (!request || !questionnaire(request) || !owner || navigationPending.current
@@ -3379,7 +3396,7 @@ function App() {
         onOpenChanges={openRepositoryChanges}/>}
       {navigationTarget && <div className="session-reading-status" role="status">
         {navigationTarget.failed ? t('运行时未连接 · 模型未就绪', 'Runtime disconnected · Model unavailable')
-          : t('运行时连接中 · 正在恢复模型', 'Connecting runtime · Restoring model')}
+          : t('运行时连接中', 'Connecting runtime')}
         {navigationTarget.readingUnavailable && !navigationTarget.reading
           ? t(' · 历史预览不可用', ' · History preview unavailable') : ''}
       </div>}
@@ -3440,20 +3457,10 @@ function App() {
               setAwayFromBottom(!follow.current && height > clientHeight);
             }
           }}>
-          {navigationTarget ? navigationTarget.reading ? <div className="messages session-reading-preview" ref={transcript}>
-            {/* Match the live hierarchy without exposing another session's pending questions. */}
-            <QuestionContext.Provider value={readingQuestionContext}>
-            <ConversationMessages key={`session-${navigationTarget.session.id}`} messages={navigationTarget.reading.messages} modelChanges={navigationTarget.reading.modelChanges}
-              transcriptViewport={scroll} readingAnchor={previewPosition.current?.anchor}
-              preparedMarkdown={preparedMarkdown?.sessionId === navigationTarget.session.id ? preparedMarkdown.trees : undefined}
-              language={data.preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
-              openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError}
-              onLayoutChange={scheduleFollowLayout} onProcessCollapse={prepareProcessCollapse} arrivingUser={null} onOpenSubagent={() => setError(t('请等待会话打开', 'Wait for the conversation to open'))}/>
-            </QuestionContext.Provider>
-          </div> : navigationTarget.readingUnavailable
+          {navigationTarget && !savedReading ? navigationTarget.readingUnavailable
             ? <div className="session-reading-unavailable">{t('未能读取历史', 'Could not read history')}</div>
             : <div className="session-reading-placeholder" aria-hidden="true"><span/><span/><span/></div>
-          : !data.messages.length && !hasPendingReceipt ? <NewSession language={data.preferences.language}
+          : !savedReading && !data.messages.length && !hasPendingReceipt ? <NewSession language={data.preferences.language}
             emblem={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
               ? <StellarEmblem motion={data.preferences.themeMotion !== false} paused={settingsOpen || scheduledOpen}/> : undefined}
             renderGreeting={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
@@ -3463,22 +3470,33 @@ function App() {
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
             taskWorkspace={taskWorkspaceOption}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
-            onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div className="messages" ref={transcript}>
-            <QuestionContext.Provider value={questionContext}>
-              <ConversationMessages key={`session-${data.state?.sessionId ?? data.runtimeId}`} runtimeId={data.runtimeId} messages={data.messages} backgroundActivity={backgroundActivity} modelChanges={data.modelChanges} awaitingToolCalls={requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })} language={data.preferences.language} busy={busy} canEdit={connected && !busy && !loading} openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout} arrivingUser={arrivingUser} onOpenSubagent={openSubagent} onOpenWorkflow={openWorkflow}
+            onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div
+              key={transcriptSession} className={`messages${savedReading ? ' session-reading-preview' : ''}`} ref={transcript}
+              data-transcript-session={transcriptSession}>
+            <QuestionContext.Provider value={savedReading ? readingQuestionContext : questionContext}>
+              <ConversationMessages runtimeId={savedReading ? undefined : data.runtimeId} messages={savedReading?.messages ?? data.messages}
+                backgroundActivity={savedReading ? undefined : backgroundActivity} modelChanges={savedReading ? savedReading.modelChanges : data.modelChanges}
+                awaitingToolCalls={savedReading ? undefined : requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })}
+                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !loading}
+                openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout}
+                arrivingUser={savedReading ? null : arrivingUser}
+                onOpenSubagent={savedReading ? () => setError(t('请等待会话打开', 'Wait for the conversation to open')) : openSubagent}
+                onOpenWorkflow={savedReading ? undefined : openWorkflow}
                 onProcessCollapse={prepareProcessCollapse}
-                transcriptViewport={scroll} readingAnchor={readingRestore.current?.position.anchor}
-                preparedMarkdown={preparedMarkdown?.sessionId === data.state?.sessionId ? preparedMarkdown?.trees : undefined}
-                mediaSessionId={connected ? data.state?.sessionId : undefined}
-                onQuoteDiagram={canQuoteDiagram ? anchor => {
+                transcriptViewport={scroll} readingAnchor={savedReading ? previewPosition.current?.anchor : readingRestore.current?.position.anchor}
+                preparedMarkdown={preparedMarkdown?.sessionId === transcriptSession ? preparedMarkdown?.trees : undefined}
+                mediaSessionId={!savedReading && connected ? data.state?.sessionId : undefined}
+                onQuoteDiagram={!savedReading && canQuoteDiagram ? anchor => {
                   const error = addDiagramQuote(anchor);
                   if (error) setError(error);
                   else document.querySelector<HTMLElement>('main .composer-input')?.focus({ preventScroll: true });
                 } : undefined}
-                searchTarget={searchLocation && searchLocation.sessionId === data.state?.sessionId ? { ...searchLocation, requestId: searchLocateRequest } : undefined}
-                interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision} settledStatus={!busy && hasTaskStatus ? taskStatusControls : undefined} completedStatus={completedStatus}/>
+                searchTarget={!savedReading && searchLocation && searchLocation.sessionId === data.state?.sessionId ? { ...searchLocation, requestId: searchLocateRequest } : undefined}
+                interfaceSettings={interfaceSettings} interfaceRevision={interfaceRevision}
+                settledStatus={!savedReading && !busy && hasTaskStatus ? taskStatusControls : undefined}
+                completedStatus={savedReading ? undefined : completedStatus}/>
             </QuestionContext.Provider>
-            {(busy || data.state?.isCompacting) && <div className="working">
+            {!savedReading && (busy || data.state?.isCompacting) && <div className="working">
               <WorkingIndicator language={data.preferences.language} mode={requests.length || reviewPlan || planFeedback ? 'waiting' : data.state?.isCompacting ? 'compacting' : runMetrics?.phase ?? 'executing'}
                 elapsedMs={runMetrics && runMetrics.finishedAt === undefined ? clock - runMetrics.startedAt : undefined}>
                 {reviewPlan || planFeedback ? <button className="plan-review-trigger" onClick={() => setApprovalOpen(v => !v)}>{t('等待批阅', 'Awaiting plan review')}</button> : <span className="working-label">{reviewQuestion ? t('等待回答', 'Awaiting answers') : requests.length ? t('等待你的确认', 'Awaiting your decision') : data.state?.isCompacting ? t('正在整理上下文', 'Organizing context') : runMetrics?.phase === 'responding' ? t('等待响应', 'Awaiting response') : runMetrics?.phase === 'thinking' ? t('正在思考', 'Thinking') : t('正在阶跃', 'Working')}</span>}
@@ -3487,10 +3505,10 @@ function App() {
               {activePlanExecution && <PlanExecution key={lastConversationEntry?.type === 'response' ? lastConversationEntry.index : undefined}
                 plan={activePlanExecution.plan} state="running" language={data.preferences.language}/>}
             </div>}
-            <PendingUserMessages messages={data.pendingMessages ?? []} connected={connected} busy={busy}
+            {!savedReading && <PendingUserMessages messages={data.pendingMessages ?? []} connected={connected} busy={busy}
               pastedTextSessionId={connected ? data.state?.sessionId : undefined}
               onRecover={() => bridge!.command('queue_recover', undefined, data.runtimeId)}
-              language={data.preferences.language} openImage={openImage} onError={setError} onLayoutChange={scheduleFollowLayout}/>
+              language={data.preferences.language} openImage={openImage} onError={setError} onLayoutChange={scheduleFollowLayout}/>}
           </div>}
         </div>
         {!navigationTarget && <ConversationMarkers scrollRef={scroll} turns={turns} language={data.preferences.language}
@@ -3625,7 +3643,8 @@ function App() {
           }}/>
           {navigationTarget ? <div className="composer-tools">
             <div className="spacer"/>
-            <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed} selection={navigationTarget.selection}/>
+            <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed}
+              loading={navigationTarget.local && !navigationTarget.selection} selection={navigationTarget.selection}/>
             <IconButton title={t('发送', 'Send')} className="composer-action-button" data-action="send" disabled={!canSendCold}
               onClick={event => {
                 if (document.activeElement === event.currentTarget)

@@ -833,14 +833,17 @@ const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'des
   (owner, attachment) => pastedText.accepts(owner, attachment));
 const coldSubmissions = new ColdSubmissions(composers, update => emit({ type: 'desktop_cold_submission', update }));
 type ColdNavigation = { sessionId: string; revision: number; issuer: string; result: Promise<Snapshot | null>;
-  intent: ReturnType<typeof savedSelection> };
+  intent: ReturnType<typeof savedSelection>; previewAbort: AbortController };
 const coldNavigations = new Map<Surface, ColdNavigation>();
 function detachColdNavigation(surface: Surface) {
   const current = coldNavigations.get(surface);
-  if (current) coldSubmissions.detach(current.issuer);
+  if (current) {
+    current.previewAbort.abort();
+    coldSubmissions.detach(current.issuer);
+  }
   coldNavigations.delete(surface);
 }
-async function savedSelection(id: string): Promise<SessionSelectionPreview & { permissionPreset?: PermissionPreset }> {
+async function savedSelection(id: string, signal: AbortSignal): Promise<SessionSelectionPreview & { permissionPreset?: PermissionPreset }> {
   const target = cachedSessions().find(value => value.id === id);
   const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id
     && value.status === 'connected' && !value.cronGated && !value.mobileProposal);
@@ -850,7 +853,7 @@ async function savedSelection(id: string): Promise<SessionSelectionPreview & { p
       thinkingLevel: worker.modelUnavailable ? undefined : worker.state?.thinkingLevel, unavailable: Boolean(worker.modelUnavailable),
       permissionPreset: worker.permissionPreset };
   }
-  return target?.path && !isChildSession(id) ? readSessionSelection(join(dataRoot, 'sessions'), target.path, id) : { sessionId: id };
+  return target?.path && !isChildSession(id) ? readSessionSelection(join(dataRoot, 'sessions'), target.path, id, signal) : { sessionId: id };
 }
 const rendererGenerations = new Map<number, number>();
 const historyReaders = new SessionHistoryReaders(historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot));
@@ -6421,8 +6424,10 @@ else app.whenReady().then(async () => {
     const issuer = `${senderId}:${generation}:${surface}:`;
     if (method === 'sessionSelectionPreview') {
       const id = text(args[0], 300);
-      const { permissionPreset: _permissionPreset, ...preview } = await (coldNav?.sessionId === id ? coldNav.intent : savedSelection(id));
-      return preview;
+      if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
+        return { sessionId: id };
+      const { permissionPreset: _permissionPreset, ...preview } = await coldNav.intent;
+      return currentRenderer() && coldNavigations.get(surface) === coldNav ? preview : { sessionId: id };
     }
     if (method === 'coldSubmissionState' || method === 'coldCancel' || method === 'coldResolve') {
       const id = text(args[0], 300);
@@ -6666,8 +6671,11 @@ else app.whenReady().then(async () => {
       return result;
     }
     const result = execute();
-    if (method === 'navigateSession' && typeof args[0] === 'string' && Number.isSafeInteger(args[1]) && args[1] > 0)
-      coldNavigations.set(surface, { sessionId: args[0], revision: args[1], issuer: issuer + args[1], result, intent: savedSelection(args[0]) });
+    if (method === 'navigateSession' && typeof args[0] === 'string' && Number.isSafeInteger(args[1]) && args[1] > 0) {
+      const previewAbort = new AbortController();
+      coldNavigations.set(surface, { sessionId: args[0], revision: args[1], issuer: issuer + args[1], result,
+        intent: savedSelection(args[0], previewAbort.signal), previewAbort });
+    }
     return result;
   });
   {

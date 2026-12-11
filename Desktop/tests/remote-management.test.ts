@@ -112,6 +112,7 @@ async function fixture() {
       const pluginWindows = undefined, miniChat = undefined, miniMethods = new Set();
       const hookMethods = ${hookMethods.initializer!.getText(file)};
       const rendererGenerations = { get: () => 1 };
+      const coldNavigations = new Map();
       const preferences = { language: 'zh' }, themePacks = { packs: [] }, dataRoot = 'fixture';
       const window = { webContents: { id: 1, mainFrame: {}, send() {} } };
       const emit = () => {}, refreshThemePacks = async () => {};

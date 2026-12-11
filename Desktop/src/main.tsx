@@ -1489,8 +1489,9 @@ function App() {
     navigationPending.current = { sequence, session, reading };
     if (cronRuntimeId) setRemoteWait(undefined);
     composer.client.track({ sessionId: session.id });
-    previewSummary.current = visibleRightPanel === 'summary'
-      || panelState.remembered.get(composerKey({ sessionId: session.id })) === 'summary';
+    const targetPanelOwner = composerKey({ sessionId: session.id });
+    const targetPanel = panelState.remembered.has(targetPanelOwner) ? panelState.remembered.get(targetPanelOwner) : 'auto';
+    previewSummary.current = targetPanel === 'summary' || targetPanel === 'auto' && summarySpace;
     previewSummaryChanged.current = false;
     setNavigationSummary(previewSummary.current);
     previewPosition.current = composerBySession.current.get(session.id) ?? { follow: true, top: 0 };
@@ -1553,7 +1554,7 @@ function App() {
         if (latest.state?.sessionId !== session.id || !installSnapshot(latest)) throw new Error(t('会话状态已变化，请重试', 'Conversation state changed; try again'));
       }
       if (cronRuntimeId) setScheduledOpen(false);
-      if (previewSummary.current || previewSummaryChanged.current) setRightPanel(previewSummary.current ? 'summary' : null);
+      if (previewSummaryChanged.current) setRightPanel(previewSummary.current ? 'summary' : null);
     } catch (error) {
       if (navigationPending.current?.sequence !== sequence) return false;
       failed = true;

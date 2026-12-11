@@ -71,6 +71,7 @@ const app = await electron.launch({ ...(executablePath ? { executablePath } : { 
 const errors = [];
 const modelChecks = [];
 const modelObservations = [];
+let readingHandoff;
 let phase = 'startup';
 const waitForTrimmedResidents = async page => {
   const deadline = Date.now() + 15000;
@@ -220,7 +221,8 @@ try {
       viewport.dispatchEvent(new WheelEvent('wheel'));
       viewport.scrollTop += article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 35;
       viewport.dispatchEvent(new Event('scroll'));
-      return article.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      return { top: article.getBoundingClientRect().top, viewportTop: viewport.getBoundingClientRect().top,
+        scrollTop: viewport.scrollTop };
     });
     const timestamp = new Date().toISOString();
     const extra = [
@@ -280,11 +282,17 @@ try {
         && saved.getAttribute('data-expanded') === 'true'
         && saved.textContent.includes('Saved reasoning stays readable');
     }), 'An expanded historical disclosure must stay expanded after handoff');
-    assert.ok(await page.evaluate(position => {
+    const after = await page.evaluate(() => {
       const viewport = document.querySelector('#conversation-scroll');
       const article = document.querySelector('.messages > article[data-message-index="12"]');
-      return Math.abs(article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - position) < 3;
-    }, position), 'First cold preview retains its reading anchor through runtime handoff');
+      return { top: article.getBoundingClientRect().top, viewportTop: viewport.getBoundingClientRect().top,
+        scrollTop: viewport.scrollTop };
+    });
+    readingHandoff = { before: position, after };
+    console.log('First cold reading positions:', JSON.stringify(readingHandoff));
+    // The readiness banner may move the viewport edge; the visible message
+    // stays at the same screen position, not at the same offset from that edge.
+    assert.ok(Math.abs(after.top - position.top) < 3, 'First cold preview retains its screen anchor through runtime handoff');
   } finally {
     await app.evaluate(({ ipcMain }) => {
       globalThis.navigationRelease?.();
@@ -806,7 +814,7 @@ try {
   assert.deepEqual(stale, []);
   assert.deepEqual(errors, []);
   await writeFile(join(output, 'session-navigation-results.json'), JSON.stringify({
-    modelChecks, modelObservations, staleModels: stale, errors,
+    modelChecks, modelObservations, staleModels: stale, errors, readingHandoff,
     bidirectionalModelRestoration: true, heldRapidSwitches: true, failurePlaceholder: true,
     lightDarkNarrowReducedMotion: true, compactedTurns: { transcript: 100, modelContext: 52 },
   }, null, 2));

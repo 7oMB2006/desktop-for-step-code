@@ -583,6 +583,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const visit = async id => {
     if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
     await clickNav(id);
+    if (await sidebar.getAttribute('aria-expanded') === 'true') await sidebar.click();
     await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
   };
   for (const withhold of [false, true]) {
@@ -611,7 +612,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       parity.push({ stage: 'Full Access preparation', actual: await pending.isVisible(), expected: true });
       await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-wait.png') });
     } else {
-      await page.waitForFunction(() => document.querySelector('.composer-input').value === 'TOKEN-FULL-WITHHELD');
+      const deadline = Date.now() + 8000;
+      while (!updates.some(update => update.sessionId === 'cold-b' && update.status === 'failed')) {
+        assert.ok(Date.now() < deadline, 'The withheld preview must still reach the native permission fence');
+        await delay(25);
+      }
       parity.push({ stage: 'known native permission is not a provider failure', actual: updates
         .some(update => update.sessionId === 'cold-b' && update.reason === 'full-access'), expected: true });
       await releaseHandoff('preview-b');

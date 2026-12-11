@@ -59,7 +59,7 @@ import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import { unavailableDirectory } from './workspace-directory-error';
 import { PerformanceBar } from './PerformanceBar';
 import { WorkingIndicator } from './WorkingIndicator';
-import { ModelEffortPicker, ModelEffortPlaceholder } from './ModelEffortPicker';
+import { ModelEffortPicker } from './ModelEffortPicker';
 import { PermissionPicker } from './PermissionPicker';
 import { LaunchStatus } from './LaunchStatus';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
@@ -1258,12 +1258,14 @@ function App() {
   const zh = data.preferences.language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   const connected = data.status === 'connected' || data.status === 'ready';
+  const composerToolsBlocked = Boolean(navigationTarget || !connected || loading
+    || !data.draftId && startupWaiting(data.state?.desktopStartup));
   const anyBusy = data.runtimes?.some(runtime => runtime.status === 'running' || runtime.status === 'waiting') ?? busy;
   const composerBusy = busy || Boolean(data.state?.isCompacting);
   const action = composerAction(composerBusy, draft, attachments.length + quotes.length, speechActive);
   const pasteOwner: ComposerOwner | undefined = navigationTarget ? { sessionId: navigationTarget.session.id } : composer.client.active?.owner;
   const pasteRecovery = pastedText.find(pasteOwner);
-  const canSavePaste = () => !navigationPending.current && !switching.current && connected && !loading && !firstSend.current
+  const canSavePaste = () => !navigationPending.current && !switching.current && !composerToolsBlocked && !firstSend.current
     && !composer.client.active?.conflict;
   const hasUnresolvedPaste = () => Boolean(pastedText.find(composer.client.active?.owner));
   const preparationLabel = t('正在准备会话', 'Preparing session');
@@ -2205,7 +2207,7 @@ function App() {
     }
     addAttachments(added, id);
   });
-  const canDropFiles = connected && !loading && !navigationTarget && !settingsOpen && !preview
+  const canDropFiles = !composerToolsBlocked && !settingsOpen && !preview
     && !(approvalOpen && requests.length);
   useEffect(() => {
     dragDepth.current = 0;
@@ -3573,8 +3575,8 @@ function App() {
         </div>
         {awayFromBottom && <ScrollToBottomButton language={data.preferences.language} onClick={returnToBottom}/>}
         </ComposerContextBar>}
-        <ComposerMenu key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? ''} draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
-          scope={data.state?.sessionId ?? data.draftId ?? ''} disabled={!connected || loading || Boolean(navigationTarget)}
+        <ComposerMenu draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
+          scope={visibleSessionId ?? data.draftId ?? ''} disabled={composerToolsBlocked}
           referencesOpen={referencesOpen} setReferencesOpen={setReferencesOpen} messages={data.messages}
           canAddFiles={attachments.length < MAX_ATTACHMENTS}
           inspectProjectInstructions={() => bridge!.projectInstructions(data.draftId ? { draftId: data.draftId }
@@ -3628,7 +3630,7 @@ function App() {
               }}><X size={14}/></IconButton>
             </div>}
           </div>}
-          <ComposerInput key={navigationTarget?.session.id ?? data.state?.sessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
+          <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!composerToolsBlocked && !navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
             // ProseMirror consumes Escape before the workflow panel's document listener.
             if (e.key === 'Escape' && workflowCatalogOpen && !e.defaultPrevented
               && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.repeat) {
@@ -3644,62 +3646,56 @@ function App() {
               void shortcutSteer();
             } else void send();
           }}/>
-          {navigationTarget ? <div className="composer-tools">
-            <div className="spacer"/>
-            <ModelEffortPlaceholder language={data.preferences.language} failed={navigationTarget.failed}
-              loading={navigationTarget.local && !navigationTarget.selection} selection={navigationTarget.selection}/>
-            <IconButton title={t('发送', 'Send')} className="composer-action-button" data-action="send" disabled={!canSendCold}
-              onClick={event => {
-                if (document.activeElement === event.currentTarget)
-                  event.currentTarget.closest('.composer')?.querySelector<HTMLElement>('.composer-input')?.focus({ preventScroll: true });
-                void sendCold();
-              }}><ComposerActionIcon stop={false}/></IconButton>
-          </div> : <div className="composer-tools">
-            <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen} disabled={!connected || loading} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
-            <PermissionPicker preset={data.permissionPreset} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)} supported={Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension')} onSelect={preset => command('set_permission_preset', { preset })}
-              launch={data.launch} busy={busy} launchSupported={{
+          <div className="composer-tools">
+            <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen && !composerToolsBlocked} disabled={composerToolsBlocked} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
+            <PermissionPicker preset={navigationTarget ? navigationTarget.selection?.permissionPreset : data.permissionPreset} language={data.preferences.language}
+              disabled={composerToolsBlocked || preparingFirstSend || coldWaiting || Boolean(data.state?.modelAvailabilityIssue)}
+              supported={!navigationTarget && (Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension'))} onSelect={preset => command('set_permission_preset', { preset })}
+              launch={navigationTarget ? undefined : data.launch} busy={!navigationTarget && busy} launchSupported={{
                 plan: Boolean(data.draftId) || commands.some(c => c.name === 'plan' && c.source === 'extension'),
                 goal: Boolean(data.draftId) || commands.some(c => c.name === 'goal' && c.source === 'extension'),
                 ultracode: Boolean(data.draftId) || commands.some(c => c.name === 'ultraloop' && c.source === 'extension'),
                 review: Boolean(data.draftId) || data.state?.desktopCompletionReview === 1,
               }} onLaunch={(mode, enabled) => command('set_launch_mode', { mode, enabled })}
-              onReview={requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
-            {(reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
-            {!requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={!connected || loading || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
-            <LaunchStatus key={data.runtimeId ?? data.draftId}
+              onReview={!navigationTarget && requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
+            {!navigationTarget && (reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
+            {!navigationTarget && !requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
+            {!navigationTarget && <LaunchStatus key={data.runtimeId ?? data.draftId}
               state={{ plan: Boolean(data.launch?.planArmed), ultracode: Boolean(data.launch?.ultracodeArmed), goalArmed: Boolean(data.launch?.goalArmed),
                 reviewArmed: data.launch?.reviewArmed }}
-              language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)}
+              language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || Boolean(data.state?.modelAvailabilityIssue)}
               onMode={(mode, enabled) => rawCommand('set_launch_mode', { mode, enabled })}
-              onAction={(action, value) => rawCommand('goal_action', { action, value })}/>
+              onAction={(action, value) => rawCommand('goal_action', { action, value })}/>}
             <div className="spacer"/>
-            <ContextRing usage={data.stats?.contextUsage} language={data.preferences.language}/>
-            {!isMini && bridge && <SpeechInput key={`speech-${data.draftId ?? data.state?.sessionId ?? data.runtimeId ?? 'none'}`} bridge={bridge}
-              statusTarget={speechStatusTarget}
-              language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || composer.conflict || Boolean(navigationTarget) || settingsOpen || pluginsOpen || projectPickerOpen || Boolean(quitReview.request)}
+            <ContextRing usage={contextUsage} decorative={Boolean(navigationTarget)} language={data.preferences.language}/>
+            {!isMini && bridge && <SpeechInput key={`speech-${visibleSessionId ?? data.draftId ?? data.runtimeId ?? 'none'}`} bridge={bridge}
+              statusTarget={navigationTarget ? null : speechStatusTarget}
+              language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || composer.conflict || settingsOpen || pluginsOpen || projectPickerOpen || Boolean(quitReview.request)}
               onActiveChange={setSpeechActive} onConsentChange={setSpeechConsentOpen} onText={(text, continuation) => {
                 const latest = latestData.current;
                 if (navigationPending.current || (latest.draftId ?? latest.state?.sessionId ?? latest.runtimeId) !== (data.draftId ?? data.state?.sessionId ?? data.runtimeId)) return;
                 setDraft(value => appendSpeechText(value, text, continuation));
               }}
               onConfigure={() => { setTab('general'); void openSettings(); }}/>}
-            <ModelEffortPicker model={data.modelSelection?.model ?? data.state?.model} models={data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={levels} pending={Boolean(data.modelSelection)} language={data.preferences.language} disabled={!connected || loading || preparingFirstSend || coldWaiting} availabilityIssue={data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
+            <ModelEffortPicker model={navigationTarget ? undefined : data.modelSelection?.model ?? data.state?.model} models={navigationTarget ? [] : data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={navigationTarget ? undefined : data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={navigationTarget ? [] : levels} pending={!navigationTarget && Boolean(data.modelSelection)}
+              preview={navigationTarget ? { selection: navigationTarget.selection, failed: navigationTarget.failed, loading: navigationTarget.local && !navigationTarget.selection } : undefined}
+              language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || coldWaiting} availabilityIssue={navigationTarget ? undefined : data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
               if (isMini) void run(() => handoff('settings', 'providers'));
               else { setTab('providers'); void openSettings(); }
             }}/>
-            <IconButton title={preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
-              className="composer-action-button" data-action={preparingFirstSend ? 'cancel' : action.mode}
-              disabled={(coldBlocked && action.mode !== 'stop') || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
+            <IconButton title={navigationTarget ? t('发送', 'Send') : preparingFirstSend ? t('取消首次发送', 'Cancel first send') : action.mode === 'stop' ? stopping ? t('正在停止此轮', 'Stopping response') : t('停止此轮', 'Stop response') : data.state?.modelAvailabilityIssue ? t('请先选择可用模型', 'Select an available model first') : composerBusy ? t('加入队列', 'Queue message') : t('发送', 'Send')}
+              className="composer-action-button" data-action={navigationTarget ? 'send' : preparingFirstSend ? 'cancel' : action.mode}
+              disabled={navigationTarget ? !canSendCold : (coldBlocked && action.mode !== 'stop') || !preparingFirstSend && (!connected || loading || composer.conflict && action.mode !== 'stop'
                 || (action.mode === 'stop' ? stopping : Boolean(pasteRecovery) || Boolean(data.state?.modelAvailabilityIssue) || startupBlocked(data.state?.desktopStartup) || speechActive || !action.hasContent))}
               onClick={event => {
-                if (pendingFirstSend.current) { cancelFirstSend(); return; }
-                if (action.mode === 'stop') { void stop(); return; }
+                if (!navigationTarget && pendingFirstSend.current) { cancelFirstSend(); return; }
+                if (!navigationTarget && action.mode === 'stop') { void stop(); return; }
                 // The same button can become Stop when the draft clears. Do not leave it focused.
                 if (document.activeElement === event.currentTarget)
                   event.currentTarget.closest('.composer')?.querySelector<HTMLElement>('.composer-input')?.focus({ preventScroll: true });
-                void send();
-              }}><ComposerActionIcon stop={preparingFirstSend || action.mode === 'stop'}/></IconButton>
-          </div>}
+                if (navigationTarget) void sendCold(); else void send();
+              }}><ComposerActionIcon stop={!navigationTarget && (preparingFirstSend || action.mode === 'stop')}/></IconButton>
+          </div>
         </div></ComposerMenu>{!isMini && interfaceSettings.performanceVisible && <PerformanceBar run={runMetrics} stats={data.stats} connected={connected} language={data.preferences.language} now={clock}/>}
         </div>
         <PermissionApproval key={data.runtimeId ?? 'empty'} requestId={requests[0]?.id} presentation={permissionApproval} open={Boolean(permissionApproval && approvalOpen && !navigationTarget)}

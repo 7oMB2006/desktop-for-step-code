@@ -123,8 +123,9 @@ try {
       if (!document.querySelector('.session-navigation-pending')) { previous = undefined; return; }
       const value = {
         title: document.querySelector('.window-session-title')?.textContent,
-        selection: document.querySelector('.composer-tools .model-effort:not(.model-effort-placeholder)')?.textContent ?? null,
-        placeholder: document.querySelector('.model-effort-placeholder .model-effort-name')?.textContent,
+        selection: document.querySelector('.composer-tools .model-effort:not([data-selection])')?.textContent ?? null,
+        placeholder: document.querySelector('.model-effort[data-selection] .model-effort-name')?.textContent,
+        effort: document.querySelector('.model-effort[data-selection] .model-effort-level')?.textContent,
         readiness: document.querySelector('.session-reading-status')?.textContent,
       };
       const signature = JSON.stringify(value);
@@ -147,31 +148,33 @@ try {
     assert.equal(state.thinkingLevel, expected.level);
     assert.equal(await page.locator('.model-effort-trigger .model-effort-name').textContent(), expected.name);
     assert.equal(await page.locator('.model-effort-trigger .model-effort-level').textContent(), expected.label);
-    assert.equal(await page.locator('.model-effort-placeholder').count(), 0);
+    assert.equal(await page.locator('.model-effort[data-selection]').count(), 0);
     modelChecks.push(index);
   };
   const modelPlaceholder = async (failed = false) => {
-    const placeholder = page.locator('.model-effort-placeholder');
+    const placeholder = page.locator('.model-effort[data-selection]');
     await placeholder.waitFor({ state: 'visible' });
     assert.ok(await placeholder.locator('button').isDisabled());
     const title = await page.locator('.window-session-title').textContent();
     const index = Number(title?.match(/(\d+)$/)?.[1]);
     const saved = modelFor(index);
     const label = await placeholder.locator('.model-effort-name').textContent();
-    assert.ok([...(failed ? ['模型未就绪'] : ['正在读取模型', '模型待确认']), `fixture / ${saved.id} · ${saved.label}`,
-      `fixture / ${saved.name} · ${saved.label}`].includes(label),
+    assert.ok([...(failed ? ['模型未就绪'] : ['正在读取模型', '模型待确认']), saved.name].includes(label),
       `Unexpected target model preview: ${title}: ${label}`);
-    assert.equal(await page.locator('.composer-tools .model-effort:not(.model-effort-placeholder)').count(), 0);
-    assert.equal(await page.locator('.model-effort-popover, .model-effort-level').count(), 0);
-    assert.equal(await page.getByRole('button', { name: '模型与思考强度', exact: true }).count(), 0,
-      'The stale selection is absent from the accessibility tree too');
+    assert.equal(await page.locator('.composer-tools .model-effort:not([data-selection])').count(), 0);
+    assert.equal(await page.locator('.model-effort-popover').count(), 0);
+    assert.ok(await page.getByRole('button', { name: '模型与思考强度', exact: true }).isDisabled());
+    const level = await placeholder.locator('.model-effort-level').allTextContents();
+    if (level.length) assert.deepEqual(level, [saved.label]);
+    assert.ok(await page.getByRole('button', { name: '访问权限', exact: true }).isDisabled());
+    assert.ok(await page.getByRole('button', { name: '添加附件', exact: true }).isDisabled());
     assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '运行时连接中'));
     const box = await placeholder.boundingBox();
     const layout = await placeholder.evaluate(element => {
       const style = getComputedStyle(element);
       return { width: Number.parseFloat(style.width), height: Number.parseFloat(style.height) };
     });
-    assert.ok(layout.width > 80 && layout.width <= 235 && layout.height === 29
+    assert.ok(layout.width > 80 && layout.width <= 176 && layout.height === 29
       && Math.abs(box.width - layout.width) < 0.001 && Math.abs(box.height - layout.height) < 0.001,
     `Model placeholder must retain its fixed geometry: ${JSON.stringify({ box, layout })}`);
     assert.ok(await placeholder.evaluate(element => {
@@ -598,7 +601,7 @@ try {
     assert.ok(await page.locator('.composer-action-button').isDisabled());
     const failedBox = await modelPlaceholder(true);
     await page.screenshot({ path: join(output, 'session-navigation-model-failed.png') });
-    assert.ok(Math.abs(failedBox.width - 235) < 0.001, 'Failure keeps the same fixed placeholder width');
+    assert.ok(Math.abs(failedBox.width - 176) < 0.001, 'Failure retains the standard picker width');
   } finally {
     await app.evaluate(({ ipcMain }) => {
       ipcMain.removeHandler('desktop');
@@ -814,9 +817,10 @@ try {
   assert.ok(modelObservations.some(value => value.readiness?.includes('运行时未连接 · 模型未就绪')),
     'Failure stays observable even when the saved model label is still shown');
   assert.ok(modelObservations.length >= 10, 'Multiple document generations and held switches were actually monitored');
-  for (const value of modelObservations.filter(value => value.placeholder?.startsWith('fixture / '))) {
+  for (const value of modelObservations.filter(value => value.effort)) {
     const expected = modelFor(Number(value.title?.match(/(\d+)$/)?.[1]));
-    assert.ok([`fixture / ${expected.id} · ${expected.label}`, `fixture / ${expected.name} · ${expected.label}`].includes(value.placeholder));
+    assert.equal(value.effort, expected.label);
+    assert.ok([expected.name, '模型待确认', '模型未就绪'].includes(value.placeholder));
   }
   const stale = modelObservations.filter(value => value.selection !== null);
   assert.deepEqual(stale, []);

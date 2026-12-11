@@ -12,7 +12,7 @@ test('projects explicit saved model and effort from the target leaf, not from an
     { type: 'model_change', id: 'unrelated', parentId: 'root', provider: 'other', modelId: 'never' },
     { type: 'thinking_level_change', id: 'level', parentId: 'root', thinkingLevel: 'high' },
     { type: 'message', id: 'leaf', parentId: 'level', message: { role: 'assistant', provider: 'old', model: 'old' } },
-  ), { sessionId: 'target', model: { id: 'model-a', name: 'model-a', provider: 'fixture' }, thinkingLevel: 'high' });
+  ), { sessionId: 'target', model: { id: 'model-a', provider: 'fixture' }, thinkingLevel: 'high' });
 });
 
 test('missing ancestors, malformed branches and an unrelated reply never invent a model', () => {
@@ -40,7 +40,7 @@ test('managed long histories recover earlier choices without crossing branches o
   const target = readSessionSelection(root, path, 'target', owner.signal);
   const next = readSessionSelection(root, path, 'different', owner.signal);
   assert.deepEqual(await next, { sessionId: 'different' });
-  assert.deepEqual(await target, { sessionId: 'target', model: { id: 'model-a', name: 'model-a', provider: 'fixture' }, thinkingLevel: 'high' });
+  assert.deepEqual(await target, { sessionId: 'target', model: { id: 'model-a', provider: 'fixture' }, thinkingLevel: 'high' });
   const detached = new AbortController();
   const cancelled = readSessionSelection(root, path, 'target', detached.signal);
   detached.abort();
@@ -53,5 +53,5 @@ test('a saved effort or model can be shown without inferring the missing setting
   assert.deepEqual(select({ type: 'thinking_level_change', id: 'level', parentId: null, thinkingLevel: 'off' }),
     { sessionId: 'target', thinkingLevel: 'off' });
   assert.deepEqual(select({ type: 'model_change', id: 'model', parentId: null, modelId: 'a', provider: 'p' }),
-    { sessionId: 'target', model: { id: 'a', name: 'a', provider: 'p' } });
+    { sessionId: 'target', model: { id: 'a', provider: 'p' } });
 });

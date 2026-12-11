@@ -28,7 +28,7 @@ class SelectionIndex {
     const entry: NodeSelection = { parentId: node.parentId };
     if (node.type === 'model_change') {
       if (!identity(node.provider) || !identity(node.modelId)) throw new Error('Invalid saved model');
-      entry.model = { provider: node.provider, id: node.modelId, name: node.modelId };
+      entry.model = { provider: node.provider, id: node.modelId };
     }
     if (node.type === 'thinking_level_change') {
       if (!effort.has(node.thinkingLevel)) throw new Error('Invalid saved effort');

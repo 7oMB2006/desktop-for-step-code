@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
 const output = process.env.DESKTOP_VERIFY_OUTPUT ?? process.env.CI_COLD_SUBMISSION_OUTPUT;
@@ -24,6 +25,9 @@ const missing = join(scratch, 'initially-missing');
 const probe = join(scratch, 'mcp.mjs');
 const node = join(dirname(exe), 'resources/runtime/node/node.exe');
 const requests = [], errors = [], pageErrors = [], timings = [], checks = [], updates = [], handoffs = [];
+const toolbarSamples = [];
+const targetProvider = 'desktop-custom-11111111-1111-4111-8111-111111111111';
+const unnamedProvider = 'desktop-custom-22222222-2222-4222-8222-222222222222';
 let app, phase = 'setup', failure, finalState;
 async function closeOwnedInputHelper(parents) {
   const logs = await readdir(join(scratch, 'AppData/LocalLow/SogouPY/LOG/APP')).catch(error => {
@@ -68,7 +72,7 @@ try {
     await mkdir(path, { recursive: true });
   await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
   await writeFile(join(scratch, 'requested-gate'), '');
-  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'light',
+  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'dark',
     workspace: project, workspaces: [project, missing], autoCheckUpdates: false,
     interfaceSettings: { preset: 'detailed' }, network: { mode: 'direct', proxyUrl: '' } }));
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
@@ -88,7 +92,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   let result;
   if (packet.method === 'initialize') {
     const id = readFileSync(join(dir, 'requested-gate'), 'utf8').trim();
-    if (['cold-a', 'cold-b', 'cold-c', 'cold-e'].includes(id)) {
+    if (['cold-a', 'cold-b', 'cold-c', 'cold-e', 'cold-n'].includes(id)) {
       writeFileSync(join(dir, id + '.held'), '');
       for (let i = 0; i < 500 && !existsSync(join(dir, id + '.release')); i++) await delay(20);
       if (!existsSync(join(dir, id + '.release'))) process.exit(1);
@@ -106,13 +110,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   ].join('\n'));
   for (const id of ['A', 'B', 'C', 'D', 'E', 'F', 'G']) {
     const session = `cold-${id.toLowerCase()}`, timestamp = new Date().toISOString();
-    const modelId = id === 'B' ? 'model-b' : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
+    const modelId = ['B', 'G'].includes(id) ? 'model-b' : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
+    const provider = id === 'B' ? targetProvider : id === 'G' ? unnamedProvider : 'fixture';
     const entries = [{ type: 'session', id: session, version: 3, timestamp, cwd: id === 'D' ? missing : project },
       { type: 'message', id: 'u', parentId: null, timestamp, message: { role: 'user', content: `history-${id}`, timestamp: Date.now() } },
       { type: 'message', id: 'a', parentId: 'u', timestamp, message: { role: 'assistant', provider: 'fixture', model: modelId,
         api: 'openai-completions', stopReason: 'stop', timestamp: Date.now(), content: [{ type: 'text', text: `saved-${id}` }],
         usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } },
-      { type: 'model_change', id: 'm', parentId: 't', timestamp, provider: 'fixture', modelId },
+      { type: 'model_change', id: 'm', parentId: 't', timestamp, provider, modelId },
       { type: 'thinking_level_change', id: 'l', parentId: 'm', timestamp, thinkingLevel },
       { type: 'session_info', id: 'n', parentId: 'l', timestamp, name: `Cold ${id}` }];
     entries[2].message.content.push({ type: 'toolCall', id: `agent-${id}`, name: 'subagent',
@@ -153,10 +158,6 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       entries.push({ type: 'session_info', id: 'n', parentId, timestamp, name: `Cold ${id}` });
     }
-    if (id === 'G') {
-      entries.splice(entries.findIndex(entry => entry.id === 'm'), 1);
-      entries.find(entry => entry.id === 'l').parentId = 't';
-    }
     const lines = entries.map(value => JSON.stringify(value));
     if (id === 'B') assert.ok(Buffer.byteLength(lines.slice(entries.findIndex(entry => entry.id === 'l') + 1).join('\n')) > 128 * 1024);
     await writeFile(join(root, 'sessions', `${session}.jsonl`), lines.join('\n') + '\n');
@@ -179,6 +180,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(identity.pack, true); assert.equal(relative(await realpath(exe), await realpath(identity.exe)), '');
   assert.equal(relative(await realpath(profile), await realpath(identity.profile)), '');
   assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).runtimeExecution?.active), 'resident');
+  await page.evaluate(async ({ targetProvider, unnamedProvider, baseUrl }) => {
+    for (const [id, name] of [[targetProvider, 'Target model B'], [unnamedProvider, 'model-b']]) {
+      await window.desktop.saveProvider({ id, name: 'Fixture connection', baseUrl, api: 'openai-completions', enabled: true,
+        keyless: false, models: [{ id: 'model-b', name, reasoning: true, vision: false, contextWindow: 100000, maxTokens: 1024,
+          thinkingLevels: ['low', 'high'] }] }, 'synthetic');
+    }
+  }, { targetProvider, unnamedProvider, baseUrl: `http://127.0.0.1:${server.address().port}/v1` });
+  await waitForSessionFixtureSnapshot(page, value => !value.providerSettingsPending, 'the two exact custom model identities');
   await app.evaluate(({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); view.showInactive();
   });
@@ -225,7 +234,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         window.fixtureSample.clicked = Date.now();
         const observe = () => {
           const label = document.querySelector('.model-effort-trigger .model-effort-name');
-          if (label?.textContent?.includes(id === 'B' ? 'model-b' : 'model-a')) {
+          if (label?.textContent?.includes(id === 'B' ? 'Target model B' : 'model-a')) {
             window.fixtureSample.model = Date.now(); window.fixtureSample.label = label.textContent;
           } else if (Date.now() - window.fixtureSample.clicked < 3000) requestAnimationFrame(observe);
         };
@@ -277,7 +286,50 @@ for await (const line of createInterface({ input: process.stdin })) {
   };
   const pending = page.getByText('Waiting for conversation · Not sent', { exact: true }).last();
   const body = page.locator('#conversation-scroll > .messages');
-  const modelPreview = page.locator('.model-effort-placeholder');
+  const modelPreview = page.locator('.model-effort[data-selection]');
+  const resize = (width, height) => app.evaluate(({ BrowserWindow }, { width, height }) => BrowserWindow.getAllWindows()[0].setSize(width, height), { width, height });
+  const sidebar = page.getByRole('button', { name: 'Sidebar', exact: true });
+  const narrow = async () => {
+    await resize(700, 800);
+    await page.waitForFunction(() => innerWidth <= 720 && document.documentElement.dataset.theme === 'dark'
+      && document.querySelector('.app')?.classList.contains('sidebar-compact'));
+    if (await sidebar.getAttribute('aria-expanded') === 'true') await sidebar.click();
+    await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
+  };
+  const toolbar = async (stage, remember = false) => {
+    const value = await page.evaluate(remember => {
+      const root = document.querySelector('.composer-tools');
+      const elements = [root, root.querySelector('[aria-label="Add attachments"]'), root.querySelector('.permission-trigger'),
+        root.querySelector('.model-effort-trigger'), root.querySelector('.composer-action-button')];
+      if (remember) window.toolbarElements = elements;
+      const box = root.getBoundingClientRect();
+      return { theme: document.documentElement.dataset.theme, width: window.innerWidth,
+        same: elements.map((element, index) => window.toolbarElements?.[index] === element),
+        buttons: elements.slice(1).map(element => element && ({
+          text: element.textContent, title: element.querySelector('.model-effort-name')?.title,
+          effort: element.querySelector('.model-effort-level')?.textContent,
+          preset: element.className, disabled: element.disabled,
+          left: element.getBoundingClientRect().left - box.left, right: element.getBoundingClientRect().right - box.left,
+          height: element.getBoundingClientRect().height,
+        })), toolsWidth: box.width };
+    }, remember);
+    toolbarSamples.push({ stage, ...value });
+    assert.equal(value.theme, 'dark');
+    assert.ok(value.width <= 720);
+    assert.ok(value.buttons.every(Boolean), 'Attachment, permission, model and send entries must all be present');
+    assert.ok(value.same.every(Boolean), 'The toolbar and buttons keep their DOM identities');
+    assert.ok(value.buttons.every(({ left, right }, index) => left >= 0 && right <= value.toolsWidth
+      && (!index || left >= value.buttons[index - 1].right)), 'Toolbar controls must fit without overlap');
+    assert.ok(!JSON.stringify(value.buttons).includes('desktop-custom-'), 'Internal connection identifiers never reach the toolbar');
+    return value.buttons.map((button, index) => ({ ...button,
+      offset: index < 2 ? button.left : value.toolsWidth - button.right, width: button.right - button.left }));
+  };
+  const slots = buttons => buttons.map(({ offset, width, height }) => [offset, width, height]);
+  const sameSlots = (before, after) => {
+    const from = slots(before), to = slots(after);
+    assert.ok(to.every((slot, i) => slot.every((value, j) => Math.abs(value - from[i][j]) < 0.001)),
+      `Toolbar slots changed: ${JSON.stringify({ from, to })}`);
+  };
   const releaseHandoff = key => app.evaluate((_, key) => globalThis.releaseColdHandoff(key), key);
   async function sampleHandoff(id, follow, releaseReadiness) {
     const session = `cold-${id.toLowerCase()}`;
@@ -336,12 +388,30 @@ for await (const line of createInterface({ input: process.stdin })) {
   await sample('cold-enter', 'TOKEN-COLD-A', 'model-a', 'A');
   checks.push('held readiness and rapid duplicate Enter');
   phase = 'cold button and summary';
+  await narrow();
+  const aState = await waitForSessionFixtureSnapshot(page, value => value.state?.sessionId === 'cold-a' && value.permissionPreset === 'ask', 'A authoritative Ask');
+  await page.evaluate(id => window.desktop.command('set_permission_preset', { preset: 'approve-for-me' }, id), aState.runtimeId);
+  await page.locator('.composer-tools .permission-approve-for-me').waitFor();
+  const steady = await toolbar('A ready', true);
+  await page.screenshot({ path: join(output, 'toolbar-dark-narrow-before.png') });
   await selectGate('B');
+  if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
   await clickNav('B');
-  await modelPreview.locator('.model-effort-name').filter({ hasText: 'fixture / model-b · high' }).waitFor();
-  assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
   await held('B');
+  await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
+  const heldToolbar = await toolbar('B held');
+  assert.deepEqual(heldToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
+  assert.equal(heldToolbar[1].text, 'Permissions', 'No permission is inferred from A or global defaults before binding');
+  assert.equal(heldToolbar[1].preset, 'permission-trigger');
+  sameSlots(steady, heldToolbar);
+  await modelPreview.locator('.model-effort-name').filter({ hasText: 'Target model B' }).waitFor();
+  assert.equal(await modelPreview.locator('.model-effort-level').textContent(), 'high');
+  assert.equal(await modelPreview.locator('.model-effort-name').getAttribute('title'), 'Target model B');
+  assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
+  await page.screenshot({ path: join(output, 'toolbar-dark-narrow-held.png') });
   assert.equal(requests.length, 1);
+  await resize(1400, 900);
+  await page.waitForFunction(() => innerWidth >= 1350 && !document.querySelector('.app')?.classList.contains('sidebar-compact'));
   const summary = page.locator('#summary-board');
   if (!(await summary.isVisible())) await page.locator('.right-tool-rail [aria-controls="summary-board"]').click();
   assert.ok(await summary.isVisible());
@@ -368,10 +438,31 @@ for await (const line of createInterface({ input: process.stdin })) {
   await trigger('button', 'TOKEN-COLD-B'); await pending.waitFor();
   assert.equal(await send.isDisabled(), true);
   assert.equal(requests.length, 1);
-  await sampleHandoff('B', false, () => release('B'));
+  await sampleHandoff('B', false, () => Promise.resolve());
   assert.equal(await disclosure.getAttribute('data-expanded'), 'false');
   assert.ok(await summary.isVisible());
+  await summary.getByRole('button', { name: 'Close panel', exact: true }).click();
+  await narrow();
+  const boundWaiting = await waitForSessionFixtureSnapshot(page, value => value.state?.sessionId === 'cold-b'
+    && value.state.desktopStartup?.tools.some(tool => tool.status === 'connecting'), 'B bound with held MCP');
+  const boundToolbar = await toolbar('B bound, MCP held');
+  assert.deepEqual(boundToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
+  assert.ok(['ask', 'approve-for-me'].includes(boundWaiting.permissionPreset));
+  assert.equal(boundToolbar[1].text, boundWaiting.permissionPreset === 'ask' ? 'Ask' : 'Approve for Me');
+  assert.equal(boundToolbar[2].title, 'Target model B');
+  await assert.rejects(page.evaluate(id => window.desktop.command('prompt', { message: 'TOKEN-DENIED' }, id), boundWaiting.runtimeId),
+    /Resolve the pending submission first/);
+  assert.equal(requests.length, 1, 'Even a bound runtime must not dispatch while the gate is held');
+  await release('B');
   await sample('cold-button', 'TOKEN-COLD-B', 'model-b', 'B');
+  await page.waitForFunction(() => ['[aria-label="Add attachments"]', '.permission-trigger', '.model-effort-trigger']
+    .every(selector => document.querySelector('.composer-tools').querySelector(selector)?.disabled === false));
+  const readyToolbar = await toolbar('B ready');
+  sameSlots(boundToolbar, readyToolbar);
+  assert.equal(readyToolbar[2].title, 'Target model B');
+  assert.equal(readyToolbar[2].effort, 'high');
+  await page.screenshot({ path: join(output, 'toolbar-dark-narrow-ready.png') });
+  await resize(1400, 900);
   checks.push('target model and effort, Summary-only rail and duplicate button fence');
   phase = 'warm A';
   await selectGate();
@@ -386,11 +477,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     await delay(25);
   }
   await clickNav('G');
-  await modelPreview.locator('.model-effort-name').filter({ hasText: 'Model not confirmed · low' }).waitFor();
+  await modelPreview.locator('.model-effort-name').filter({ hasText: 'Model not confirmed' }).waitFor();
   await releaseHandoff('preview-f');
   await releaseHandoff('cold-f');
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  assert.equal(await modelPreview.locator('.model-effort-name').innerText(), 'Model not confirmed · low');
+  assert.equal(await modelPreview.locator('.model-effort-name').innerText(), 'Model not confirmed');
+  assert.equal(await modelPreview.locator('.model-effort-name').getAttribute('title'), 'Model not confirmed');
+  assert.equal(await modelPreview.locator('.model-effort-level').innerText(), 'low');
   assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
   assert.equal(await body.getAttribute('data-transcript-session'), 'cold-g');
   await releaseHandoff('cold-g');
@@ -428,10 +521,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   await sample('recovery', 'TOKEN-RECOVERED', 'model-a', 'D');
   checks.push('failed readiness, explicit recovery and single retry');
   phase = 'first send';
+  await selectGate('N');
   await page.locator('.new-chat').click();
   await page.waitForFunction(async () => Boolean((await window.desktop.snapshot()).draftId));
   await page.evaluate(() => { window.fixtureSample = {}; });
   await trigger('enter', 'TOKEN-FIRST');
+  await held('N');
+  assert.ok(await page.locator('.composer-prepare-status').isVisible(), 'New-session composer retains its first-send waiting indicator');
+  assert.ok(!requests.some(item => item.token === 'TOKEN-FIRST'));
+  await release('N');
   await sample('first', 'TOKEN-FIRST', 'model-a');
   checks.push('first send still creates one session and admits one turn');
   assert.deepEqual(errors, []);
@@ -449,7 +547,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   };
 }
 finally {
-  for (const id of ['a', 'b', 'c', 'e']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
+  for (const id of ['a', 'b', 'c', 'e', 'n']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
   if (app) {
     await app.evaluate(() => {
       for (const key of globalThis.coldHandoffGates?.keys() ?? []) globalThis.releaseColdHandoff(key);
@@ -464,6 +562,6 @@ finally {
   }
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, requests, updates, errors, pageErrors, failure, finalState }, null, 2));
+  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, toolbarSamples, requests, updates, errors, pageErrors, failure, finalState }, null, 2));
 }
 assert.ok(!failure, failure);

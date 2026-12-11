@@ -75,13 +75,13 @@ test('model placeholder geometry tolerates CDP float serialization but rejects r
   assert.ok(assertion);
   const check = (layout: { width: number; height: number }, box = layout) =>
     runInNewContext(assertion, { assert, Math, JSON, layout, box });
-  check({ width: 235, height: 29 }, { width: 235.00003051757812, height: 29 });
-  check({ width: 235, height: 29 }, { width: 234.99996948242188, height: 29 });
-  for (const layout of [{ width: 236, height: 29 }, { width: 235.01, height: 29 },
-    { width: 235, height: 30 }, { width: 80, height: 29 }])
+  check({ width: 176, height: 29 }, { width: 176.00003051757812, height: 29 });
+  check({ width: 176, height: 29 }, { width: 175.99996948242188, height: 29 });
+  for (const layout of [{ width: 177, height: 29 }, { width: 176.01, height: 29 },
+    { width: 176, height: 30 }, { width: 80, height: 29 }])
     assert.throws(() => check(layout));
-  assert.throws(() => check({ width: 235, height: 29 }, { width: 236, height: 29 }));
-  assert.throws(() => check({ width: 235, height: 29 }, { width: 235, height: 29.01 }));
+  assert.throws(() => check({ width: 176, height: 29 }, { width: 177, height: 29 }));
+  assert.throws(() => check({ width: 176, height: 29 }, { width: 176, height: 29.01 }));
 });
 
 for (const isPackaged of [false, true]) for (const supervised of [false, true]) {

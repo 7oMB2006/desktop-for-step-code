@@ -907,7 +907,11 @@ Session selection uses a latest-target queue in the main process. Preparing cold
 Saved model and effort are per-target, independently resolved from explicit
 selections on the active branch. The preview stops spinning as soon as the
 bounded lookup settles. Without a saved value, report it as unconfirmed until
-the runtime supplies it. The preview does not grant execution readiness.
+the runtime supplies it. The standard composer toolbar stays mounted across
+reading and runtime bind. Attachment, permission and model controls keep their
+slots while disabled during startup. Show only permission confirmed for that
+target runtime and a friendly name matched by provider and model identity;
+an unknown value stays neutral. The preview does not grant execution readiness.
 
 The delayed sidebar loading ring stays fixed at 12px and cannot inherit title-span flex growth. Closing the browser preserves the shared cubic layout-reservation transition so the conversation returns smoothly. Native webpage content hides immediately because its opaque surface cannot follow the shell fade; switching to another panel still releases the outgoing reservation immediately.
 

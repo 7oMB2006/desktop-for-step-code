@@ -107,6 +107,7 @@ import { providerInfos, providerModelNames, runtimeAuth, mergeRuntimeAuth, saveP
 import { SubagentRoleStore } from './subagent-role-store';
 import { DesktopNetwork, validateNetwork } from './network';
 import { ModelCatalog } from './model-catalog';
+import { friendlyModelName } from '../src/model-display-name';
 import { testProvider } from './provider-diagnostic';
 let providerTestController: AbortController | undefined;
 import { installCrashLog } from './crash-log';
@@ -843,17 +844,31 @@ function detachColdNavigation(surface: Surface) {
   }
   coldNavigations.delete(surface);
 }
-async function savedSelection(id: string, signal: AbortSignal): Promise<SessionSelectionPreview & { permissionPreset?: PermissionPreset }> {
+async function savedSelection(id: string, signal: AbortSignal): Promise<SessionSelectionPreview> {
   const target = cachedSessions().find(value => value.id === id);
   const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id
     && value.status === 'connected' && !value.cronGated && !value.mobileProposal);
   if (worker) {
     const model = worker.modelUnavailable?.model ?? worker.state?.model;
-    return { sessionId: id, model: model && { id: model.id, provider: model.provider, name: model.name || model.id },
+    return { sessionId: id, model: model && { id: model.id, provider: model.provider }, modelName: friendlyModelName(model),
       thinkingLevel: worker.modelUnavailable ? undefined : worker.state?.thinkingLevel, unavailable: Boolean(worker.modelUnavailable),
       permissionPreset: worker.permissionPreset };
   }
   return target?.path && !isChildSession(id) ? readSessionSelection(join(dataRoot, 'sessions'), target.path, id, signal) : { sessionId: id };
+}
+async function previewModelName(model: NonNullable<SessionSelectionPreview['model']>, sessionId: string, signal: AbortSignal) {
+  const auth = appliedAuthData;
+  const matching = (item: Pick<Model, 'id' | 'provider'>) => item.provider === model.provider && item.id === model.id;
+  const configured = providerInfos(auth).find(provider => provider.enabled && provider.id === model.provider)
+    ?.models.find(item => item.id === model.id);
+  if (configured) return friendlyModelName({ ...model, name: configured.name });
+  const target = cachedSessions().find(value => value.id === sessionId);
+  if (!target || signal.aborted || providerApplyFailed) return;
+  try {
+    const { models } = await admin.request('session_options', { cwd: target.cwd }, 1000);
+    if (signal.aborted || auth !== appliedAuthData || providerApplyFailed) return;
+    return friendlyModelName((models as Model[]).find(matching));
+  } catch { return undefined; }
 }
 const rendererGenerations = new Map<number, number>();
 const historyReaders = new SessionHistoryReaders(historyProcessRunner(nodePath, join(runtimeRoot, 'session-reading-worker.mjs'), dataRoot));
@@ -6426,8 +6441,9 @@ else app.whenReady().then(async () => {
       const id = text(args[0], 300);
       if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
         return { sessionId: id };
-      const { permissionPreset: _permissionPreset, ...preview } = await coldNav.intent;
-      return currentRenderer() && coldNavigations.get(surface) === coldNav ? preview : { sessionId: id };
+      const preview = await coldNav.intent;
+      const modelName = preview.modelName ?? (preview.model && await previewModelName(preview.model, id, coldNav.previewAbort.signal));
+      return currentRenderer() && coldNavigations.get(surface) === coldNav ? { ...preview, modelName } : { sessionId: id };
     }
     if (method === 'coldSubmissionState' || method === 'coldCancel' || method === 'coldResolve') {
       const id = text(args[0], 300);

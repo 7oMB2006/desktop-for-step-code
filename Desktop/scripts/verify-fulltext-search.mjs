@@ -286,7 +286,7 @@ try {
     await page.locator('.session-reading-status').getByText('运行时未连接 · 模型未就绪', { exact: true }).waitFor();
     assert.equal(await panel.isVisible(), false, 'failed startup retains the selected reading instead of returning to the previous runtime');
     assert.equal(await page.locator('.window-session-title').textContent(), 'Saved main');
-    const model = page.locator('.composer-tools .model-effort-placeholder');
+    const model = page.locator('.composer-tools .model-effort');
     assert.equal(await model.getAttribute('data-selection'), 'unconfirmed');
     assert.equal(await model.locator('.model-effort-name').textContent(), '模型未就绪');
     assert.equal(await model.locator('.model-effort-loading-icon').count(), 0);

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { isPermissionPreset, type PermissionPreset } from '../electron/permission-status';
 import { parseWindowPresentation } from '../electron/window-presentation';
+import type { Snapshot } from '../src/contracts';
 import { composerErrorText, composerKey, type ComposerOwner, type WindowPresentation } from '../src/window-conversation';
 
 const presentation = (top: number): WindowPresentation => ({ position: { follow: false, top }, disclosures: [] });
@@ -38,10 +40,12 @@ async function declarations(path: string, names: string[]) {
 }
 
 async function fixture(draft = false) {
-  const names = ['presentations', 'presentationRevisions', 'savePresentation', 'commitSessionNavigation', 'handle'];
+  const names = ['presentations', 'presentationRevisions', 'savePresentation', 'residentSelection',
+    'residentPermissionPresets', 'commitSessionNavigation', 'handle'];
   const source = await declarations('../electron/main.ts', names);
   const owner = draft ? { draftId: 'draft' } : { sessionId: 'one' };
-  const worker = { id: 'worker', status: 'connected', state: { sessionId: 'one' } };
+  const worker = { id: 'worker', status: 'connected', state: { sessionId: 'one' },
+    permissionPreset: undefined as PermissionPreset | undefined };
   let release!: () => void, entered!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const ready = new Promise<void>(resolve => { entered = resolve; });
@@ -50,7 +54,7 @@ async function fixture(draft = false) {
   const context = {
     readingSelections, rendererGenerations: new Map([[17, 3]]),
     cancelHistoryReading: (owner: string) => { cancelled.push(owner); },
-    composerKey, parseWindowPresentation, requireComposerOwner: (value: unknown) => value,
+    composerKey, parseWindowPresentation, isPermissionPreset, requireComposerOwner: (value: unknown) => value,
     miniView: draft ? { draft: { id: 'draft' } } : { runtimeId: worker.id },
     miniNavigation: { busy: false }, transition: false, quitting: false, quitPending: false, updateInstalling: false,
     runtimes: {
@@ -63,7 +67,8 @@ async function fixture(draft = false) {
   };
   const api = runInNewContext(source + '\n({ handle, commitSessionNavigation, presentations, presentationRevisions })', context) as {
     handle: (method: string, args: unknown[], surface?: 'main' | 'mini') => Promise<unknown>;
-    commitSessionNavigation: (worker: unknown, value: unknown) => { windowPresentationRevision: number };
+    commitSessionNavigation: (worker: unknown, value: unknown) =>
+      Pick<Snapshot, 'windowPresentationRevision' | 'residentPermissionPresets'>;
     presentations: Record<'main' | 'mini', Map<string, WindowPresentation>>;
     presentationRevisions: Record<'main' | 'mini', number>;
   };
@@ -114,6 +119,18 @@ test('a save before the return snapshot resolves remains valid and is superseded
   } finally { f.gate.release(); await returning; }
   assert.equal(f.read(), 180);
   assert.equal(await f.write(0, 0), false);
+});
+
+test('session navigation commit refreshes permission previews from the resident worker', async () => {
+  const f = await fixture();
+  const stale = { residentPermissionPresets: [{ sessionId: 'one', preset: 'full-access' }] };
+  const current = () => structuredClone(f.api.commitSessionNavigation(f.worker, stale).residentPermissionPresets);
+  f.worker.permissionPreset = 'full-access';
+  assert.deepEqual(current(), [{ sessionId: 'one', preset: 'full-access' }]);
+  f.worker.permissionPreset = 'ask';
+  assert.deepEqual(current(), [{ sessionId: 'one', preset: 'ask' }]);
+  f.worker.permissionPreset = undefined;
+  assert.deepEqual(current(), []);
 });
 
 test('missing, malformed and future presentation revisions fail closed without mutating the cache', async () => {

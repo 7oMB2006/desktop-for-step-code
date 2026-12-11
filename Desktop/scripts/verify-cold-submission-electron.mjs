@@ -229,7 +229,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     ipcMain.handle('desktop', async (event, method, ...args) => {
       const id = args[0];
       if (id === 'cold-b' && ['navigateSession', 'sessionSelectionPreview'].includes(method)) await globalThis.coldBStartupGate;
-      const result = await original(event, method, ...args);
+      let result;
+      try {
+        result = await original(event, method, ...args);
+      } catch (error) {
+        // Keep D's genuine bind rejection from painting before Enter reaches the cold composer.
+        if (method === 'navigateSession' && id === 'cold-d' && globalThis.coldHandoffGates.get(id) !== true) {
+          globalThis.coldHandoffTrace.push(['hold-rejection', method, id]);
+          await new Promise(resolve => globalThis.coldHandoffGates.set(id, resolve));
+        }
+        throw error;
+      }
       const key = method === 'navigateSession' && ['cold-a', 'cold-b', 'cold-f', 'cold-g'].includes(id) ? id
         : method === 'sessionSelectionPreview' && (id === 'cold-f' || id === 'cold-b' && globalThis.withholdColdBPreview)
           ? `preview-${id.at(-1)}` : undefined;
@@ -269,8 +279,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     }, id);
     await row(id).click();
   };
-  const trigger = async (mode, token) => {
-    await textbox.fill(token);
+  const trigger = async (mode, token, { retained = false } = {}) => {
+    if (retained) assert.equal(await textbox.evaluate(element => element.value), token);
+    else await textbox.fill(token);
     await page.evaluate(({ mode, token }) => {
       const start = event => {
         if (mode === 'enter' ? event.key !== 'Enter' : !event.target.closest('.composer-action-button')) return;
@@ -570,16 +581,30 @@ for await (const line of createInterface({ input: process.stdin })) {
   checks.push('cancel, navigate away, late readiness, revisit restores precisely once');
   phase = 'failed readiness and draft recovery';
   await selectGate();
-  await clickNav('D'); await trigger('enter', 'TOKEN-FAILED');
-  await page.getByText('Not sent. Draft retained; review the conversation before retrying.').waitFor();
-  assert.equal(await textbox.evaluate(element => element.value), 'TOKEN-FAILED');
-  assert.ok(!requests.some(item => item.token === 'TOKEN-FAILED'));
+  await clickNav('D');
+  const failedToken = 'TOKEN-FAILED';
+  const dUpdatesStart = updates.length;
+  await trigger('enter', failedToken);
+  const retained = page.getByText('Not sent. Draft retained; review the conversation before retrying.', { exact: true });
+  await retained.waitFor();
+  assert.deepEqual(updates.slice(dUpdatesStart).filter(update => update.sessionId === 'cold-d'), [
+    { sessionId: 'cold-d', status: 'waiting' },
+    { sessionId: 'cold-d', status: 'failed', reason: 'binding' },
+  ]);
+  assert.ok(await app.evaluate(() => typeof globalThis.coldHandoffGates.get('cold-d') === 'function'),
+    'The original missing-directory error is held at the renderer boundary');
+  await releaseHandoff('cold-d');
+  await page.getByText('Runtime disconnected · Model unavailable', { exact: true }).waitFor();
+  assert.equal(await textbox.evaluate(element => element.value), failedToken);
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).state?.sessionId), 'cold-c');
+  assert.ok(!requests.some(item => item.token === failedToken));
   await mkdir(missing);
   await page.getByRole('button', { name: 'Reconnect conversation' }).click();
   await ready('D');
-  await page.waitForFunction(() => !document.querySelector('.session-navigation-pending'));
-  await trigger('button', 'TOKEN-RECOVERED');
-  await sample('recovery', 'TOKEN-RECOVERED', 'model-a', 'D');
+  assert.ok(!requests.some(item => item.token === failedToken), 'Reconnecting must not send the retained draft');
+  await trigger('button', failedToken, { retained: true });
+  await sample('recovery', failedToken, 'model-a', 'D');
   checks.push('failed readiness, explicit recovery and single retry');
   phase = 'Full Access and Stellar toolbar';
   await clickNav('B'); await ready('B');

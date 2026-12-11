@@ -101,6 +101,7 @@ export interface Preferences {
   workspaceSessionProjects?: Record<string, string | null>;
 }
 export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
+export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
 export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }

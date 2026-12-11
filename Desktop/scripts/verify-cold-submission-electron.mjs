@@ -226,8 +226,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
-      const result = await original(event, method, ...args);
       const id = args[0];
+      if (id === 'cold-b' && ['navigateSession', 'sessionSelectionPreview'].includes(method)) await globalThis.coldBStartupGate;
+      const result = await original(event, method, ...args);
       const key = method === 'navigateSession' && ['cold-a', 'cold-b', 'cold-f', 'cold-g'].includes(id) ? id
         : method === 'sessionSelectionPreview' && (id === 'cold-f' || id === 'cold-b' && globalThis.withholdColdBPreview)
           ? `preview-${id.at(-1)}` : undefined;
@@ -333,7 +334,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         ring: { usage: ring.getAttribute('aria-valuenow'), background: getComputedStyle(ring).background },
         same: elements.map((element, index) => window.toolbarElements?.[index] === element),
         buttons: elements.slice(1).map(element => element && ({
-          text: element.textContent, title: element.querySelector('.model-effort-name')?.title,
+          text: element.textContent, modelName: element.querySelector('.model-effort-name')?.textContent,
           effort: element.querySelector('.model-effort-level')?.textContent,
           preset: element.className, disabled: element.disabled,
           color: getComputedStyle(element).color, opacity: getComputedStyle(element).opacity,
@@ -427,19 +428,34 @@ for await (const line of createInterface({ input: process.stdin })) {
   const steady = await toolbar('A ready', true);
   await page.screenshot({ path: join(output, 'toolbar-dark-narrow-before.png') });
   await selectGate('B');
+  await app.evaluate(() => {
+    globalThis.coldBStartupGate = new Promise(resolve => { globalThis.releaseColdBStartup = resolve; });
+  });
   if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
   await clickNav('B');
-  await held('B');
   await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
+  await modelPreview.waitFor();
+  const unknownToolbar = await toolbar('B before native start');
+  assert.deepEqual(unknownToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
+  assert.equal(unknownToolbar[1].text, 'Permissions', 'Before binding, do not infer permission from A or global defaults');
+  assert.equal(unknownToolbar[1].preset, 'permission-trigger');
+  assert.equal(unknownToolbar[2].modelName, 'Model not confirmed');
+  await app.evaluate(() => globalThis.releaseColdBStartup());
+  await held('B');
   await page.waitForFunction(() => document.querySelector('.model-effort[data-selection]:not([data-selection="reading"])')
     && !document.querySelector('.model-effort-loading-icon'));
+  const { residentPermissionPresets } = await waitForSessionFixtureSnapshot(page, value =>
+    value.residentPermissionPresets?.some(entry => entry.sessionId === 'cold-b'), 'B authoritative permission while the renderer is still navigating');
+  const heldPreset = residentPermissionPresets.find(entry => entry.sessionId === 'cold-b').preset;
+  assert.ok(['ask', 'approve-for-me'].includes(heldPreset));
+  await page.locator(`.permission-trigger.permission-${heldPreset}`).waitFor();
   const heldToolbar = await toolbar('B held');
   assert.deepEqual(heldToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
-  assert.equal(heldToolbar[1].text, 'Permissions', 'No permission is inferred from A or global defaults before binding');
-  assert.equal(heldToolbar[1].preset, 'permission-trigger');
-  sameSlots(steady, heldToolbar);
+  assert.equal(heldToolbar[1].text, heldPreset === 'ask' ? 'Ask' : 'Approve for Me');
+  assert.ok(heldToolbar.slice(0, 4).every((button, index) => Math.abs(button.offset - steady[index].offset) < 0.001),
+    'Natural label widths keep controls anchored on their original sides');
   assert.equal(await modelPreview.locator('.model-effort-level').textContent(), 'high');
-  parity.push({ stage: 'B unbound', actual: heldToolbar[2].title, expected: gpt });
+  parity.push({ stage: 'B in navigation with MCP held', actual: heldToolbar[2].modelName, expected: gpt });
   assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
   await page.screenshot({ path: join(output, 'toolbar-dark-narrow-held.png') });
   assert.equal(requests.length, 1);
@@ -482,7 +498,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.deepEqual(boundToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
   assert.ok(['ask', 'approve-for-me'].includes(boundWaiting.permissionPreset));
   assert.equal(boundToolbar[1].text, boundWaiting.permissionPreset === 'ask' ? 'Ask' : 'Approve for Me');
-  parity.push({ stage: 'B bound with MCP held', actual: boundToolbar[2].title, expected: gpt });
+  parity.push({ stage: 'B bound with MCP held', actual: boundToolbar[2].modelName, expected: gpt });
   await assert.rejects(page.evaluate(id => window.desktop.command('prompt', { message: 'TOKEN-DENIED' }, id), boundWaiting.runtimeId),
     /Resolve the pending submission first/);
   assert.equal(requests.length, 1, 'Even a bound runtime must not dispatch while the gate is held');
@@ -492,7 +508,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     .every(selector => document.querySelector('.composer-tools').querySelector(selector)?.disabled === false));
   const readyToolbar = await toolbar('B ready');
   sameSlots(boundToolbar, readyToolbar);
-  parity.push({ stage: 'B ready', actual: readyToolbar[2].title, expected: gpt });
+  parity.push({ stage: 'B ready', actual: readyToolbar[2].modelName, expected: gpt });
   parity.push({ stage: 'bound/ready toolbar paint', actual: appearance(boundToolbar), expected: appearance(readyToolbar) });
   assert.equal(readyToolbar[2].effort, 'high');
   await page.screenshot({ path: join(output, 'toolbar-dark-narrow-ready.png') });
@@ -501,7 +517,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   await page.getByRole('button', { name: 'Model parameters' }).click();
   parity.push({ stage: 'model detail', actual: await page.locator('.model-parameters-identity strong').innerText(), expected: gpt });
   await page.getByRole('button', { name: 'Model parameters' }).last().click();
-  await page.getByRole('button', { name: 'Select model', exact: true }).click();
+  await page.getByRole('button', { name: 'Select model', exact: true }).click({ position: { x: 8, y: 8 } });
   const selected = page.locator('.model-picker-select[aria-pressed=true]');
   assert.ok((await selected.innerText()).includes(gpt));
   assert.equal(await selected.locator('..').getAttribute('data-model-key'), JSON.stringify([targetProvider, gpt]));
@@ -527,7 +543,6 @@ for await (const line of createInterface({ input: process.stdin })) {
   await releaseHandoff('cold-f');
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await modelPreview.locator('.model-effort-name').innerText(), 'Model not confirmed');
-  assert.equal(await modelPreview.locator('.model-effort-name').getAttribute('title'), 'Model not confirmed');
   assert.equal(await modelPreview.locator('.model-effort-level').innerText(), 'low');
   assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
   assert.equal(await body.getAttribute('data-transcript-session'), 'cold-g');
@@ -578,8 +593,18 @@ for await (const line of createInterface({ input: process.stdin })) {
   await page.waitForFunction(() => document.documentElement.dataset.themeMaterial === 'stellar');
   await narrow();
   const liveFull = await toolbar('B Full Access ready in Stellar', true);
+  assert.ok(liveFull[1].width < 132 && liveFull[2].width < 176, 'No extra reserved width on the original permission and model controls');
+  assert.equal(liveFull[1].color, 'oklch(0.78 0.13 70)');
   const liveRing = toolbarSamples.at(-1).ring;
   assert.ok(Number(liveRing.usage) > 10, 'The target has measurable context usage from its previous Responses turn');
+  await page.getByRole('button', { name: 'Model and thinking level' }).click();
+  await page.getByRole('button', { name: 'Select model', exact: true }).click({ position: { x: 8, y: 8 } });
+  const stellarSelected = page.locator('.model-picker-row.is-selected').filter({ has: page.locator('button[aria-pressed=true].model-picker-select') });
+  await stellarSelected.locator('.model-picker-check svg').waitFor();
+  assert.equal(await stellarSelected.getAttribute('data-model-key'), JSON.stringify([targetProvider, gpt]));
+  assert.notEqual(await stellarSelected.evaluate(element => getComputedStyle(element).backgroundColor), 'rgba(0, 0, 0, 0)');
+  await page.screenshot({ path: join(output, 'picker-stellar-selected.png') });
+  await page.keyboard.press('Escape');
   const visit = async id => {
     if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
     await clickNav(id);
@@ -603,6 +628,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       parity.push({ stage: 'Stellar Full Access paint', actual: appearance(fullHeld), expected: appearance(liveFull) });
       parity.push({ stage: 'Stellar target context ring', actual: toolbarSamples.at(-1).ring, expected: liveRing });
       await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-preview.png') });
+    } else {
+      assert.equal(await modelPreview.getAttribute('data-selection'), 'reading', 'The combined preview is still withheld');
+      const early = await toolbar('B Full Access before model preview in Stellar');
+      assert.equal(early[1].text, 'Full Access');
+      assert.equal(early[1].width, liveFull[1].width);
+      assert.equal(early[1].offset, liveFull[1].offset);
+      assert.equal(early[1].disabled, true);
+      parity.push({ stage: 'Stellar Full Access color before model lookup', actual: early[1].color, expected: liveFull[1].color });
+      await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-before-model.png') });
     }
     const token = withhold ? 'TOKEN-FULL-WITHHELD' : 'TOKEN-FULL-KNOWN';
     await textbox.fill(token);

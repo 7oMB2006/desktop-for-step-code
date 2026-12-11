@@ -825,9 +825,12 @@ async function persistAuth(next: Record<string, unknown>) {
   authData = next;
 }
 const emit = (event: unknown) => {
-  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('runtime-event', event);
-  if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', event);
-  pluginWindows?.broadcast(event as { type: string; [key: string]: unknown });
+  const message = event as { type: string; [key: string]: unknown };
+  const rendererEvent = message.type === 'desktop_runtimes' || message.type === 'desktop_permission'
+    ? { ...message, residentPermissionPresets: residentPermissionPresets() } : message;
+  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('runtime-event', rendererEvent);
+  if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', rendererEvent);
+  pluginWindows?.broadcast(message);
 };
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
@@ -844,10 +847,17 @@ function detachColdNavigation(surface: Surface) {
   }
   coldNavigations.delete(surface);
 }
+const residentSelection = (worker: SessionRuntime) => worker.status === 'connected' && !worker.cronGated && !worker.mobileProposal;
+// Presentation only. Cold admission still checks the bound runtime independently.
+function residentPermissionPresets(): NonNullable<Snapshot['residentPermissionPresets']> {
+  return [...runtimes.workers.values()].flatMap(worker => {
+    const sessionId = worker.state?.sessionId, preset = worker.permissionPreset;
+    return sessionId && residentSelection(worker) && !worker.stopping && isPermissionPreset(preset) ? [{ sessionId, preset }] : [];
+  });
+}
 async function savedSelection(id: string, signal: AbortSignal): Promise<SessionSelectionPreview> {
   const target = cachedSessions().find(value => value.id === id);
-  const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id
-    && value.status === 'connected' && !value.cronGated && !value.mobileProposal);
+  const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id && residentSelection(value));
   if (worker) {
     const model = worker.modelUnavailable?.model ?? worker.state?.model;
     return { sessionId: id, model: model && { id: model.id, provider: model.provider }, ...previewModelPresentation(model),
@@ -2753,6 +2763,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
   return {
     windowPresentation: presentations[surface].get(composerKey(draft ? { draftId: draft.id } : worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined)),
     windowPresentationRevision: presentationRevisions[surface],
+    residentPermissionPresets: residentPermissionPresets(),
     firstRun: { required: firstRun.required },
     quitReview: quitReview.state,
     runtimeExecution: surface === 'main' ? runtimeExecution?.snapshot() : undefined,
@@ -2892,7 +2903,7 @@ function commitSessionNavigation(worker: SessionRuntime, value: Snapshot, surfac
   }
   return { ...value, windowPresentation: presentations[surface].get(composerKey({ sessionId: worker.state!.sessionId! })),
     windowPresentationRevision: presentationRevisions[surface],
-    runtimes: runtimes.summaries(), unreadSessionIds: [...runtimes.unreadSessionIds] };
+    runtimes: runtimes.summaries(), unreadSessionIds: [...runtimes.unreadSessionIds], residentPermissionPresets: residentPermissionPresets() };
 }
 async function decorateSessionMessages(id: string, cwd: string, messages: Message[]) {
   return hydrateWorkflowHistory(cwd, await conversationTiming.decorate(id, messages), await workflowBindings.load(id));

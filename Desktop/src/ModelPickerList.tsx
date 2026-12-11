@@ -4,7 +4,6 @@ import type { Model } from './contracts';
 import { ProviderBrand } from './ProviderBrand';
 import { groupModelsByConnection, modelConnectionLabel, modelKey, modelListGroups, normalizeFavoriteModels, type ModelIdentity } from './model-favorites';
 import { providerBillingLabels } from './provider-presets';
-import { friendlyModelName, unconfirmedModelName } from './model-display-name';
 
 export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack, notice, selecting }: {
   models: Model[]; favoriteModels?: ModelIdentity[]; selected?: Model; language: 'zh' | 'en';
@@ -76,14 +75,13 @@ export function ModelPickerList({ models, favoriteModels, selected, language, on
     const starred = favoriteKeys.has(key);
     const billing = billingLabel(model);
     const providerLabel = [modelConnectionLabel(model, language), billing].filter(Boolean).join(' · ');
-    const name = friendlyModelName(model) ?? unconfirmedModelName(language);
-    const identity = `${name} · ${providerLabel}`;
+    const identity = `${model.name || model.id} · ${providerLabel}`;
     const action = starred ? zh ? '取消收藏' : 'Remove favorite' : zh ? '收藏模型' : 'Favorite model';
     return <div className={`model-picker-row${active ? ' is-selected' : ''}`} key={key} data-model-key={key}>
       <button type="button" className="model-picker-select" aria-pressed={active} aria-disabled={selecting || undefined}
         title={identity} aria-label={inProviderGroup ? identity : undefined} onClick={() => { if (!selecting) void onSelect(model); }}>
         {!inProviderGroup && <ProviderBrand model={model} variant="row"/>}
-        <span className="model-picker-identity"><span>{name}</span>
+        <span className="model-picker-identity"><span>{model.name || model.id}</span>
           {!inProviderGroup && <small>{providerLabel}</small>}</span>
         <span className="model-picker-check" aria-hidden="true">{active && <Check size={14}/>}</span>
       </button>

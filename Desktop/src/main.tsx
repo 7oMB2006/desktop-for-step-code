@@ -59,7 +59,8 @@ import { NoticeToast, type NoticeToastItem } from './NoticeToast';
 import { unavailableDirectory } from './workspace-directory-error';
 import { PerformanceBar } from './PerformanceBar';
 import { WorkingIndicator } from './WorkingIndicator';
-import { ModelEffortPicker } from './ModelEffortPicker';
+import { ModelEffortPicker, type ModelEffortPreview } from './ModelEffortPicker';
+import { unconfirmedModelName } from './model-display-name';
 import { PermissionPicker } from './PermissionPicker';
 import { LaunchStatus } from './LaunchStatus';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
@@ -1265,6 +1266,18 @@ function App() {
   const composerToolsBlocked = composerOwnerBlocked || (!data.draftId && startupWaiting(startup));
   const awaitingRuntime = navigationTarget ? !navigationTarget.failed
     : connected && !data.state?.modelAvailabilityIssue && (coldWaiting || !data.draftId && startupWaiting(startup));
+  const selection = navigationTarget?.selection;
+  const previewUnavailable = navigationTarget?.failed || selection?.unavailable;
+  const modelPreview: ModelEffortPreview | undefined = navigationTarget ? {
+    name: navigationTarget.failed ? t('模型未就绪', 'Model unavailable') : selection?.unavailable
+      ? t('模型不可用', 'Model unavailable') : selection?.modelName ?? unconfirmedModelName(data.preferences.language),
+    stage: previewUnavailable ? 'unavailable' : selection?.modelName ? 'saved'
+      : navigationTarget.local && !selection ? 'reading' : 'unconfirmed',
+    thinkingServiceDefault: selection?.thinkingServiceDefault,
+  } : undefined;
+  const previewPermission = navigationTarget?.local && !navigationTarget.failed
+    ? data.residentPermissionPresets?.find(value => value.sessionId === navigationTarget.session.id)?.preset
+    : undefined;
   const manualColdWaiting = coldStatus === 'manual-send' && awaitingRuntime;
   // Recovery supplies the missing model before startup can resume. It is not send readiness.
   const canRecoverModel = Boolean(data.status === 'connected' && !data.draftId && data.runtimeId
@@ -1711,9 +1724,12 @@ function App() {
         const runtimes: RuntimeSummary[] = event.runtimes;
         for (const runtime of runtimes) sessionActivity.current.set(runtime.sessionId, runtime.status);
         setData(previous => ({ ...previous, runtimes, unreadSessionIds: event.unreadSessionIds ?? [],
+          residentPermissionPresets: event.residentPermissionPresets ?? previous.residentPermissionPresets,
           sessions: updateSidebarSessionNames(previous.sessions, runtimes) }));
         return;
       }
+      if (event.type === 'desktop_permission' && event.residentPermissionPresets)
+        setData(previous => ({ ...previous, residentPermissionPresets: event.residentPermissionPresets }));
       if (!event.desktopReviewPending && !event.desktopReviewContinuation && ['agent_start', 'turn_start', 'tool_execution_start', 'tool_execution_end', 'message_update', 'message_end', 'agent_end', 'agent_settled'].includes(event.type)
         || event.type === 'desktop_completion_review' && !reviewActive(event.review)) {
         const receivedAt = performance.now();
@@ -3666,7 +3682,7 @@ function App() {
           }}/>
           <div className="composer-tools" data-awaiting-runtime={awaitingRuntime || undefined}>
             <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen && !composerToolsBlocked} disabled={composerToolsBlocked} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
-            <PermissionPicker preset={navigationTarget ? navigationTarget.selection?.permissionPreset : data.permissionPreset} language={data.preferences.language}
+            <PermissionPicker preset={navigationTarget ? previewPermission : data.permissionPreset} language={data.preferences.language}
               disabled={composerToolsBlocked || preparingFirstSend || coldWaiting || Boolean(data.state?.modelAvailabilityIssue)} preparing={Boolean(navigationTarget && !navigationTarget.failed)}
               supported={!navigationTarget && (Boolean(data.draftId) || commands.some(c => c.name === 'permissions' && c.source === 'extension'))} onSelect={preset => command('set_permission_preset', { preset })}
               launch={navigationTarget ? undefined : data.launch} busy={!navigationTarget && busy} launchSupported={{
@@ -3695,8 +3711,8 @@ function App() {
                 setDraft(value => appendSpeechText(value, text, continuation));
               }}
               onConfigure={() => { setTab('general'); void openSettings(); }}/>}
-            <ModelEffortPicker model={navigationTarget ? undefined : data.modelSelection?.model ?? data.state?.model} models={navigationTarget ? [] : data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={navigationTarget ? undefined : data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={navigationTarget ? [] : levels} pending={!navigationTarget && Boolean(data.modelSelection)}
-              preview={navigationTarget ? { selection: navigationTarget.selection, failed: navigationTarget.failed, loading: navigationTarget.local && !navigationTarget.selection } : undefined}
+            <ModelEffortPicker model={navigationTarget ? undefined : data.modelSelection?.model ?? data.state?.model} models={navigationTarget ? [] : data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={navigationTarget ? selection?.thinkingLevel : data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={navigationTarget ? [] : levels} pending={!navigationTarget && Boolean(data.modelSelection)}
+              preview={modelPreview}
               language={data.preferences.language} disabled={composerOwnerBlocked || (data.state?.modelAvailabilityIssue ? !canRecoverModel : composerToolsBlocked) || preparingFirstSend || coldWaiting} availabilityIssue={navigationTarget ? undefined : data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
               if (isMini) void run(() => handoff('settings', 'providers'));
               else { setTab('providers'); void openSettings(); }

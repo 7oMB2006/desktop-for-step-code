@@ -911,10 +911,11 @@ Saved model and effort are per-target, independently resolved from explicit
 selections on the active branch. The preview stops spinning as soon as the
 bounded lookup settles. Without a saved value, report it as unconfirmed until
 the runtime supplies it. The standard composer toolbar stays mounted across
-reading and runtime bind. Attachment, permission and model controls keep their
-slots while disabled during startup. Show only permission confirmed for that
-target runtime and a friendly name matched by provider and model identity;
-an unknown value stays neutral. The preview does not grant execution readiness.
+reading and runtime bind, with the original control sizes and interactions.
+While startup blocks edits, a confirmed target permission keeps its usual
+color without waiting for the model preview. Display only the target model
+and effort; an unknown value stays neutral. The preview does not grant
+execution readiness.
 If the bound session's saved model is unavailable, the model picker can select
 a replacement without making the composer ready to send.
 

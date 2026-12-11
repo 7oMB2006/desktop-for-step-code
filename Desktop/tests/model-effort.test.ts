@@ -22,12 +22,14 @@ const renderPicker = (options: Partial<Parameters<typeof ModelEffortPicker>[0]>)
 
 test('an ongoing lookup has the same neutral model label as a completed unknown lookup', () => {
   for (const language of ['zh', 'en'] as const) {
-    for (const [failed, loading] of [[false, true], [false, false], [true, true]]) {
-      const root = renderPicker({ language, preview: { failed, loading } }).querySelector('.model-effort')!;
+    for (const stage of ['reading', 'unconfirmed', 'unavailable'] as const) {
+      const failed = stage === 'unavailable';
+      const name = language === 'zh' ? failed ? '模型未就绪' : '模型待确认'
+        : failed ? 'Model unavailable' : 'Model not confirmed';
+      const root = renderPicker({ language, disabled: true, preview: { name, stage } }).querySelector('.model-effort')!;
       assert.ok(root.querySelector('button[disabled]'));
-      assert.equal(root.textContent, language === 'zh' ? failed ? '模型未就绪' : '模型待确认'
-        : failed ? 'Model unavailable' : 'Model not confirmed');
-      assert.equal(root.getAttribute('data-selection'), failed ? 'unavailable' : loading ? 'reading' : 'unconfirmed');
+      assert.equal(root.textContent, name);
+      assert.equal(root.getAttribute('data-selection'), stage);
       assert.equal(root.querySelector('.model-effort-loading-icon'), null);
       assert.equal(root.querySelector('.model-effort-level, .model-effort-popover'), null);
     }
@@ -35,15 +37,13 @@ test('an ongoing lookup has the same neutral model label as a completed unknown 
 });
 
 test('persisted model and effort display independently of connection or composer readiness', () => {
-  const model = { id: 'target', provider: 'desktop-custom-target' };
-  for (const [selection, name, level] of [
-    [{ model, modelName: 'Target', sessionId: 'b' }, 'Target', undefined],
-    [{ model, thinkingLevel: 'high', sessionId: 'b' }, 'Model not confirmed', 'high'],
-    [{ model, modelName: 'Target', thinkingLevel: 'low', sessionId: 'b' }, 'Target', 'low'],
+  for (const [name, level, stage] of [
+    ['Target', undefined, 'saved'],
+    ['Model not confirmed', 'high', 'unconfirmed'],
+    ['Target', 'low', 'saved'],
   ] as const) {
-    const document = renderPicker({ preview: { selection }, level: 'max' });
+    const document = renderPicker({ preview: { name, stage }, level, disabled: true });
     assert.equal(document.querySelector('.model-effort-name')?.textContent, name);
-    assert.equal(document.querySelector('.model-effort-name')?.getAttribute('title'), name);
     assert.equal(document.querySelector('.model-effort-level')?.textContent, level);
     assert.equal(document.querySelector('.model-effort-loading-icon'), null);
   }
@@ -53,26 +53,24 @@ test('a configured public model name can be identical to its ID', () => {
   const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'gpt-6.2-sol' };
   const name = renderPicker({ model }).querySelector('.model-effort-name');
   assert.equal(name?.textContent, 'gpt-6.2-sol');
-  assert.equal(name?.getAttribute('title'), 'gpt-6.2-sol');
+  assert.equal(name?.hasAttribute('title'), false);
 });
 
 test('read-only presentation matches a service-controlled model without inventing its effort', () => {
   const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'gpt-6.2-sol', thinkingServiceDefault: true };
   const live = renderPicker({ model, level: 'low' }).querySelector('.model-effort-trigger');
-  const saved = renderPicker({ preview: { selection: { sessionId: 'b', model, modelName: model.name,
-    thinkingLevel: 'low', thinkingServiceDefault: true } } }).querySelector('.model-effort-trigger');
+  const saved = renderPicker({ disabled: true, level: 'low', preview: { stage: 'saved', name: model.name,
+    thinkingServiceDefault: true } }).querySelector('.model-effort-trigger');
   assert.equal(live?.textContent, 'gpt-6.2-solService default');
-  assert.equal(saved?.textContent, live?.textContent);
+  assert.equal(saved?.innerHTML, live?.innerHTML, 'The preview renders the original trigger content');
 });
 
-test('the trigger uses the exact connection and does not substitute a same-ID model from another provider', () => {
-  const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'desktop-custom-target/gpt-6.2-sol' };
+test('the live trigger keeps the bound model label and ID fallback, independent of the catalog', () => {
+  const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'Target GPT' };
   const other = { ...model, provider: 'desktop-custom-other', name: 'Other connection GPT' };
-  const named = { ...model, name: 'Target GPT' };
+  const named = { ...model, name: 'Catalog-only GPT' };
   assert.equal(renderPicker({ model, models: [other, named] }).querySelector('.model-effort-name')?.textContent, 'Target GPT');
-  const unknown = renderPicker({ model, models: [other] }).querySelector('.model-effort-name');
-  assert.equal(unknown?.textContent, 'Model not confirmed');
-  assert.equal(unknown?.getAttribute('title'), 'Model not confirmed');
+  assert.equal(renderPicker({ model: { ...model, name: '' }, models: [other] }).querySelector('.model-effort-name')?.textContent, model.id);
 });
 
 test('localized effort labels preserve every upstream level and unknown values', () => {

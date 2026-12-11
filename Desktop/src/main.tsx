@@ -38,7 +38,8 @@ import './text-tabs.css';
 import './model-picker-list.css';
 import { applyMessageEvent, applyToolResult } from './message-events';
 import { MessageRevision } from './message-revision';
-import { SessionReadingCache, captureReadingPosition, restoreReadingPosition, type ReadingPosition, type SessionReading } from './session-reading';
+import { SessionReadingCache, captureReadingPosition, captureVisibleReadingPosition, restoreReadingPosition,
+  type ReadingPosition, type SessionReading, type VisibleReadingPosition } from './session-reading';
 import { ScrollToBottomButton } from './ScrollToBottomButton';
 import { MiniChatFrame } from './MiniChatFrame';
 import { appShortcut, shortcutLabel } from './app-shortcuts';
@@ -460,7 +461,7 @@ function App() {
     if (pending) void bridge?.cancelSessionReading?.(pending.sequence).catch(() => {});
   }, []);
   const readingCache = useRef(new SessionReadingCache());
-  const previewPosition = useRef<ReadingPosition | undefined>(undefined);
+  const previewPosition = useRef<VisibleReadingPosition | undefined>(undefined);
   const readingRestore = useRef<{ runtimeId?: string; position: ReadingPosition; expectedTop?: number; handoffTop?: number } | undefined>(undefined);
   const pendingPresentationRestores = useRef(0);
   const presentationRevision = useRef(data.windowPresentationRevision ?? 0);
@@ -1017,7 +1018,7 @@ function App() {
   const viewId = useRef<string | undefined>(undefined);
   const switching = useRef(false);
   const metricsBySession = useRef(new Map<string, RunMetrics | null>());
-  const composerBySession = useRef(new Map<string, { draft: string; quotes: ChatQuote[]; attachments: ComposerAttachment[]; follow: boolean; top: number; anchor?: ReadingPosition['anchor'] }>());
+  const composerBySession = useRef(new Map<string, { draft: string; quotes: ChatQuote[]; attachments: ComposerAttachment[] } & VisibleReadingPosition>());
   const navigationOwner = navigationTarget ? { sessionId: navigationTarget.session.id } : undefined;
   const navigationInput = navigationOwner ? composer.client.peek(navigationOwner) : undefined;
   const navigationDraft = navigationInput?.text ?? '';
@@ -1069,7 +1070,8 @@ function App() {
     if (viewport?.hasAttribute('data-process-collapse-scroll')) return;
     if (viewport && navigationPending.current) {
       const pending = navigationPending.current;
-      if (pending.reading && previewPosition.current) restoreReadingPosition(viewport, pending.reading.messages, previewPosition.current);
+      const position = previewPosition.current;
+      if (pending.reading && position) restoreReadingPosition(viewport, pending.reading.messages, position, position.viewportTop);
       return;
     }
     if (viewport && readingRestore.current?.runtimeId === viewId.current && readingRestore.current) {
@@ -1319,7 +1321,7 @@ function App() {
     const previous = view.current;
     if (previous.sessionId) composerBySession.current.set(previous.sessionId, {
       draft: previous.draft, quotes: previous.quotes, attachments: previous.attachments,
-      ...captureReadingPosition(scroll.current, latestData.current.messages, follow.current),
+      ...captureVisibleReadingPosition(scroll.current, latestData.current.messages, follow.current),
     });
     const session = latestData.current.sessions.find(session => session.id === previous.sessionId);
     if (session) readingCache.current.set(session, latestData.current.messages, latestData.current.modelChanges);
@@ -3439,7 +3441,7 @@ function App() {
             const collapsing = viewport.hasAttribute('data-process-collapse-scroll');
             if (pending) {
               if (!collapsing) follow.current = followAfterScroll(follow.current, distance, scrollIntent.current);
-              if (pending.reading) previewPosition.current = captureReadingPosition(scroll.current, pending.reading.messages, follow.current);
+              if (pending.reading) previewPosition.current = captureVisibleReadingPosition(viewport, pending.reading.messages, follow.current);
               return;
             }
             if (collapsing) return;

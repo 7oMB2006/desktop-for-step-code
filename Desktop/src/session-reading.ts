@@ -6,6 +6,14 @@ export interface ReadingPosition {
   top: number;
   anchor?: { entryId?: string; index: number; role: string; timestamp?: number; offset: number };
 }
+
+export type VisibleReadingPosition = ReadingPosition & { viewportTop?: number };
+
+// Keep viewport geometry in renderer memory, not in the saved window presentation.
+export function captureVisibleReadingPosition(viewport: HTMLElement | null, messages: Message[], follow: boolean): VisibleReadingPosition {
+  const position = captureReadingPosition(viewport, messages, follow);
+  return position.anchor && viewport ? { ...position, viewportTop: viewport.getBoundingClientRect().top } : position;
+}
 /** A bounded, disposable reading cache. No runtime, credentials, approvals or actions. */
 export class SessionReadingCache {
   private entries = new Map<string, { reading: SessionReading; modified: string; count: number; bytes: number }>();

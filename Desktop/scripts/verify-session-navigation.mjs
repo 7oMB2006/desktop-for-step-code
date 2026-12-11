@@ -518,7 +518,8 @@ try {
     viewport.dispatchEvent(new WheelEvent('wheel'));
     viewport.scrollTop += article.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 35;
     viewport.dispatchEvent(new Event('scroll'));
-    return { offset: article.getBoundingClientRect().top - viewport.getBoundingClientRect().top };
+    return { screenTop: article.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top, scrollTop: viewport.scrollTop };
   });
   for (const index of [1, 2, 3, 4]) { await row(index).click(); await opened(index); }
   assert.ok(!(await page.evaluate(() => window.desktop.snapshot())).runtimes.some(runtime => runtime.sessionId === 'navigation-0'), 'Old idle worker must actually be recycled');
@@ -527,9 +528,11 @@ try {
     window.previewEvidence = [];
     const observer = new MutationObserver(() => {
       const preview = document.querySelector('.session-reading-preview');
+      const anchor = preview?.querySelector('article[data-message-index="12"]');
       if (preview) window.previewEvidence.push({
         inert: preview.inert, disabled: document.querySelector('.composer > .composer-input').disabled,
         text: preview.textContent.includes('Answer 0/'),
+        screenTop: anchor?.getBoundingClientRect().top,
       });
     });
     observer.observe(document.body, { subtree: true, childList: true, attributes: true });
@@ -543,9 +546,14 @@ try {
   const restored = await page.evaluate(() => {
     const viewport = document.querySelector('#conversation-scroll');
     const article = document.querySelector('.messages > article[data-message-index="12"]');
-    return article.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+    return { screenTop: article.getBoundingClientRect().top,
+      viewportTop: viewport.getBoundingClientRect().top, scrollTop: viewport.scrollTop };
   });
-  assert.ok(Math.abs(restored - reading.offset) < 3, `Reading anchor drifted: ${restored} vs ${reading.offset}`);
+  const previewTop = preview.findLast(value => value.text && Number.isFinite(value.screenTop))?.screenTop;
+  const recycledReading = { previous: reading, previewTop, restored };
+  console.log('Recycled reading positions:', JSON.stringify(recycledReading));
+  assert.ok(Number.isFinite(previewTop) && Math.abs(previewTop - reading.screenTop) < 3
+    && Math.abs(restored.screenTop - reading.screenTop) < 3, 'Recycled session retains its screen anchor in preview and live');
   await page.screenshot({ path: join(output, 'session-navigation-light.png') });
   phase = 'controlled draft preview and dual navigation/snapshot failure';
   await row(1).click();
@@ -814,7 +822,7 @@ try {
   assert.deepEqual(stale, []);
   assert.deepEqual(errors, []);
   await writeFile(join(output, 'session-navigation-results.json'), JSON.stringify({
-    modelChecks, modelObservations, staleModels: stale, errors, readingHandoff,
+    modelChecks, modelObservations, staleModels: stale, errors, readingHandoff, recycledReading,
     bidirectionalModelRestoration: true, heldRapidSwitches: true, failurePlaceholder: true,
     lightDarkNarrowReducedMotion: true, compactedTurns: { transcript: 100, modelContext: 52 },
   }, null, 2));

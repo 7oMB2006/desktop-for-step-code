@@ -4,6 +4,8 @@ import { mkdtemp } from './test-profile.mjs';
 import { tmpdir, cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { readingHistory } from '../tests/fixtures/session-reading-history.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
@@ -23,6 +25,7 @@ await writeFile(join(profile, 'preferences.json'), JSON.stringify({
 }));
 const config = never => [
   'defaultProvider = "fixture"', 'defaultModel = "fixture"', '[telemetry]', 'enabled = false',
+  '[mcp_servers.steppage__steppage]', 'enabled = false',
   '[mcp_servers.startup_fixture]', 'enabled = true', 'startup_timeout_sec = 180',
   `command = ${JSON.stringify(resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node'))}`,
   `args = [${JSON.stringify(resolve('tests/fixtures/startup-mcp.mjs'))}]`,
@@ -30,8 +33,15 @@ const config = never => [
   `FIXTURE_MCP_NEVER = "${never ? 1 : 0}"`,
 ].join('\n') + '\n';
 await writeFile(join(root, 'config.toml'), config(true));
+let providerRequests = 0;
+const provider = createServer((_request, response) => {
+  providerRequests++;
+  response.writeHead(503).end();
+}).listen(0, '127.0.0.1');
+await once(provider, 'listening');
+provider.unref();
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
-  baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'fixture-not-a-real-key',
+  baseUrl: `http://127.0.0.1:${provider.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture-not-a-real-key',
   models: [{ id: 'fixture', name: 'Reading fixture', contextWindow: 32768, maxTokens: 1024 }],
 } } }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
@@ -100,23 +110,62 @@ try {
   assert.deepEqual(await readFile(file), before, 'Reading cannot append or repair the target history');
   const cold = await page.evaluate(() => window.desktop.snapshot());
   assert.notEqual(cold.state?.sessionId, 'reading-large', 'Readable preview cannot acquire authoritative identity');
+  phase = 'held early submission stays unsent and cancels back to a draft';
+  await page.evaluate(() => {
+    window.readingSubmissionUpdates = [];
+    window.desktop.onEvent(event => {
+      if (event.type === 'desktop_cold_submission' && event.update?.sessionId === 'reading-large')
+        window.readingSubmissionUpdates.push(event.update.status);
+    });
+  });
   const input = page.getByRole('textbox', { name: '消息', exact: true });
-  await input.fill('Draft survives an actual MCP startup timeout');
-  await input.press('Enter');
-  assert.equal(await input.evaluate(element => element.value), 'Draft survives an actual MCP startup timeout');
+  const draft = 'Draft survives an actual MCP startup timeout';
+  const cancel = page.getByRole('button', { name: '取消待发送消息', exact: true });
+  const submissionState = () => page.evaluate(() => window.desktop.coldSubmissionState('reading-large'));
+  const assertUndelivered = async () => {
+    assert.equal(providerRequests, 0, 'No request may reach even the loopback provider');
+    assert.deepEqual(await readFile(file), before, 'No submission may change saved history without a ready runtime');
+  };
+  const reserveOnce = async () => {
+    await input.press('Enter');
+    await page.waitForFunction(async () => document.querySelector('.composer-input')?.value === '' &&
+      (await window.desktop.coldSubmissionState('reading-large'))?.status === 'waiting');
+    await page.getByRole('status').filter({ hasText: '等待会话就绪，尚未发送' }).waitFor();
+    await cancel.waitFor();
+    assert.ok(await page.locator('.composer-action-button').isDisabled());
+    await input.press('Enter');
+    assert.equal((await submissionState()).status, 'waiting');
+    await assert.rejects(page.evaluate(async () => {
+      const owner = { sessionId: 'reading-large' };
+      const current = await window.desktop.composerRead(owner);
+      return window.desktop.composerTake(owner, current.revision);
+    }), /Resolve the pending submission first/);
+    await assertUndelivered();
+  };
+  await input.fill(draft);
+  await reserveOnce();
   await assert.rejects(page.evaluate(() => window.desktop.command('prompt', { message: 'MUST_NOT_EXECUTE' })), /read-only/);
   await assert.rejects(page.evaluate(() => window.desktop.command('abort')), /read-only/);
+  await cancel.click();
+  await page.waitForFunction(async draft => document.querySelector('.composer-input')?.value === draft &&
+    !await window.desktop.coldSubmissionState('reading-large'), draft);
+  await assertUndelivered();
+  await reserveOnce();
   await page.screenshot({ path: join(output, 'session-reading-connecting.png') });
   phase = 'real Desktop startup deadline retains history, draft and retry';
   await page.waitForFunction(() => document.querySelector('.session-reading-status')?.textContent.includes('运行时未连接'),
     undefined, { timeout: 75000 });
+  await page.getByRole('status').filter({ hasText: '未发送，草稿已保留' }).waitFor();
   assert.ok((await page.locator('.session-reading-preview').textContent()).includes('READING_HISTORY_END'));
-  assert.equal(await input.evaluate(element => element.value), 'Draft survives an actual MCP startup timeout');
+  assert.equal(await input.evaluate(element => element.value), draft);
   assert.ok(await page.locator('.composer-action-button').isDisabled());
   assert.equal(await page.locator('.conversation').getAttribute('aria-busy'), 'false');
   assert.equal(await page.locator('.session-navigation-spinner').count(), 0, 'Failure is not an infinite loading spinner');
   await assert.rejects(page.evaluate(() => window.desktop.command('prompt', { message: 'MUST_NOT_EXECUTE_AFTER_FAILURE' })), /read-only/);
-  assert.deepEqual(await readFile(file), before);
+  assert.equal(await submissionState(), undefined);
+  const submissionUpdates = await page.evaluate(() => window.readingSubmissionUpdates);
+  assert.deepEqual(submissionUpdates, ['waiting', 'cancelled', 'waiting', 'failed']);
+  await assertUndelivered();
   phase = 'dark English narrow reduced-motion failure view';
   await page.evaluate(() => window.desktop.preferences({ theme: 'dark', language: 'en' }));
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -136,9 +185,12 @@ try {
     && !document.querySelector('.composer-input')?.disabled, undefined, { timeout: 60000 });
   const restored = await page.evaluate(() => window.desktop.snapshot());
   assert.equal(restored.state?.sessionId, 'reading-large');
-  assert.equal(await page.getByRole('textbox', { name: 'Message', exact: true }).evaluate(element => element.value),
-    'Draft survives an actual MCP startup timeout');
-  assert.ok((await readFile(file)).subarray(0, before.length).equals(before), 'Normal runtime append cannot rewrite the original prefix');
+  assert.equal(await page.getByRole('textbox', { name: 'Message', exact: true }).evaluate(element => element.value), draft);
+  const reconnectedHistory = await readFile(file);
+  assert.ok(reconnectedHistory.subarray(0, before.length).equals(before), 'Normal runtime append cannot rewrite the original prefix');
+  assert.equal(reconnectedHistory.toString().includes(draft), false, 'Reconnect must not replay the failed submission');
+  assert.equal(providerRequests, 0);
+  assert.equal(await submissionState(), undefined);
   assert.ok(!(await page.locator('.messages').textContent()).includes('MUST_NOT_EXECUTE'));
   assert.deepEqual(errors, []);
   const ordered = [...samples].sort((a, b) => a - b);
@@ -146,7 +198,7 @@ try {
     p95Ms: ordered[Math.ceil(sampleCount * .95) - 1], startupProtocol: 'legacy',
     cpu: cpus()[0]?.model, totalmem: totalmem(), memorySamples,
     memorySampling: 'After DOM-ready readability check, not peak memory; Chromium JS heap values may be rounded.',
-    realMcpTimeout: true, retry: true, rendererErrors: errors };
+    realMcpTimeout: true, retry: true, submissionUpdates, providerRequests, rendererErrors: errors };
   await writeFile(join(output, 'session-reading-results.json'), JSON.stringify(result, null, 2));
   if (process.env.DESKTOP_ASSERT_READING_PERFORMANCE === '1')
     assert.ok(result.p95Ms <= 3000, `First readable paint P95 ${result.p95Ms}ms exceeds the controlled local target`);
@@ -163,4 +215,7 @@ try {
     })).catch(() => null));
   }
   throw error;
-} finally { await closeDesktopFixtureAndWait(app); }
+} finally {
+  try { await closeDesktopFixtureAndWait(app); }
+  finally { provider.closeAllConnections(); await new Promise(resolve => provider.close(resolve)); }
+}

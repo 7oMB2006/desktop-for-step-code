@@ -1,6 +1,6 @@
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -187,7 +187,6 @@ try {
     globalThis.fulltextCancels = [];
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
-      if (method === 'navigateSession' && globalThis.fulltextNavigationFailure) return null;
       if (method === 'cancelSessionSearch') globalThis.fulltextCancels.push(args[0]);
       if (method !== 'searchSessions' || !globalThis.fulltextMode)
         return globalThis.fulltextOriginalHandler(event, method, ...args);
@@ -277,15 +276,35 @@ try {
   await search('locationneedle');
   await panel.locator('.fulltext-hit[data-search-key*="fulltext-main"]').first().click();
   await panel.locator('[data-search-match=true]').waitFor();
-  await app.evaluate(() => { globalThis.fulltextNavigationFailure = true; });
-  await panel.getByRole('button', { name: '打开并定位', exact: true }).click();
-  await page.locator('.session-reading-status').getByText('运行时未连接 · 模型未就绪', { exact: true }).waitFor();
-  assert.equal(await panel.isVisible(), false, 'failed startup retains the selected reading instead of returning to the previous runtime');
-  assert.equal(await page.locator('.composer-action-button').isDisabled(), true);
-  assert.equal(await page.locator('.composer-tools').evaluate(element => element.inert), true);
-  await page.waitForFunction(() => document.querySelector('#conversation-scroll')?.textContent.includes('locationneedle'));
-  assert.equal((await snapshot()).draftId, before.draftId);
-  await app.evaluate(() => { globalThis.fulltextNavigationFailure = false; });
+  // Fail native admission without intercepting its read-only ownership fence.
+  const unavailable = `${project}-unavailable`;
+  const sourceDraft = 'Keep this draft while reading search results';
+  const targetDraft = 'Draft for the unavailable search target';
+  await rename(project, unavailable);
+  try {
+    await panel.getByRole('button', { name: '打开并定位', exact: true }).click();
+    await page.locator('.session-reading-status').getByText('运行时未连接 · 模型未就绪', { exact: true }).waitFor();
+    assert.equal(await panel.isVisible(), false, 'failed startup retains the selected reading instead of returning to the previous runtime');
+    assert.equal(await page.locator('.window-session-title').textContent(), 'Saved main');
+    const model = page.locator('.composer-tools .model-effort-placeholder');
+    assert.equal(await model.getAttribute('data-selection'), 'unconfirmed');
+    assert.equal(await model.locator('.model-effort-name').textContent(), '模型未就绪');
+    assert.equal(await model.locator('.model-effort-loading-icon').count(), 0);
+    assert.equal(await page.locator('.composer-tools').locator(':is(button, input, select, [tabindex]):not(:disabled)').count(),
+      0, 'No composer tool can act in failed preview');
+    await page.waitForFunction(() => document.querySelector('#conversation-scroll')?.textContent.includes('locationneedle'));
+    assert.equal(await draft.evaluate(element => element.value), '', 'The failed target must not adopt the source draft');
+    await draft.fill(targetDraft);
+    await draft.press('Enter');
+    assert.ok(await page.locator('.composer-action-button').isDisabled(), 'A nonempty draft cannot enable Send in a failed preview');
+    assert.equal(await draft.evaluate(element => element.value), targetDraft, 'Enter cannot consume or reserve a failed target draft');
+    await assert.rejects(page.evaluate(() => window.desktop.command('prompt', { message: 'MUST_NOT_EXECUTE' })), /read-only/);
+    assert.equal(await page.evaluate(() => window.desktop.coldSubmissionState('fulltext-main')), undefined);
+    const failed = await snapshot();
+    assert.deepEqual([failed.draftId, failed.runtimeId], [before.draftId, before.runtimeId]);
+    assert.equal(await page.evaluate(async id => (await window.desktop.composerRead({ draftId: id })).value.text, before.draftId), sourceDraft);
+    for (const [path, content] of originals) assert.equal(await readFile(path, 'utf8'), content);
+  } finally { await rename(unavailable, project); }
   await page.getByRole('button', { name: '搜索聊天记录', exact: true }).click();
   await search('locationneedle');
   await panel.locator('.fulltext-hit[data-search-key*="fulltext-main"]').first().click();
@@ -294,6 +313,8 @@ try {
   await page.waitForFunction(() => document.querySelector('.window-session-title')?.textContent === 'Saved main' &&
     document.querySelector('.composer-wrap')?.getAttribute('aria-busy') === 'false', undefined, { timeout: 60000 });
   assert.equal((await snapshot()).state.sessionId, 'fulltext-main');
+  assert.equal(await draft.evaluate(element => element.value), targetDraft, 'Explicit retry retains the target draft without replaying it');
+  assert.equal(await page.evaluate(() => window.desktop.coldSubmissionState('fulltext-main')), undefined);
   phase = 'authoritative conversation location, persistent return and same-session navigation';
   const locationBar = page.locator('.conversation-search-location');
   const liveMatch = page.locator('#conversation-scroll [data-search-match=true]');

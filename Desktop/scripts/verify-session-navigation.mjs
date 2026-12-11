@@ -169,22 +169,32 @@ try {
     assert.ok(await page.getByRole('button', { name: '访问权限', exact: true }).isDisabled());
     assert.ok(await page.getByRole('button', { name: '添加附件', exact: true }).isDisabled());
     assert.ok((await page.locator('.session-reading-status').textContent()).includes(failed ? '模型未就绪' : '运行时连接中'));
-    const box = await placeholder.boundingBox();
-    const layout = await placeholder.evaluate(element => {
+    const { box, layout } = await placeholder.evaluate(element => {
+      const button = element.querySelector('.model-effort-trigger');
+      const control = button.getBoundingClientRect();
       const style = getComputedStyle(element);
-      return { width: Number.parseFloat(style.width), height: Number.parseFloat(style.height) };
+      const width = Number.parseFloat(style.width), height = Number.parseFloat(style.height), basis = style.flexBasis;
+      const natural = button.cloneNode(true);
+      Object.assign(natural.style, { position: 'absolute', width: 'max-content', maxWidth: 'none', visibility: 'hidden' });
+      element.append(natural);
+      const intrinsicWidth = natural.getBoundingClientRect().width;
+      natural.remove();
+      return { box: { width: control.width, height: control.height }, layout: { width, height, basis, intrinsicWidth } };
     });
-    assert.ok(layout.width > 80 && layout.width <= 176 && layout.height === 29
+    assert.ok(layout.width > 0 && layout.height === 29 && layout.basis === 'auto'
+      && Math.abs(box.width - layout.intrinsicWidth) < 0.001
       && Math.abs(box.width - layout.width) < 0.001 && Math.abs(box.height - layout.height) < 0.001,
-    `Model placeholder must retain its fixed geometry: ${JSON.stringify({ box, layout })}`);
-    assert.ok(await placeholder.evaluate(element => {
+    `Model preview must retain its intrinsic geometry: ${JSON.stringify({ box, layout })}`);
+    const geometry = await placeholder.evaluate(element => {
       const label = element.querySelector('.model-effort-name');
       const button = element.querySelector('button').getBoundingClientRect();
       const send = document.querySelector('.composer-action-button').getBoundingClientRect();
-      return label.scrollWidth <= label.clientWidth && button.right <= send.left
-        && button.left >= document.querySelector('.composer').getBoundingClientRect().left;
-    }), 'Placeholder text fits without overlapping send or the composer edge');
-    return box;
+      return { fits: label.scrollWidth <= label.clientWidth && button.right <= send.left
+        && button.left >= document.querySelector('.composer').getBoundingClientRect().left,
+      rightGap: send.left - button.right };
+    });
+    assert.ok(geometry.fits, 'Preview text fits without overlapping send or the composer edge');
+    return geometry;
   };
   phase = 'first cold reading before runtime and scroll handoff';
   await app.evaluate(({ ipcMain }) => {
@@ -599,9 +609,8 @@ try {
       'Failure retains the inert target; it must not reconcile back to another conversation');
     assert.equal(await page.locator('.window-session-title').textContent(), 'Navigation 1');
     assert.ok(await page.locator('.composer-action-button').isDisabled());
-    const failedBox = await modelPlaceholder(true);
+    await modelPlaceholder(true);
     await page.screenshot({ path: join(output, 'session-navigation-model-failed.png') });
-    assert.ok(Math.abs(failedBox.width - 176) < 0.001, 'Failure retains the standard picker width');
   } finally {
     await app.evaluate(({ ipcMain }) => {
       ipcMain.removeHandler('desktop');
@@ -764,13 +773,13 @@ try {
     await page.getByRole('button', { name: '模型与思考强度', exact: true }).click();
     await page.getByRole('dialog', { name: '模型与思考强度', exact: true }).waitFor();
     await row(1).click();
-    const loadingBox = await modelPlaceholder();
+    const loading = await modelPlaceholder();
     await page.screenshot({ path: join(output, 'session-navigation-model-loading-light.png') });
     await app.evaluate(() => globalThis.navigationModelReleases.shift()());
     await opened(1);
     await row(4).click();
-    const reverseBox = await modelPlaceholder();
-    assert.equal(reverseBox.width, loadingBox.width, 'Both directions use the same loading geometry');
+    const reverse = await modelPlaceholder();
+    assert.ok(Math.abs(reverse.rightGap - loading.rightGap) < 0.001, 'Both directions keep the original gap before Send');
     await page.evaluate(() => window.desktop.preferences({ theme: 'dark' }));
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(700, 700));

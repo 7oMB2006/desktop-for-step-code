@@ -63,25 +63,26 @@ test('native recycling capture preserves map writes and restores its instrumenta
     { same: true, captured: true, unchanged: true, restored: true, released: true });
 });
 
-test('model placeholder geometry tolerates CDP float serialization but rejects real layout changes', () => {
+test('model preview geometry tolerates subpixel serialization but rejects fixed sizing and real layout changes', () => {
   let assertion = '';
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && node.expression.getText(source) === 'assert.ok'
-      && node.arguments[1]?.getText(source).includes('Model placeholder must retain its fixed geometry'))
+      && node.arguments[1]?.getText(source).includes('Model preview must retain its intrinsic geometry'))
       assertion = node.getText(source);
     ts.forEachChild(node, visit);
   };
   visit(source);
   assert.ok(assertion);
-  const check = (layout: { width: number; height: number }, box = layout) =>
+  const check = (layout: { basis: string; intrinsicWidth: number; width: number; height: number },
+    box: { width: number; height: number } = layout) =>
     runInNewContext(assertion, { assert, Math, JSON, layout, box });
-  check({ width: 176, height: 29 }, { width: 176.00003051757812, height: 29 });
-  check({ width: 176, height: 29 }, { width: 175.99996948242188, height: 29 });
-  for (const layout of [{ width: 177, height: 29 }, { width: 176.01, height: 29 },
-    { width: 176, height: 30 }, { width: 80, height: 29 }])
-    assert.throws(() => check(layout));
-  assert.throws(() => check({ width: 176, height: 29 }, { width: 177, height: 29 }));
-  assert.throws(() => check({ width: 176, height: 29 }, { width: 176, height: 29.01 }));
+  const layout = { basis: 'auto', intrinsicWidth: 80, width: 80, height: 29 };
+  check(layout, { width: 80.00003, height: 29 });
+  check({ ...layout, width: 116, intrinsicWidth: 116 }, { width: 115.99997, height: 29 });
+  for (const change of [{ width: 176 }, { height: 30 }, { basis: '176px' }, { intrinsicWidth: 0, width: 0 }])
+    assert.throws(() => check({ ...layout, ...change }));
+  assert.throws(() => check(layout, { width: 81, height: 29 }));
+  assert.throws(() => check(layout, { width: 80, height: 29.01 }));
 });
 
 for (const isPackaged of [false, true]) for (const supervised of [false, true]) {

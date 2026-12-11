@@ -912,6 +912,8 @@ reading and runtime bind. Attachment, permission and model controls keep their
 slots while disabled during startup. Show only permission confirmed for that
 target runtime and a friendly name matched by provider and model identity;
 an unknown value stays neutral. The preview does not grant execution readiness.
+If the bound session's saved model is unavailable, the model picker can select
+a replacement without making the composer ready to send.
 
 The delayed sidebar loading ring stays fixed at 12px and cannot inherit title-span flex growth. Closing the browser preserves the shared cubic layout-reservation transition so the conversation returns smoothly. Native webpage content hides immediately because its opaque surface cannot follow the shell fade; switching to another panel still releases the outgoing reservation immediately.
 

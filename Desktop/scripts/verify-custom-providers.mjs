@@ -765,6 +765,14 @@ try {
   const recoveryRow = () => page.locator(`.session-row[data-reorder-id="${recoverySessionId}"] > button:first-child`);
   await recoveryRow().click();
   const recovery = await waitFor(s => s.state?.sessionId === recoverySessionId && s.state.modelAvailabilityIssue);
+  assert.ok(recovery.runtimeId, 'Recovery belongs to a real runtime for the selected session');
+  assert.equal(recovery.status, 'connected');
+  if (recovery.state.desktopStartup) {
+    assert.equal(recovery.state.desktopStartup.runtimeId, recovery.runtimeId);
+    assert.equal(recovery.state.desktopStartup.sessionId, recoverySessionId);
+    assert.equal(recovery.state.desktopStartup.targetBound, true);
+    assert.equal(recovery.state.desktopStartup.modelReady, false);
+  }
   assert.equal(recovery.state.modelAvailabilityIssue.model.provider, provider.id);
   assert.equal(recovery.state.model, undefined);
   assert.equal(recovery.messages.length, beforeRemoval.messages.length);
@@ -777,6 +785,7 @@ try {
   await assert.rejects(page.evaluate(id => window.desktop.command('prompt', { message: 'Do not send' }, id), recovery.runtimeId),
     /select an available model/);
   assert.equal(requests.length, beforeRecoveryRequests);
+  assert.equal((await snapshot()).messages.length, beforeRemoval.messages.length, 'Rejected sends do not change the session history');
   await page.getByRole('button', { name: '模型不可用', exact: true }).click();
   const picker = page.getByRole('dialog', { name: '模型与思考强度', exact: true });
   await picker.getByText('当前供应商配置中没有这个模型。', { exact: true }).waitFor();
@@ -793,7 +802,7 @@ try {
   assert.equal(requests.length, beforeRecoveryRequests, 'choosing a replacement does not send the draft');
   await submitSessionFixture(page, () => recoveryDraft.press('Enter'));
   await waitFor(s => !s.state?.isStreaming && s.messages.some(message => textOfMessage(message) === 'Draft survives model recovery'));
-  assert.ok(requests.length > beforeRecoveryRequests, 'the recovered conversation reaches the selected provider');
+  assert.equal(requests.length, beforeRecoveryRequests + 1, 'the recovered conversation reaches the selected provider exactly once');
   await closeDesktopFixtureAndWait(app); app = undefined;
   await launch();
   await recoveryRow().click();

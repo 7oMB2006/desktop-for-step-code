@@ -6,6 +6,17 @@ export function taskSectionIsRevealed(element) {
   return heading.top >= viewport.top && heading.bottom <= viewport.bottom;
 }
 
+function dispatchInputIsReady({ element, text, dismissed }) {
+  if (!element.isConnected || element.ownerDocument.activeElement !== element
+    || element.value !== text || element.dataset.empty !== String(!text)) return false;
+  const source = element.querySelector('.composer-text')?.cloneNode(true);
+  // Command and link widgets have display-only text that is not part of the draft.
+  source?.querySelectorAll('[contenteditable="false"]').forEach(widget => widget.remove());
+  if (source?.textContent !== text) return false;
+  return !dismissed || (element.getAttribute('aria-expanded') === 'false'
+    && !element.closest('.composer-menu-anchor')?.querySelector('.composer-discovery'));
+}
+
 export async function prepareDispatchInput(page, input, text, timeout = 5000) {
   await input.fill(text);
   const handle = await input.elementHandle();
@@ -17,9 +28,7 @@ export async function prepareDispatchInput(page, input, text, timeout = 5000) {
     await page.locator('.status-tooltip[aria-hidden="false"]').waitFor({ state: 'hidden', timeout });
     phase = 'editor readiness';
     // contenteditable fill can return before ProseMirror and React commit.
-    await page.waitForFunction(({ element, text }) => element.isConnected
-      && element.ownerDocument.activeElement === element && element.value === text
-      && element.dataset.empty === String(!text), { element: handle, text }, { timeout });
+    await page.waitForFunction(dispatchInputIsReady, { element: handle, text, dismissed: false }, { timeout });
     const command = /(?:^|\s)\/([^\s@/]+)$/u.exec(text);
     phase = 'completion readiness';
     if (command) {
@@ -29,10 +38,7 @@ export async function prepareDispatchInput(page, input, text, timeout = 5000) {
     phase = 'completion dismissal';
     // Locator.press can refocus inactive native editors and reopen completion.
     await page.keyboard.press('Escape');
-    await page.waitForFunction(({ element, text }) => element.value === text
-      && element.getAttribute('aria-expanded') === 'false'
-      && !element.closest('.composer-menu-anchor')?.querySelector('.composer-discovery'),
-    { element: handle, text }, { timeout });
+    await page.waitForFunction(dispatchInputIsReady, { element: handle, text, dismissed: true }, { timeout });
   } catch (error) {
     const state = await input.evaluate(element => {
       const document = element.ownerDocument, active = document.activeElement;

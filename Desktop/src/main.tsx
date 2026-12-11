@@ -1258,8 +1258,14 @@ function App() {
   const zh = data.preferences.language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   const connected = data.status === 'connected' || data.status === 'ready';
-  const composerToolsBlocked = Boolean(navigationTarget || !connected || loading
-    || !data.draftId && startupWaiting(data.state?.desktopStartup));
+  const composerOwnerBlocked = Boolean(navigationTarget || !connected || loading);
+  const startup = data.state?.desktopStartup;
+  const composerToolsBlocked = composerOwnerBlocked || (!data.draftId && startupWaiting(startup));
+  // Recovery supplies the missing model before startup can resume. It is not send readiness.
+  const canRecoverModel = Boolean(data.status === 'connected' && !data.draftId && data.runtimeId
+    && data.state?.sessionId && data.state.modelAvailabilityIssue
+    && (!startup || (startup.targetBound && startup.runtimeId === data.runtimeId
+      && startup.sessionId === data.state.sessionId && startup.discovery !== 'failed')));
   const anyBusy = data.runtimes?.some(runtime => runtime.status === 'running' || runtime.status === 'waiting') ?? busy;
   const composerBusy = busy || Boolean(data.state?.isCompacting);
   const action = composerAction(composerBusy, draft, attachments.length + quotes.length, speechActive);
@@ -3679,7 +3685,7 @@ function App() {
               onConfigure={() => { setTab('general'); void openSettings(); }}/>}
             <ModelEffortPicker model={navigationTarget ? undefined : data.modelSelection?.model ?? data.state?.model} models={navigationTarget ? [] : data.models} favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite} level={navigationTarget ? undefined : data.modelSelection?.thinkingLevel ?? data.state?.thinkingLevel} levels={navigationTarget ? [] : levels} pending={!navigationTarget && Boolean(data.modelSelection)}
               preview={navigationTarget ? { selection: navigationTarget.selection, failed: navigationTarget.failed, loading: navigationTarget.local && !navigationTarget.selection } : undefined}
-              language={data.preferences.language} disabled={composerToolsBlocked || preparingFirstSend || coldWaiting} availabilityIssue={navigationTarget ? undefined : data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
+              language={data.preferences.language} disabled={composerOwnerBlocked || (data.state?.modelAvailabilityIssue ? !canRecoverModel : composerToolsBlocked) || preparingFirstSend || coldWaiting} availabilityIssue={navigationTarget ? undefined : data.state?.modelAvailabilityIssue} onModel={m => (data.state?.modelAvailabilityIssue ? rawCommand : command)('set_model', { provider: m.provider, modelId: m.id })} onEffort={level => command('set_thinking_level', { level })} onConfigure={() => {
               if (isMini) void run(() => handoff('settings', 'providers'));
               else { setTab('providers'); void openSettings(); }
             }}/>

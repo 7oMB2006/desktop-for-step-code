@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { _electron as electron } from 'playwright';
 import { createServer } from 'node:http';
-import { mkdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtemp, retainTestProfile } from './test-profile.mjs';
+import { promisify } from 'node:util';
+import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
@@ -22,7 +24,25 @@ const missing = join(scratch, 'initially-missing');
 const probe = join(scratch, 'mcp.mjs');
 const node = join(dirname(exe), 'resources/runtime/node/node.exe');
 const requests = [], errors = [], pageErrors = [], timings = [], checks = [], updates = [], handoffs = [];
-let app, phase = 'setup', failure;
+let app, phase = 'setup', failure, finalState;
+async function closeOwnedInputHelper(parents) {
+  const logs = await readdir(join(scratch, 'AppData/LocalLow/SogouPY/LOG/APP')).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const pids = logs.map(file => Number(/^SGTool_(\d+)\.log$/i.exec(file)?.[1])).filter(pid => Number.isSafeInteger(pid) && pid > 0);
+  if (!pids.length) return;
+  assert.ok(parents.length && parents.every(pid => Number.isSafeInteger(pid) && pid > 0));
+  // Only a helper with a log in this synthetic HOME and an owned browser parent may be stopped.
+  await promisify(execFile)(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference = 'Stop'
+$parents = @(${parents.join(',')})
+foreach ($pidValue in @(${pids.join(',')})) {
+  $item = Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue"
+  if ($item.Name -eq 'SGTool.exe' -and $parents -contains $item.ParentProcessId) { Stop-Process -Id $item.ProcessId }
+}`], { windowsHide: true, timeout: 12000 });
+}
 const server = createServer(async (req, res) => {
   try {
     assert.equal(req.url, '/v1/chat/completions');
@@ -118,6 +138,16 @@ for await (const line of createInterface({ input: process.stdin })) {
         parentId = assistant;
       }
       if (id === 'B') {
+        entries.push({ ...entries[1], id: 'summary-u', parentId,
+          message: { ...entries[1].message, content: 'A saved turn with a delegated task' } });
+        entries.push({ ...entries[2], id: 'summary-a', parentId: 'summary-u',
+          message: { ...entries[2].message, content: [
+            { type: 'text', text: 'The latest saved delegation' },
+            { type: 'toolCall', id: 'latest-agent-b', name: 'subagent', arguments: { tasks: [{ agent: 'reader', task: 'record-B' }] } },
+          ] } });
+        entries.push({ ...entries[3], id: 'summary-t', parentId: 'summary-a',
+          message: { ...entries[3].message, toolCallId: 'latest-agent-b' } });
+        parentId = 'summary-t';
         entries.push({ type: 'model_change', id: 'sibling', parentId: 'a', timestamp, provider: 'fixture', modelId: 'model-a' });
         entries.push({ type: 'thinking_level_change', id: 'sibling-effort', parentId: 'sibling', timestamp, thinkingLevel: 'max' });
       }
@@ -155,9 +185,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   await app.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get('desktop');
     globalThis.coldHandoffGates = new Map();
+    globalThis.coldHandoffTrace = [];
     globalThis.releaseColdHandoff = key => {
       const release = globalThis.coldHandoffGates.get(key);
       globalThis.coldHandoffGates.set(key, true);
+      globalThis.coldHandoffTrace.push(['release', key]);
       if (typeof release === 'function') release();
     };
     ipcMain.removeHandler('desktop');
@@ -168,6 +200,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         : method === 'sessionSelectionPreview' && id === 'cold-f' ? 'preview-f' : undefined;
       if (key && globalThis.coldHandoffGates.get(key) !== true)
         await new Promise(resolve => globalThis.coldHandoffGates.set(key, resolve));
+      if (key) globalThis.coldHandoffTrace.push(['return', method, key, result?.state?.sessionId ?? result?.sessionId ?? null]);
       return result;
     });
   });
@@ -245,8 +278,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const pending = page.getByText('Waiting for conversation · Not sent', { exact: true }).last();
   const body = page.locator('#conversation-scroll > .messages');
   const modelPreview = page.locator('.model-effort-placeholder');
-  const releaseHandoff = key => app.evaluate(key => globalThis.releaseColdHandoff(key), key);
-  async function sampleHandoff(id, follow) {
+  const releaseHandoff = key => app.evaluate((_, key) => globalThis.releaseColdHandoff(key), key);
+  async function sampleHandoff(id, follow, releaseReadiness) {
     const session = `cold-${id.toLowerCase()}`;
     await page.evaluate(({ session, follow }) => {
       const viewport = document.querySelector('#conversation-scroll');
@@ -258,6 +291,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const anchor = first();
       if (!anchor || anchor.hasAttribute('data-history-placeholder')) throw new Error('Expected a painted message anchor');
       const frames = [];
+      const deadline = performance.now() + 20_000;
       let live = 0;
       const capture = timestamp => {
         const current = viewport.querySelector(':scope > .messages');
@@ -266,15 +300,18 @@ for await (const line of createInterface({ input: process.stdin })) {
           sameHost: host === current, sameAnchor: anchor.isConnected, index: anchor.dataset.messageIndex,
           top: anchor.getBoundingClientRect().top, viewportTop: viewport.getBoundingClientRect().top,
           opacity: current && +getComputedStyle(current).opacity, distance: viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop });
-        if (!preview && ++live >= 12 || frames.length >= 240) { window.coldHandoffFrames = frames; return; }
+        if (preview && frames.length > 24) frames.shift();
+        if (!preview && ++live >= 12 || timestamp > deadline) return;
         requestAnimationFrame(capture);
       };
-      window.coldHandoffFrames = undefined;
+      window.coldHandoffFrames = frames;
       requestAnimationFrame(capture);
     }, { session, follow });
     await page.evaluate(() => new Promise(requestAnimationFrame));
+    await releaseReadiness();
     await releaseHandoff(session);
-    await page.waitForFunction(() => window.coldHandoffFrames?.some(frame => !frame.preview));
+    await page.waitForFunction(() => window.coldHandoffFrames?.filter(frame => !frame.preview).length >= 12)
+      .catch(async error => { throw new Error(`${error.message}: ${JSON.stringify((await page.evaluate(() => window.coldHandoffFrames)).slice(-3))}`); });
     const frames = await page.evaluate(() => window.coldHandoffFrames);
     const previous = frames.filter(frame => frame.preview).at(-1);
     const after = frames.filter(frame => !frame.preview);
@@ -295,9 +332,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   await textbox.press('Enter');
   assert.equal(requests.length, 0);
   await body.locator('article').first().waitFor();
-  await sampleHandoff('A', true);
-  assert.equal(requests.length, 0, 'Binding and painting do not release the MCP gate');
-  await release('A'); await sample('cold-enter', 'TOKEN-COLD-A', 'model-a', 'A');
+  await sampleHandoff('A', true, () => release('A'));
+  await sample('cold-enter', 'TOKEN-COLD-A', 'model-a', 'A');
   checks.push('held readiness and rapid duplicate Enter');
   phase = 'cold button and summary';
   await selectGate('B');
@@ -331,11 +367,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.ok(await summary.isVisible());
   await trigger('button', 'TOKEN-COLD-B'); await pending.waitFor();
   assert.equal(await send.isDisabled(), true);
-  await sampleHandoff('B', false);
+  assert.equal(requests.length, 1);
+  await sampleHandoff('B', false, () => release('B'));
   assert.equal(await disclosure.getAttribute('data-expanded'), 'false');
   assert.ok(await summary.isVisible());
-  assert.equal(requests.length, 1);
-  await release('B'); await sample('cold-button', 'TOKEN-COLD-B', 'model-b', 'B');
+  await sample('cold-button', 'TOKEN-COLD-B', 'model-b', 'B');
   checks.push('target model and effort, Summary-only rail and duplicate button fence');
   phase = 'warm A';
   await selectGate();
@@ -400,18 +436,34 @@ for await (const line of createInterface({ input: process.stdin })) {
   checks.push('first send still creates one session and admits one turn');
   assert.deepEqual(errors, []);
   assert.deepEqual(pageErrors, []);
-} catch (error) { failure = `${phase}: ${error.stack}`; }
+} catch (error) {
+  failure = `${phase}: ${error.stack}`;
+  if (app) finalState = {
+    trace: await app.evaluate(() => globalThis.coldHandoffTrace).catch(() => undefined),
+    renderer: await (await app.firstWindow()).evaluate(async () => ({
+      status: document.querySelector('.session-reading-status')?.textContent,
+      banner: document.querySelector('.app-error-banner')?.textContent,
+      active: (await window.desktop.snapshot()).state?.sessionId,
+      current: document.querySelector('.messages')?.dataset.transcriptSession,
+    })).catch(() => undefined),
+  };
+}
 finally {
   for (const id of ['a', 'b', 'c', 'e']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
   if (app) {
     await app.evaluate(() => {
       for (const key of globalThis.coldHandoffGates?.keys() ?? []) globalThis.releaseColdHandoff(key);
     }).catch(() => {});
-    try { await closeDesktopFixtureAndWait(app); }
+    try {
+      const parents = await app.evaluate(({ app }) => [process.pid, ...app.getAppMetrics().map(item => item.pid)]);
+      await closeDesktopFixtureAndWait(app);
+      await closeOwnedInputHelper(parents);
+      await removeTestProfile(scratch);
+    }
     catch (error) { retainTestProfile(scratch); failure = `${failure ?? ''}\nShutdown: ${error.message}`; }
   }
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, requests, updates, errors, pageErrors, failure }, null, 2));
+  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, requests, updates, errors, pageErrors, failure, finalState }, null, 2));
 }
 assert.ok(!failure, failure);

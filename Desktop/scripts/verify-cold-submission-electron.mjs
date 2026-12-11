@@ -49,7 +49,8 @@ try {
   await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
   await writeFile(join(scratch, 'requested-gate'), '');
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'light',
-    workspace: project, workspaces: [project, missing], autoCheckUpdates: false, network: { mode: 'direct', proxyUrl: '' } }));
+    workspace: project, workspaces: [project, missing], autoCheckUpdates: false,
+    interfaceSettings: { preset: 'detailed' }, network: { mode: 'direct', proxyUrl: '' } }));
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'synthetic',
     models: ['model-a', 'model-b'].map(id => ({ id, name: id, reasoning: true,
@@ -100,13 +101,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       role: 'toolResult', toolName: 'subagent', toolCallId: `agent-${id}`, content: [{ type: 'text', text: 'Completed' }],
       details: { results: [{ agent: 'reader', task: `record-${id}`, status: 'completed' }] }, timestamp: Date.now(),
     } });
-    if (id === 'B') {
+    if (id === 'A' || id === 'B') {
       entries.pop();
       let parentId = 'l';
-      for (let turn = 0; turn < 32; turn++) {
+      for (let turn = 0; turn < (id === 'B' ? 32 : 12); turn++) {
         const user = `scroll-user-${turn}`, assistant = `scroll-reply-${turn}`;
         entries.push({ type: 'custom', id: `padding-${turn}`, parentId, timestamp, customType: 'fixture-padding',
-          data: '0123456789'.repeat(530) });
+          data: id === 'B' ? '0123456789'.repeat(530) : '' });
         entries.push({ type: 'message', id: user, parentId: `padding-${turn}`, timestamp,
           message: { role: 'user', content: `scroll-marker-${turn}`, timestamp: Date.now() } });
         entries.push({ ...entries[2], id: assistant, parentId: user,
@@ -116,8 +117,10 @@ for await (const line of createInterface({ input: process.stdin })) {
           ] } });
         parentId = assistant;
       }
-      entries.push({ type: 'model_change', id: 'sibling', parentId: 'a', timestamp, provider: 'fixture', modelId: 'model-a' });
-      entries.push({ type: 'thinking_level_change', id: 'sibling-effort', parentId: 'sibling', timestamp, thinkingLevel: 'max' });
+      if (id === 'B') {
+        entries.push({ type: 'model_change', id: 'sibling', parentId: 'a', timestamp, provider: 'fixture', modelId: 'model-a' });
+        entries.push({ type: 'thinking_level_change', id: 'sibling-effort', parentId: 'sibling', timestamp, thinkingLevel: 'max' });
+      }
       entries.push({ type: 'session_info', id: 'n', parentId, timestamp, name: `Cold ${id}` });
     }
     if (id === 'G') {
@@ -249,6 +252,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const viewport = document.querySelector('#conversation-scroll');
       const host = viewport.querySelector('.messages.session-reading-preview');
       if (!host || host.dataset.transcriptSession !== session) throw new Error('Expected painted target preview');
+      if (follow && viewport.scrollHeight <= viewport.clientHeight + 100) throw new Error('Expected a scrollable tail');
       const first = () => Array.from(host.querySelectorAll(':scope > article[data-message-index]'))
         .find(article => article.getBoundingClientRect().bottom > viewport.getBoundingClientRect().top);
       const anchor = first();

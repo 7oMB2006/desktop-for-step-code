@@ -13,7 +13,9 @@ const profile = await mkdtemp(join(tmpdir(), 'step-file-preview-'));
 const chosen = join(profile, 'picked.txt');
 await writeFile(chosen, 'Explicitly selected outside the workspace.');
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [], fileOpeningApps: { '.md': 'app:missing-application' } }));
-await mkdir('test-results', { recursive: true });
+const evidence = process.env.DESKTOP_FILE_PREVIEW_EVIDENCE;
+await mkdir(evidence ?? 'test-results', { recursive: true });
+const output = name => join(evidence ?? 'test-results', name);
 const imageRequests = [];
 const server = createServer((request, response) => {
   if (request.url.startsWith('/image-resource') || request.url.startsWith('/document-resource')) imageRequests.push(request.url);
@@ -146,7 +148,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   await page.reload();
   await page.getByRole('button', { name: '文件预览', exact: true }).click();
   await page.locator('#file-panel').getByRole('button', { name: '打开文件', exact: true }).last().waitFor();
-  await page.screenshot({ path: 'test-results/file-preview-empty.png' });
+  await page.screenshot({ path: output('file-preview-empty.png') });
   await page.getByRole('link', { name: '交付说明', exact: true }).click();
   await page.locator('.file-preview-markdown h1').waitFor();
   assert.equal(await page.locator('.file-preview-markdown h1').textContent(), '海岸骑行');
@@ -167,7 +169,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   const during = await dragHandle(-800);
   assert.ok(during.width > initialWidth + 500, 'drag follows the pointer across multiple sizes');
   assert.equal(await page.locator('#file-panel').evaluate(element => element.classList.contains('is-expanded')), true, 'one drag can reach fullscreen');
-  await page.screenshot({ path: 'test-results/panel-handle-fullscreen.png' });
+  await page.screenshot({ path: output('panel-handle-fullscreen.png') });
   await dragHandle(800);
   assert.equal(await page.locator('#file-panel').evaluate(element => element.classList.contains('is-expanded')), false);
   await handle.click();
@@ -184,12 +186,10 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   assert.equal(await page.locator('.file-preview-track').evaluate(element => element.classList.contains('is-wide')), true);
   await page.keyboard.press('ArrowRight');
   await settleLayout(page.locator('.app'));
-  await page.screenshot({ path: 'test-results/panel-handle-standard.png' });
-  await page.getByRole('link', { name: '交付说明', exact: true }).click();
-  await page.waitForTimeout(350);
-  assert.equal(await page.locator('#file-panel').isVisible(), false, 'the same artifact toggles the panel closed');
+  await page.screenshot({ path: output('panel-handle-standard.png') });
   await page.getByRole('link', { name: '交付说明', exact: true }).click();
   await page.locator('.file-preview-markdown h1').waitFor();
+  assert.equal(await page.locator('#file-panel [role=tab]').count(), 0, 'reopening the same artifact keeps a single focused preview');
   await dragHandle(180);
   assert.equal(await page.locator('#file-panel').isVisible(), false, 'a deliberate drag past standard closes the panel');
   await page.getByRole('link', { name: '交付说明', exact: true }).click();
@@ -215,11 +215,11 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
       && panel?.getBoundingClientRect().width > standardWidth + 50;
   }, standardBox.width);
   assert.ok((await page.locator('#file-panel').boundingBox()).width > standardBox.width + 50);
-  await page.screenshot({ path: 'test-results/file-preview-wide.png' });
+  await page.screenshot({ path: output('file-preview-wide.png') });
   await widthTrigger.click();
   await widthMenu.getByRole('menuitemradio', { name: '标准', exact: true }).click();
   await settleLayout(page.locator('.app'));
-  await page.screenshot({ path: 'test-results/file-preview-markdown-light.png' });
+  await page.screenshot({ path: output('file-preview-markdown-light.png') });
   await page.getByRole('button', { name: '查看源码', exact: true }).click();
   assert.match(await page.locator('.file-preview-source').textContent(), /# 海岸骑行/);
   await page.getByRole('button', { name: '自动换行', exact: true }).click();
@@ -235,7 +235,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   await settleLayout(page.locator('.app'));
   const box = await page.locator('#file-panel').boundingBox();
   assert.ok(box.width > 900, 'file preview uses the existing right-panel fullscreen');
-  await page.screenshot({ path: 'test-results/file-preview-fullscreen.png' });
+  await page.screenshot({ path: output('file-preview-fullscreen.png') });
   await page.getByRole('button', { name: '关闭文件预览', exact: true }).click();
   await page.waitForTimeout(300);
   assert.equal(await page.locator('#file-panel').isVisible(), false);
@@ -282,7 +282,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   assert.equal(menuLabels.some(label => label.includes('其他应用')), ['win32', 'darwin'].includes(process.platform), 'native application picker is available on Windows and macOS');
   assert.equal(await openingMenu.getByRole('menuitemradio', { name: '文件预览', exact: true }).getAttribute('aria-checked'), 'true', 'an unavailable saved application falls back to internal preview');
   await settleLayout(openingMenu);
-  await page.screenshot({ path: 'test-results/file-opening-menu-light.png' });
+  await page.screenshot({ path: output('file-opening-menu-light.png') });
   const options = await page.evaluate(target => window.desktop.fileOpenOptions(target), target);
   const selection = options.choices.find(item => item.id.startsWith('app:')) ?? options.choices.find(item => item.id === 'system');
   await openingMenu.getByRole('menuitemradio', { name: selection.label, exact: true }).click();
@@ -334,9 +334,9 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   await page.locator('#file-panel').getByRole('button', { name: '选择打开方式', exact: true }).click();
   await openingMenu.waitFor();
   await settleLayout(openingMenu);
-  await page.screenshot({ path: 'test-results/file-opening-menu-dark.png' });
+  await page.screenshot({ path: output('file-opening-menu-dark.png') });
   await page.keyboard.press('Escape');
-  await page.screenshot({ path: 'test-results/file-preview-markdown-dark.png' });
+  await page.screenshot({ path: output('file-preview-markdown-dark.png') });
   await resizeWindow(640, 800);
   const narrow = await page.locator('#file-panel').boundingBox();
   assert.ok(narrow.x >= 0 && narrow.x + narrow.width <= 640);
@@ -349,7 +349,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   await settleLayout(openingMenu);
   const menuBox = await openingMenu.boundingBox();
   assert.ok(menuBox.x >= 0 && menuBox.x + menuBox.width <= 640 && menuBox.y > 46);
-  await page.screenshot({ path: 'test-results/file-preview-narrow.png' });
+  await page.screenshot({ path: output('file-preview-narrow.png') });
   await page.locator('#file-panel .file-preview-scroll').click({ position: { x: 12, y: 12 } });
   await openingMenu.waitFor({ state: 'hidden' });
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -384,14 +384,14 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   assert.equal((await image.boundingBox()).width, 760);
   assert.equal(await filePanel.locator('.file-preview-scroll').evaluate(el => el.scrollWidth > el.clientWidth), true);
   await actual.click();
-  await page.screenshot({ path: 'test-results/file-preview-svg-narrow.png' });
+  await page.screenshot({ path: output('file-preview-svg-narrow.png') });
   await resizeWindow(1680, 880);
   await page.evaluate(() => document.documentElement.dataset.theme = 'light');
   await settleLayout(page.locator('.app'));
-  await page.screenshot({ path: 'test-results/file-preview-svg.png' });
+  await page.screenshot({ path: output('file-preview-svg.png') });
   await filePanel.getByRole('button', { name: '查看源码', exact: true }).click();
   assert.equal(await filePanel.locator('.file-preview-source').textContent(), svg);
-  await page.screenshot({ path: 'test-results/file-preview-svg-source.png' });
+  await page.screenshot({ path: output('file-preview-svg-source.png') });
   await writeFile(join(cwd, 'landscape.svg'), svgWithExternalContent.replace('#2563eb', '#a855f7'));
   await refresh.click();
   await page.waitForFunction(() => document.querySelector('.file-preview-source')?.textContent.includes('#a855f7'));
@@ -440,12 +440,12 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
     return data.some((value, index) => index % 4 === 0 && value < 100);
   });
   assert.ok(pdfTextPainted, 'PDF text has visible glyph pixels');
-  await page.screenshot({ path: 'test-results/file-preview-pdf.png' });
+  await page.screenshot({ path: output('file-preview-pdf.png') });
   await resizeWindow(640, 800);
   await page.evaluate(() => document.documentElement.dataset.theme = 'dark');
   await page.waitForFunction(() => document.querySelector('.file-preview-pdf-page canvas')?.getBoundingClientRect().width < 540);
   await settleLayout(page.locator('.app'));
-  await page.screenshot({ path: 'test-results/file-preview-pdf-narrow.png' });
+  await page.screenshot({ path: output('file-preview-pdf-narrow.png') });
   const pdfActual = filePanel.getByRole('button', { name: '原始尺寸', exact: true });
   await pdfActual.click();
   await page.waitForFunction(() => document.querySelector('.file-preview-pdf-page canvas')?.getBoundingClientRect().width > 580);
@@ -480,13 +480,13 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
   await grid.getByRole('cell', { name: '编号', exact: true }).waitFor();
   await firstRow.check();
   await grid.getByRole('columnheader', { name: '编号', exact: true }).waitFor();
-  await page.screenshot({ path: 'test-results/file-preview-csv.png' });
+  await page.screenshot({ path: output('file-preview-csv.png') });
   await filePanel.getByRole('button', { name: '下一批行', exact: true }).click();
   await grid.getByRole('cell', { name: '检查交付 103', exact: true }).waitFor();
   await filePanel.getByRole('button', { name: '查看源码', exact: true }).click();
   assert.equal(await filePanel.locator('.file-preview-source').textContent(), csv);
   await filePanel.getByRole('button', { name: '表格预览', exact: true }).click();
-  await grid.getByRole('cell', { name: '001', exact: true }).waitFor();
+  await grid.getByRole('cell', { name: '检查交付 103', exact: true }).waitFor();
   await documentLink('审阅 TSV').click();
   await filePanel.getByRole('table', { name: 'TSV 表格', exact: true }).getByRole('cell', { name: '009', exact: true }).waitFor();
   await resizeWindow(640, 800);
@@ -542,13 +542,13 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
     fetch('https://example.com/').then(()=>false,()=>true)
   ])`));
   assert.deepEqual(denied, [404, true]);
-  const shellImage = await page.screenshot({ path: 'test-results/file-preview-html-shell.png' });
+  const shellImage = await page.screenshot({ path: output('file-preview-html-shell.png') });
   const capture = await app.evaluate(async ({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows()[0].contentView.children.find(view => view.webContents === globalThis.previewContents);
     return { image: (await view.webContents.capturePage()).toPNG().toString('base64'), bounds: view.getBounds(), visible: view.getVisible() };
   });
   assert.equal(capture.visible, true);
-  await writeFile('test-results/file-preview-html-page.png', Buffer.from(capture.image, 'base64'));
+  await writeFile(output('file-preview-html-page.png'), Buffer.from(capture.image, 'base64'));
   const composite = await page.evaluate(async ({ shell, capture }) => {
     const load = src => new Promise((done, fail) => { const image = new Image(); image.onload = () => done(image); image.onerror = fail; image.src = src; });
     const base = await load(`data:image/png;base64,${shell}`);
@@ -561,7 +561,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
     context.drawImage(web, x * scale, y * scale, width * scale, height * scale);
     return canvas.toDataURL('image/png').split(',')[1];
   }, { shell: shellImage.toString('base64'), capture });
-  await writeFile('test-results/file-preview-html-browser.png', Buffer.from(composite, 'base64'));
+  await writeFile(output('file-preview-html-browser.png'), Buffer.from(composite, 'base64'));
   stage = 'browser-retention-and-refresh';
   await page.getByRole('link', { name: '海岸骑行动画', exact: true }).click();
   assert.equal((await page.evaluate(() => window.desktop.browserList())).tabs.filter(tab => tab.localFile).length, 1);
@@ -655,7 +655,7 @@ function draw(){if(!window.paused)tick++;x.fillStyle='#85d4be';x.fillRect(0,0,40
       })),
     })).catch(() => ({ unavailable: true })),
   };
-  const name = `test-results/file-preview-failure-${executablePath ? 'package' : 'source'}`;
+  const name = output(`file-preview-failure-${executablePath ? 'package' : 'source'}`);
   await page?.screenshot({ path: `${name}.png` }).catch(() => {});
   await writeFile(`${name}.json`, JSON.stringify(diagnostic, null, 2) + '\n');
   console.error('File preview diagnostic:', JSON.stringify(diagnostic));

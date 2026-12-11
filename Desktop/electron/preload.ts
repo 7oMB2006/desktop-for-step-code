@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { DesktopBridge, DesktopTheme } from '../src/contracts';
+import type { DesktopBridge, DesktopTheme, FilePreviewDropEvent, FilePreviewDropIssue } from '../src/contracts';
+import { MAX_FILE_PREVIEW_TABS } from '../src/file-preview-interaction';
 
 window.addEventListener('desktop-shell-ready', () => ipcRenderer.send('desktop:shell-ready'), { once: true });
 
@@ -32,6 +33,8 @@ new MutationObserver(() => {
 }).observe(document, { attributes: true, attributeFilter: ['data-theme'], subtree: true });
 
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
+const previewDropListeners = new Set<(event: FilePreviewDropEvent) => void>();
+let previewDropId = 0;
 const bridge: DesktopBridge = {
   networkSettings: () => invoke('networkSettings'),
   saveNetwork: config => invoke('saveNetwork', config),
@@ -182,6 +185,11 @@ const bridge: DesktopBridge = {
   },
   fileOpen: (target, destination, browserContext) => invoke('fileOpen', target, destination, browserContext),
   fileOpenOptions: target => invoke('fileOpenOptions', target),
+  onFilePreviewDrop: callback => {
+    previewDropListeners.add(callback);
+    return () => { previewDropListeners.delete(callback); };
+  },
+  releaseFilePreviewDrops: ids => ipcRenderer.invoke('desktop:file-preview-release', ids),
   browserOpenLink: (address, context) => invoke('browserOpenLink', address, context),
   artifactFiles: (runtimeId, paths) => invoke('artifactFiles', runtimeId, paths),
   conversationImage: (runtimeId, sessionId, reference) => invoke('conversationImage', runtimeId, sessionId, reference),
@@ -314,6 +322,48 @@ const bridge: DesktopBridge = {
   onEvent: callback => { const handler = (_: unknown, event: any) => callback(event); ipcRenderer.on('runtime-event', handler); return () => ipcRenderer.removeListener('runtime-event', handler); },
 };
 contextBridge.exposeInMainWorld('desktop', bridge);
+if (bridge.surface === 'main' && process.isMainFrame) {
+  const panel = (target: EventTarget | null) => target instanceof Element
+    ? target.closest('#file-panel[aria-hidden="false"]:not([inert])') : null;
+  window.addEventListener('drop', event => {
+    if (!event.isTrusted || !panel(event.target) || !event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    const listeners = [...previewDropListeners];
+    if (!listeners.length) return;
+    const id = ++previewDropId;
+    const issues: FilePreviewDropIssue[] = [];
+    const paths: string[] = [];
+    const files = event.dataTransfer.files;
+    for (const file of Array.from(files).slice(0, MAX_FILE_PREVIEW_TABS)) {
+      const path = webUtils.getPathForFile(file);
+      if (path) paths.push(path);
+      else issues.push({ name: file.name, reason: 'native' });
+    }
+    if (!files.length) issues.push({ reason: 'native' });
+    if (files.length > MAX_FILE_PREVIEW_TABS) issues.push({ reason: 'too-many' });
+    for (const listener of listeners) listener({ id });
+    // The path-bearing channel is private to this trusted event handler, never on the bridge.
+    void (paths.length ? ipcRenderer.invoke('desktop:file-preview-drop', paths) : Promise.resolve({ files: [], issues: [] }))
+      .then(result => ({ files: result.files, issues: [...issues, ...result.issues] }),
+        () => ({ files: [], issues: [...issues, { reason: 'context' as const }] }))
+      .then(result => { for (const listener of listeners) if (previewDropListeners.has(listener)) listener({ id, result }); });
+  }, true);
+
+  // Menu accelerators are dispatched above the DOM. Report actual preview focus
+  // so the host can bypass only those accelerators without swallowing the DOM key.
+  let zoomFocus = false;
+  const updateZoomFocus = () => {
+    const next = Boolean(panel(document.activeElement)?.hasAttribute('data-preview-text-zoom'));
+    if (next === zoomFocus) return;
+    zoomFocus = next;
+    ipcRenderer.send('desktop:file-preview-zoom-focus', next);
+  };
+  window.addEventListener('focusin', updateZoomFocus);
+  window.addEventListener('focusout', () => queueMicrotask(updateZoomFocus));
+  new MutationObserver(updateZoomFocus).observe(document, {
+    subtree: true, attributes: true, attributeFilter: ['data-preview-text-zoom', 'inert'],
+  });
+}
 const theme: DesktopTheme = {
   themePacks: resolvedTheme.themePacks,
   customBackground: resolvedTheme.customBackground,

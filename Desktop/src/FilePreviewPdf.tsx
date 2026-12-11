@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, FileText, Scan } from 'lucide-react';
 import { AnnotationMode, getDocument, PasswordException, PDFWorker, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url&no-inline';
 import fonts from 'virtual:pdf-preview-fonts';
+import type { FilePreviewReading } from './file-preview-interaction';
 
 const decoderUrl = () => new URL(import.meta.env.DEV
   ? '/node_modules/pdfjs-dist/wasm/'
@@ -16,13 +17,13 @@ class PreviewFontData {
   }
 }
 
-export default function FilePreviewPdf({ bytes, language, refresh }: {
-  bytes: Uint8Array; language: 'zh' | 'en'; refresh: ReactNode;
+export default function FilePreviewPdf({ bytes, language, refresh, reading }: {
+  bytes: Uint8Array; language: 'zh' | 'en'; refresh: ReactNode; reading: FilePreviewReading['pdf'];
 }) {
   const [opened, setOpened] = useState<{ bytes: Uint8Array; document?: PDFDocumentProxy; error?: 'password' | 'invalid' }>();
-  const [page, setPage] = useState(1);
+  const [page, setPage] = useState(reading.page);
   const [pageInput, setPageInput] = useState<string>();
-  const [actual, setActual] = useState(false);
+  const [actual, setActual] = useState(reading.actual);
   const [width, setWidth] = useState(0);
   const scroll = useRef<HTMLDivElement>(null);
   const document = opened?.bytes === bytes ? opened.document : undefined;
@@ -91,13 +92,18 @@ export default function FilePreviewPdf({ bytes, language, refresh }: {
 
   const goTo = (value: number) => {
     if (!total || !Number.isInteger(value)) return;
-    setPage(Math.max(1, Math.min(value, total)));
+    reading.page = Math.max(1, Math.min(value, total));
+    reading.offset = undefined;
+    setPage(reading.page);
     scroll.current?.scrollTo(0, 0);
   };
   const finishEditing = () => {
     if (pageInput?.trim() && /^\d+$/.test(pageInput)) goTo(Number(pageInput));
     setPageInput(undefined);
   };
+  const restorePosition = useCallback(() => {
+    if (reading.offset) scroll.current?.scrollTo(reading.offset.left, reading.offset.top);
+  }, [reading]);
 
   return <>
     <div className="file-preview-toolbar">
@@ -113,14 +119,17 @@ export default function FilePreviewPdf({ bytes, language, refresh }: {
         <button className="icon-button" {...label('下一页', 'Next page')} disabled={!total || current >= total} onClick={() => goTo(current + 1)}><ChevronRight size={15}/></button>
       </div>
       <button className="icon-button" {...label('原始尺寸', 'Actual size')} aria-pressed={actual} disabled={!total} onClick={() => {
-        setActual(value => !value);
+        reading.actual = !actual;
+        reading.offset = undefined;
+        setActual(!actual);
         scroll.current?.scrollTo(0, 0);
       }}><Scan size={15}/></button>
       <span className="file-preview-type">PDF</span>
       {refresh}
     </div>
-    <div className="file-preview-scroll" ref={scroll} tabIndex={0} aria-busy={!error && !document}>
-      {document ? <PdfPage key={current} document={document} page={current} width={width} actual={actual} language={language}/>
+    <div className="file-preview-scroll" ref={scroll} tabIndex={0} aria-busy={!error && !document}
+      onScroll={event => { if (document) reading.offset = { left: event.currentTarget.scrollLeft, top: event.currentTarget.scrollTop }; }}>
+      {document ? <PdfPage key={current} document={document} page={current} width={width} actual={actual} language={language} onReady={restorePosition}/>
         : <div className="file-preview-document-state" role="status"><FileText size={23}/>
           {error === 'password' ? (zh ? '此 PDF 需要密码，请用系统应用打开' : 'This PDF requires a password. Open it in a system app.')
             : error ? (zh ? '无法读取此 PDF' : 'Could not read this PDF') : (zh ? '正在读取 PDF…' : 'Loading PDF\u2026')}
@@ -129,11 +138,12 @@ export default function FilePreviewPdf({ bytes, language, refresh }: {
   </>;
 }
 
-function PdfPage({ document, page, width, actual, language }: {
-  document: PDFDocumentProxy; page: number; width: number; actual: boolean; language: 'zh' | 'en';
+function PdfPage({ document, page, width, actual, language, onReady }: {
+  document: PDFDocumentProxy; page: number; width: number; actual: boolean; language: 'zh' | 'en'; onReady: () => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  useLayoutEffect(() => { if (status === 'ready') onReady(); }, [status, onReady]);
   const zh = language === 'zh';
   useEffect(() => {
     if (!width) return;

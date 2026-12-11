@@ -155,6 +155,7 @@ import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
 import { artifactFile } from './artifact-files';
 import { FilePreviews, fileMode, canOpenExternally, inlineFileExtensions, readPreview } from './file-previews';
+import { MAX_FILE_PREVIEW_TABS, previewZoomAction } from '../src/file-preview-interaction';
 import { readConversationImage } from './conversation-images';
 import { exportableDiagramSvg } from './diagram-export';
 import { LocalPagePreview } from './local-page-preview';
@@ -503,6 +504,14 @@ const hookProjects = new HookProjects({
 });
 function browserOwner(draft: typeof sessionDraft, worker?: SessionRuntime) {
   return composerKey(draft ? { draftId: draft.id } : worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined);
+}
+function currentFileDropOwner() {
+  const contents = window.webContents;
+  const reading = readingSelections.get(`${contents.id}:${rendererGenerations.get(contents.id)}:main`)?.sessionId;
+  const project = sessionDraft?.workspace ?? runtimes.active?.cwd ?? preferences.workspace;
+  const owner = JSON.stringify([contents.id, rendererGenerations.get(contents.id), browser?.assertContext(), reading, project]);
+  filePreviews.selectDropOwner(owner);
+  return owner;
 }
 async function samePath(a: string, b: string) {
   if (pathKey(a) === pathKey(b)) return true;
@@ -860,7 +869,7 @@ function watchComposerWindow(view: BrowserWindow) {
   const reset = () => {
     const surface = view === window ? 'main' : 'mini';
     if (coldNavigations.get(surface)?.issuer.startsWith(`${id}:`)) detachColdNavigation(surface);
-    if (view === window) speech.cancel();
+    if (view === window) { speech.cancel(); filePreviews.selectDropOwner(); }
     for (const owner of historyReadingOwners.keys()) if (owner.startsWith(`${id}:`)) {
       cancelHistoryReading(owner);
     }
@@ -2302,11 +2311,12 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     if (raw.operation === 'shared-context' && Object.keys(raw).length === 2)
       return { mode: browser && !quitting && run?.handoff ? browser.sharedMode(owner, run.handoff) : null,
         persistent: Boolean(run?.handoff?.persistentWorker) };
+    const localRunCurrent = () => Boolean(browser && !quitting && !quitPending && owner && run && localPreviewRuns.get(worker) === run
+      && worker.runActive && !worker.stopping && !worker.mutating && !worker.remoteAttached && !worker.cronGated
+      && !hasScheduledCron(worker.cron)
+      && runtimes.workers.get(worker.id) === worker && browserOwner(undefined, worker) === owner);
     const requireLocalRun = () => {
-      if (!browser || quitting || quitPending || !owner || !run || localPreviewRuns.get(worker) !== run
-        || !worker.runActive || worker.stopping || worker.mutating || worker.remoteAttached || worker.cronGated
-        || hasScheduledCron(worker.cron)
-        || runtimes.workers.get(worker.id) !== worker || browserOwner(undefined, worker) !== owner || signal?.aborted)
+      if (!browser || !localRunCurrent() || signal?.aborted)
         throw new Error('Built-in Playwright requires an active local Desktop conversation');
       return browser;
     };
@@ -2317,10 +2327,14 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       if (!run || !grant || run.stoppedByUser || run.handoffAttempted)
         throw new Error('No tab is available to attach for this turn. Ask the user to share the intended tab from Browser.');
       run.handoffAttempted = true;
-      if (grant.persistentWorker && worker.permissionPreset !== 'full-access')
+      const grantAuthorized = () => localRunCurrent() && !run.stoppedByUser
+        && (grant.mode === 'read' || (grant.persistentWorker === worker.id && worker.permissionPreset === 'full-access'));
+      if (!grantAuthorized())
         throw new Error('The shared tab is no longer available');
-      await tabs.attachPlaywright(owner, worker.id, grant, signal, () => { run.stoppedByUser = true; });
-      return { content: [{ type: 'text', text: 'Attached to the original shared page in view-only mode, without navigating. Use snapshot or screenshot.' }] };
+      await tabs.attachPlaywright(owner, worker.id, grant, grantAuthorized, signal, () => { run.stoppedByUser = true; });
+      return { content: [{ type: 'text', text: grant.mode === 'control'
+        ? 'Attached to the original shared page with Full Access tab control, without navigating. Inspect it before acting. Navigation stays on this origin. Submit only when the user’s task authorizes it; if the user will submit, fill only.'
+        : 'Attached to the original shared page in view-only mode, without navigating. Use snapshot or screenshot.' }] };
     }
     if (input.action !== 'start') return tabs.controlPlaywright(worker.id, owner, input, signal);
     if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
@@ -3557,8 +3571,16 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (selected.canceled || !selected.filePaths.length) return null;
         target = { grantId: (await filePreviews.grant(selected.filePaths[0])).id };
       }
-      const file = await filePreviews.resolve(target);
+      const dropOwner = surface === 'main' ? currentFileDropOwner() : undefined;
+      const file = await filePreviews.resolve(target, dropOwner);
       const destination = args[1] === undefined ? 'internal' : text(args[1], 4200);
+      if (file.dropped) {
+        if (destination !== 'preview' && destination !== 'internal') throw new Error('Dropped files only support read-only preview');
+        const contents = await readPreview(file.path);
+        if (currentFileDropOwner() !== dropOwner) throw new Error('File preview context changed');
+        await filePreviews.resolve(target, dropOwner);
+        return { destination: 'preview', file: { ...contents, id: file.id } } satisfies FileOpenResult;
+      }
       const mode = fileMode(file.path);
       if (fromPicker && (destination !== 'internal' || mode === 'external')) {
         throw new Error(preferences.language === 'zh' ? '此文件格式不支持应用内预览' : 'This file type cannot be previewed in the app');
@@ -3606,11 +3628,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return { destination: 'external' } satisfies FileOpenResult;
     }
     case 'fileOpenOptions': {
-      const file = await filePreviews.resolve(args[0]);
+      const file = await filePreviews.resolve(args[0], surface === 'main' ? currentFileDropOwner() : undefined);
       const mode = fileMode(file.path);
       const zh = preferences.language === 'zh';
       const choices: FileDestination[] = [];
       if (mode !== 'external') choices.push({ id: 'internal', label: mode === 'browser' ? (zh ? '内置浏览器' : 'Built-in browser') : (zh ? '文件预览' : 'File preview') });
+      if (file.dropped) return { choices, selected: 'internal' } satisfies FileOpeningOptions;
       if (canOpenExternally(file.path)) {
         choices.push({ id: 'system', label: zh ? '系统默认应用' : 'System default app' });
         choices.push(...await fileApplications(fileAssociationScript(), extname(file.path), file.path));
@@ -6304,6 +6327,43 @@ else app.whenReady().then(async () => {
   window.on('hide', () => speech.cancel());
   window.webContents.setWindowOpenHandler(({ url }) => { try { const u = new URL(url); if (['https:', 'http:'].includes(u.protocol)) void shell.openExternal(u.href); } catch {} return { action: 'deny' }; });
   window.webContents.on('will-navigate', event => event.preventDefault());
+  const filePreviewSender = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) =>
+    !window.isDestroyed() && event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame;
+  ipcMain.handle('desktop:file-preview-drop', async (event, paths: unknown) => {
+    if (!filePreviewSender(event) || quitting || quitPending || !Array.isArray(paths) || !paths.length
+      || paths.length > MAX_FILE_PREVIEW_TABS || paths.some(path => typeof path !== 'string' || path.length > 32767))
+      throw new Error('Invalid native file drop');
+    const owner = currentFileDropOwner();
+    const current = () => filePreviewSender(event) && !quitting && !quitPending && currentFileDropOwner() === owner;
+    const files: import('../src/contracts').DroppedFilePreview[] = [];
+    const issues: import('../src/contracts').FilePreviewDropIssue[] = [];
+    for (const path of new Set<string>(paths)) {
+      if (!current()) throw new Error('File preview context changed');
+      const result = await filePreviews.acceptDrop(path, owner, current);
+      if ('id' in result) files.push(result);
+      else issues.push(result);
+    }
+    if (!current()) throw new Error('File preview context changed');
+    return { files, issues };
+  });
+  ipcMain.handle('desktop:file-preview-release', (event, ids: unknown) => {
+    if (!filePreviewSender(event) || !Array.isArray(ids) || ids.length > MAX_FILE_PREVIEW_TABS * 2
+      || ids.some(id => typeof id !== 'string' || id.length !== 36)) return;
+    currentFileDropOwner();
+    filePreviews.releaseDrops(ids);
+  });
+  let filePreviewZoomFocus = false;
+  ipcMain.on('desktop:file-preview-zoom-focus', (event, focused: unknown) => {
+    if (filePreviewSender(event)) filePreviewZoomFocus = focused === true;
+  });
+  window.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => {
+    if (mainFrame && !inPlace) filePreviewZoomFocus = false;
+  });
+  window.webContents.on('before-input-event', (_event, input) => {
+    window.webContents.setIgnoreMenuShortcuts(filePreviewZoomFocus && Boolean(previewZoomAction({
+      key: input.key, ctrlKey: input.control, metaKey: input.meta, altKey: input.alt, isComposing: input.isComposing,
+    }, process.platform === 'darwin')));
+  });
   try {
     tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'tray.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/tray.png' : 'build/icon.ico'),
       () => preferences.language, showMainWindow, () => app.quit(), {

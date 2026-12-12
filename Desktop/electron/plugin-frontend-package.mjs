@@ -1,5 +1,6 @@
 import { extname } from 'node:path';
 import { object, packageFingerprint, PluginFileError } from './plugin-files.mjs';
+import { parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 
 const surfaces = new Set(['sidebar', 'window', 'floating']);
 const pathPattern = /^frontend\/(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_][A-Za-z0-9_.-]*$/u;
@@ -41,8 +42,8 @@ export function parseFrontends(value) {
   if (!Array.isArray(value) || !value.length || value.length > 8) invalid();
   const ids = new Set();
   return value.map(view => {
-    if (!selectedKeys(view, ['id', 'title', 'entry', 'surfaces', 'floating'])) invalid();
-    const { id, title, entry, surfaces: wanted, floating } = view;
+    if (!selectedKeys(view, ['id', 'title', 'entry', 'surfaces', 'floating', 'host'])) invalid();
+    const { id, title, entry, surfaces: wanted, floating, host } = view;
     if (typeof id !== 'string' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u.test(id)
       || id.length > 64 || ids.has(id)
       || typeof title !== 'string' || !title.trim() || title.length > 96
@@ -52,7 +53,10 @@ export function parseFrontends(value) {
       || new Set(wanted).size !== wanted.length || wanted.some(surface => !surfaces.has(surface))
       || wanted.includes('floating') !== (floating !== undefined)) invalid();
     ids.add(id);
-    if (floating === undefined) return { id, title: title.trim(), entry, surfaces: [...wanted] };
+    const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
+    if (host !== undefined && (!declared || floating !== undefined)) invalid();
+    if (floating === undefined) return { id, title: title.trim(), entry, surfaces: [...wanted],
+      ...(declared && { host: declared }) };
     if (!selectedKeys(floating, ['width', 'height', 'movable', 'alwaysOnTop', 'shaped'])
       || ![floating.width, floating.height].every(size => Number.isInteger(size) && size >= 64 && size <= 512)
       || ['movable', 'alwaysOnTop', 'shaped'].some(key => floating[key] !== undefined && typeof floating[key] !== 'boolean')) invalid();

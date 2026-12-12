@@ -4,6 +4,8 @@
 以及符合宿主协议的 stdio 消费者；旧版本和未带对应运行时能力标记的构建不保证支持。
 下文的包内前端需要包含 `frontends` 支持的宿主构建，不代表 v1.0.0 已支持。
 需要按需启动本机服务的插件可参见[托管 WebUI](PLUGIN_WEBUI_TICKET.md)；
+包内页面和托管 WebUI 可通过同一套[前端能力 SDK](PLUGIN_FRONTEND_CAPABILITIES.md)
+申请宿主账户资源、模型调用与当前 Agent 会话交互；
 它与离线 `frontends` 分开，不授予宿主权限。
 产品定位、第三方代码信任及安装/连接/调用的区别见
 [插件信任与运行边界](PLUGIN_TRUST_BOUNDARY.md)。

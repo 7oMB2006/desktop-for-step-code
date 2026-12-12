@@ -663,6 +663,20 @@ function App() {
     void bridge.pluginSidebarList().then(value => { if (alive) acceptPluginSidebar(value); }).catch(() => {});
     return () => { alive = false; unsubscribe(); };
   }, [acceptPluginSidebar]);
+  useEffect(() => {
+    if (isMini || !bridge?.pluginSidebarList) return;
+    return bridge.onEvent(event => {
+      if (event.type !== 'desktop_plugin_frontend_reveal' || typeof event.id !== 'string') return;
+      const owner = composerKey(composerOwner(latestData.current));
+      if (owner !== event.owner || navigationPending.current || switching.current) return;
+      void bridge.pluginSidebarList!().then(state => {
+        if (state.owner !== owner || state.activeId !== event.id || navigationPending.current || switching.current
+          || composerKey(composerOwner(latestData.current)) !== owner) return;
+        acceptPluginSidebar(state);
+        setPluginsOpen(false); setDetails(''); setRightPanel('plugin-sidebar');
+      }).catch(() => {});
+    });
+  }, [acceptPluginSidebar, setRightPanel]);
   const [btwWidth, setBtwWidth] = useState<'standard' | 'wide'>('standard');
   const [terminalWidth, setTerminalWidth] = useState<'standard' | 'wide'>('standard');
   const [contextWidth, setContextWidth] = useState<'standard' | 'wide'>('standard');
@@ -1191,14 +1205,16 @@ function App() {
     };
   }, [sidebarVisible, compactSidebar]);
   const closeRightPanel = useCallback(() => {
-    const selector = document.getElementById('plugin-sidebar-panel')?.getAttribute('aria-hidden') === 'false'
-      ? '[aria-controls="plugin-sidebar-panel"][aria-pressed="true"]' : '[aria-pressed="true"]';
+    const closingPlugin = document.getElementById('plugin-sidebar-panel')?.getAttribute('aria-hidden') === 'false';
+    const selector = closingPlugin ? '[aria-controls="plugin-sidebar-panel"][aria-pressed="true"]' : '[aria-pressed="true"]';
+    if (closingPlugin && selectedPluginSidebar?.hostPermissions && pluginSidebar?.context !== undefined)
+      void window.desktop?.pluginSidebarDismissHost?.(selectedPluginSidebar.id, pluginSidebar.context).catch(() => {});
     setExpandedRightPanel(null);
     if (navigationPending.current) { previewSummaryChanged.current = true; previewSummary.current = false; setNavigationSummary(false); }
     else setRightPanel(null);
     (rightRail.current?.querySelector<HTMLButtonElement>(selector)
       ?? rightRail.current?.querySelector<HTMLButtonElement>('.right-rail-config-trigger'))?.focus();
-  }, [setRightPanel]);
+  }, [setRightPanel, selectedPluginSidebar, pluginSidebar?.context]);
   const restorePluginOpener = useCallback(() => {
     requestAnimationFrame(() => {
       const opener = pluginOpener.current;

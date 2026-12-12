@@ -91,6 +91,22 @@
     }
   },
   "definitions": {
+    "frontendHost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "permissions"],
+      "properties": {
+        "version": { "const": 1 },
+        "permissions": {
+          "type": "array", "minItems": 1, "maxItems": 12, "uniqueItems": true,
+          "items": { "enum": [
+            "account.voices", "account.models", "account.usage",
+            "model.text", "model.asr", "model.tts", "model.image",
+            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend"
+          ] }
+        }
+      }
+    },
     "webui": {
       "type": "object",
       "description": "An opt-in Node service opened by the user from its recorded installation.",
@@ -101,7 +117,8 @@
         "path": { "type": "string", "default": "/", "maxLength": 256, "pattern": "^/(?:[a-zA-Z0-9_~.-]+/)*[a-zA-Z0-9_~.-]*(?![\\s\\S])" },
         "guide": { "type": "string", "maxLength": 256, "pattern": "\\.[mM][dD](?![\\s\\S])" },
         "auth": { "const": "local-ticket-v1" },
-        "managedEntry": { "type": "string", "pattern": "^dist/[A-Za-z0-9_-]{1,100}\\.mjs(?![\\s\\S])" }
+        "managedEntry": { "type": "string", "pattern": "^dist/[A-Za-z0-9_-]{1,100}\\.mjs(?![\\s\\S])" },
+        "host": { "$ref": "#/definitions/frontendHost" }
       }
     },
     "frontend": {
@@ -120,10 +137,11 @@
           "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true,
           "items": { "enum": ["sidebar", "window", "floating"] }
         },
-        "floating": { "$ref": "#/definitions/floatingFrontend" }
+        "floating": { "$ref": "#/definitions/floatingFrontend" },
+        "host": { "$ref": "#/definitions/frontendHost" }
       },
       "if": { "properties": { "surfaces": { "contains": { "const": "floating" } } } },
-      "then": { "required": ["floating"] },
+      "then": { "required": ["floating"], "not": { "required": ["host"] } },
       "else": { "not": { "required": ["floating"] } }
     },
     "floatingFrontend": {

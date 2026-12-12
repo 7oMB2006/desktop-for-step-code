@@ -1,0 +1,26 @@
+export const FRONTEND_API_VERSION: 1;
+export const FRONTEND_PERMISSIONS: readonly [
+  'account.voices', 'account.models', 'account.usage',
+  'model.text', 'model.asr', 'model.tts', 'model.image',
+  'agent.message', 'agent.task', 'agent.files', 'agent.context', 'agent.frontend',
+];
+export type FrontendPermission = typeof FRONTEND_PERMISSIONS[number];
+export type FrontendCapabilities = { version: 1; permissions: FrontendPermission[] };
+export function frontendPermission(value: unknown): value is FrontendPermission;
+export function parseFrontendCapabilities(value: unknown): FrontendCapabilities | undefined;
+export type FrontendError = 'UNAVAILABLE' | 'UNDECLARED' | 'INVALID_REQUEST' | 'STALE_CONTEXT'
+  | 'DENIED' | 'REPLAY' | 'BUSY' | 'CANCELLED' | 'TIMEOUT' | 'PROVIDER_FAILED';
+export type FrontendReply<T = unknown> = { ok: true; value: T } | { ok: false; error: FrontendError };
+export type FrontendRequest = {
+  version: 1; id: string; permission: FrontendPermission; input: unknown;
+};
+export type FrontendProgressEvent = {
+  id: string; status: 'confirming' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'invalidated';
+  phase?: 'agent-started' | 'agent-tool' | 'agent-returned';
+  error?: FrontendError;
+};
+export type FrontendInstruction = {
+  id: string; status: 'open' | 'update' | 'request';
+  fields: Record<string, string | number | boolean>;
+};
+export type FrontendEvent = FrontendProgressEvent | FrontendInstruction;

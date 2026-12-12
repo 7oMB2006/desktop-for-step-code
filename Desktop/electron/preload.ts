@@ -54,6 +54,8 @@ const bridge: DesktopBridge = {
   pluginWebuiOpen: input => invoke('pluginWebuiOpen', input),
   pluginWebuiService: input => invoke('pluginWebuiService', input),
   pluginSidebarList: () => invoke('pluginSidebarList'),
+  pluginSidebarPermissions: (id, context) => invoke('pluginSidebarPermissions', id, context),
+  pluginSidebarDismissHost: (id, context) => invoke('pluginSidebarDismissHost', id, context),
   pluginSidebarLayout: (bounds, context) => invoke('pluginSidebarLayout', bounds, context),
   onPluginSidebarChanged: callback => {
     const listener = (_event: unknown, snapshot: import('../src/contracts').PluginSidebarSnapshot) => callback(snapshot);

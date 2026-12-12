@@ -71,11 +71,15 @@ test('a failed unbound start keeps blocking writes until its resident generation
     return transport;
   });
   try {
-    await assert.rejects(pool.prepare('node', 'step', 'unbound', {}, sessionFile), /Release unconfirmed/);
+    const target = { id: 'saved-session', path: sessionFile };
+    await assert.rejects(pool.prepareSaved('node', 'step', 'unbound', {}, target), /Release unconfirmed/);
     assert.equal(pool.hasUnreleasedTransports, true);
     assert.equal(pool.hasSessionRetirement(undefined, sessionFile), true, 'Keep the file reserved before session identity is read');
+    assert.equal(pool.hasSessionRetirement(target.id), true, 'Keep the requested session reserved before its identity is confirmed');
     assert.equal(pool.workers.size, 1);
     await assert.rejects(pool.prepare('node', 'step', 'dedicated', { STEP_PERMISSION_PRESET: 'ask' }, sessionFile),
+      /capability:runtime-cleanup-unconfirmed/);
+    await assert.rejects(pool.prepareSaved('node', 'step', 'dedicated', {}, { ...target, path: 'redirect.jsonl' }),
       /capability:runtime-cleanup-unconfirmed/);
     assert.equal(sequence, 1, 'An unknown opening result must not permit a second writer');
     const peer = await pool.open('node', 'step', 'other', {});
@@ -84,6 +88,7 @@ test('a failed unbound start keeps blocking writes until its resident generation
     await residentRetired;
     assert.equal(pool.hasUnreleasedTransports, false);
     assert.equal(pool.hasSessionRetirement(undefined, sessionFile), false);
+    assert.equal(pool.hasSessionRetirement(target.id), false);
     assert.deepEqual([...pool.workers.values()], [peer]);
     assert.equal(pool.active, peer);
   } finally { await pool.stopAll(); }
@@ -113,6 +118,58 @@ test('release of an idle session excludes every same-history launch but does not
     assert.equal((await pool.prepare('node', 'step', 'destination', {}, sessionFile)).status, 'connected');
   } finally { release(); await recycling; await pool.stopAll(); }
 });
+
+for (const bound of [false, true]) {
+  for (const matches of [false, true]) {
+    test(`saved session preparation ${matches ? 'accepts' : 'rejects'} its identity on the ${bound ? 'resident' : 'dedicated'} route`, async () => {
+      const target = { id: 'saved', path: resolve('saved.jsonl') };
+      const opened: string[] = [], initialized: string[] = [], dispatched: string[] = [];
+      let selected = false, stopped = false, claims = 0;
+      const pool = new SessionRuntimes(() => {}, receive => {
+        const transport = new Transport(receive, '');
+        return Object.assign(transport, {
+          openBound: async (input: { sessionId?: string; sessionFile?: string }) => {
+            claims++;
+            assert.equal(input.sessionId, target.id);
+            assert.equal(input.sessionFile, target.path);
+            selected = bound;
+            return bound;
+          },
+          request: async (type: string) => {
+            dispatched.push(type);
+            if (type === 'switch_session') selected = true;
+            if (type === 'get_state') return { sessionId: selected ? (matches ? target.id : 'substituted') : 'empty' };
+            if (type === 'get_entries') return { entries: [], leafId: null };
+            if (type === 'get_available_models') return { models: [] };
+            return {};
+          },
+          stop: async () => { stopped = true; },
+        });
+      }, {
+        desktopHookOpened: worker => { opened.push(worker.state!.sessionId!); },
+        initializeModel: async worker => { initialized.push(worker.state!.sessionId!); },
+      });
+      try {
+        const preparation = pool.prepareSaved('node', 'step', 'workspace', {}, target);
+        if (matches) {
+          assert.equal((await preparation).state?.sessionId, target.id);
+          assert.deepEqual(opened, [target.id]);
+          assert.deepEqual(initialized, [target.id]);
+        } else {
+          await assert.rejects(preparation, /Session history identity changed/);
+          assert.equal(pool.workers.size, 0);
+          assert.equal(stopped, true);
+          assert.deepEqual(opened, []);
+          assert.deepEqual(initialized, []);
+          assert.deepEqual(dispatched, bound ? ['get_state'] : ['get_state', 'switch_session', 'get_state']);
+        }
+        assert.equal(claims, 1);
+        assert.equal(dispatched.includes('switch_session'), !bound);
+        assert.equal(pool.active, undefined);
+      } finally { await pool.stopAll(); }
+    });
+  }
+}
 
 test('Hooks correlate accepted local input and sanitize tool phases while backgrounded', async () => {
   const signals: DesktopHookRuntimeEvent[] = [];

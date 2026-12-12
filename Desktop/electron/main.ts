@@ -2186,8 +2186,8 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
     throw new Error('The reviewed Cron schedule is no longer available');
   if (settingsMutation) throw new Error('capability:busy');
   // Recovery is explicitly confirmed and starts gated, without changing the viewed chat.
-  const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
-    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, plan.sessionPath);
+  const worker = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
+    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
   const rpc = worker.rpc;
   let activated = false;
   try {
@@ -2727,8 +2727,11 @@ async function prepareRemoteWorker(sessionId: string | undefined, workspace: str
     // Preparing never activates the worker or consumes the local composer draft.
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
-    const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd,
-      { ...authEnvironment(), ...movedSessionEnvironment() }, sessionPath, undefined, false, undefined, mobileProposal);
+    const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
+    const environment = { ...authEnvironment(), ...movedSessionEnvironment() };
+    const worker = sessionId && sessionPath
+      ? await runtimes.prepareSaved(nodePath, entry, cwd, environment, { id: sessionId, path: sessionPath }, false, mobileProposal)
+      : await runtimes.prepare(nodePath, entry, cwd, environment, undefined, undefined, false, undefined, mobileProposal);
     if ((sessionId && worker.state?.sessionId !== sessionId) || worker.permissionPreset !== 'ask') {
       await runtimes.remove(worker);
       throw new Error('Could not verify the Remote session identity and Ask policy');
@@ -3031,8 +3034,9 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     }
     if (!opening) {
       opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
-        : runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true))
+        : runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
+          { id, path: target.path }, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
@@ -4480,8 +4484,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         // Validate a new cwd-bound transport before changing the durable association.
         // Permissions and project trust from the source are not carried into it.
         await capabilityService.recover();
-        prepared = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, path);
+        prepared = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
         prepared.mutating = true;
         if (prepared.state?.sessionId !== id || prepared.permissionPreset !== 'ask')
           throw new Error('Could not verify the destination conversation and approval policy');

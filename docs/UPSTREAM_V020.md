@@ -122,6 +122,33 @@ cleanup, and local CI-policy tests passed 69 with 1 platform skip.
   `DFSC_QUEUE_EVIDENCE` for a new evidence directory; the v018 Windows
   source preview selects resident via `DFSC_RESIDENT_EXECUTOR=1`.
 
+## Saved-session admission and native isolation
+
+- Cold desktop/MiniChat history navigation, Remote resume, Cron recovery and
+  session relocation now supply the known session ID with the managed file.
+  The resident open checks its existing correlated receipt; both routes
+  verify the reported identity before the Desktop startup binding and opened
+  hook. A failed, unconfirmed startup reserves both the requested ID and file
+  until its transport retires. This does not change how the v018 CLI initially
+  opens history or migrate the excluded executions.
+- `verify-resident-session-isolation.mjs` drives real Electron IPC and the
+  pinned Windows resident runtime with a loopback provider and separate
+  projects. While B runs with `approve-for-me`, A still pauses in `ask`. A's
+  approval sent to B is rejected; the real approval writes only in A. Stopping
+  A with B selected disconnects only A's stream. B completes, neither
+  provider history contains the peer's prompt, and there are exactly three
+  provider requests. The verifier detects one unchanged owned resident host,
+  rejects any dedicated worker and confirms host exit before profile removal.
+- Windows source Electron and the frozen #317 unpacked candidate both passed
+  the verifier. Under the local evidence root the receipts are
+  `native-cross-session-final-source-r5/result.json` (SHA-256
+  `17acc576506b24a97900aa2152809f00f686a35564f209c2cac1bfa25aa6eed2`)
+  and `native-cross-session-packaged-ci-env-r2/resident-session-isolation/result.json`
+  (SHA-256 `4a5e5269e18336a1c323718b9e2abc8e79c7928cdf2c8215694e891964216a13`).
+  Windows CI reuses its existing sessions-group resident candidate. This
+  verifier has an explicit macOS exclusion for v018; the platform-neutral
+  admission contracts remain in both protocol inventories.
+
 ## Architecture work still gated
 
 Mode migration is not yet implemented. The old configuration switch, BVR and

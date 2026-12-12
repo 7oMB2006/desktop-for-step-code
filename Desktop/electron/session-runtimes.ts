@@ -229,7 +229,8 @@ export class BackgroundCommandsRunningError extends BackgroundCommandStateError 
 const backgroundCommandsUnverified = () => new BackgroundCommandStateError(
   'Cannot verify background commands for this session; try again once the session is connected');
 const sessionFileKey = (path?: string) => path ? normalizedWorkspaceKey(resolve(path), process.platform) : undefined;
-type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string; startupFile?: string; pending?: Promise<void> };
+type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string;
+  startup?: { file: string; sessionId?: string }; pending?: Promise<void> };
 function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
   if (!sessionId || !state || typeof state !== 'object' || !('sessionId' in state) || state.sessionId !== sessionId
     || !('desktopBackgroundCommands' in state)) return;
@@ -250,7 +251,7 @@ function cronBlocksResourceWrite(state: CronState | undefined, options: RuntimeI
 export class SessionRuntimes {
   private updateLeases = new WeakSet<RuntimeUpdateLease>();
   private drainingTransports = new Map<WorkerTransport, TransportRetirement>();
-  private startupFiles = new WeakMap<WorkerTransport, string>();
+  private startupTargets = new WeakMap<WorkerTransport, { file: string; sessionId?: string }>();
   readonly workers = new Map<string, SessionRuntime>();
   readonly unreadSessionIds = new Set<string>();
   private hookSubmissions = new WeakMap<SessionRuntime, HookSubmission>();
@@ -315,7 +316,8 @@ export class SessionRuntimes {
     const file = sessionFileKey(sessionFile);
     for (const entry of this.drainingTransports) {
       const [, retiring] = entry;
-      if (sessionId && retiring.sessionId === sessionId || file && (retiring.file === file || retiring.startupFile === file)) return entry;
+      if (sessionId && (retiring.sessionId === sessionId || retiring.startup?.sessionId === sessionId)
+        || file && (retiring.file === file || retiring.startup?.file === file)) return entry;
     }
   }
   hasSessionRetirement(sessionId?: string, sessionFile?: string) {
@@ -338,7 +340,7 @@ export class SessionRuntimes {
     const previous = this.drainingTransports.get(transport);
     if (previous?.pending) return previous.pending;
     const retiring: TransportRetirement = previous ?? { worker, sessionId: worker.state?.sessionId,
-      file: sessionFileKey(worker.state?.sessionFile), startupFile: this.startupFiles.get(transport) };
+      file: sessionFileKey(worker.state?.sessionFile), startup: this.startupTargets.get(transport) };
     const stop = Promise.resolve().then(stopTransport).then(
       () => { this.drainingTransports.delete(transport); },
       error => { retiring.pending = undefined; throw error; },
@@ -722,13 +724,18 @@ export class SessionRuntimes {
     recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
     return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task, mobileProposal);
   }
+  prepareSaved(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, target: { id: string; path: string },
+    recoverModel = false, mobileProposal?: true) {
+    return this.openWorker(node, entry, cwd, env, target.path, undefined, false, undefined, recoverModel, undefined, mobileProposal, target.id);
+  }
   private assertStartupOwner(worker: SessionRuntime, transport: WorkerTransport) {
     if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected')
       throw new Error('Session runtime stopped during startup');
   }
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
-    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
-    const targetSessionId = task?.sessionId ?? existing?.state?.sessionId ?? (branch?.kind === 'open-copy' ? branch.sessionId : undefined);
+    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true,
+    savedSessionId?: string) {
+    const targetSessionId = savedSessionId ?? task?.sessionId ?? existing?.state?.sessionId ?? (branch?.kind === 'open-copy' ? branch.sessionId : undefined);
     const assertTargetReleased = () => this.assertSessionReleased(targetSessionId, sessionPath);
     assertTargetReleased();
     const worker: SessionRuntime = existing ?? {
@@ -1014,7 +1021,7 @@ export class SessionRuntimes {
     worker.rpc = transport;
     this.workers.set(worker.id, worker);
     const startupFile = sessionFileKey(sessionPath);
-    if (startupFile) this.startupFiles.set(transport, startupFile);
+    if (startupFile) this.startupTargets.set(transport, { file: startupFile, sessionId: targetSessionId });
     const startedAt = performance.now();
     let phase: RuntimeStartupDiagnostic['phase'] = 'launch', phaseStartedAt = startedAt;
     const progress = (next: RuntimeStartupDiagnostic['phase'], status: RuntimeStartupDiagnostic['status'] = 'starting') => {
@@ -1053,7 +1060,7 @@ export class SessionRuntimes {
       assertTargetReleased();
       const bound = !branch && transport.openBound && await transport.openBound({
         node, entry, cwd, env: startupEnv, runtimeId: worker.id, sessionFile: sessionPath,
-        sessionId: existing?.state?.sessionId, systemPolicy,
+        sessionId: savedSessionId ?? existing?.state?.sessionId, systemPolicy,
         remote: launch?.args.some(value => /[\\/]desktop-remote\.mjs$/.test(value)) ?? false,
       });
       this.assertStartupOwner(worker, transport);
@@ -1071,6 +1078,12 @@ export class SessionRuntimes {
       const result = bound || existing && !sessionPath ? { cancelled: false }
         : await request(sessionPath ? 'switch_session' : 'new_session', sessionPath ? { sessionPath, cwdOverride: cwd } : {}, 60000);
       if (result.cancelled) throw new Error('Session operation cancelled');
+      // A path is not proof of the history's identity. Do not bind tools or run
+      // the opened hook on behalf of a substituted history.
+      const assertSavedSession = (state?: RuntimeState) => {
+        if (savedSessionId !== undefined && state?.sessionId !== savedSessionId) throw new Error('Session history identity changed');
+      };
+      if (savedSessionId !== undefined) assertSavedSession(bound ? core : await request('get_state'));
       if (branch) {
         const sourceState = await request('get_state');
         if (branch.kind === 'open-copy') {
@@ -1099,10 +1112,14 @@ export class SessionRuntimes {
       this.assertStartupOwner(worker, transport);
       const sessionRestoredAt = performance.now();
       progress('snapshot');
+      if (savedSessionId === undefined) worker.status = 'connected';
+      const state = await request('get_state');
+      assertSavedSession(state);
       worker.status = 'connected';
-      worker.state = await request('get_state');
+      worker.state = state;
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
+      if (savedSessionId !== undefined) assertSavedSession(worker.state);
       if (verifiedTask) {
         const sessionId = worker.state?.sessionId;
         if (!sessionId || !task?.candidate && sessionId !== expectedTaskSession)
@@ -1193,7 +1210,7 @@ export class SessionRuntimes {
       }
       if (this.workers.get(worker.id) === worker && worker.rpc === transport) this.workers.delete(worker.id);
       throw error;
-    } finally { this.startupFiles.delete(transport); }
+    } finally { this.startupTargets.delete(transport); }
   }
   private async bindStartup(worker: SessionRuntime) {
     const rpc = worker.rpc;

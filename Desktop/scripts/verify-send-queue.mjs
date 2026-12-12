@@ -12,14 +12,19 @@ import { queueFixture } from './queue-demo-fixture.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-send-queue-')));
+const evidence = resolve(process.env.DFSC_QUEUE_EVIDENCE ?? 'test-results');
+const evidencePath = name => join(evidence, name);
+await mkdir(evidence, { recursive: !process.env.DFSC_QUEUE_EVIDENCE });
 const fixture = await queueFixture(profile, { duration: 120000 });
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
+const resident = env.DFSC_RESIDENT_EXECUTOR === '1' || env.DFSC_QUEUE_EXPECT_RESIDENT === '1';
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
-await mkdir('test-results', { recursive: true });
+let app, page;
 const errors = [];
 try {
-  const page = await app.firstWindow();
+  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
+    cwd: process.env.DESKTOP_VERIFY_CWD, env, timeout: 60000 });
+  page = await app.firstWindow();
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
@@ -96,7 +101,7 @@ try {
   const diffAnchor = await page.locator('.live-turn-chip').boundingBox();
   const diffPanel = await page.getByRole('dialog', { name: '运行中的变更', exact: true }).boundingBox();
   assert.ok(Math.abs(diffPanel.x + diffPanel.width - diffAnchor.x - diffAnchor.width) < 2, 'docked diff popover must align its right edge with the trigger and open toward the center');
-  await page.screenshot({ path: 'test-results/queue-diff-anchored-dark.png' });
+  await page.screenshot({ path: evidencePath('queue-diff-anchored-dark.png') });
   await page.getByRole('button', { name: '查看运行中的变更', exact: true }).click();
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await pending(0);
@@ -113,10 +118,10 @@ try {
   await page.locator('.queue-trigger').hover();
   await page.getByRole('dialog', { name: '待发送消息' }).waitFor();
   await page.waitForTimeout(260);
-  await page.screenshot({ path: 'test-results/queue-list-dark.png' });
+  await page.screenshot({ path: evidencePath('queue-list-dark.png') });
   await page.getByRole('button', { name: '查看第 1 条全文', exact: true }).click();
   await page.waitForTimeout(300);
-  await page.screenshot({ path: 'test-results/queue-full-dark.png' });
+  await page.screenshot({ path: evidencePath('queue-full-dark.png') });
   const full = page.locator('.queue-full');
   assert.ok(await full.evaluate(e => e.scrollHeight > e.clientHeight), 'long message must scroll');
   await page.getByRole('button', { name: '编辑第 1 条', exact: true }).click();
@@ -148,7 +153,7 @@ try {
   await pending(1);
   await page.locator('.pending-user').filter({ hasText: 'QUEUED-FIRST-EDIT' }).waitFor();
   await page.waitForTimeout(260);
-  await page.screenshot({ path: 'test-results/queue-awaiting-dark.png' });
+  await page.screenshot({ path: evidencePath('queue-awaiting-dark.png') });
   await page.evaluate(() => {
     window.queueWireEvents = [];
     window.desktop.onEvent(event => {
@@ -176,11 +181,11 @@ try {
   const bubbleRight = await steered.locator('.message-body').evaluate(e => e.getBoundingClientRect().right);
   assert.ok(Math.abs(markerRight - bubbleRight) < 2, 'steering marker must align with the user bubble right edge');
   await page.waitForTimeout(300);
-  await page.screenshot({ path: 'test-results/queue-consumed-dark.png' });
+  await page.screenshot({ path: evidencePath('queue-consumed-dark.png') });
   await steered.evaluate(e => e.scrollIntoView({ block: 'center', behavior: 'instant' }));
   await page.mouse.move(0, 0);
   await page.waitForTimeout(250);
-  await page.screenshot({ path: 'test-results/queue-steered-marker-dark.png' });
+  await page.screenshot({ path: evidencePath('queue-steered-marker-dark.png') });
   await page.reload();
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
   await steered.locator('.message-steered').waitFor();
@@ -223,6 +228,20 @@ try {
   assert.ok(!fixture.requests.some(text => text.includes('RECOVER-RECEIPT')), 'the canceled steer cannot be silently replayed');
   const recovered = (await snapshot()).pendingMessages[0];
   assert.equal(recovered.sending, false);
+  assert.equal(recovered.retry, 'unknown');
+  await input.press('Enter');
+  await page.getByText('重发需在队列中选定具体消息。', { exact: true }).waitFor();
+  await page.locator('.queue-trigger').hover();
+  const resend = page.getByRole('button', { name: '结果未知，重发可能重复执行', exact: true });
+  await resend.waitFor();
+  await page.screenshot({ path: evidencePath('queue-unknown-outcome.png') });
+  await page.keyboard.press('Escape');
+  await send('RUN-AFTER-CANCEL 恢复普通发送');
+  await page.waitForFunction(() => document.querySelector('.response-active')?.textContent?.includes('RUN-AFTER-CANCEL'), undefined, { timeout: 60000 });
+  fixture.finish();
+  await page.waitForFunction(() => !document.querySelector('.response-active'));
+  await pending(1);
+  assert.ok(!fixture.requests.some(text => text.includes('RECOVER-RECEIPT')), 'a successful new run must not replay the unknown draft');
   await page.evaluate(async item => {
     const s = await window.desktop.snapshot();
     await window.desktop.command('queue_edit', { id: item.id, version: item.version, message: 'RECOVERED-EDIT' }, s.runtimeId);
@@ -268,7 +287,7 @@ try {
   });
   assert.ok(Math.abs(returnPosition.right - returnPosition.barRight) < 2,
     'return-to-bottom stays at the right edge with a queue and no diff');
-  await page.screenshot({ path: 'test-results/queue-narrow-light.png' });
+  await page.screenshot({ path: evidencePath('queue-narrow-light.png') });
   await page.evaluate(() => { window.queueKeyTests = []; const input = document.querySelector('.composer > .composer-input'); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true })); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true })); });
   assert.equal((await snapshot()).pendingMessages.length, 2, 'repeated/IME Enter cannot steer');
   {
@@ -277,9 +296,10 @@ try {
     const owner = await app.evaluate(({ app }) => ({ pid: process.pid, profile: app.getPath('userData') }));
     assert.equal(owner.profile, profile, 'termination must be scoped to this isolated fixture');
     const runtimeCount = (await snapshot()).runtimes.length;
-    const children = fixtureRuntimeChildren(owner.pid);
+    const children = fixtureRuntimeChildren(owner.pid, { resident });
     assert.ok(children.length > 0 && children.length <= runtimeCount
       && children.every(pid => Number.isInteger(pid) && pid !== owner.pid));
+    if (resident) assert.equal(children.length, 1, 'Fault injection requires one verified resident host, not a dedicated fallback');
     for (const pid of children) process.kill(pid);
     await page.waitForFunction(async () => {
       try { return (await window.desktop.snapshot()).status === 'disconnected'; }
@@ -287,6 +307,8 @@ try {
     });
     await pending(2);
     assert.equal(await page.locator('.pending-user').count(), 0);
+    assert.equal((await snapshot()).pendingMessages.filter(item => item.retry === 'unknown').length, 1,
+      'Host loss quarantines only the draft issued before the crash');
     await page.locator('.queue-trigger').click();
     await page.getByRole('button', { name: '撤回第 1 条', exact: true }).click();
     await pending(1);
@@ -295,16 +317,17 @@ try {
     assert.equal((await snapshot()).pendingMessages.length, 0, 'dead-worker receipts remain locally withdrawable');
   }
   assert.deepEqual(errors, []);
-  await writeFile('test-results/queue-verification.json', JSON.stringify({ profile, requestOrder: fixture.requests, animation: motion, before: before.x, moved: moved.x, restored: restored.x, chips }, null, 2));
+  await writeFile(evidencePath('queue-verification.json'), JSON.stringify({ profile, requestOrder: fixture.requests, animation: motion, before: before.x, moved: moved.x, restored: restored.x, chips,
+    faultTarget: resident ? 'resident-host' : 'dedicated-cli', unknownOutcomeNotReplayed: true }, null, 2));
   console.log('Send queue passed: real RPC steering/FIFO, long preview, edit with references, withdrawal, interruption, IME/repeat guards, layout animation and narrow theme.');
 } catch (error) {
-  console.error(error);
-  const page = await app.firstWindow();
-  console.log(JSON.stringify(await page.evaluate(() => window.desktop.snapshot()), (key, value) => ['messages', 'models', 'sessions'].includes(key) ? undefined : value, 2));
-  console.log(await page.locator('body').innerText());
-  await page.screenshot({ path: 'test-results/queue-failure.png' });
+  if (page) await page.screenshot({ path: evidencePath('queue-failure.png'), timeout: 5000 }).catch(() => {});
   throw error;
 } finally {
-  await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }); }).catch(() => {});
-  await closeDesktopFixture(app); await fixture.close();
+  try {
+    if (app) {
+      await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }); }).catch(() => {});
+      await closeDesktopFixture(app);
+    }
+  } finally { await fixture.close(); }
 }

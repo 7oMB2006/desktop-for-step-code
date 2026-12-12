@@ -188,6 +188,7 @@ export interface SessionRuntime {
   createdAt?: number;
   queued?: boolean;
   stopping?: boolean;
+  stopRevision?: number;
   cron?: CronState;
   backgroundActive?: boolean;
   btwActive?: boolean;
@@ -1478,29 +1479,39 @@ export class SessionRuntimes {
     }
   }
   async retryLatest(worker: SessionRuntime, entryId: string, message: string) {
+    const rpc = worker.rpc, sessionId = worker.state?.sessionId, sessionFile = worker.state?.sessionFile;
+    const stopRevision = worker.stopRevision;
+    const current = () => this.workers.get(worker.id) === worker && worker.rpc === rpc
+      && worker.state?.sessionId === sessionId && worker.status === 'connected'
+      && !worker.stopping && worker.stopRevision === stopRevision;
+    const assertCurrent = () => { if (!current()) throw new Error('Session runtime changed while preparing the edit'); };
     await this.assertExecutionReady(worker);
+    assertCurrent();
     await this.assertIdle(worker);
+    assertCurrent();
     await this.read(worker);
+    assertCurrent();
     const latest = [...worker.messages].reverse().find(item => item.role === 'user');
     if (!latest?.entryId || latest.entryId !== entryId) throw new Error('Only the most recent saved message can be edited');
     const images = typeof latest.content === 'string' ? [] : latest.content.filter(block => block.type === 'image');
     if (!message.trim() && !images.length) throw new Error('Message is empty');
-    const rpc = worker.rpc;
     const { commands } = await rpc.request('get_commands');
+    assertCurrent();
     if (!commands?.some((command: { name: string; source: string }) => command.name === '_desktop_retry' && command.source === 'extension')) {
       throw new Error('This runtime does not support editing messages');
     }
     const history = await rpc.request('get_entries');
+    assertCurrent();
     if (history.leafId !== worker.leafId) throw new Error('Session history changed; try again');
     const selected = activeHistory(history.entries, history.leafId).find(item => item.id === entryId);
     if (!selected || selected.type !== 'message' || selected.message?.role !== 'user') throw new Error('Invalid edit point');
-    const sessionId = worker.state?.sessionId;
-    const sessionFile = worker.state?.sessionFile;
     const permissionPreset = worker.permissionPreset;
     this.feedbackHistories.delete(worker);
     await rpc.request('prompt', { message: `/_desktop_retry ${entryId}` }, 60000);
+    assertCurrent();
     await this.read(worker);
-    if (worker.state?.sessionId !== sessionId || (worker.leafId ?? null) !== selected.parentId) {
+    assertCurrent();
+    if ((worker.leafId ?? null) !== selected.parentId) {
       throw new Error('Runtime did not restore the edit point');
     }
     this.emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
@@ -1509,33 +1520,43 @@ export class SessionRuntimes {
     let dispatched = false;
     try {
       await this.preparePrompt(worker, message);
-      await this.submitPrompt(worker, { message: await projectInstructionsMessage(worker.cwd, message, images.length),
-        ...(images.length ? { images } : {}) }, true, undefined, undefined, () => { dispatched = true; });
+      assertCurrent();
+      const input = await projectInstructionsMessage(worker.cwd, message, images.length);
+      assertCurrent();
+      await this.submitPrompt(worker, { message: input,
+        ...(images.length ? { images } : {}) }, true, undefined, current, () => { dispatched = true; });
     } catch (error) {
       // A missing reply cannot prove the edited prompt never ran.
-      if (rpc.isResident && dispatched && !(error instanceof RpcCommandError)) throw error;
-      if (worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw error;
-      const current = await rpc.request('get_entries');
+      if (dispatched && !(error instanceof RpcCommandError)) throw error;
+      if (!current() || worker.permissionPreset !== permissionPreset) throw error;
+      const observed = await rpc.request('get_entries');
+      if (!current() || worker.permissionPreset !== permissionPreset) throw error;
       // A rejected submission may not append anything. Restore the saved leaf
       // so the original question remains editable instead of stranding its draft.
-      if ((current.leafId ?? null) === selected.parentId && sessionFile) {
+      if ((observed.leafId ?? null) === selected.parentId && sessionFile) {
         this.feedbackHistories.delete(worker);
         if (rpc.isResident) {
           await rpc.request('desktop_restore_retry', { sessionId, expectedLeaf: selected.parentId, leafId: history.leafId });
         } else {
           this.hooks.pluginsReset?.(worker);
           const restored = await rpc.request('switch_session', { sessionPath: sessionFile, cwdOverride: worker.cwd }, 60000);
+          assertCurrent();
           if (restored.cancelled) throw new Error('Submission failed and history restoration was cancelled');
           if (permissionPreset && permissionPreset !== 'full-access') await rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
+          assertCurrent();
           if (worker.startup) await this.bindStartup(worker);
         }
+        assertCurrent();
         await this.read(worker);
-        if (worker.state?.sessionId !== sessionId || worker.leafId !== history.leafId) throw new Error('Submission failed and history could not be restored');
+        assertCurrent();
+        if (worker.leafId !== history.leafId) throw new Error('Submission failed and history could not be restored');
         if (!rpc.isResident) {
           await this.modelReady(worker);
+          assertCurrent();
           if (worker.startup) void this.hooks.pluginsReady?.(worker).catch(() => {});
           else await this.hooks.pluginsReady?.(worker);
         }
+        assertCurrent();
         this.emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
       }
       throw error;

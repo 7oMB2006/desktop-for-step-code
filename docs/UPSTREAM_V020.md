@@ -30,8 +30,9 @@ DFSC remains on `5309624e5deff3d8fee031f0853fe7e07bc68801` with v018 patches.
 | --- | --- |
 | Windows x64 resident | DFSC 1.0.5 package built at PR #317 `3b955da91507f8f2fe7536b072e8fb2b5b78faa3`, exactly the same tree as the merge. Rechecked EXE `08a0933672af4eda00856891d2754ed6bd89dd2184026e15320f51af199bd664`, asar `866328cdd266eebd75d32c7ef7bab866b7828458649b7e2bf48c7e5b5811911c`, runtime manifest `71bdfd59fe82957432037521391ecc9372834d0c4c8d8d559101f202cdbe15ac`. |
 | Windows package behavior | `verify-cold-submission-electron.mjs` with synthetic provider and fresh profile: 7 checks, 7 provider requests, 0 reported errors or page errors. Cold Enter/button click-to-model 75/95 ms and send-to-provider 1192/776 ms; warm 51/44 ms. These are individual scenario samples, not percentile gates. `verify-profile-lifecycle.mjs` also passed both modes and verified persisted synthetic state and exact profile cleanup. |
+| Windows packaged runtime | `verify-resident-step-executor.mjs` ran with the #317 package's Node v24.16.0, Step bundle and Windows Job helper. Same- and different-project pairs passed overlapping prompt acknowledgments, scoped approvals, in-lane MCP reload, refusal without replacing a live process, independent close/reopen and peer survival. Keeper loss, concurrent-open rejection, host EOF and zero-active-process Job receipts passed. Raw `baseline-native-resident/result.json` SHA-256 `d41c946622c7cd5c35229ae7df92892882b2ad5beae79f7838c8ccc0a60dcbdb`. |
 | macOS ARM64 dedicated | Actions run `48863780241`, attempt 4 (`3b955da9` PR head): one verified native candidate, all three source and package groups, and the final ARM64 gate passed. Candidate merge commit `939545e202712fa8716029f847df7137b7313b24` has the same tree as the frozen base. Promoted artifact ID `16578928631` has API digest `sha256:5986f841cb85aa1274b5e0724ea8b22df40569090c3401a051c1facb68c45602`. This is prior CI evidence, not a fresh macOS run or a resident control. |
-| Synthetic data | Old runtime fixtures cover explicit compaction values, import isolation, saved history and branches, attachment references, workspace and task association, and Cron legacy migration. A new build must be tested against both a fresh fixture and an exported old-version fixture, with no production profile access. |
+| Synthetic data | `verify-migration-center.mjs` and `verify-session-attachments.mjs` passed against the exact old Windows package. Migration exercised explicit mapping, immutable sources, repeat import protection and relaunch. Attachments exercised legacy saved Base64, exact pasted bytes, stable selection, peer isolation, compaction, reconnect and cleanup. The old fixtures also cover explicit compaction values, saved history and branches, workspace/task association and Cron legacy migration. These are old-side controls, not a candidate export/import round trip or a rollback rehearsal. |
 
 Historical Windows same-pin comparisons from the resident executor work are
 separate from the current package smoke. Preserve their raw reports, including
@@ -89,6 +90,39 @@ paths and timed out on one cancellation case under parallel load. It is not a
 pass; the serial packaged-runtime rerun used the explicit per-suite paths.
 The final resident/mode subset passed all 14 cases after tightening fixture
 cleanup, and local CI-policy tests passed 69 with 1 platform skip.
+
+## Same-pin failure isolation
+
+- Queue preparation, issued receipts and private rejections are tied to the
+  attempt's session and transport. A lost acknowledgment, host loss or
+  cancellation of an issued draft preserves it for manual review and keeps it
+  out of both automatic FIFO and the generic Enter shortcut. The UI warns
+  that a deliberate resend can duplicate execution. A never-issued draft
+  remains distinguishable and can still be withdrawn.
+- Local stop does `abort` then `clear_queue` on the captured transport,
+  rechecking the worker/session identity after each reply before recovering
+  drafts or marking an external task stopped. An edit with an ambiguous
+  issued prompt cannot restore the previous leaf on either transport. A
+  confirmed rejection can use the existing restore path only while the worker,
+  stop revision and permission remain valid.
+- The v018 authoritative user event still identifies input by content, not a
+  durable attempt ID. This work rejects cross-generation receipts; it does
+  not claim exact same-generation matching for identical inputs, nor
+  exactly-once execution after an explicit resend.
+- Windows build/typecheck and 439 source contracts passed across session
+  runtimes, queues, cold submission, remote/external routing, resident
+  lifecycle, permissions, import and attachment references. The native
+  Electron `verify-send-queue.mjs` also passed against the changed Desktop
+  source build with a copy of the old package runtime, once on each v018
+  route. It checked real FIFO/steering, the manual resend warning, another
+  successful run without replay, host/child termination, and local withdrawal
+  after disconnect. The resident verifier requires a matching process owned
+  by the isolated Electron fixture before injecting failure.
+  Use `DESKTOP_VERIFY_CWD` for the staged source runtime and
+  `DFSC_QUEUE_EVIDENCE` for a new evidence directory; the v018 Windows
+  source preview selects resident via `DFSC_RESIDENT_EXECUTOR=1`.
+
+## Architecture work still gated
 
 Mode migration is not yet implemented. The old configuration switch, BVR and
 Cron exclusions, branch bypass, one-engine routing and Windows Job verifier

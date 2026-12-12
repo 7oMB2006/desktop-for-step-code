@@ -264,7 +264,7 @@ for (const change of ['pause-resume', 'clear', 'recover'] as const) {
     assert.deepEqual(requests, []);
     assert.equal(events.includes('dispatching'), false);
     assert.equal(events.includes('unknown'), false);
-    assert.equal(errors.length, 1);
+    assert.equal(errors.length, change === 'pause-resume' ? 1 : 0);
     if (change !== 'clear') assert.equal(queue.withdraw(worker, id), true);
     assert.equal(worker.submissions, 0);
     assert.equal(worker.operations, 0);
@@ -569,6 +569,135 @@ test('a dead child releases waiting receipts for local withdrawal', async () => 
   queue.remove(worker, first, 1);
   assert.equal(worker.queued, false);
 });
+
+test('a lost prompt receipt or disconnected host never automatically replays the issued draft', async () => {
+  for (const loss of ['reply', 'host'] as const) {
+    const { worker, requests } = fixture({ consume: false });
+    const events: [string, string][] = [];
+    const queue = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)), undefined,
+      undefined, (_worker, id, event) => events.push([id, event]));
+    worker.state = { ...worker.state!, sessionId: 'original' };
+    const old = worker.rpc;
+    const request = old.request;
+    old.request = async (...args) => {
+      await request(...args);
+      if (loss === 'reply') throw new Error('Reply was lost');
+      return {};
+    };
+    const draft = queue.enqueue(worker, 'issued', { message: 'issued' });
+    if (loss === 'reply') await assert.rejects(queue.steer(worker, draft, 0), /Reply was lost/);
+    else {
+      await queue.steer(worker, draft, 0);
+      worker.status = 'disconnected';
+      queue.recover(worker);
+    }
+    const fresh = queue.enqueue(worker, 'never issued', { message: 'never issued' });
+    worker.rpc = { ...old, request };
+    worker.status = 'connected'; worker.busy = false;
+    queue.resumed(worker);
+    await queue.drain(worker);
+    assert.deepEqual(requests.map(input => input.args.message), ['issued', 'never issued']);
+    assert.deepEqual(events, [[draft, 'dispatching'], [draft, 'unknown'], [fresh, 'dispatching']]);
+    assert.equal(queue.delivered(worker, 'issued'), false);
+    assert.equal(queue.delivered(worker, 'never issued'), true);
+    assert.deepEqual(queue.list(worker).map(row => [row.id, row.sending, row.retry]), [[draft, false, 'unknown']]);
+    assert.equal(queue.firstSendable(worker), undefined);
+  }
+});
+
+test('prepared queue input cannot cross a transport replacement, and another worker can still drain', async () => {
+  const first = fixture({ consume: false }), peer = fixture({ consume: false });
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const queue = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)), undefined,
+    async worker => { if (worker === first.worker) await hold; });
+  first.worker.state = { ...first.worker.state!, sessionId: 'original' };
+  first.worker.busy = false; peer.worker.busy = false;
+  const id = queue.enqueue(first.worker, 'held', { message: 'held' });
+  const draining = queue.drain(first.worker);
+  const old = first.worker.rpc;
+  first.worker.rpc = { ...old, request: async () => assert.fail('Stale input crossed to the replacement') };
+  queue.enqueue(peer.worker, 'peer', { message: 'peer' });
+  await queue.drain(peer.worker);
+  release();
+  await draining;
+  await tick();
+  assert.deepEqual(first.requests, []);
+  assert.deepEqual(peer.requests.map(input => input.args.message), ['peer']);
+  assert.equal(queue.list(first.worker)[0].id, id);
+});
+
+test('an identical text event from a replacement transport cannot consume the old queue receipt', async () => {
+  const { worker, queue } = fixture({ consume: false });
+  worker.state = { ...worker.state!, sessionId: 'same-saved-session' };
+  const id = queue.enqueue(worker, 'same', { message: 'same' });
+  await queue.steer(worker, id, 0);
+  const old = worker.rpc;
+  worker.rpc = { ...old };
+  assert.equal(queue.delivered(worker, 'same'), false);
+  assert.equal(queue.list(worker)[0].id, id);
+  worker.rpc = old;
+  assert.equal(queue.delivered(worker, 'same'), true);
+});
+
+for (const stage of ['abort', 'clear_queue', 'recover-only'] as const) {
+  test(`late ${stage} settlement cannot recover drafts or stop a replacement or a peer`, async () => {
+    const first = fixture({ consume: false }), peer = fixture({ consume: false });
+    const worker = first.worker;
+    const queue = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)));
+    worker.state = { ...worker.state!, sessionId: 'original' };
+    peer.worker.state = { ...peer.worker.state!, sessionId: 'peer' };
+    const calls: string[] = [];
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const original = worker.rpc;
+    original.request = async type => {
+      calls.push(type);
+      if (type === stage || stage === 'recover-only' && type === 'clear_queue') await held;
+      return {};
+    };
+    const draft = queue.enqueue(worker, 'first', { message: 'first' });
+    const peerDraft = queue.enqueue(peer.worker, 'peer', { message: 'peer' });
+    worker.busy = false;
+    await queue.steer(worker, draft, 0);
+    await queue.steer(peer.worker, peerDraft, 0);
+    let stopped = false;
+    const cancelling = assert.rejects(queue.recoverConnected(worker, () => true, stage !== 'recover-only',
+      () => { stopped = true; }), /runtime changed/);
+    await Promise.resolve();
+    if (stage === 'recover-only') worker.state = { ...worker.state!, sessionId: 'replacement' };
+    else worker.rpc = { ...original, request: async () => assert.fail('Cancellation touched replacement') };
+    release();
+    await cancelling;
+    assert.deepEqual(calls, ['prompt', ...(stage === 'recover-only' ? [] : ['abort']), ...(stage === 'abort' ? [] : ['clear_queue'])]);
+    assert.equal(stopped, false);
+    assert.equal(queue.list(worker)[0].sending, true);
+    assert.equal(queue.list(peer.worker)[0].sending, true);
+    assert.deepEqual(peer.requests.map(input => input.type), ['prompt']);
+  });
+}
+
+test('successful scoped stop releases only its draft and requires deliberate resend', async () => {
+  const first = fixture({ consume: false }), peer = fixture({ consume: false });
+  const queue = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)));
+  const [draft, peerDraft] = [first, peer].map(({ worker }) => queue.enqueue(worker, 'same', { message: 'same' }));
+  await queue.steer(first.worker, draft, 0);
+  await queue.steer(peer.worker, peerDraft, 0);
+  first.worker.busy = false;
+  let stopped = 0;
+  await queue.recoverConnected(first.worker, () => true, true, () => { stopped++; });
+  assert.equal(stopped, 1);
+  assert.deepEqual(first.requests.map(input => input.type), ['prompt', 'abort', 'clear_queue']);
+  assert.deepEqual(peer.requests.map(input => input.type), ['prompt']);
+  assert.equal(queue.list(first.worker)[0].retry, 'unknown');
+  assert.equal(queue.firstSendable(first.worker), undefined);
+  assert.equal(queue.delivered(first.worker, 'same'), false);
+  assert.equal(queue.delivered(peer.worker, 'same'), true);
+  await assert.rejects(queue.steer(first.worker, draft, 0), /has changed/);
+  await queue.steer(first.worker, draft, 1);
+  assert.equal(first.requests.filter(input => input.type === 'prompt').length, 2);
+});
+
 test('steering is blocked while abort and queue cancellation settle', async () => {
   const { worker, queue, requests } = fixture({ consume: false });
   const first = queue.enqueue(worker, 'later', { message: 'later' });

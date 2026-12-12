@@ -4694,11 +4694,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const entryId = text(args[0], 80);
       const message = text(args[1]);
       if (/^\s*\/_desktop_(?:retry|goal_input|init)\b/.test(message)) throw new Error('Reserved Desktop command');
+      const rpc = worker.rpc, sessionId = worker.state?.sessionId;
       worker.mutating = true;
       try { await runtimes.retryLatest(worker, entryId, message); }
       finally {
         worker.mutating = false;
-        void pluginHosts.attach(worker).catch(() => {});
+        if (runtimes.workers.get(worker.id) === worker && worker.rpc === rpc && worker.state?.sessionId === sessionId
+          && worker.status === 'connected') void pluginHosts.attach(worker).catch(() => {});
       }
       return null;
     }
@@ -4947,7 +4949,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           return { freshSession: await openFresh() };
         } finally { worker.mutating = false; }
       }
-      const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover'].includes(type);
+      const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover', 'clear_queue'].includes(type);
       if (mutating) worker.mutating = true;
       let submitted = false;
       let restoreReview: (() => void) | undefined;
@@ -5009,20 +5011,21 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           externalTasks.event(worker, { type: 'desktop_ui_expired', runtimeId: worker.id });
           return null;
         }
-        const allowed = ['prompt', 'abort', 'clear_queue', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
-        if (type === 'queue_recover') {
+        const allowed = ['prompt', 'abort', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
+        const registered = () => runtimes.workers.get(worker.id) === worker;
+        if (type === 'queue_recover' || type === 'clear_queue') {
           if (worker.busy || worker.submissions || worker.stopping || worker.state?.isCompacting || worker.pendingUI.size)
             throw new Error('Wait for this session to stop');
-          await rpc.request('clear_queue');
-          pendingMessages.recover(worker);
+          await pendingMessages.recoverConnected(worker, registered);
           return;
         }
         if (type === 'queue_steer_first') {
-          const first = pendingMessages.list(worker).find(item => !item.sending);
+          const first = pendingMessages.firstSendable(worker);
           if (first) {
             if (worker.state?.sessionId) composers.assertNoPasteRecovery({ sessionId: worker.state.sessionId });
             await pendingMessages.steer(worker, first.id, first.version);
-          }
+          } else if (pendingMessages.list(worker).some(item => !item.sending && item.retry))
+            return { requiresManualResend: true };
           return;
         }
         if (['queue_edit', 'queue_remove', 'queue_steer'].includes(type)) {
@@ -5109,7 +5112,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         if (type === 'compact') await runtimes.assertIdle(worker);
         if (type === 'abort') {
-          worker.stopping = true; worker.interrupted = true; pendingMessages.pause(worker);
+          worker.stopping = true; worker.interrupted = true; worker.stopRevision = (worker.stopRevision ?? 0) + 1;
+          pendingMessages.pause(worker);
           desktopHookBridge.interrupt(worker);
           localPreviewRuns.delete(worker);
           browser?.stopPlaywright(worker.id);
@@ -5142,16 +5146,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
-            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
+            // Confirm both commands on the same session and transport before releasing drafts.
+            const submission = type === 'abort' ? pendingMessages.recoverConnected(worker, registered, true, () => externalTasks.locallyStopped(worker))
+              : type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;
             if (type === 'prompt') { restoreReview = undefined; runtimes.publishLaunch(worker); }
-          }
-          if (type === 'abort') {
-            // Abort waits for idle; clear accepted steers before making them editable.
-            await rpc.request('clear_queue');
-            pendingMessages.recover(worker);
-            externalTasks.locallyStopped(worker);
           }
           if (type === 'prompt' && Array.isArray(data.files)) for (const id of data.files) attachedFiles.delete(id);
           if (type === 'prompt') sessionTitles.accepted(worker, data.message);

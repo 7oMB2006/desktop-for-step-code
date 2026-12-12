@@ -2489,6 +2489,47 @@ test('resident retry restores the same generation only after a confirmed rejecti
     assert.equal(worker.submissions, 0);
   }
 });
+test('legacy retry does not navigate history or restore permissions after an ambiguous dispatch', async () => {
+  const { pool, transports, events, submitted } = retryFixture('uncertain');
+  const worker = await pool.open('node', 'step', 'cwd', {});
+  worker.permissionPreset = 'approve-for-me';
+  const previousSwitches = transports[0].calls.filter(type => type === 'switch_session').length;
+  await assert.rejects(pool.retryLatest(worker, 'u2', 'edited'), /Runtime timed out/);
+  assert.equal(worker.leafId, 'a1');
+  assert.equal(transports[0].calls.filter(type => type === 'switch_session').length, previousSwitches);
+  assert.equal(events.filter(event => event.type === 'desktop_history').length, 1);
+  assert.deepEqual(submitted, [{ message: 'edited', images: [{ type: 'image', data: 'fixture', mimeType: 'image/png' }] }]);
+  assert.equal(worker.submissions, 0);
+});
+for (const change of ['transport', 'completed stop', 'permission'] as const) {
+  test(`a rejected retry cannot restore the old leaf after ${change} changes`, async () => {
+    const { pool, transports, events } = retryFixture('rejected');
+    const worker = await pool.open('node', 'step', 'cwd', {});
+    worker.permissionPreset = 'approve-for-me';
+    const transport = transports[0], oldRequest = transport.request;
+    transport.request = async (type, args) => {
+      try { return await oldRequest(type, args); }
+      catch (error) {
+        if (type !== 'prompt' || args?.message !== 'edited') throw error;
+        transport.request = async (name, value) => {
+          const reply = await oldRequest(name, value);
+          if (name === 'get_entries') {
+            if (change === 'transport') worker.rpc = new Transport(() => {}, 'replacement');
+            if (change === 'completed stop') worker.stopRevision = 1;
+            if (change === 'permission') worker.permissionPreset = 'ask';
+          }
+          return reply;
+        };
+        throw error;
+      }
+    };
+    const previousSwitches = transport.calls.filter(type => type === 'switch_session').length;
+    await assert.rejects(pool.retryLatest(worker, 'u2', 'edited'), /Submission rejected/);
+    assert.equal(transport.calls.filter(type => type === 'switch_session').length, previousSwitches);
+    assert.equal(events.filter(event => event.type === 'desktop_history').length, 1);
+    assert.equal(worker.submissions, 0);
+  });
+}
 test('rejected retry resets hosted leases and rebinds the restored startup epoch before model and host readiness', { timeout: 10000 }, async t => {
   const steps: string[] = [];
   let release!: () => void;

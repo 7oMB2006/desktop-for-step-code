@@ -2553,7 +2553,9 @@ function App() {
       if (pendingSend) await pendingSend;
       if (!runtimeId || runtimeId !== viewId.current || hasUnresolvedPaste() || view.current.draft.trim()
         || view.current.attachments.length || view.current.quotes.length) return;
-      await bridge!.command('queue_steer_first', undefined, runtimeId);
+      const result = await bridge!.command('queue_steer_first', undefined, runtimeId);
+      if (runtimeId === viewId.current && result?.requiresManualResend)
+        setError(t('重发需在队列中选定具体消息。', 'Select the specific queued message to resend it.'));
     } catch (error) { if (runtimeId === viewId.current) setError(String(error instanceof Error ? error.message : error)); }
   };
   const branchMessage = async (message: Message) => {

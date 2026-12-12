@@ -8,13 +8,17 @@ import type { HookOrigin } from '../src/hook-runtime-contract';
 type Source = Extract<HookOrigin, 'queue' | 'remote' | 'external'>;
 interface Attempt {
   id: string;
-  binding?: { rpc: SessionRuntime['rpc']; sessionId?: string };
+  rpc: SessionRuntime['rpc'];
+  sessionId?: string;
+  issued?: boolean;
   rejected?: boolean;
 }
 interface Entry extends PendingMessage {
   payload: Record<string, unknown>; files: string[]; bytes: number; source: Source;
-  dispatched?: boolean; attempt?: Attempt; hookRejected?: boolean;
+  dispatched?: boolean; attempt?: Attempt;
 }
+const sameAttemptOwner = (worker: SessionRuntime, attempt: Attempt) =>
+  worker.rpc === attempt.rpc && worker.state?.sessionId === attempt.sessionId;
 export type QueueReceiptEvent = 'delivered' | 'removed' | 'dispatching' | 'unknown' | 'rejected';
 export function promptNeedsQueue(worker: Pick<SessionRuntime, 'busy' | 'submissions' | 'state'>) {
   return worker.busy || worker.submissions > 0 || Boolean(worker.state?.isCompacting);
@@ -37,7 +41,12 @@ export class PendingMessages {
       = (worker, payload, _valid, dispatched) => { dispatched(); return worker.rpc.request('prompt', payload, 600000); },
   ) {}
   list(worker: SessionRuntime): PendingMessage[] {
-    return (this.entries.get(worker) ?? []).map(({ id, message, attachmentCount, version, sending, steered }) => ({ id, message, attachmentCount, version, sending, ...(steered ? { steered } : {}) }));
+    return (this.entries.get(worker) ?? []).map(({ id, message, attachmentCount, version, sending, steered, retry }) =>
+      ({ id, message, attachmentCount, version, sending, ...(steered ? { steered } : {}), ...(retry ? { retry } : {}) }));
+  }
+  firstSendable(worker: SessionRuntime) {
+    const entry = this.entries.get(worker)?.find(item => !item.sending && !item.retry);
+    return entry && { id: entry.id, version: entry.version };
   }
   publish(worker: SessionRuntime) {
     worker.queued = Boolean(this.entries.get(worker)?.length);
@@ -85,13 +94,36 @@ export class PendingMessages {
     this.paused.add(worker);
     this.revisions.set(worker, (this.revisions.get(worker) ?? 0) + 1);
   }
+  async recoverConnected(worker: SessionRuntime, registered: () => boolean, stop = false, stopped = () => {}) {
+    const rpc = worker.rpc, sessionId = worker.state?.sessionId;
+    const assertCurrent = () => {
+      if (!registered() || worker.status !== 'connected' || worker.rpc !== rpc || worker.state?.sessionId !== sessionId)
+        throw new Error('Session runtime changed before queue cancellation settled');
+    };
+    assertCurrent();
+    let result: unknown;
+    if (stop) {
+      result = await rpc.request('abort');
+      assertCurrent();
+    }
+    await rpc.request('clear_queue');
+    assertCurrent();
+    this.recover(worker);
+    if (stop) stopped();
+    return result;
+  }
   // The caller must first clear upstream queues or confirm the child is gone.
   recover(worker: SessionRuntime) {
     if (worker.busy && worker.status === 'connected') throw new Error('Wait for the session to stop before recovering messages');
     this.pause(worker);
     for (const entry of this.entries.get(worker) ?? []) {
       if (!entry.sending) continue;
+      const issued = entry.attempt?.issued;
       entry.attempt = undefined; entry.sending = false; entry.steered = false; entry.version++;
+      if (issued) {
+        entry.retry = 'unknown';
+        this.receipt(worker, entry.id, 'unknown');
+      }
     }
     this.publish(worker);
   }
@@ -102,7 +134,8 @@ export class PendingMessages {
   delivered(worker: SessionRuntime, content: unknown, timestamp?: number, notify = true) {
     const message = typeof content === 'string' ? content : Array.isArray(content)
       ? content.filter(block => block?.type === 'text').map(block => block.text ?? '').join('\n') : '';
-    const entry = this.entries.get(worker)?.find(item => item.sending && item.payload.message === message);
+    const entry = this.entries.get(worker)?.find(item => item.sending && item.payload.message === message
+      && item.attempt?.issued && sameAttemptOwner(worker, item.attempt));
     if (entry) {
       if (entry.steered && timestamp !== undefined) {
         const stamps = this.steeredMessages.get(worker) ?? new Set<number>();
@@ -117,11 +150,11 @@ export class PendingMessages {
   }
   rejected(worker: SessionRuntime, id: string) {
     const entry = this.entries.get(worker)?.find(item => item.sending && item.attempt?.id === id);
-    const attempt = entry?.attempt, binding = attempt?.binding;
-    if (!entry || !attempt || !binding?.sessionId || binding.rpc !== worker.rpc || binding.sessionId !== worker.state?.sessionId)
+    const attempt = entry?.attempt;
+    if (!entry || !attempt?.issued || !attempt.sessionId || !sameAttemptOwner(worker, attempt))
       return false;
     // The rejected draft stays in place but requires a fresh, explicit send.
-    attempt.rejected = true; entry.attempt = undefined; entry.hookRejected = true;
+    attempt.rejected = true; entry.attempt = undefined; entry.retry = 'rejected';
     entry.sending = false; entry.steered = false; entry.version++;
     this.publish(worker);
     this.receipt(worker, entry.id, 'rejected');
@@ -153,11 +186,11 @@ export class PendingMessages {
   }
   resumed(worker: SessionRuntime) { this.paused.delete(worker); }
   async drain(worker: SessionRuntime) {
-    if (this.draining.has(worker) || this.paused.has(worker) || !worker.queued || worker.busy || worker.failed || worker.interrupted || worker.submissions || worker.mutating || worker.modelUnavailable || worker.state?.isCompacting || worker.pendingUI?.size || worker.status !== 'connected') return;
+    if (this.draining.has(worker) || this.paused.has(worker) || !worker.queued || worker.busy || worker.failed || worker.interrupted || worker.stopping || worker.submissions || worker.mutating || worker.modelUnavailable || worker.state?.isCompacting || worker.pendingUI?.size || worker.status !== 'connected') return;
     if (this.entries.get(worker)?.some(item => item.sending)) return;
     this.draining.add(worker);
     try {
-      const entry = this.entries.get(worker)?.find(item => !item.sending && !item.hookRejected);
+      const entry = this.entries.get(worker)?.find(item => !item.sending && !item.retry);
       if (entry) await this.dispatch(worker, entry, false);
     } catch (error) { this.pause(worker); this.failed(worker, error); }
     finally { this.draining.delete(worker); }
@@ -165,13 +198,15 @@ export class PendingMessages {
   private async dispatch(worker: SessionRuntime, entry: Entry, steer: boolean) {
     this.assertQueueable(entry.message, entry.payload, entry.files);
     const revision = this.revisions.get(worker), version = entry.version;
-    const attempt: Attempt = { id: randomUUID() };
+    const attempt: Attempt = { id: randomUUID(), rpc: worker.rpc, sessionId: worker.state?.sessionId };
+    const current = () => sameAttemptOwner(worker, attempt);
     const ownsEntry = () => this.entries.get(worker)?.includes(entry) && entry.attempt === attempt;
     entry.attempt = attempt;
     entry.sending = true; entry.steered = steer && worker.busy; worker.submissions++; worker.operations++; this.publish(worker);
     try {
       if (!worker.busy) await this.beforePrompt(worker, String(entry.payload.message ?? ''));
       // Preparation can outlive abort/recovery, clear, or a worker transition.
+      if (!current() && ownsEntry()) this.pause(worker);
       if (this.revisions.get(worker) !== revision || this.paused.has(worker)
         || !ownsEntry() || entry.version !== version || !entry.sending
         || worker.stopping || worker.mutating || worker.state?.isCompacting || worker.status !== 'connected'
@@ -183,24 +218,27 @@ export class PendingMessages {
         throw new Error('The selected model does not support images. The queued input was not sent; choose an image-capable model in Desktop.');
       await this.submit(worker, { ...entry.payload, ...(steer ? { streamingBehavior: 'steer' } : {}) },
         () => this.revisions.get(worker) === revision && !this.paused.has(worker)
-          && Boolean(ownsEntry()) && entry.version === version && Boolean(entry.sending)
+          && current() && Boolean(ownsEntry()) && entry.version === version && Boolean(entry.sending)
           && !worker.stopping && !worker.mutating && !worker.state?.isCompacting
           && (steer || !worker.busy && !worker.interrupted && !worker.failed),
         () => {
           // Only the actual prompt RPC makes remote withdrawal irreversible.
-          attempt.binding = { rpc: worker.rpc, sessionId: worker.state?.sessionId };
+          attempt.issued = true;
           entry.dispatched = true;
           this.receipt(worker, entry.id, 'dispatching');
         }, entry.source, attempt.id);
+      if (!current()) throw new Error('Session runtime changed before delivery settled');
       // RPC success means accepted for delivery, not consumed by the agent.
       // Only the authoritative user message event releases the pending receipt.
     } catch (error) {
       // A private rejection can arrive before this RPC settles or during a later retry.
-      if (attempt.rejected) return;
-      if (ownsEntry()) {
-        entry.attempt = undefined; entry.sending = false; this.pause(worker);
-        if (attempt.binding) this.receipt(worker, entry.id, 'unknown');
+      if (attempt.rejected || !ownsEntry()) return;
+      entry.attempt = undefined; entry.sending = false; entry.steered = false; this.pause(worker);
+      if (attempt.issued) {
+        entry.retry = 'unknown'; entry.version++;
+        this.receipt(worker, entry.id, 'unknown');
       }
+      if (!current()) return;
       throw error;
     } finally {
       worker.submissions--; worker.operations--; this.publish(worker);

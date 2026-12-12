@@ -107,8 +107,9 @@ For an Agent-started flow, the same tool opens a declared sidebar entry with
 waits for a terminal reply with `"request"`. A late SDK subscriber can read the
 current instruction using `host.context()`. Reply with `agent.frontend`, its
 instruction ID as `job`, and `status: "complete"`, `"cancel"`, or `"error"`.
-Receipts can include text and up to two small `.txt`, `.md`, `.json` or `.csv`
-files as name/text pairs. No local paths are accepted from the guest.
+Receipts can include text. Only `"complete"` may include an artifact or up
+to two small `.txt`, `.md`, `.json` or `.csv` files as name/text pairs. No
+local paths are accepted from the guest.
 
 While an Agent waits for a reply, `model.tts` in WAV mode may return an
 `artifact` handle along with the normal playback bytes. Pass that handle in

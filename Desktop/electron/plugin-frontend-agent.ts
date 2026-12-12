@@ -3,7 +3,7 @@ import type { RuntimeEvent } from '../src/contracts';
 import type { FrontendEvent, FrontendRequest } from '../src/plugin-frontend-capabilities.mjs';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import { hasScheduledCron } from './cron-state';
-import { FrontendFailure, type FrontendOperation } from './plugin-frontend-broker';
+import { FrontendFailure, isFrontendId, type FrontendOperation } from './plugin-frontend-broker';
 
 type RecordValue = Record<string, unknown>;
 export const frontendRecord = (value: unknown): value is RecordValue =>
@@ -25,21 +25,21 @@ export function frontendFields(value: unknown) {
 }
 
 export function frontendResult(value: unknown) {
-  if (!frontendRecord(value) || !['complete', 'cancel', 'error'].includes(String(value.status))
-    || Object.keys(value).some(key => !['job', 'status', 'text', 'files', 'artifact'].includes(key))
-    || typeof value.job !== 'string' || !/^[a-f0-9-]{36}$/u.test(value.job)
-    || value.text !== undefined && !boundedText(value.text, 4000)
-    || value.artifact !== undefined && (value.status !== 'complete' || typeof value.artifact !== 'string'
-      || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(value.artifact)))
+  if (!frontendRecord(value) || Object.keys(value).some(key => !['job', 'status', 'text', 'files', 'artifact'].includes(key)))
     throw fail('INVALID_REQUEST');
-  if (value.files !== undefined && (!Array.isArray(value.files) || value.files.length > 2
-    || value.status !== 'complete' || value.files.some(file => !frontendRecord(file)
+  const { job, status, text, files, artifact } = value;
+  if ((status !== 'complete' && status !== 'cancel' && status !== 'error') || !isFrontendId(job)
+    || text !== undefined && !boundedText(text, 4000)
+    || status !== 'complete' && (files !== undefined || artifact !== undefined)
+    || artifact !== undefined && !isFrontendId(artifact))
+    throw fail('INVALID_REQUEST');
+  if (files !== undefined && (!Array.isArray(files) || files.length > 2
+    || Array.from(files).some(file => !frontendRecord(file)
       || Object.keys(file).length !== 2 || typeof file.name !== 'string'
       || !/^[\w-]{1,64}\.(?:txt|md|json|csv)$/u.test(file.name)
       || typeof file.text !== 'string' || Buffer.byteLength(file.text) > 6000 || file.text.includes('\0'))))
     throw fail('INVALID_REQUEST');
-  return { job: value.job, status: value.status as 'complete' | 'cancel' | 'error', text: value.text as string | undefined,
-    files: value.files as { name: string; text: string }[] | undefined, artifact: value.artifact as string | undefined };
+  return { job, status, text, files: files as { name: string; text: string }[] | undefined, artifact };
 }
 
 type Result = Omit<ReturnType<typeof frontendResult>, 'job' | 'artifact'>;
@@ -80,7 +80,8 @@ export class PluginFrontendAgent {
     const current = () => !lifetime.aborted && run.valid() && !run.settled
       && this.active.get(worker) === run && !run.returned;
     if (!current()) throw fail('STALE_CONTEXT');
-    if (!frontendRecord(input) || Object.hasOwn(input, 'artifact')) throw fail('INVALID_REQUEST');
+    if (!frontendRecord(input) || Object.hasOwn(input, 'job') || Object.hasOwn(input, 'artifact'))
+      throw fail('INVALID_REQUEST');
     const { job: _job, artifact: _artifact, ...value } = frontendResult({ ...input, job: run.id });
     if (!await confirm(run.plugin, value, lifetime)) return { delivered: false, reason: 'denied' };
     if (!current()) throw fail('STALE_CONTEXT');

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PluginFrontendAgent } from '../electron/plugin-frontend-agent';
+import { frontendResult, PluginFrontendAgent } from '../electron/plugin-frontend-agent';
 import type { SessionRuntime, SessionRuntimes } from '../electron/session-runtimes';
 import type { FrontendEvent, FrontendPermission } from '../src/plugin-frontend-capabilities.mjs';
 
@@ -36,6 +36,28 @@ function lane() {
   return { worker, workers, agent, controller, start, event, events, prompts, rpcCalls };
 }
 
+test('frontend receipts require a literal status and canonical job and artifact IDs', () => {
+  const job = randomUUID(), artifact = randomUUID();
+  for (const status of [['complete'], ['cancel'], ['error'], 'Complete', '', null, undefined, 1])
+    assert.throws(() => frontendResult({ job, status }), { code: 'INVALID_REQUEST' });
+  for (const bad of ['-'.repeat(36), job.replaceAll('-', ''), `${job}\n`, [job]])
+    assert.throws(() => frontendResult({ status: 'complete', job: bad }), { code: 'INVALID_REQUEST' });
+  assert.throws(() => frontendResult({ ...output, job, artifact: '-'.repeat(36) }), { code: 'INVALID_REQUEST' });
+  assert.deepEqual(frontendResult({ ...output, job, artifact }), { ...output, job, artifact });
+});
+
+test('only completed receipts can include files or artifacts', () => {
+  const job = randomUUID(), artifact = randomUUID();
+  for (const status of ['cancel', 'error']) {
+    assert.equal(frontendResult({ job, status, text: 'Operation did not finish' }).status, status);
+    assert.throws(() => frontendResult({ job, status, files: [] }), { code: 'INVALID_REQUEST' });
+    assert.throws(() => frontendResult({ job, status, artifact }), { code: 'INVALID_REQUEST' });
+  }
+  for (const files of [Array(1), [null], [{ name: '../notes.txt', text: 'note' }],
+    [{ name: 'notes.txt', text: 'note', path: '/private' }], Array(3).fill(output.files[0])])
+    assert.throws(() => frontendResult({ job, status: 'complete', files }), { code: 'INVALID_REQUEST' });
+});
+
 test('a frontend task accepts only an explicitly shared result from its own Agent turn', async () => {
   const { agent, worker, event, events, prompts, start, controller } = lane();
   const result = start('agent.task', { title: 'Analyze', fields: { count: 2 } });
@@ -46,6 +68,10 @@ test('a frontend task accepts only an explicitly shared result from its own Agen
   event('agent_start');
   event('tool_execution_start');
   await assert.rejects(agent.respond(lane().worker, output, controller.signal, async () => true), { code: 'UNAVAILABLE' });
+  for (const invalid of [{ ...output, status: ['complete'] }, { ...output, job: randomUUID() }])
+    await assert.rejects(agent.respond(worker, invalid, controller.signal, async () => {
+      assert.fail('A malformed result must not reach the share prompt');
+    }), { code: 'INVALID_REQUEST' });
   assert.deepEqual(await agent.respond(worker, output, controller.signal, async (recipient, value) => {
     assert.equal(recipient, plugin);
     assert.deepEqual(value, output);

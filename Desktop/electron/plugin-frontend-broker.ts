@@ -58,7 +58,7 @@ type Prepare = (binding: FrontendBinding, request: FrontendRequest) => FrontendO
 const reject = (error: FrontendError): FrontendReply<never> => ({ ok: false, error });
 const refusal = (error: unknown) => error instanceof FrontendFailure ? error.code : 'PROVIDER_FAILED';
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
-const validId = (id: unknown): id is string => typeof id === 'string' && idPattern.test(id);
+export const isFrontendId = (id: unknown): id is string => typeof id === 'string' && id.length === 36 && idPattern.test(id);
 const maxRequests = 512;
 const maxConcurrent = 8;
 const maxInputBytes = 24 * 1024 * 1024;
@@ -68,7 +68,7 @@ function requestFrom(value: unknown): FrontendRequest | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const { version, id, permission, input } = value as Partial<FrontendRequest>;
   if (Object.keys(value).length !== 4 || version !== FRONTEND_API_VERSION
-    || !Object.hasOwn(value, 'input') || !validId(id) || !frontendPermission(permission)) return;
+    || !Object.hasOwn(value, 'input') || !isFrontendId(id) || !frontendPermission(permission)) return;
   try {
     if (Buffer.byteLength(JSON.stringify(input)) > maxInputBytes) return;
   } catch { return; }
@@ -207,7 +207,7 @@ export class PluginFrontendBroker {
     for (const [id, view] of this.views) if (match(view.binding)) this.revoke(id);
   }
   cancel(id: string, request: unknown): FrontendReply {
-    if (!validId(request)) return reject('INVALID_REQUEST');
+    if (!isFrontendId(request)) return reject('INVALID_REQUEST');
     const view = this.lookup(id);
     if (!view) return reject('STALE_CONTEXT');
     const pending = view.requests.get(request);

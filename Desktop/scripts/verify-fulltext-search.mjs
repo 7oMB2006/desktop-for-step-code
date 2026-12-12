@@ -287,7 +287,7 @@ try {
     assert.equal(await panel.isVisible(), false, 'failed startup retains the selected reading instead of returning to the previous runtime');
     assert.equal(await page.locator('.window-session-title').textContent(), 'Saved main');
     const model = page.locator('.composer-tools .model-effort');
-    assert.equal(await model.getAttribute('data-selection'), 'unconfirmed');
+    assert.equal(await model.getAttribute('data-selection'), 'unavailable');
     assert.equal(await model.locator('.model-effort-name').textContent(), '模型未就绪');
     assert.equal(await model.locator('.model-effort-loading-icon').count(), 0);
     assert.equal(await page.locator('.composer-tools').locator(':is(button, input, select, [tabindex]):not(:disabled)').count(),

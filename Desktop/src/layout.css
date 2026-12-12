@@ -760,7 +760,6 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 .composer-tools { min-height: 40px; gap: 4px; padding: 3px 10px 9px; }
 .permission-picker { position: relative; flex-shrink: 0; }
 .permission-trigger { height: 29px; min-height: 29px; max-width: 160px; gap: 6px; padding: 3px 8px; border: 0; background: transparent; font-size: 12px; }
-.composer-wrap .composer-tools > .permission-picker > .permission-trigger { width: 132px; justify-content: flex-start; }
 .permission-trigger.permission-full-access { color: oklch(.49 .15 55); }
 :root[data-theme=dark] .permission-trigger.permission-full-access { color: oklch(.78 .13 70); }
 .permission-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -824,8 +823,6 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
 @keyframes app-tooltip-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
 .model-effort { position: relative; min-width: 0; max-width: min(280px, 60%); }
 .model-effort-trigger { display: flex; align-items: center; gap: 8px; height: 29px; min-height: 29px; max-width: 100%; padding: 3px 10px; border: 0; border-radius: 6px; background: var(--surface); font-size: 12px; }
-.composer-wrap .composer-tools > .model-effort { flex: 0 1 176px; }
-.composer-wrap .composer-tools > .model-effort > .model-effort-trigger { width: 100%; }
 .model-effort-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-effort-level { flex-shrink: 0; color: var(--muted); }
 .model-effort-popover {

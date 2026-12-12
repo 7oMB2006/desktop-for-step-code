@@ -586,10 +586,13 @@ window cancels until dispatch; a dispatched request is never replayed
 automatically. An unconfirmed reply must be reviewed before restoring the
 draft. The pending draft is in memory like other composer drafts; explicit app
 quit warns that unresolved input will not survive. No permissions, commands or
-new file imports run from the preview. The read-only model row shows verified
-saved identity when available, not execution readiness. Summary alone can
-open during navigation; only verified target history is shown until binding.
-Do not dim or disable the whole composer to express execution startup.
+new file imports run from the preview. Full Access never auto-sends a cold
+draft; retain it for a manual send after readiness. Use the same toolbar
+components and resting paint through binding. Show only the target's known
+model, effort, permission and context usage. An unknown value stays neutral;
+it does not spin or borrow from another conversation. Preparing Send does
+not visually dim the rest of the toolbar. Summary alone can open during
+navigation; only verified target history is shown until binding.
 
 The sidebar Schedules icon toggles its view without replacing the active
 conversation or its draft. Its pressed state and return tooltip reflect the
@@ -908,10 +911,11 @@ Saved model and effort are per-target, independently resolved from explicit
 selections on the active branch. The preview stops spinning as soon as the
 bounded lookup settles. Without a saved value, report it as unconfirmed until
 the runtime supplies it. The standard composer toolbar stays mounted across
-reading and runtime bind. Attachment, permission and model controls keep their
-slots while disabled during startup. Show only permission confirmed for that
-target runtime and a friendly name matched by provider and model identity;
-an unknown value stays neutral. The preview does not grant execution readiness.
+reading and runtime bind, with the original control sizes and interactions.
+While startup blocks edits, a confirmed target permission keeps its usual
+color without waiting for the model preview. Display only the target model
+and effort; an unknown value stays neutral. The preview does not grant
+execution readiness.
 If the bound session's saved model is unavailable, the model picker can select
 a replacement without making the composer ready to send.
 

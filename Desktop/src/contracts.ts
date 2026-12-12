@@ -44,9 +44,9 @@ export interface Snapshot { statusAccount?: StatusAccount }
 export interface Snapshot { estimate?: import('./usage-estimates').SessionEstimate; quitReview?: import('./quit-confirmation').QuitReviewState }
 export interface Session { id: string; path: string; cwd: string; workspacePath?: string; name?: string; automaticTitle?: string; firstMessage: string; created?: string; modified: string; messageCount: number; independent?: boolean }
 export interface SessionReading { sessionId: string; version?: string; messages: Message[]; modelChanges?: ModelChange[] }
-export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider'>; modelName?: string; thinkingLevel?: string; permissionPreset?: PermissionPreset; unavailable?: boolean }
+export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider'>; modelName?: string; thinkingLevel?: string; thinkingServiceDefault?: boolean; permissionPreset?: PermissionPreset; contextUsage?: SessionStats['contextUsage']; unavailable?: boolean }
 export type ColdSubmissionStatus = 'waiting' | 'submitting' | 'uncertain' | 'accepted' | 'cancelled' | 'restored' | 'discarded' | 'failed';
-export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission';
+export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission' | 'full-access';
 export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus; reason?: ColdSubmissionFailure }
 export interface SessionReadingUnavailable {
   sessionId: string;
@@ -101,6 +101,7 @@ export interface Preferences {
   workspaceSessionProjects?: Record<string, string | null>;
 }
 export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
+export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
 export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }

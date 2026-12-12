@@ -825,9 +825,12 @@ async function persistAuth(next: Record<string, unknown>) {
   authData = next;
 }
 const emit = (event: unknown) => {
-  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('runtime-event', event);
-  if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', event);
-  pluginWindows?.broadcast(event as { type: string; [key: string]: unknown });
+  const message = event as { type: string; [key: string]: unknown };
+  const rendererEvent = message.type === 'desktop_runtimes' || message.type === 'desktop_permission'
+    ? { ...message, residentPermissionPresets: residentPermissionPresets() } : message;
+  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('runtime-event', rendererEvent);
+  if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', rendererEvent);
+  pluginWindows?.broadcast(message);
 };
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
@@ -844,30 +847,41 @@ function detachColdNavigation(surface: Surface) {
   }
   coldNavigations.delete(surface);
 }
+const residentSelection = (worker: SessionRuntime) => worker.status === 'connected' && !worker.cronGated && !worker.mobileProposal;
+// Presentation only. Cold admission still checks the bound runtime independently.
+function residentPermissionPresets(): NonNullable<Snapshot['residentPermissionPresets']> {
+  return [...runtimes.workers.values()].flatMap(worker => {
+    const sessionId = worker.state?.sessionId, preset = worker.permissionPreset;
+    return sessionId && residentSelection(worker) && !worker.stopping && isPermissionPreset(preset) ? [{ sessionId, preset }] : [];
+  });
+}
 async function savedSelection(id: string, signal: AbortSignal): Promise<SessionSelectionPreview> {
   const target = cachedSessions().find(value => value.id === id);
-  const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id
-    && value.status === 'connected' && !value.cronGated && !value.mobileProposal);
+  const worker = [...runtimes.workers.values()].find(value => value.state?.sessionId === id && residentSelection(value));
   if (worker) {
     const model = worker.modelUnavailable?.model ?? worker.state?.model;
-    return { sessionId: id, model: model && { id: model.id, provider: model.provider }, modelName: friendlyModelName(model),
+    return { sessionId: id, model: model && { id: model.id, provider: model.provider }, ...previewModelPresentation(model),
       thinkingLevel: worker.modelUnavailable ? undefined : worker.state?.thinkingLevel, unavailable: Boolean(worker.modelUnavailable),
-      permissionPreset: worker.permissionPreset };
+      permissionPreset: worker.permissionPreset, contextUsage: worker.stats?.contextUsage };
   }
   return target?.path && !isChildSession(id) ? readSessionSelection(join(dataRoot, 'sessions'), target.path, id, signal) : { sessionId: id };
 }
-async function previewModelName(model: NonNullable<SessionSelectionPreview['model']>, sessionId: string, signal: AbortSignal) {
+function previewModelPresentation(model?: Model) {
+  const display = model && providerModelNames([model], appliedAuthData)[0];
+  return { modelName: friendlyModelName(display), thinkingServiceDefault: display?.thinkingServiceDefault };
+}
+async function savedModelPresentation(model: NonNullable<SessionSelectionPreview['model']>, sessionId: string, signal: AbortSignal) {
   const auth = appliedAuthData;
   const matching = (item: Pick<Model, 'id' | 'provider'>) => item.provider === model.provider && item.id === model.id;
   const configured = providerInfos(auth).find(provider => provider.enabled && provider.id === model.provider)
     ?.models.find(item => item.id === model.id);
-  if (configured) return friendlyModelName({ ...model, name: configured.name });
+  if (configured) return previewModelPresentation({ ...model, name: configured.name });
   const target = cachedSessions().find(value => value.id === sessionId);
   if (!target || signal.aborted || providerApplyFailed) return;
   try {
     const { models } = await admin.request('session_options', { cwd: target.cwd }, 1000);
     if (signal.aborted || auth !== appliedAuthData || providerApplyFailed) return;
-    return friendlyModelName((models as Model[]).find(matching));
+    return previewModelPresentation((models as Model[]).find(matching));
   } catch { return undefined; }
 }
 const rendererGenerations = new Map<number, number>();
@@ -2749,6 +2763,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
   return {
     windowPresentation: presentations[surface].get(composerKey(draft ? { draftId: draft.id } : worker?.state?.sessionId ? { sessionId: worker.state.sessionId } : undefined)),
     windowPresentationRevision: presentationRevisions[surface],
+    residentPermissionPresets: residentPermissionPresets(),
     firstRun: { required: firstRun.required },
     quitReview: quitReview.state,
     runtimeExecution: surface === 'main' ? runtimeExecution?.snapshot() : undefined,
@@ -2888,7 +2903,7 @@ function commitSessionNavigation(worker: SessionRuntime, value: Snapshot, surfac
   }
   return { ...value, windowPresentation: presentations[surface].get(composerKey({ sessionId: worker.state!.sessionId! })),
     windowPresentationRevision: presentationRevisions[surface],
-    runtimes: runtimes.summaries(), unreadSessionIds: [...runtimes.unreadSessionIds] };
+    runtimes: runtimes.summaries(), unreadSessionIds: [...runtimes.unreadSessionIds], residentPermissionPresets: residentPermissionPresets() };
 }
 async function decorateSessionMessages(id: string, cwd: string, messages: Message[]) {
   return hydrateWorkflowHistory(cwd, await conversationTiming.decorate(id, messages), await workflowBindings.load(id));
@@ -6442,8 +6457,9 @@ else app.whenReady().then(async () => {
       if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
         return { sessionId: id };
       const preview = await coldNav.intent;
-      const modelName = preview.modelName ?? (preview.model && await previewModelName(preview.model, id, coldNav.previewAbort.signal));
-      return currentRenderer() && coldNavigations.get(surface) === coldNav ? { ...preview, modelName } : { sessionId: id };
+      const model = !preview.modelName && preview.model && !preview.unavailable
+        ? await savedModelPresentation(preview.model, id, coldNav.previewAbort.signal) : undefined;
+      return currentRenderer() && coldNavigations.get(surface) === coldNav ? { ...preview, ...model } : { sessionId: id };
     }
     if (method === 'coldSubmissionState' || method === 'coldCancel' || method === 'coldResolve') {
       const id = text(args[0], 300);
@@ -6481,6 +6497,10 @@ else app.whenReady().then(async () => {
           throw new Error('Target model is unavailable or changed');
         const rpc = worker.rpc, epoch = worker.startup?.startupEpoch, config = worker.startup?.configurationRevision;
         const preset = bound.permissionPreset;
+        if (preset === 'full-access') {
+          item.failure = 'full-access';
+          throw new Error('Send manually after Full Access is ready');
+        }
         const valid = () => {
           const launch = worker.launch;
           return !item.abort.signal.aborted && currentRenderer() && coldNavigations.get(surface) === coldNav

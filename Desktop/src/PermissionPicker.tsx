@@ -15,6 +15,7 @@ interface Props {
   language: 'zh' | 'en';
   disabled: boolean;
   supported: boolean;
+  preparing?: boolean;
   presetRestrictions?: Partial<Record<PermissionPreset, string>>;
   onSelect: (preset: PermissionPreset) => Promise<unknown>;
   onReview?: () => void;
@@ -24,7 +25,7 @@ interface Props {
   onLaunch?: (mode: LaunchMode, enabled: boolean) => Promise<unknown>;
 }
 
-export function PermissionPicker({ preset, language, disabled, supported, presetRestrictions, onSelect, onReview,
+export function PermissionPicker({ preset, language, disabled, supported, preparing, presetRestrictions, onSelect, onReview,
   launch = emptyLaunch(), launchSupported, busy, onLaunch }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
@@ -52,7 +53,8 @@ export function PermissionPicker({ preset, language, disabled, supported, preset
     <button ref={trigger} type="button" className={`permission-trigger${onReview ? ' permission-review' : preset ? ` permission-${preset}` : ''}`}
       aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open && !disabled && supported}
       aria-label={onReview ? (zh ? '处理审批' : 'Review approval') : (zh ? '访问权限' : 'Access permissions')}
-      data-tooltip={!onReview && !supported ? (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
+      data-tooltip={!onReview && !supported ? preparing ? (zh ? '等待会话就绪' : 'Waiting for conversation')
+        : (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
       disabled={disabled || (!onReview && (!supported || pending))} onClick={() => onReview ? onReview() : setOpen(value => !value)}>
       <ActiveIcon size={16}/><span>{onReview ? (zh ? '处理审批' : 'Review approval') : active ? (zh ? active.zh : active.en) : (zh ? '访问权限' : 'Permissions')}</span>
     </button>

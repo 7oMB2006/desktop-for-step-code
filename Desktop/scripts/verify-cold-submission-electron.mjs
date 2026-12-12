@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { _electron as electron } from 'playwright';
 import { createServer } from 'node:http';
-import { mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 
 const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
 const output = process.env.DESKTOP_VERIFY_OUTPUT ?? process.env.CI_COLD_SUBMISSION_OUTPUT;
@@ -26,8 +27,11 @@ const probe = join(scratch, 'mcp.mjs');
 const node = join(dirname(exe), 'resources/runtime/node/node.exe');
 const requests = [], errors = [], pageErrors = [], timings = [], checks = [], updates = [], handoffs = [];
 const toolbarSamples = [];
+const parity = [];
+const gpt = 'gpt-6.2-sol';
 const targetProvider = 'desktop-custom-11111111-1111-4111-8111-111111111111';
 const unnamedProvider = 'desktop-custom-22222222-2222-4222-8222-222222222222';
+const otherProvider = 'desktop-custom-33333333-3333-4333-8333-333333333333';
 let app, phase = 'setup', failure, finalState;
 async function closeOwnedInputHelper(parents) {
   const logs = await readdir(join(scratch, 'AppData/LocalLow/SogouPY/LOG/APP')).catch(error => {
@@ -49,16 +53,33 @@ foreach ($pidValue in @(${pids.join(',')})) {
 }
 const server = createServer(async (req, res) => {
   try {
-    assert.equal(req.url, '/v1/chat/completions');
+    const responses = req.url === '/v1/responses';
+    assert.ok(responses || req.url === '/v1/chat/completions');
+    assert.equal(req.headers.authorization, 'Bearer synthetic');
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
-    const contents = JSON.stringify(body.messages.findLast(message => message.role === 'user')?.content);
+    const messages = responses ? body.input : body.messages;
+    const contents = JSON.stringify(messages.findLast(message => message.role === 'user')?.content);
     const token = contents?.match(/TOKEN-[A-Z-]+/)?.[0];
     assert.ok(token, 'Fixture received an unrecognized prompt');
-    requests.push({ token, time: Date.now(), model: body.model, effort: body.reasoning_effort,
-      history: ['A', 'B', 'C', 'D', 'E'].filter(id => JSON.stringify(body.messages).includes(`history-${id}`)) });
+    requests.push({ token, path: req.url, time: Date.now(), model: body.model, effort: responses ? body.reasoning?.effort : body.reasoning_effort,
+      history: ['A', 'B', 'C', 'D', 'E'].filter(id => JSON.stringify(messages).includes(`history-${id}`)) });
     res.setHeader('content-type', 'text/event-stream');
+    if (responses) {
+      const content = `reply-${token}`;
+      const item = { type: 'message', id: 'msg_fixture', role: 'assistant' };
+      const sse = packet => res.write(`data: ${JSON.stringify(packet)}\n\n`);
+      sse({ type: 'response.created', response: { id: 'resp_fixture' } });
+      sse({ type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } });
+      sse({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: content });
+      sse({ type: 'response.output_item.done', output_index: 0, item: { ...item, status: 'completed',
+        content: [{ type: 'output_text', text: content, annotations: [] }] } });
+      sse({ type: 'response.completed', response: { id: 'resp_fixture', status: 'completed',
+        usage: { input_tokens: 21000, output_tokens: 5, total_tokens: 21005, input_tokens_details: { cached_tokens: 0 } } } });
+      res.end();
+      return;
+    }
     const frame = (delta, finish_reason = null) => `data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk',
       created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
     res.end(frame({ role: 'assistant', content: `reply-${token}` }) + frame({}, 'stop') + 'data: [DONE]\n\n');
@@ -75,6 +96,8 @@ try {
   await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'dark',
     workspace: project, workspaces: [project, missing], autoCheckUpdates: false,
     interfaceSettings: { preset: 'detailed' }, network: { mode: 'direct', proxyUrl: '' } }));
+  await mkdir(join(root, 'plugins'), { recursive: true });
+  await cp(new URL('../../theme-marketplace/plugins/stellar-cruise/', import.meta.url), join(root, 'plugins', 'stellar-cruise'), { recursive: true });
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'synthetic',
     models: ['model-a', 'model-b'].map(id => ({ id, name: id, reasoning: true,
@@ -110,7 +133,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   ].join('\n'));
   for (const id of ['A', 'B', 'C', 'D', 'E', 'F', 'G']) {
     const session = `cold-${id.toLowerCase()}`, timestamp = new Date().toISOString();
-    const modelId = ['B', 'G'].includes(id) ? 'model-b' : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
+    const modelId = ['B', 'G'].includes(id) ? gpt : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
     const provider = id === 'B' ? targetProvider : id === 'G' ? unnamedProvider : 'fixture';
     const entries = [{ type: 'session', id: session, version: 3, timestamp, cwd: id === 'D' ? missing : project },
       { type: 'message', id: 'u', parentId: null, timestamp, message: { role: 'user', content: `history-${id}`, timestamp: Date.now() } },
@@ -180,14 +203,15 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.equal(identity.pack, true); assert.equal(relative(await realpath(exe), await realpath(identity.exe)), '');
   assert.equal(relative(await realpath(profile), await realpath(identity.profile)), '');
   assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).runtimeExecution?.active), 'resident');
-  await page.evaluate(async ({ targetProvider, unnamedProvider, baseUrl }) => {
-    for (const [id, name] of [[targetProvider, 'Target model B'], [unnamedProvider, 'model-b']]) {
-      await window.desktop.saveProvider({ id, name: 'Fixture connection', baseUrl, api: 'openai-completions', enabled: true,
-        keyless: false, models: [{ id: 'model-b', name, reasoning: true, vision: false, contextWindow: 100000, maxTokens: 1024,
+  await page.evaluate(async ({ targetProvider, unnamedProvider, otherProvider, gpt, baseUrl }) => {
+    for (const [id, name] of [[targetProvider, gpt], [unnamedProvider, `${unnamedProvider}/${gpt}`], [otherProvider, 'Other connection GPT']]) {
+      await window.desktop.saveProvider({ id, name: id === targetProvider ? 'Responses fixture' : 'Other fixture connection',
+        baseUrl: id === targetProvider ? `${baseUrl}/v1` : `${baseUrl}/other/v1`, api: 'openai-responses', enabled: true,
+        keyless: false, models: [{ id: gpt, name, reasoning: true, vision: false, contextWindow: 100000, maxTokens: 1024,
           thinkingLevels: ['low', 'high'] }] }, 'synthetic');
     }
-  }, { targetProvider, unnamedProvider, baseUrl: `http://127.0.0.1:${server.address().port}/v1` });
-  await waitForSessionFixtureSnapshot(page, value => !value.providerSettingsPending, 'the two exact custom model identities');
+  }, { targetProvider, unnamedProvider, otherProvider, gpt, baseUrl: `http://127.0.0.1:${server.address().port}` });
+  await waitForSessionFixtureSnapshot(page, value => !value.providerSettingsPending, 'the provider-qualified model identities');
   await app.evaluate(({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); view.showInactive();
   });
@@ -203,10 +227,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
-      const result = await original(event, method, ...args);
       const id = args[0];
+      if (id === 'cold-b' && ['navigateSession', 'sessionSelectionPreview'].includes(method)) await globalThis.coldBStartupGate;
+      let result;
+      try {
+        result = await original(event, method, ...args);
+      } catch (error) {
+        // Keep D's genuine bind rejection from painting before Enter reaches the cold composer.
+        if (method === 'navigateSession' && id === 'cold-d' && globalThis.coldHandoffGates.get(id) !== true) {
+          globalThis.coldHandoffTrace.push(['hold-rejection', method, id]);
+          await new Promise(resolve => globalThis.coldHandoffGates.set(id, resolve));
+        }
+        throw error;
+      }
       const key = method === 'navigateSession' && ['cold-a', 'cold-b', 'cold-f', 'cold-g'].includes(id) ? id
-        : method === 'sessionSelectionPreview' && id === 'cold-f' ? 'preview-f' : undefined;
+        : method === 'sessionSelectionPreview' && (id === 'cold-f' || id === 'cold-b' && globalThis.withholdColdBPreview)
+          ? `preview-${id.at(-1)}` : undefined;
       if (key && globalThis.coldHandoffGates.get(key) !== true)
         await new Promise(resolve => globalThis.coldHandoffGates.set(key, resolve));
       if (key) globalThis.coldHandoffTrace.push(['return', method, key, result?.state?.sessionId ?? result?.sessionId ?? null]);
@@ -234,7 +270,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         window.fixtureSample.clicked = Date.now();
         const observe = () => {
           const label = document.querySelector('.model-effort-trigger .model-effort-name');
-          if (label?.textContent?.includes(id === 'B' ? 'Target model B' : 'model-a')) {
+          if (label?.textContent?.includes(id === 'B' ? 'gpt-6.2-sol' : 'model-a')) {
             window.fixtureSample.model = Date.now(); window.fixtureSample.label = label.textContent;
           } else if (Date.now() - window.fixtureSample.clicked < 3000) requestAnimationFrame(observe);
         };
@@ -243,8 +279,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     }, id);
     await row(id).click();
   };
-  const trigger = async (mode, token) => {
-    await textbox.fill(token);
+  const trigger = async (mode, token, { retained = false } = {}) => {
+    if (retained) assert.equal(await textbox.evaluate(element => element.value), token);
+    else await textbox.fill(token);
     await page.evaluate(({ mode, token }) => {
       const start = event => {
         if (mode === 'enter' ? event.key !== 'Enter' : !event.target.closest('.composer-action-button')) return;
@@ -269,6 +306,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const accepted = requests.filter(item => item.token === token);
     assert.equal(accepted.length, 1);
     assert.equal(accepted[0].model, model);
+    assert.equal(accepted[0].path, id === 'B' ? '/v1/responses' : '/v1/chat/completions');
     assert.deepEqual(accepted[0].history, id ? [id] : []);
     if (id) assert.equal(accepted[0].effort, id === 'B' ? 'high' : 'low');
     assert.ok(observed.feedback >= observed.sent, 'Feedback was not observed');
@@ -300,15 +338,19 @@ for await (const line of createInterface({ input: process.stdin })) {
     const value = await page.evaluate(remember => {
       const root = document.querySelector('.composer-tools');
       const elements = [root, root.querySelector('[aria-label="Add attachments"]'), root.querySelector('.permission-trigger'),
-        root.querySelector('.model-effort-trigger'), root.querySelector('.composer-action-button')];
+        root.querySelector('.model-effort-trigger'), root.querySelector('.composer-action-button'), root.querySelector('.speech-input > button')];
       if (remember) window.toolbarElements = elements;
       const box = root.getBoundingClientRect();
-      return { theme: document.documentElement.dataset.theme, width: window.innerWidth,
+      const ring = root.querySelector('.context-ring');
+      return { theme: document.documentElement.dataset.theme, material: document.documentElement.dataset.themeMaterial, width: window.innerWidth,
+        ring: { usage: ring.getAttribute('aria-valuenow'), background: getComputedStyle(ring).background },
         same: elements.map((element, index) => window.toolbarElements?.[index] === element),
         buttons: elements.slice(1).map(element => element && ({
-          text: element.textContent, title: element.querySelector('.model-effort-name')?.title,
+          text: element.textContent, modelName: element.querySelector('.model-effort-name')?.textContent,
           effort: element.querySelector('.model-effort-level')?.textContent,
           preset: element.className, disabled: element.disabled,
+          color: getComputedStyle(element).color, opacity: getComputedStyle(element).opacity,
+          background: getComputedStyle(element).backgroundColor,
           left: element.getBoundingClientRect().left - box.left, right: element.getBoundingClientRect().right - box.left,
           height: element.getBoundingClientRect().height,
         })), toolsWidth: box.width };
@@ -317,9 +359,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.equal(value.theme, 'dark');
     assert.ok(value.width <= 720);
     assert.ok(value.buttons.every(Boolean), 'Attachment, permission, model and send entries must all be present');
-    assert.ok(value.same.every(Boolean), 'The toolbar and buttons keep their DOM identities');
-    assert.ok(value.buttons.every(({ left, right }, index) => left >= 0 && right <= value.toolsWidth
-      && (!index || left >= value.buttons[index - 1].right)), 'Toolbar controls must fit without overlap');
+    assert.ok(value.same.slice(0, 5).every(Boolean), 'The toolbar and primary controls keep their DOM identities');
+    const ordered = [...value.buttons].sort((a, b) => a.left - b.left);
+    assert.ok(ordered.every(({ left, right }, index) => left >= 0 && right <= value.toolsWidth
+      && (!index || left >= ordered[index - 1].right)), 'Toolbar controls must fit without overlap');
     assert.ok(!JSON.stringify(value.buttons).includes('desktop-custom-'), 'Internal connection identifiers never reach the toolbar');
     return value.buttons.map((button, index) => ({ ...button,
       offset: index < 2 ? button.left : value.toolsWidth - button.right, width: button.right - button.left }));
@@ -330,6 +373,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.ok(to.every((slot, i) => slot.every((value, j) => Math.abs(value - from[i][j]) < 0.001)),
       `Toolbar slots changed: ${JSON.stringify({ from, to })}`);
   };
+  const appearance = buttons => buttons.filter((_, index) => index !== 3)
+    .map(({ color, opacity, background }) => ({ color, opacity, background }));
   const releaseHandoff = key => app.evaluate((_, key) => globalThis.releaseColdHandoff(key), key);
   async function sampleHandoff(id, follow, releaseReadiness) {
     const session = `cold-${id.toLowerCase()}`;
@@ -395,18 +440,34 @@ for await (const line of createInterface({ input: process.stdin })) {
   const steady = await toolbar('A ready', true);
   await page.screenshot({ path: join(output, 'toolbar-dark-narrow-before.png') });
   await selectGate('B');
+  await app.evaluate(() => {
+    globalThis.coldBStartupGate = new Promise(resolve => { globalThis.releaseColdBStartup = resolve; });
+  });
   if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
   await clickNav('B');
-  await held('B');
   await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
+  await modelPreview.waitFor();
+  const unknownToolbar = await toolbar('B before native start');
+  assert.deepEqual(unknownToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
+  assert.equal(unknownToolbar[1].text, 'Permissions', 'Before binding, do not infer permission from A or global defaults');
+  assert.equal(unknownToolbar[1].preset, 'permission-trigger');
+  assert.equal(unknownToolbar[2].modelName, 'Model not confirmed');
+  await app.evaluate(() => globalThis.releaseColdBStartup());
+  await held('B');
+  await page.waitForFunction(() => document.querySelector('.model-effort[data-selection]:not([data-selection="reading"])')
+    && !document.querySelector('.model-effort-loading-icon'));
+  const { residentPermissionPresets } = await waitForSessionFixtureSnapshot(page, value =>
+    value.residentPermissionPresets?.some(entry => entry.sessionId === 'cold-b'), 'B authoritative permission while the renderer is still navigating');
+  const heldPreset = residentPermissionPresets.find(entry => entry.sessionId === 'cold-b').preset;
+  assert.ok(['ask', 'approve-for-me'].includes(heldPreset));
+  await page.locator(`.permission-trigger.permission-${heldPreset}`).waitFor();
   const heldToolbar = await toolbar('B held');
   assert.deepEqual(heldToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
-  assert.equal(heldToolbar[1].text, 'Permissions', 'No permission is inferred from A or global defaults before binding');
-  assert.equal(heldToolbar[1].preset, 'permission-trigger');
-  sameSlots(steady, heldToolbar);
-  await modelPreview.locator('.model-effort-name').filter({ hasText: 'Target model B' }).waitFor();
+  assert.equal(heldToolbar[1].text, heldPreset === 'ask' ? 'Ask' : 'Approve for Me');
+  assert.ok(heldToolbar.slice(0, 4).every((button, index) => Math.abs(button.offset - steady[index].offset) < 0.001),
+    'Natural label widths keep controls anchored on their original sides');
   assert.equal(await modelPreview.locator('.model-effort-level').textContent(), 'high');
-  assert.equal(await modelPreview.locator('.model-effort-name').getAttribute('title'), 'Target model B');
+  parity.push({ stage: 'B in navigation with MCP held', actual: heldToolbar[2].modelName, expected: gpt });
   assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
   await page.screenshot({ path: join(output, 'toolbar-dark-narrow-held.png') });
   assert.equal(requests.length, 1);
@@ -449,19 +510,31 @@ for await (const line of createInterface({ input: process.stdin })) {
   assert.deepEqual(boundToolbar.slice(0, 3).map(item => item.disabled), [true, true, true]);
   assert.ok(['ask', 'approve-for-me'].includes(boundWaiting.permissionPreset));
   assert.equal(boundToolbar[1].text, boundWaiting.permissionPreset === 'ask' ? 'Ask' : 'Approve for Me');
-  assert.equal(boundToolbar[2].title, 'Target model B');
+  parity.push({ stage: 'B bound with MCP held', actual: boundToolbar[2].modelName, expected: gpt });
   await assert.rejects(page.evaluate(id => window.desktop.command('prompt', { message: 'TOKEN-DENIED' }, id), boundWaiting.runtimeId),
     /Resolve the pending submission first/);
   assert.equal(requests.length, 1, 'Even a bound runtime must not dispatch while the gate is held');
   await release('B');
-  await sample('cold-button', 'TOKEN-COLD-B', 'model-b', 'B');
+  await sample('cold-button', 'TOKEN-COLD-B', gpt, 'B');
   await page.waitForFunction(() => ['[aria-label="Add attachments"]', '.permission-trigger', '.model-effort-trigger']
     .every(selector => document.querySelector('.composer-tools').querySelector(selector)?.disabled === false));
   const readyToolbar = await toolbar('B ready');
   sameSlots(boundToolbar, readyToolbar);
-  assert.equal(readyToolbar[2].title, 'Target model B');
+  parity.push({ stage: 'B ready', actual: readyToolbar[2].modelName, expected: gpt });
+  parity.push({ stage: 'bound/ready toolbar paint', actual: appearance(boundToolbar), expected: appearance(readyToolbar) });
   assert.equal(readyToolbar[2].effort, 'high');
   await page.screenshot({ path: join(output, 'toolbar-dark-narrow-ready.png') });
+  await page.getByRole('button', { name: 'Model and thinking level' }).click();
+  parity.push({ stage: 'picker heading', actual: await page.locator('.model-effort-heading-name').innerText(), expected: gpt });
+  await page.getByRole('button', { name: 'Model parameters' }).click();
+  parity.push({ stage: 'model detail', actual: await page.locator('.model-parameters-identity strong').innerText(), expected: gpt });
+  await page.getByRole('button', { name: 'Model parameters' }).last().click();
+  await page.getByRole('button', { name: 'Select model', exact: true }).click({ position: { x: 8, y: 8 } });
+  const selected = page.locator('.model-picker-select[aria-pressed=true]');
+  assert.ok((await selected.innerText()).includes(gpt));
+  assert.equal(await selected.locator('..').getAttribute('data-model-key'), JSON.stringify([targetProvider, gpt]));
+  assert.equal(await page.getByText('Other connection GPT', { exact: true }).isVisible(), true);
+  await page.keyboard.press('Escape');
   await resize(1400, 900);
   checks.push('target model and effort, Summary-only rail and duplicate button fence');
   phase = 'warm A';
@@ -482,7 +555,6 @@ for await (const line of createInterface({ input: process.stdin })) {
   await releaseHandoff('cold-f');
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await modelPreview.locator('.model-effort-name').innerText(), 'Model not confirmed');
-  assert.equal(await modelPreview.locator('.model-effort-name').getAttribute('title'), 'Model not confirmed');
   assert.equal(await modelPreview.locator('.model-effort-level').innerText(), 'low');
   assert.equal(await modelPreview.locator('.model-effort-loading-icon').count(), 0);
   assert.equal(await body.getAttribute('data-transcript-session'), 'cold-g');
@@ -509,17 +581,122 @@ for await (const line of createInterface({ input: process.stdin })) {
   checks.push('cancel, navigate away, late readiness, revisit restores precisely once');
   phase = 'failed readiness and draft recovery';
   await selectGate();
-  await clickNav('D'); await trigger('enter', 'TOKEN-FAILED');
-  await page.getByText('Not sent. Draft retained; review the conversation before retrying.').waitFor();
-  assert.equal(await textbox.evaluate(element => element.value), 'TOKEN-FAILED');
-  assert.ok(!requests.some(item => item.token === 'TOKEN-FAILED'));
+  await clickNav('D');
+  const failedToken = 'TOKEN-FAILED';
+  const dUpdatesStart = updates.length;
+  await trigger('enter', failedToken);
+  const retained = page.getByText('Not sent. Draft retained; review the conversation before retrying.', { exact: true });
+  await retained.waitFor();
+  assert.deepEqual(updates.slice(dUpdatesStart).filter(update => update.sessionId === 'cold-d'), [
+    { sessionId: 'cold-d', status: 'waiting' },
+    { sessionId: 'cold-d', status: 'failed', reason: 'binding' },
+  ]);
+  assert.ok(await app.evaluate(() => typeof globalThis.coldHandoffGates.get('cold-d') === 'function'),
+    'The original missing-directory error is held at the renderer boundary');
+  await releaseHandoff('cold-d');
+  await page.getByText('Runtime disconnected · Model unavailable', { exact: true }).waitFor();
+  assert.equal(await textbox.evaluate(element => element.value), failedToken);
+  assert.equal(await send.isDisabled(), true);
+  assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).state?.sessionId), 'cold-c');
+  assert.ok(!requests.some(item => item.token === failedToken));
   await mkdir(missing);
   await page.getByRole('button', { name: 'Reconnect conversation' }).click();
   await ready('D');
-  await page.waitForFunction(() => !document.querySelector('.session-navigation-pending'));
-  await trigger('button', 'TOKEN-RECOVERED');
-  await sample('recovery', 'TOKEN-RECOVERED', 'model-a', 'D');
+  assert.ok(!requests.some(item => item.token === failedToken), 'Reconnecting must not send the retained draft');
+  await trigger('button', failedToken, { retained: true });
+  await sample('recovery', failedToken, 'model-a', 'D');
   checks.push('failed readiness, explicit recovery and single retry');
+  phase = 'Full Access and Stellar toolbar';
+  await clickNav('B'); await ready('B');
+  const permission = page.getByRole('button', { name: 'Access permissions' });
+  await permission.click();
+  await page.getByRole('menuitemradio', { name: /^Full Access/ }).click();
+  await page.getByRole('dialog', { name: 'Enable full access?' }).getByRole('button', { name: 'Enable for this session' }).click();
+  await page.locator('.permission-full-access').waitFor();
+  await page.evaluate(() => window.desktop.preferences({ theme: 'plugin:stellar-cruise', themeMotion: false }));
+  await app.evaluate(({ BrowserWindow }) =>
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_sessions_changed' }));
+  await page.waitForFunction(() => document.documentElement.dataset.themeMaterial === 'stellar');
+  await narrow();
+  const liveFull = await toolbar('B Full Access ready in Stellar', true);
+  assert.ok(liveFull[1].width < 132 && liveFull[2].width < 176, 'No extra reserved width on the original permission and model controls');
+  assert.equal(liveFull[1].color, 'oklch(0.78 0.13 70)');
+  const liveRing = toolbarSamples.at(-1).ring;
+  assert.ok(Number(liveRing.usage) > 10, 'The target has measurable context usage from its previous Responses turn');
+  await page.getByRole('button', { name: 'Model and thinking level' }).click();
+  await page.getByRole('button', { name: 'Select model', exact: true }).click({ position: { x: 8, y: 8 } });
+  const stellarSelected = page.locator('.model-picker-row.is-selected').filter({ has: page.locator('button[aria-pressed=true].model-picker-select') });
+  await stellarSelected.locator('.model-picker-check svg').waitFor();
+  assert.equal(await stellarSelected.getAttribute('data-model-key'), JSON.stringify([targetProvider, gpt]));
+  assert.notEqual(await stellarSelected.evaluate(element => getComputedStyle(element).backgroundColor), 'rgba(0, 0, 0, 0)');
+  await settleLayout(page.locator('.model-effort-popover'));
+  await page.screenshot({ path: join(output, 'picker-stellar-selected.png') });
+  await page.keyboard.press('Escape');
+  const visit = async id => {
+    if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
+    await clickNav(id);
+    if (await sidebar.getAttribute('aria-expanded') === 'true') await sidebar.click();
+    await page.locator('.sidebar').waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('.composer-tools')?.getBoundingClientRect().width > 570);
+  };
+  for (const withhold of [false, true]) {
+    await visit('A'); await ready('A');
+    assert.ok(Number(await page.locator('.context-ring').getAttribute('aria-valuenow')) < Number(liveRing.usage));
+    await app.evaluate((_, withhold) => {
+      globalThis.coldHandoffGates.delete('cold-b');
+      globalThis.withholdColdBPreview = withhold;
+    }, withhold);
+    await visit('B');
+    await modelPreview.waitFor();
+    if (!withhold) {
+      await page.locator('.permission-full-access').waitFor();
+      const fullHeld = await toolbar('B Full Access preview in Stellar');
+      sameSlots(liveFull, fullHeld);
+      assert.deepEqual(fullHeld.slice(0, 3).map(item => item.disabled), [true, true, true]);
+      parity.push({ stage: 'Stellar Full Access paint', actual: appearance(fullHeld), expected: appearance(liveFull) });
+      parity.push({ stage: 'Stellar target context ring', actual: toolbarSamples.at(-1).ring, expected: liveRing });
+      await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-preview.png') });
+    } else {
+      assert.equal(await modelPreview.getAttribute('data-selection'), 'reading', 'The combined preview is still withheld');
+      const early = await toolbar('B Full Access before model preview in Stellar');
+      assert.equal(early[1].text, 'Full Access');
+      sameSlots([liveFull[1]], [early[1]]);
+      assert.equal(early[1].disabled, true);
+      parity.push({ stage: 'Stellar Full Access color before model lookup', actual: early[1].color, expected: liveFull[1].color });
+      await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-before-model.png') });
+    }
+    const token = withhold ? 'TOKEN-FULL-WITHHELD' : 'TOKEN-FULL-KNOWN';
+    const updateStart = updates.length;
+    await textbox.fill(token);
+    await send.click();
+    await page.waitForFunction(() => document.querySelector('.composer-prepare-status, .cold-submission-row [role="status"]'));
+    if (!withhold) {
+      parity.push({ stage: 'Full Access preparation', actual: await pending.isVisible(), expected: true });
+      await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-wait.png') });
+    } else {
+      const deadline = Date.now() + 8000;
+      while (!updates.slice(updateStart).some(update => update.sessionId === 'cold-b' && update.status === 'failed')) {
+        assert.ok(Date.now() < deadline, 'The withheld preview must still reach the native permission fence');
+        await delay(25);
+      }
+      parity.push({ stage: 'known native permission is not a provider failure', actual: updates.slice(updateStart)
+        .some(update => update.sessionId === 'cold-b' && update.reason === 'full-access'), expected: true });
+      await releaseHandoff('preview-b');
+    }
+    await releaseHandoff('cold-b');
+    await ready('B');
+    await page.waitForFunction(() => !document.querySelector('.composer-action-button').disabled);
+    assert.equal(await textbox.evaluate(element => element.value), token);
+    assert.ok(!requests.some(item => item.token === token), 'Full Access must never dispatch a cold receipt');
+    parity.push({ stage: `Full Access requires explicit resend (withhold=${withhold})`,
+      actual: await page.getByText('Full Access: draft retained. Send it manually.', { exact: true }).isVisible(), expected: true });
+    if (!withhold) await page.screenshot({ path: join(output, 'toolbar-stellar-full-access-ready.png') });
+    await trigger('enter', token);
+    await sample('full-access-explicit', token, gpt, 'B');
+  }
+  assert.equal(await page.locator('.app-error-banner').count(), 0);
+  await resize(1400, 900);
+  checks.push('Full Access: same themed toolbar, target context, preserved draft and one explicit Responses send');
   phase = 'first send';
   await selectGate('N');
   await page.locator('.new-chat').click();
@@ -534,6 +711,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   checks.push('first send still creates one session and admits one turn');
   assert.deepEqual(errors, []);
   assert.deepEqual(pageErrors, []);
+  assert.deepEqual(parity.filter(({ actual, expected }) => JSON.stringify(actual) !== JSON.stringify(expected)), []);
 } catch (error) {
   failure = `${phase}: ${error.stack}`;
   if (app) finalState = {
@@ -550,6 +728,7 @@ finally {
   for (const id of ['a', 'b', 'c', 'e', 'n']) await writeFile(join(scratch, `cold-${id}.release`), '').catch(() => {});
   if (app) {
     await app.evaluate(() => {
+      globalThis.releaseColdBStartup?.();
       for (const key of globalThis.coldHandoffGates?.keys() ?? []) globalThis.releaseColdHandoff(key);
     }).catch(() => {});
     try {
@@ -562,6 +741,6 @@ finally {
   }
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
-  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, toolbarSamples, requests, updates, errors, pageErrors, failure, finalState }, null, 2));
+  await writeFile(join(output, 'results.json'), JSON.stringify({ exe, checks, timings, handoffs, toolbarSamples, parity, requests, updates, errors, pageErrors, failure, finalState }, null, 2));
 }
 assert.ok(!failure, failure);

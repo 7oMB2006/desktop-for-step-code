@@ -69,6 +69,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const removalStarted = deferred(), removal = deferred();
   let pauseRemoval = false;
   const observedMainDrafts: (string | undefined)[] = [];
+  const frontendChecks: (string | undefined)[] = [];
   const sessionOptions: string[] = [];
   const providerEffects: string[] = [];
   const removed: string[] = [];
@@ -119,6 +120,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     rendererGenerations: new Map([[1, 0], [2, 0]]),
     window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } },
     browser: undefined, pluginSidebar: undefined, composerKey,
+    pluginFrontendIpc: { closeInvalid: () => frontendChecks.push(api.selectedDraft('main')?.id) },
     sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences, process,
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
     updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
@@ -180,7 +182,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     return { started: removalStarted.promise, release: removal.resolve };
   };
   return { api, draft, worker, miniView, runtimes, setup, composers, creatingDrafts, createdDrafts, externalWorkers,
-    observedMainDrafts, sessionOptions, providerEffects, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
+    observedMainDrafts, frontendChecks, sessionOptions, providerEffects, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
     readingSelections: context.readingSelections,
     setModels: (models: Model[]) => { availableModels = models; } };
 }
@@ -191,6 +193,7 @@ test('global New restores the parked draft in its original project', async () =>
   f.navigateAway('main');
   const resumed = await f.api.handle('beginSession', [projectB, true], 'main');
   assert.equal(resumed.draftId, f.draft.id);
+  assert.equal(f.frontendChecks.at(-1), f.draft.id, 'Check bound frontends after restoring the main draft');
   assert.equal(resumed.preferences.workspace, projectA);
   assert.equal(f.composers.read({ draftId: resumed.draftId! }).value.text, 'Unsent text');
 });

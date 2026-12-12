@@ -31,6 +31,7 @@ export interface PluginRequirements {
 export type PluginFrontendSurface = 'sidebar' | 'window' | 'floating';
 export interface PluginFrontendEntry {
   id: string; title: string; entry: string; surfaces: PluginFrontendSurface[];
+  host?: import('./plugin-frontend-capabilities.mjs').FrontendCapabilities;
   floating?: { width: number; height: number; movable: boolean; alwaysOnTop: boolean; shaped: boolean };
 }
 export interface PluginFrontendInstance {
@@ -53,7 +54,8 @@ export interface PluginPackage {
   author?: string; maintainer?: string; license?: string;
   categories?: string[]; keywords?: string[];
   documentation: { readme?: string; changelog?: string };
-  webui?: { port: number; path: string; guide: string; auth: 'local-ticket-v1'; managedEntry: string };
+  webui?: { port: number; path: string; guide: string; auth: 'local-ticket-v1'; managedEntry: string;
+    host?: import('./plugin-frontend-capabilities.mjs').FrontendCapabilities };
   tutorials: { title: string; creator: string; source: string; url: string; kind: 'author' | 'community' }[];
   links: { title: string; url: string }[]; warnings: string[];
   stars?: PluginStarSnapshot;

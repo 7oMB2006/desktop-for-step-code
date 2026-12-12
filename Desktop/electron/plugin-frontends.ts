@@ -5,6 +5,7 @@ import type { PluginFrontendEntry, PluginFrontendInstance, PluginFrontendSurface
 import type { PluginSidebarSnapshot } from '../src/contracts';
 import { frontendAssetPath, frontendAssetResponse, type readFrontendPackage } from './plugin-frontend-package.mjs';
 import { frontendInputShape, placeFrontendWindow, type FrontendRect } from './plugin-frontend-geometry';
+import type { FrontendAttachment } from './plugin-frontend-ipc';
 
 const scheme = 'dfsc-frontend';
 const maxInstances = 8;
@@ -113,7 +114,7 @@ export class PluginFrontends {
   }
 
   async open(target: FrontendTarget, surface: PluginFrontendSurface, parent: BrowserWindow,
-    current: () => boolean, sidebar?: FrontendSidebar) {
+    current: () => boolean, sidebar?: FrontendSidebar, attach?: FrontendAttachment) {
     if (!current()) throw new Error('capability:stale');
     if (!target.entry.surfaces.includes(surface) || (surface === 'sidebar' && !sidebar)
       || (surface === 'floating' && (process.platform !== 'win32' || !target.entry.floating)))
@@ -154,6 +155,7 @@ export class PluginFrontends {
       isolated.on('will-download', cancelDownload);
       const webPreferences = { session: isolated, preload: this.preload, nodeIntegration: false,
         nodeIntegrationInSubFrames: false, sandbox: true, contextIsolation: true, webSecurity: true,
+        ...(attach && { additionalArguments: ['--dfsc-frontend-host-v1'] }),
         navigateOnDragDrop: false, disableDialogs: true, disableHtmlFullscreenWindowResize: true };
       const view = surface === 'sidebar' ? new WebContentsView({ webPreferences }) : undefined;
       if (!view) nativeWindow = new BrowserWindow({
@@ -182,8 +184,10 @@ export class PluginFrontends {
         if (!event.isMainFrame || !assetAt(event.url)?.contentType.startsWith('text/html')) event.preventDefault();
       });
       contents.on('will-redirect', event => event.preventDefault());
-      if (view) sidebar!.open(view, { id, installationId: target.instance, entry: target.entry.id, title: target.entry.title });
+      if (view) sidebar!.open(view, { id, installationId: target.instance, entry: target.entry.id, title: target.entry.title,
+        ...(attach && { hostPermissions: true as const }) });
       this.changed();
+      attach?.(id, contents, url);
       await contents.loadURL(url);
       if (!current() || this.runs.get(id) !== active) throw new Error('capability:stale');
       sidebar?.select(contents);

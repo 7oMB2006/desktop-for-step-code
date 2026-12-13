@@ -37,10 +37,6 @@ jobs:
     env:
       HUSKY: '0'
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      CANDIDATE: ${{ runner.temp }}/dfsc-public-candidate
-      EVIDENCE: ${{ runner.temp }}/dfsc-public-evidence
-      npm_config_canvas_local_prebuilds: ${{ runner.temp }}/dfsc-public-canvas
-      electron_config_cache: ${{ runner.temp }}/dfsc-public-electron
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,11 +45,16 @@ jobs:
         with:
           node-version: 24.16.0
           architecture: ${{ matrix.arch }}
-      - name: Normalize paths for Git Bash and native Node
-        if: matrix.target == 'win32-x64'
+      - name: Set isolated runner paths
         run: |
-          printf 'CANDIDATE=%s\n' "$(cygpath -m "$CANDIDATE")" >> "$GITHUB_ENV"
-          printf 'EVIDENCE=%s\n' "$(cygpath -m "$EVIDENCE")" >> "$GITHUB_ENV"
+          scratch="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then scratch="$(cygpath -m "$scratch")"; fi
+          {
+            printf 'CANDIDATE=%s/dfsc-public-candidate\n' "$scratch"
+            printf 'EVIDENCE=%s/dfsc-public-evidence\n' "$scratch"
+            printf 'npm_config_canvas_local_prebuilds=%s/dfsc-public-canvas\n' "$scratch"
+            printf 'electron_config_cache=%s/dfsc-public-electron\n' "$scratch"
+          } >> "$GITHUB_ENV"
       - name: Replay the exact public source
         env:
           EXPECTED_TARGET: ${{ matrix.target }}
@@ -131,7 +132,7 @@ jobs:
               "$runtime/step/dist/bundle/step.js" "$runtime/windows-resident-job.exe" \
               "$EVIDENCE/$scenario" "${args[@]}"
           done
-      - name: Exercise #319 plugin host authorization from the same Windows package
+      - name: 'Exercise #319 plugin host authorization from the same Windows package'
         if: matrix.target == 'win32-x64'
         working-directory: Desktop
         env:

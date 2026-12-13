@@ -1,0 +1,65 @@
+# Public Step Code resident candidate
+
+This is an evaluation-only port of the existing v018 Desktop stack to
+StepFun public commit `e1f1f19b2c7196061e989a02bac79f3bef026e60`. It is not
+the vendor's 0.2.0 package and is not consumed by DFSC staging, CI, or the
+shipping patch applier. The v018 pin and its rollback path are unchanged.
+
+## Replay and build
+
+Use a new checkout under an approved build-output directory, not the daily
+Step Code checkout. The steps below run from that directory in PowerShell;
+`$desktop` is the full path to this DFSC worktree. The input checks and
+build commands also work with equivalent paths in a POSIX shell.
+
+```powershell
+git clone -c core.autocrlf=false --no-checkout https://github.com/stepfun-ai/Step-Code.git step-public-candidate
+git -C step-public-candidate -c core.autocrlf=false checkout --detach e1f1f19b2c7196061e989a02bac79f3bef026e60
+node "$desktop/patches/public-e1f1f19/replay.mjs" step-public-candidate --check
+node "$desktop/patches/public-e1f1f19/replay.mjs" step-public-candidate --apply
+Set-Location step-public-candidate
+$env:HUSKY = "0"
+corepack pnpm install --frozen-lockfile
+corepack pnpm build:offline
+corepack pnpm exec tsgo --noEmit
+corepack pnpm run check:node-mode-selector
+```
+
+Stop if any command fails. The replay tool validates exact HEAD, upstream
+tree, clean status, patch and lockfile SHA-256, and the resulting staged
+tree. It does not commit or clean the checkout. See `manifest.json` for
+the exact objects. The original upstream executable bits are preserved;
+do not rebuild this patch using a tar extraction as the Git base.
+
+On Windows x64 the verified toolchain is Node 24.16.0 and pnpm 9.15.9.
+The checkout's `packages/coding-agent/dist/bundle/step.js` is the actual
+host entry. Run the existing resident verifier with the same Node,
+an absolute path to a verified DFSC Windows Job helper, and a new absolute
+evidence directory under approved build output:
+
+```powershell
+node "$desktop/Desktop/scripts/verify-resident-step-executor.mjs" "$PWD/packages/coding-agent/dist/bundle/step.js" $jobHelper $evidence
+```
+
+The verifier owns its isolated projects, model endpoint, MCP children and
+process cleanup. Do not point it at a daily profile or use real credentials.
+It does not package Electron or validate macOS. See
+[upstream qualification](../../docs/UPSTREAM_V020.md) for evidence and gates.
+
+## Conflict resolution ledger
+
+The v018 stack was used as the port control, not as upstream history. All
+19 content-conflicted paths were resolved. The patch retains
+DFSC-specific behavior unless a corresponding upstream path supplies it.
+
+| Conflicted paths | Resolution |
+| --- | --- |
+| `apps/cli/src/main.ts`, `packages/coding-agent/src/index.ts` | Keep explicit Desktop resident boot and RPC exports distinct from the upstream SDK host; retain upstream CLI bootstrap and config/schema commands. |
+| `core/agent-session.ts`, `core/exec.ts`, `core/model-config.ts` | Keep run receipts, guarded tool execution, owned spawns and Desktop `ultra`; retain upstream teardown, queue, model fetch and repeated-call guard. Generate schemas from their sources rather than overriding generated JSON. |
+| `core/tools/find.ts`, `core/tools/grep.ts`, `utils/process-tree.ts`, `utils/shell.ts` | Preserve owned process launch and retirement, native Darwin cleanup and tool arguments; make child environment explicit without forwarding Electron's mode to ordinary commands. |
+| `features/step-runtime-context.ts`, `features/step-schedule.ts`, `features/step.ts` | Preserve scoped environment, Stop and no-replay boundaries, deferred skill/Goal semantics and Desktop routing; keep upstream cache-stable dates, runtime metadata and child environment. |
+| `features/step-subagent.ts`, `features/subagent/execute.ts`, `features/subagent/projection.ts`, `features/subagent/rpc-adapter.ts` | Retain approval/parent authority, role metadata and late-event fencing. Combine child route and Desktop role/thinking checks in one state handshake; preserve upstream startup budget, progress, queue and EOF. The child still executes in a separate process. |
+| `step/mcp.ts`, `step/slash-commands.ts`, `test/step-extension.test.ts` | Keep per-lane plugin reload and owned transport, add upstream catalog-change notifications and child environment; preserve command aliases and coverage for both sets of behavior. |
+
+Paths without a package prefix in the table are under
+`packages/coding-agent/src/`, except the test under `packages/coding-agent/`.

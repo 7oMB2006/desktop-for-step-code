@@ -81,11 +81,10 @@ The Windows probe used the compiled CLI with an actual stdio MCP child and a
 loopback SSE model, no real accounts. Four model requests completed; the
 same session ID reopened and replayed image SHA-256
 `22056e41cc4106ac582c0cc793e17b2b138ad590685718c387c4d091ae8fa75d`.
-Native macOS build/behavior, reproducibility across independent checkouts and
-candidate packaging have not passed. Public main is an integration candidate,
-not a shipping pin. Build portability plus the resident, MCP and attachment
-ports above are material implementation gaps, not reasons to wait for a
-release announcement.
+This was the unported probe. The resident overlay and independent Windows
+replay are covered below; native macOS build/behavior and candidate packaging
+are still unverified. Public main is an integration candidate, not a shipping
+pin.
 
 ### Resident port and Windows failure attribution
 
@@ -142,28 +141,72 @@ existing DFSC code, with no change to the shipping overlay:
   unrestricted global configuration reload, cross-lane connection sharing,
   or a packaged #319 plugin-host regression.
 
-The remaining scope is not another patch application:
+### Replayed resident host overlay
+
+The [evaluation overlay](../patches/public-e1f1f19/README.md) resolves all 19
+conflicts and records the decision for each path. It applies against the
+real public Git tree using `git apply --index`, with all 16 archive-mode
+differences excluded. The evaluation manifest verifies the exact resulting
+tree `b6809900f1f6eef2d67061441122f5859ca89395`. It does not participate in
+production staging or patch application.
+
+The port retains DFSC's single-writer and Job ownership checks, prompt
+receipts, admission and late-reply fencing, and merges upstream child
+environment handling, route checks, model queue flow, runtime dates and MCP
+tool catalog notifications. Ordinary helper launches sanitize the parent
+Electron mode; the adapter requests it only for its own Electron runtime.
+A real ordinary child regression verifies that the selector is removed and
+the rest of the scoped environment is preserved. The Windows broken-pipe
+fixture's startup phase gets time to compile its handle helper without
+relaxing any turn failure or pending-reply assertion.
+
+The patched checkout passed a frozen install and `pnpm build:offline` on
+Windows x64 (Node 24.16.0, pnpm 9.15.9). Independent builds produced the
+same `step.js` SHA-256
+`d7c6eb65a0969d50159a521bf9a9d3ee7d1fe5dbc05f6c645da4dcf0f9d9316d`;
+the final 29-file bundle tree SHA-256 was
+`886254b1ea972fe4d98250ff00d586ca36bbb900a35d07918de5d7d64a41c701`.
+Root `tsgo --noEmit` and all 20 individual `check:*` scripts passed. The
+focused contracts ran 21 files (344 passes, six skips); a three-file rerun
+with the native Job helper exercised the five conditional process tests
+(79 passes, one existing StepPage skip). These are overlapping runs, not
+additive totals. The original usage-scanner symlink case still needs an
+authorized symlink-capable Windows runner.
+
+The unmodified DFSC resident verifier ran the final bundle using the real
+Windows Job helper and a loopback model. Same- and different-project lanes
+passed overlapping acknowledgments, exact history restoration, scoped
+approvals, separate Jobs and targeted MCP replacement. Stopping a lane
+while awaiting approval, keeper loss, stop/reopen, duplicate-writer
+rejection and host EOF/open races preserved the peer or retired the
+applicable Jobs as expected. The host exited 0, the verifier recorded no
+model errors, and the post-run process inventory found no matching
+candidate Node or Job-helper processes. Native receipt
+`resident-port-r1/native-verified/result.json` SHA-256:
+`78e3e4f5c16e2a1347b74a245bb02c90508ee5449a94e91881f2af6441df82a2`.
+This is an actual Windows CLI and helper test, not an Electron package,
+macOS run, load test or platform-wide fault audit.
+
+### Design decisions still open
+
+The candidate is now buildable as a native Windows CLI host. This does not
+finish common runtime ownership in Desktop or resolve the three mechanisms
+below. The estimates are implementation ranges for one engineer, after the
+interface decisions, excluding dual-platform package/regression and soak.
 
 | Work | Reuse and remaining risk |
 | --- | --- |
-| Resident CLI, session writer and lifecycle | Reuse the tested Job owner and the conflict-free host framing and bootstrap add-on files. Reconcile execution admission, cwd/trust and environment propagation, SDK host separation, RPC disposal and process-launch paths before packaging. The Windows Job implementation is not a macOS process owner. Losing a settlement receipt must fence the writer and forbid replay on either platform. |
-| MCP connection reuse and general declaration updates | Port the demonstrated plugin reload and preserve upstream catalog notifications. Add a broker for a narrowly entitled shared connection with per-lane cancellation, exact credential and revocation identity, independent status and tool projection, and confirmed retirement. Sharing by declared name or borrowing another lane's Windows Job breaks isolation. A per-lane transport remains a useful control, not acceptance of the reuse requirement. |
-| Child approvals and independent stop | The v018 `features/subagent/rpc-adapter.ts` already relays a typed confirmation under an active parent/child turn and hook ticket; it rejects stale, unattended or unbound requests. The public adapter still auto-cancels blocking requests. Port that authority and receipt behavior, not arbitrary UI relay; then replace the executing child route with a resident lane while preserving upstream progress, queue and EOF behavior. This crosses `execute.ts`, the RPC adapter, hooks and parent disposal. The transport test does not prove child approval or the proposed execution route. |
-| Durable image references | Reuse `Desktop/electron/session-attachment-exports.ts` for the active-branch export boundary. It reads inline Base64 and materializes temporary files; it is not a durable reference store. Public session images are inline too. A versioned reference representation and scoped blob resolver at persistence and provider projection are new work, including write/flush ordering, missing/corrupt blobs, import/export/fork, legacy reads and restoration. Preserving Base64 alone does not satisfy this requirement. |
+| Resident CLI, session writer and lifecycle | Use the tested overlay for Windows. macOS needs an independently verified native owner, not a Windows Job emulation. Migrate the entry points below through the same admission and receipt rules. No silent fallback or replay after unknown delivery; the candidate still tests the current legacy refusal contract. |
+| MCP connection reuse and general declaration updates (3-5 days) | Keep in-lane reconnect and upstream catalog notifications. Prefer a transport broker whose ownership is independent of the first lane. Leases match verified installation, exact resolved config, account/credential identity, workspace trust, permission and revocation generation. On revocation fence new calls immediately, cancel authorized subsets independently and retire the transport once its last lease ends. Decide the broker's process containment on both platforms before sharing stdio children; borrowing one lane's Job would kill another lane's transport. Separate connections remain the control, not the final design. |
+| Resident child execution and independent stop (4-7 days) | The port carries scoped typed approvals under the active parent/child turn and hook ticket, and the existing real-child tests cover pending approval cancellation and stale replies; it does not arbitrate a resident child. Reuse the same correlated receipts in an independently disposable resident lane. Keep plugin tool authority in the parent and decouple its transport/IPC worker from model execution. Decide whether the child uses its own writer lease for its saved history; it must not share the parent's writable handle or cancellation signal as its only stop mechanism. |
+| Durable image references and rollback (4-7 days) | Prefer a versioned reference in history with a per-project blob resolver at provider projection. Commit and verify the blob before referencing it in JSONL, reject missing/corrupt/cross-project blobs, validate fork/export/import, and retain old Base64 reads. Reuse the current active-branch export boundary, not its temporary files as storage. Decide a lossless downgrade export or explicitly compatible reader before writing new-format histories; retaining an old executable alone will not restore data it cannot read. |
 
-The lowest-risk route is to keep these changes separated for review in the
-same draft: first land the base-compatible resident port and isolated
-two-project packaged tests, then the connection broker, approvals and
-reference persistence. The resident rebase is a multi-day integration,
-not just cleanup of merge markers. After that, allow several engineering
-days each for the connection broker, child routing and approvals, and
-durable reference persistence; storage migration and rollback behavior
-make the last item the highest data risk. These are rough sizes, not a
-delivery estimate; they exclude platform regressions and the 24-hour
-soak. An upstream implementation could reduce those costs only after
-contract and native behavior checks. Keeping v018 is a reversible way to
-retain current behavior while those gates are open, not a substitute for
-the requested upgrade. Do not advance the pin on these experiments.
+Do not advance the pin on this overlay. In addition to the new mechanisms,
+both Electron packages, the packaged plugin-host account/revocation and
+bidirectional task cases, entry cutover and removal of legacy fallbacks,
+reference-aware data rollback, authorized account acceptance, concurrency
+1/5/10/20, 200 actual switches, 500 actual lifecycles, fault and resource
+comparison and a 24-hour soak are still required.
 
 ### #319 integration baseline
 

@@ -1,0 +1,10 @@
+{
+  "purpose": "evaluation-only",
+  "upstreamRepository": "https://github.com/stepfun-ai/Step-Code.git",
+  "upstreamCommit": "e1f1f19b2c7196061e989a02bac79f3bef026e60",
+  "upstreamTree": "b86317547a69aecf12815f726401e2acb6a92c07",
+  "patchFile": "desktop-resident.patch",
+  "patchSha256": "673674f9296f89be4dd69ccfbea210e1a14b1e30e7d12196f6db44aa91ea080f",
+  "patchedTree": "b6809900f1f6eef2d67061441122f5859ca89395",
+  "lockfileSha256": "039cc1293ce6c34ea045b631d27ef4ce2b6b6edc1547fd70b7fb99b456c06979"
+}

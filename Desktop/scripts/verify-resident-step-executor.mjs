@@ -36,6 +36,9 @@ const hostCwd = join(profile, 'host');
 const tracks = join(profile, 'process-tracks');
 const windows = process.env.SystemRoot ?? 'C:\\Windows';
 const powershell = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const keeperObserver = new URL('./resident-keeper-observer.mjs', import.meta.url).href;
+const faultSource = fileURLToPath(new URL('./windows-keeper-fault-fixture.cs', import.meta.url));
+const faultExecutable = join(profile, 'windows-keeper-fault-fixture.exe');
 const command = promisify(execFile);
 const jobOptions = { windowsHide: true, maxBuffer: 32 * 1024, timeout: 15_000 };
 const checkJob = (...args) => command(powershell, [
@@ -95,12 +98,26 @@ class ResidentHost {
   stderr = '';
   fatal = undefined;
   exit = undefined;
+  keeperReceipts = new Map();
 
-  constructor(entry = bundle) {
-    const child = spawn(process.execPath, [entry, '--desktop-resident-stdio'], {
-      cwd: hostCwd, env: hostEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  constructor(entry = bundle, observeKeepers = false) {
+    const flags = observeKeepers ? ['--import', keeperObserver] : [];
+    const child = spawn(process.execPath, [...flags, entry, '--desktop-resident-stdio'], {
+      cwd: hostCwd, env: hostEnv, stdio: observeKeepers ? ['pipe', 'pipe', 'pipe', 'ipc'] : 'pipe', windowsHide: true,
     });
     this.child = child;
+    if (observeKeepers) child.on('message', ({ job, pid, receipt }) => {
+      try {
+        assert.match(job, jobName);
+        assert.ok(!this.keeperReceipts.has(job), 'Repeated ready receipt for one reserved Job');
+        assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== child.pid);
+        assert.equal(receipt?.type, 'ready');
+        assert.equal(receipt.job, job);
+        assert.equal(receipt.pid, pid);
+        assert.match(receipt.started, /^[1-9][0-9]*$/);
+        this.keeperReceipts.set(job, { job, pid, started: receipt.started });
+      } catch (error) { this.fatal ??= error; this.failPending(error); }
+    });
     this.closed = new Promise(done => child.once('close', (code, signal) => {
       this.exit = { code, signal };
       this.failPending(new Error(`Resident host closed (code ${code}, signal ${signal ?? 'none'})`));
@@ -537,60 +554,36 @@ function nativeJobStatus(job) {
   });
 }
 
-async function holdJobThroughKeeperExit(job) {
-  const script = String.raw`
-$ErrorActionPreference = 'Stop'
-$name = $env:DFSC_FIXTURE_JOB
-$exe = $env:DFSC_FIXTURE_JOB_EXE
-$parent = [int]$env:DFSC_FIXTURE_HOST_PID
-$rows = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parent" | Where-Object {
-  $_.ExecutablePath -ieq $exe -and $_.CommandLine -match ('\s+hold\s+"?' + [regex]::Escape($name) + '"?$')
-})
-if ($rows.Count -ne 1) { throw 'Expected exactly one owned keeper for this generation' }
-$keeper = [Diagnostics.Process]::GetProcessById([int]$rows[0].ProcessId)
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class FixtureJobHandle {
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-  public static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
-  [DllImport("kernel32.dll")]
-  public static extern bool CloseHandle(IntPtr handle);
-}
-'@
-$handle = [FixtureJobHandle]::OpenJobObject(4, $false, $name)
-if ($handle -eq [IntPtr]::Zero) { throw 'Could not retain the fixture generation Job' }
-try {
-  # Pin the OS handle used by Kill, and compare at CIM's microsecond precision.
-  $null = $keeper.Handle
-  if ($keeper.MainModule.FileName -ine $exe -or
-      [Math]::Abs(($keeper.StartTime.ToUniversalTime() - $rows[0].CreationDate.ToUniversalTime()).Ticks) -ge 10) {
-    throw 'Fixture keeper identity changed'
+const faultArgs = ({ job, pid, started }, image = jobExecutable) => [job, image, String(pid), started];
+
+async function verifyWrongKeeperIdentity(identity) {
+  const wrongFiletime = (BigInt(identity.started) + 1n).toString();
+  for (const args of [faultArgs({ ...identity, started: wrongFiletime }), faultArgs(identity, process.execPath)]) {
+    await assert.rejects(command(faultExecutable, args, { ...jobOptions, env: hostEnv }), error => {
+      assert.equal(error.code, 3);
+      assert.deepEqual(error.stdout.trim().split(/\r?\n/), ['job-held', 'identity-mismatch']);
+      return true;
+    });
+    assert.equal(await nativeJobStatus(identity.job), 'active', 'Wrong identity interrupted the original generation');
   }
-  $keeper.Kill()
-  if (-not $keeper.WaitForExit(5000)) { throw 'Fixture keeper exit was not observed' }
-  [Console]::WriteLine('retained:' + $keeper.Id)
-  [Console]::Out.Flush()
-  $null = [Console]::ReadLine()
-} finally {
-  $keeper.Dispose()
-  if (-not [FixtureJobHandle]::CloseHandle($handle)) { throw 'Could not release the fixture query handle' }
-}`;
-  const child = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(script, 'utf16le').toString('base64')], {
-    env: { ...hostEnv, DFSC_FIXTURE_JOB: job, DFSC_FIXTURE_JOB_EXE: jobExecutable,
-      DFSC_FIXTURE_HOST_PID: String(host.child.pid) },
-    windowsHide: true, stdio: 'pipe',
-  });
+}
+
+async function holdJobThroughKeeperExit(identity) {
+  const child = spawn(faultExecutable, faultArgs(identity), { env: hostEnv, windowsHide: true, stdio: 'pipe' });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const stages = ['job-held', 'identity-verified', `retained:${identity.pid}`];
+  let next = 0;
   let stderr = '';
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
   child.stdin.on('error', () => {});
   const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
   const ready = new Promise((resolve, reject) => {
-    lines.once('line', resolve);
+    lines.on('line', line => {
+      if (line !== stages[next]) reject(new Error(`Unexpected Job holder stage: ${line}`));
+      else if (++next === stages.length) resolve();
+    });
     child.once('error', reject);
-    void closed.then(() => reject(new Error(`Fixture Job holder exited before ready: ${stderr}`)));
+    void closed.then(exit => reject(new Error(`Fixture Job holder exited before ready: ${JSON.stringify(exit)}`)));
   });
   const release = async () => {
     child.stdin.end();
@@ -603,13 +596,13 @@ try {
     } finally { lines.close(); }
   };
   try {
-    const receipt = await within(ready, 'exact fixture keeper exit with Job handle retained', 20000);
-    const match = /^retained:([1-9][0-9]*)$/.exec(receipt);
-    assert.ok(match, `Unexpected fixture Job holder response: ${receipt}`);
-    return { keeperPid: Number(match[1]), release };
+    await within(ready, 'exact fixture keeper exit with Job handle retained', 20000);
+    return { release };
   } catch (error) {
-    await release().catch(() => {});
-    throw error;
+    let cleanup;
+    await release().catch(failure => { cleanup = failure.message; });
+    throw new Error(`Fixture keeper fault failed after ${stages[next - 1] ?? 'spawn'}: ${error.message}`
+      + (stderr ? `; stderr: ${stderr.trim()}` : '') + (cleanup ? `; cleanup: ${cleanup}` : ''), { cause: error });
   }
 }
 
@@ -622,7 +615,13 @@ async function verifyKeeperLoss(projectA, projectB) {
   await started(bRun);
 
   const stale = { ...a };
-  const holder = await holdJobThroughKeeperExit(stale.job);
+  const identity = await wait(() => {
+    host.check();
+    return host.keeperReceipts.get(stale.job);
+  }, 'native keeper ready receipt', 20000);
+  await verifyWrongKeeperIdentity(identity);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+  const holder = await holdJobThroughKeeperExit(identity);
   let retainedCloseMs;
   try {
     await proveDead(aProcess);
@@ -668,7 +667,7 @@ async function verifyKeeperLoss(projectA, projectB) {
   await settled(bRun);
   const releaseB = await close(b);
   await proveDead(bProcess);
-  return { keeperPid: holder.keeperPid, retainedCloseMs, retirement, reopened, releaseB, peerContinued: true };
+  return { keeperPid: identity.pid, rejectedWrongIdentity: true, retainedCloseMs, retirement, reopened, releaseB, peerContinued: true };
 }
 
 async function layout(aProject, bProject, extensionFallback, launcherFallback) {
@@ -1337,7 +1336,10 @@ try {
   else if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
   else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
   else {
-    host = new ResidentHost();
+    await command(join(windows, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+      ['/nologo', '/target:exe', '/platform:x64', '/optimize+', `/out:${faultExecutable}`, faultSource],
+      { ...jobOptions, timeout: 120_000, env: hostEnv });
+    host = new ResidentHost(bundle, true);
     report.hostPid = host.child.pid;
     await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
     await layout(shared, shared);
@@ -1380,6 +1382,7 @@ try {
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3
     && report.keeperLoss?.peerContinued === true
+    && report.keeperLoss?.rejectedWrongIdentity === true
     && report.openAndEofRaces?.eofNewOpenCancelled === true;
   report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && verified;
   // Compatibility evidence is local fixture behavior, not model/packaging or

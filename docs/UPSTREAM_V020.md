@@ -366,6 +366,24 @@ package. On macOS the native shell test verifies detached descendant
 cancellation and peer survival. macOS resident admission and forced host-death
 recovery are not part of that shell result and remain unqualified.
 
+Windows run `49130566955` passed both project layouts before timing out
+while waiting for the fault injector's readiness line. The resident
+host exited cleanly on cleanup. The original injector also passed
+locally with the same packaged `step.js` hash, so the CI receipt does
+not distinguish a CIM lookup stall from PowerShell compilation or
+termination and pipe handling. The replacement fixture observes the
+packaged keeper's real ready frame and uses a separately built,
+test-only helper to verify the image and exact creation time on the
+same native handle used for termination. It reports stages, retains
+only a Job query handle, and leaves production code and deadlines
+unchanged. Local Windows packaged acceptance passed the two layouts,
+wrong creation time and image rejection, retained-Job cleanup and
+retry, unchanged peer stream, open/EOF races, reviewed MCP, child
+tasks, and v018 image rollback. Isolation receipt SHA-256:
+`e2a267ac6a9659696e5bffc8f1672130ec582fcf47e0476e1730607e17f8c455`.
+This is local candidate evidence; the hosted Windows result must be
+verified separately against the fixed commit.
+
 Local Windows x64: exact tree `0d19244ce60dbc3564ec224840faeb2906f2ca7a`
 replayed from the public Git remote. The offline build, native typecheck,
 Node-mode check, and both repaired suites (41 tests) passed. The separate

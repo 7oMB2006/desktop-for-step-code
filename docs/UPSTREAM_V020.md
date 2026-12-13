@@ -1,28 +1,110 @@
 # Step Code 0.2.0 integration
 
-## Source gate (2026-12-13)
+## Public source qualification (2026-12-13)
 
-DFSC `origin/main` was `f687cf2df2bb5e4cae342d24e985f17b32a83df6`, tree
-`024657fd0571a1ae58e06be3b39550c7c87932e7`; the integration worktree was clean.
-DFSC remains on `5309624e5deff3d8fee031f0853fe7e07bc68801` with v018 patches.
+DFSC `origin/main` through `b489384368c5e6966fa02eec0290742446a2020c`
+(#319) is merged without rewriting the #318 branch. DFSC remains on
+`5309624e5deff3d8fee031f0853fe7e07bc68801` with v018 patches while the
+public candidate is qualified.
 
-- StepFun's `https://static-openapi.stepfun.com/stepcode/0.2.0/manifest.json`
-  and `latest.json` identified 0.2.0, generated `2026-12-12T02:49:23.991Z`.
-  Both archives were downloaded and matched the official digests:
+Independent public-source builds are allowed, as for v018. A public commit
+does not need to be associated with a GitHub release, reproduce the vendor
+binary, or use the vendor's private build recipe. Pin an exact full commit
+and deterministic overlays only after the native build and behavior gates
+pass. Record the origin, tree, dependency lock, toolchains and bundle hashes.
+Keep the resulting DFSC runtime identity distinct from the official package.
+
+- The historical official 0.2.0 manifest (`2026-12-12T02:49:23.991Z`)
+  provides these archive controls:
   Windows x64 `9e5777f4af7c4e1e83d1e5d6a2b21b69042ebbf8e40ad17abf6d610122b1e333`;
   macOS ARM64 `3d95435d38ba7a0651ddfdd3165025992430fcd8cc4add07ca537e2472d470e9`.
-  They supply an executable, packaged dependencies, examples and docs, not
-  the buildable workspace, workspace lockfile or release build recipe.
-- `git ls-remote` for official Step-Code showed `e1f1f19b2c7196061e989a02bac79f3bef026e60`
-  as `main`, with no 0.2.0 tag. The GitHub releases API returned an empty
-  list; the commits API returned HTTP 422 for the reported release short
-  SHA `a7eb56b8`, also absent from the local upstream object database.
-  Nothing here authenticates public `main` as the release source.
-- Intake requires an upstream-authenticated full commit/tree or source bundle
-  associated with these published hashes, the lockfile and build scripts,
-  native toolchain and assets, dependency registries and any release-only
-  inputs. Confirm clean reproduction on both native runners before moving the
-  pin. A binary protocol probe can inform tests but cannot satisfy this gate.
+  The archives matched those digests. The reported `a7eb56b8` has not been
+  mapped to a public commit. This is a provenance distinction, not a gate.
+- StepFun public `main` is `e1f1f19b2c7196061e989a02bac79f3bef026e60`
+  (tree `b86317547a69aecf12815f726401e2acb6a92c07`). The commit-addressed
+  archive SHA-256 is `55887bf4bd897313a1c5a8b6de2865b51a121ef29fed86c112db72fb4cfedb53`;
+  `pnpm-lock.yaml` SHA-256 is `039cc1293ce6c34ea045b631d27ef4ce2b6b6edc1547fd70b7fb99b456c06979`.
+  No public tag was advertised. Version strings are not capability evidence.
+- Four relevant public heads diverge from main. GitHub's compare API reports:
+  subagent live-update `0f3e428bef0db56268c67f82f7017a1877c105dd` (8 ahead,
+  89 behind, progress budgets/projection); session import
+  `6a0984573275d2398faa812bbf661a9dc5557e06` (116/103, Web host and import);
+  desktop Cron `347f1da945f9b3d4682ae0684bef1551ebdca31e` (2/67,
+  scheduled sessions); workflow concurrency
+  `81a60a568e4e0856b060f63f3e47695ba0ffdc08` (7/154, workflow lifecycle and
+  retry). These are focused source leads, not tested replacement pins. In
+  particular, Web attachment routes and a Web writer lease do not establish
+  the coding-agent or Electron persistence and execution contracts.
+
+### Windows candidate evidence
+
+The frozen install (`corepack pnpm install --frozen-lockfile --ignore-scripts
+--prefer-offline`, pnpm 9.15.9) succeeded. `corepack pnpm build:offline` on
+Windows Node 24.15.0 first failed at
+`scripts/build-coding-agent-bundle.mjs` (`spawnSync npm ENOENT`). An isolated
+build-only change invokes the active package-manager JS entry
+(`npm_execpath`) through `process.execPath` on Windows and retains the original
+argv. With this change the offline workspace compile and esbuild passed.
+With that change alone the bundled CLI failed before `--help` on Node
+24.15.0 and 24.16.0: the bundled Lark SDK's `getSdkVersion` reads CommonJS
+`__dirname` inside an ESM entry. A second isolated build-only change
+initializes its cached version from the locked SDK's verified package
+metadata at bundle time. The compiled unbundled and corrected bundled
+entries both passed the same behavior probe on Node 24.16.0. Corrected
+`step.js` SHA-256: `5cc005aca73adc09f1b14f120d6d3605cfb101416f1a6e9b267c414cac0d9101`.
+Two rebuilds in the same workspace produced identical SHA-256 hashes for
+all 25 bundle files. The corrected bundle probe receipt SHA-256 is
+`fc29c534214b5ce0a233c38d2bd945c51bbc6b53bbfd861558bc61d17f0544d7`.
+The build changes are experiments, not updates to DFSC staging or the pin.
+No Desktop package was built with this runtime.
+
+In an allowlisted disposable environment with Node 24.16.0, focused
+upstream Vitest ran 15 files: 300 passed, 4 failed, 1 skipped. Failures were
+the Windows representation of a retained subagent output path, the MCP
+startup test's POSIX path expectation, the session index list/query path
+mismatch, and one symlink creation denied by the local Windows account.
+None was waived. Node 24.15.0 failed earlier resolving Vitest's
+`#module-evaluator` import.
+
+| Requirement | Evidence and gap | Integration work and risk |
+| --- | --- | --- |
+| MCP hot update and safe same-process reuse | `step/mcp.ts` listens for `notifications/tools/list_changed`; the real compiled RPC probe retained the original MCP PID, finished an in-flight tool call, and offered the changed catalog on a later turn. Editing the configured server did not reconnect it; `desktop_plugin_reload` returned `Unknown command`, and a new CLI process was needed to pick up the changed declaration. Connections belong to each extension's start/shutdown, and status publication is process-global. | Preserve the Desktop reload contract and build a lease/retirement owner keyed by exact install, configuration, credential, workspace/trust and revocation generation. Keep request cancellation and catalog/status projection per lane. Do not share a connection merely because names match, or kill a peer when one lease ends. |
+| Child title, stream, tools, queue, approvals, stop, trace | `features/subagent/{rpc-adapter,lane-events,lane-lifecycle,execute}.ts` and focused tests exercise progress, queueing, lane-specific stop and EOF. The RPC adapter spawns an external child and answers blocking UI dialogs with `cancelled: true`; this is not Desktop child approval. The notification path assertion fails on Windows. | Retain identity/title mapping, child-turn approval scopes, trace privacy and late-reply rejection from DFSC; replace the child execution route with owned lanes and verify unrelated lanes survive. Preserve the separately permitted transport/service helpers. |
+| Image references, legacy Base64 and replay | `modes/rpc/rpc-types.ts` accepts inline `ImageContent` and `core/session-manager.ts` writes message JSONL. The compiled CLI probe wrote exact inline image bytes and replayed them to the loopback provider after reopening the saved session in a new process. It did not write or resolve a native durable attachment reference. | Keep the existing DFSC attachment boundary; adapt it at persistence and model projection, verify atomic blob/reference writes, restore, fork/import/export, and project ownership, and preserve Base64 reads. An unresolved blob must not silently disappear or fall through to another project's store. |
+| Resident host, fault handling and all entry points | `step/stdio-host.ts` is an SDK framed host: `query.start` returns `SESSION_BUSY` with another active query. Public source does not have the DFSC `--desktop-resident-stdio` entry. | Port the resident protocol and process containment independently of the upstream SDK host; migrate all entry points in the table below. Keep one writer, fail closed on an unknown receipt, preserve pending drafts and rebuild without retrying side effects. |
+| Usage, thinking/output/cache, retry and records | `step/usage/`, provider adapters, `core/thinking-timing.ts` and RPC controls provide starting points. The local activity test is not a Step Plan vs Key entitlement/billing test. Source presence and selected retry/usage tests do not establish DFSC per-lane attribution, cache strategy, output limits, durable execution trace or undo. | Port/compare the existing ledger and write tracking. Prove restart deduplication, explicit values, account separation and rollback of only the authorized write; require an isolated authorized account for actual plan/key behavior. |
+| Index, compaction, saved search and migration | `core/session-index/`, `core/compaction/`, `core/session-manager.ts` and `server/session-search-service.ts` contain partial upstream coverage. Windows index parity still has a failing case. Inline replay and branch primitives are not data rollback or reference-aware import/export. | Fix native path normalization and rebuild/repair behavior, then exercise explicit compaction values, original/derived branch and search identity, migration interruption, cross-project denial and old-package rollback. |
+| Desktop surfaces and platform parity | The probe saw Plan, Goal, Cron, workflow and tool registration; it did not test their Desktop ownership or UX. Feedback source exists, but cold preview, the model selector and Full Access, shared browser/Playwright, plugin lifecycle and parallel SDK, Hooks, LAN/mobile and ACP still need candidate integration evidence. | Use the frozen platform controls and the exact final packages. Browser helpers, local services and scans must not become alternate model executors or session writers. |
+
+The Windows probe used the compiled CLI with an actual stdio MCP child and a
+loopback SSE model, no real accounts. Four model requests completed; the
+same session ID reopened and replayed image SHA-256
+`22056e41cc4106ac582c0cc793e17b2b138ad590685718c387c4d091ae8fa75d`.
+Native macOS build/behavior, reproducibility across independent checkouts and
+candidate packaging have not passed. Public main is an integration candidate,
+not a shipping pin. Build portability plus the resident, MCP and attachment
+ports above are material implementation gaps, not reasons to wait for a
+release announcement.
+
+### #319 integration baseline
+
+On the merge tree `bf14f4562bc238265ba1ca6954fb1104fccf1f0d`, Desktop
+typecheck and 82 focused plugin/account/remote contracts passed. Windows
+source Electron with the v018 fixture runtime passed all 11 checks in
+`verify-plugin-frontend-capabilities.mjs --verify-wav-handoff
+--verify-replacement --verify-account-switch` with exact pinned StepAudio
+and Catalyst preview.2 prototype inputs. This covers both task directions,
+account and session changes, consent revocation, stale replies, update and
+reinstallation. Synthetic account/provider only. Receipt SHA-256:
+`e0b6c54c641ad2ecdb7b2fc46577c7de8061d71e99073ffa6bcbb08930efd72a`.
+The separate, documented unmodified Catalyst preview.1 invocation passed:
+both sessions found 11 ordinary MCP tools, and the pre-install session kept
+its identity after an explicit reconnect. Receipt SHA-256:
+`d1f0783bc3d05306eded30604bcf69fef527d7acbce130c136ba2869d22ba139`.
+An earlier preview.1 run combined with the optional StepAudio replacement,
+account-switch and WAV flags did not see the expected service; that combined
+path remains unverified. These runs did not use the public candidate runtime
+or a new platform package.
 
 ## Frozen controls
 
@@ -161,7 +243,8 @@ these boundaries.
 ## Patch decision ledger
 
 The v018 manifest is the authoritative ordered file/hash inventory. Keep the
-current stack intact until an exact v020 tree is buildable. Each row records the
+production stack intact while qualifying a public source and its overlays.
+Each row records the
 provisional disposition and what can justify a change; no patch has been
 verified equivalent or deleted. The main patch's rows are logical groups, not
 new patch application boundaries.

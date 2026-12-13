@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, readOptional, seedFixtureSession, text, wait, within, writeJson } from './resident-executor-fixture.mjs';
@@ -14,11 +14,14 @@ import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 const args = process.argv.slice(2);
 const reviewedMcpOnly = args.includes('--reviewed-mcp');
 const subagentsOnly = args.includes('--resident-subagents');
+const imagesOnly = args.includes('--session-images');
 const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] =
-  args.filter(arg => arg !== '--reviewed-mcp' && arg !== '--resident-subagents');
+  args.filter(arg => !['--reviewed-mcp', '--resident-subagents', '--session-images'].includes(arg));
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
-  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents]');
-assert.ok(!(reviewedMcpOnly && subagentsOnly));
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents | --session-images]');
+assert.ok([reviewedMcpOnly, subagentsOnly, imagesOnly].filter(Boolean).length <= 1);
+const oldImageBundle = imagesOnly ? await realpath(process.env.DFSC_VERIFY_V018_BUNDLE ?? '') : undefined;
+if (imagesOnly) assert.equal(basename(oldImageBundle), 'step.js', 'Specify the unchanged v018 packaged step.js');
 assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
 const bundle = await realpath(bundleArg);
 const jobExecutable = await realpath(jobArg);
@@ -93,8 +96,8 @@ class ResidentHost {
   fatal = undefined;
   exit = undefined;
 
-  constructor() {
-    const child = spawn(process.execPath, [bundle, '--desktop-resident-stdio'], {
+  constructor(entry = bundle) {
+    const child = spawn(process.execPath, [entry, '--desktop-resident-stdio'], {
       cwd: hostCwd, env: hostEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });
     this.child = child;
@@ -436,7 +439,8 @@ async function close(lane) {
 function turn(lane, peer, name, options = {}) {
   const from = host.records.length;
   const plan = model.plan(lane, peer, name, options);
-  const accepted = host.rpc(lane, 'prompt', { message: plan.prompt, desktopHookOrigin: 'local' });
+  const accepted = host.rpc(lane, 'prompt', { message: plan.prompt, desktopHookOrigin: 'local',
+    ...(options.images ? { images: options.images } : {}) });
   void accepted.catch(() => {});
   return { lane, from, plan, accepted };
 }
@@ -1168,6 +1172,149 @@ async function subagentScenario(projectA, projectB) {
     explicitChildResumeIsolation: true, lostProviderReceiptNoReplayAfterReopen: true, scopedStopAndCleanup: true };
 }
 
+async function sessionImageScenario(projectA, projectB) {
+  const upstream = await import(pathToFileURL(join(dirname(bundle), 'index.js')).href);
+  const { readHistorySource } = await import('../electron/session-history.mjs');
+  const { discoverExternalSessions, parseNativeSession } = await import('../electron/session-import-sources.mjs');
+  const a = await seedSession(projectA, 'images-a');
+  const b = await seedSession(projectB, 'images-b');
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/tUAAAAASUVORK5CYII=';
+  const image = { type: 'image', mimeType: 'image/png', data: png };
+  const expectImage = messages => {
+    const actual = messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+      .filter(block => block.type === 'image');
+    assert.ok(actual.some(block => Buffer.from(block.data, 'base64').equals(Buffer.from(png, 'base64'))));
+  };
+  const providerImages = messages => messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+    .filter(block => block.type === 'image_url').map(block => block.image_url.url);
+  const expectProviderImage = messages => assert.ok(providerImages(messages).includes(`data:image/png;base64,${png}`));
+  const options = lane => ({ root: sessionRoot, file: lane.sessionFile, cwd: lane.cwd, sessionId: lane.sessionId });
+  const readEntries = bytes => bytes.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  host = new ResidentHost();
+  await Promise.all([open(a), open(b)]);
+  const first = turn(a, b, 'new-image', { images: [image], checkMessages: expectProviderImage });
+  await ack(first);
+  await settled(first);
+  assert.equal(first.plan.requests, 1);
+  const peer = turn(b, a, 'image-isolation', { checkMessages: messages => assert.deepEqual(providerImages(messages), []) });
+  await ack(peer);
+  await settled(peer);
+  await Promise.all([close(a), close(b)]);
+  await host.shutdown();
+  const raw = await readFile(a.sessionFile);
+  const rows = readEntries(raw);
+  const refs = rows.flatMap(entry => Array.isArray(entry.message?.content) ? entry.message.content : [])
+    .filter(block => block.type === 'dfsc_image_ref');
+  assert.equal(refs.length, 1);
+  const [ref] = refs;
+  const blob = join(sessionRoot, '.dfsc-images-v1', ref.scope, ref.sha256);
+  const bytes = await readFile(blob);
+  assert.deepEqual(bytes, Buffer.from(png, 'base64'));
+  assert.equal(ref.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.ok(!raw.includes(png), 'Candidate transcript stored inline image data');
+  const preview = await readHistorySource(upstream, sessionRoot, a.sessionFile, a.sessionId, undefined, true, a.cwd);
+  expectImage(preview.messages);
+  await assert.rejects(readHistorySource(upstream, sessionRoot, a.sessionFile, a.sessionId, undefined, true, b.cwd),
+    /attachment-scope/);
+  assert.throws(() => parseNativeSession('step-code', raw), /verified inline export/);
+
+  const output = join(sessionRoot, 'rollback-copy.jsonl');
+  const exportCopy = () => upstream.exportInlineSessionImages(options(a), output);
+  const moved = `${blob}.preserved`;
+  await rename(blob, moved);
+  try {
+    assert.throws(exportCopy, /attachment-missing/);
+    await assert.rejects(readHistorySource(upstream, sessionRoot, a.sessionFile, a.sessionId), /attachment-missing/);
+    await writeFile(blob, Buffer.alloc(bytes.length), { flag: 'wx' });
+    try { assert.throws(exportCopy, /attachment-corrupt/); }
+    finally { await rename(blob, `${blob}.corrupt-fixture`); }
+    await assert.rejects(stat(output), { code: 'ENOENT' });
+    const redirected = join(sessionRoot, '.dfsc-images-v1', ref.scope);
+    await rename(redirected, `${redirected}.preserved`);
+    try {
+      await symlink(`${redirected}.preserved`, redirected, 'junction');
+      assert.throws(exportCopy, /attachment-scope/);
+    } finally {
+      const { rmdir } = await import('node:fs/promises');
+      await rmdir(redirected);
+      await rename(`${redirected}.preserved`, redirected);
+    }
+  } finally { await rename(moved, blob); }
+  exportCopy();
+  assert.throws(exportCopy, { code: 'EEXIST' });
+  assert.throws(() => upstream.exportInlineSessionImages(options(a), a.sessionFile), { code: 'EEXIST' });
+  assert.deepEqual(await readFile(a.sessionFile), raw);
+  const exported = await readFile(output);
+  const exportedRows = readEntries(exported);
+  assert.deepEqual(exportedRows, rows.map(row => ({ ...row,
+    ...(Array.isArray(row.message?.content) ? { message: { ...row.message,
+      content: row.message.content.map(block => block.type === 'dfsc_image_ref' ? image : block) } } : {}),
+  })));
+  expectImage(parseNativeSession('step-code', exported).entries.map(entry => entry.message));
+  const portable = join(profile, 'portable-inline.jsonl');
+  await writeFile(portable, exported, { flag: 'wx' });
+  const importer = new upstream.SessionImportService({
+    agentDir: hostEnv.STEP_CODING_AGENT_DIR, sessionRoot, discoverExternal: discoverExternalSessions,
+  });
+  try {
+    const scanned = await importer.scan({ selectedSource: 'step-cli', sourcePath: portable });
+    assert.deepEqual(scanned.errors, []);
+    assert.equal(scanned.candidates.length, 1);
+    const item = await importer.preview(scanned.candidates[0].id);
+    const job = await importer.start([{ candidateId: item.id, fingerprint: item.fingerprint, cwd: b.cwd }]);
+    await wait(async () => (await importer.getJob(job.id)).status === 'completed', 'portable import completed');
+    const { results } = await importer.getJob(job.id);
+    assert.equal(results[0]?.status, 'imported');
+    expectImage(upstream.SessionManager.open(results[0].path).buildSessionContext().messages);
+    assert.deepEqual(await readFile(portable), exported);
+  } finally { await importer.close(); }
+
+  // An ordinary, supported branch copies data into its new scoped reference.
+  const prior = { client: process.env.STEP_CLIENT, root: process.env.STEP_CODING_AGENT_SESSION_DIR };
+  process.env.STEP_CLIENT = 'desktop-for-step-code';
+  process.env.STEP_CODING_AGENT_SESSION_DIR = sessionRoot;
+  let branched;
+  try {
+    assert.throws(() => upstream.SessionManager.forkFrom(a.sessionFile, b.cwd, sessionRoot), /attachment-scope/);
+    branched = upstream.SessionManager.forkFrom(a.sessionFile, a.cwd, sessionRoot);
+    expectImage(branched.buildSessionContext().messages);
+    const branchBlob = readEntries(await readFile(branched.getSessionFile()))
+      .flatMap(row => row.message?.content ?? []).find(block => block.type === 'dfsc_image_ref');
+    assert.notEqual(branchBlob.scope, ref.scope);
+    assert.equal(branchBlob.sha256, ref.sha256);
+  } finally {
+    for (const [key, value] of [['STEP_CLIENT', prior.client], ['STEP_CODING_AGENT_SESSION_DIR', prior.root]])
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+
+  host = new ResidentHost();
+  advanceGeneration(a);
+  await open(a);
+  expectImage((await host.call(a, 'get_messages')).messages);
+  const replay = turn(a, b, 'image-after-restart', { checkMessages: expectProviderImage });
+  await ack(replay);
+  await settled(replay);
+  assert.equal(replay.plan.requests, 1);
+  await close(a);
+  await host.shutdown();
+
+  // This is the deployed v018 runtime, not an emulator or parser fixture.
+  host = new ResidentHost(oldImageBundle);
+  advanceGeneration(a);
+  const restored = { ...a, sessionFile: output };
+  await open(restored);
+  expectImage((await host.call(restored, 'get_messages')).messages);
+  const legacy = turn(restored, b, 'v018-replay-export', { checkMessages: expectProviderImage });
+  await ack(legacy);
+  await settled(legacy);
+  assert.equal(legacy.plan.requests, 1);
+  await close(restored);
+  await host.shutdown();
+  return { restart: true, branch: true, rawImportRejected: true, portableImport: true, crossProjectDenied: true,
+    missingCorruptRedirectDenied: true, immutableFailedExport: true, v018Replay: true,
+    v018BundleSha256: await sha256(oldImageBundle), imageSha256: ref.sha256, imageBytes: bytes.length };
+}
+
 try {
   for (const path of [hostCwd, sessionRoot, tracks, hostEnv.HOME, hostEnv.APPDATA, hostEnv.LOCALAPPDATA,
     hostEnv.TEMP, join(stepRoot, 'plugins'), hostEnv.STEP_CODING_AGENT_DIR])
@@ -1185,8 +1332,9 @@ try {
   const trusted = await Promise.all([projectA, projectB, shared, unsupported, shim].map(({ cwd }) => realpath(cwd)));
   await writeJson(join(hostEnv.STEP_CODING_AGENT_DIR, 'trust.json'), Object.fromEntries(trusted.map(cwd => [cwd, true])));
   const fallback = await seedSession(unsupported, 'fallback');
-  model = await fixtureModel(stepRoot, { subagentNotifications: subagentsOnly });
-  if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
+  model = await fixtureModel(stepRoot, { subagentNotifications: subagentsOnly, imageInput: imagesOnly });
+  if (imagesOnly) report.sessionImages = await sessionImageScenario(projectA, projectB);
+  else if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
   else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
   else {
     host = new ResidentHost();
@@ -1226,7 +1374,8 @@ try {
   const modelErrors = model?.errors ?? [];
   report.hostExit = host?.exit;
   report.modelErrors = modelErrors;
-  const verified = subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
+  const verified = imagesOnly ? report.sessionImages?.v018Replay === true
+    : subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
     : reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3

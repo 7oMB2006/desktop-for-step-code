@@ -54,7 +54,41 @@ for the verifier; it is not a product setting.
 
 The verifier owns its isolated projects, model endpoint, MCP children and
 process cleanup. Do not point it at a daily profile or use real credentials.
-It does not package Electron or validate macOS. See
+
+## Image recovery rehearsal
+
+From `Desktop/`, after a clean candidate replay/build and `corepack pnpm build`,
+set `$checkout` to the candidate checkout, `$controlRuntime` to an isolated
+Windows v018 package's `resources/runtime`, and use new absolute paths under
+the approved build and evidence directories:
+
+```powershell
+node scripts/package-public-image-evaluation.mjs $checkout $controlRuntime $evaluationOutput
+$env:DFSC_VERIFY_V018_BUNDLE = Join-Path $controlRuntime 'step/dist/bundle/step.js'
+& "$controlRuntime/node/node.exe" scripts/verify-resident-step-executor.mjs $candidateBundledStep $jobHelper $evidence --session-images
+$env:DESKTOP_VERIFY_EXE = Join-Path $evaluationOutput 'package/win-unpacked/DFSC Public Image Evaluation.exe'
+$env:DESKTOP_VERIFY_CWD = Split-Path $env:DESKTOP_VERIFY_EXE
+$env:DFSC_RESIDENT_EXECUTOR = '1'
+node scripts/verify-session-attachments.mjs $v018Executable $newReceiptFile
+```
+
+`$candidateBundledStep` can point to the evaluation package's
+`resources/runtime/step/dist/bundle/step.js`. The package is Windows x64,
+test-profile only, unsigned, unpacked, and without an update feed. It is
+not a production stager, installer or macOS verification.
+
+For an isolated session backup, use the candidate bundle directory, the
+authorized profile session root, absolute original path inside that root,
+project directory and session ID. Pass a **new** output JSONL path:
+
+```powershell
+node "$desktop/patches/public-e1f1f19/export-inline-images.mjs" $bundleDir $sessionRoot $sourceJsonl $project $sessionId $outputJsonl
+```
+
+Quiesce the writer before backup. Keep the original profile and blobs;
+open the verified inline copy in a separate v018 profile, not the raw
+candidate transcript. This export handles one transcript (64 MiB input
+and output limits), not settings or a whole-profile downgrade. See
 [upstream qualification](../../docs/UPSTREAM_V020.md) for evidence and gates.
 
 ## Conflict resolution ledger

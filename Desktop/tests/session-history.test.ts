@@ -60,6 +60,19 @@ test('preview rejects another identity and malformed active paths', async t => {
     await assert.rejects(readSessionHistory(upstream, sessions, file, 'history'), /history/);
   }
 });
+test('reference-backed preview needs the candidate projector and preserves attachment diagnostics', async t => {
+  const ref = { type: 'dfsc_image_ref', version: 1 };
+  const entry = message('a', null, 'with image');
+  const { sessions, file } = await fixture(t, [header, { ...entry, message: { ...entry.message, content: [ref] } }]);
+  assert.deepEqual(await readSessionHistory(upstream, sessions, file, 'history', undefined, 'approved-project'),
+    { sessionId: 'history', unavailable: 'attachment-format' });
+  const verified = { ...upstream, hydrateSessionImageEntries(_values: unknown, authority: unknown) {
+    assert.deepEqual(authority, { root: sessions, file, sessionId: 'history', cwd: 'approved-project' });
+    throw Object.assign(new Error('Missing verified attachment'), { reason: 'attachment-missing' });
+  } };
+  assert.deepEqual(await readSessionHistory(verified, sessions, file, 'history', undefined, 'approved-project'),
+    { sessionId: 'history', unavailable: 'attachment-missing' });
+});
 test('preview cannot follow an out-of-profile file or junction', async t => {
   const { root, sessions, file } = await fixture(t);
   await assert.rejects(readSessionHistory(upstream, join(root, 'elsewhere'), file, 'history'));

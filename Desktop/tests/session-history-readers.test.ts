@@ -27,6 +27,23 @@ test('two surfaces share one source; leaving one cannot cancel the other', async
   assert.deepEqual(await mini, reading('A'));
   assert.equal(starts, 1);
 });
+test('the same source and version cannot share an attachment projection across projects', async t => {
+  const gate = deferred<ReturnType<typeof reading>>();
+  const projects: string[] = [];
+  const readers = new SessionHistoryReaders(async value => {
+    projects.push(value.cwd);
+    return projects.length === 1 ? gate.promise : { sessionId: value.sessionId, unavailable: 'attachment-scope' };
+  });
+  t.after(() => readers.close());
+  const source = request('A');
+  const main = readers.read('main', 1, source, 'v1');
+  const other = readers.read('mini', 1, { ...source, cwd: '/other-project' }, 'v1');
+  const imageReading = reading('A');
+  gate.resolve(imageReading);
+  assert.deepEqual(await main, imageReading);
+  assert.deepEqual(await other, { sessionId: 'A', unavailable: 'attachment-scope' });
+  assert.deepEqual(projects, ['/project', '/other-project']);
+});
 
 test('last subscriber cancels; another reader waits for confirmed process close', async t => {
   const closed = deferred<void>();

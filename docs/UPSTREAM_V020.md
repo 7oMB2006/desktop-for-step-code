@@ -82,9 +82,10 @@ loopback SSE model, no real accounts. Four model requests completed; the
 same session ID reopened and replayed image SHA-256
 `22056e41cc4106ac582c0cc793e17b2b138ad590685718c387c4d091ae8fa75d`.
 This was the unported probe. The resident overlay and independent Windows
-replay are covered below; native macOS build/behavior and candidate packaging
-are still unverified. Public main is an integration candidate, not a shipping
-pin.
+replay are covered below. Windows now has a separate, narrowly scoped image
+evaluation package; native macOS build/behavior and the release package
+matrix are unverified. Public main is an integration candidate, not a
+shipping pin.
 
 ### Resident port and Windows failure attribution
 
@@ -284,24 +285,80 @@ Both native host runs exited successfully. Under `resident-port-r1/`,
 `478ffc5c88b875474a3c61233e431c851c159a669bb22c70e8378d2ea6e6ec70`;
 the unchanged MCP scenario's `subagent-mcp-control/result.json` has SHA-256
 `cb32c4373449a1151c6cccc830ba7278a96cf9ddca644956f232e4ac7b5d41cd`.
-Three separate Windows plugin-suite failures (POSIX default-path expectation,
-plugin resource discovery, and Git checkout line endings) reproduced on the
-pre-child candidate; they are not included in the passing targeted count and
-remain qualification gaps.
+Three existing failures in `packages/coding-agent/test/step-plugins.test.ts`
+reproduced on the pre-child candidate and again with the image changes
+(25 passed, 3 failed). None is skipped or counted as passing:
+
+| Case | Root cause and follow-up |
+| --- | --- |
+| Default storage (`:42`) | The plugin/marketplace helpers use native `path.join`, but the test expects literal `/tmp/...` paths. Use a native absolute fixture and derive both expected suffixes with `join`, preserving the exact `.stepcode/plugins` and `.stepcode/marketplaces` namespaces. |
+| Trusted project resources (`:303`) | `writeMarketplacePlaceholder` uses `pluginDir.split("/").pop()` for `id`. On Windows that puts the entire backslash path in the manifest; the safe plugin-ID validator rejects both fixtures before applying trust. Use `basename(pluginDir)`, assert the fixtures load, and retain both the untrusted-global-only and trusted-both assertions. |
+| Git marketplace update (`:616`) | The clone inherits Git's CRLF checkout setting but the assertion expects LF. Give the test's source repository an explicit `updated.txt text eol=lf` attribute, and assert the exact updated bytes and revision. Do not change the user's Git settings or weaken manifest trust. |
+
+The separate `step-session-wrapper.test.ts` returned the same four failures
+before and after the image patch (9 passed, 4 failed). Its Windows assertions
+concatenate `/` to a native path at lines 51, 107, 153 and 270. Replace those
+containment checks with native relative path comparisons while preserving
+the Step-versus-Pi storage assertions. The pre-image control log is retained
+as `image-wrapper-control.log`.
+
+### Durable image evaluation
+
+The candidate stores supported canonical PNG/JPEG/GIF/WebP blocks as
+`dfsc_image_ref` v1. References contain no path: their scope hashes the
+canonical project, session ID and managed transcript's relative path. The
+blob store is below that profile's session root. The writer flushes bytes,
+publishes by rename and verifies the digest before committing the reference.
+Reads reject mismatched scope, links, malformed metadata, missing and corrupt
+blobs. Desktop main supplies the selected project for cold history, and
+reader requests for different project/profile scopes do not share a result.
+The provider and renderer only see verified inline bytes. Existing inline
+images are still usable. Same-project branches get new scopes; moving a
+reference transcript or importing it from outside the profile requires a
+verified inline export. The export never overwrites an existing file, keeps
+record IDs/order/branch/compaction fields, and writes a separate recoverable
+copy. Ordinary migration import remains a reviewed active-path import and
+assigns new destination IDs; it is not the lossless rollback mechanism.
+
+- Clean upstream replay verified `53369fef35035e2264038c4640aebc8233214f81`;
+  Node 24.16.0 offline build, candidate typecheck and 140 session/import/RPC
+  tests passed. Desktop build, typecheck and 55 focused
+  history/search/import contracts passed.
+- Windows x64: the actual packaged CLI and native Job helper verified
+  prompt image delivery, a different project's empty image history,
+  rebound same-project branch, cold projection, real import service,
+  provider replay after host restart and exact v018 provider replay.
+  Missing/corrupt blob, junction and wrong project were refused; failed
+  export did not overwrite the source or create a final copy.
+  `image-native-final-verified/result.json`: SHA-256
+  `171bf0372137473bf339dc24dd2642b35382f7a7cda8a6736a1b95fcb1133947`.
+- The isolated Windows Electron package also exercised real paste,
+  persisted-reference bytes, attachment selection, reconnect, compaction
+  with legacy Base64 and cache cleanup. Its verified export opened in a
+  separate unchanged v018 Electron package, returning all three new images
+  byte-for-byte. `image-windows-roundtrip-final.json`: SHA-256
+  `32b0b1b7c715a8c3989d83648a1884841c91863017581f0b329630c154418c42`.
+  Candidate EXE SHA-256
+  `c05ba929fc46184e00e457a64314ee8381f7f8b84133c650a6bc6fbbc449eed5`;
+  the final unpacked package and receipt are in
+  `resident-port-r1/image-windows-package-final` under the approved Windows
+  build root. Both packages used disposable profiles and a loopback model.
+  The evaluation package output is 579,693,411 logical bytes, plus
+  197,494,970 bytes of rebuildable staging excluding junction targets.
+  The preceding package iteration, exact replay and diagnostic output are
+  retained; no historical artifact was removed.
 
 ### Design and acceptance still open
 
-The candidate is now buildable as a native Windows CLI host. This does not
-finish common runtime ownership in Desktop or resolve the three mechanisms
-below. The estimates are implementation ranges for one engineer, after the
-interface decisions, excluding dual-platform package/regression and soak.
+The candidate is buildable and has narrow Windows package evidence. This
+does not finish common runtime ownership or the production migration.
 
 | Work | Reuse and remaining risk |
 | --- | --- |
 | Resident CLI, session writer and lifecycle | Use the tested overlay for Windows. macOS needs an independently verified native owner, not a Windows Job emulation. Migrate the entry points below through the same admission and receipt rules. No silent fallback or replay after unknown delivery; the candidate still tests the current legacy refusal contract. |
 | Production MCP grants and parity | The Windows candidate broker exists. Integrate account/permission/revocation epochs with trusted Desktop launch and the account vault; do not change or reissue a live grant from a renderer. Qualify an approved inventory, Darwin ownership and platform cleanup, and the original broader hot-update and package cases. |
 | Resident child production parity | The evaluation path covers ordinary same-project children. Bind the approval surface to production Desktop and its trusted account/permission authority; qualify scoped workflow and plugin roles without bypassing their policy. Retain old transcripts for inspection; qualify cross-generation user-authorized recovery, native host-crash cleanup, Goal actions through actual Electron, Darwin descendant ownership and dual-platform packages. |
-| Durable image references and rollback (4-7 days) | Use an explicit, versioned reference with project ownership, digest, MIME and length in history. Fsync/rename and verify the project blob before appending the JSONL reference; provider projection resolves only that project's store and fails on missing/corrupt bytes. Keep inline Base64 reads, and preserve branch, IDs, ordering and explicit compaction values on export. Before allowing reference writes, ship a downgrade export that expands every reference to inline Base64 in a **new** verified copy; preserve the original bytes and blob store, require digest equality, and reopen the copy in v018 for the recovery rehearsal. An interrupted export must not replace or mutate the source. |
+| Durable image references and rollback | Windows evaluation covers the verified copy path above. Before enabling this in production, qualify bounded projection on long image-heavy histories (current reference expansion fails explicitly at the byte budget), project relocation and archive lifecycle with the path-bound format, orphan collection with concurrent writers, filesystem crash/power-loss behavior (Node cannot fsync Windows directories), macOS native persistence, and post-rollback search/settings/workflow parity. The managed root must be protected by the host; path checks do not sandbox arbitrary tools already running as the same OS user with full filesystem access. |
 
 Do not advance the pin on this overlay. In addition to the new mechanisms,
 both Electron packages, the packaged plugin-host account/revocation and

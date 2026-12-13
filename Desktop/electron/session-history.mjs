@@ -21,7 +21,7 @@ export async function assertHistoryUnchanged(root, file, source) {
 
 // The upstream open/load helpers may migrate or repair files. Preview only reads
 // bytes and uses the upstream in-memory migration and context projection.
-export async function readHistorySource(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_SOURCE_BYTES, includeContext = true) {
+export async function readHistorySource(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_SOURCE_BYTES, includeContext = true, cwd) {
   if (!root || typeof file !== 'string' || typeof sessionId !== 'string') throw new Error('Invalid history request');
   const [directory, canonical] = await Promise.all([realpath(root), realpath(file)]);
   const rel = relative(directory, canonical);
@@ -44,11 +44,18 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
     const source = { directory, canonical, identity: identity(before) };
     await assertHistoryUnchanged(root, file, source);
     const bytes = buffer.subarray(0, length);
-    const values = upstream.parseSessionEntries(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    let values = upstream.parseSessionEntries(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     const header = values[0];
     if (header?.type !== 'session' || header.id !== sessionId || typeof header.cwd !== 'string')
       throw new Error('History identity changed');
     if (header.version > upstream.CURRENT_SESSION_VERSION) throw new HistoryReadError('future-format');
+    if (hasRawSessionImages(values)) {
+      if (typeof upstream.hydrateSessionImageEntries !== 'function') throw new HistoryReadError('attachment-format');
+      // Use the authorized requested path, not a canonicalized alias that might
+      // hide a redirect. The worker receives the project from Electron main.
+      values = upstream.hydrateSessionImageEntries(values, { root, file, cwd: cwd ?? header.cwd, sessionId },
+        Math.min(maxBytes, MAX_HISTORY_RESPONSE_BYTES));
+    }
     upstream.migrateSessionEntries(values);
     const entries = values.filter(value => value.type !== 'session');
     const byId = new Map();
@@ -72,15 +79,25 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
   } finally { await handle.close(); }
 }
 
+export function hasRawSessionImages(entries) {
+  return entries.some(entry => {
+    const content = entry?.type === 'message' ? entry.message?.content
+      : entry?.type === 'custom_message' ? entry.content : undefined;
+    return Array.isArray(content) && content.some(block => block?.type === 'dfsc_image_ref');
+  });
+}
+
 // Preserve the existing small-history management/search API. Larger projections
 // must use the isolated reader, never expand the shared management frame.
-export async function readSessionHistory(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_PREVIEW_BYTES) {
+export async function readSessionHistory(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_PREVIEW_BYTES, cwd) {
   try {
     const { source, ...result } = await readHistorySource(upstream, root, file, sessionId,
-      Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES));
+      Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES), true, cwd);
     await assertHistoryUnchanged(root, file, source);
     return Buffer.byteLength(JSON.stringify(result), 'utf8') <= MAX_HISTORY_RESPONSE_BYTES ? result : null;
   } catch (error) {
+    if (cwd && typeof error?.reason === 'string' && error.reason.startsWith('attachment-'))
+      return { sessionId, unavailable: error.reason };
     if (error instanceof HistoryReadError) return null;
     throw error;
   }

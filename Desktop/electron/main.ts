@@ -3113,9 +3113,10 @@ async function sessionReading(id: string, owner: string, revision?: number): Pro
     }, JSON.stringify([file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs]));
     return historyReadingOwners.get(owner) === token ? value : null;
   }
-  const history = await admin.request('session_history', { sessionId: id, sessionPath: target.path });
+  const history = await admin.request('session_history', { sessionId: id, sessionPath: target.path, cwd: target.cwd });
   if (historyReadingOwners.get(owner) !== token) return null;
   if (!history || history.sessionId !== id) return null;
+  if (history.unavailable) return { sessionId: id, unavailable: history.unavailable };
   const messages = sessionTranscript(history.entries, history.leafId);
   const [decorated, record] = await Promise.all([
     decorateSessionMessages(id, target.cwd, messages), modelSelections.load(id),

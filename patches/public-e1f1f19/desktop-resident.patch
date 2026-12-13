@@ -3836,6 +3836,259 @@ index db9b78fe3426e6b91ae73ef984859d29daed766d..963eb3699ff6d30d392afbfb17894b1a
  		return executeCommandUncached(reference.config);
  	}
  	return resolveTemplate(reference.parts, env);
+diff --git a/packages/coding-agent/src/core/session-images.ts b/packages/coding-agent/src/core/session-images.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9429ac2e90c8635ab29f683dd7393add4ae7ba1
+--- /dev/null
++++ b/packages/coding-agent/src/core/session-images.ts
+@@ -0,0 +1,247 @@
++import { createHash, randomUUID } from "node:crypto";
++import {
++	closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync,
++	openSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
++} from "node:fs";
++import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
++import type { FileEntry, SessionHeader } from "./session-manager.ts";
++
++const STORE = ".dfsc-images-v1";
++const MAX_IMAGE = 12 * 1024 * 1024;
++const MAX_TRANSCRIPT = 64 * 1024 * 1024;
++const mime = /^image\/(?:png|jpeg|gif|webp)$/u;
++const hex = /^[a-f0-9]{64}$/u;
++const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
++const keyPath = (path: string) => process.platform === "win32" ? path.toLowerCase() : path;
++const code = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
++
++type Reason = "attachment-scope" | "attachment-invalid" | "attachment-missing" | "attachment-corrupt" | "attachment-limit";
++export class SessionImageError extends Error {
++	readonly reason: Reason;
++	constructor(reason: Reason) {
++		super(`Session image: ${reason}`);
++		this.reason = reason;
++	}
++}
++
++type Authority = { root: string; file: string; cwd: string; sessionId: string };
++type Block = { type?: string; mimeType?: string; data?: string; version?: number; scope?: string; sha256?: string; bytes?: number };
++type BlockHolder = { content?: unknown };
++
++export function desktopSessionImageRoot(): string | undefined {
++	return process.env.STEP_CLIENT === "desktop-for-step-code" && process.env.STEP_CODING_AGENT_SESSION_DIR
++		? resolve(process.env.STEP_CODING_AGENT_SESSION_DIR)
++		: undefined;
++}
++
++function blocks(entry: FileEntry): BlockHolder | undefined {
++	if (entry.type === "message" && entry.message && "content" in entry.message) return entry.message;
++	if (entry.type === "custom_message") return entry;
++	return undefined;
++}
++
++function mapBlocks(entry: FileEntry, transform: (block: Block) => Block): FileEntry {
++	const holder = blocks(entry);
++	if (!holder || !Array.isArray(holder.content)) return entry;
++	let changed = false;
++	const content = holder.content.map((block: Block) => {
++		if (!block || typeof block !== "object") return block;
++		const mapped = transform(block);
++		changed ||= mapped !== block;
++		return mapped;
++	});
++	if (!changed) return entry;
++	return (entry.type === "message" ? { ...entry, message: { ...holder, content } } : { ...entry, content }) as FileEntry;
++}
++
++export function hasSessionImageReferences(entries: FileEntry[]): boolean {
++	return entries.some(entry => {
++		const content = blocks(entry)?.content;
++		return Array.isArray(content) && content.some(block => block?.type === "dfsc_image_ref");
++	});
++}
++
++function openDirectory(root: string, dir: string, create = false): string {
++	const path = resolve(dir);
++	const suffix = relative(root, path);
++	if (isAbsolute(suffix) || suffix === ".." || suffix.startsWith(`..${sep}`)) throw new SessionImageError("attachment-scope");
++	let cursor = root;
++	for (const segment of suffix ? suffix.split(sep) : []) {
++		cursor = join(cursor, segment);
++		if (create) {
++			try { mkdirSync(cursor, { mode: 0o700 }); syncDirectory(dirname(cursor)); }
++			catch (error) { if (code(error) !== "EEXIST") throw error; }
++		}
++		if (!lstatSync(cursor).isDirectory() || keyPath(realpathSync(cursor)) !== keyPath(cursor))
++			throw new SessionImageError("attachment-scope");
++	}
++	return path;
++}
++
++function syncDirectory(path: string): void {
++	// Windows exposes file flushing, but not POSIX directory fsync through Node.
++	if (process.platform === "win32") return;
++	const fd = openSync(path, "r");
++	try { fsyncSync(fd); } finally { closeSync(fd); }
++}
++
++function managedTranscript(auth: Authority, allowNew: boolean) {
++	try {
++		if (!isAbsolute(auth.root) || !isAbsolute(auth.file)) throw new SessionImageError("attachment-scope");
++		const root = realpathSync(auth.root);
++		// Use the lexical suffix under the trusted root, then reject redirected components.
++		const suffix = relative(resolve(auth.root), resolve(auth.file));
++		if (!suffix || suffix.split(sep)[0]?.toLowerCase() === STORE) throw new SessionImageError("attachment-scope");
++		const file = resolve(root, suffix);
++		openDirectory(root, dirname(file));
++		let info: ReturnType<typeof lstatSync> | undefined;
++		try {
++			info = lstatSync(file);
++			if (!info.isFile() || info.nlink !== 1 || keyPath(realpathSync(file)) !== keyPath(file))
++				throw new SessionImageError("attachment-scope");
++		} catch (error) { if (!allowNew || code(error) !== "ENOENT") throw error; }
++		return { root, file, info, sessionPath: keyPath(suffix.split(sep).join("/")) };
++	} catch {
++		throw new SessionImageError("attachment-scope");
++	}
++}
++
++function scoped(header: SessionHeader, auth: Authority, allowNew = false) {
++	if (header.type !== "session" || typeof header.id !== "string" || !header.id || header.id !== auth.sessionId
++		|| typeof header.cwd !== "string" || !isAbsolute(header.cwd) || !isAbsolute(auth.cwd))
++		throw new SessionImageError("attachment-scope");
++	const { root, sessionPath } = managedTranscript(auth, allowNew);
++	let cwd: string;
++	try {
++		cwd = keyPath(realpathSync(auth.cwd));
++		if (cwd !== keyPath(realpathSync(header.cwd))) throw new SessionImageError("attachment-scope");
++	} catch { throw new SessionImageError("attachment-scope"); }
++	const scope = digest(JSON.stringify([cwd, header.id, sessionPath]));
++	return { root, scope, dir: join(root, STORE, scope) };
++}
++
++function readExactly(fd: number, size: number): Buffer {
++	const bytes = Buffer.alloc(size);
++	let offset = 0;
++	while (offset < size) {
++		const n = readSync(fd, bytes, offset, size - offset, offset);
++		if (!n) throw new SessionImageError("attachment-corrupt");
++		offset += n;
++	}
++	return bytes;
++}
++
++function readBlob(store: ReturnType<typeof scoped>, block: Block): Buffer {
++	if (block.version !== 1 || !block.mimeType || !mime.test(block.mimeType) || !block.sha256 || !hex.test(block.sha256)
++		|| !Number.isSafeInteger(block.bytes) || block.bytes! <= 0 || block.bytes! > MAX_IMAGE || "data" in block)
++		throw new SessionImageError("attachment-invalid");
++	if (block.scope !== store.scope) throw new SessionImageError("attachment-scope");
++	try {
++		openDirectory(store.root, store.dir);
++		const path = join(store.dir, block.sha256);
++		const before = lstatSync(path);
++		if (!before.isFile() || before.nlink !== 1 || keyPath(realpathSync(path)) !== keyPath(path))
++			throw new SessionImageError("attachment-scope");
++		const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
++		try {
++			const actual = fstatSync(fd);
++			if (!actual.isFile() || actual.dev !== before.dev || actual.ino !== before.ino
++				|| actual.nlink !== 1 || keyPath(realpathSync(path)) !== keyPath(path))
++				throw new SessionImageError("attachment-scope");
++			if (actual.size !== block.bytes) throw new SessionImageError("attachment-corrupt");
++			const bytes = readExactly(fd, actual.size);
++			if (fstatSync(fd).size !== actual.size || digest(bytes) !== block.sha256)
++				throw new SessionImageError("attachment-corrupt");
++			return bytes;
++		} finally { closeSync(fd); }
++	} catch (error) {
++		if (error instanceof SessionImageError) throw error;
++		throw new SessionImageError(code(error) === "ENOENT" ? "attachment-missing" : "attachment-scope");
++	}
++}
++
++function writeFresh(path: string, contents: string | Buffer): void {
++	const fd = openSync(path, "wx", 0o600);
++	try { writeFileSync(fd, contents); fsyncSync(fd); }
++	finally { closeSync(fd); }
++}
++
++export function persistSessionImageEntry(entry: FileEntry, header: SessionHeader, auth: Authority): FileEntry {
++	let store: ReturnType<typeof scoped> | undefined;
++	return mapBlocks(entry, block => {
++		if (block.type === "dfsc_image_ref") throw new SessionImageError("attachment-invalid");
++		if (block.type !== "image" || !block.mimeType || !mime.test(block.mimeType)) return block;
++		if (typeof block.data !== "string" || block.data.length > Math.ceil(MAX_IMAGE / 3) * 4) return block;
++		const bytes = Buffer.from(block.data, "base64");
++		if (!bytes.length || bytes.toString("base64") !== block.data) return block; // Preserve legacy encodings.
++		store ??= scoped(header, auth, true);
++		const sha256 = digest(bytes);
++		const ref = { type: "dfsc_image_ref", version: 1, scope: store.scope, sha256, bytes: bytes.length, mimeType: block.mimeType };
++		try {
++			readBlob(store, ref);
++		} catch (error) {
++			if (!(error instanceof SessionImageError) || error.reason !== "attachment-missing") throw error;
++			openDirectory(store.root, store.dir, true);
++			const temp = join(store.dir, `.write-${randomUUID()}`);
++			try {
++				writeFresh(temp, bytes);
++				// Single authorized session writer; publish bytes before committing a JSONL reference.
++				renameSync(temp, join(store.dir, sha256));
++				syncDirectory(store.dir);
++			} finally {
++				try { unlinkSync(temp); } catch (cleanup) { if (code(cleanup) !== "ENOENT") throw cleanup; }
++			}
++			readBlob(store, ref);
++		}
++		return ref;
++	});
++}
++
++export function hydrateSessionImageEntries(entries: FileEntry[], auth?: Authority, limit = MAX_TRANSCRIPT): FileEntry[] {
++	if (!hasSessionImageReferences(entries)) return entries;
++	if (!auth || entries[0]?.type !== "session") throw new SessionImageError("attachment-scope");
++	const store = scoped(entries[0], auth);
++	let total = 0;
++	return entries.map(entry => mapBlocks(entry, block => {
++		if (block.type !== "dfsc_image_ref") return block;
++		const bytes = readBlob(store, block);
++		total += Math.ceil(bytes.length / 3) * 4;
++		if (total > limit) throw new SessionImageError("attachment-limit");
++		return { type: "image", mimeType: block.mimeType, data: bytes.toString("base64") };
++	}));
++}
++
++/** An explicit downgrade/transport export, never a conversion in place. */
++export function exportInlineSessionImages(auth: Authority, output: string): void {
++	const { file, info } = managedTranscript(auth, false);
++	const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
++	const temp = join(dirname(resolve(output)), `.dfsc-inline-${randomUUID()}`);
++	let created = false;
++	try {
++		const before = fstatSync(fd);
++		if (!info || before.dev !== info.dev || before.ino !== info.ino || before.nlink !== 1)
++			throw new SessionImageError("attachment-scope");
++		if (!before.isFile() || before.size > MAX_TRANSCRIPT) throw new SessionImageError("attachment-limit");
++		const input = readExactly(fd, before.size);
++		const lines = new TextDecoder("utf-8", { fatal: true }).decode(input).split(/\r?\n/u).filter(line => line.trim());
++		const entries = lines.map(line => JSON.parse(line)) as FileEntry[];
++		if (entries[0]?.type !== "session") throw new SessionImageError("attachment-invalid");
++		scoped(entries[0], auth);
++		const hydr = hydrateSessionImageEntries(entries, auth);
++		const inline = hydr.map((entry, i) => entry === entries[i] ? lines[i] : JSON.stringify(entry)).join("\n") + "\n";
++		if (Buffer.byteLength(inline) > MAX_TRANSCRIPT) throw new SessionImageError("attachment-limit");
++		created = true;
++		writeFresh(temp, inline);
++		const after = statSync(managedTranscript(auth, false).file);
++		if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
++			before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs)
++			throw new SessionImageError("attachment-invalid");
++		linkSync(temp, resolve(output)); // Atomic no-replace, including when output names the source.
++		syncDirectory(dirname(resolve(output)));
++	} finally {
++		closeSync(fd);
++		if (created) {
++			try { unlinkSync(temp); } catch (error) { if (code(error) !== "ENOENT") throw error; }
++		}
++	}
++}
 diff --git a/packages/coding-agent/src/core/session-import/parsers.ts b/packages/coding-agent/src/core/session-import/parsers.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..806835c29d1fe9583170019bf0d4d432bec83235
@@ -5072,7 +5325,7 @@ index 0000000000000000000000000000000000000000..e13e8bbccd45e34e7f350ef2f7ba1cd2
 +	);
 +}
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a84cfc443 100644
+index 3d5d7639068a82197a8b390cf2575feedb4d897b..b83f1059ebd95fdf7ea89107754e62e0ea643006 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -1,3 +1,4 @@
@@ -5080,16 +5333,21 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  import type { AgentMessage } from "@step-harness/agent-core";
  import { type ImageContent, type Message, type TextContent, type Usage, uuidv7 } from "@step-harness/providers";
  import { randomUUID } from "crypto";
-@@ -28,6 +29,8 @@ import {
+@@ -28,6 +29,13 @@ import {
  	createCompactionSummaryMessage,
  	createCustomMessage,
  } from "./messages.ts";
 +import { requireLegacyRuntime } from "./resident-admission.ts";
++import {
++	desktopSessionImageRoot,
++	hydrateSessionImageEntries,
++	persistSessionImageEntry,
++} from "./session-images.ts";
 +import { type ImportProvenance, isImportProvenance } from "./session-import/types.ts";
  import { createSessionSummary, foldSessionSummaryEntry, resolveSessionModifiedTime } from "./session-summary.ts";
  import { createUsageLineage } from "./usage-lineage.ts";
  
-@@ -80,6 +83,7 @@ export interface SessionEntryBase {
+@@ -80,6 +88,7 @@ export interface SessionEntryBase {
  	id: string;
  	parentId: string | null;
  	timestamp: string;
@@ -5097,7 +5355,7 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  }
  
  export interface SessionMessageEntry extends SessionEntryBase {
-@@ -410,7 +414,11 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
+@@ -410,7 +419,11 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
  			thinkingLevel = entry.thinkingLevel;
  		} else if (entry.type === "model_change") {
  			model = { provider: entry.provider, modelId: entry.modelId };
@@ -5110,7 +5368,7 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  			model = { provider: entry.message.provider, modelId: entry.message.model };
  		}
  	}
-@@ -426,6 +434,60 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
+@@ -426,6 +439,60 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
  export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
  	if (entry.type === "message") {
  		const message = entry.message;
@@ -5171,7 +5429,7 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  		// Session files are parsed without validation; old versions, forks, or
  		// hand-edited files can contain messages with null/missing content.
  		if (
-@@ -603,7 +665,10 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
+@@ -603,7 +670,10 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
  		return [];
  	}
  
@@ -5183,7 +5441,26 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  	return entries;
  }
  
-@@ -899,6 +964,7 @@ export class SessionManager {
+@@ -888,9 +958,15 @@ export class SessionManager {
+ 	}
+ 
+ 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+-		this.sessionFile = resolvePath(sessionFile);
+-		if (existsSync(this.sessionFile)) {
+-			this.fileEntries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
++		const file = resolvePath(sessionFile);
++		if (existsSync(file)) {
++			const raw = preloadedFileEntries ?? loadEntriesFromFile(file);
++			const root = desktopSessionImageRoot();
++			const entries = hydrateSessionImageEntries(raw, root && raw[0]?.type === "session"
++				? { root, file, cwd: this.cwd, sessionId: raw[0].id }
++				: undefined);
++			this.sessionFile = file;
++			this.fileEntries = entries;
+ 
+ 			// If file was empty, initialize it with a valid session header. If it was
+ 			// non-empty but did not parse as a pi session, fail without modifying it.
+@@ -899,6 +975,7 @@ export class SessionManager {
  				if (statSync(explicitPath).size > 0) {
  					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
  				}
@@ -5191,7 +5468,7 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  				this.newSession();
  				this.sessionFile = explicitPath;
  				this._rewriteFile();
-@@ -910,6 +976,7 @@ export class SessionManager {
+@@ -910,15 +987,15 @@ export class SessionManager {
  			this.sessionId = header?.id ?? createSessionId();
  
  			if (migrateToCurrentVersion(this.fileEntries)) {
@@ -5199,7 +5476,89 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  				this._rewriteFile();
  			}
  
-@@ -1091,6 +1158,17 @@ export class SessionManager {
+ 			this._buildIndex();
+ 			this.flushed = true;
+ 		} else {
+-			const explicitPath = this.sessionFile;
+ 			this.newSession();
+-			this.sessionFile = explicitPath; // preserve explicit path from --session flag
++			this.sessionFile = file; // preserve explicit path from --session flag
+ 		}
+ 	}
+ 
+@@ -983,11 +1060,10 @@ export class SessionManager {
+ 
+ 	private _rewriteFile(): void {
+ 		if (!this.persist || !this.sessionFile) return;
++		const lines = this.fileEntries.map(entry => this._serialize(entry));
+ 		const fd = openSync(this.sessionFile, "w");
+ 		try {
+-			for (const entry of this.fileEntries) {
+-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+-			}
++			for (const line of lines) writeFileSync(fd, line);
+ 		} finally {
+ 			closeSync(fd);
+ 		}
+@@ -1025,11 +1101,10 @@ export class SessionManager {
+ 	 */
+ 	persistNewSessionHeader(): string | undefined {
+ 		if (!this.persist || !this.sessionFile || this.flushed) return this.sessionFile;
++		const lines = this.fileEntries.map(entry => this._serialize(entry));
+ 		const fd = openSync(this.sessionFile, "wx");
+ 		try {
+-			for (const entry of this.fileEntries) {
+-				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+-			}
++			for (const line of lines) writeFileSync(fd, line);
+ 		} finally {
+ 			closeSync(fd);
+ 		}
+@@ -1058,13 +1133,22 @@ export class SessionManager {
+ 		return this.sessionFile;
+ 	}
+ 
++	private _serialize(entry: FileEntry): string {
++		const root = desktopSessionImageRoot();
++		const header = this.getHeader();
++		const file = this.sessionFile;
++		return `${JSON.stringify(root && header && file
++			? persistSessionImageEntry(entry, header, { root, file, cwd: this.cwd, sessionId: this.sessionId })
++			: entry)}\n`;
++	}
++
+ 	_persist(entry: SessionEntry): void {
+ 		if (!this.persist || !this.sessionFile) return;
+ 
+ 		const hasAssistant = this.fileEntries.some((e) => e.type === "message" && e.message.role === "assistant");
+ 		if (!hasAssistant) {
+ 			if (this.flushed) {
+-				appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
++				appendFileSync(this.sessionFile, this._serialize(entry));
+ 				this._notifyFilePersisted(this.sessionFile, "append");
+ 			} else {
+ 				// Mark as not flushed so when assistant arrives, all entries get written
+@@ -1074,23 +1158,33 @@ export class SessionManager {
+ 		}
+ 
+ 		if (!this.flushed) {
++			const lines = this.fileEntries.map(value => this._serialize(value));
+ 			const fd = openSync(this.sessionFile, "wx");
+ 			try {
+-				for (const e of this.fileEntries) {
+-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
+-				}
++				for (const line of lines) writeFileSync(fd, line);
+ 			} finally {
+ 				closeSync(fd);
+ 			}
+ 			this.flushed = true;
+ 			this._notifyFilePersisted(this.sessionFile, "create");
+ 		} else {
+-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
++			appendFileSync(this.sessionFile, this._serialize(entry));
+ 			this._notifyFilePersisted(this.sessionFile, "append");
+ 		}
  	}
  
  	private _appendEntry(entry: SessionEntry): void {
@@ -5217,6 +5576,54 @@ index 3d5d7639068a82197a8b390cf2575feedb4d897b..ec17e351797e3630a5dc8508b47b271a
  		const previousLeaf = this.leafId;
  		const previousFlushed = this.flushed;
  		this.fileEntries.push(entry);
+@@ -1668,7 +1762,13 @@ export class SessionManager {
+ 	): SessionManager {
+ 		const resolvedSourcePath = resolvePath(sourcePath);
+ 		const resolvedTargetCwd = resolvePath(targetCwd);
+-		const sourceEntries = loadEntriesFromFile(resolvedSourcePath);
++		const raw = loadEntriesFromFile(resolvedSourcePath);
++		const root = desktopSessionImageRoot();
++		// A raw reference may only be read by its current project. A deliberate
++		// project remap must use the verified portable inline copy instead.
++		const sourceEntries = hydrateSessionImageEntries(raw, root && raw[0]?.type === "session"
++			? { root, file: resolvedSourcePath, cwd: resolvedTargetCwd, sessionId: raw[0].id }
++			: undefined);
+ 		if (sourceEntries.length === 0) {
+ 			throw new Error(`Cannot fork: source session file is empty or invalid: ${resolvedSourcePath}`);
+ 		}
+@@ -1704,24 +1804,21 @@ export class SessionManager {
+ 			...(sourceHeader.dateContext ? { dateContext: sourceHeader.dateContext } : {}),
+ 			...(systemPromptDate ? { systemPromptDate } : {}),
+ 		};
+-		writeFileSync(newSessionFile, `${JSON.stringify(newHeader)}\n`, { flag: "wx" });
+-
+-		// Copy all non-header entries from source
+-		for (const entry of sourceEntries) {
+-			if (entry.type !== "session") {
+-				appendFileSync(newSessionFile, `${JSON.stringify(entry)}\n`);
+-			}
+-		}
+ 		const copied = sourceEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
+-		for (const entry of createUsageLineage(
++		const lineage = createUsageLineage(
+ 			sourceHeader,
+ 			copied,
+ 			copied,
+ 			newSessionId,
+ 			timestamp,
+ 			copied.at(-1)?.id ?? null,
+-		))
+-			appendFileSync(newSessionFile, `${JSON.stringify(entry)}\n`);
++		);
++		const records = [newHeader, ...copied, ...lineage].map(entry => root
++			? persistSessionImageEntry(entry, newHeader, {
++				root, file: newSessionFile, cwd: resolvedTargetCwd, sessionId: newSessionId,
++			})
++			: entry);
++		writeFileSync(newSessionFile, `${records.map(entry => JSON.stringify(entry)).join("\n")}\n`, { flag: "wx" });
+ 
+ 		return new SessionManager(resolvedTargetCwd, dir, newSessionFile, true);
+ 	}
 diff --git a/packages/coding-agent/src/core/settings-schema.ts b/packages/coding-agent/src/core/settings-schema.ts
 index e96849b97178f93077668e7b2c668a4373e21719..2410d63c1cb3746b63f8d56a1334c7ef78dd16a4 100644
 --- a/packages/coding-agent/src/core/settings-schema.ts
@@ -14027,7 +14434,7 @@ index cd919838f8e537335fd5103363ce1e818e07c5f7..ebecc65fce776e283ba0e9326d26bb0b
  	rateLimitRetries?: number;
  	retry?: { attempt: number; maxRetries: number; delayMs: number };
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
-index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca11546875d 100644
+index a8222e0c870c47a9639aa1deccb08bf7c575427e..db4b26e71f96a50e8b5bc5b2e74bc0d19fe2814c 100644
 --- a/packages/coding-agent/src/index.ts
 +++ b/packages/coding-agent/src/index.ts
 @@ -59,7 +59,7 @@ export {
@@ -14084,7 +14491,15 @@ index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca1
  export * from "./core/session-index/index.ts";
  export type {
  	SessionFilePersistedEvent,
-@@ -563,13 +583,19 @@ export {
+@@ -410,6 +430,7 @@ export {
+ 	sessionEntryToContextMessages,
+ 	type ThinkingLevelChangeEntry,
+ } from "./core/session-manager.ts";
++export { exportInlineSessionImages, hydrateSessionImageEntries } from "./core/session-images.ts";
+ export {
+ 	nativeSessionManagerFactory,
+ 	type SessionManagerFactory,
+@@ -563,13 +584,19 @@ export {
  	type CronStatusReason,
  	type CronUpdatePatch,
  	createStepCronExtension,
@@ -14105,7 +14520,7 @@ index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca1
  export {
  	createStepRuntimeContextExtension,
  	type StepRuntimeContextExtensionOptions,
-@@ -623,6 +649,7 @@ export {
+@@ -623,6 +650,7 @@ export {
  	type RpcClientOptions,
  	type RpcCommand,
  	type RpcEventListener,
@@ -14113,7 +14528,7 @@ index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca1
  	type RpcExtensionUIRequest,
  	type RpcExtensionUIResponse,
  	type RpcResponse,
-@@ -733,6 +760,7 @@ export {
+@@ -733,6 +761,7 @@ export {
  	type StepLoginHost,
  	type StepLoginOutcome,
  	syncStepLoginProfileEndpoint,
@@ -14121,7 +14536,7 @@ index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca1
  } from "./step/login-flow.ts";
  export {
  	buildStepLoginState,
-@@ -785,6 +813,19 @@ export {
+@@ -785,6 +814,19 @@ export {
  	type StepToolPermissionMode,
  	stepPermissionStateForPreset,
  } from "./step/permissions.ts";
@@ -14141,7 +14556,7 @@ index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca1
  export {
  	type CreateStepAgentSessionOptions,
  	type CreateStepAgentSessionServicesOptions,
-@@ -966,6 +1007,12 @@ export {
+@@ -966,6 +1008,12 @@ export {
  	readClipboardImagePath,
  	wslPathToPosix,
  } from "./utils/clipboard-image.ts";

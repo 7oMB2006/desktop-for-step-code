@@ -222,7 +222,7 @@ async function dispatch(message) {
       };
     }
     case 'sessions': return listDesktopSessions();
-    case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId);
+    case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId, undefined, message.cwd);
     case 'rename_session': {
       const { sessionPath, sessionId, name } = message;
       const { source } = await readHistorySource(upstream, sessions, sessionPath, sessionId);

@@ -3,10 +3,16 @@ import { mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { _electron as electron } from 'playwright';
 import { restartIdleSessionFixture, submitSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
+import { sha256File } from './verification-artifacts.mjs';
 
+const [rollbackExecutableArg, receiptArg, ...unexpected] = process.argv.slice(2);
+assert.ok(!unexpected.length && Boolean(receiptArg) === Boolean(rollbackExecutableArg),
+  'Usage: verify-session-attachments.mjs [<v018 packaged exe> <new reference-roundtrip receipt path>]');
+const rollbackExecutable = rollbackExecutableArg ? await realpath(rollbackExecutableArg) : undefined;
 const tool = 'desktop_session_attachments';
 const replies = new Map();
 const imageCounts = new Map();
@@ -78,6 +84,8 @@ try {
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  if (rollbackExecutable) assert.ok(executablePath && await realpath(executablePath) !== rollbackExecutable,
+    'Reference roundtrip needs two distinct packages');
   app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }),
     cwd: executablePath ? process.env.DESKTOP_VERIFY_CWD : undefined, env, timeout: 60000 });
   const page = await app.firstWindow();
@@ -172,6 +180,58 @@ try {
   await app.close();
   app = undefined;
   assert.deepEqual(await readdir(cache), []);
+  if (rollbackExecutable) {
+    const candidate = await realpath(executablePath);
+    const runtime = join(dirname(candidate), 'resources/runtime');
+    const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.evaluationOnly, true);
+    const bundle = await import(pathToFileURL(join(runtime, 'step/dist/bundle/index.js')).href);
+    const file = join(sessions, 'attachment-source.jsonl');
+    const before = await readFile(file);
+    const records = before.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+    const refs = records.flatMap(row => Array.isArray(row.message?.content) ? row.message.content : [])
+      .filter(block => block.type === 'dfsc_image_ref');
+    assert.equal(refs.length, 3, 'Packaged candidate must persist the three pasted images by reference');
+    const original = [...pasted, newer];
+    for (const [i, ref] of refs.entries()) {
+      assert.deepEqual(await readFile(join(sessions, '.dfsc-images-v1', ref.scope, ref.sha256)), Buffer.from(original[i], 'base64'));
+    }
+    const rollback = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-image-rollback-')));
+    const rollbackSessions = join(rollback, 'step-runtime', 'sessions');
+    await mkdir(rollbackSessions, { recursive: true });
+    const output = join(rollbackSessions, 'attachment-source.jsonl');
+    bundle.exportInlineSessionImages({ root: sessions, file, cwd: profile, sessionId: 'attachment-source' }, output);
+    assert.deepEqual(await readFile(file), before);
+    const inlineHashes = refs.map(ref => ref.sha256);
+    const exportSha256 = await sha256File(output);
+    await writeFile(join(rollback, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: [profile] }));
+    for (const name of ['config.toml', 'models.json'])
+      await writeFile(join(rollback, 'step-runtime', name), await readFile(join(root, name)));
+    app = await electron.launch({ executablePath: rollbackExecutable, cwd: dirname(rollbackExecutable),
+      args: ['--disable-background-networking'],
+      env: { ...env, DESKTOP_TEST_USER_DATA: rollback, DFSC_RESIDENT_EXECUTOR: '0' }, timeout: 60000 });
+    const oldPage = await app.firstWindow();
+    assert.equal(await app.evaluate(({ app }) => app.isPackaged), true);
+    await oldPage.getByText('Step Code connected', { exact: true }).waitFor({ state: 'attached', timeout: 60000 });
+    const oldState = await waitForSessionFixtureSnapshot(oldPage, value => value.sessions?.some(session =>
+      session.id === 'attachment-source'), 'v018 discovers the exported session');
+    let recovered;
+    if (oldState.state?.sessionId !== 'attachment-source') {
+      recovered = await oldPage.evaluate(() => window.desktop.sessionReading('attachment-source', 1));
+    } else {
+      recovered = { messages: oldState.messages };
+    }
+    assert.ok(Array.isArray(recovered?.messages), 'v018 must return the exported history');
+    const inline = recovered.messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+      .filter(block => block.type === 'image').map(block => block.data);
+    assert.deepEqual(inline, original, 'v018 history must return exactly the images written by the packaged candidate');
+    await app.close();
+    app = undefined;
+    await writeFile(resolve(receiptArg), JSON.stringify({
+      candidateSha256: await sha256File(candidate), v018Sha256: await sha256File(rollbackExecutable),
+      imageSha256: inlineHashes, exportSha256, sourceUnchanged: true, v018ReadExact: true,
+    }) + '\n', { flag: 'wx' });
+  }
   console.log('Session attachments passed: exact pasted bytes, stable selection, cache reuse, peer isolation, compaction, reconnect, and cleanup.');
 } finally {
   try { await app?.close(); }

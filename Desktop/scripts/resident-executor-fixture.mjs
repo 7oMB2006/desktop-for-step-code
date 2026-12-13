@@ -61,7 +61,7 @@ function sse(response, id) {
   return { delta, finish };
 }
 
-export async function fixtureModel(root, { subagentNotifications = false } = {}) {
+export async function fixtureModel(root, { subagentNotifications = false, imageInput = false } = {}) {
   const requests = new Map();
   const errors = [];
   const server = createServer(async (request, response) => {
@@ -95,6 +95,7 @@ export async function fixtureModel(root, { subagentNotifications = false } = {})
       if (plan.seed) assert.ok(history.some(entry => entry.includes(plan.seed)), 'Model did not get its own saved history');
       assert.ok(!history.some(entry => plan.peerSeed && entry.includes(plan.peerSeed)), 'Model received peer-session history');
       plan.checkHistory?.(history, tools);
+      plan.checkMessages?.(messages);
       const results = messages.slice(user + 1).filter(entry => entry.role === 'tool');
       assert.equal(++plan.requests, results.length + 1, 'Unexpected model retry or repeated tool call');
       assert.ok(plan.requests <= (plan.tool ? 2 : 1));
@@ -146,7 +147,8 @@ export async function fixtureModel(root, { subagentNotifications = false } = {})
   try {
     await writeJson(join(root, 'models.json'), { providers: { fixture: {
       api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: fixtureKey,
-      models: [{ id: 'fixture', name: 'Resident execution fixture', input: ['text'], contextWindow: 32_768, maxTokens: 1024 }],
+      models: [{ id: 'fixture', name: 'Resident execution fixture', input: imageInput ? ['text', 'image'] : ['text'],
+        contextWindow: 32_768, maxTokens: 1024 }],
     } } });
   } catch (error) {
     server.close();

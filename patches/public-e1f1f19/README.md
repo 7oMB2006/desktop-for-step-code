@@ -41,6 +41,11 @@ evidence directory under approved build output:
 node "$desktop/Desktop/scripts/verify-resident-step-executor.mjs" "$PWD/packages/coding-agent/dist/bundle/step.js" $jobHelper $evidence
 ```
 
+Repeat with a new evidence directory and the trailing `--reviewed-mcp`
+flag for scoped connection reuse. That mode supplies a reviewed synthetic
+service to the actual resident host over its trusted launch boundary; it
+does not change production enrollment or use personal credentials.
+
 The verifier owns its isolated projects, model endpoint, MCP children and
 process cleanup. Do not point it at a daily profile or use real credentials.
 It does not package Electron or validate macOS. See

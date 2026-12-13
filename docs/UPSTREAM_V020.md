@@ -148,7 +148,8 @@ conflicts and records the decision for each path. It applies against the
 real public Git tree using `git apply --index`, with all 16 archive-mode
 differences excluded. The evaluation manifest verifies the exact resulting
 tree `b6809900f1f6eef2d67061441122f5859ca89395`. It does not participate in
-production staging or patch application.
+production staging or patch application. That tree is the host-port
+control before the MCP lease overlay described below.
 
 The port retains DFSC's single-writer and Job ownership checks, prompt
 receipts, admission and late-reply fencing, and merges upstream child
@@ -187,6 +188,63 @@ candidate Node or Job-helper processes. Native receipt
 This is an actual Windows CLI and helper test, not an Electron package,
 macOS run, load test or platform-wide fault audit.
 
+### Scoped MCP connection reuse
+
+The current evaluation tree is `eb03dcdb205520dbe892fedff3a3a8a438017c50`.
+The resident host owns each shared client and transport in a distinct
+native Job, never in a consumer's Job. Its lease key includes canonical
+workspace, current permission policy fingerprint, opaque account and grant
+generation, resolved declaration, and installed plugin instance and
+fingerprint. Tools still use the session's own Step permission and
+approval pipeline. Lease and catalog identity are checked at dispatch
+and again before result publication. A stale lane, permission change,
+trust withdrawal, or stale installation cannot use an old tool wrapper.
+
+The trusted parent supplies opaque account and authorization generations
+on the control pipe; renderer, session transcript, project, model and
+MCP server cannot grant a lease. A launch-time review list certifies
+exact inline source and admitted tools; the digest is a review identity,
+not proof that arbitrary code is stateless. It is empty unless explicitly
+provided by the trusted launcher. The implementation rejects mutable script
+paths, unrelated working directories, credential injection, hosted or
+provisioned services, remote HTTP, OAuth and browser sharing. Unreviewed
+services retain their individual connections. The Desktop launcher does
+not issue production sharing grants or enroll third-party artifacts in
+this candidate. Product enablement requires a reviewed inventory and
+integration of host-owned account/revocation epochs with the vault and
+runtime lifecycle, not a plugin-declared flag.
+
+A revoke frame checks the live lane, generation and Job, and confirms
+fencing rather than pretending to confirm remote cancellation. Pending
+success receipts are dropped. Retiring one lease never closes another
+live peer's transport. Loss fences holders without retrying calls. The
+broker closes and proves its own Job retirement at the last release; an
+unconfirmed release quarantines that key and is reported on shutdown.
+Explicit reload can renew one unchanged lease or connect the newly
+verified declaration after the last old lease is released. An installed
+package revision change invalidates old grants at dispatch/result checks;
+generation-local status and catalog publication remain separate.
+
+Windows verification uses the actual CLI bundle, Jobs, stdio MCP fixture
+and scoped model I/O. The fixture checks same-PID reuse, different PIDs
+across project, account and grant, exclusion from consumer Jobs, stale
+revoke rejection, late-result rejection, account switch, peer continuity,
+declaration replacement, explicit fault recovery without replay, and
+last-lease cleanup. No paid or personal account is used. This does not
+qualify Electron packaging, macOS containment, or general sharing of
+remote or media services.
+
+Replay against clean public source, a frozen install and offline build
+reproduced `step.js` SHA-256
+`640385990422e33e31eba32c519ac5105f37c55919a7fc0e7566bd33ae810904`.
+Typecheck and all 20 individual static checks passed; the targeted suite
+passed 275 tests with one existing StepPage skip. Both native hosts exited
+0. The reuse receipt (`shared-mcp-native-final/result.json`) SHA-256 is
+`59ae30c3d950558a0eab49c0dd3284ecd65f3400eda8dc9f7ad1d6498fd413dd`;
+the unchanged admission/ordinary-connection control receipt
+(`shared-mcp-native-control/result.json`) SHA-256 is
+`77fe7bd739610b8d2fa0434cc14734ce65764c110b9273f5e75d361b2fbcc50b`.
+
 ### Design decisions still open
 
 The candidate is now buildable as a native Windows CLI host. This does not
@@ -197,9 +255,9 @@ interface decisions, excluding dual-platform package/regression and soak.
 | Work | Reuse and remaining risk |
 | --- | --- |
 | Resident CLI, session writer and lifecycle | Use the tested overlay for Windows. macOS needs an independently verified native owner, not a Windows Job emulation. Migrate the entry points below through the same admission and receipt rules. No silent fallback or replay after unknown delivery; the candidate still tests the current legacy refusal contract. |
-| MCP connection reuse and general declaration updates (3-5 days) | Keep in-lane reconnect and upstream catalog notifications. Prefer a transport broker whose ownership is independent of the first lane. Leases match verified installation, exact resolved config, account/credential identity, workspace trust, permission and revocation generation. On revocation fence new calls immediately, cancel authorized subsets independently and retire the transport once its last lease ends. Decide the broker's process containment on both platforms before sharing stdio children; borrowing one lane's Job would kill another lane's transport. Separate connections remain the control, not the final design. |
-| Resident child execution and independent stop (4-7 days) | The port carries scoped typed approvals under the active parent/child turn and hook ticket, and the existing real-child tests cover pending approval cancellation and stale replies; it does not arbitrate a resident child. Reuse the same correlated receipts in an independently disposable resident lane. Keep plugin tool authority in the parent and decouple its transport/IPC worker from model execution. Decide whether the child uses its own writer lease for its saved history; it must not share the parent's writable handle or cancellation signal as its only stop mechanism. |
-| Durable image references and rollback (4-7 days) | Prefer a versioned reference in history with a per-project blob resolver at provider projection. Commit and verify the blob before referencing it in JSONL, reject missing/corrupt/cross-project blobs, validate fork/export/import, and retain old Base64 reads. Reuse the current active-branch export boundary, not its temporary files as storage. Decide a lossless downgrade export or explicitly compatible reader before writing new-format histories; retaining an old executable alone will not restore data it cannot read. |
+| Production MCP grants and parity | The Windows candidate broker exists. Integrate account/permission/revocation epochs with trusted Desktop launch and the account vault; do not change or reissue a live grant from a renderer. Qualify an approved inventory, Darwin ownership and platform cleanup, and the original broader hot-update and package cases. |
+| Resident child execution and independent stop (4-7 days) | Give the child its own canonical session-ID/path writer lease, nested under a parent generation and child run ID. The parent never receives the child's writable handle; it records only parent-owned dispatch and correlated result entries. Acquire the child writer before execution, preserve approvals through the current typed parent/child turn ticket, and cancel the child independently. On parent disposal, revoke new admissions and wait for child teardown; on an unknown outcome fence that writer until retirement is proven, then reopen read-only or explicitly resume. Keep plugin tool authority in the parent and do not turn IPC helpers into additional model executors. |
+| Durable image references and rollback (4-7 days) | Use an explicit, versioned reference with project ownership, digest, MIME and length in history. Fsync/rename and verify the project blob before appending the JSONL reference; provider projection resolves only that project's store and fails on missing/corrupt bytes. Keep inline Base64 reads, and preserve branch, IDs, ordering and explicit compaction values on export. Before allowing reference writes, ship a downgrade export that expands every reference to inline Base64 in a **new** verified copy; preserve the original bytes and blob store, require digest equality, and reopen the copy in v018 for the recovery rehearsal. An interrupted export must not replace or mutate the source. |
 
 Do not advance the pin on this overlay. In addition to the new mechanisms,
 both Electron packages, the packaged plugin-host account/revocation and

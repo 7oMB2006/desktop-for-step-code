@@ -8887,7 +8887,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  				return controlResult(lifecycle.stopLane(lane), [lane.details]);
  			},
 diff --git a/packages/coding-agent/src/features/step.ts b/packages/coding-agent/src/features/step.ts
-index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3466ec273 100644
+index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a3ea53fff 100644
 --- a/packages/coding-agent/src/features/step.ts
 +++ b/packages/coding-agent/src/features/step.ts
 @@ -1,5 +1,12 @@
@@ -8912,6 +8912,15 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3
  } from "../core/extensions/types.ts";
  import {
  	listProcesses,
+@@ -17,7 +26,7 @@ import {
+ import { BUILTIN_SLASH_COMMANDS } from "../core/slash-commands.ts";
+ import type { FeedbackIdentity } from "../step/feedback/types.ts";
+ import { STEP_INIT_PROMPT } from "../step/init-prompt.ts";
+-import { createStepMcpExtension } from "../step/mcp.ts";
++import { createStepMcpExtension, updateResidentMcpPermission } from "../step/mcp.ts";
+ import {
+ 	AUTO_RESUME_PROMPT,
+ 	FULL_ACCESS_RISK_MESSAGE,
 @@ -40,7 +49,7 @@ import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
  import { getThenRunCommand } from "../step/then-run.ts";
  import { applyStepTraceHeaders } from "../step/trace-headers.ts";
@@ -8947,15 +8956,16 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3
  
  		const isFullAccessAcknowledged = (): boolean =>
  			fullAccessAcknowledged || options.stepSettings?.()?.getStepSettings().fullAccessAcknowledged === true;
-@@ -216,6 +230,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -216,6 +230,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			state: StepPermissionState,
  			apply: { source: "startup" | "shortcut" | "command"; persist: boolean },
  		): void => {
 +			permissionPolicyRevision += 1;
++			if (ctx.sessionManager) updateResidentMcpPermission(ctx.sessionManager, state);
  			syncNativeRetry(ctx, state.autoResume);
  			publishStepPermissionStatus(ctx.ui, state);
  			trackPermissionMode(options.telemetry, state.preset, apply.source === "startup" ? "command" : apply.source);
-@@ -268,7 +283,13 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -268,7 +284,13 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			resume: async (prompt) => {
  				autoResumeAllowed = false;
  				try {
@@ -8970,7 +8980,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3
  				} catch (error: unknown) {
  					try {
  						notify?.(
-@@ -301,12 +322,47 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -301,12 +323,47 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			},
  		});
  
@@ -9018,10 +9028,11 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3
  			fullAccessAcknowledged = false;
  			// A repeat is judged against output the model can still see; a new or
  			// switched session cannot see the previous one's.
-@@ -356,11 +412,51 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -356,11 +413,52 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  				permissions = new StepPermissionController({ ...persistedOptions, initialPreset: "approve-for-me" });
  				state = permissions.getState();
  			}
++			if (manager) updateResidentMcpPermission(manager, state);
 +			if (desktopHooksEnabled() && manager) {
 +				registerDesktopHookToolPolicy(manager, {
 +					inspect(event, scope) {
@@ -9070,7 +9081,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3
  			// Timers and UI callbacks are scoped to the old session. Cancel them before
  			// Pi tears down its extension runner, and restore the native retry setting
  			// if Step temporarily enabled it for auto-resume.
-@@ -405,31 +501,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -405,31 +503,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			// the user is never asked to approve work that will not run.
  			const repeatDecision = repeatGuard.decide(event.toolCallId);
  			if (repeatDecision) return repeatDecision;
@@ -9104,7 +9115,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..b82f085bb28e920ba9e5139638f7a3e3
  			return await permissions.handleToolCall(event, ctx);
  		});
  
-@@ -558,6 +631,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -558,6 +633,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  		// Keep only the plural product command. The old singular alias was never a
  		// separate approval engine and is intentionally no longer exposed.
  		pi.registerCommand("permissions", {
@@ -15779,10 +15790,10 @@ index 1565bd4ab5bea1d427fb11a4a7218187d8a91db7..c977bdd7c1109b3fb46eac77b1bd6d01
  // ============================================================================
 diff --git a/packages/coding-agent/src/server/desktop-resident.ts b/packages/coding-agent/src/server/desktop-resident.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e14167cf5ec0a
+index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1819cdec9
 --- /dev/null
 +++ b/packages/coding-agent/src/server/desktop-resident.ts
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,453 @@
 +import { realpathSync, statSync } from "node:fs";
 +import { isAbsolute, relative, sep } from "node:path";
 +import type { Readable } from "node:stream";
@@ -15795,6 +15806,8 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +import { attachJsonlLineReader } from "../modes/rpc/jsonl.ts";
 +import { createRpcEndpoint } from "../modes/rpc/rpc-mode.ts";
 +import type { DesktopStartupIdentity } from "../step/desktop-startup.ts";
++import { bindResidentMcpScope, type ConnectedServer } from "../step/mcp.ts";
++import { readReviewedResidentMcp, ResidentMcpBroker, type ResidentMcpScope } from "../step/resident-mcp-broker.ts";
 +import {
 +	createResidentJobName,
 +	isResidentJobName,
@@ -15864,6 +15877,8 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +	owner?: ResidentProcessOwner;
 +	ready?: boolean;
 +	gitCheck: AbortController;
++	mcpLifetime: AbortController;
++	mcpScope?: ResidentMcpScope;
 +	claims: string[];
 +	requests: Set<Promise<unknown>>;
 +}
@@ -15890,6 +15905,12 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +	const reservedJobs = new Map<string, JobReservation>();
 +	const claimed = new Map<string, Lane>();
 +	const root = realpathSync.native(options.sessionRoot);
++	const mcpBroker = new ResidentMcpBroker<ConnectedServer>();
++	const mcpHost = {
++		broker: mcpBroker,
++		reviewed: readReviewedResidentMcp(process.env.DFSC_RESIDENT_MCP_REVIEWED),
++		createOwner: (cwd: string) => ResidentProcessOwner.create(options.jobExecutable, cwd),
++	};
 +	let shuttingDown = false;
 +	const sendRpc = (lane: Pick<Lane, "key" | "generation">, message: object) =>
 +		options.send({ op: "rpc", key: lane.key, generation: lane.generation, message });
@@ -15900,6 +15921,7 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +	async function close(lane: Lane): Promise<CloseReceipt> {
 +		lane.retiring = true;
 +		lane.gitCheck.abort();
++		lane.mcpLifetime.abort(new Error("Resident lane closed"));
 +		lane.closing ??= Promise.resolve()
 +			.then(async () => {
 +				lane.endpoint?.quiesce();
@@ -15986,6 +16008,8 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +		lane.jobCreationAttempted = true;
 +		lane.owner = await ResidentProcessOwner.create(options.jobExecutable, cwd, lane.job);
 +		const owner = lane.owner;
++		if (lane.mcpScope && mcpHost.reviewed.size)
++			bindResidentMcpScope(manager, mcpHost, lane.mcpScope, lane.mcpLifetime);
 +		await owner.run(() =>
 +			withResidentAdmission(lane.admission, async () => {
 +				if (lane.retiring) throw new Error("Session opening was cancelled");
@@ -16071,6 +16095,21 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +			return;
 +		}
 +		if (!isToken(id)) return;
++		if (op === "revoke-mcp") {
++			if (
++				!lane?.ready ||
++				lane.retiring ||
++				lane.generation !== generation ||
++				frame.job !== lane.job ||
++				!lane.mcpScope
++			) {
++				error(id, "stale-generation", "MCP authority does not match the live lane");
++				return;
++			}
++			lane.mcpLifetime.abort(new Error("Resident MCP authorization revoked"));
++			result(id, { key, generation, job: lane.job, fenced: true });
++			return;
++		}
 +		if (op === "close") {
 +			const job = frame.job;
 +			if (job !== undefined && !isResidentJobName(job)) {
@@ -16104,6 +16143,18 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +			return;
 +		}
 +		const startup = record(frame.startup);
++		const mcp = record(frame.mcpScope);
++		if (
++			frame.mcpScope !== undefined &&
++			(!mcp ||
++				typeof mcp.account !== "string" ||
++				!/^[0-9a-f]{64}$/.test(mcp.account) ||
++				typeof mcp.authorization !== "string" ||
++				!/^[0-9a-f]{64}$/.test(mcp.authorization))
++		) {
++			error(id, "invalid-mcp-scope", "Invalid resident MCP authority");
++			return;
++		}
 +		if (
 +			frame.startup !== undefined &&
 +			(!startup || !isToken(startup.runtimeId) || !isToken(startup.configurationRevision))
@@ -16129,6 +16180,8 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +			job,
 +			admission: {},
 +			gitCheck: new AbortController(),
++			mcpLifetime: new AbortController(),
++			mcpScope: mcp ? { account: mcp.account as string, authorization: mcp.authorization as string } : undefined,
 +			claims: [],
 +			requests: new Set(),
 +			startup: startup
@@ -16181,11 +16234,14 @@ index 0000000000000000000000000000000000000000..d0dad7efb003bd9ee2bedf7fae3e1416
 +		const stop = () => {
 +			shuttingDown = true;
 +			detach();
-+			void Promise.allSettled([...lanes.values()].map(close)).then((releases) => {
-+				if (releases.some((release) => release.status === "rejected"))
-+					reject(new Error("Resident release unconfirmed"));
-+				else resolve();
-+			}, reject);
++			void Promise.allSettled([...lanes.values()].map(close))
++				.then(async (releases) => {
++					await mcpBroker.close();
++					if (releases.some((release) => release.status === "rejected"))
++						reject(new Error("Resident release unconfirmed"));
++					else resolve();
++				})
++				.catch(reject);
 +		};
 +		options.input.once("end", stop);
 +		options.input.once("error", stop);
@@ -18204,10 +18260,10 @@ index 8c4e61c5c8dcf94b0a75209dd140cf6dcf1342b0..e890742992633b56b258bc2e4cb3f2a4
  
  test("explicit declaration wins over the login credential", async () => {
 diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
-index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a820664c61d3a 100644
+index 78dfcad0eede0c18ab260fcf39f8510dd598b188..f388bf43dd0b2f68fd80becba65768442159022b 100644
 --- a/packages/coding-agent/src/step/mcp.ts
 +++ b/packages/coding-agent/src/step/mcp.ts
-@@ -1,23 +1,38 @@
+@@ -1,27 +1,51 @@
 -import { readFile } from "node:fs/promises";
 +import { createHash, randomUUID } from "node:crypto";
 +import { lstatSync } from "node:fs";
@@ -18222,8 +18278,10 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  import { type Tool as McpTool, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
  import { type AgentToolResult, childEnvironment } from "@step-harness/agent-core";
 -import type { ExtensionAPI, ExtensionFactory } from "../core/extensions/types.ts";
++import { getAgentDir } from "../config.ts";
 +import type { ExtensionAPI, ExtensionFactory, ToolDefinition } from "../core/extensions/types.ts";
 +import { requireLegacyRuntime } from "../core/resident-admission.ts";
++import { ProjectTrustStore } from "../core/trust-manager.ts";
 +import { loadPluginAgents } from "../features/step-subagent-agents.ts";
  import { theme } from "../theme/theme.ts";
 +import { getResidentProcessOwner, planOwnedSpawn, type ResidentProcessOwner } from "../utils/resident-processes.ts";
@@ -18249,7 +18307,18 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  	provisionInstallCommand,
  	readStepPluginManifest,
  	type StepPluginProvision,
-@@ -32,12 +47,16 @@ const MCP_CALL_TIMEOUT_SEC = 300;
+ } from "./plugins.ts";
++import {
++	type ResidentMcpHost,
++	type ResidentMcpLease,
++	ResidentMcpReleaseUnconfirmed,
++	type ResidentMcpScope,
++	reviewedMcpTools,
++} from "./resident-mcp-broker.ts";
+ import { ensureStepPageReady, isManagedStepPageCommand } from "./steppage-provision.ts";
+ import { STEPCODE_VERSION } from "./version.ts";
+ 
+@@ -32,12 +56,18 @@ const MCP_CALL_TIMEOUT_SEC = 300;
  const CLIENT_INFO = { name: "step-harness", version: STEPCODE_VERSION.value } as const;
  /** Joins a plugin id to the server name it declares, e.g. `context7__context7`. */
  const PLUGIN_SERVER_SEPARATOR = "__";
@@ -18258,7 +18327,10 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  const STEPPAGE_DEPLOY_TOOL_NAME = "page_deploy";
  const STEPPAGE_MANAGEMENT_URL = "https://platform.stepfun.com/sites";
  
- interface ConnectedServer {
+-interface ConnectedServer {
++export interface ConnectedServer {
++	readonly lease?: ResidentMcpLease<ConnectedServer>;
++	readonly verifyLease?: () => Promise<void>;
  	pluginId?: string;
 +	pluginBinding?: StepMcpPluginToolBinding;
 +	activeCalls?: number;
@@ -18266,7 +18338,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  	readonly name: string;
  	readonly client: Client;
  	readonly transport: StdioClientTransport | StreamableHTTPClientTransport;
-@@ -73,37 +92,310 @@ interface ServerDeclaration {
+@@ -73,37 +103,428 @@ interface ServerDeclaration {
  
  interface DiscoveredServer {
  	pluginId?: string;
@@ -18288,6 +18360,33 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +type ResidentHostedMcp = Readonly<{ root: string; name: string; hash: string }>;
 +
 +const residentMcpPlans = new WeakMap<object, ResidentMcpPlan>();
++const sharedMcpBindings = new WeakMap<
++	object,
++	{
++		host: ResidentMcpHost<ConnectedServer>;
++		scope: ResidentMcpScope;
++		lifetime: AbortController;
++		policy?: string;
++	}
++>();
++
++export function bindResidentMcpScope(
++	session: object,
++	host: ResidentMcpHost<ConnectedServer>,
++	scope: ResidentMcpScope,
++	lifetime: AbortController,
++) {
++	sharedMcpBindings.set(session, { host, scope, lifetime });
++}
++
++export function updateResidentMcpPermission(session: object, state: object) {
++	const binding = sharedMcpBindings.get(session);
++	if (!binding) return;
++	const policy = createHash("sha256").update(JSON.stringify(state)).digest("hex");
++	if (binding.policy !== undefined && policy !== binding.policy)
++		binding.lifetime.abort(new Error("MCP permission changed"));
++	binding.policy = policy;
++}
 +const mcpOAuthRequiresLegacy = "MCP OAuth state requires a dedicated CLI";
 +const hostedMcpRequiresLegacy = "Host-authorized or ambiguous MCP declarations require a dedicated CLI";
 +
@@ -18477,6 +18576,97 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +	residentMcpPlans.set(session, { servers, owner, allowHosted, hosted });
 +}
 +
++async function connectReviewedMcp(input: {
++	item: DiscoveredServer;
++	session: object;
++	cwd: string;
++	isTrusted: () => boolean;
++	signal: AbortSignal;
++	changed: () => void;
++	maxStartupMs?: number;
++	installed?: Awaited<ReturnType<typeof verifyDesktopPluginService>>;
++	storage?: string;
++}): Promise<ConnectedServer | undefined> {
++	const { item, session, signal, changed, cwd, isTrusted } = input;
++	const binding = sharedMcpBindings.get(session);
++	if (
++		!binding ||
++		!isTrusted() ||
++		!binding.policy ||
++		item.hostConflict ||
++		item.provision ||
++		item.legacyBuiltinPlaywright ||
++		(item.pluginRoot && (!input.installed || !input.storage || !item.pluginId))
++	)
++		return undefined;
++	const allowed = reviewedMcpTools(item.declaration, binding.host.reviewed, item.pluginRoot);
++	if (
++		!allowed ||
++		!item.declaration.enabled_tools?.length ||
++		item.declaration.enabled_tools.some((name) => !allowed.includes(name))
++	)
++		return undefined;
++	const trust = new ProjectTrustStore(getAgentDir());
++	if (trust.get(cwd) !== true) return undefined;
++	const declaration = mcpDeclarationHash(item.declaration);
++	const verify = async () => {
++		binding.lifetime.signal.throwIfAborted();
++		signal.throwIfAborted();
++		if (!isTrusted() || trust.get(cwd) !== true || (item.pluginRoot && (await hasMcpHostSidecar(item.pluginRoot)))) {
++			throw new Error("MCP lease is no longer authorized");
++		}
++		if (input.installed && input.storage && item.pluginRoot && item.pluginId) {
++			const current = await verifyDesktopPluginInstallation(input.storage, item.pluginRoot, item.pluginId, signal);
++			if (current.instance !== input.installed.instance || current.fingerprint !== input.installed.fingerprint)
++				throw new Error("MCP lease installation changed");
++		}
++		const fresh = await discoverStepMcpServers(cwd, true);
++		if (
++			!fresh.some(
++				(server) =>
++					server.name === item.name &&
++					server.pluginId === item.pluginId &&
++					server.pluginRoot === item.pluginRoot &&
++					!server.hostConflict &&
++					mcpDeclarationHash(server.declaration) === declaration,
++			)
++		)
++			throw new Error("MCP lease declaration changed");
++		binding.lifetime.signal.throwIfAborted();
++		signal.throwIfAborted();
++	};
++	await verify();
++	const key = JSON.stringify([
++		cwd,
++		binding.scope.account,
++		binding.scope.authorization,
++		binding.policy,
++		item.name,
++		item.pluginRoot,
++		item.pluginId,
++		input.installed?.instance,
++		input.installed?.fingerprint,
++		declaration,
++	]);
++	const lease = await binding.host.broker.acquire(
++		key,
++		AbortSignal.any([signal, binding.lifetime.signal]),
++		changed,
++		async (lifetime, onChange, own) => {
++			const creating = binding.host.createOwner(cwd);
++			// Keeper startup can fail before handing us an owner; in that case cleanup is unconfirmed.
++			own(() => creating.then((owner) => owner.release()));
++			const owner = await creating;
++			lifetime.throwIfAborted();
++			const connection = await owner.run(() =>
++				connectStepMcpServer(item, lifetime, onChange, undefined, input.maxStartupMs, owner),
++			);
++			return { connection, close: () => closeStepMcpServer(connection) };
++		},
++	);
++	return { ...lease.connection, tools: [...lease.connection.tools], signal: lease.signal, lease, verifyLease: verify };
++}
++
  export interface StepMcpStatus {
  	name: string;
  	status: "connecting" | "connected" | "failed" | "disabled";
@@ -18586,7 +18776,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  	const lines =
  		statuses.length === 0
  			? ["No MCP servers configured."]
-@@ -120,59 +412,128 @@ export function formatStepMcpStatuses(statuses: readonly StepMcpStatus[] = curre
+@@ -120,59 +541,128 @@ export function formatStepMcpStatuses(statuses: readonly StepMcpStatus[] = curre
  export function createStepMcpExtension(): ExtensionFactory {
  	return (pi: ExtensionAPI): void => {
  		let servers: ConnectedServer[] = [];
@@ -18749,7 +18939,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  									// Coalesce a notification burst before listing, with at most one
  									// more pass when notifications arrive during an in-flight list.
  									await yieldToEventLoop();
-@@ -184,17 +545,18 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -184,17 +674,18 @@ export function createStepMcpExtension(): ExtensionFactory {
  										);
  										const remoteTools = tools.map((tool) => createRemoteTool(server, tool));
  										await yieldToEventLoop();
@@ -18770,7 +18960,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  											"warning",
  										);
  									}
-@@ -208,15 +570,71 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -208,15 +699,91 @@ export function createStepMcpExtension(): ExtensionFactory {
  							void refreshCatalog();
  						};
  						try {
@@ -18799,15 +18989,35 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +								)
 +									throw new Error("Installed MCP service declaration changed before startup");
 +							}
-+							const server = await connectStepMcpServer(
-+								item,
-+								attemptSignal,
-+								onToolsChanged,
-+								launchContext,
-+								hot ? 30000 : undefined,
-+								resident?.owner,
-+								item.pluginRoot ? resident?.hosted.get(item.pluginRoot) : undefined,
-+							);
++							const shared =
++								resident &&
++								launchContext === undefined &&
++								owner &&
++								hasScopedDesktopStartup(owner) &&
++								!(item.pluginRoot && resident.hosted.has(item.pluginRoot))
++									? await connectReviewedMcp({
++											item,
++											session: owner,
++											cwd: ctx.cwd,
++											isTrusted: () => ctx.isProjectTrusted(),
++											signal: attemptSignal,
++											changed: onToolsChanged,
++											maxStartupMs: hot ? 30000 : undefined,
++											installed: installation,
++											storage,
++										})
++									: undefined;
++							const server =
++								shared ??
++								(await connectStepMcpServer(
++									item,
++									attemptSignal,
++									onToolsChanged,
++									launchContext,
++									hot ? 30000 : undefined,
++									resident?.owner,
++									item.pluginRoot ? resident?.hosted.get(item.pluginRoot) : undefined,
++								));
  							connected = server;
 +							server.pluginId = item.pluginId;
 +							if (storage && item.pluginId && item.pluginRoot && installation) {
@@ -18844,7 +19054,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  							pi.registerTools(remoteTools);
  							publishMcpToolOwners(sessionOwners, server, server.tools);
  							published = true;
-@@ -225,10 +643,22 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -225,10 +792,46 @@ export function createStepMcpExtension(): ExtensionFactory {
  								"abort",
  								() => {
  									published = false;
@@ -18859,6 +19069,30 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +									}
  									pi.registerTools([], { remove: server.tools.map((tool) => remoteToolName(server, tool)) });
  									statuses[index] = { name: item.name, status: "failed", toolCount: 0 };
++									if (server.lease) {
++										// Keep new admissions on hold until the broker confirms either a
++										// live peer or retirement of the underlying native owner.
++										readiness?.update(item.name, { status: "connecting", toolCount: 0 });
++										const cleanup = server.lease.release().then(
++											() => {
++												if (!server.retiring && !controller.signal.aborted)
++													readiness?.update(item.name, {
++														status: "failed",
++														toolCount: 0,
++														cleanupConfirmed: true,
++													});
++											},
++											() =>
++												readiness?.update(item.name, {
++													status: "failed",
++													toolCount: 0,
++													cleanupConfirmed: false,
++												}),
++										);
++										cleanupOperations.add(cleanup);
++										void cleanup.finally(() => cleanupOperations.delete(cleanup)).catch(() => {});
++										return;
++									}
 +									updateReadiness({
 +										status: "failed",
 +										toolCount: 0,
@@ -18867,7 +19101,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  								},
  								{ once: true },
  							);
-@@ -237,47 +667,229 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -237,47 +840,232 @@ export function createStepMcpExtension(): ExtensionFactory {
  								status: "connected",
  								toolCount: server.tools.length,
  							};
@@ -18876,8 +19110,9 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +							return true;
  						} catch (error) {
 -							if (connected) await closeStepMcpServer(connected);
-+							let unconfirmed = error instanceof McpCleanupUnconfirmed;
-+							if (error instanceof McpCleanupUnconfirmed) {
++							let unconfirmed =
++								error instanceof McpCleanupUnconfirmed || error instanceof ResidentMcpReleaseUnconfirmed;
++							if (error instanceof McpCleanupUnconfirmed || error instanceof ResidentMcpReleaseUnconfirmed) {
 +								cleanupOperations.add(error.cleanup);
 +								void error.cleanup.finally(() => cleanupOperations.delete(error.cleanup)).catch(() => {});
 +							}
@@ -19026,8 +19261,10 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +							if (checked !== "ready") return checked;
 +							const previous = servers.filter((server) => server.pluginId === pluginId);
 +							if (
-+								previous.some((server) =>
-+									server.tools.some((tool) => sessionOwners.get(remoteToolName(server, tool)) !== server),
++								previous.some(
++									(server) =>
++										!server.signal.aborted &&
++										server.tools.some((tool) => sessionOwners.get(remoteToolName(server, tool)) !== server),
 +								)
 +							)
 +								return "unsupported";
@@ -19109,7 +19346,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  			pi.registerTools([], {
  				remove: closing.flatMap((server) => server.tools.map((tool) => remoteToolName(server, tool))),
  			});
-@@ -286,12 +898,56 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -286,12 +1074,62 @@ export function createStepMcpExtension(): ExtensionFactory {
  	};
  }
  
@@ -19118,9 +19355,14 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 -		await server.client.close();
 -	} catch {
 -		await server.transport.close().catch(() => undefined);
-+type McpConnection = { client: Pick<Client, "close">; transport: ConnectedServer["transport"] };
++type McpConnection = {
++	client: Pick<Client, "close">;
++	transport: ConnectedServer["transport"];
++	lease?: ConnectedServer["lease"];
++};
 +
 +function closeStepMcpServer(server: McpConnection): Promise<void> {
++	if (server.lease) return server.lease.release();
 +	const close = async () => {
 +		try {
 +			await server.client.close();
@@ -19132,6 +19374,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +}
 +
 +export async function closeMcpForReload(server: McpConnection): Promise<void> {
++	if (server.lease) return server.lease.release();
 +	if (server.transport instanceof StreamableHTTPClientTransport) {
 +		const timeout = new AbortController();
 +		try {
@@ -19171,7 +19414,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  }
  
  /** The server name a plugin declared, stripped of the plugin qualifier. */
-@@ -353,13 +1009,23 @@ export async function ambiguousPluginServerNames(name: string): Promise<string[]
+@@ -353,13 +1191,23 @@ export async function ambiguousPluginServerNames(name: string): Promise<string[]
  	return matches.length > 1 ? matches : [];
  }
  
@@ -19197,7 +19440,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  	for (const [name, declaration] of Object.entries(config.mcp_servers ?? {})) {
  		if (!isRecord(declaration)) continue;
  		if (declaration.enabled === false) {
-@@ -374,49 +1040,65 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
+@@ -374,49 +1222,65 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
  		result.push(server);
  		globalServers.set(name, server);
  	}
@@ -19226,6 +19469,10 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 -						global.pluginId = parsed.manifest.id;
 -					}
 -					continue;
+-				}
+-				if (value.enabled === false) {
+-					seen.add(name);
+-					continue;
 +	for (const pluginDir of pluginDirs) {
 +		const parsed = await readStepPluginManifest(pluginDir);
 +		if (!parsed.manifest) continue;
@@ -19251,10 +19498,6 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +					global.provision = parsed.manifest.provision;
 +					global.pluginId = parsed.manifest.id;
  				}
--				if (value.enabled === false) {
--					seen.add(name);
--					continue;
--				}
 -				if (!hasTransport(value)) continue;
 +				continue;
 +			}
@@ -19271,7 +19514,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 -				if (parsed.manifest.provision) discovered.provision = parsed.manifest.provision;
 -				result.push(discovered);
 +				continue;
- 			}
++			}
 +			if (!hasTransport(value)) continue;
 +			seen.add(name);
 +			const discovered: DiscoveredServer = {
@@ -19297,13 +19540,13 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 +				value.args[0] === "@playwright/mcp@latest"
 +			) {
 +				discovered.legacyBuiltinPlaywright = true;
-+			}
+ 			}
 +			if (parsed.manifest.provision) discovered.provision = parsed.manifest.provision;
 +			result.push(discovered);
  		}
  	}
  	return result;
-@@ -578,34 +1260,130 @@ export async function connectStepMcpServer(
+@@ -578,34 +1442,130 @@ export async function connectStepMcpServer(
  	input: DiscoveredServer,
  	abortSignal?: AbortSignal,
  	onToolsChanged?: () => void,
@@ -19441,7 +19684,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  				? {
  						authProvider: createStoredMcpOAuthProvider(input.name, input.declaration.url, process.env),
  					}
-@@ -619,9 +1397,14 @@ export async function connectStepMcpServer(
+@@ -619,9 +1579,14 @@ export async function connectStepMcpServer(
  	client.onclose = () => closed.abort(new Error("MCP connection closed"));
  	const lifetime = AbortSignal.any([closed.signal, ...(abortSignal ? [abortSignal] : [])]);
  	if (onToolsChanged) client.setNotificationHandler(ToolListChangedNotificationSchema, onToolsChanged);
@@ -19458,7 +19701,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  	};
  	signal.addEventListener("abort", closeOnAbort, { once: true });
  	try {
-@@ -639,7 +1422,13 @@ export async function connectStepMcpServer(
+@@ -639,7 +1604,13 @@ export async function connectStepMcpServer(
  			callTimeoutMs,
  		};
  	} catch (error) {
@@ -19473,7 +19716,7 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  		throw error;
  	} finally {
  		signal.removeEventListener("abort", closeOnAbort);
-@@ -768,10 +1557,10 @@ function remoteToolName(server: Pick<ConnectedServer, "name">, remote: McpTool):
+@@ -768,10 +1739,22 @@ function remoteToolName(server: Pick<ConnectedServer, "name">, remote: McpTool):
  	return `${server.name}${PLUGIN_SERVER_SEPARATOR}${sanitizeName(remote.name)}`;
  }
  
@@ -19482,11 +19725,23 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
  	const name = remoteToolName(server, remote);
  	const call = createMcpToolCaller(server.client, remote);
 -	return {
++	const expected = server.lease ? JSON.stringify(remote) : undefined;
++	const verifyLease = async () => {
++		try {
++			await server.verifyLease?.();
++		} catch (error) {
++			// Revoke only this stale projection; other authorized leases can still use the connection.
++			void server.lease?.release().catch(() => {}); // The abort handler joins and records retirement.
++			throw error;
++		}
++		if (expected && !server.tools.some((tool) => tool.name === remote.name && JSON.stringify(tool) === expected))
++			throw new Error("MCP tool catalog changed");
++	};
 +	const definition: ToolDefinition = {
  		name,
  		label: remote.title?.trim() || remote.name,
  		description: remote.description?.trim() || `MCP tool '${remote.name}' from server '${server.name}'.`,
-@@ -783,14 +1572,22 @@ function createRemoteTool(server: ConnectedServer, remote: McpTool) {
+@@ -783,14 +1766,29 @@ function createRemoteTool(server: ConnectedServer, remote: McpTool) {
  			params: unknown,
  			signal: AbortSignal | undefined,
  		): Promise<AgentToolResult<unknown>> => {
@@ -19498,12 +19753,19 @@ index 78dfcad0eede0c18ab260fcf39f8510dd598b188..7229897022ebc20b355d6884a88a8206
 -			return convertMcpCallResult(server.name, remote.name, result);
 +			if (server.retiring) throw new Error("MCP plugin is reloading; retry after it is ready");
 +			server.activeCalls = (server.activeCalls ?? 0) + 1;
++			const callSignal = signal ? AbortSignal.any([signal, server.signal]) : server.signal;
 +			try {
++				if (server.lease) await verifyLease();
++				callSignal.throwIfAborted();
 +				const result = await call(isRecord(params) ? params : {}, {
 +					timeout: server.callTimeoutMs,
 +					resetTimeoutOnProgress: true,
-+					signal: signal ? AbortSignal.any([signal, server.signal]) : server.signal,
++					signal: callSignal,
 +				});
++				if (server.lease) {
++					await verifyLease();
++					callSignal.throwIfAborted();
++				}
 +				return convertMcpCallResult(server.name, remote.name, result);
 +			} finally {
 +				server.activeCalls--;
@@ -19779,6 +20041,228 @@ index c4f5242cc8ad259d7d3b462eedb94efc2c02159a..660f7cdbdddf7175b7df9a4c5bcadd6f
  				switch (command) {
  					case "menu":
  						await openInteractivePluginMenu(ctx, interactiveOptions, say);
+diff --git a/packages/coding-agent/src/step/resident-mcp-broker.ts b/packages/coding-agent/src/step/resident-mcp-broker.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ec499cea12e347ff75363c2880a0af7a8324be0
+--- /dev/null
++++ b/packages/coding-agent/src/step/resident-mcp-broker.ts
+@@ -0,0 +1,216 @@
++import { createHash } from "node:crypto";
++import { isAbsolute } from "node:path";
++import type { ResidentProcessOwner } from "../utils/resident-processes.ts";
++
++export interface ResidentMcpScope {
++	readonly account: string;
++	readonly authorization: string;
++}
++
++interface SharedConnection {
++	readonly signal: AbortSignal;
++}
++
++export interface ResidentMcpLease<T extends SharedConnection> {
++	readonly connection: T;
++	readonly signal: AbortSignal;
++	release(): Promise<void>;
++}
++
++export class ResidentMcpReleaseUnconfirmed extends Error {
++	readonly cleanup: Promise<unknown>;
++	constructor(cleanup: Promise<unknown>) {
++		super("MCP native transport retirement was not confirmed");
++		this.cleanup = cleanup;
++	}
++}
++
++interface Peer {
++	change(): void;
++}
++
++interface Owned<T extends SharedConnection> {
++	connection: T;
++	close(): Promise<void>;
++}
++
++interface Entry<T extends SharedConnection> {
++	peers: Set<Peer>;
++	lifetime: AbortController;
++	opening: Promise<Owned<T>>;
++	cleanup: Set<() => Promise<unknown>>;
++	draining?: Promise<void>;
++}
++
++/** One registry per outer host; the last consumer proves release of the separate Job. */
++export class ResidentMcpBroker<T extends SharedConnection> {
++	private readonly entries = new Map<string, Entry<T>>();
++	private stopped = false;
++
++	async acquire(
++		key: string,
++		signal: AbortSignal,
++		change: () => void,
++		open: (
++			signal: AbortSignal,
++			changed: () => void,
++			own: (cleanup: () => Promise<unknown>) => void,
++		) => Promise<Owned<T>>,
++	): Promise<ResidentMcpLease<T>> {
++		signal.throwIfAborted();
++		if (this.stopped) throw new Error("MCP broker is closing");
++		let entry = this.entries.get(key);
++		if (entry?.draining) throw new Error("MCP transport retirement is not yet confirmed");
++		if (!entry) {
++			if (this.entries.size >= 64) throw new Error("MCP broker connection limit reached");
++			const lifetime = new AbortController();
++			const peers = new Set<Peer>();
++			const cleanup = new Set<() => Promise<unknown>>();
++			const opening = Promise.resolve().then(async () => {
++				const owned = await open(
++					lifetime.signal,
++					() => {
++						for (const peer of peers) peer.change();
++					},
++					(dispose) => {
++						cleanup.add(dispose);
++					},
++				);
++				const lost = () => lifetime.abort(new Error("MCP broker transport closed"));
++				if (owned.connection.signal.aborted) lost();
++				else owned.connection.signal.addEventListener("abort", lost, { once: true });
++				return owned;
++			});
++			entry = { peers, lifetime, opening, cleanup };
++			this.entries.set(key, entry);
++		}
++		const exact = entry;
++		const lease = new AbortController();
++		const leaseSignal = AbortSignal.any([lease.signal, signal, exact.lifetime.signal]);
++		let released: Promise<void> | undefined;
++		const peer = {
++			change: () => {
++				if (!leaseSignal.aborted) change();
++			},
++		};
++		const release = () => {
++			if (released) return released;
++			exact.peers.delete(peer);
++			leaseSignal.removeEventListener("abort", onAbort);
++			released = exact.peers.size ? Promise.resolve() : this.retire(key, exact);
++			lease.abort(new Error("MCP lease ended"));
++			return released;
++		};
++		const onAbort = () => {
++			void release().catch(() => {});
++		}; // Joined by release() or host shutdown.
++		exact.peers.add(peer);
++		leaseSignal.addEventListener("abort", onAbort, { once: true });
++		let interrupted!: () => void;
++		const aborted = new Promise<never>((_, reject) => {
++			interrupted = () => reject(leaseSignal.reason);
++			if (leaseSignal.aborted) interrupted();
++			else leaseSignal.addEventListener("abort", interrupted, { once: true });
++		});
++		try {
++			const { connection } = await Promise.race([exact.opening, aborted]);
++			leaseSignal.throwIfAborted();
++			return { connection, signal: leaseSignal, release };
++		} catch (error) {
++			const cleanup = release();
++			await cleanup.catch(() => {
++				throw new ResidentMcpReleaseUnconfirmed(cleanup);
++			});
++			throw error;
++		} finally {
++			leaseSignal.removeEventListener("abort", interrupted);
++		}
++	}
++
++	private retire(key: string, entry: Entry<T>): Promise<void> {
++		if (entry.draining) return entry.draining;
++		entry.draining = Promise.resolve().then(async () => {
++			entry.lifetime.abort(new Error("MCP transport retired"));
++			const owned = await entry.opening.catch(() => undefined);
++			try {
++				await owned?.close();
++			} finally {
++				await Promise.all([...entry.cleanup].map((dispose) => dispose()));
++			}
++			if (this.entries.get(key) === entry) this.entries.delete(key);
++		});
++		return entry.draining;
++	}
++
++	async close(): Promise<void> {
++		this.stopped = true;
++		const results = await Promise.allSettled([...this.entries].map(([key, entry]) => this.retire(key, entry)));
++		if (results.some((result) => result.status === "rejected")) throw new Error("MCP broker release unconfirmed");
++	}
++}
++
++type Declaration = {
++	command?: string;
++	args?: string[];
++	env?: Record<string, string>;
++	cwd?: string;
++	url?: string;
++	oauth?: unknown;
++	bearer_token_env_var?: string;
++	http_headers?: Record<string, string>;
++	env_http_headers?: Record<string, string>;
++};
++
++/** Host bootstrap input, never a project/manifest promise of statelessness. */
++export function readReviewedResidentMcp(raw: string | undefined): ReadonlyMap<string, readonly string[]> {
++	const reviewed = new Map<string, readonly string[]>();
++	if (!raw || raw.length > 16384) return reviewed;
++	try {
++		const input: unknown = JSON.parse(raw);
++		if (!input || typeof input !== "object" || Array.isArray(input)) return reviewed;
++		for (const [digest, tools] of Object.entries(input)) {
++			if (
++				/^[0-9a-f]{64}$/.test(digest) &&
++				Array.isArray(tools) &&
++				tools.length > 0 &&
++				tools.length <= 64 &&
++				tools.every((name): name is string => typeof name === "string" && /^[a-z0-9_-]{1,64}$/.test(name))
++			)
++				reviewed.set(digest, tools);
++		}
++	} catch {
++		// An unreadable review policy never grants sharing.
++	}
++	return reviewed;
++}
++
++export function reviewedMcpTools(
++	declaration: Declaration,
++	reviewed: ReadonlyMap<string, readonly string[]>,
++	pluginRoot?: string,
++) {
++	if (
++		declaration.command !== process.execPath ||
++		!isAbsolute(declaration.command) ||
++		process.versions.electron !== undefined ||
++		process.env.NODE_OPTIONS ||
++		declaration.args?.length !== 2 ||
++		declaration.args[0] !== "-e" ||
++		(declaration.cwd !== undefined && declaration.cwd !== pluginRoot) ||
++		declaration.url ||
++		declaration.oauth ||
++		declaration.bearer_token_env_var ||
++		Object.keys(declaration.env ?? {}).length ||
++		Object.keys(declaration.http_headers ?? {}).length ||
++		Object.keys(declaration.env_http_headers ?? {}).length
++	)
++		return undefined;
++	// Inline bytes avoid reopening mutable project scripts after the review check.
++	return reviewed.get(createHash("sha256").update(declaration.args[1]!).digest("hex"));
++}
++
++export interface ResidentMcpHost<T extends SharedConnection> {
++	readonly broker: ResidentMcpBroker<T>;
++	readonly reviewed: ReadonlyMap<string, readonly string[]>;
++	createOwner(cwd: string): Promise<ResidentProcessOwner>;
++}
 diff --git a/packages/coding-agent/src/step/session.ts b/packages/coding-agent/src/step/session.ts
 index 3603a5f703b4932e759b1d60e3d939d8b9efe687..68f0fea25360fc3c37219bedd6c2d1544d8a5eef 100644
 --- a/packages/coding-agent/src/step/session.ts
@@ -28266,6 +28750,96 @@ index 0000000000000000000000000000000000000000..47ebe27df5699c9305d6ac32b7f2e15e
 +	} finally {
 +		await finish();
 +	}
++});
+diff --git a/packages/coding-agent/test/resident-mcp-broker.test.ts b/packages/coding-agent/test/resident-mcp-broker.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..138143d369c97673000f8c4210ae99b17bbbbf55
+--- /dev/null
++++ b/packages/coding-agent/test/resident-mcp-broker.test.ts
+@@ -0,0 +1,84 @@
++import { createHash } from "node:crypto";
++import { expect, it, vi } from "vitest";
++import { readReviewedResidentMcp, ResidentMcpBroker, reviewedMcpTools } from "../src/step/resident-mcp-broker.ts";
++
++function fixture() {
++	const connection = new AbortController();
++	const close = vi.fn(async () => {});
++	let changed = () => {};
++	const open = vi.fn(async (_signal: AbortSignal, notify: () => void) => {
++		changed = notify;
++		return { connection, close };
++	});
++	const broker = new ResidentMcpBroker<AbortController>();
++	const left = new AbortController();
++	const right = new AbortController();
++	return { broker, connection, open, close, left, right, changed: () => changed() };
++}
++
++it("fans notifications out to live leases, not revoked peers, and releases only the last lease", async () => {
++	const f = fixture();
++	const aChanged = vi.fn();
++	const bChanged = vi.fn();
++	const [a, b] = await Promise.all([
++		f.broker.acquire("exact", f.left.signal, aChanged, f.open),
++		f.broker.acquire("exact", f.right.signal, bChanged, f.open),
++	]);
++	expect(a.connection).toBe(b.connection);
++	expect(f.open).toHaveBeenCalledTimes(1);
++	f.changed();
++	f.left.abort();
++	await a.release();
++	f.changed();
++	expect(aChanged).toHaveBeenCalledTimes(1);
++	expect(bChanged).toHaveBeenCalledTimes(2);
++	expect(b.signal.aborted).toBe(false);
++	expect(f.close).not.toHaveBeenCalled();
++	await b.release();
++	expect(f.close).toHaveBeenCalledTimes(1);
++	await f.broker.close();
++});
++
++it("fences leases on transport loss without automatic reconnect", async () => {
++	const f = fixture();
++	const [a, b] = await Promise.all([
++		f.broker.acquire("exact", f.left.signal, () => {}, f.open),
++		f.broker.acquire("exact", f.right.signal, () => {}, f.open),
++	]);
++	f.connection.abort();
++	expect(a.signal.aborted).toBe(true);
++	expect(b.signal.aborted).toBe(true);
++	await Promise.all([a.release(), b.release()]);
++	expect(f.open).toHaveBeenCalledTimes(1);
++	expect(f.close).toHaveBeenCalledTimes(1);
++});
++
++it("does not replace a job when its native release cannot be confirmed", async () => {
++	const f = fixture();
++	const open = async (_signal: AbortSignal, _changed: () => void, own: (cleanup: () => Promise<unknown>) => void) => {
++		own(async () => {
++			throw new Error("Job proof missing");
++		});
++		return { connection: f.connection, close: f.close };
++	};
++	const lease = await f.broker.acquire("exact", f.left.signal, () => {}, open);
++	await expect(lease.release()).rejects.toThrow("Job proof missing");
++	await expect(f.broker.acquire("exact", f.right.signal, () => {}, f.open)).rejects.toThrow("retirement");
++	expect(f.open).not.toHaveBeenCalled();
++	await expect(f.broker.close()).rejects.toThrow("release unconfirmed");
++});
++
++it("requires reviewed exact inline code and excludes arbitrary command, cwd, credential and browser routes", () => {
++	const code = 'process.stdout.write("fixture")';
++	const digest = createHash("sha256").update(code).digest("hex");
++	const reviewed = readReviewedResidentMcp(JSON.stringify({ [digest]: ["echo"] }));
++	const base = { command: process.execPath, args: ["-e", code] };
++	expect(reviewedMcpTools(base, reviewed)).toEqual(["echo"]);
++	expect(reviewedMcpTools({ ...base, args: ["server.js"] }, reviewed)).toBeUndefined();
++	expect(reviewedMcpTools({ ...base, args: ["-e", `${code};`] }, reviewed)).toBeUndefined();
++	expect(reviewedMcpTools({ ...base, command: "playwright" }, reviewed)).toBeUndefined();
++	expect(reviewedMcpTools({ ...base, cwd: "/tmp" }, reviewed)).toBeUndefined();
++	expect(reviewedMcpTools({ ...base, oauth: {} }, reviewed)).toBeUndefined();
++	expect(reviewedMcpTools({ ...base, env: { TOKEN: "synthetic" } }, reviewed)).toBeUndefined();
++	expect(reviewedMcpTools(base, readReviewedResidentMcp("{"))).toBeUndefined();
 +});
 diff --git a/packages/coding-agent/test/resident-processes.test.ts b/packages/coding-agent/test/resident-processes.test.ts
 new file mode 100644

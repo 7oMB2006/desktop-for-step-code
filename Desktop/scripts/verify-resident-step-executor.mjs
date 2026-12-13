@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,9 +11,11 @@ import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, readOptional, seedFixtureSession, text, wait, within, writeJson } from './resident-executor-fixture.mjs';
 import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
-const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const reviewedMcpOnly = args.includes('--reviewed-mcp');
+const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] = args.filter(arg => arg !== '--reviewed-mcp');
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
-  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1]');
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp]');
 assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
 const bundle = await realpath(bundleArg);
 const jobExecutable = await realpath(jobArg);
@@ -302,8 +304,8 @@ function advanceGeneration(lane) {
   lane.job = reserveJob();
 }
 
-function openFields({ key, generation, job, cwd, sessionFile }) {
-  return { key, generation, job, cwd, sessionFile, startup: { runtimeId: key, configurationRevision: randomUUID() } };
+function openFields({ key, generation, job, cwd, sessionFile, mcpScope }) {
+  return { key, generation, job, cwd, sessionFile, mcpScope, startup: { runtimeId: key, configurationRevision: randomUUID() } };
 }
 
 async function open(lane) {
@@ -893,6 +895,132 @@ async function verifyOpenAndEofRaces(projectA, projectB) {
     eofJobs: [a.job, b.job], eofStreamAndApprovalCancelled: true, eofNewOpenCancelled: true };
 }
 
+function reviewedScript(revision) {
+  return [
+    'const r = require("node:readline").createInterface({input:process.stdin});',
+    'const send = message => process.stdout.write(JSON.stringify({jsonrpc:"2.0",...message})+"\\n");',
+    `const revision = ${JSON.stringify(revision)};`,
+    'r.on("line", line => {',
+    ' const {id,method,params} = JSON.parse(line); if (id === undefined) return;',
+    ' const reply = result => send({id,result});',
+    ' if (method === "initialize") return reply({protocolVersion:params.protocolVersion,capabilities:{tools:{listChanged:true}},serverInfo:{name:"reviewed-proof",version:"1.0.0"}});',
+    ' if (method === "tools/list") return reply({tools:[{name:"echo",inputSchema:{type:"object",properties:{value:{type:"string"},hold:{type:"boolean"}},required:["value"]}}]});',
+    ' if (method === "tools/call" && params.name === "echo") {',
+    '   const {value,hold} = params.arguments;',
+    '   setTimeout(() => reply({content:[{type:"text",text:JSON.stringify({pid:process.pid,value,revision})}]}), hold ? 1600 : 0);',
+    '   return;',
+    ' }',
+    ' send({id,error:{code:-32601,message:"Method not found"}});',
+    '});',
+  ].join('\n');
+}
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+
+async function reviewedMcpScenario(shared, other) {
+  const pluginRoot = join(stepRoot, 'plugins', 'reviewed-proof');
+  const manifest = join(pluginRoot, 'step.plugin.json');
+  const instance = randomUUID();
+  const source = randomUUID();
+  const first = reviewedScript('first');
+  const second = reviewedScript('second');
+  hostEnv.DFSC_RESIDENT_MCP_REVIEWED = JSON.stringify({ [digest(first)]: ['echo'], [digest(second)]: ['echo'] });
+  await mkdir(pluginRoot);
+  await mkdir(join(stepRoot, 'desktop-plugins'));
+  const publish = async (script, version) => {
+    await writeJson(manifest, { id: 'reviewed-proof', version,
+      mcpServers: { proof: { command: process.execPath, args: ['-e', script], enabled_tools: ['echo'] } } });
+    const bytes = await readFile(manifest);
+    const fingerprint = createHash('sha256').update(JSON.stringify(['step.plugin.json', bytes.length])).update(bytes).digest('hex');
+    await writeJson(join(stepRoot, 'desktop-plugins', 'installations.json'), { version: 1, installations: [{
+      id: 'reviewed-proof', folder: 'reviewed-proof', source, instance, state: 'installed', fingerprint,
+    }] });
+  };
+  await publish(first, '1.0.0');
+  host = new ResidentHost();
+  report.hostPid = host.child.pid;
+  const account = digest('synthetic A');
+  const authorization = digest('synthetic grant');
+  const lane = async (directory, tag, scope = { account, authorization }) => ({
+    ...await seedSession(directory, tag), mcpScope: scope, server: 'reviewed-proof__proof', tool: 'reviewed-proof__proof__echo',
+  });
+  const [a, b, c, d, e] = await Promise.all([
+    lane(shared, 'MCP holder A'), lane(shared, 'MCP holder B'),
+    lane(shared, 'MCP different account', { account: digest('synthetic B'), authorization }),
+    lane(other, 'MCP different project'),
+    lane(shared, 'MCP different grant', { account, authorization: digest('rotated grant') }),
+  ]);
+  await Promise.all([a, b, c, d, e].map(open));
+  const echo = async (target, value) => {
+    const result = await tool(target, target === a ? b : a, value, target.tool, { value });
+    const line = result.split(/\r?\n/).find(row => row.startsWith('{'));
+    assert.ok(line, result);
+    const reply = JSON.parse(line);
+    assert.equal(reply.value, value);
+    assert.ok(alive(reply.pid));
+    return reply;
+  };
+  const [one, two, differentAccount, differentProject, differentGrant] = await Promise.all(
+    [a, b, c, d, e].map((target, index) => echo(target, `private message ${index}`)));
+  assert.equal(one.pid, two.pid, 'Compatible leases must use the same underlying process');
+  assert.equal(new Set([one.pid, differentAccount.pid, differentProject.pid, differentGrant.pid]).size, 4);
+  for (const lane of [a, b]) {
+    await assert.rejects(command(jobExecutable, ['members', lane.job, String(one.pid)], jobOptions),
+      error => Number.isInteger(error.code) && error.code !== 0, 'A shared payload must not belong to a consumer Job');
+  }
+  const stale = await host.exchange({ op: 'revoke-mcp', ...closeFields(a), generation: a.generation + 1 });
+  assert.equal(stale.value.code, 'stale-generation');
+  const reload = target => host.call(target, 'desktop_plugin_reload', {
+    action: 'reload', sessionId: target.sessionId, pluginId: 'reviewed-proof', root: pluginRoot,
+  });
+  assert.equal((await reload(a)).status, 'applied');
+  assert.equal((await echo(a, 'A renewed lease')).pid, one.pid);
+  const inflight = turn(a, b, 'MCP cancellation', { tool: a.tool, args: { value: 'late A only', hold: true } });
+  await ack(inflight);
+  await host.event(a, inflight.from, event => event.type === 'tool_execution_start' && event.toolCallId === inflight.plan.id,
+    'MCP call admitted');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const revoke = await host.control('revoke-mcp', closeFields(a));
+  assert.deepEqual(revoke, { ...closeFields(a), fenced: true });
+  assert.equal((await echo(b, 'B survives A revoke')).pid, one.pid);
+  await settled(inflight);
+  const ended = host.events(a, inflight.from).find(event => event.type === 'tool_execution_end' && event.toolCallId === inflight.plan.id);
+  assert.ok(!ended || ended.isError, 'A late success escaped the revoked lease');
+  await close(a);
+  assert.equal((await echo(b, 'B survives A close')).pid, one.pid);
+  advanceGeneration(a);
+  a.mcpScope = c.mcpScope;
+  await open(a);
+  assert.equal((await echo(a, 'A switched account')).pid, differentAccount.pid);
+  assert.equal((await echo(b, 'B remains in its own account')).pid, one.pid);
+  await close(a);
+  const lost = turn(b, c, 'unexpected MCP exit', { tool: b.tool, args: { value: 'not replayed', hold: true } });
+  await ack(lost);
+  await host.event(b, lost.from, event => event.type === 'tool_execution_start' && event.toolCallId === lost.plan.id,
+    'MCP call before fault');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  process.kill(one.pid);
+  await settled(lost);
+  const failed = host.events(b, lost.from).find(event => event.type === 'tool_execution_end' && event.toolCallId === lost.plan.id);
+  assert.ok(!failed || failed.isError, 'Unexpected transport exit must not return success');
+  assert.equal((await echo(c, 'Different account survives transport loss')).pid, differentAccount.pid);
+  assert.ok(lost.plan.requests <= 2, 'Lost call was not replayed');
+  await publish(second, '1.0.1');
+  assert.equal((await reload(b)).status, 'applied');
+  await wait(() => !alive(one.pid), 'last original lease retired its separate native process');
+  const replacement = await echo(b, 'new declaration');
+  assert.notEqual(replacement.pid, one.pid);
+  assert.equal(replacement.revision, 'second');
+  await close(b);
+  await wait(() => !alive(replacement.pid), 'last replacement lease retired its native process');
+  await Promise.all([c, d, e].map(close));
+  await wait(() => [differentAccount, differentProject, differentGrant].every(entry => !alive(entry.pid)), 'isolated leases retired');
+  await host.shutdown();
+  return { sameConnection: true, accountGrantAndWorkspaceIsolation: true, staleRevokeRejected: true,
+    independentRevokeAndPeerSurvival: true, sameDeclarationRenewal: true, declarationReplacement: true,
+    accountSwitch: true, faultNoReplay: true, lastLeaseRetired: true };
+}
+
 try {
   for (const path of [hostCwd, sessionRoot, tracks, hostEnv.HOME, hostEnv.APPDATA, hostEnv.LOCALAPPDATA,
     hostEnv.TEMP, join(stepRoot, 'plugins'), hostEnv.STEP_CODING_AGENT_DIR])
@@ -911,14 +1039,17 @@ try {
   await writeJson(join(hostEnv.STEP_CODING_AGENT_DIR, 'trust.json'), Object.fromEntries(trusted.map(cwd => [cwd, true])));
   const fallback = await seedSession(unsupported, 'fallback');
   model = await fixtureModel(stepRoot);
-  host = new ResidentHost();
-  report.hostPid = host.child.pid;
-  await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
-  await layout(shared, shared);
-  host.check();
-  report.fallback.legacyControl = await verifyLegacyExtension(fallback);
-  report.keeperLoss = await verifyKeeperLoss(projectA, projectB);
-  report.openAndEofRaces = await verifyOpenAndEofRaces(projectA, projectB);
+  if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
+  else {
+    host = new ResidentHost();
+    report.hostPid = host.child.pid;
+    await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
+    await layout(shared, shared);
+    host.check();
+    report.fallback.legacyControl = await verifyLegacyExtension(fallback);
+    report.keeperLoss = await verifyKeeperLoss(projectA, projectB);
+    report.openAndEofRaces = await verifyOpenAndEofRaces(projectA, projectB);
+  }
 } catch (error) {
   report.error = error.stack ?? String(error);
   console.error(report.error);
@@ -947,11 +1078,12 @@ try {
   const modelErrors = model?.errors ?? [];
   report.hostExit = host?.exit;
   report.modelErrors = modelErrors;
-  report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && report.scenarios.length === 2
+  const verified = reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3
     && report.keeperLoss?.peerContinued === true
     && report.openAndEofRaces?.eofNewOpenCancelled === true;
+  report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && verified;
   // Compatibility evidence is local fixture behavior, not model/packaging or
   // click-to-ACK performance acceptance for Desktop.
   if (!report.passed && host?.stderr) report.hostStderr = host.stderr;

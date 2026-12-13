@@ -139,7 +139,11 @@ jobs:
           DESKTOP_VERIFY_EXE: ${{ runner.temp }}/dfsc-public-package/package/win-unpacked/DFSC Public Image Evaluation.exe
           DESKTOP_VERIFY_OUTPUT: ${{ runner.temp }}/dfsc-public-evidence/plugin-host-authorization
           DFSC_RESIDENT_EXECUTOR: '1'
-        run: node scripts/verify-plugin-host-authorization-electron.mjs
+        run: |
+          harness="$PWD/scripts/verify-plugin-host-authorization-electron.mjs"
+          cd "$EVIDENCE"
+          test ! -e runtime
+          node "$harness"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

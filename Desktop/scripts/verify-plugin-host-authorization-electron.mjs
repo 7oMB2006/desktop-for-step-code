@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,15 +12,24 @@ import { installationReceipt, packageFingerprint, writeReceipts } from '../elect
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
 
+const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const executablePath = process.env.DESKTOP_VERIFY_EXE && await realpath(process.env.DESKTOP_VERIFY_EXE);
+const resources = executablePath
+  ? resolve(dirname(executablePath), process.platform === 'darwin' ? '../Resources' : 'resources')
+  : desktop;
+const runtimeNode = join(resources, 'runtime', 'node', process.platform === 'win32' ? 'node.exe' : 'node');
+assert.ok(await stat(runtimeNode).then(info => info.isFile(), () => false),
+  `${executablePath ? 'Packaged' : 'Staged'} Node required for the SDK consumer: ${runtimeNode}`);
+
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-host-authorization-')));
 const root = join(profile, 'step-runtime'), directory = join(root, 'plugins', 'host-example');
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? 'test-results/plugin-host-authorization');
 await mkdir(join(root, 'plugins'), { recursive: true });
 await mkdir(output, { recursive: true });
-await cp(resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-example'), directory, { recursive: true });
+await cp(resolve(desktop, '../examples/plugins/sdk-host-starter/plugins/dfsc-host-example'), directory, { recursive: true });
 const manifest = JSON.parse(await readFile(join(directory, 'step.plugin.json'), 'utf8'));
-manifest.mcpServers.example.command = resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node');
-manifest.mcpServers.example.args = [resolve('tests/fixtures/host-sdk-proxy.mjs'), 'dist/server.mjs'];
+manifest.mcpServers.example.command = runtimeNode;
+manifest.mcpServers.example.args = [join(desktop, 'tests/fixtures/host-sdk-proxy.mjs'), 'dist/server.mjs'];
 manifest.mcpServers.example.env = { STEPFUN_API_KEY: 'DFSC_INDEPENDENT_PLUGIN', DFSC_TEST_RETAIN_LAUNCH: '1' };
 await writeFile(join(directory, 'step.plugin.json'), JSON.stringify(manifest));
 const receipt = installationReceipt({ name: 'host-example' }, { name: 'local-fixture', kind: 'local', path: profile },
@@ -156,9 +166,14 @@ const assertPrivate = value => assert.doesNotMatch(JSON.stringify(value),
   /isolated-host-account-|DFSC_INDEPENDENT_PLUGIN|dfsc-launch-v1|DFSC_LAUNCH_CONTEXT|declarationHash|executionHash|"broker"|"token"/);
 try {
   app = await electron.launch({
-    ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
+    ...(executablePath ? { executablePath } : { args: [desktop] }),
     env, timeout: 60000,
   });
+  const activePackage = await app.evaluate(({ app }) => ({ packaged: app.isPackaged, resources: process.resourcesPath }));
+  assert.equal(activePackage.packaged, Boolean(executablePath));
+  if (executablePath)
+    assert.equal(relative(await realpath(activePackage.resources), await realpath(resources)), '',
+      'The SDK consumer must use the Node belonging to the launched package');
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(installRuntimeFixturePreload, { preload });
@@ -351,14 +366,25 @@ try {
   assert.deepEqual(errors, []);
   assert.deepEqual(transportErrors, []);
   await writeFile(join(output, 'result.json'), JSON.stringify({
-    passed: true, packaged: Boolean(process.env.DESKTOP_VERIFY_EXE), platform: process.platform, arch: process.arch,
+    passed: true, packaged: Boolean(executablePath), platform: process.platform, arch: process.arch,
+    sdkNodeSource: executablePath ? 'package-resources' : 'staged-runtime',
     denial: true, pendingCancellation: true, inFlightCancellation: true, accountReplacement: true,
     staleLaunchDenied: true, providerCalls: calls.length, ordinaryChatCalls: chatCalls.length,
   }, null, 2) + '\n');
   console.log('Production Electron authorization passed: real SDK/native consumer, versioned confirmation and reload restoration, production denial/approval, MCP pending/in-flight cancellation, per-launch reuse and account replacement. Only isolated loopback provider requests were made; no real account or paid model.');
 } catch (error) {
   console.error(`Host authorization failure during ${phase}`);
-  if (page && !page.isClosed()) await page.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  if (page && !page.isClosed()) {
+    const current = ref && await settings().catch(() => undefined);
+    const startup = (await snapshot().catch(() => undefined))?.state?.desktopStartup;
+    const sdkLaunchMarkerPresent = await stat(join(data, 'test-launch.json')).then(info => info.isFile(), () => false);
+    await writeFile(join(output, 'result.json'), JSON.stringify({
+      passed: false, phase, packaged: Boolean(executablePath), sdkLaunchMarkerPresent,
+      hostStatus: current?.runtime.status, discovery: startup?.discovery,
+      hostedTools: startup?.tools?.filter(tool => tool.hosted).map(tool => ({ status: tool.status })),
+    }, null, 2) + '\n').catch(() => {});
+    await page.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  }
   throw error;
 } finally {
   try { if (app) await closeDesktopFixtureAndWait(app); }

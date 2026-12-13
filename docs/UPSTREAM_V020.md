@@ -384,6 +384,19 @@ tasks, and v018 image rollback. Isolation receipt SHA-256:
 This is local candidate evidence; the hosted Windows result must be
 verified separately against the fixed commit.
 
+In Windows run `49137884265`, all four resident scenarios passed, but
+the Electron host authorization fixture could not start its SDK consumer.
+The package build staged v018 outside the checkout; the fixture still
+pointed to `Desktop/runtime/node`, which did not exist on the runner.
+Running the old fixture locally without that directory reproduced the
+same handshake timeout. The fixed fixture uses Node from the launched
+package's resources, and candidate CI now runs from a directory without
+a staged runtime. The same local Windows evaluation package passed all
+authorization and account-replacement assertions from that layout.
+Local authorization receipt SHA-256:
+`553475b7d1225c4e49dd2b37e1c16179cf2caa448cd8621b3ccff298603e7a9c`.
+This does not establish the next hosted run's result.
+
 Local Windows x64: exact tree `0d19244ce60dbc3564ec224840faeb2906f2ca7a`
 replayed from the public Git remote. The offline build, native typecheck,
 Node-mode check, and both repaired suites (41 tests) passed. The separate

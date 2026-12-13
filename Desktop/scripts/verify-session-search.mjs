@@ -286,6 +286,17 @@ try {
       const rows = document.querySelectorAll('.workspace-tree .session-row');
       return rows.length === 1 && rows[0].getAttribute('data-reorder-id') === 'search-alpha';
     });
+    if (width < 760) {
+      const toggle = page.locator('.window-sidebar-toggle');
+      const sidebar = page.locator('.sidebar');
+      await toggle.click();
+      await settleLayout(sidebar);
+      assert.deepEqual(await sidebar.evaluate(element => {
+        const style = getComputedStyle(element);
+        return { inert: element.inert, display: style.display, opacity: style.opacity };
+      }), { inert: true, display: 'flex', opacity: '0' });
+      await toggle.click();
+    }
     await openLabelMenu();
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });

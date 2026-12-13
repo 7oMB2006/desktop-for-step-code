@@ -131,7 +131,14 @@ try {
   let state = await snapshot();
   assert.ok(state.pendingMessages[0].message.includes('QUEUED-FIRST-EDIT'));
   assert.ok(state.pendingMessages[0].message.includes('引用'));
-  await page.getByRole('button', { name: '返回队列', exact: true }).click();
+  const queueDialog = page.getByRole('dialog', { name: '待发送消息' });
+  // Saving swaps the editor for a preview and moves the top-layer panel.
+  await settleLayout(queueDialog);
+  await queueDialog.getByRole('button', { name: '返回队列', exact: true }).click();
+  const editedRow = queueDialog.getByRole('button', { name: '查看第 1 条全文', exact: true });
+  await editedRow.waitFor();
+  assert.match(await editedRow.innerText(), /QUEUED-FIRST-EDIT/u);
+  await settleLayout(queueDialog);
   await page.locator('.queue-trigger').click();
   await page.getByRole('button', { name: '清空引用', exact: true }).click();
   const bottom = page.getByRole('button', { name: '回到底部', exact: true });

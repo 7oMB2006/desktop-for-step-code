@@ -63,17 +63,18 @@ upstream Vitest ran 15 files: 300 passed, 4 failed, 1 skipped. Failures were
 the Windows representation of a retained subagent output path, the MCP
 startup test's POSIX path expectation, the session index list/query path
 mismatch, and one symlink creation denied by the local Windows account.
-None was waived. Node 24.15.0 failed earlier resolving Vitest's
-`#module-evaluator` import.
+None was waived. The targeted follow-up below distinguishes fixture
+portability from missing product behavior. Node 24.15.0 failed earlier
+resolving Vitest's `#module-evaluator` import.
 
 | Requirement | Evidence and gap | Integration work and risk |
 | --- | --- | --- |
 | MCP hot update and safe same-process reuse | `step/mcp.ts` listens for `notifications/tools/list_changed`; the real compiled RPC probe retained the original MCP PID, finished an in-flight tool call, and offered the changed catalog on a later turn. Editing the configured server did not reconnect it; `desktop_plugin_reload` returned `Unknown command`, and a new CLI process was needed to pick up the changed declaration. Connections belong to each extension's start/shutdown, and status publication is process-global. | Preserve the Desktop reload contract and build a lease/retirement owner keyed by exact install, configuration, credential, workspace/trust and revocation generation. Keep request cancellation and catalog/status projection per lane. Do not share a connection merely because names match, or kill a peer when one lease ends. |
-| Child title, stream, tools, queue, approvals, stop, trace | `features/subagent/{rpc-adapter,lane-events,lane-lifecycle,execute}.ts` and focused tests exercise progress, queueing, lane-specific stop and EOF. The RPC adapter spawns an external child and answers blocking UI dialogs with `cancelled: true`; this is not Desktop child approval. The notification path assertion fails on Windows. | Retain identity/title mapping, child-turn approval scopes, trace privacy and late-reply rejection from DFSC; replace the child execution route with owned lanes and verify unrelated lanes survive. Preserve the separately permitted transport/service helpers. |
+| Child title, stream, tools, queue, approvals, stop, trace | `features/subagent/{rpc-adapter,lane-events,lane-lifecycle,execute}.ts` and focused tests exercise progress, queueing, lane-specific stop and EOF. The RPC adapter spawns an external child and answers blocking UI dialogs with `cancelled: true`; this is not Desktop child approval. The Windows notification fixture now verifies both the decoded path and the full output in the saved report. | Retain identity/title mapping, child-turn approval scopes, trace privacy and late-reply rejection from DFSC; replace the child execution route with owned lanes and verify unrelated lanes survive. Preserve the separately permitted transport/service helpers. |
 | Image references, legacy Base64 and replay | `modes/rpc/rpc-types.ts` accepts inline `ImageContent` and `core/session-manager.ts` writes message JSONL. The compiled CLI probe wrote exact inline image bytes and replayed them to the loopback provider after reopening the saved session in a new process. It did not write or resolve a native durable attachment reference. | Keep the existing DFSC attachment boundary; adapt it at persistence and model projection, verify atomic blob/reference writes, restore, fork/import/export, and project ownership, and preserve Base64 reads. An unresolved blob must not silently disappear or fall through to another project's store. |
 | Resident host, fault handling and all entry points | `step/stdio-host.ts` is an SDK framed host: `query.start` returns `SESSION_BUSY` with another active query. Public source does not have the DFSC `--desktop-resident-stdio` entry. | Port the resident protocol and process containment independently of the upstream SDK host; migrate all entry points in the table below. Keep one writer, fail closed on an unknown receipt, preserve pending drafts and rebuild without retrying side effects. |
 | Usage, thinking/output/cache, retry and records | `step/usage/`, provider adapters, `core/thinking-timing.ts` and RPC controls provide starting points. The local activity test is not a Step Plan vs Key entitlement/billing test. Source presence and selected retry/usage tests do not establish DFSC per-lane attribution, cache strategy, output limits, durable execution trace or undo. | Port/compare the existing ledger and write tracking. Prove restart deduplication, explicit values, account separation and rollback of only the authorized write; require an isolated authorized account for actual plan/key behavior. |
-| Index, compaction, saved search and migration | `core/session-index/`, `core/compaction/`, `core/session-manager.ts` and `server/session-search-service.ts` contain partial upstream coverage. Windows index parity still has a failing case. Inline replay and branch primitives are not data rollback or reference-aware import/export. | Fix native path normalization and rebuild/repair behavior, then exercise explicit compaction values, original/derived branch and search identity, migration interruption, cross-project denial and old-package rollback. |
+| Index, compaction, saved search and migration | `core/session-index/`, `core/compaction/`, `core/session-manager.ts` and `server/session-search-service.ts` contain partial upstream coverage. Windows index list parity passes with the same canonical working directory used for the write and query; alternate path spellings and repair are not established. Inline replay and branch primitives are not data rollback or reference-aware import/export. | Verify native path normalization and rebuild/repair behavior, then exercise explicit compaction values, original/derived branch and search identity, migration interruption, cross-project denial and old-package rollback. |
 | Desktop surfaces and platform parity | The probe saw Plan, Goal, Cron, workflow and tool registration; it did not test their Desktop ownership or UX. Feedback source exists, but cold preview, the model selector and Full Access, shared browser/Playwright, plugin lifecycle and parallel SDK, Hooks, LAN/mobile and ACP still need candidate integration evidence. | Use the frozen platform controls and the exact final packages. Browser helpers, local services and scans must not become alternate model executors or session writers. |
 
 The Windows probe used the compiled CLI with an actual stdio MCP child and a
@@ -85,6 +86,84 @@ candidate packaging have not passed. Public main is an integration candidate,
 not a shipping pin. Build portability plus the resident, MCP and attachment
 ports above are material implementation gaps, not reasons to wait for a
 release announcement.
+
+### Resident port and Windows failure attribution
+
+An isolated Git fetch independently verified the exact upstream commit and
+tree. Comparing the extracted archive's Git tree to the fetched tree found
+only 16 executable-mode differences, with no file-content differences. A
+three-way comparison used the exact upstream tree, unpatched v018 as the
+comparison base, and v018 with the manifest-verified Windows resident stack
+applied. The complete stack changes 156 files on v018; the resident patch
+alone changes 56 and cannot be applied directly to pristine public main.
+The full stack yielded 19 conflicting files (55 text conflict blocks).
+These include the CLI entry, agent session, child execution and RPC adapter,
+runtime context, MCP, search tools, and process cleanup. The comparison
+commits were synthetic, not upstream provenance, and the conflicted
+checkout was not executed.
+
+The Windows rerun on Node 24.16.0 was 121 passed, 1 skipped, and 1 failed
+across five files, including two added tests. The attribution changes were
+test-only; the separate ownership test carried in two unchanged DFSC
+modules. No gate was removed.
+
+| Original failure | Attribution and follow-up |
+| --- | --- |
+| MCP plugin working directory | The fixture compared a POSIX literal to an absolute native path. A native absolute fixture kept the existing default and explicit working-directory assertions and passed. |
+| Index listing parity | The saved canonical Windows working directory was queried using a different literal (`/work/app`); the store compares the values exactly. Creating one real absolute workspace for both sides preserves list-field parity. Alternate spellings, legacy normalization and repair remain separate tests. |
+| Oversized child output | The actual path is JSON-quoted, then XML-escaped. Decoding both layers, checking the owned output directory and reading the full expected body from the retained report all passed. |
+| Usage scanner | The original Windows directory/file-symlink case still fails at setup (`EPERM`) before the scanner is called. A separate native junction fixture passed two concurrent readers and a warm read, all with 235 tokens and no inclusion of the outside target. This is not coverage of file symlinks; rerun the original case on an authorized symlink-capable runner. |
+
+Two isolated port experiments used the public candidate workspace and the
+existing DFSC code, with no change to the shipping overlay:
+
+- **Native Windows process ownership:** The unmodified
+  `core/resident-admission.ts` and `utils/resident-processes.ts` from the
+  verified control worked with the real Windows Job helper and public
+  `SessionManager`. Two workspaces had distinct Jobs and saved histories.
+  The test rejected cross-Job membership, scoped the refusal to A,
+  stopped A, confirmed a zero-active-process receipt, and used the same
+  still-running B payload. Both histories reopened with their own IDs and
+  content, and both Jobs confirmed zero active processes. This is
+  component-level evidence: no resident CLI or Electron package, no
+  product approval routing, and no cross-project history lookup or
+  concurrent-writer authorization test.
+- **Targeted plugin reconnect:** The merged MCP implementation combined
+  the upstream child-environment handling with DFSC's startup cancellation
+  and scoped tool registry. Its isolated extension suite passed 53 tests
+  with 1 skip. Two owner contexts used a real loopback streamable HTTP
+  server and synthetic discovery/extension contexts. A changed plugin URL
+  reconnected only A and published the new catalog. A shutdown did not
+  reinitialize B, and B's original tool successfully called the old
+  endpoint. The existing sidecar-change rejection also passed. The
+  targeted reload supports the same set of ordinary plugin server slots at
+  the same root; it refuses busy, hosted or structurally changed slots.
+  This demonstrates same-host reload with **separate** connections, not
+  unrestricted global configuration reload, cross-lane connection sharing,
+  or a packaged #319 plugin-host regression.
+
+The remaining scope is not another patch application:
+
+| Work | Reuse and remaining risk |
+| --- | --- |
+| Resident CLI, session writer and lifecycle | Reuse the tested Job owner and the conflict-free host framing and bootstrap add-on files. Reconcile execution admission, cwd/trust and environment propagation, SDK host separation, RPC disposal and process-launch paths before packaging. The Windows Job implementation is not a macOS process owner. Losing a settlement receipt must fence the writer and forbid replay on either platform. |
+| MCP connection reuse and general declaration updates | Port the demonstrated plugin reload and preserve upstream catalog notifications. Add a broker for a narrowly entitled shared connection with per-lane cancellation, exact credential and revocation identity, independent status and tool projection, and confirmed retirement. Sharing by declared name or borrowing another lane's Windows Job breaks isolation. A per-lane transport remains a useful control, not acceptance of the reuse requirement. |
+| Child approvals and independent stop | The v018 `features/subagent/rpc-adapter.ts` already relays a typed confirmation under an active parent/child turn and hook ticket; it rejects stale, unattended or unbound requests. The public adapter still auto-cancels blocking requests. Port that authority and receipt behavior, not arbitrary UI relay; then replace the executing child route with a resident lane while preserving upstream progress, queue and EOF behavior. This crosses `execute.ts`, the RPC adapter, hooks and parent disposal. The transport test does not prove child approval or the proposed execution route. |
+| Durable image references | Reuse `Desktop/electron/session-attachment-exports.ts` for the active-branch export boundary. It reads inline Base64 and materializes temporary files; it is not a durable reference store. Public session images are inline too. A versioned reference representation and scoped blob resolver at persistence and provider projection are new work, including write/flush ordering, missing/corrupt blobs, import/export/fork, legacy reads and restoration. Preserving Base64 alone does not satisfy this requirement. |
+
+The lowest-risk route is to keep these changes separated for review in the
+same draft: first land the base-compatible resident port and isolated
+two-project packaged tests, then the connection broker, approvals and
+reference persistence. The resident rebase is a multi-day integration,
+not just cleanup of merge markers. After that, allow several engineering
+days each for the connection broker, child routing and approvals, and
+durable reference persistence; storage migration and rollback behavior
+make the last item the highest data risk. These are rough sizes, not a
+delivery estimate; they exclude platform regressions and the 24-hour
+soak. An upstream implementation could reduce those costs only after
+contract and native behavior checks. Keeping v018 is a reversible way to
+retain current behavior while those gates are open, not a substitute for
+the requested upgrade. Do not advance the pin on these experiments.
 
 ### #319 integration baseline
 

@@ -245,7 +245,51 @@ the unchanged admission/ordinary-connection control receipt
 (`shared-mcp-native-control/result.json`) SHA-256 is
 `77fe7bd739610b8d2fa0434cc14734ce65764c110b9273f5e75d361b2fbcc50b`.
 
-### Design decisions still open
+### Resident child qualification
+
+The evaluation host now mounts ordinary subagents in the resident process.
+Every child has a private canonical transcript and an independent Windows
+Job for descendants. The parent keeps dispatch and result records, not the
+child's writable manager. The live parent generation and stop revision,
+original tool dispatch, child run and existing Hook request/ticket scope fence
+approvals. The trusted launcher has to advertise a child approval surface;
+headless and unattended runs cannot consume a confirmation. Revocation,
+parent stop and clear cancel child admission and queued follow-ups. Goal pause,
+clear and budget/usage stop call the same owner cancellation path. The
+individual lane stop does not use the parent's cancellation path.
+
+Private child transcripts cannot be opened as unrelated top-level lanes.
+An explicit reply may resume the same dispatch's transcript within its live
+parent generation after retirement is confirmed. A new generation does not
+scan and reissue old work. Unknown release fences the writer. The in-process
+route disables independent scheduling and extension discovery, and does not
+silently fall back to a child CLI. This is a runtime ownership boundary, not
+an operating-system filesystem sandbox.
+
+The verifier uses isolated projects, a synthetic loopback provider and the
+verified Windows Job helper. It checks live events, short persisted titles,
+cross-parent approval refusal, headless refusal, correct writes, revocation
+and stale replies, overlapping children with an independent stop, parent
+clear, child transcript resume and no replay after the provider drops the
+post-write response and the parent reopens. Goal transitions have separate
+contract coverage. No test uses an account credential.
+
+The clean Windows x64 replay of patched tree
+`69bc6a97c7bbf69c5ebf2aa52691e3cd0b8dfc03` passed the frozen offline install,
+offline build, type check, Node mode selector check, and 190 focused tests.
+Bundle SHA-256:
+`08a290477c258bed144ba1416fafaa91ee3a2202ede38380d552a25c7dcdc9e9`.
+Both native host runs exited successfully. Under `resident-port-r1/`,
+`subagent-native-final/result.json` has SHA-256
+`478ffc5c88b875474a3c61233e431c851c159a669bb22c70e8378d2ea6e6ec70`;
+the unchanged MCP scenario's `subagent-mcp-control/result.json` has SHA-256
+`cb32c4373449a1151c6cccc830ba7278a96cf9ddca644956f232e4ac7b5d41cd`.
+Three separate Windows plugin-suite failures (POSIX default-path expectation,
+plugin resource discovery, and Git checkout line endings) reproduced on the
+pre-child candidate; they are not included in the passing targeted count and
+remain qualification gaps.
+
+### Design and acceptance still open
 
 The candidate is now buildable as a native Windows CLI host. This does not
 finish common runtime ownership in Desktop or resolve the three mechanisms
@@ -256,7 +300,7 @@ interface decisions, excluding dual-platform package/regression and soak.
 | --- | --- |
 | Resident CLI, session writer and lifecycle | Use the tested overlay for Windows. macOS needs an independently verified native owner, not a Windows Job emulation. Migrate the entry points below through the same admission and receipt rules. No silent fallback or replay after unknown delivery; the candidate still tests the current legacy refusal contract. |
 | Production MCP grants and parity | The Windows candidate broker exists. Integrate account/permission/revocation epochs with trusted Desktop launch and the account vault; do not change or reissue a live grant from a renderer. Qualify an approved inventory, Darwin ownership and platform cleanup, and the original broader hot-update and package cases. |
-| Resident child execution and independent stop (4-7 days) | Give the child its own canonical session-ID/path writer lease, nested under a parent generation and child run ID. The parent never receives the child's writable handle; it records only parent-owned dispatch and correlated result entries. Acquire the child writer before execution, preserve approvals through the current typed parent/child turn ticket, and cancel the child independently. On parent disposal, revoke new admissions and wait for child teardown; on an unknown outcome fence that writer until retirement is proven, then reopen read-only or explicitly resume. Keep plugin tool authority in the parent and do not turn IPC helpers into additional model executors. |
+| Resident child production parity | The evaluation path covers ordinary same-project children. Bind the approval surface to production Desktop and its trusted account/permission authority; qualify scoped workflow and plugin roles without bypassing their policy. Retain old transcripts for inspection; qualify cross-generation user-authorized recovery, native host-crash cleanup, Goal actions through actual Electron, Darwin descendant ownership and dual-platform packages. |
 | Durable image references and rollback (4-7 days) | Use an explicit, versioned reference with project ownership, digest, MIME and length in history. Fsync/rename and verify the project blob before appending the JSONL reference; provider projection resolves only that project's store and fails on missing/corrupt bytes. Keep inline Base64 reads, and preserve branch, IDs, ordering and explicit compaction values on export. Before allowing reference writes, ship a downgrade export that expands every reference to inline Base64 in a **new** verified copy; preserve the original bytes and blob store, require digest equality, and reopen the copy in v018 for the recovery rehearsal. An interrupted export must not replace or mutate the source. |
 
 Do not advance the pin on this overlay. In addition to the new mechanisms,

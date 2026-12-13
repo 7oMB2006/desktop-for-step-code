@@ -61,7 +61,7 @@ function sse(response, id) {
   return { delta, finish };
 }
 
-export async function fixtureModel(root) {
+export async function fixtureModel(root, { subagentNotifications = false } = {}) {
   const requests = new Map();
   const errors = [];
   const server = createServer(async (request, response) => {
@@ -82,11 +82,19 @@ export async function fixtureModel(root) {
       assert.equal(model, 'fixture');
       // Hidden runtime context also reaches this provider as user-role content.
       const user = messages.findLastIndex(entry => entry.role === 'user' && requests.has(text(entry.content).trim()));
+      if (subagentNotifications && messages.slice(user + 1).some(entry =>
+        entry.role === 'user' && /^<agent-notification lane="lane_[0-9a-f]{8}"/.test(text(entry.content).trim()))) {
+        const stream = sse(response, `notice_${randomUUID()}`);
+        stream.delta({ role: 'assistant', content: 'Synthetic notification processed.' });
+        stream.finish('stop');
+        return;
+      }
       const plan = requests.get(text(messages[user]?.content).trim());
       assert.ok(plan, 'Unexpected non-fixture turn');
       const history = messages.slice(0, user).filter(entry => entry.role === 'user').map(entry => text(entry.content));
-      assert.ok(history.some(entry => entry.includes(plan.seed)), 'Model did not get its own saved history');
-      assert.ok(!history.some(entry => entry.includes(plan.peerSeed)), 'Model received peer-session history');
+      if (plan.seed) assert.ok(history.some(entry => entry.includes(plan.seed)), 'Model did not get its own saved history');
+      assert.ok(!history.some(entry => plan.peerSeed && entry.includes(plan.peerSeed)), 'Model received peer-session history');
+      plan.checkHistory?.(history, tools);
       const results = messages.slice(user + 1).filter(entry => entry.role === 'tool');
       assert.equal(++plan.requests, results.length + 1, 'Unexpected model retry or repeated tool call');
       assert.ok(plan.requests <= (plan.tool ? 2 : 1));
@@ -100,6 +108,11 @@ export async function fixtureModel(root) {
       if (results.length) {
         assert.equal(results[0].tool_call_id, plan.id);
         plan.checkResult?.(text(results[0].content));
+        if (plan.dropAfterTool) {
+          plan.dropped = true;
+          response.destroy();
+          return;
+        }
       }
       const stream = sse(response, plan.id);
       if (plan.tool && !results.length) {

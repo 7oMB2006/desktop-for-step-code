@@ -46,6 +46,12 @@ flag for scoped connection reuse. That mode supplies a reviewed synthetic
 service to the actual resident host over its trusted launch boundary; it
 does not change production enrollment or use personal credentials.
 
+Use `--resident-subagents` with another new evidence directory to exercise
+the in-process child endpoint, private history, correlated approval, individual
+stop, parent queue cancellation and explicit recovery. The synthetic Desktop
+client advertises a child approval surface on one parent only. This flag is
+for the verifier; it is not a product setting.
+
 The verifier owns its isolated projects, model endpoint, MCP children and
 process cleanup. Do not point it at a daily profile or use real credentials.
 It does not package Electron or validate macOS. See
@@ -63,7 +69,7 @@ DFSC-specific behavior unless a corresponding upstream path supplies it.
 | `core/agent-session.ts`, `core/exec.ts`, `core/model-config.ts` | Keep run receipts, guarded tool execution, owned spawns and Desktop `ultra`; retain upstream teardown, queue, model fetch and repeated-call guard. Generate schemas from their sources rather than overriding generated JSON. |
 | `core/tools/find.ts`, `core/tools/grep.ts`, `utils/process-tree.ts`, `utils/shell.ts` | Preserve owned process launch and retirement, native Darwin cleanup and tool arguments; make child environment explicit without forwarding Electron's mode to ordinary commands. |
 | `features/step-runtime-context.ts`, `features/step-schedule.ts`, `features/step.ts` | Preserve scoped environment, Stop and no-replay boundaries, deferred skill/Goal semantics and Desktop routing; keep upstream cache-stable dates, runtime metadata and child environment. |
-| `features/step-subagent.ts`, `features/subagent/execute.ts`, `features/subagent/projection.ts`, `features/subagent/rpc-adapter.ts` | Retain approval/parent authority, role metadata and late-event fencing. Combine child route and Desktop role/thinking checks in one state handshake; preserve upstream startup budget, progress, queue and EOF. The child still executes in a separate process. |
+| `features/step-subagent.ts`, `features/subagent/execute.ts`, `features/subagent/projection.ts`, `features/subagent/rpc-adapter.ts` | Retain approval/parent authority, role metadata and late-event fencing. The candidate now mounts the built-in child through an in-process RPC endpoint with a private transcript and separate Job for subprocesses. Preserve upstream startup budget, progress, queue and EOF. Legacy production behavior is unchanged. |
 | `step/mcp.ts`, `step/slash-commands.ts`, `test/step-extension.test.ts` | Keep per-lane plugin reload and owned transport, add upstream catalog-change notifications and child environment; preserve command aliases and coverage for both sets of behavior. |
 
 Paths without a package prefix in the table are under

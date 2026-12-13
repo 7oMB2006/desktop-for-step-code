@@ -13,9 +13,12 @@ import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
 const args = process.argv.slice(2);
 const reviewedMcpOnly = args.includes('--reviewed-mcp');
-const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] = args.filter(arg => arg !== '--reviewed-mcp');
+const subagentsOnly = args.includes('--resident-subagents');
+const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] =
+  args.filter(arg => arg !== '--reviewed-mcp' && arg !== '--resident-subagents');
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
-  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp]');
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents]');
+assert.ok(!(reviewedMcpOnly && subagentsOnly));
 assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
 const bundle = await realpath(bundleArg);
 const jobExecutable = await realpath(jobArg);
@@ -149,20 +152,20 @@ class ResidentHost {
     if (native.type === 'desktop_hook_ticket_cancel') lane.hookTickets.delete(native.ticket);
     if (native.type === 'extension_ui_request' && ['confirm', 'select', 'input', 'editor'].includes(native.method)) {
       assert.equal(native.method, 'confirm', 'Unexpected non-fixture dialog');
-      assert.equal(native.desktopHook?.sessionId, lane.sessionId, 'Approval crossed session owners');
+      assert.equal(native.desktopHook?.parentSessionId ?? native.desktopHook?.sessionId, lane.sessionId, 'Approval crossed session owners');
       assert.ok(lane.heldFiles.has(basename(native.desktopHook.path ?? '')), 'Unexpected non-fixture approval');
     }
   }
 
   hook(lane, message) {
     assert.equal(message.version, 1);
-    assert.equal(message.sessionId, lane.sessionId, 'Hook request crossed session owners');
+    assert.equal(message.parentSessionId ?? message.sessionId, lane.sessionId, 'Hook request crossed session owners');
     assert.match(message.candidateDigest, /^[a-f0-9]{64}$/);
     let decision = { kind: 'continue' };
     if (message.phase === 'commit') {
       const candidate = lane.hookTickets.get(message.ticket);
       assert.ok(candidate, `Unowned Hook commit for generation ${lane.generation}`);
-      for (const field of ['sessionId', 'runId', 'lane', 'callId', 'toolName', 'path', 'candidateDigest'])
+      for (const field of ['sessionId', 'runId', 'parentSessionId', 'parentRunId', 'lane', 'callId', 'toolName', 'path', 'candidateDigest'])
         assert.equal(message[field], candidate[field], `Hook candidate changed ${field}`);
       lane.hookTickets.delete(message.ticket);
     } else {
@@ -304,8 +307,9 @@ function advanceGeneration(lane) {
   lane.job = reserveJob();
 }
 
-function openFields({ key, generation, job, cwd, sessionFile, mcpScope }) {
-  return { key, generation, job, cwd, sessionFile, mcpScope, startup: { runtimeId: key, configurationRevision: randomUUID() } };
+function openFields({ key, generation, job, cwd, sessionFile, mcpScope, subagentApproval }) {
+  return { key, generation, job, cwd, sessionFile, mcpScope, subagentApproval,
+    startup: { runtimeId: key, configurationRevision: randomUUID() } };
 }
 
 async function open(lane) {
@@ -1021,6 +1025,149 @@ async function reviewedMcpScenario(shared, other) {
     accountSwitch: true, faultNoReplay: true, lastLeaseRetired: true };
 }
 
+async function subagentScenario(projectA, projectB) {
+  host = new ResidentHost();
+  const a = await seedSession(projectA, 'subagent-parent-a');
+  const b = await seedSession(projectB, 'subagent-parent-b');
+  a.subagentApproval = true;
+  await Promise.all([open(a), open(b)]);
+  const child = (parent, peer, file, { hold = false, dropAfterTool = false } = {}) => {
+    parent.heldFiles.add(file);
+    return model.plan({ key: parent.key }, peer, file, {
+      prompt: `Synthetic independent task ${file}`,
+      dropAfterTool,
+      ...(hold ? { hold } : { tool: 'write_file', args: { path: file, content: file } }),
+      checkHistory(history, tools) {
+        assert.ok(!history.some(entry => entry.includes(parent.seed)), 'Child saw parent history');
+        for (const name of ['subagent', 'agent_send', 'cron', 'workflow', 'goal'])
+          assert.ok(!tools?.some(tool => tool.function?.name === name), `Child has scheduling tool ${name}`);
+      },
+    });
+  };
+  const start = (parent, peer, plan) => turn(parent, peer, plan.prompt, {
+    tool: 'subagent', args: { agent: 'general', task: plan.prompt },
+  });
+  const approved = child(a, b, 'approved-child.txt');
+  const denied = child(b, a, 'headless-child.txt');
+  const ar = start(a, b, approved);
+  const br = start(b, a, denied);
+  await Promise.all([ack(ar), ack(br)]);
+  const dialog = await approval(ar, approved.args.path);
+  assert.ok(dialog.desktopHook.parentRunId && dialog.desktopHook.runId && dialog.desktopHook.callId);
+  assert.notEqual(dialog.desktopHook.sessionId, a.sessionId);
+  assert.equal(dialog.desktopHook.lane, dialog.desktopHook.sessionId);
+  confirm(b, dialog);
+  await settled(br);
+  await verifyApprovalDidNotCommit(br, denied.args.path);
+  await verifyApprovalDidNotCommit(ar, approved.args.path);
+  assert.equal(denied.requests, 2);
+  assert.ok(!host.events(b, br.from).some(frame => frame.type === 'extension_ui_request' && frame.method === 'confirm'));
+  confirm(a, dialog);
+  await settled(ar);
+  assert.equal(await readFile(join(a.cwd, approved.args.path), 'utf8'), approved.args.content);
+  assert.equal(await readOptional(join(b.cwd, approved.args.path)), undefined);
+  assert.equal(approved.requests, 2);
+  const file = (await readdir(sessionRoot, { recursive: true }))
+    .find(path => path.endsWith(`_${dialog.desktopHook.sessionId}.jsonl`));
+  assert.ok(file);
+  const childFile = join(sessionRoot, file);
+  const entries = (await readFile(childFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(entries[0].parentSessionId, a.sessionId);
+  assert.equal(entries[0].parentToolCallId, ar.plan.id);
+  assert.equal(entries[0].origin, 'subagent');
+  assert.equal(entries.find(entry => entry.type === 'session_info')?.name, approved.prompt);
+  assert.ok(entries.some(entry => entry.type === 'message' && entry.message?.role === 'toolResult'));
+  assert.ok(!entries.some(entry => JSON.stringify(entry).includes(a.seed)));
+  const forged = await host.exchange({ op: 'open', key: randomUUID(), generation: 1, job: reserveJob(),
+    cwd: b.cwd, sessionFile: childFile });
+  assert.equal(forged.value.ok, false);
+
+  const list = owner => host.call(owner, 'desktop_subagents', { action: 'list', sessionId: owner.sessionId });
+  const beginBackground = async (plan) => {
+    const run = turn(a, b, plan.prompt, {
+      tool: 'subagent', args: { agent: 'general', task: plan.prompt, run_in_background: true, subscribe: 'final' },
+    });
+    await ack(run);
+    await wait(() => plan.started && !plan.closed, 'background child model reached');
+    await settled(run);
+    const lane = (await list(a)).lanes.find(lane => lane.results.some(row => row.task === plan.prompt));
+    assert.ok(lane && lane.status === 'running', 'Child status stream is available under its parent');
+    return lane.agentId;
+  };
+  const first = child(a, b, 'stop-only-first', { hold: true });
+  const sibling = child(a, b, 'sibling-survives', { hold: true });
+  const firstId = await beginBackground(first);
+  const secondId = await beginBackground(sibling);
+  assert.notEqual(firstId, secondId);
+  const foreignStop = await host.rpc(b, 'desktop_subagents', { action: 'stop', sessionId: b.sessionId, laneId: firstId });
+  assert.equal(foreignStop.value.success, false);
+  assert.equal(first.closed, undefined);
+  assert.equal((await host.call(a, 'desktop_subagents', {
+    action: 'stop', sessionId: a.sessionId, laneId: firstId,
+  })).requested, true);
+  await wait(() => first.closed, 'selected child model transport retired');
+  assert.equal(sibling.closed, undefined, 'Stopping one child interrupted its sibling');
+  sibling.finish();
+  await wait(async () => (await list(a)).lanes.some(lane => lane.agentId === secondId && lane.status === 'completed'),
+    'unrelated sibling settled successfully');
+  await wait(async () => !(await host.call(a, 'get_state')).isStreaming, 'background notifications settled');
+  assert.equal(first.requests, 1);
+  assert.equal(sibling.requests, 1);
+  const cleared = child(a, b, 'parent-clear', { hold: true });
+  const clearedId = await beginBackground(cleared);
+  await host.call(a, 'clear_queue');
+  await wait(() => cleared.closed, 'parent clear retired its child');
+  const afterClear = (await list(a)).lanes;
+  assert.ok(!afterClear.some(lane => lane.status === 'running'));
+  assert.equal(afterClear.find(lane => lane.agentId === clearedId)?.status, 'aborted');
+  assert.equal(cleared.requests, 1);
+  const resume = model.plan({ key: a.key, seed: sibling.prompt }, { seed: first.prompt }, 'explicit child resume');
+  const oldRequestCount = sibling.requests;
+  const resumed = await host.call(a, 'desktop_subagents', {
+    action: 'reply', sessionId: a.sessionId, laneId: secondId, requestId: randomUUID(), prompt: resume.prompt,
+  });
+  assert.equal(resumed.delivery, 'started');
+  await wait(() => resume.requests === 1, 'explicit reply after child retirement restores only its own history');
+  await wait(async () => (await list(a)).lanes.some(lane => lane.agentId === secondId && lane.status === 'completed'),
+    'resumed child settled without replay');
+  assert.equal(sibling.requests, oldRequestCount);
+  await wait(async () => !(await host.call(a, 'get_state')).isStreaming, 'resume notification settled');
+
+  const lost = child(a, b, 'write-before-lost-receipt.txt', { dropAfterTool: true });
+  const lostRun = start(a, b, lost);
+  await ack(lostRun);
+  confirm(a, await approval(lostRun, lost.args.path));
+  await settled(lostRun);
+  assert.equal(lost.dropped, true);
+  assert.equal(lost.requests, 2, 'Child replayed a request after its tool had already committed');
+  assert.equal(await readFile(join(a.cwd, lost.args.path), 'utf8'), lost.args.content);
+  await close(a);
+  advanceGeneration(a);
+  await open(a);
+  const recovered = turn(a, b, 'explicit fresh turn after prior tool result loss');
+  await ack(recovered);
+  await settled(recovered);
+  assert.equal(lost.requests, 2, 'Reopening the parent repeated a child dispatch');
+  assert.equal(recovered.plan.requests, 1);
+
+  const revoked = child(a, b, 'revoked-child.txt');
+  const rr = start(a, b, revoked);
+  await ack(rr);
+  const stale = await approval(rr, revoked.args.path);
+  const wrong = await host.exchange({ op: 'revoke-subagents', ...closeFields(a), job: b.job });
+  assert.equal(wrong.value.ok, false);
+  assert.equal((await host.control('revoke-subagents', closeFields(a))).fenced, true);
+  confirm(a, stale);
+  await settled(rr);
+  await verifyApprovalDidNotCommit(rr, revoked.args.path);
+  assert.equal(revoked.requests, 1);
+  await Promise.all([close(a), close(b)]);
+  await host.shutdown();
+  return { sameHost: true, scopedApproval: true, noApprovalSurfaceDenied: true, lateRevokeDenied: true,
+    privateChildHistory: true, childTitle: true, siblingStopIsolation: true, parentClear: true,
+    explicitChildResumeIsolation: true, lostProviderReceiptNoReplayAfterReopen: true, scopedStopAndCleanup: true };
+}
+
 try {
   for (const path of [hostCwd, sessionRoot, tracks, hostEnv.HOME, hostEnv.APPDATA, hostEnv.LOCALAPPDATA,
     hostEnv.TEMP, join(stepRoot, 'plugins'), hostEnv.STEP_CODING_AGENT_DIR])
@@ -1038,8 +1185,9 @@ try {
   const trusted = await Promise.all([projectA, projectB, shared, unsupported, shim].map(({ cwd }) => realpath(cwd)));
   await writeJson(join(hostEnv.STEP_CODING_AGENT_DIR, 'trust.json'), Object.fromEntries(trusted.map(cwd => [cwd, true])));
   const fallback = await seedSession(unsupported, 'fallback');
-  model = await fixtureModel(stepRoot);
+  model = await fixtureModel(stepRoot, { subagentNotifications: subagentsOnly });
   if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
+  else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
   else {
     host = new ResidentHost();
     report.hostPid = host.child.pid;
@@ -1078,7 +1226,8 @@ try {
   const modelErrors = model?.errors ?? [];
   report.hostExit = host?.exit;
   report.modelErrors = modelErrors;
-  const verified = reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
+  const verified = subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
+    : reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3
     && report.keeperLoss?.peerContinued === true

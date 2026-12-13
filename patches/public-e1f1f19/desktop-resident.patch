@@ -31,6 +31,44 @@ index 3ec77eea602df2c34ee2001917139105d6b89a34..e9edb75c0523ebced6a454b13a9d5673
  process.env.STEPCODE_ENTRYPOINT ??= "1";
  
  // Drop an inherited Electron Node mode before anything can pass it on.
+diff --git a/apps/cli/src/bootstrap/extensions.ts b/apps/cli/src/bootstrap/extensions.ts
+index f19c787ef9e98a8c39b86443e3a5246313b7ad4d..5500705be196f338945024712d3b1633ab488f50 100644
+--- a/apps/cli/src/bootstrap/extensions.ts
++++ b/apps/cli/src/bootstrap/extensions.ts
+@@ -20,6 +20,7 @@ import {
+ import { createLarkConnectionExtension } from "#ui/index";
+ 
+ export interface StepExtensionFactoryDeps {
++	residentChild?: boolean;
+ 	/** Shared telemetry runtime handed to every Step extension. */
+ 	telemetry: StepTelemetryReporter;
+ 	traceHeaderPolicy: TraceHeaderPolicy;
+@@ -43,6 +44,7 @@ export interface StepExtensionFactoryDeps {
+ export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): InlineExtension[] {
+ 	return [
+ 		createStepExtensionInline({
++			residentChild: deps.residentChild,
+ 			telemetry: deps.telemetry,
+ 			stepSettings: deps.stepSettings,
+ 			feedbackIdentity: deps.feedbackIdentity,
+@@ -50,7 +52,7 @@ export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): In
+ 			usageHost: deps.usageHost,
+ 			traceHeaderPolicy: deps.traceHeaderPolicy,
+ 		}),
+-		createStepCapabilitiesExtensionInline({
++		...(deps.residentChild ? [] : [createStepCapabilitiesExtensionInline({
+ 			telemetry: deps.telemetry,
+ 			subagent: {
+ 				backgroundSettings: () => {
+@@ -70,7 +72,7 @@ export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): In
+ 		}),
+ 		createStepCronExtension({ telemetry: deps.telemetry }),
+ 		createStepGoalExtension({ telemetry: deps.telemetry }),
+-		{ name: "connect-lark", factory: createLarkConnectionExtension(), hidden: true },
++		{ name: "connect-lark", factory: createLarkConnectionExtension(), hidden: true }]),
+ 		...(deps.stepCodeProviderExtension ? [deps.stepCodeProviderExtension] : []),
+ 	];
+ }
 diff --git a/apps/cli/src/bootstrap/resident-desktop.ts b/apps/cli/src/bootstrap/resident-desktop.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9
@@ -87,7 +125,7 @@ index 0000000000000000000000000000000000000000..7c9a6ef4f2661a62c6c356a14f9af1b3
 +	];
 +}
 diff --git a/apps/cli/src/main.ts b/apps/cli/src/main.ts
-index 93b197b9e34b7c9201a863bcb5876293ce3d5897..b48a9a2929917fcb04b0746ce40d104861a81c01 100644
+index 93b197b9e34b7c9201a863bcb5876293ce3d5897..2fc8b5af24b829765d863f18ffa97c230bda7a3a 100644
 --- a/apps/cli/src/main.ts
 +++ b/apps/cli/src/main.ts
 @@ -11,6 +11,7 @@ import { join, resolve } from "node:path";
@@ -186,7 +224,7 @@ index 93b197b9e34b7c9201a863bcb5876293ce3d5897..b48a9a2929917fcb04b0746ce40d1048
  const usageAccount = new PlanUsageController(() =>
  	resolvePlanUsageAccount(
  		getStepAuthPath(),
-@@ -197,168 +225,176 @@ const readCurrentFeedbackIdentity = () => {
+@@ -197,168 +225,177 @@ const readCurrentFeedbackIdentity = () => {
  		...(username ? { username } : {}),
  	};
  };
@@ -218,7 +256,7 @@ index 93b197b9e34b7c9201a863bcb5876293ce3d5897..b48a9a2929917fcb04b0746ce40d1048
 -					skills:
 -						loader?.getSkills().skills.map((skill) => ({ name: skill.name, filePath: skill.filePath })) ?? [],
 -				};
-+function createStepMainOptions(stepPermissionArgs: ReturnType<typeof parseArgs>, resident = false): MainOptions {
++function createStepMainOptions(stepPermissionArgs: ReturnType<typeof parseArgs>, resident = false, residentChild = false): MainOptions {
 +	let currentStepSettingsManager: StepSettingsManager | undefined;
 +	let usageRuntime: Parameters<typeof createStepCode>[0] | undefined;
 +	return {
@@ -239,6 +277,7 @@ index 93b197b9e34b7c9201a863bcb5876293ce3d5897..b48a9a2929917fcb04b0746ce40d1048
 +		},
 +		authPath: getStepAuthPath(),
 +		extensionFactories: createStepExtensionFactories({
++			residentChild,
 +			telemetry: telemetryReporter,
 +			stepSettings: () => currentStepSettingsManager,
 +			usageHost: {
@@ -517,7 +556,7 @@ index 93b197b9e34b7c9201a863bcb5876293ce3d5897..b48a9a2929917fcb04b0746ce40d1048
  
  const topLevelStepCommand = process.argv[2];
  const isTopLevelMcp = topLevelStepCommand === "mcp";
-@@ -404,7 +440,49 @@ try {
+@@ -404,7 +441,62 @@ try {
  			telemetryReporter.setContext?.({ uid: storedUid });
  		}
  	}
@@ -562,13 +601,26 @@ index 93b197b9e34b7c9201a863bcb5876293ce3d5897..b48a9a2929917fcb04b0746ce40d1048
 +					throw new Error("Step Code could not prepare this session");
 +				return prep.runtimeHost;
 +			},
++			createChildRuntime: async (residentSession, roleArgs) => {
++				// Do not inherit the parent's scheduling, extension or override argv.
++				const childArgs = [
++					"--mode", "rpc", "--no-extensions", "--no-skills", "--no-prompt-templates",
++					"--approval-mode", "confirm", "--non-interactive-approval", "deny",
++					...roleArgs,
++				];
++				const options = createStepMainOptions(parseArgs(childArgs), true, true);
++				const prep = await prepareMain(childArgs, { ...options, residentSession, residentChild: true });
++				if (prep.kind !== "dispatch" || prep.appMode !== "rpc")
++					throw new Error("Step Code could not prepare a resident child");
++				return prep.runtimeHost;
++			},
 +		});
 +		await flushRawStdout();
 +	} else if (isTopLevelLogout) {
  		if (topLevelAuthHelp) {
  			process.stdout.write("Usage: step logout\nRemove the stored Step credential.\n");
  		} else {
-@@ -683,7 +761,7 @@ try {
+@@ -683,7 +775,7 @@ try {
  		forceOneShotExit = true;
  	} else if (isTopLevelFeedback) {
  		const feedbackSettingsManager =
@@ -3716,6 +3768,46 @@ index 0000000000000000000000000000000000000000..996c3352287611b9bcfaa6b9cf21939c
 +	current.ineligible ??= new ResidentLegacyRequired(reason);
 +	throw current.ineligible;
 +}
+diff --git a/packages/coding-agent/src/core/resident-subagent-scope.ts b/packages/coding-agent/src/core/resident-subagent-scope.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..84be66d6b2560e521ded56823820b58c251fa6f9
+--- /dev/null
++++ b/packages/coding-agent/src/core/resident-subagent-scope.ts
+@@ -0,0 +1,34 @@
++import { AsyncLocalStorage } from "node:async_hooks";
++import type { EventEmitter } from "node:events";
++import type { PassThrough, Writable } from "node:stream";
++import type { StepSubagentRunInput } from "../features/step-subagent.ts";
++import type { ReadonlySessionManager } from "./session-manager.ts";
++
++/** Narrow stream adapter for the same RPC protocol used by the legacy child. */
++export interface ResidentSubagentTransport extends EventEmitter {
++	readonly stdin: Writable;
++	readonly stdout: PassThrough;
++	readonly exited: Promise<number>;
++	readonly signal: AbortSignal;
++	exitCode: number | null;
++	kill(signal?: NodeJS.Signals): void;
++}
++
++export interface ResidentSubagentScope {
++	open(input: StepSubagentRunInput, id: string, args: readonly string[]): Promise<ResidentSubagentTransport>;
++	readonly approval: boolean;
++	readonly owner: object;
++	isCurrent(): boolean;
++	revoke(): void;
++	stop(): void;
++	bindCancellation(cancel: () => Promise<unknown>): () => void;
++}
++
++const scope = new AsyncLocalStorage<ResidentSubagentScope | null>();
++const owners = new WeakMap<ReadonlySessionManager, () => ResidentSubagentScope>();
++export const residentSubagentScope = () => scope.getStore() ?? undefined;
++export const bindResidentSubagentOwner = (manager: ReadonlySessionManager, makeScope: () => ResidentSubagentScope) =>
++	owners.set(manager, makeScope);
++export const residentSubagentsFor = (manager: ReadonlySessionManager) => owners.get(manager)?.();
++export const withResidentSubagents = <T>(value: ResidentSubagentScope | null, action: () => T): T =>
++	scope.run(value, action);
 diff --git a/packages/coding-agent/src/core/resolve-config-value.ts b/packages/coding-agent/src/core/resolve-config-value.ts
 index db9b78fe3426e6b91ae73ef984859d29daed766d..963eb3699ff6d30d392afbfb17894b1a3d54e52d 100644
 --- a/packages/coding-agent/src/core/resolve-config-value.ts
@@ -7305,10 +7397,10 @@ index 0000000000000000000000000000000000000000..836c9b23ae8393d79909792fb489250d
 +	};
 +}
 diff --git a/packages/coding-agent/src/features/step-schedule.ts b/packages/coding-agent/src/features/step-schedule.ts
-index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63a2435286 100644
+index ca302bda1882d40a34dc26ee5f214ccfb8993f78..eb9bc02c7cc4ec6e7c1449f948f6f42427ce2acf 100644
 --- a/packages/coding-agent/src/features/step-schedule.ts
 +++ b/packages/coding-agent/src/features/step-schedule.ts
-@@ -3,6 +3,13 @@
+@@ -3,12 +3,20 @@
  import { randomUUID } from "node:crypto";
  import type { AgentMessage, AgentToolResult } from "@step-harness/agent-core";
  import { type Static, Type } from "typebox";
@@ -7322,7 +7414,14 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  import type {
  	ExtensionAPI,
  	ExtensionCommandContext,
-@@ -626,7 +633,7 @@ export class StepGoalRuntime {
+ 	ExtensionContext,
+ 	ExtensionFactory,
+ } from "../core/extensions/types.ts";
++import { residentSubagentsFor } from "../core/resident-subagent-scope.ts";
+ import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetry.ts";
+ import { takeLeadingSkillCommands } from "../utils/skill-block.ts";
+ import { formatElapsedTime } from "../utils/time.ts";
+@@ -626,7 +634,7 @@ export class StepGoalRuntime {
  		return cloneGoal(this.goal) as StepGoalRecord;
  	}
  
@@ -7331,7 +7430,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  		if (!this.goal) throw new Error("No goal is currently set.");
  		const wasActive = this.goal.status === "active";
  		if (status === "paused" && wasActive) {
-@@ -677,6 +684,7 @@ export class StepGoalRuntime {
+@@ -677,6 +685,7 @@ export class StepGoalRuntime {
  			throw error;
  		}
  		if (status === "active") {
@@ -7339,7 +7438,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  			if (this.run) {
  				if (!this.run.participated || this.run.goalId !== this.goal.id) {
  					this.activateGoalInRun(this.goal, this.readNow(), assistantTokens(this.run.messages));
-@@ -1066,6 +1074,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1066,6 +1075,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  
  		const ownsRuntime = options.runtime === undefined;
  		const runtime = options.runtime ?? new StepGoalRuntime({ telemetry: options.telemetry });
@@ -7347,7 +7446,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  		const setContext = (ctx: ExtensionContext): void => {
  			const host: Partial<GoalHostCallbacks> = {
  				isIdle: () => ctx.isIdle(),
-@@ -1074,26 +1083,25 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1074,26 +1084,25 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  			if (ownsRuntime) {
  				host.persist = (snapshot) => pi.appendEntry("step-goal", snapshot);
  				host.requestContinuation = ({ goal, delivery }) => {
@@ -7387,7 +7486,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  				};
  			}
  			runtime.bindHost(host);
-@@ -1102,7 +1110,27 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1102,7 +1111,31 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  			// Only a paused goal earns a footer slot: active progress is visible
  			// in the stream and /goal status reports the rest. A forgotten pause
  			// is the one state worth nagging about persistently.
@@ -7395,6 +7494,10 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
 +			const before = observedGoal;
 +			const goal = runtime.get();
 +			observedGoal = goal;
++			if (before && (
++				!goal || goal.id !== before.id ||
++				(goal.status !== before.status && ["paused", "budget_limited", "usage_limited"].includes(goal.status))
++			)) residentSubagentsFor(ctx.sessionManager)?.stop();
 +			if (goal?.status !== "active") setDesktopGoalApproval(ctx.sessionManager);
 +			const bridge = desktopHookBridge(ctx.sessionManager);
 +			const settled = goal ?? before;
@@ -7416,7 +7519,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  		};
  		const notifyAutoStop = (before: StepGoalStatus | undefined, ctx: ExtensionContext): void => {
  			if (before !== "active") return;
-@@ -1114,6 +1142,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1114,6 +1147,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  
  		pi.on("session_start", (_event, ctx) => {
  			setContext(ctx);
@@ -7424,7 +7527,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  			const sessionId = ctx.sessionManager.getSessionId();
  			const entries =
  				typeof ctx.sessionManager.getBranch === "function"
-@@ -1129,6 +1158,8 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1129,6 +1163,8 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  				}
  			}
  			if (!restored) runtime.restoreSnapshot(undefined, sessionId);
@@ -7433,7 +7536,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  			const before = runtime.get()?.status;
  			runtime.onSessionReady();
  			notifyAutoStop(before, ctx);
-@@ -1169,7 +1200,10 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1169,7 +1205,10 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  			notifyAutoStop(before, ctx);
  			updateStatus(ctx);
  		});
@@ -7445,7 +7548,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  
  		let resumeHintShownFor: string | undefined;
  		pi.on("input", (event, ctx) => {
-@@ -1200,6 +1234,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1200,6 +1239,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  			execute: async (_id, params: CreateGoalInput, _signal, _onUpdate, ctx) => {
  				setContext(ctx);
  				const goal = runtime.start(params.objective, ctx.sessionManager.getSessionId(), params.token_budget);
@@ -7453,7 +7556,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  				updateStatus(ctx);
  				recordGoalCommand(options.telemetry, "create");
  				return toolResult(goal);
-@@ -1235,6 +1270,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1235,6 +1275,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  			description: "Set, inspect, edit, pause, resume, budget, or clear the session goal",
  			handler: async (args: string, ctx: ExtensionCommandContext) => {
  				setContext(ctx);
@@ -7461,7 +7564,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  				const raw = args.trim();
  				const [command, ...rest] = raw.split(/\s+/u).filter(Boolean);
  				const subcommand = ["stop", "off", "reset", "none", "cancel"].includes(raw.toLowerCase())
-@@ -1278,7 +1314,9 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1278,7 +1319,9 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  					}
  					if (subcommand === "pause" || subcommand === "resume") {
  						const interruptsRun = subcommand === "pause" && runtime.isContinuationRunActive();
@@ -7472,7 +7575,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  						updateStatus(ctx);
  						if (interruptsRun) {
  							try {
-@@ -1343,8 +1381,12 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1343,8 +1386,12 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  						const objective =
  							inlineObjective || (ctx.hasUI ? await ctx.ui.input("Edit goal", goal.objective) : undefined);
  						if (objective?.trim()) {
@@ -7487,7 +7590,7 @@ index ca302bda1882d40a34dc26ee5f214ccfb8993f78..355fd94f1cd9e6e3f79ab4612195ef63
  							updateStatus(ctx);
  							ctx.ui.notify("Goal updated.", "info");
  						} else if (!ctx.hasUI) {
-@@ -1369,6 +1411,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
+@@ -1369,6 +1416,7 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
  						return;
  					}
  					const goal = runtime.start(objective, ctx.sessionManager.getSessionId());
@@ -8245,7 +8348,7 @@ index 788ce0ee784549446109481ddcb55c4960329fa1..9958fd847caed8bd553146ed5d109d88
  }
  
 diff --git a/packages/coding-agent/src/features/step-subagent.ts b/packages/coding-agent/src/features/step-subagent.ts
-index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0fd2e35256 100644
+index df3dec8149920d9ad7f37dcebe3ecca4b5803573..1b761ad3b6787639f6ebc11ebcb5672d549abd49 100644
 --- a/packages/coding-agent/src/features/step-subagent.ts
 +++ b/packages/coding-agent/src/features/step-subagent.ts
 @@ -15,6 +15,7 @@ import { contentBlocks, type Message, type ProviderErrorKind, StringEnum, type U
@@ -8281,7 +8384,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  import {
  	allocateStepWorktree,
  	cloneUsage,
-@@ -45,13 +60,14 @@ import {
+@@ -45,13 +60,15 @@ import {
  	MAX_RETAINED_FINISHED_LANES,
  } from "./subagent/lane-lifecycle.ts";
  import type { SubagentModelRoute } from "./subagent/model-route.ts";
@@ -8294,10 +8397,11 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  } from "./subagent/rendering.ts";
 -import { createSubagentRpcSession } from "./subagent/rpc-adapter.ts";
 +import { createSubagentRpcSession, SubagentStartAbortedError } from "./subagent/rpc-adapter.ts";
++import { residentSubagentScope } from "../core/resident-subagent-scope.ts";
  import { buildSubagentToolDescription } from "./subagent/tool-description.ts";
  
  // Lane-notification primitives moved to ./subagent/lane-events.ts; re-exported
-@@ -129,13 +145,17 @@ export interface StepSubagentRunResult {
+@@ -129,13 +146,17 @@ export interface StepSubagentRunResult {
  	exitCode: number;
  	usage: StepSubagentUsage;
  	model?: string;
@@ -8315,7 +8419,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	lastEvent?: string;
  	/**
  	 * Where the child's model request stands in the server-side queue: the call updated last when the child
-@@ -155,15 +175,20 @@ export interface StepSubagentRunResult {
+@@ -155,15 +176,20 @@ export interface StepSubagentRunResult {
  }
  
  export interface StepSubagentRunInput {
@@ -8336,7 +8440,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	/** Exact authorized route; the RPC runner verifies it before sending a prompt. */
  	expectedModelRoute?: SubagentModelRoute;
  	thinkingLevel?: ThinkingLevel;
-@@ -216,11 +241,13 @@ export interface StepWorktreeLease {
+@@ -216,11 +242,13 @@ export interface StepWorktreeLease {
  }
  
  export interface StepWorktreeManager {
@@ -8351,7 +8455,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	agentSource: StepAgentConfig["source"] | "unknown";
  	task: string;
  	/** Caller-supplied short label for the task; absent when the call gave none. */
-@@ -360,6 +387,7 @@ const SUBAGENT_DESCRIPTION_LABEL = "Short label (3-5 words) naming this task in
+@@ -360,6 +388,7 @@ const SUBAGENT_DESCRIPTION_LABEL = "Short label (3-5 words) naming this task in
  /** A `tasks`/`chain` entry. Same shape as before plus the route. */
  export interface StepDelegatedTaskItem {
  	agent: string;
@@ -8359,7 +8463,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	task: string;
  	description?: string;
  	cwd?: string;
-@@ -372,6 +400,12 @@ export interface StepDelegatedTaskItem {
+@@ -372,6 +401,12 @@ export interface StepDelegatedTaskItem {
  export const StepTaskItem = Type.Object(
  	{
  		agent: Type.String({ description: "Name of the agent to invoke" }),
@@ -8372,7 +8476,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		task: Type.String({ description: "Task to delegate to the agent" }),
  		description: Type.Optional(Type.String({ description: SUBAGENT_DESCRIPTION_LABEL })),
  		cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
-@@ -383,6 +417,12 @@ export const StepTaskItem = Type.Object(
+@@ -383,6 +418,12 @@ export const StepTaskItem = Type.Object(
  export const StepChainItem = Type.Object(
  	{
  		agent: Type.String({ description: "Name of the agent to invoke" }),
@@ -8385,7 +8489,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
  		description: Type.Optional(Type.String({ description: SUBAGENT_DESCRIPTION_LABEL })),
  		cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
-@@ -404,7 +444,24 @@ const StepSubscribeSchema = StringEnum(["final", "progress"] as const, {
+@@ -404,7 +445,24 @@ const StepSubscribeSchema = StringEnum(["final", "progress"] as const, {
  
  const StepSubagentParamsSchema = Type.Object(
  	{
@@ -8410,7 +8514,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
  		description: Type.Optional(Type.String({ description: `${SUBAGENT_DESCRIPTION_LABEL} (for single mode)` })),
  		tasks: Type.Optional(Type.Array(StepTaskItem, { description: "Array of {agent, task} for parallel execution" })),
-@@ -560,6 +617,25 @@ function appendMessage(messages: Message[], message: Message): void {
+@@ -560,6 +618,25 @@ function appendMessage(messages: Message[], message: Message): void {
  	if (messages.length > MAX_MESSAGES) messages.splice(0, messages.length - MAX_MESSAGES);
  }
  
@@ -8436,7 +8540,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  /**
   * A child may have several model calls in line at once (its own parallel tools, compaction beside a turn), each
   * reported by queue id. They are folded here, off the result: a live frame is copied whole on every event, so the
-@@ -614,17 +690,17 @@ export function parseJsonEvent(
+@@ -614,17 +691,17 @@ export function parseJsonEvent(
  	if (type === "model_queue") {
  		foldModelQueue(current, candidate);
  	} else if (type === "message_start") {
@@ -8458,7 +8562,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		}
  		if (update && updateType === "toolcall_start") {
  			current.activeTool =
-@@ -633,20 +709,20 @@ export function parseJsonEvent(
+@@ -633,20 +710,20 @@ export function parseJsonEvent(
  					: typeof update.name === "string"
  						? update.name
  						: "tool";
@@ -8486,7 +8590,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	}
  
  	const message = candidate.message;
-@@ -657,9 +733,13 @@ export function parseJsonEvent(
+@@ -657,9 +734,13 @@ export function parseJsonEvent(
  			if (message.model) current.model = message.model;
  			current.stopReason = message.stopReason;
  			current.errorMessage = message.errorMessage;
@@ -8502,7 +8606,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		}
  	}
  	onUpdate?.({
-@@ -671,11 +751,11 @@ export function parseJsonEvent(
+@@ -671,11 +752,11 @@ export function parseJsonEvent(
  
  function stringifyLiveValue(value: unknown): string | undefined {
  	if (value === undefined || value === null) return undefined;
@@ -8517,7 +8621,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	}
  }
  
-@@ -692,6 +772,16 @@ const spawnedSubagentSessions = new Set<string>();
+@@ -692,6 +773,16 @@ const spawnedSubagentSessions = new Set<string>();
  
  export async function runStepSubagentProcess(input: StepSubagentRunInput): Promise<StepSubagentRunResult> {
  	const sessionId = input.sessionId?.trim() || `${SUBAGENT_SESSION_ID_PREFIX}${randomUUID()}`;
@@ -8534,7 +8638,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	const live = getLiveSubagentSession(sessionId);
  	if (live) {
  		const result = await live.runTurn(input);
-@@ -700,23 +790,21 @@ export async function runStepSubagentProcess(input: StepSubagentRunInput): Promi
+@@ -700,23 +791,21 @@ export async function runStepSubagentProcess(input: StepSubagentRunInput): Promi
  	}
  	// A run cancelled before its child existed (session shutdown, a stopped lane)
  	// must not spawn one: a keep-alive child would outlive the cancellation.
@@ -8568,7 +8672,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  	// A workflow node or admitted subagent owns its child through process exit, not
  	// just agent_settled. This keeps its shared admission slot until cancellation
  	// has actually stopped the child, and lets queued work start without orphaned requests.
-@@ -904,6 +992,219 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -904,6 +993,219 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  		// tool profile, but does not recursively expose another subagent tool.
  		if (process.env[CHILD_MARKER] === "1") return;
  
@@ -8788,7 +8892,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		const lanes = new Map<string, BackgroundAgentLane>();
  		// Background lanes are not drawn under the editor. A panel that sits above the editor for as
  		// long as a lane runs competes with the conversation, and its rows cannot show what a user
-@@ -923,7 +1224,13 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -923,24 +1225,47 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  		const lifecycle = createLaneLifecycle({
  			pi,
  			lanes,
@@ -8803,10 +8907,27 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  			run: (prepared, signal, onUpdate, ctx, laneRuntime) =>
  				runPreparedSubagent(prepared, signal, onUpdate, ctx, resolved, laneRuntime),
  			outputDirectory: (ctx) => path.join(ctx.sessionManager?.getSessionDir?.() || resolved.agentDir, "tool-output"),
-@@ -935,12 +1242,16 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+ 			updateLaneWidget,
+ 			clearLaneWidget,
+ 		});
++		let unbindResidentCancellation: (() => void) | undefined;
++		const bindResidentCancellation = () => {
++			const scope = residentSubagentScope();
++			if (!scope || unbindResidentCancellation) return;
++			unbindResidentCancellation = scope.bindCancellation(async () => {
++				const lifetime = sessionLifetime;
++				lifetime.abort();
++				await lifecycle.cancelOwned();
++				if (sessionLifetime === lifetime) sessionLifetime = new AbortController();
++			});
++		};
+ 
+ 		// Lanes belong to this session runtime. Quit, signals, /new, /resume,
  		// /fork, and reload all tear the runtime down through session_shutdown;
  		// lanes are stopped rather than carried into the next session.
  		pi.on("session_shutdown", async (event, ctx) => {
++			unbindResidentCancellation?.();
++			unbindResidentCancellation = undefined;
 +			const stoppedLifetime = sessionLifetime;
 +			stoppedLifetime.abort();
 +			closePluginRoleAuthority(ctx.sessionManager);
@@ -8820,7 +8941,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  		});
  
  		pi.registerMessageRenderer("agent-notification", renderAgentNotification);
-@@ -951,13 +1262,28 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -951,13 +1276,29 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  			description: buildSubagentToolDescription({
  				userAgentsDir: path.join(resolved.agentDir, "agents"),
  				configDirName: resolved.configDirName,
@@ -8843,6 +8964,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
 +					!callParams.run_in_background
 +				)
 +					return listSubagentRoles(callParams, ctx, resolved);
++				bindResidentCancellation();
  				const foreground = (runParams: SubagentParams) =>
  					withSubagentListWidget(toolCallId, ctx, onUpdate, (update) =>
 -						executeSubagent(runParams, signal, update, ctx, resolved, undefined, toolCallId),
@@ -8850,7 +8972,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  					);
  				if (!callParams.run_in_background) return foreground(callParams);
  
-@@ -968,8 +1294,14 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -968,8 +1309,14 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  				}
  				// Every check that can reject the call runs before the lane exists, so
  				// a bad call returns an ordinary error and never sends a notification.
@@ -8866,7 +8988,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  				const lane = lifecycle.launchLane(
  					callParams,
  					ctx,
-@@ -1072,7 +1404,18 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
+@@ -1072,7 +1419,18 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
  				if (params.action === "reply") {
  					const prompt = params.prompt?.trim();
  					if (!prompt) return controlResult('agent_send: prompt is required for action:"reply"');
@@ -8887,7 +9009,7 @@ index df3dec8149920d9ad7f37dcebe3ecca4b5803573..d85a3f20c66832a898fab5c588be0f0f
  				return controlResult(lifecycle.stopLane(lane), [lane.details]);
  			},
 diff --git a/packages/coding-agent/src/features/step.ts b/packages/coding-agent/src/features/step.ts
-index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a3ea53fff 100644
+index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..a178e38101295678a339b35f604441d0acc1c4ee 100644
 --- a/packages/coding-agent/src/features/step.ts
 +++ b/packages/coding-agent/src/features/step.ts
 @@ -1,5 +1,12 @@
@@ -8912,16 +9034,17 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  } from "../core/extensions/types.ts";
  import {
  	listProcesses,
-@@ -17,7 +26,7 @@ import {
+@@ -17,7 +26,8 @@ import {
  import { BUILTIN_SLASH_COMMANDS } from "../core/slash-commands.ts";
  import type { FeedbackIdentity } from "../step/feedback/types.ts";
  import { STEP_INIT_PROMPT } from "../step/init-prompt.ts";
 -import { createStepMcpExtension } from "../step/mcp.ts";
 +import { createStepMcpExtension, updateResidentMcpPermission } from "../step/mcp.ts";
++import { residentSubagentsFor } from "../core/resident-subagent-scope.ts";
  import {
  	AUTO_RESUME_PROMPT,
  	FULL_ACCESS_RISK_MESSAGE,
-@@ -40,7 +49,7 @@ import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
+@@ -40,7 +50,7 @@ import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
  import { getThenRunCommand } from "../step/then-run.ts";
  import { applyStepTraceHeaders } from "../step/trace-headers.ts";
  import { createRepeatToolCallGuard } from "./repeat-tool-call.ts";
@@ -8930,7 +9053,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  import {
  	fetchStepModelEfforts,
  	isStepProvider,
-@@ -49,6 +58,8 @@ import {
+@@ -49,8 +59,11 @@ import {
  	stepThinkingLevelMap,
  } from "./step-provider/index.ts";
  import { registerStepStreamRecovery } from "./step-stream-recovery.ts";
@@ -8938,17 +9061,35 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
 +import { isPluginRoleWorker } from "./subagent/plugin-role-worker.ts";
  
  export interface StepExtensionOptions {
++	residentChild?: boolean;
  	/** Local usage services and presentation supplied by the product host. */
-@@ -114,6 +125,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 	usageHost?: import("../step/usage/commands.ts").StepUsageHost;
+ 	/** Initial Step policy, normally populated from CLI/runtime options. */
+@@ -113,7 +126,9 @@ async function enrichStepModelEffort(
+ export function createStepExtension(options: StepExtensionOptions = {}): ExtensionFactory {
  	return (pi: ExtensionAPI): void => {
  		registerStepProvider(pi);
- 		registerStepStreamRecovery(pi);
+-		registerStepStreamRecovery(pi);
++		if (!options.residentChild) registerStepStreamRecovery(pi);
 +		// Restricted workers ask the parent to execute tools and have no local MCP or approval controller.
 +		if (isPluginRoleWorker()) return;
  		// Populate a Step model's supported reasoning-effort levels (the `/effort`
  		// picker) from `{base}/v1/models/{id}` the first time it becomes active.
  		// Fire-and-forget; failures leave the model's defaults untouched.
-@@ -171,6 +184,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -128,10 +143,10 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 		// Declarative plugins (including StepPage) contribute MCP servers. The
+ 		// bridge is loaded as part of the Step product extension so ordinary Pi
+ 		// sessions remain unchanged.
+-		createStepMcpExtension()(pi);
++		if (!options.residentChild) createStepMcpExtension()(pi);
+ 		// The same plugins also contribute skills and commands, which the resource
+ 		// loader reads from agent/project directories rather than the plugin root.
+-		createStepPluginResourcesExtension()(pi);
++		if (!options.residentChild) createStepPluginResourcesExtension()(pi);
+ 		registerStepPiCommandAdapters(
+ 			pi,
+ 			options.telemetry,
+@@ -171,6 +186,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  		 * session's policy through a stale callback.
  		 */
  		let permissionSessionGeneration = 0;
@@ -8956,16 +9097,17 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  
  		const isFullAccessAcknowledged = (): boolean =>
  			fullAccessAcknowledged || options.stepSettings?.()?.getStepSettings().fullAccessAcknowledged === true;
-@@ -216,6 +230,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -216,6 +232,9 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			state: StepPermissionState,
  			apply: { source: "startup" | "shortcut" | "command"; persist: boolean },
  		): void => {
 +			permissionPolicyRevision += 1;
++			if (ctx.sessionManager) residentSubagentsFor(ctx.sessionManager)?.revoke();
 +			if (ctx.sessionManager) updateResidentMcpPermission(ctx.sessionManager, state);
  			syncNativeRetry(ctx, state.autoResume);
  			publishStepPermissionStatus(ctx.ui, state);
  			trackPermissionMode(options.telemetry, state.preset, apply.source === "startup" ? "command" : apply.source);
-@@ -268,7 +284,13 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -268,7 +287,13 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			resume: async (prompt) => {
  				autoResumeAllowed = false;
  				try {
@@ -8980,7 +9122,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  				} catch (error: unknown) {
  					try {
  						notify?.(
-@@ -301,12 +323,47 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -301,12 +326,47 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			},
  		});
  
@@ -9028,7 +9170,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  			fullAccessAcknowledged = false;
  			// A repeat is judged against output the model can still see; a new or
  			// switched session cannot see the previous one's.
-@@ -356,11 +413,52 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -356,11 +416,52 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  				permissions = new StepPermissionController({ ...persistedOptions, initialPreset: "approve-for-me" });
  				state = permissions.getState();
  			}
@@ -9081,7 +9223,7 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  			// Timers and UI callbacks are scoped to the old session. Cancel them before
  			// Pi tears down its extension runner, and restore the native retry setting
  			// if Step temporarily enabled it for auto-resume.
-@@ -405,31 +503,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -405,31 +506,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  			// the user is never asked to approve work that will not run.
  			const repeatDecision = repeatGuard.decide(event.toolCallId);
  			if (repeatDecision) return repeatDecision;
@@ -9115,7 +9257,15 @@ index 2918f26cc0f87d7412f4a1619c13eb00c397c8fb..3c914ed1c230761913375fb518164c8a
  			return await permissions.handleToolCall(event, ctx);
  		});
  
-@@ -558,6 +633,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+@@ -499,6 +577,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
+ 		});
+ 
+ 		const handlePermissionCommand = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
++			if (options.residentChild) return;
+ 			const generation = permissionSessionGeneration;
+ 			const requested = args.trim().toLowerCase();
+ 			const sessionOnly = /(^|\s)--session(?:\s|$)/u.test(requested);
+@@ -558,6 +637,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
  		// Keep only the plural product command. The old singular alias was never a
  		// separate approval engine and is intentionally no longer exposed.
  		pi.registerCommand("permissions", {
@@ -10919,7 +11069,7 @@ index c99e2e3ec9ca4eb892596c548cf047bcbf5640db..ec834a7b810aa1309e5b030c541979d5
  	}
  }
 diff --git a/packages/coding-agent/src/features/subagent/lane-lifecycle.ts b/packages/coding-agent/src/features/subagent/lane-lifecycle.ts
-index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9e18493ef 100644
+index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..873fa1a218e76f6df51b53c89133e0969cbff95f 100644
 --- a/packages/coding-agent/src/features/subagent/lane-lifecycle.ts
 +++ b/packages/coding-agent/src/features/subagent/lane-lifecycle.ts
 @@ -17,7 +17,13 @@ import type {
@@ -10937,7 +11087,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  import { SUBAGENT_SESSION_ID_PREFIX } from "./helpers.ts";
  import {
  	type BackgroundLaneSubscribeLevel,
-@@ -30,11 +36,14 @@ import {
+@@ -30,11 +36,15 @@ import {
  	publishLaneSnapshot,
  	SUBAGENT_RESPONSE_ENTRY,
  } from "./lane-events.ts";
@@ -10949,10 +11099,11 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  	params: SubagentParams;
 +	/** The first task's name at launch, retained across follow-up turns. */
 +	displayName?: string;
++	parentToolCallId?: string;
  	ctx: ExtensionContext;
  	controller: AbortController;
  	status: "running" | "completed" | "failed" | "aborted";
-@@ -182,7 +191,12 @@ export interface LaneLifecycleHost {
+@@ -182,7 +192,12 @@ export interface LaneLifecycleHost {
  	/** Lane registry owned by the extension factory (agent_send selects from it). */
  	lanes: Map<string, BackgroundAgentLane>;
  	/** Preflight with the factory's resolved options already bound. */
@@ -10966,7 +11117,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  	/** Execution with the factory's resolved options already bound. */
  	run: (
  		prepared: PreparedSubagentRun,
-@@ -209,7 +223,12 @@ export interface LaneLifecycle {
+@@ -209,7 +224,12 @@ export interface LaneLifecycle {
  		turnTimeoutMs: number,
  	) => BackgroundAgentLane | string;
  	stopLane: (lane: BackgroundAgentLane) => string;
@@ -10980,7 +11131,15 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  	laneStatus: (lane: BackgroundAgentLane) => string;
  	/**
  	 * Stop every lane this session owns, wait up to LANE_SHUTDOWN_WAIT_MS for
-@@ -233,6 +252,14 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -218,6 +238,7 @@ export interface LaneLifecycle {
+ 	 * still running.
+ 	 */
+ 	shutdown: () => Promise<number>;
++	cancelOwned: () => Promise<void>;
+ }
+ 
+ type LaneTurnSource = { prepared: PreparedSubagentRun } | { params: SubagentParams };
+@@ -233,6 +254,14 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  	const laneEpochs = new WeakMap<BackgroundAgentLane, number>();
  	const closedRetention = new WeakSet<BackgroundAgentLane>();
  	const retentionOwners = new WeakMap<BackgroundAgentLane, object>();
@@ -10995,7 +11154,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  	const isCurrent = (lane: BackgroundAgentLane, generation: number): boolean =>
  		laneEpochs.get(lane) === epoch && lane.runGeneration === generation;
  
-@@ -258,7 +285,21 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -258,7 +287,21 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  	};
  
  	/** Finished lanes whose final notification has not been sent yet; never evicted. */
@@ -11018,7 +11177,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  
  	/** Forget the oldest finished lanes beyond MAX_RETAINED_FINISHED_LANES. */
  	const evictFinishedLanes = (): void => {
-@@ -273,7 +314,8 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -273,7 +316,8 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  	};
  
  	const deliverFinal = async (lane: BackgroundAgentLane, generation: number): Promise<void> => {
@@ -11028,7 +11187,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		try {
  			await lane.completionWrites;
  			if (!isCurrent(lane, generation)) return;
-@@ -300,8 +342,11 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -300,8 +344,11 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  				view.text,
  			);
  		} finally {
@@ -11042,7 +11201,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		}
  	};
  
-@@ -311,6 +356,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -311,6 +358,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  		lane.runGeneration = generation;
  		lane.controller = new AbortController();
  		lane.status = "running";
@@ -11050,7 +11209,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		lane.updatedAt = Date.now();
  		lane.lastProgressNotifyAt = Date.now();
  		lane.completionError = undefined;
-@@ -366,13 +412,19 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -366,13 +414,19 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  				lane.completionWrites = (lane.completionWrites ?? Promise.resolve())
  					.then(async () => {
  						if (closedRetention.has(lane)) return;
@@ -11074,7 +11233,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  							laneId: lane.id,
  							outputHash: completedOutputHash(response.output),
  							output: content
-@@ -426,10 +478,18 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -426,9 +480,17 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  			let prepared: PreparedSubagentRun;
  			if ("prepared" in source) prepared = source.prepared;
  			else {
@@ -11086,15 +11245,15 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
 +					throw new Error(roleChanged(lane));
 +				}
  				if (!preflight.ok) return preflight.result;
- 				prepared = preflight.run;
- 			}
+-				prepared = preflight.run;
++				prepared = { ...preflight.run, parentToolCallId: lane.parentToolCallId };
++			}
 +			if (prepared.mode === "single" && prepared.tasks[0]) {
 +				prepared = { ...prepared, tasks: [{ ...prepared.tasks[0], displayName: lane.displayName }] };
-+			}
+ 			}
  			return host.run(prepared, signal, onUpdate, lane.ctx, laneRuntime);
  		})();
- 		lane.promise = promise;
-@@ -493,12 +553,14 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -493,12 +555,14 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  		}
  		const id = newLaneId();
  		const now = Date.now();
@@ -11110,7 +11269,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  			agentId: id,
  			status: "running",
  			startedAt: now,
-@@ -506,7 +568,10 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -506,7 +570,11 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  		};
  		const lane: BackgroundAgentLane = {
  			id,
@@ -11119,10 +11278,11 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
 +				? { ...params, agent: prepared.tasks[0].agent, requestedDisplayName: undefined }
 +				: params,
 +			displayName: prepared.mode === "single" ? prepared.tasks[0]?.displayName : undefined,
++			parentToolCallId: prepared.parentToolCallId,
  			ctx,
  			controller: new AbortController(),
  			status: "running",
-@@ -523,6 +588,9 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -523,6 +591,9 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  			completedResponses: [],
  		};
  		laneEpochs.set(lane, epoch);
@@ -11132,7 +11292,16 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		lanes.set(id, lane);
  		startLane(lane, { prepared });
  		return lane;
-@@ -549,7 +617,8 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -531,7 +602,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+ 	/** Shared "stop" verb: interrupt a lane's run and end its rpc children. A
+ 	 * parallel lane owns one keep-alive child per task (session ids with `-N`
+ 	 * suffixes), so every live child is stopped, not only task 0's. */
+-	const stopLane = (lane: BackgroundAgentLane): string => {
++	const stopLane = (lane: BackgroundAgentLane, notify = true): string => {
+ 		const live = getLaneSessions(lane.sessionId);
+ 		if (lane.status !== "running") {
+ 			clearIdleTimer(lane);
+@@ -549,7 +620,8 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  		lane.status = "aborted";
  		lane.updatedAt = Date.now();
  		// Keep the lane until its interrupted notification is out.
@@ -11142,17 +11311,34 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		lane.details = { ...lane.details, status: "aborted", updatedAt: lane.updatedAt };
  		updateLaneWidget(lane);
  		// Notify only after the aborted run has actually wound down, with what it
-@@ -568,7 +637,8 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -567,12 +639,24 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+ 				() => undefined,
  			)
  			.then(() => {
- 				if (isCurrent(lane, generation) && lane.status === "aborted") return deliverFinal(lane, generation);
+-				if (isCurrent(lane, generation) && lane.status === "aborted") return deliverFinal(lane, generation);
 -				pendingFinal.delete(lane);
++				if (notify && isCurrent(lane, generation) && lane.status === "aborted") return deliverFinal(lane, generation);
 +				if (pendingFinal.get(lane) === generation) pendingFinal.delete(lane);
 +				if (laneEpochs.get(lane) === epoch) publishDesktopState(lane.ctx);
  			});
  		return `Stopped lane ${lane.id}; you will get one notification once it has wound down`;
  	};
-@@ -580,7 +650,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+ 
++	// Parent cancel is not session disposal: keep the terminal status visible,
++	// but do not inject an automatic follow-up after the user stopped the parent.
++	const cancelOwned = async (): Promise<void> => {
++		const owned = [...lanes.values()];
++		for (const lane of owned) {
++			lane.queuedPrompts.length = 0;
++			stopLane(lane, false);
++		}
++		await Promise.allSettled(owned.map((lane) => lane.promise));
++	};
++
+ 	/**
+ 	 * Single-mode params for a follow-up turn. Approval was given when the lane
+ 	 * started. The route travels too: a lane whose child has already exited is
+@@ -580,7 +664,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  	 * same transcript on the parent's model.
  	 */
  	const followUpParams = (lane: BackgroundAgentLane, prompt: string): SubagentParams => ({
@@ -11161,7 +11347,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		task: prompt,
  		cwd: lane.params.cwd,
  		...(lane.params.model !== undefined ? { model: lane.params.model } : {}),
-@@ -589,41 +659,70 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -589,41 +673,70 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  	});
  
  	/** Shared "reply" verb: deliver a prompt into a single-agent lane's ongoing transcript. */
@@ -11189,7 +11375,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
 +				onDelivery?.("not_sent", "role_changed");
 +				return roleChanged(lane);
 +			}
-+			source = { prepared: preflight.run };
++			source = { prepared: { ...preflight.run, parentToolCallId: lane.parentToolCallId } };
 +		}
  		const live = getLiveSubagentSession(lane.sessionId);
  		if (lane.status === "running" && live?.isTurnActive()) {
@@ -11241,7 +11427,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		return `Started follow-up for lane ${lane.id}; its transcript continues from the previous turns. You will be notified when it finishes.`;
  	};
  
-@@ -675,6 +774,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -675,6 +788,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  		}
  		if (runs.length === 0 && sessions.length === 0) {
  			for (const lane of owned) closedRetention.add(lane);
@@ -11249,7 +11435,7 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  			return running;
  		}
  		let timer: ReturnType<typeof setTimeout> | undefined;
-@@ -687,6 +787,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
+@@ -687,8 +801,9 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
  		for (const lane of owned) closedRetention.add(lane);
  		if (timer) clearTimeout(timer);
  		if (!clean) for (const session of sessions) session.terminate();
@@ -11257,6 +11443,9 @@ index 5ad6a4ba881a65f83c5e5ae18c247cf8fdd7d1a2..6a148de4425ef557baefaf9dde4f08e9
  		return running;
  	};
  
+-	return { launchLane, stopLane, replyToLane, laneStatus, shutdown };
++	return { launchLane, stopLane, replyToLane, laneStatus, shutdown, cancelOwned };
+ }
 diff --git a/packages/coding-agent/src/features/subagent/plugin-role-authority.ts b/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..115e222c189a6506c654bdbf77191aae29e7ed4e
@@ -12248,10 +12437,10 @@ index 20b4ce6e9fe2f7652b53109d59f0876b845dabe3..4747dea8968f17d3fa12d68cb5694c9d
  		...(errorMessage === undefined ? {} : { errorMessage }),
  		...(activeText === undefined ? {} : { activeText }),
 diff --git a/packages/coding-agent/src/features/subagent/rpc-adapter.ts b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
-index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1106eba07 100644
+index c5fc83a6ebe0a3d727882d641effb0c3186d9050..071e96a8acfcb79e02a31b9d8a89d49458e10a85 100644
 --- a/packages/coding-agent/src/features/subagent/rpc-adapter.ts
 +++ b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
-@@ -8,15 +8,35 @@
+@@ -8,15 +8,36 @@
   * (`parseJsonEvent`), and tool registration stay in step-subagent.ts.
   */
  
@@ -12277,6 +12466,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
 +	record,
 +} from "../../core/desktop-hooks.ts";
  import { forgetProcess, HOST_OWNER, registerProcess } from "../../core/process-registry.ts";
++import { residentSubagentScope, type ResidentSubagentTransport } from "../../core/resident-subagent-scope.ts";
  import { waitForChildProcess } from "../../utils/child-process.ts";
 +import {
 +	getResidentProcessOwner,
@@ -12288,7 +12478,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  import {
  	CHILD_MARKER,
  	cloneUsage,
-@@ -33,8 +53,18 @@ import {
+@@ -33,8 +54,18 @@ import {
  	settledTurnOutcome,
  } from "../step-subagent.ts";
  import { WORKFLOW_ACL_ENV } from "../workflow/acl-extension.ts";
@@ -12307,7 +12497,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  
  const MAX_STDERR_CHARS = 32_000;
  /** Bound on the local `get_state` route handshake, which should answer at once. */
-@@ -57,7 +87,14 @@ export interface SubagentRpcLineHandlers {
+@@ -57,7 +88,14 @@ export interface SubagentRpcLineHandlers {
  		data?: Record<string, unknown>;
  	}) => void;
  	/** `{"type":"extension_ui_request"}` dialogs; blocking ones must be answered or the child hangs. */
@@ -12323,7 +12513,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	/** `{"type":"extension_error"}` diagnostics. */
  	onExtensionError?: (message: string) => void;
  	/** `{"type":"progress-report"}`: the child wants the parent's attention (needs-input nag). */
-@@ -93,10 +130,27 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
+@@ -93,10 +131,27 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
  				id: parsed.id,
  				method: parsed.method,
  				...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
@@ -12351,7 +12541,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	if (type === "extension_error") {
  		handlers.onExtensionError?.(typeof parsed.error === "string" ? parsed.error : JSON.stringify(parsed.error));
  		return;
-@@ -135,6 +189,7 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
+@@ -135,6 +190,7 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
  
  /** JSON command written LF-framed to an rpc child's stdin. */
  type SubagentRpcCommand = Record<string, unknown> & { type: string; id?: string };
@@ -12359,7 +12549,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  
  interface SubagentRpcTurn {
  	promptId: string;
-@@ -147,6 +202,19 @@ interface SubagentRpcTurn {
+@@ -147,6 +203,19 @@ interface SubagentRpcTurn {
  	aborted: boolean;
  	resolve: (result: StepSubagentRunResult) => void;
  	cleanup?: () => void;
@@ -12379,7 +12569,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  }
  
  /** A live `--mode rpc` child bound to one subagent session id. */
-@@ -160,6 +228,8 @@ export interface StepSubagentRpcSession {
+@@ -160,6 +229,8 @@ export interface StepSubagentRpcSession {
  	isTurnActive(): boolean;
  	/** Write one JSON command; returns false when the child is gone. */
  	send(command: SubagentRpcCommand): boolean;
@@ -12388,7 +12578,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	/** Send a prompt and resolve when the child's run settles. */
  	runTurn(input: StepSubagentRunInput): Promise<StepSubagentRunResult>;
  	/** Abort the current run and end stdin so the child exits. */
-@@ -176,6 +246,9 @@ const RPC_UI_DIALOG_METHODS: ReadonlySet<string> = new Set(["select", "confirm",
+@@ -176,6 +247,9 @@ const RPC_UI_DIALOG_METHODS: ReadonlySet<string> = new Set(["select", "confirm",
  const CHILD_EXIT_SIGTERM_MS = 5_000;
  const CHILD_EXIT_SIGKILL_MS = 10_000;
  const ABORT_SETTLE_GRACE_MS = 5_000;
@@ -12398,7 +12588,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  /** Cancelled dialog titles kept per turn for the lane notification. */
  const MAX_CANCELLED_PROMPTS = 20;
  /**
-@@ -192,6 +265,13 @@ const MAX_CANCELLED_PROMPTS = 20;
+@@ -192,6 +266,13 @@ const MAX_CANCELLED_PROMPTS = 20;
   */
  const SUBAGENT_TURN_IDLE_TIMEOUT_MS = 30 * 60_000;
  
@@ -12412,7 +12602,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  /** Resolve the turn idle budget; `0` (or a bad value) disables the watchdog. */
  export function resolveSubagentTurnIdleTimeoutMs(
  	raw: string | undefined = process.env.STEP_SUBAGENT_TURN_IDLE_TIMEOUT_MS,
-@@ -202,6 +282,20 @@ export function resolveSubagentTurnIdleTimeoutMs(
+@@ -202,6 +283,20 @@ export function resolveSubagentTurnIdleTimeoutMs(
  	return Math.floor(parsed);
  }
  
@@ -12433,7 +12623,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  /**
   * Environment for one rpc child.
   *
-@@ -230,13 +324,19 @@ export function resolveSubagentTurnIdleTimeoutMs(
+@@ -230,13 +325,19 @@ export function resolveSubagentTurnIdleTimeoutMs(
  export function buildSubagentChildEnv(
  	input: StepSubagentRunInput,
  	invocation: ReturnType<typeof currentStepInvocation>,
@@ -12455,7 +12645,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		[CHILD_MARKER]: "1",
  		STEPCODE_USAGE_PARENT_CWD: input.parentCwd ?? input.workflowAcl?.baseCwd,
  		STEPCODE_USAGE_PARENT_SESSION_ID: input.parentSessionId,
-@@ -250,51 +350,120 @@ export function buildSubagentChildEnv(
+@@ -250,55 +351,134 @@ export function buildSubagentChildEnv(
  	};
  }
  
@@ -12472,9 +12662,13 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	sessionId: string,
  ): Promise<StepSubagentRpcSession> {
 +	const processOwner = getResidentProcessOwner();
++	const residentScope = residentSubagentScope();
++	if (processOwner && !residentScope) throw new Error("Resident child execution requires a bound parent");
++	if (residentScope && !residentScope.isCurrent()) throw new SubagentStartAbortedError();
 +	const parent = getParentHookScope(input);
 +	const hooks = parent && desktopHookScopeOwner(parent);
-+	const parentIsCurrent = () => !!parent && !!hooks && desktopHookScopeOwner(parent) === hooks;
++	const parentIsBound = () => !!parent && !!hooks && desktopHookScopeOwner(parent) === hooks;
++	const parentIsCurrent = () => parentIsBound() && (!residentScope || residentScope.isCurrent());
 +	const staleParent = () => new Error("Desktop Hook parent session is no longer available for this subagent");
 +	if (desktopHooksEnabled() && !parentIsCurrent()) throw staleParent();
 +	const pluginRuntime = input.agent.source === "plugin" ? input.pluginRoleRuntime : undefined;
@@ -12520,7 +12714,8 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
 +	const model = selected ? `${selected.provider}/${selected.id}` : (input.agent.model ?? input.model);
 +	const exactDefinitionModel =
 +		input.agent.source === "personal" || input.agent.source === "plugin" ? model : undefined;
-+	let child: ChildProcess;
++	let legacyChild: ChildProcess | undefined;
++	let residentChild: ResidentSubagentTransport | undefined;
 +	try {
 +		if (input.signal?.aborted) throw new SubagentStartAbortedError();
 +		// The child's stdout is a pipe this process reads frame by frame, not a log
@@ -12547,19 +12742,23 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
 +		if (input.signal?.aborted) throw new SubagentStartAbortedError();
 +		pluginRuntime?.signal.throwIfAborted();
 +		if (hooks && !parentIsCurrent()) throw staleParent();
-+		const invocation = currentStepInvocation(args);
-+		child = spawnOwnedProcess(
-+			invocation.command,
-+			invocation.args,
-+			{
-+				cwd: input.cwd,
-+				env: buildSubagentChildEnv(input, invocation, pluginToolCatalog),
-+				shell: false,
-+				stdio: pluginRuntime ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
-+			},
-+			processOwner,
-+			"electron-node",
-+		);
++		if (residentScope) {
++			residentChild = await residentScope.open({ ...input, desktopHookParentScope: parent }, sessionId, args.slice(5));
++		} else {
++			const invocation = currentStepInvocation(args);
++			legacyChild = spawnOwnedProcess(
++				invocation.command,
++				invocation.args,
++				{
++					cwd: input.cwd,
++					env: buildSubagentChildEnv(input, invocation, pluginToolCatalog),
++					shell: false,
++					stdio: pluginRuntime ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"],
++				},
++				processOwner,
++				"electron-node",
++			);
++		}
 +	} catch (error) {
 +		await removeTempDir();
 +		if (input.signal?.aborted) throw new SubagentStartAbortedError();
@@ -12576,8 +12775,10 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	// Registered as `kind: "subagent"` under the parent session, so the parent's teardown reclaims
  	// it and so it counts as unfinished work: a running subagent means the session is still doing
  	// something, unlike a background dev server the user may be inspecting.
- 	const childPid = child.pid;
-+	const owned = isOwnedProcess(child);
+-	const childPid = child.pid;
++	const child = residentChild ?? legacyChild!;
++	const childPid = legacyChild?.pid;
++	const owned = !!legacyChild && isOwnedProcess(legacyChild);
  	if (childPid) {
 -		registerProcess({
 -			pid: childPid,
@@ -12598,7 +12799,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
 +				label: `subagent ${sessionId}`,
 +				cwd: input.cwd,
 +			},
-+			owned ? () => stopOwnedProcess(child) : undefined,
++			owned ? () => stopOwnedProcess(legacyChild!) : undefined,
 +			owned
 +				? () => {
 +						child.kill();
@@ -12608,7 +12809,12 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	}
  	// `close` can be held open by inherited descendant pipes after OS exit.
  	// Reuse the bounded-idle stdio drain used by our other child processes.
-@@ -313,24 +482,13 @@ export async function createSubagentRpcSession(
+-	const exitStatus = waitForChildProcess(child);
++	const exitStatus = residentChild?.exited ?? waitForChildProcess(legacyChild!);
+ 	const exited = exitStatus.then(
+ 		() => undefined,
+ 		() => undefined,
+@@ -313,24 +493,13 @@ export async function createSubagentRpcSession(
  	let sessionFile: string | undefined;
  	const stateRequestId = randomUUID();
  	const pendingCommandAcks = new Map<string, string>();
@@ -12635,7 +12841,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  
  	const clearIdleWatchdog = (): void => {
  		if (!idleTimer) return;
-@@ -432,16 +590,59 @@ export async function createSubagentRpcSession(
+@@ -432,16 +601,59 @@ export async function createSubagentRpcSession(
  
  	const send = (command: SubagentRpcCommand): boolean => {
  		if (childExited || stdinEnded || !child.stdin || child.stdin.destroyed) return false;
@@ -12696,7 +12902,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	const dropFromRegistry = (): void => {
  		if (liveSubagentSessions.get(sessionId) === handle) liveSubagentSessions.delete(sessionId);
  	};
-@@ -451,6 +652,7 @@ export async function createSubagentRpcSession(
+@@ -451,16 +663,17 @@ export async function createSubagentRpcSession(
  		if (stdinEnded || childExited) return;
  		stdinEnded = true;
  		dropFromRegistry();
@@ -12704,7 +12910,19 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		try {
  			child.stdin?.end();
  		} catch {
-@@ -471,14 +673,28 @@ export async function createSubagentRpcSession(
+ 			// The pipe may already be gone; the exit timers below still apply.
+ 		}
+ 		const sigterm = setTimeout(() => {
+-			if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
++			if (child.exitCode === null && !legacyChild?.signalCode) child.kill("SIGTERM");
+ 		}, CHILD_EXIT_SIGTERM_MS);
+ 		const sigkill = setTimeout(() => {
+-			if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
++			if (child.exitCode === null && !legacyChild?.signalCode) child.kill("SIGKILL");
+ 		}, CHILD_EXIT_SIGKILL_MS);
+ 		sigterm.unref?.();
+ 		sigkill.unref?.();
+@@ -471,14 +684,28 @@ export async function createSubagentRpcSession(
  		const active = turn;
  		if (!active) return;
  		turn = undefined;
@@ -12716,7 +12934,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		clearRouteCheck();
  		active.cleanup?.();
 +		for (const request of active.hookPending?.values() ?? []) request.abort();
-+		if (parentIsCurrent()) {
++		if (parentIsBound()) {
 +			for (const ticket of active.hookTickets ?? []) hooks?.retireTicket(ticket);
 +		}
  		finalize(active.current, active.aborted);
@@ -12733,7 +12951,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		if (sessionFile) active.current.sessionFile = sessionFile;
  		active.current.sessionId = sessionId;
  		if (!active.input.keepAlive) closeStdin();
-@@ -490,18 +706,276 @@ export async function createSubagentRpcSession(
+@@ -490,18 +717,276 @@ export async function createSubagentRpcSession(
  		});
  	};
  
@@ -13014,7 +13232,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  					const file = response.data?.sessionFile;
  					if (typeof file === "string" && file) sessionFile = file;
  					if (active.aborted) {
-@@ -512,45 +986,62 @@ export async function createSubagentRpcSession(
+@@ -512,45 +997,62 @@ export async function createSubagentRpcSession(
  						});
  						return;
  					}
@@ -13102,7 +13320,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  					return;
  				}
  				if (response.id === stateRequestId) {
-@@ -572,7 +1063,57 @@ export async function createSubagentRpcSession(
+@@ -572,7 +1074,58 @@ export async function createSubagentRpcSession(
  				}
  				appendStderr(`${failure}\n`);
  			},
@@ -13113,6 +13331,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
 +				const scope = meta && active && childScope(active, meta);
 +				if (
 +					hooks &&
++					(!residentScope || residentScope.approval) &&
 +					active &&
 +					!active.aborted &&
 +					!active.hookSettled &&
@@ -13160,7 +13379,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  				// Auto-cancel blocking dialogs: a headless lane has nobody to answer
  				// and the child would hang forever (there is no default timeout).
  				if (RPC_UI_DIALOG_METHODS.has(request.method)) {
-@@ -581,7 +1122,10 @@ export async function createSubagentRpcSession(
+@@ -581,7 +1134,10 @@ export async function createSubagentRpcSession(
  						turn.current.cancelledPrompts ??= [];
  						const cancelled = turn.current.cancelledPrompts;
  						if (cancelled.length < MAX_CANCELLED_PROMPTS) {
@@ -13172,7 +13391,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  						}
  					}
  				}
-@@ -592,6 +1136,19 @@ export async function createSubagentRpcSession(
+@@ -592,6 +1148,19 @@ export async function createSubagentRpcSession(
  			onEvent: (eventLine, event) => {
  				const active = turn;
  				if (!active) return;
@@ -13192,7 +13411,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  				parseJsonEvent(eventLine, active.current, active.input.onUpdate);
  				if (event.type === "agent_settled") {
  					// The run (including queued steer/follow_up messages) fully drained.
-@@ -607,6 +1164,19 @@ export async function createSubagentRpcSession(
+@@ -607,6 +1176,19 @@ export async function createSubagentRpcSession(
  		});
  	};
  
@@ -13212,7 +13431,15 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  	child.stdout?.on("data", (chunk: Buffer | string) => {
  		noteChildActivity();
  		stdoutBuffer += chunk.toString();
-@@ -626,6 +1196,7 @@ export async function createSubagentRpcSession(
+@@ -619,13 +1201,14 @@ export async function createSubagentRpcSession(
+ 		stdoutBuffer = lines.pop() ?? "";
+ 		for (const line of lines) handleLine(line.trimEnd());
+ 	});
+-	child.stderr?.on("data", (chunk: Buffer | string) => {
++	legacyChild?.stderr?.on("data", (chunk: Buffer | string) => {
+ 		noteChildActivity();
+ 		appendStderr(chunk.toString());
+ 	});
  	child.once("error", (error) => {
  		processError = error.message;
  		childExited = true;
@@ -13220,7 +13447,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		if (childPid) forgetProcess(childPid);
  		dropFromRegistry();
  		clearIdleWatchdog();
-@@ -652,6 +1223,7 @@ export async function createSubagentRpcSession(
+@@ -652,6 +1235,7 @@ export async function createSubagentRpcSession(
  		if (stdoutBuffer.trim()) handleLine(stdoutBuffer.trim());
  		stdoutBuffer = "";
  		const modelCheckPending = turn?.modelCheckId !== undefined;
@@ -13228,11 +13455,26 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		settleTurn((current, aborted) => {
  			current.exitCode = code ?? 1;
  			if (aborted) {
-@@ -679,12 +1251,35 @@ export async function createSubagentRpcSession(
- 	void exitStatus.then(finishExitedChild, () => undefined);
+@@ -676,15 +1260,49 @@ export async function createSubagentRpcSession(
+ 		dropFromRegistry();
+ 	});
+ 	child.once("close", finishExitedChild);
+-	void exitStatus.then(finishExitedChild, () => undefined);
++	void exitStatus.then(finishExitedChild, (error) => {
++		if (!residentChild) return;
++		processError = error instanceof Error ? error.message : "Resident child release was unconfirmed";
++		finishExitedChild(1);
++	});
++	residentChild?.signal.addEventListener("abort", () => {
++		const active = turn;
++		if (!active) return;
++		active.aborted = true;
++		for (const request of active.hookPending?.values() ?? []) request.abort();
++	}, { once: true });
  
  	const runTurn = (turnInput: StepSubagentRunInput): Promise<StepSubagentRunResult> => {
-+		if (getResidentProcessOwner() !== processOwner) {
++		if (getResidentProcessOwner() !== processOwner || residentScope?.owner !== residentSubagentScope()?.owner ||
++			(residentScope && !residentScope.isCurrent())) {
 +			return Promise.reject(new Error("Subagent session belongs to another runtime"));
 +		}
 +		if (
@@ -13264,7 +13506,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		return new Promise<StepSubagentRunResult>((resolve) => {
  			const promptId = randomUUID();
  			const current: StepSubagentRunResult = {
-@@ -694,7 +1289,7 @@ export async function createSubagentRpcSession(
+@@ -694,7 +1312,7 @@ export async function createSubagentRpcSession(
  				stderr: idleStderr,
  				exitCode: -1,
  				usage: emptyUsage(),
@@ -13273,7 +13515,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  				startedAt: Date.now(),
  				updatedAt: Date.now(),
  			};
-@@ -704,11 +1299,37 @@ export async function createSubagentRpcSession(
+@@ -704,11 +1322,37 @@ export async function createSubagentRpcSession(
  			const turnRoute = turnInput.expectedModelRoute ?? expectedRoute;
  			const active: SubagentRpcTurn = {
  				promptId,
@@ -13312,7 +13554,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  			};
  			turn = active;
  			if (active.aborted) {
-@@ -722,6 +1343,8 @@ export async function createSubagentRpcSession(
+@@ -722,10 +1366,12 @@ export async function createSubagentRpcSession(
  			const onAbort = (): void => {
  				if (turn !== active || active.aborted) return;
  				active.aborted = true;
@@ -13321,7 +13563,12 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  				// Abort the run inside the child rather than killing the process; a
  				// keep-alive lane child stays usable for the next reply.
  				send({ type: "abort", id: randomUUID() });
-@@ -742,21 +1365,21 @@ export async function createSubagentRpcSession(
+-				if (!turnInput.keepAlive) closeStdin();
++				if (!turnInput.keepAlive || residentChild) closeStdin();
+ 				const grace = setTimeout(() => {
+ 					if (turn === active) {
+ 						settleTurn((result) => {
+@@ -742,21 +1388,21 @@ export async function createSubagentRpcSession(
  				turnInput.signal.addEventListener("abort", onAbort, { once: true });
  				active.cleanup = () => turnInput.signal?.removeEventListener("abort", onAbort);
  			}
@@ -13356,7 +13603,7 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  		});
  	};
  
-@@ -766,9 +1389,14 @@ export async function createSubagentRpcSession(
+@@ -766,15 +1412,20 @@ export async function createSubagentRpcSession(
  		isAlive: () => !childExited && !stdinEnded,
  		isTurnActive: () => turn !== undefined,
  		send,
@@ -13372,17 +13619,24 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
  			send({ type: "abort", id: randomUUID() });
  			closeStdin();
  		},
-@@ -792,6 +1420,109 @@ export async function createSubagentRpcSession(
+ 		terminate: () => {
+ 			handle.stop();
+-			if (!childExited && child.exitCode === null && child.signalCode === null) {
++			if (!childExited && child.exitCode === null && !legacyChild?.signalCode) {
+ 				try {
+ 					child.kill("SIGKILL");
+ 				} catch {
+@@ -792,6 +1443,109 @@ export async function createSubagentRpcSession(
  			}
  		},
  	};
 -	liveSubagentSessions.set(sessionId, handle);
-+	if (pluginRuntime) {
++	if (pluginRuntime && legacyChild) {
 +		const closeHost = bindPluginRoleToolHost(
-+			child,
++			legacyChild,
 +			(message) => {
-+				if (!child.connected) throw new Error("Plugin role worker disconnected.");
-+				child.send(message, (error: Error | null) => {
++				if (!legacyChild.connected) throw new Error("Plugin role worker disconnected.");
++				legacyChild.send(message, (error: Error | null) => {
 +					if (error) handle.stop();
 +				});
 +			},
@@ -13470,12 +13724,12 @@ index c5fc83a6ebe0a3d727882d641effb0c3186d9050..bfbc01fcf42441c102f5968620174bb1
 +			pluginRuntime.signal.removeEventListener("abort", revoke);
 +		});
 +	}
-+	if (owned) {
++	if (owned && legacyChild) {
 +		try {
-+			await waitForOwnedSpawn(child);
++			await waitForOwnedSpawn(legacyChild);
 +		} catch (error) {
 +			closeStdin();
-+			await stopOwnedProcess(child);
++			await stopOwnedProcess(legacyChild);
 +			await exited;
 +			throw error;
 +		}
@@ -13901,7 +14155,7 @@ index a8222e0c870c47a9639aa1deccb08bf7c575427e..e6efe734b3677835c606293138a6dca1
  export { parseGitUrl } from "./utils/git.ts";
  export { convertToPng } from "./utils/image-convert.ts";
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
-index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58088a4228 100644
+index 98606906e1b5f75375a0bb1e867bb7dbc95db044..351219e030b950136c5ff37d2727d60e69a9aedf 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
 @@ -68,6 +68,7 @@ import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/mod
@@ -13943,12 +14197,13 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		const stepModels = new Set(["step-3.7-flash", "step-3.5-flash", "step-3.5-flash-2603", "step-router-v1"]);
  		if (!stepModels.has(bareModel)) unsupported();
  	}
-@@ -740,6 +745,12 @@ export interface MainOptions {
+@@ -740,6 +745,13 @@ export interface MainOptions {
  	modelsPath?: string;
  	/** Session construction facade used by replacement flows such as /new and /fork. */
  	sessionManagerFactory?: SessionManagerFactory;
 +	/** A session already reserved by the Desktop resident supervisor. No process setup runs for it. */
 +	residentSession?: SessionManager;
++	residentChild?: boolean;
 +	/** Private capability of the bundled Desktop resident launch; not a session or project setting. */
 +	residentPluginHost?: boolean;
 +	/** HTTP idle timeout fixed by the isolated resident supervisor when it starts. */
@@ -13956,7 +14211,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  	/**
  	 * Optional settings-manager decorator/factory. Pi remains the default; a
  	 * product can wrap it to add isolated settings without changing Pi's schema.
-@@ -872,13 +883,14 @@ export type MainPreparation =
+@@ -872,13 +884,14 @@ export type MainPreparation =
   * bookkeeping (telemetry finally blocks) is never skipped by a `process.exit()`.
   */
  export async function prepareMain(args: string[], options?: MainOptions): Promise<MainPreparation> {
@@ -13972,7 +14227,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  	// An empty value is an easy typo to miss in a launcher script: resolvePath("") would
  	// silently normalize it to the process cwd and every check below would pass.
  	if (requestedCwd !== undefined && requestedCwd.trim() === "") {
-@@ -914,6 +926,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -914,6 +927,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  			: undefined;
  
  	if (
@@ -13980,7 +14235,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		await runAuthCommand(args, options?.authRuntimeSetup, authPath, options?.agentDir, options?.allowedAuthProviders)
  	) {
  		// runAuthCommand set process.exitCode (0 ready / 1 not_ready / 2 invalid);
-@@ -921,7 +934,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -921,7 +935,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  		return { kind: "completed" };
  	}
  
@@ -13989,7 +14244,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		cleanupWindowsSelfUpdateQuarantine(getPackageDir());
  	}
  
-@@ -933,10 +946,13 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -933,10 +947,13 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  		projectTrusted: false,
  		configDirName,
  	});
@@ -14005,7 +14260,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		await handlePackageCommand(args, {
  			extensionFactories,
  			agentDir,
-@@ -961,6 +977,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -961,6 +978,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  	}
  
  	if (
@@ -14013,7 +14268,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		await handleConfigCommand(args, {
  			extensionFactories,
  			agentDir,
-@@ -1009,6 +1026,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1009,6 +1027,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  	}
  
  	let appMode = resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
@@ -14023,7 +14278,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  	if ((parsed.completionCheck || parsed.completionReview) && !parsed.help && appMode === "interactive") {
  		const flag = parsed.completionCheck ? "--completion-check" : "--completion-review";
  		console.error(chalk.red(`Error: ${flag} requires print or JSON mode; use --print or --mode json.`));
-@@ -1027,7 +1047,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1027,7 +1048,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  		return { kind: "completed", exitCode: 1 };
  	}
  	const shouldTakeOverStdout = appMode !== "interactive" && !isPlainRuntimeMetadataCommand(parsed);
@@ -14032,7 +14287,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		takeOverStdout();
  	}
  
-@@ -1040,10 +1060,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1040,10 +1061,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  	validateSessionIdFlags(parsed);
  
  	// Run migrations (pass cwd for project-local migrations)
@@ -14046,7 +14301,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  
  	const startupSettingsManager = createSettingsManager(cwd, agentDir, { configDirName });
  	const startupSettingsDiagnostics = collectSettingsDiagnostics(startupSettingsManager);
-@@ -1075,7 +1094,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1075,7 +1095,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  				? getDefaultSessionDir(cwd, agentDir)
  				: undefined);
  	const sessionRoot = configuredSessionDir ?? (productStoragePaths ? join(agentDir, "sessions") : undefined);
@@ -14055,7 +14310,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		parsed,
  		cwd,
  		sessionDir,
-@@ -1226,6 +1245,18 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1226,6 +1246,20 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  			},
  		});
  		const { settingsManager, modelRuntime, resourceLoader } = services;
@@ -14067,14 +14322,16 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
 +			requireLegacyRuntime("A different HTTP idle timeout requires a dedicated CLI");
 +		}
 +		if (residentSession) {
-+			await prepareResidentMcp(sessionManager, cwd, settingsManager.isProjectTrusted(), options?.residentPluginHost);
++			if (!options?.residentChild)
++				await prepareResidentMcp(sessionManager, cwd, settingsManager.isProjectTrusted(), options?.residentPluginHost);
 +			prepareResidentShell(settingsManager.getShellPath());
 +			prepareResidentSearchTools(agentDir);
 +		}
++		if (options?.residentChild) settingsManager.applyOverrides({ retry: { enabled: false } });
  		// Resource discovery reloads settings from disk. CLI selection must take precedence afterward.
  		if (parsed.contextProjection !== undefined) {
  			settingsManager.applyOverrides({ compaction: { contextProjection: parsed.contextProjection } });
-@@ -1239,7 +1270,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1239,7 +1273,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  			await modelRuntime
  				.refresh({
  					allowNetwork: true,
@@ -14083,7 +14340,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  					providers: [STEP_PROVIDER_ID],
  					signal: AbortSignal.timeout(15_000),
  				})
-@@ -1275,7 +1306,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1275,7 +1309,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  		);
  		diagnostics.push(...sessionOptionDiagnostics);
  
@@ -14094,7 +14351,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		if (profileTools && profileTools.length > 0) {
  			sessionOptions.customTools = [...(sessionOptions.customTools ?? []), ...profileTools];
  			// The profile replaces Pi's default built-ins with its model-facing
-@@ -1341,9 +1374,11 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1341,9 +1377,11 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  	const runtimeHost = options?.runtimeHostFactory?.(runtime) ?? runtime;
  	const { services, session, modelFallbackMessage } = runtime;
  	const { settingsManager, modelRuntime, resourceLoader } = services;
@@ -14109,7 +14366,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  
  	if (parsed.help) {
  		reportDiagnostics(startupSettingsDiagnostics);
-@@ -1392,8 +1427,10 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1392,8 +1430,10 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  		cwd,
  		stdinContent,
  	);
@@ -14122,7 +14379,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  
  	// Show deprecation warnings in interactive mode
  	if (appMode === "interactive" && deprecationWarnings.length > 0) {
-@@ -1408,11 +1445,13 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1408,11 +1448,13 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  		if (runtime.diagnostics.some((diagnostic) => diagnostic.message.includes("Failed to load extension"))) {
  			console.error(chalk.yellow(EXTENSION_LOAD_FAILURE_HINT));
  		}
@@ -14136,7 +14393,7 @@ index 98606906e1b5f75375a0bb1e867bb7dbc95db044..6d0fea05a5a8b600b3a1cc8788addd58
  		return { kind: "completed", exitCode: 1 };
  	}
  
-@@ -1431,7 +1470,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
+@@ -1431,7 +1473,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
  	}
  
  	// RPC refreshes catalogs here in the background; interactive mode starts its refresh after TUI initialization.
@@ -14461,7 +14718,7 @@ index 0000000000000000000000000000000000000000..072dc370724cfc0d2ac9e81b35063ac0
 +	}
 +}
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a5415dab7 100644
+index eb95251f286655bfb59e8452c482a03a4b500945..69bf9d833ff8b41d810f66c11a0196c4af43d017 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -13,6 +13,19 @@
@@ -14533,7 +14790,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  	RpcExtensionUIRequest,
  	RpcExtensionUIResponse,
  	RpcResponse,
-@@ -74,15 +113,26 @@ export interface RpcModeOptions {
+@@ -74,15 +113,29 @@ export interface RpcModeOptions {
  	planReviewSurface?: boolean;
  }
  
@@ -14544,12 +14801,15 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
 +	requestShutdown(): void;
 +	desktopStartup?: DesktopStartupIdentity;
 +	immutableSessionBinding?: boolean;
++	desktopHookChild?: boolean;
++	stopResidentChildren?: () => void | Promise<void>;
 +}
 +
 +/** Mounts the existing RPC commands without taking ownership of process I/O. */
 +export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options: RpcEndpointOptions) {
  	const includeLiveEvents = options.includeLiveEvents === true;
 -	takeOverStdout();
++	const hookChild = options.desktopHookChild === true || process.env.DFSC_HOOK_CHILD_V1 === "1";
  	let session = runtimeHost.session;
  	let unsubscribe: (() => void) | undefined;
  	let unsubscribeBackpressure: (() => void) | undefined;
@@ -14563,7 +14823,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  	};
  
  	const success = <T extends RpcCommand["type"]>(
-@@ -99,17 +149,41 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -99,17 +152,41 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  	const error = (id: string | undefined, command: string, message: string): RpcResponse => {
  		return { id, type: "response", command, success: false, error: message };
  	};
@@ -14609,7 +14869,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  
  	/** Helper for dialog methods with signal/timeout support */
  	function createDialogPromise<T>(
-@@ -118,11 +192,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -118,11 +195,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  		request: Record<string, unknown>,
  		parseResponse: (response: RpcExtensionUIResponse) => T,
  	): Promise<T> {
@@ -14624,7 +14884,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  
  			const cleanup = () => {
  				if (timeoutId) clearTimeout(timeoutId);
-@@ -131,29 +206,61 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -131,29 +209,61 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			};
  
  			const onAbort = () => {
@@ -14671,7 +14931,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
 +		: undefined;
 +	function hookOrigin(command: Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" }>): DesktopHookOrigin | undefined {
 +		if (!desktopHooks) return undefined;
-+		if (process.env.DFSC_HOOK_CHILD_V1 === "1") {
++		if (hookChild) {
 +			const origin = command.type === "prompt" && readDesktopChildOrigin(command.desktopHookParent);
 +			if (!origin || origin.lane !== session.sessionId) throw new Error("Desktop Hook child run is missing its owner");
 +			return origin;
@@ -14691,7 +14951,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  	/**
  	 * Create an extension UI context that uses the RPC protocol.
  	 */
-@@ -193,6 +300,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -193,6 +303,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  		},
  
  		setStatus(key: string, text: string | undefined): void {
@@ -14706,7 +14966,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  			// Fire and forget - no response needed
  			output({
  				type: "extension_ui_request",
-@@ -279,8 +394,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -279,8 +397,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  		},
  
  		async editor(title: string, prefill?: string): Promise<string | undefined> {
@@ -14717,7 +14977,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  				pendingExtensionRequests.set(id, {
  					resolve: (response: RpcExtensionUIResponse) => {
  						if ("cancelled" in response && response.cancelled) {
-@@ -291,7 +407,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -291,7 +410,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  							resolve(undefined);
  						}
  					},
@@ -14726,7 +14986,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  				});
  				output({ type: "extension_ui_request", id, method: "editor", title, prefill } as RpcExtensionUIRequest);
  			});
-@@ -337,28 +453,40 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -337,28 +456,40 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  		},
  	});
  
@@ -14774,7 +15034,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  		});
  		await session.bindExtensions({
  			uiContext: createExtensionUIContext(),
-@@ -368,8 +496,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -368,8 +499,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			planReviewSurface: options.planReviewSurface === true,
  			commandContextActions: {
  				waitForIdle: () => session.waitForIdle(),
@@ -14788,7 +15048,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  					const result = await runtimeHost.fork(entryId, forkOptions);
  					return { cancelled: result.cancelled };
  				},
-@@ -383,6 +515,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -383,6 +518,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  					return { cancelled: result.cancelled };
  				},
  				switchSession: async (sessionPath, options) => {
@@ -14796,7 +15056,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  					return runtimeHost.switchSession(sessionPath, options);
  				},
  				reload: async () => {
-@@ -398,78 +531,180 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -398,78 +534,182 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  		});
  	};
  
@@ -14931,10 +15191,10 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
 +					streamingBehavior: command.streamingBehavior,
 +					source: "rpc" as const,
 +					desktopHookOrigin: hookOrigin(command),
-+					desktopHookQueueReceipt: desktopHooks && process.env.DFSC_HOOK_CHILD_V1 !== "1" &&
++					desktopHookQueueReceipt: desktopHooks && !hookChild &&
 +						(command.desktopHookOrigin === "queue" || command.desktopHookOrigin === "remote" || command.desktopHookOrigin === "external") &&
 +						desktopHookQueueReceipt(command.desktopHookQueueReceipt) ? command.desktopHookQueueReceipt : undefined,
-+					desktopGoalCommandApproval: desktopHooks && process.env.DFSC_HOOK_CHILD_V1 !== "1" &&
++					desktopGoalCommandApproval: desktopHooks && !hookChild &&
 +						command.desktopHookOrigin === "local" && command.desktopHookUnattended !== true &&
 +						nativeHookRef(command.desktopHookGoalApproval) ? command.desktopHookGoalApproval : undefined,
 +					preflightResult: (didSucceed: boolean) => {
@@ -14966,7 +15226,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  			case "follow_up": {
 -				await session.followUp(command.message, command.images);
 -				return success(id, "follow_up");
-+				const child = !!desktopHooks && process.env.DFSC_HOOK_CHILD_V1 === "1";
++				const child = !!desktopHooks && hookChild;
 +				const scope = child ? desktopHooks?.getScope(session.sessionId) : undefined;
 +				if (child && (!scope || scope.lane !== session.sessionId || scope.runId !== command.desktopHookChildRunId)) {
 +					return success(id, command.type, { queued: false });
@@ -14987,9 +15247,10 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  			}
  
  			case "abort": {
+-				await session.abort();
 +				review.skip("cancelled");
 +				desktopHooks?.cancel();
- 				await session.abort();
++				await Promise.all([session.abort(), options.stopResidentChildren?.()]);
  				return success(id, "abort");
  			}
  
@@ -15005,12 +15266,15 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
 +				desktopWebTurn = undefined;
 +				output({ type: "desktop_web_stopping", desktopWebTurn: command.turn });
 +				desktopHooks?.cancel();
-+				await session.abort();
++				await Promise.all([session.abort(), options.stopResidentChildren?.()]);
 +				return success(id, "desktop_interrupt_turn", { stopped: true });
 +			}
 +
  			case "clear_queue": {
- 				return success(id, "clear_queue", session.clearQueue());
+-				return success(id, "clear_queue", session.clearQueue());
++				const cleared = session.clearQueue();
++				await options.stopResidentChildren?.();
++				return success(id, "clear_queue", cleared);
  			}
  
  			case "new_session": {
@@ -15018,7 +15282,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  				const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
  				const result = await runtimeHost.newSession(options);
  				return success(id, "new_session", result);
-@@ -479,11 +714,364 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -479,11 +719,364 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			// State
  			// =================================================================
  
@@ -15384,7 +15648,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  					isCompacting: session.isCompacting,
  					steeringMode: session.steeringMode,
  					followUpMode: session.followUpMode,
-@@ -493,6 +1081,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -493,6 +1086,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  					autoCompactionEnabled: session.autoCompactionEnabled,
  					messageCount: session.messages.length,
  					pendingMessageCount: session.pendingMessageCount,
@@ -15395,7 +15659,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  				};
  				return success(id, "get_state", state);
  			}
-@@ -593,6 +1185,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -593,6 +1190,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			// =================================================================
  
  			case "bash": {
@@ -15404,7 +15668,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  				const eventResult = await session.extensionRunner.emitUserBash({
  					type: "user_bash",
  					command: command.command,
-@@ -601,6 +1195,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -601,6 +1200,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  				});
  
  				if (eventResult?.result) {
@@ -15412,7 +15676,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  					session.recordBashResult(command.command, eventResult.result, {
  						excludeFromContext: command.excludeFromContext,
  					});
-@@ -635,16 +1230,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -635,16 +1235,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			}
  
  			case "switch_session": {
@@ -15433,7 +15697,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  				const leafId = session.sessionManager.getLeafId();
  				if (!leafId) {
  					return error(id, "clone", "Cannot clone session: no current entry selected");
-@@ -749,48 +1347,24 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -749,48 +1352,24 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  	 * Check if shutdown was requested and perform shutdown if so.
  	 * Called after handling each command when waiting for the next command.
  	 */
@@ -15496,7 +15760,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  			return;
  		}
  
-@@ -812,12 +1386,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -812,12 +1391,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  
  		const command = parsed as RpcCommand;
  		try {
@@ -15512,7 +15776,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  		} catch (commandError: unknown) {
  			output(
  				error(
-@@ -826,10 +1400,93 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -826,10 +1405,93 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  					commandError instanceof Error ? commandError.message : String(commandError),
  				),
  			);
@@ -15607,7 +15871,7 @@ index eb95251f286655bfb59e8452c482a03a4b500945..c5eb7712b419abde27e4c6859467448a
  	const onInputEnd = () => {
  		void shutdown();
  	};
-@@ -837,7 +1494,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
+@@ -837,7 +1499,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  
  	detachInput = (() => {
  		const detachJsonl = attachJsonlLineReader(process.stdin, (line) => {
@@ -15790,16 +16054,17 @@ index 1565bd4ab5bea1d427fb11a4a7218187d8a91db7..c977bdd7c1109b3fb46eac77b1bd6d01
  // ============================================================================
 diff --git a/packages/coding-agent/src/server/desktop-resident.ts b/packages/coding-agent/src/server/desktop-resident.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1819cdec9
+index 0000000000000000000000000000000000000000..61caf57dea7ba29c1df3b35814ac8610d6bc7f9e
 --- /dev/null
 +++ b/packages/coding-agent/src/server/desktop-resident.ts
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,494 @@
 +import { realpathSync, statSync } from "node:fs";
 +import { isAbsolute, relative, sep } from "node:path";
 +import type { Readable } from "node:stream";
 +import type { AgentSessionRuntimeHost } from "../core/agent-session-runtime.ts";
 +import { record } from "../core/desktop-hooks.ts";
 +import { type ResidentAdmission, withResidentAdmission } from "../core/resident-admission.ts";
++import { bindResidentSubagentOwner, withResidentSubagents } from "../core/resident-subagent-scope.ts";
 +import { assertValidSessionId, type SessionManager } from "../core/session-manager.ts";
 +import type { SessionManagerFactory } from "../core/session-manager-factory.ts";
 +import { primeResidentRuntimeContext } from "../features/step-runtime-context.ts";
@@ -15814,6 +16079,7 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +	type ResidentJobRetirement,
 +	ResidentProcessOwner,
 +} from "../utils/resident-processes.ts";
++import { isResidentChildPath, ResidentSubagents } from "./resident-subagents.ts";
 +
 +export interface DesktopResidentHostOptions {
 +	input: Readable;
@@ -15823,6 +16089,7 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +	jobExecutable: string;
 +	sessions: SessionManagerFactory;
 +	createRuntime: (session: SessionManager, launch?: DesktopResidentLaunch) => Promise<AgentSessionRuntimeHost>;
++	createChildRuntime?: (session: SessionManager, args: readonly string[]) => Promise<AgentSessionRuntimeHost>;
 +}
 +
 +const desktopFlags = [
@@ -15879,6 +16146,8 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +	gitCheck: AbortController;
 +	mcpLifetime: AbortController;
 +	mcpScope?: ResidentMcpScope;
++	subagents?: ResidentSubagents;
++	subagentApproval?: boolean;
 +	claims: string[];
 +	requests: Set<Promise<unknown>>;
 +}
@@ -15924,13 +16193,17 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +		lane.mcpLifetime.abort(new Error("Resident lane closed"));
 +		lane.closing ??= Promise.resolve()
 +			.then(async () => {
-+				lane.endpoint?.quiesce();
 +				await lane.opening?.catch(() => {});
++				lane.endpoint?.quiesce();
 +				let release: ResidentJobRetirement | undefined;
 +				try {
 +					if (lane.endpoint && lane.owner) {
-+						await lane.owner.run(() => withResidentAdmission(lane.admission, () => lane.endpoint?.dispose(true)));
-+						await Promise.allSettled(lane.requests);
++						try {
++							await lane.subagents?.stop(true);
++						} finally {
++							await lane.owner.run(() => withResidentAdmission(lane.admission, () => lane.endpoint?.dispose(true)));
++							await Promise.allSettled(lane.requests);
++						}
 +					}
 +				} finally {
 +					// Ask the native owner to retire the Job even when logical teardown fails.
@@ -15978,6 +16251,7 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +			const info = statSync(sessionPath);
 +			if (
 +				!sessionPathInside(sessionPath, root) ||
++				isResidentChildPath(root, sessionPath) ||
 +				!info.isFile() ||
 +				info.nlink !== 1 ||
 +				!sessionPath.toLowerCase().endsWith(".jsonl")
@@ -15993,10 +16267,14 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +			if (requestedId !== undefined) {
 +				if (!isToken(requestedId)) throw new Error("Invalid session identity");
 +				assertValidSessionId(requestedId);
++				if (requestedId.toLowerCase().startsWith("subagent-"))
++					throw new Error("Child session IDs are private to their parent");
 +			}
 +			manager = options.sessions.create(cwd, root, requestedId === undefined ? undefined : { id: requestedId });
 +		}
 +		const claims = [`id:${manager.getSessionId().toLowerCase()}`];
++		if (manager.getHeader()?.origin === "subagent")
++			throw new Error("Child histories cannot be opened as resident parent sessions");
 +		const file = manager.getSessionFile();
 +		if (file) {
 +			if (!sessionPathInside(file, root)) throw new Error("Session writer is outside the configured profile");
@@ -16008,6 +16286,13 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +		lane.jobCreationAttempted = true;
 +		lane.owner = await ResidentProcessOwner.create(options.jobExecutable, cwd, lane.job);
 +		const owner = lane.owner;
++		if (options.createChildRuntime) {
++			lane.subagents = new ResidentSubagents({
++				root, parent: manager, sessions: options.sessions, jobExecutable: options.jobExecutable,
++				approval: lane.subagentApproval === true, createRuntime: options.createChildRuntime,
++			});
++			bindResidentSubagentOwner(manager, () => lane.subagents!.scope());
++		}
 +		if (lane.mcpScope && mcpHost.reviewed.size)
 +			bindResidentMcpScope(manager, mcpHost, lane.mcpScope, lane.mcpLifetime);
 +		await owner.run(() =>
@@ -16018,6 +16303,7 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +					includeLiveEvents: true,
 +					planReviewSurface: true,
 +					immutableSessionBinding: true,
++					stopResidentChildren: () => lane.subagents?.stop(),
 +					desktopStartup: lane.startup,
 +					output: (message) => sendRpc(lane, message),
 +					waitForBackpressure: options.waitForBackpressure,
@@ -16030,7 +16316,7 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +				});
 +				if (lane.retiring || lane.admission.ineligible)
 +					throw lane.admission.ineligible ?? new Error("Session opening was cancelled");
-+				await lane.endpoint.start();
++				await withResidentSubagents(lane.subagents?.scope() ?? null, () => lane.endpoint!.start());
 +				if (lane.retiring || lane.admission.ineligible)
 +					throw lane.admission.ineligible ?? new Error("Session opening was cancelled");
 +				lane.ready = true;
@@ -16072,7 +16358,8 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +				(lane.ready || reply)
 +			) {
 +				const received = lane.owner.run(() =>
-+					withResidentAdmission(lane.admission, () => lane.endpoint!.receive(command)),
++					withResidentAdmission(lane.admission, () =>
++						withResidentSubagents(lane.subagents?.scope() ?? null, () => lane.endpoint!.receive(command))),
 +				);
 +				lane.requests.add(received);
 +				try {
@@ -16095,6 +16382,19 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +			return;
 +		}
 +		if (!isToken(id)) return;
++		if (op === "revoke-subagents") {
++			if (!lane?.ready || lane.retiring || lane.generation !== generation || frame.job !== lane.job || !lane.subagents) {
++				error(id, "stale-generation", "Child authority does not match the live lane");
++				return;
++			}
++			try {
++				await lane.subagents.stop(true);
++				result(id, { key, generation, job: lane.job, fenced: true });
++			} catch {
++				error(id, "release-unconfirmed", "Could not confirm child release");
++			}
++			return;
++		}
 +		if (op === "revoke-mcp") {
 +			if (
 +				!lane?.ready ||
@@ -16144,6 +16444,10 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +		}
 +		const startup = record(frame.startup);
 +		const mcp = record(frame.mcpScope);
++		if (frame.subagentApproval !== undefined && typeof frame.subagentApproval !== "boolean") {
++			error(id, "invalid-child-approval", "Invalid resident child approval capability");
++			return;
++		}
 +		if (
 +			frame.mcpScope !== undefined &&
 +			(!mcp ||
@@ -16181,6 +16485,7 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +			admission: {},
 +			gitCheck: new AbortController(),
 +			mcpLifetime: new AbortController(),
++			subagentApproval: frame.subagentApproval === true,
 +			mcpScope: mcp ? { account: mcp.account as string, authorization: mcp.authorization as string } : undefined,
 +			claims: [],
 +			requests: new Set(),
@@ -16246,6 +16551,264 @@ index 0000000000000000000000000000000000000000..8f3beca0138b81b644e1f68eaaa4e8f1
 +		options.input.once("end", stop);
 +		options.input.once("error", stop);
 +	});
++}
+diff --git a/packages/coding-agent/src/server/resident-subagents.ts b/packages/coding-agent/src/server/resident-subagents.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a6d6da47db0681dce7b87fe74b3b7500169b5be
+--- /dev/null
++++ b/packages/coding-agent/src/server/resident-subagents.ts
+@@ -0,0 +1,252 @@
++import { randomUUID } from "node:crypto";
++import { EventEmitter } from "node:events";
++import { existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
++import { join } from "node:path";
++import { PassThrough, Writable } from "node:stream";
++import type { AgentSessionRuntimeHost } from "../core/agent-session-runtime.ts";
++import { desktopHookScopeOwner } from "../core/desktop-hooks.ts";
++import { withResidentAdmission } from "../core/resident-admission.ts";
++import { type ResidentSubagentScope, type ResidentSubagentTransport, withResidentSubagents } from "../core/resident-subagent-scope.ts";
++import { assertValidSessionId, type SessionManager } from "../core/session-manager.ts";
++import type { SessionManagerFactory } from "../core/session-manager-factory.ts";
++import type { StepSubagentRunInput } from "../features/step-subagent.ts";
++import { createRpcEndpoint } from "../modes/rpc/rpc-mode.ts";
++import { ResidentProcessOwner } from "../utils/resident-processes.ts";
++
++const childDirectory = ".dfsc-resident-children";
++
++export function isResidentChildPath(profileRoot: string, path: string): boolean {
++	const prefix = join(profileRoot, childDirectory).toLowerCase();
++	const target = path.toLowerCase();
++	return target === prefix || target.startsWith(`${prefix}\\`) || target.startsWith(`${prefix}/`);
++}
++
++interface ChildHistory {
++	file: string;
++	callId: string;
++	live: boolean;
++	fenced: boolean;
++}
++
++interface Options {
++	root: string;
++	jobExecutable: string;
++	parent: SessionManager;
++	sessions: SessionManagerFactory;
++	approval: boolean;
++	createRuntime(session: SessionManager, args: readonly string[]): Promise<AgentSessionRuntimeHost>;
++}
++
++/** The parent lane owns admission only. A child is the sole holder of its manager and Job. */
++export class ResidentSubagents {
++	private readonly children = new Map<string, ChildHistory>();
++	private readonly active = new Set<{
++		controller: AbortController;
++		done: Promise<number>;
++	}>();
++	private directory?: string;
++	private retired = false;
++	private releaseFailure?: unknown;
++	private cancelLanes?: () => Promise<unknown>;
++	private revision = 0;
++	private draining?: Promise<void>;
++	private readonly options: Options;
++	readonly approval: boolean;
++
++	constructor(options: Options) {
++		this.options = options;
++		this.approval = options.approval;
++	}
++
++	scope(): ResidentSubagentScope {
++		const revision = this.revision;
++		const isCurrent = () => !this.retired && !this.draining && revision === this.revision;
++		return {
++			owner: this,
++			approval: this.approval,
++			isCurrent,
++			stop: () => { void this.stop().catch(() => {}); },
++			revoke: () => {
++				void this.stop(true).catch(() => {}); // Parent close reports an unconfirmed release.
++			},
++			bindCancellation: (cancel) => {
++				this.cancelLanes = cancel;
++				return () => { if (this.cancelLanes === cancel) this.cancelLanes = undefined; };
++			},
++			open: (input, id, args) => {
++				if (!isCurrent()) throw new Error("Resident child admission is no longer current");
++				return this.open(input, id, args);
++			},
++		};
++	}
++
++	private getDirectory() {
++		if (!this.directory) {
++			const base = join(this.options.root, childDirectory);
++			if (!existsSync(base)) mkdirSync(base);
++			if (!lstatSync(base).isDirectory() || realpathSync.native(base).toLowerCase() !== base.toLowerCase())
++				throw new Error("Invalid resident child history directory");
++			const directory = join(base, randomUUID());
++			mkdirSync(directory);
++			this.directory = directory;
++		}
++		return this.directory;
++	}
++
++	stop(retire = false): Promise<void> {
++		if (retire) this.retired = true;
++		this.revision++;
++		for (const item of this.active) item.controller.abort();
++		if (!this.draining) {
++			const cancellable = [...this.active].map((item) => item.done);
++			this.draining = Promise.allSettled([
++				...cancellable, Promise.resolve().then(() => this.cancelLanes?.()),
++			]).then((releases) => {
++				this.draining = undefined;
++				if (this.releaseFailure || releases.some((release) => release.status === "rejected")) {
++					this.retired = true;
++					throw new Error("Resident child release could not be confirmed");
++				}
++			});
++		}
++		return this.draining;
++	}
++
++	private async open(input: StepSubagentRunInput, id: string, args: readonly string[]): Promise<ResidentSubagentTransport> {
++		const parentId = this.options.parent.getSessionId();
++		const cwd = this.options.parent.getCwd();
++		const scope = input.desktopHookParentScope;
++		if (
++			this.retired || this.draining || input.signal?.aborted || input.parentSessionId !== parentId ||
++			!input.parentToolCallId || input.cwd !== cwd || !scope || scope.sessionId !== parentId ||
++			!desktopHookScopeOwner(scope) || input.workflowAcl || input.agent.source === "plugin"
++		)
++			throw new Error("Resident child has no current supported parent authority");
++		assertValidSessionId(id);
++		if (!id.startsWith("subagent-")) throw new Error("Invalid resident child session identity");
++		const revision = this.revision;
++		const directory = this.getDirectory();
++		if (realpathSync.native(directory).toLowerCase() !== directory.toLowerCase())
++			throw new Error("Resident child history directory was redirected");
++		const existing = this.children.get(id.toLowerCase());
++		if (existing?.live || existing?.fenced || (existing && existing.callId !== input.parentToolCallId))
++			throw new Error("Resident child history is still owned or belongs to another dispatch");
++		if (!existing && this.children.size >= 4096) throw new Error("Resident child history limit reached");
++		const stored = existing && existsSync(existing.file) ? existing.file : undefined;
++		if (stored) {
++			const info = lstatSync(stored);
++			if (!info.isFile() || info.nlink !== 1 || realpathSync.native(stored).toLowerCase() !== stored.toLowerCase())
++				throw new Error("Resident child history file was redirected");
++		}
++		const admission = {};
++		const session = withResidentAdmission(admission, () =>
++			stored
++				? this.options.sessions.open(stored, directory, cwd)
++				: this.options.sessions.create(cwd, directory, {
++						id, origin: "subagent", parentSessionId: parentId, parentToolCallId: input.parentToolCallId,
++					}),
++		);
++		const file = session.getSessionFile();
++		const header = session.getHeader();
++		if (!file || !isResidentChildPath(this.options.root, file) || session.getSessionDir() !== directory ||
++			session.getSessionId() !== id || header?.cwd !== cwd || header.origin !== "subagent" ||
++			header.parentSessionId !== parentId || header.parentToolCallId !== input.parentToolCallId)
++			throw new Error("Resident child history does not match its parent dispatch");
++		const history: ChildHistory = { file, callId: input.parentToolCallId, live: true, fenced: false };
++		this.children.set(id.toLowerCase(), history);
++		const controller = new AbortController();
++		let resolveExit!: (code: number) => void;
++		let rejectExit!: (error: unknown) => void;
++		const exited = new Promise<number>((resolve, reject) => { resolveExit = resolve; rejectExit = reject; });
++		const item = { controller, done: exited };
++		this.active.add(item);
++		const transport = new EventEmitter();
++		const stdout = new PassThrough();
++		let owner: ResidentProcessOwner | undefined;
++		let ownerAttempted = false;
++		let endpoint: ReturnType<typeof createRpcEndpoint> | undefined;
++		let receive: ((line: string) => Promise<void>) | undefined;
++		const requests = new Set<Promise<void>>();
++		let exit: Promise<void> | undefined;
++		const current = () => !controller.signal.aborted && this.revision === revision && !this.retired;
++		const close = () => {
++			controller.abort();
++		};
++		const stdin = new Writable({
++			write(chunk, _encoding, callback) {
++				if (!current() || !receive) return callback();
++				const task = receive(chunk.toString());
++				requests.add(task);
++				void task.then(() => requests.delete(task), () => { requests.delete(task); close(); });
++				callback();
++			},
++			final(callback) { close(); callback(); },
++		});
++		const port: ResidentSubagentTransport = Object.assign(transport, {
++			stdin, stdout, exited, signal: controller.signal, exitCode: null as number | null, kill: close,
++		});
++		// An aborted allocation still owns its reservation until the native Job and
++		// the child session are retired. Never let its caller race a second writer.
++		const abort = () => controller.abort();
++		input.signal?.addEventListener("abort", abort, { once: true });
++		const run = <T>(fn: () => T): T => owner!.run(() => withResidentAdmission(admission, () =>
++			withResidentSubagents(null, fn)));
++		const dispose = (code: number) => exit ??= (async () => {
++			try {
++				try {
++					endpoint?.quiesce();
++					if (endpoint) await run(() => endpoint!.dispose(true));
++					await Promise.allSettled(requests);
++				} finally {
++					const receipt = await owner?.release();
++					if ((ownerAttempted && !receipt) || (receipt && "active" in receipt && receipt.active !== 0))
++						throw new Error("Resident child Job retirement not confirmed");
++				}
++				history.live = false;
++				port.exitCode = code;
++				resolveExit(code);
++			} catch (error) {
++				history.fenced = true;
++				this.retired = true;
++				this.releaseFailure = error;
++				rejectExit(error);
++			} finally {
++				controller.signal.removeEventListener("abort", closeReady);
++				this.active.delete(item);
++				stdout.end();
++			}
++		})();
++		const closeReady = () => { void dispose(0); };
++		void exited.catch(() => {});
++		try {
++			input.signal?.throwIfAborted();
++			if (!existing) {
++				const title = input.task.trim().replace(/\s+/gu, " ");
++				session.appendSessionInfo([...title].slice(0, 64).join("") || "Subagent");
++			}
++			ownerAttempted = true;
++			owner = await ResidentProcessOwner.create(this.options.jobExecutable, cwd);
++			if (!current()) throw new Error("Resident child allocation cancelled");
++			const runtime = await run(() => this.options.createRuntime(session, args));
++			endpoint = createRpcEndpoint(runtime, {
++				includeLiveEvents: true, immutableSessionBinding: true, desktopHookChild: true,
++				output: (message) => { if (current()) stdout.write(`${JSON.stringify(message)}\n`); },
++				waitForBackpressure: async () => {},
++				requestShutdown: close,
++			});
++			receive = (line) => run(() => endpoint!.receiveLine(line));
++			if (!current()) throw new Error("Resident child allocation cancelled");
++			await run(() => endpoint!.start());
++			if (!current()) throw new Error("Resident child allocation cancelled");
++			controller.signal.addEventListener("abort", closeReady, { once: true });
++			return port;
++		} catch (error) {
++			close();
++			await dispose(1);
++			await exited;
++			throw error;
++		} finally {
++			input.signal?.removeEventListener("abort", abort);
++		}
++	}
 +}
 diff --git a/packages/coding-agent/src/step/defaults.ts b/packages/coding-agent/src/step/defaults.ts
 index 4f4fcd623e232df9c7a4949bde1ce0d11f7c4ffa..785c27a392bad5cd468840e7f3e3a468c5cfb00d 100644
@@ -31878,6 +32441,51 @@ index 0000000000000000000000000000000000000000..da5d03f39fed0c12716c349c4a4e7ae1
 +		});
 +	}, 10_000);
 +});
+diff --git a/packages/coding-agent/test/step-schedule.test.ts b/packages/coding-agent/test/step-schedule.test.ts
+index f57f44f62d19000c2fdec54fd45a4ed3fbafd94a..ed8ac17152f5d414acc16170784ccc5e7f36bf14 100644
+--- a/packages/coding-agent/test/step-schedule.test.ts
++++ b/packages/coding-agent/test/step-schedule.test.ts
+@@ -1,6 +1,7 @@
+ import type { AgentMessage } from "@step-harness/agent-core";
+ import { describe, expect, test, vi } from "vitest";
+ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
++import { bindResidentSubagentOwner } from "../src/core/resident-subagent-scope.ts";
+ import {
+ 	continuationPrompt,
+ 	createStepGoalExtension,
+@@ -630,6 +631,32 @@ describe("Step goal extension", () => {
+ 		expect(disabled.commands.size).toBe(0);
+ 	});
+ 
++	test.each(["pause", "clear", "budget 1"])("cancels only the bound parent on /goal %s", async (command) => {
++		const harness = extensionHarness();
++		const peer = extensionHarness();
++		const bind = (ctx: ExtensionContext) => {
++			const stop = vi.fn();
++			bindResidentSubagentOwner(ctx.sessionManager, () => ({
++				owner: {}, approval: false, stop, revoke: vi.fn(), isCurrent: () => true,
++				open: async () => { throw new Error("Not used"); },
++				bindCancellation: () => () => {},
++			}));
++			return stop;
++		};
++		const ownStop = bind(harness.ctx);
++		const peerStop = bind(peer.ctx);
++		await emit(harness, "session_start");
++		await emit(harness, "agent_start");
++		await harness.tools.get("create_goal")?.execute("call-1", {
++			objective: "Keep the synthetic work isolated",
++		}, undefined, undefined, harness.ctx);
++		await emit(harness, "message_end", { message: assistant("stop", 2) });
++		expect(ownStop).not.toHaveBeenCalled();
++		await harness.commands.get("goal")?.(command, harness.ctx);
++		expect(ownStop).toHaveBeenCalledTimes(1);
++		expect(peerStop).not.toHaveBeenCalled();
++	});
++
+ 	test("accepts an inline objective for headless goal edits", async () => {
+ 		const harness = extensionHarness();
+ 		await harness.tools
 diff --git a/packages/coding-agent/test/step-session-wrapper.test.ts b/packages/coding-agent/test/step-session-wrapper.test.ts
 index d553cff452e6a3bd5af306c332e80408e9a19db6..d02f780ce5561ec18c1cb323d763a00472620e11 100644
 --- a/packages/coding-agent/test/step-session-wrapper.test.ts

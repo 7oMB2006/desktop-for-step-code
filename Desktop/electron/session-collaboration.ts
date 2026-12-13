@@ -32,7 +32,9 @@ export class SessionCollaboration {
     private openPreview?: (worker: SessionRuntime, url: string) => unknown,
     private playwrightPreview?: (worker: SessionRuntime, request: Record<string, unknown>, signal?: AbortSignal) => unknown,
     private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> },
-    private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>) {}
+    private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>,
+    private frontend?: (worker: SessionRuntime, data: Record<string, unknown>, signal: AbortSignal | undefined,
+      authorized: () => boolean) => Promise<unknown>) {}
 
   async start() {
     await this.attachments?.clearStale();
@@ -90,6 +92,7 @@ export class SessionCollaboration {
         ...(this.attachments ? ['--tool-override', 'desktop_session_attachments=allow'] : []),
         ...(this.openPreview ? ['--tool-override', 'desktop_open_preview=allow'] : []),
         ...(this.playwrightPreview ? ['--tool-override', 'desktop_playwright=allow'] : []),
+        ...(this.frontend ? ['--tool-override', 'desktop_plugin_frontend=allow'] : []),
         '--tool-override', 'desktop_sessions=allow',
         '--tool-override', 'desktop_read_session=allow',
         '--tool-override', 'desktop_send_message=allow'],
@@ -109,6 +112,8 @@ export class SessionCollaboration {
     requireSource();
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid session request');
     const data = request as Record<string, unknown>;
+    if (data.action === 'plugin-frontend' && this.frontend)
+      return this.frontend(source, data, signal, isAuthorized);
     if (data.action === 'project-source-folders') {
       const sessionId = source.state?.sessionId, rpc = source.rpc;
       if (!this.projectSources || Object.keys(data).length !== 2 || !sessionId || data.sessionId !== sessionId)

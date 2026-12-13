@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Shield, X } from 'lucide-react';
 import type { BrowserBounds, PluginSidebarSnapshot } from './contracts';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
@@ -80,6 +80,11 @@ export function PluginSidebarPanel({ snapshot, open, replaced, overlay, expanded
       style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={title} aria-hidden={!open} inert={!open}>
       <header className="right-panel-header">
         <h2 title={title}>{title}</h2>
+        {selected?.hostPermissions && window.desktop?.pluginSidebarPermissions && context !== undefined
+          && <button type="button" className="icon-button" title={t('宿主权限', 'Host permissions')}
+            aria-label={t('宿主权限', 'Host permissions')}
+            onClick={() => void window.desktop!.pluginSidebarPermissions!(selected.id, context)
+              .catch(() => setError(t('无法打开宿主权限', 'Could not open host permissions')))}><Shield size={16}/></button>}
         <RightPanelWidthControl panel="plugin-sidebar" language={language} value={expanded ? 'fullscreen' : width}
           onChange={onWidthChange} onError={setError}/>
         <RightPanelExpandButton expanded={expanded} language={language} onToggle={onToggleExpanded}/>

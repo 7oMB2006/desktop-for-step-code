@@ -97,7 +97,10 @@ export async function fixtureModel(root) {
         assert.ok(latest?.split(/\r?\n/).includes(`Git branch: ${plan.gitBranch}`),
           'Model did not get the current Git branch');
       }
-      if (results.length) assert.equal(results[0].tool_call_id, plan.id);
+      if (results.length) {
+        assert.equal(results[0].tool_call_id, plan.id);
+        plan.checkResult?.(text(results[0].content));
+      }
       const stream = sse(response, plan.id);
       if (plan.tool && !results.length) {
         assert.ok(tools?.some(tool => tool.function?.name === plan.tool), `Expected native tool ${plan.tool}`);
@@ -140,7 +143,8 @@ export async function fixtureModel(root) {
     errors,
     plan(lane, peer, name, options) {
       const id = `call_${randomUUID().replaceAll('-', '')}`;
-      const prompt = `Resident fixture ${name} ${id}`;
+      const prompt = options?.prompt ?? `Resident fixture ${name} ${id}`;
+      assert.ok(!requests.has(prompt), 'One fixture plan per exact user message');
       const plan = { ...options, id, prompt, requests: 0, token: `${lane.key}-${id} `, seed: lane.seed, peerSeed: peer.seed };
       requests.set(prompt, plan);
       return plan;

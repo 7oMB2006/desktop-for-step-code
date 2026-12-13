@@ -54,7 +54,7 @@ import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
 import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
-import { PLUGIN_HOST_ACCOUNT_FIELD, withPluginHostAccount } from './plugin-host-account';
+import { PLUGIN_HOST_ACCOUNT_FIELD, pluginHostAccount, withPluginHostAccount } from './plugin-host-account';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
 import { isProjectTrustInput, trustProject } from './project-trust';
 import { HookProjects, nextHookWorkspaceGenerations, restoreHookWorkspaceGenerations,
@@ -145,6 +145,12 @@ import { workflowsFromMessages, workflowIsActive } from '../src/workflow-state';
 import { TerminalSessions } from './terminal-sessions';
 import { BrowserTabs, type BrowserHandoff } from './browser-tabs';
 import { PluginFrontends, registerPluginFrontendScheme } from './plugin-frontends';
+import { FrontendFailure, PluginFrontendBroker, type FrontendBinding } from './plugin-frontend-broker';
+import { PluginFrontendIpc, type FrontendAttachment } from './plugin-frontend-ipc';
+import { frontendAccountOperation } from './plugin-frontend-account';
+import { frontendFields, frontendRecord, frontendResult, PluginFrontendAgent } from './plugin-frontend-agent';
+import { PluginFrontendArtifacts } from './plugin-frontend-artifacts';
+import type { FrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 import { PluginSidebarDock } from './plugin-sidebar-dock';
 import type { PluginFrontendAction } from '../src/capabilities';
 import { SiteService, siteId, withSiteMcp } from './site-service';
@@ -278,6 +284,7 @@ let window: BrowserWindow;
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
 let pluginFrontends: PluginFrontends | undefined;
+let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
   startedAt: number; playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
@@ -411,6 +418,7 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
   else { sessionDraft = draft; runtimes.activeId = undefined; startupWorkspaceIssue = undefined; }
   browser?.sync();
   pluginSidebar?.sync();
+  pluginFrontendIpc?.closeInvalid();
 };
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
 function replaceMiniRuntime(worker: SessionRuntime) {
@@ -646,7 +654,10 @@ async function refreshThemePacks() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
-  beforeFrontendReplacement: id => pluginFrontends?.invalidate(id),
+  beforeFrontendReplacement: id => {
+    pluginFrontendIpc?.replacement(id);
+    pluginFrontends?.invalidate(id);
+  },
   onWebuiExit: (instance, port) => pluginSidebar?.closeWebui(instance, port),
   beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
   afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
@@ -814,8 +825,13 @@ const movedSessionEnvironment = () => ({
 async function persistAuth(next: Record<string, unknown>) {
   speech.cancel();
   bvrBridge.invalidate();
-  if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD])
+  if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
     pluginHosts.invalidateAccount();
+    frontendAllowance.cancel();
+    frontendBroker.forgetReads();
+    frontendBroker.invalidate();
+    pluginFrontendIpc?.closeInvalid();
+  }
   try { await vault.save(next); }
   catch (error) {
     await admin.stop();
@@ -1032,7 +1048,8 @@ function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   const queueWorker = runtimes.workers.get(event.runtimeId);
   if (queueWorker?.mobileProposal) return;
-  if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); }
+  if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); pluginFrontendIpc?.closeInvalid(); }
+  if (queueWorker) frontendAgent.event(queueWorker, event);
   notifications.handle(event);
   if (event.desktopHookRunId) {
     const { desktopHookRunId: _runId, ...publicEvent } = event;
@@ -1410,6 +1427,169 @@ const pluginHostProvider = new StepPluginHostProvider(runtimes, () => appliedAut
     () => officialAccountChanging || quitting || quitPending,
     (input, init) => net.fetch(input instanceof URL ? input.href : String(input), init),
     details => crashLog.record('plugin-host-image-provider', new Error('Plugin host image provider failed'), details));
+const frontendAllowance = new AccountAllowanceService(() => appliedAuthData,
+  (input, init) => net.fetch(input instanceof URL ? input.href : String(input), init));
+const frontendAgent = new PluginFrontendAgent(runtimes);
+const frontendArtifacts = new PluginFrontendArtifacts(join(app.getPath('userData'), 'plugin-frontend-artifacts'));
+let frontendConsentPending = false;
+const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (binding, permission, description, signal) => {
+  if (!binding.current() || window.isDestroyed() || !window.isVisible()) return false;
+  if (frontendConsentPending) throw new FrontendFailure('BUSY');
+  const zh = preferences.language === 'zh';
+  const usage = permission.startsWith('model.')
+    ? zh ? '这次调用可能计费；不会自动切换账号或渠道。' : 'This request may incur charges. The account and billing route will not change.'
+    : permission.startsWith('account.')
+      ? zh ? '只读授权，不允许调用模型。保持同一安装、账户和工作区时可复用，直到撤销或退出。'
+        : 'Read only; no model calls. Reusable for this installation, account and workspace until revoked or Desktop exits.'
+      : zh ? '仅允许执行下方这一次操作。' : 'Allow only the operation shown below.';
+  frontendConsentPending = true;
+  try {
+    const result = await dialog.showMessageBox(window, {
+      type: 'question', title: zh ? '插件前端授权' : 'Plugin frontend permission',
+      message: `${binding.label} (${binding.pluginId}/${binding.entry}) · ${permission}`,
+      detail: `${usage}\n\n${description}`,
+      buttons: zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0, signal,
+    });
+    return result.response === 1;
+  } finally { frontendConsentPending = false; }
+}, (binding, request) => {
+  if (request.permission === 'agent.frontend') {
+    const result = frontendResult(request.input);
+    const respond = frontendBroker.response(binding.viewId, result.job, result.artifact);
+    const { job: _job, artifact: _artifact, ...value } = result;
+    const description = JSON.stringify({ ...value, ...(respond.bytes && { generatedWavBytes: respond.bytes.length }) });
+    return {
+      description: `Return this result to the Agent operation in the current conversation:\n${description}`,
+      invoke: async signal => {
+        if (respond.bytes) {
+          await frontendArtifacts.deliver(respond.bytes, () => !signal.aborted && respond.current(),
+            file => respond({ ...value, attachments: [file] }));
+        } else respond(value);
+        return { delivered: true };
+      },
+    };
+  }
+  if (request.permission.startsWith('agent.'))
+    return frontendAgent.operation(request, runtimes.active, binding.current,
+      `${binding.label} (${binding.pluginId}/${binding.entry})`, async signal => {
+      const result = await dialog.showOpenDialog(window, {
+        title: preferences.language === 'zh' ? '选取交给当前 Agent 的文件' : 'Select files for the current Agent',
+        properties: ['openFile', 'multiSelections'],
+      });
+      signal.throwIfAborted();
+      if (result.filePaths.length > 8 || result.filePaths.some(path => path.length > 1024))
+        throw new FrontendFailure('INVALID_REQUEST');
+      return result.canceled ? [] : result.filePaths;
+    });
+  return frontendAccountOperation(request, pluginHostAccount(appliedAuthData), runtimes.active,
+    pluginHostProvider, frontendAllowance, providerFetch, preferences.language);
+});
+
+function frontendAttachment(target: { pluginId: string; instance: string; fingerprint: string },
+  entry: string, label: string, declaration: FrontendCapabilities | undefined): FrontendAttachment | undefined {
+  const bridge = pluginFrontendIpc;
+  if (!bridge || !declaration) return;
+  const worker = runtimes.active, rpc = worker?.rpc, sessionId = worker?.state?.sessionId;
+  const owner = browserOwner(sessionDraft, worker);
+  const cwd = sessionDraft?.workspace ?? worker?.cwd ?? preferences.workspace;
+  const account = pluginHostAccount(appliedAuthData);
+  const credential = appliedAuthData.step;
+  const current = () => !quitting && !quitPending && !officialAccountChanging
+    && owner === browserOwner(sessionDraft, runtimes.active)
+    && cwd === (sessionDraft?.workspace ?? runtimes.active?.cwd ?? preferences.workspace)
+    && worker === runtimes.active && rpc === worker?.rpc && sessionId === worker?.state?.sessionId
+    && (!worker || worker.status === 'connected' && !worker.stopping)
+    && credential === appliedAuthData.step && (!account || !!pluginHostAccount(appliedAuthData));
+  return (id, contents, address) => {
+    if (!current()) throw new Error('capability:stale');
+    const binding: FrontendBinding = { ...target, viewId: id, entry, label, declaration, current, emit: () => {},
+      ...(account && { readScope: { accountId: account.binding.id,
+        channel: account.binding.channel, region: account.binding.region, workspace: cwd ? pathKey(cwd) : '' } }) };
+    bridge.attach(id, contents, address, binding);
+  };
+}
+
+async function openFrontendForAgent(source: SessionRuntime, data: Record<string, unknown>,
+  parentSignal: AbortSignal | undefined, authorized: () => boolean) {
+  const sessionId = source.state?.sessionId, rpc = source.rpc, cwd = source.cwd, dock = pluginSidebar;
+  if (data.operation === 'respond') {
+    if (!frontendRecord(data) || Object.keys(data).some(key => !['action', 'operation', 'result'].includes(key))
+      || !sessionId || !authorized() || source !== runtimes.active || !source.runActive || source.stopping
+      || source.mutating || source.remoteAttached || quitting || quitPending)
+      throw new Error('No active plugin frontend delivery');
+    return frontendAgent.respond(source, data.result, parentSignal ?? AbortSignal.timeout(60_000), async (plugin, value, lifetime) => {
+      if (!authorized() || !window.isVisible() || frontendConsentPending) throw new FrontendFailure('BUSY');
+      const zh = preferences.language === 'zh';
+      frontendConsentPending = true;
+      try {
+        const answer = await dialog.showMessageBox(window, {
+          type: 'question', title: zh ? '允许将此结果返回插件？' : 'Allow returning this result to the plugin?',
+          message: plugin,
+          detail: JSON.stringify(value, null, 2),
+          buttons: zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0,
+          signal: AbortSignal.any([lifetime, AbortSignal.timeout(60_000)]),
+        });
+        return authorized() && answer.response === 1;
+      } finally { frontendConsentPending = false; }
+    });
+  }
+  if (!dock || !sessionId || !frontendRecord(data) || Object.keys(data).some(key => !['action', 'operation', 'pluginId', 'entry', 'fields'].includes(key))
+    || typeof data.pluginId !== 'string' || !/^[\w-]{1,100}$/u.test(data.pluginId)
+    || typeof data.entry !== 'string' || !/^[\w-]{1,64}$/u.test(data.entry)
+    || (data.operation !== 'open' && data.operation !== 'update' && data.operation !== 'request'))
+    throw new Error('Invalid plugin frontend request');
+  const signal = AbortSignal.any([AbortSignal.timeout(120_000), ...(parentSignal ? [parentSignal] : [])]);
+  const context = dock.snapshot().context;
+  const current = () => !signal.aborted && authorized()
+    && !quitting && !quitPending && !updateInstalling && !settingsMutation && !capabilityGate.active
+    && pluginSidebar === dock && dock.snapshot().context === context && runtimes.active === source
+    && source.rpc === rpc && source.cwd === cwd && source.state?.sessionId === sessionId
+    && source.status === 'connected' && source.runActive && !source.remoteAttached
+    && !source.stopping && !source.mutating && !source.cronGated && !hasScheduledCron(source.cron)
+    && !frontendAgent.fromFrontend(source);
+  if (!current()) throw new Error('The frontend tool requires a local foreground Agent turn');
+  const fields = frontendFields(data.fields ?? {});
+  const catalog = await capabilityService.desktopCatalog();
+  const plugin = catalog.plugins.find(plugin => plugin.id === data.pluginId);
+  const pkg = plugin?.package;
+  const webui = data.entry === 'webui', entry = pkg?.frontends?.find(entry => entry.id === data.entry);
+  const host = webui ? pkg?.webui?.host : entry?.host;
+  if (!plugin || !pkg || pkg.provenance !== 'recorded' || !host?.permissions.includes('agent.frontend')
+    || !webui && !entry?.surfaces.includes('sidebar')) throw new Error('The verified plugin does not declare this frontend operation');
+  const label = `${plugin.name} · ${data.entry}`;
+  const zh = preferences.language === 'zh';
+  if (!current() || frontendConsentPending) throw new Error('The frontend operation is no longer available');
+  frontendConsentPending = true;
+  try {
+    const answer = await dialog.showMessageBox(window, {
+      type: 'question', title: zh ? '允许 Agent 操作插件页面？' : 'Allow Agent to use this plugin frontend?',
+      message: `${label} (${plugin.id}/${data.entry})`, detail: `${data.operation}\n${JSON.stringify(fields, null, 2)}`,
+      buttons: zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0, signal,
+    });
+    if (answer.response !== 1) return { delivered: false, reason: 'denied' };
+  } finally { frontendConsentPending = false; }
+  if (!current()) throw new Error('The session changed while awaiting permission');
+  let id: string | undefined;
+  if (webui) {
+    const target = await capabilityService.webuiOpen(pkg.ref);
+    const attach = frontendAttachment(target, 'webui', label, target.host);
+    if (!current() || !attach) throw new Error('The managed frontend changed');
+    id = (await dock.openWebui(context, target, current, WebContentsView,
+      { preload: join(__dirname, 'plugin-frontend-preload.cjs'), attach })).activeId;
+  } else {
+    const target = await capabilityService.frontendTarget(pkg.ref, data.entry);
+    const attach = frontendAttachment(target, data.entry, label, target.entry.host);
+    if (!current() || !attach || !pluginFrontends) throw new Error('The package frontend changed');
+    await pluginFrontends.open(target, 'sidebar', window, current, dock.sidebar(context), attach);
+    id = dock.snapshot().activeId;
+  }
+  const view = id && frontendBroker.lookup(id);
+  if (!id || !current() || !view || view.binding.pluginId !== plugin.id
+    || view.binding.entry !== data.entry || view.binding.instance !== pkg.installationId)
+    throw new Error('The bound frontend is no longer available');
+  emit({ type: 'desktop_plugin_frontend_reveal', owner: dock.snapshot().owner, id });
+  return frontendBroker.present(id, { id: randomUUID(), status: data.operation, fields }, signal);
+}
 const pluginHosts = new PluginHostLauncher({ root: dataRoot, pool: runtimes, capabilities: capabilityService,
   provider: pluginHostProvider,
   language: () => preferences.language,
@@ -2414,7 +2594,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
-  localSessionSources);
+  localSessionSources, openFrontendForAgent);
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -3978,6 +4158,21 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (surface !== 'main' || !pluginSidebar) throw new Error('capability:frontend-context');
       pluginSidebar.sync();
       return pluginSidebar.snapshot();
+    case 'pluginSidebarPermissions': {
+      if (surface !== 'main' || !pluginSidebar || !pluginFrontendIpc || typeof args[0] !== 'string'
+        || !Number.isSafeInteger(args[1]) || quitting || quitPending)
+        throw new Error('capability:frontend-context');
+      pluginSidebar.assertContext(args[1]);
+      const snapshot = pluginSidebar.snapshot();
+      if (snapshot.activeId !== args[0] || !snapshot.tabs.some(tab => tab.id === args[0] && tab.hostPermissions))
+        throw new Error('capability:frontend-context');
+      pluginFrontendIpc.permissionsMenu(args[0], window);
+      return;
+    }
+    case 'pluginSidebarDismissHost':
+      if (surface !== 'main' || !pluginSidebar || typeof args[0] !== 'string' || !Number.isSafeInteger(args[1]))
+        throw new Error('capability:frontend-context');
+      return pluginSidebar.dismissHost(args[0], args[1], () => frontendBroker.revoke(args[0]));
     case 'pluginSidebarLayout':
       if (surface !== 'main' || !pluginSidebar || !Number.isSafeInteger(args[1]))
         throw new Error('capability:frontend-context');
@@ -5546,7 +5741,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (blocked()) throw new Error('capability:busy');
         const current = () => !blocked() && pluginSidebar === dock && !parent.isDestroyed()
           && rendererGenerations.get(parent.webContents.id) === generation;
-        return await dock.openWebui(context, target, current, WebContentsView);
+        const attach = frontendAttachment(target, 'webui', target.title, target.host);
+        return await dock.openWebui(context, target, current, WebContentsView,
+          attach && { preload: join(__dirname, 'plugin-frontend-preload.cjs'), attach });
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
     }
     case 'pluginFrontend': {
@@ -5588,7 +5785,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         };
         if (!current()) throw new Error('capability:stale');
         const sidebar = context === undefined ? undefined : dock!.sidebar(context);
-        return await frontends.open(target, input.surface, parent, current, sidebar);
+        return await frontends.open(target, input.surface, parent, current, sidebar,
+          frontendAttachment(target, target.entry.id, `${target.plugin} · ${target.entry.title}`, target.entry.host));
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
     }
     case 'pluginDocument': {
@@ -6346,6 +6544,7 @@ else app.whenReady().then(async () => {
   pluginFrontends = new PluginFrontends(join(__dirname, 'plugin-frontend-preload.cjs'), () => {
     if (!window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
   }, backgroundAcceptance);
+  pluginFrontendIpc = new PluginFrontendIpc(frontendBroker, () => preferences.language);
   sitePreview = new SitePreview(window);
   const windowState = () => window.webContents.send('runtime-event', { type: 'desktop_window_state', maximized: window.isMaximized(), fullscreen: window.isFullScreen(), focused: window.isFocused() });
   window.on('maximize', windowState);
@@ -6611,6 +6810,7 @@ else app.whenReady().then(async () => {
     const execute = () => diagnoseCapabilityMutation(method, args[0], async markCapabilityPhase => {
       if (method === 'quitRespond' || method === 'windowControl' || method === 'appBuildInfo'
         || method === 'browserLayout' || method === 'pluginSidebarList' || method === 'pluginSidebarLayout'
+        || method === 'pluginSidebarPermissions' || method === 'pluginSidebarDismissHost'
         || method === 'listFeedbackTurns' || method === 'previewFeedback' || method === 'saveFeedback') return handle(method, args, surface);
       if (method === 'webRemoteState'
         || (method === 'webRemoteAction' && ['stop', 'revoke', 'reject'].includes(parseWebRemoteAction(args[0]).type)))

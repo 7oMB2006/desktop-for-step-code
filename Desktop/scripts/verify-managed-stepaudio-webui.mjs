@@ -13,6 +13,7 @@ const app = await realpath(process.env.DESKTOP_VERIFY_MAIN);
 const source = await realpath(process.env.DESKTOP_STEPAUDIO_PACKAGE);
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? 'output/playwright/stepaudio-webui');
 const verifyVoiceOnboarding = process.argv.includes('--verify-voice-onboarding');
+const verifyLegacyColdStart = process.argv.includes('--verify-legacy-cold-start');
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-stepaudio-managed-')));
 const runtime = join(profile, 'step-runtime');
 const market = join(profile, 'market');
@@ -172,6 +173,21 @@ try {
   guest.setDefaultTimeout(15000);
   guest.on('pageerror', error => errors.push(error.message));
   await guest.waitForFunction(() => location.hash === '' && Boolean(sessionStorage.getItem('stepaudio-webui-token')));
+  if (verifyLegacyColdStart) {
+    assert.equal(manifest.version, '0.4.2');
+    await guest.locator('#tab-settings').waitFor();
+    const observed = await guest.evaluate(async () => {
+      const response = await fetch('/api/status', {
+        headers: { 'x-stepaudio-token': sessionStorage.getItem('stepaudio-webui-token') },
+      });
+      const status = await response.json();
+      return { configured: status.configured, cards: document.querySelectorAll('.voice-card').length,
+        settingsVisible: !document.querySelector('#tab-settings').hidden, hostBridge: typeof globalThis.dfscHost };
+    });
+    assert.deepEqual(observed, { configured: false, cards: 0, settingsVisible: true, hostBridge: 'undefined' });
+    await writeJson(join(output, 'legacy-cold-start.json'), { version: manifest.version, app, ...observed });
+    console.log('Verified original StepAudio 0.4.2: empty configuration opens settings, not voice cards.');
+  }
   if (verifyVoiceOnboarding) {
     await guest.locator('.voice-card').first().waitFor();
     assert.ok(await guest.locator('.voice-card').count() > 20, 'Unconfigured installs can browse built-in voices');

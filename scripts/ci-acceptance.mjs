@@ -209,6 +209,8 @@ export const localOnly = [
   'verify-stepaudio-release.mjs',
   // Requires the independent managed StepAudio package from its own repository.
   'verify-managed-stepaudio-webui.mjs',
+  // Actual pinned marketplace payloads; verified separately from the broker/unit fixtures.
+  'verify-plugin-frontend-capabilities.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',

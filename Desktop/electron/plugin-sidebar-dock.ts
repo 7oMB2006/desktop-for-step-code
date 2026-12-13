@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { BrowserBounds, PluginSidebarSnapshot } from '../src/contracts';
 import { browserBounds } from './browser-policy';
 import type { FrontendSidebar } from './plugin-frontends';
+import type { FrontendAttachment } from './plugin-frontend-ipc';
 
 type DockTab = PluginSidebarSnapshot['tabs'][number] & {
   owner: string;
@@ -70,13 +71,15 @@ export class PluginSidebarDock {
       revision: this.revision, owner: this.owner || undefined, context: this.context,
       activeId: this.selected.get(this.owner),
       tabs: [...this.tabs.values()].filter(tab => tab.owner === this.owner)
-        .map(({ id, installationId, entry, title, loading, error, managedTarget }) =>
-          ({ id, installationId, entry, title, loading, error, ...(managedTarget && { managed: true as const }) })),
+        .map(({ id, installationId, entry, title, loading, error, managedTarget, hostPermissions }) =>
+          ({ id, installationId, entry, title, loading, error, ...(managedTarget && { managed: true as const }),
+            ...(hostPermissions && { hostPermissions }) })),
     };
   }
 
   async openWebui(expected: number, target: { instance: string; fingerprint: string; port: number; url: string;
-    title: string; ticket: string }, current: () => boolean, View: typeof WebContentsView) {
+    title: string; ticket: string }, current: () => boolean, View: typeof WebContentsView,
+    bridge?: { preload: string; attach: FrontendAttachment }) {
     if (!current()) throw new Error('capability:frontend-context');
     const sidebar = this.sidebar(expected);
     const existing = [...this.tabs.values()].find(tab => tab.owner === this.owner && tab.installationId === target.instance
@@ -94,6 +97,7 @@ export class PluginSidebarDock {
     url.hash = `dfsc-ticket=${target.ticket}`;
     const view = new View({ webPreferences: {
       partition: `plugin-webui:${id}`, nodeIntegration: false, nodeIntegrationInSubFrames: false,
+      ...(bridge && { preload: bridge.preload, additionalArguments: ['--dfsc-frontend-host-v1'] }),
       sandbox: true, contextIsolation: true, webSecurity: true, navigateOnDragDrop: false,
       disableDialogs: true, disableHtmlFullscreenWindowResize: true,
     } });
@@ -125,8 +129,10 @@ export class PluginSidebarDock {
       });
       contents.on('will-redirect', (event, address) => { if (!sameOrigin(address)) event.preventDefault(); });
       contents.on('render-process-gone', () => { const tab = this.tabs.get(id); if (tab) this.destroy([tab]); });
-      sidebar.open(view, { id, installationId: target.instance, entry: 'webui', title: target.title });
+      sidebar.open(view, { id, installationId: target.instance, entry: 'webui', title: target.title,
+        ...(bridge && { hostPermissions: true as const }) });
       this.tabs.get(id)!.managedTarget = { fingerprint: target.fingerprint, port: target.port };
+      bridge?.attach(id, contents, url.href);
       await contents.loadURL(url.href);
       if (!current() || !this.tabs.has(id)) throw new Error('capability:frontend-context');
       sidebar.select(contents);
@@ -141,6 +147,14 @@ export class PluginSidebarDock {
 
   closeWebui(instance: string, port: number) {
     this.destroy([...this.tabs.values()].filter(tab => tab.installationId === instance && tab.managedTarget?.port === port));
+  }
+
+  dismissHost(id: string, expected: number, revoke: () => void) {
+    this.assertContext(expected);
+    const tab = this.tabs.get(id);
+    if (this.selected.get(this.owner) !== id || !tab?.hostPermissions) return;
+    revoke();
+    this.destroy([tab]);
   }
 
   sidebar(expected: number): FrontendSidebar {

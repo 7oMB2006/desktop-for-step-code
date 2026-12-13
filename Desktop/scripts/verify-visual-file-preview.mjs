@@ -177,8 +177,16 @@ try {
     await button('选择打开方式').click();
     const menu = page.getByRole('menu', { name: '打开方式', exact: true });
     await menu.getByRole('menuitemradio', { name: '系统默认应用', exact: true }).waitFor();
-    assert.equal(await menu.getByRole('menuitemradio', { name: '文件预览', exact: true }).getAttribute('aria-checked'), 'true');
+    const selectedOption = menu.getByRole('menuitemradio', { name: '文件预览', exact: true });
+    assert.equal(await selectedOption.getAttribute('aria-checked'), 'true');
+    // AppMenu moves focus on the next animation frame, after it becomes visible.
+    await page.waitForFunction(() => document.activeElement?.matches(
+      '.app-menu[aria-label="打开方式"]:popover-open [role="menuitemradio"][aria-checked="true"]'));
     await page.keyboard.press('Escape');
+    await menu.waitFor({ state: 'hidden' });
+    assert.equal(await panel.getAttribute('aria-hidden'), 'false', 'dismissing the open-with menu keeps file preview open');
+    assert.equal(await button('选择打开方式').evaluate(element => element === document.activeElement), true,
+      'dismissing the open-with menu restores focus to its trigger');
   }
   assert.deepEqual(await app.evaluate(() => globalThis.visualPreviewFixture.opens), [], 'fallback must not launch an external app');
 

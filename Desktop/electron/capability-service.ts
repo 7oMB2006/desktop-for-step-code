@@ -29,7 +29,8 @@ import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioS
   stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 
-type WebuiLaunch = { instance: string; fingerprint: string; port: number; ticket: string; url: string; title: string };
+type WebuiLaunch = { pluginId: string; instance: string; fingerprint: string; port: number; ticket: string;
+  url: string; title: string; host?: import('../src/plugin-frontend-capabilities.mjs').FrontendCapabilities };
 type TargetAction<T> = (context: { catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
   descriptor: ConfigurationDescriptor; scope: PackageReadScope }) => Promise<T>;
 
@@ -426,7 +427,7 @@ export class CapabilityService {
   webuiOpen(ref: string) { return this.enqueue(() => this.controlWebui(ref)); }
   private controlWebui(ref: string): Promise<WebuiLaunch>;
   private controlWebui(ref: string, input: PluginWebuiServiceAction): Promise<PluginWebuiServiceState>;
-  private async controlWebui(ref: string, input?: PluginWebuiServiceAction) {
+  private async controlWebui(ref: string, input?: PluginWebuiServiceAction): Promise<WebuiLaunch | PluginWebuiServiceState> {
     let started: string | undefined;
     try {
       return await this.withTarget(ref, false, async ({ plugin, descriptor }) => {
@@ -456,7 +457,8 @@ export class CapabilityService {
           launched = await this.webuiServices.ticket(instance, fingerprint);
         }
         if (!launched) throw new Error('capability:webui-offline');
-        return { instance, fingerprint, port: launched.port, ticket: launched.ticket, title: plugin.name,
+        return { pluginId: id, instance, fingerprint, port: launched.port, ticket: launched.ticket, title: plugin.name,
+          host: webui.host,
           url: `http://127.0.0.1:${launched.port}${webui.path}` };
       });
     } catch (error) {

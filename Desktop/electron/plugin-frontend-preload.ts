@@ -1,6 +1,28 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { FrontendEvent, FrontendPermission } from '../src/plugin-frontend-capabilities.mjs';
 
-if (process.isMainFrame) contextBridge.exposeInMainWorld('dfscFrontend', Object.freeze({
+if (process.isMainFrame && process.argv.includes('--dfsc-frontend-host-v1')) {
+  const listeners = new Set<(event: FrontendEvent) => void>();
+  ipcRenderer.on('dfsc-frontend-host-event-v1', (_event, value: FrontendEvent) => {
+    for (const listener of listeners) {
+      try { listener(value); } catch { /* Isolate page subscribers. */ }
+    }
+  });
+  contextBridge.exposeInMainWorld('dfscHost', Object.freeze({
+    version: 1,
+    context: () => ipcRenderer.invoke('dfsc-frontend-host-v1', 'context'),
+    invoke: (id: string, permission: FrontendPermission, input: unknown) =>
+      ipcRenderer.invoke('dfsc-frontend-host-v1', 'invoke', { version: 1, id, permission, input }),
+    cancel: (id: string) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'cancel', id),
+    subscribe: (listener: (event: FrontendEvent) => void) => {
+      if (typeof listener !== 'function' || listeners.size >= 8) return () => {};
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  }));
+}
+
+if (process.isMainFrame && location.protocol === 'dfsc-frontend:') contextBridge.exposeInMainWorld('dfscFrontend', Object.freeze({
   getWindow: () => ipcRenderer.invoke('dfsc-frontend-window'),
   moveTo: (x: number, y: number) => {
     if (Number.isFinite(x) && Number.isFinite(y)) ipcRenderer.send('dfsc-frontend-move', x, y);

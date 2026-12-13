@@ -9,6 +9,7 @@ import { digest, object, optionalFile, packageFingerprint, packagePath, plainFil
 import { verifyPackage } from './plugin-read-scope.mjs';
 import { readPluginHooks } from './plugin-hooks.mjs';
 import { FRONTEND_HTML_LIMIT, parseFrontends } from './plugin-frontend-package.mjs';
+import { parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 
 const backgroundPluginId = 'custom-background';
 const backgroundProvider = 'custom-background-v1';
@@ -149,8 +150,8 @@ function parseRequirements(value) {
   return requirements;
 }
 export function parseWebui(value) {
-  onlyKeys(value, ['port', 'path', 'guide', 'auth', 'managedEntry']);
-  const { port, path = '/', guide, auth, managedEntry } = value;
+  onlyKeys(value, ['port', 'path', 'guide', 'auth', 'managedEntry', 'host']);
+  const { port, path = '/', guide, auth, managedEntry, host } = value;
   if (!Number.isInteger(port) || port < 1 || port > 65535
     || typeof path !== 'string' || path.length > 256 || /[^/a-zA-Z0-9_.~-]/u.test(path)
     || !/^\/(?:[a-zA-Z0-9_.~-]+\/)*[a-zA-Z0-9_.~-]*$/u.test(path)
@@ -158,7 +159,9 @@ export function parseWebui(value) {
     || auth !== 'local-ticket-v1' || typeof managedEntry !== 'string'
     || !/^dist\/[a-zA-Z0-9_-]{1,100}\.mjs(?![\s\S])/u.test(managedEntry))
     throw new PluginFileError('invalid-presentation');
-  return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry };
+  const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
+  if (host !== undefined && !declared) throw new PluginFileError('invalid-presentation');
+  return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry, ...(declared && { host: declared }) };
 }
 
 export function parsePresentation(value) {

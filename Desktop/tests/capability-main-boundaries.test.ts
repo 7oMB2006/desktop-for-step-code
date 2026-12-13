@@ -552,6 +552,7 @@ test('plugin frontend and dock IPC are only dispatched from the trusted main fra
   const request = { action: 'list', ref: 'installed-plugin' };
   const methods: [string, unknown[]][] = [
     ['pluginFrontend', [request]], ['pluginSidebarList', []], ['pluginSidebarLayout', [null, 0]],
+    ['pluginSidebarPermissions', ['guest', 1]], ['pluginSidebarDismissHost', ['guest', 1]],
   ];
   for (const [method, args] of methods) {
     await assert.rejects(f.miniRead(method, ...args), /main window/);
@@ -573,6 +574,8 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     const quitting = false, quitPending = false, settingsMutation = false, updateInstalling = false;
     const rendererGenerations = { get: () => state.generation };
     const capabilityGate = { get active() { return state.busy; } };
+    const frontendAttachment = () => undefined;
+    const pluginFrontendIpc = { replacement: id => state.retired.push(id) };
     return {
       invoke: async (surface, args) => { ${clause.statements.map(statement => statement.getText(file)).join('\n')} },
       replace: ${replacement.initializer.getText(file)},
@@ -580,8 +583,9 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
   `));
   const request = { action: 'open', ref: 'installed-plugin', entry: 'workbench', surface: 'sidebar', context: 7 };
   for (const change of ['none', 'replacement', 'navigation', 'renderer', 'mutation']) {
-    const state = { generation: 1, context: 7, busy: false };
-    const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified' };
+    const state = { generation: 1, context: 7, busy: false, retired: [] as string[] };
+    const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified',
+      plugin: 'Sample', entry: { id: request.entry, title: 'Workbench' } };
     let release!: (value: typeof target) => void;
     const verified = new Promise<typeof target>(resolve => { release = resolve; });
     const window = { webContents: { id: 1 }, isDestroyed: () => false }, sidebar = {};
@@ -623,6 +627,7 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
       assert.equal(launches, 1);
       assert.equal(recheck?.(), true);
       f.replace(target.pluginId);
+      assert.deepEqual(state.retired, [target.pluginId], 'Broker retirement is part of the replacement boundary');
       assert.equal(recheck?.(), false, 'native launch must also be able to detect a late replacement');
     } else {
       await assert.rejects(opening, change === 'navigation' ? /capability:frontend-context/ : /capability:stale/);

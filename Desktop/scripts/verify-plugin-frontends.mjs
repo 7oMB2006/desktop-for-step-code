@@ -276,9 +276,10 @@ async function verifyBridge(page) {
   assert.deepEqual(await page.evaluate(() => ({
     require: typeof globalThis.require, process: typeof globalThis.process,
     desktop: typeof globalThis.desktop, ipcRenderer: typeof globalThis.ipcRenderer,
+    host: typeof globalThis.dfscHost,
     methods: Object.keys(globalThis.dfscFrontend ?? {}).sort(),
   })), {
-    require: 'undefined', process: 'undefined', desktop: 'undefined', ipcRenderer: 'undefined',
+    require: 'undefined', process: 'undefined', desktop: 'undefined', ipcRenderer: 'undefined', host: 'undefined',
     methods: ['close', 'getWindow', 'moveTo', 'setInputShape'],
   });
   const nativeDialogsDisabled = await desktop.evaluate(({ webContents }, url) =>

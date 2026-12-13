@@ -36,11 +36,16 @@ let region = 'cn', sequence = 0, phase = 'launch', app, page;
 const errors = [], transportErrors = [], calls = [], chatCalls = [];
 const plainPrompt = 'Reply without the unavailable plugin';
 const plainReply = 'Ordinary chat remains available.';
+const runtimeDateReminder = /^<system-reminder>\nCurrent runtime context\. This snapshot supersedes earlier runtime-context snapshots\.\n(?:Git: the working directory is not inside a git repository\.\n)?Today's date: \d{4}-\d{2}-\d{2}\. Use this date over any earlier date in the system prompt\.\n<\/system-reminder>$/u;
+const messageText = content => typeof content === 'string' ? content
+  : Array.isArray(content) && content.every(part => part.type === 'text') ? content.map(part => part.text).join('\n') : '';
 let heldResponse;
 const server = createServer(async (request, response) => {
+  let check = 'official route';
   try {
     const url = new URL(new URL(request.url, 'http://fixture').searchParams.get('url'));
     assert.ok(['api.stepfun.com', 'api.stepfun.ai'].includes(url.hostname), 'Only official fixture routes are accepted');
+    check = 'account bearer';
     assert.equal(request.headers.authorization, `Bearer ${keys[region]}`);
     response.setHeader('content-type', 'application/json');
     if (url.pathname.endsWith('/models')) {
@@ -50,15 +55,24 @@ const server = createServer(async (request, response) => {
     } else if (url.pathname.endsWith('/accounts')) {
       response.end(JSON.stringify({ object: 'account', type: 'prepaid', balance: 12 }));
     } else {
+      check = 'completion route';
       assert.equal(url.pathname, '/v1/chat/completions');
       assert.equal(url.hostname, region === 'cn' ? 'api.stepfun.com' : 'api.stepfun.ai');
+      check = 'completion payload';
       let raw = '';
       for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 128 * 1024); }
       const body = JSON.parse(raw);
       assert.equal(body.model, 'step-5-preview');
       if (body.stream === true) {
+        check = 'ordinary chat phase';
         assert.equal(phase, 'ordinary chat after failed plugin startup');
-        assert.match(JSON.stringify(body.messages.at(-1).content), /Reply without the unavailable plugin/);
+        check = 'ordinary chat prompt';
+        const last = body.messages.at(-1);
+        const hasRuntimeDate = last?.role === 'user' && runtimeDateReminder.test(messageText(last.content));
+        const actual = body.messages.at(hasRuntimeDate ? -2 : -1);
+        assert.equal(actual?.role, 'user');
+        assert.ok(messageText(actual.content).includes(plainPrompt));
+        check = 'ordinary chat tool exclusion';
         assert.ok(!body.tools?.some(tool => /dfsc-host-example|host_context|summarize_text/.test(tool.function.name)));
         chatCalls.push({ region });
         response.setHeader('content-type', 'text/event-stream');
@@ -77,7 +91,7 @@ const server = createServer(async (request, response) => {
       else response.end(JSON.stringify({ choices: [{ message: { content: `Isolated summary: ${text}` } }] }));
     }
   } catch {
-    transportErrors.push('Fixture rejected an unexpected route, account or payload');
+    transportErrors.push(`Fixture rejected ${check}`);
     if (!response.headersSent) response.writeHead(500);
     response.end('{}');
   }
@@ -336,6 +350,11 @@ try {
   assertPrivate([initial, before, after, replaced, await settings(), await page.locator('body').innerText()]);
   assert.deepEqual(errors, []);
   assert.deepEqual(transportErrors, []);
+  await writeFile(join(output, 'result.json'), JSON.stringify({
+    passed: true, packaged: Boolean(process.env.DESKTOP_VERIFY_EXE), platform: process.platform, arch: process.arch,
+    denial: true, pendingCancellation: true, inFlightCancellation: true, accountReplacement: true,
+    staleLaunchDenied: true, providerCalls: calls.length, ordinaryChatCalls: chatCalls.length,
+  }, null, 2) + '\n');
   console.log('Production Electron authorization passed: real SDK/native consumer, versioned confirmation and reload restoration, production denial/approval, MCP pending/in-flight cancellation, per-launch reuse and account replacement. Only isolated loopback provider requests were made; no real account or paid model.');
 } catch (error) {
   console.error(`Host authorization failure during ${phase}`);

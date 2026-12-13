@@ -348,6 +348,38 @@ assigns new destination IDs; it is not the lossless rollback mechanism.
   The preceding package iteration, exact replay and diagnostic output are
   retained; no historical artifact was removed.
 
+### Separate candidate CI
+
+The candidate-only workflow builds the pinned public tree on Windows x64 and
+macOS ARM64 and runs `step-plugins` and `step-session-wrapper` without waiving
+their assertions. The seven Windows failures were fixture defects: default
+storage and resource IDs assumed POSIX paths, the Git clone did not pin the
+updated fixture's line endings, and session-root checks used hard-coded
+separators. The repaired suite requires native path containment, keeps the
+legacy `.pi` rejection, and checks both the exact updated bytes and Git revision.
+
+The jobs publish separate provenance and behavior receipts, never a v018 or
+release receipt. Windows exercises the same evaluation package's bundled host
+for session isolation, reviewed MCP leases, child tasks and image rollback; a
+separate Electron check exercises the #319 host authorization contract on that
+package. On macOS the native shell test verifies detached descendant
+cancellation and peer survival. macOS resident admission and forced host-death
+recovery are not part of that shell result and remain unqualified.
+
+Local Windows x64: exact tree `0d19244ce60dbc3564ec224840faeb2906f2ca7a`
+replayed from the public Git remote. The offline build, native typecheck,
+Node-mode check, and both repaired suites (41 tests) passed. The separate
+Electron run exercised the real SDK consumer with synthetic accounts:
+denial, pending and in-flight cancellation, account replacement, old
+launch rejection, and ordinary chat with a failed hosted tool. It exposed
+two candidate differences: an admitted empty session needed a durable
+header before account-driven reconnection, and the model received the
+upstream date reminder after the user message. New admitted lanes now write
+their header with exclusive creation; the fixture accounts for only the
+specific reminder and keeps its tool-exclusion and account assertions.
+This verifies #319's host-authorization contract, not every frontend task
+flow, nor Electron issuance of cross-lane shared MCP grants.
+
 ### Design and acceptance still open
 
 The candidate is buildable and has narrow Windows package evidence. This

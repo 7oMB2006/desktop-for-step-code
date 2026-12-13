@@ -1,0 +1,153 @@
+name: Public Step Code candidate
+
+on:
+  pull_request:
+    paths:
+      - 'patches/public-e1f1f19/**'
+      - 'scripts/ci-public-step-code.mjs'
+      - 'Desktop/**'
+      - '.github/workflows/public-step-code-candidate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-step-code-candidate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Candidate build and native checks (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: x64
+            target: win32-x64
+          - os: macos-15
+            arch: arm64
+            target: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      HUSKY: '0'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      CANDIDATE: ${{ runner.temp }}/dfsc-public-candidate
+      EVIDENCE: ${{ runner.temp }}/dfsc-public-evidence
+      npm_config_canvas_local_prebuilds: ${{ runner.temp }}/dfsc-public-canvas
+      electron_config_cache: ${{ runner.temp }}/dfsc-public-electron
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          architecture: ${{ matrix.arch }}
+      - name: Normalize paths for Git Bash and native Node
+        if: matrix.target == 'win32-x64'
+        run: |
+          printf 'CANDIDATE=%s\n' "$(cygpath -m "$CANDIDATE")" >> "$GITHUB_ENV"
+          printf 'EVIDENCE=%s\n' "$(cygpath -m "$EVIDENCE")" >> "$GITHUB_ENV"
+      - name: Replay the exact public source
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          node -e "require('node:assert/strict').equal(process.platform + '-' + process.arch, process.env.EXPECTED_TARGET)"
+          corepack enable
+          mkdir "$EVIDENCE"
+          node scripts/ci-public-step-code.mjs "$CANDIDATE"
+          cp patches/public-e1f1f19/manifest.json "$EVIDENCE/replay-manifest.json"
+          git rev-parse HEAD > "$EVIDENCE/desktop-commit.txt"
+      - name: Prepare verified native dependencies
+        run: node scripts/ci-canvas-prebuild.mjs "$npm_config_canvas_local_prebuilds"
+      - name: Build and typecheck the replayed tree
+        run: |
+          cd "$CANDIDATE"
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm build:offline
+          corepack pnpm exec tsgo --noEmit
+          corepack pnpm run check:node-mode-selector
+      - name: Verify plugin installation and legacy session wrappers
+        run: |
+          cd "$CANDIDATE/packages/coding-agent"
+          corepack pnpm exec vitest run test/step-plugins.test.ts test/step-session-wrapper.test.ts \
+            --reporter=default --reporter=json --outputFile="$EVIDENCE/upstream-regressions.json"
+      - name: Exercise real Darwin descendant termination (shell, not resident ownership)
+        if: matrix.target == 'darwin-arm64'
+        run: |
+          cd "$CANDIDATE/packages/coding-agent"
+          corepack pnpm exec vitest run test/shell-process-tree-darwin.test.ts \
+            --reporter=default --reporter=json --outputFile="$EVIDENCE/darwin-shell-cleanup.json"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const report = JSON.parse(readFileSync(process.argv[1], "utf8"));
+            const real = report.testResults.flatMap(file => file.assertionResults)
+              .filter(test => test.title === "kills a nested detached process while another command survives");
+            assert.equal(report.success, true);
+            assert.equal(real.length, 1);
+            assert.equal(real[0].status, "passed");
+          ' "$EVIDENCE/darwin-shell-cleanup.json"
+      - name: Build isolated v018 resident rollback control
+        if: matrix.target == 'win32-x64'
+        run: |
+          node scripts/ci-step-code.mjs fetch
+          node scripts/apply-step-code-desktop-patch.mjs Step-Code patches/v018/step-code-desktop-resident.patch
+          cd Step-Code
+          corepack pnpm install --frozen-lockfile
+          corepack pnpm build:offline
+      - name: Build the unsigned Windows evaluation package
+        if: matrix.target == 'win32-x64'
+        working-directory: Desktop
+        env:
+          DESKTOP_RUNTIME_BASELINE: v018-resident
+        run: |
+          scratch="$(dirname "$CANDIDATE")"
+          corepack pnpm install --frozen-lockfile
+          node ../scripts/ci-electron-prebuild.mjs "$electron_config_cache"
+          node node_modules/electron/install.js
+          corepack pnpm build
+          node scripts/stage-runtime.mjs ../Step-Code "$scratch/dfsc-v018-control"
+          node scripts/package-public-image-evaluation.mjs \
+            "$CANDIDATE" "$scratch/dfsc-v018-control" "$scratch/dfsc-public-package"
+          cp "$scratch/dfsc-public-package/package-integrity.json" "$EVIDENCE/package-integrity.json"
+      - name: Exercise the Windows resident host from packaged resources
+        if: matrix.target == 'win32-x64'
+        working-directory: Desktop
+        run: |
+          scratch="$(dirname "$CANDIDATE")"
+          runtime="$scratch/dfsc-public-package/package/win-unpacked/resources/runtime"
+          export DFSC_VERIFY_V018_BUNDLE="$scratch/dfsc-v018-control/step/dist/bundle/step.js"
+          for scenario in isolation reviewed-mcp resident-subagents session-images; do
+            args=()
+            if [[ "$scenario" != isolation ]]; then args+=("--$scenario"); fi
+            "$runtime/node/node.exe" scripts/verify-resident-step-executor.mjs \
+              "$runtime/step/dist/bundle/step.js" "$runtime/windows-resident-job.exe" \
+              "$EVIDENCE/$scenario" "${args[@]}"
+          done
+      - name: Exercise #319 plugin host authorization from the same Windows package
+        if: matrix.target == 'win32-x64'
+        working-directory: Desktop
+        env:
+          DESKTOP_VERIFY_EXE: ${{ runner.temp }}/dfsc-public-package/package/win-unpacked/DFSC Public Image Evaluation.exe
+          DESKTOP_VERIFY_OUTPUT: ${{ runner.temp }}/dfsc-public-evidence/plugin-host-authorization
+          DFSC_RESIDENT_EXECUTOR: '1'
+        run: node scripts/verify-plugin-host-authorization-electron.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-step-code-evidence-${{ matrix.target }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dfsc-public-evidence/replay-manifest.json
+            ${{ runner.temp }}/dfsc-public-evidence/desktop-commit.txt
+            ${{ runner.temp }}/dfsc-public-evidence/upstream-regressions.json
+            ${{ runner.temp }}/dfsc-public-evidence/darwin-shell-cleanup.json
+            ${{ runner.temp }}/dfsc-public-evidence/package-integrity.json
+            ${{ runner.temp }}/dfsc-public-evidence/*/result.json
+          retention-days: 7

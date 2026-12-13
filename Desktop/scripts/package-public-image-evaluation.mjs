@@ -59,7 +59,7 @@ await writeFile(join(runtime, 'manifest.json'), JSON.stringify({
   windowsResidentJobSha256: runtimeManifest.windowsResidentJobSha256,
   // Expose only the evaluation features proven by this package, not v018's
   // entire feature manifest. Keep the preview guard on any launch.
-  patches: ['desktop-resident-executor-v1', 'desktop-async-startup'],
+  patches: ['desktop-resident-executor-v1', 'desktop-async-startup', 'desktop-plugin-host-launch'],
   evaluationOnly: true,
 }));
 await writeFile(join(stage, 'package.json'), JSON.stringify({

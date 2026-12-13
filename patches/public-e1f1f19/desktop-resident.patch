@@ -16469,10 +16469,10 @@ index 1565bd4ab5bea1d427fb11a4a7218187d8a91db7..c977bdd7c1109b3fb46eac77b1bd6d01
  // ============================================================================
 diff --git a/packages/coding-agent/src/server/desktop-resident.ts b/packages/coding-agent/src/server/desktop-resident.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..61caf57dea7ba29c1df3b35814ac8610d6bc7f9e
+index 0000000000000000000000000000000000000000..8723553e1cc96841366c3169b126d02a99fec885
 --- /dev/null
 +++ b/packages/coding-agent/src/server/desktop-resident.ts
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,497 @@
 +import { realpathSync, statSync } from "node:fs";
 +import { isAbsolute, relative, sep } from "node:path";
 +import type { Readable } from "node:stream";
@@ -16734,6 +16734,9 @@ index 0000000000000000000000000000000000000000..61caf57dea7ba29c1df3b35814ac8610
 +				await withResidentSubagents(lane.subagents?.scope() ?? null, () => lane.endpoint!.start());
 +				if (lane.retiring || lane.admission.ineligible)
 +					throw lane.admission.ineligible ?? new Error("Session opening was cancelled");
++				// Desktop may reopen an admitted lane after an account change,
++				// before any prompt has caused the planned transcript to exist.
++				if (requestedPath === undefined) manager.persistNewSessionHeader();
 +				lane.ready = true;
 +			}),
 +		);
@@ -32250,7 +32253,7 @@ index 6c2ea6ca2f33d1a50468e3079caf21927e2d1188..4424a6aaca6d4cce19311a95ca5cee5f
  				custom: async <T>(
  					factory: (
 diff --git a/packages/coding-agent/test/step-plugins.test.ts b/packages/coding-agent/test/step-plugins.test.ts
-index 8d244d6081a706c1fd0872c016879b173ab4f496..e71b0704852f81cc8c3bd6b4a75d776c975a085a 100644
+index 8d244d6081a706c1fd0872c016879b173ab4f496..14cabcdba66f15ca7e482e5886a7bdde36f42ce5 100644
 --- a/packages/coding-agent/test/step-plugins.test.ts
 +++ b/packages/coding-agent/test/step-plugins.test.ts
 @@ -1,11 +1,12 @@
@@ -32258,7 +32261,8 @@ index 8d244d6081a706c1fd0872c016879b173ab4f496..e71b0704852f81cc8c3bd6b4a75d776c
 -import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 +import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
  import { tmpdir } from "node:os";
- import { join } from "node:path";
+-import { join } from "node:path";
++import { basename, join } from "node:path";
  import { pathToFileURL } from "node:url";
  import { promisify } from "node:util";
  import { afterEach, describe, expect, test, vi } from "vitest";
@@ -32267,7 +32271,21 @@ index 8d244d6081a706c1fd0872c016879b173ab4f496..e71b0704852f81cc8c3bd6b4a75d776c
  import { loadSkillsFromDir } from "../src/core/skills.ts";
  import {
  	addMarketplaceSource,
-@@ -149,6 +150,48 @@ describe("Step plugin marketplace facade", () => {
+@@ -37,9 +38,10 @@ afterEach(async () => {
+ 
+ describe("Step plugin marketplace facade", () => {
+ 	test("uses the Step namespace for default storage", () => {
+-		const env = { HOME: "/tmp/step-plugin-home" } as NodeJS.ProcessEnv;
+-		expect(defaultStepPluginsDir(env)).toBe("/tmp/step-plugin-home/.stepcode/plugins");
+-		expect(defaultStepMarketplacesDir(env)).toBe("/tmp/step-plugin-home/.stepcode/marketplaces");
++		const home = join(tmpdir(), "step-plugin-home");
++		const env = { HOME: home, USERPROFILE: home };
++		expect(defaultStepPluginsDir(env)).toBe(join(home, ".stepcode", "plugins"));
++		expect(defaultStepMarketplacesDir(env)).toBe(join(home, ".stepcode", "marketplaces"));
+ 	});
+ 
+ 	test("aggregates remote marketplace entries into one diagnostic", async () => {
+@@ -149,6 +151,48 @@ describe("Step plugin marketplace facade", () => {
  		expect(String(notify.mock.calls[0]?.[0])).toContain("It is available from: official");
  	});
  
@@ -32316,7 +32334,7 @@ index 8d244d6081a706c1fd0872c016879b173ab4f496..e71b0704852f81cc8c3bd6b4a75d776c
  	test("streams clone progress so a long add is not silent", async () => {
  		const root = await mkdtemp(join(tmpdir(), "step-plugins-progress-"));
  		roots.push(root);
-@@ -386,7 +429,7 @@ describe("Step plugin marketplace facade", () => {
+@@ -386,7 +430,7 @@ describe("Step plugin marketplace facade", () => {
  		expect(afterUninstall.plugins.map((plugin) => plugin.id)).not.toContain("steppage");
  	});
  
@@ -32325,7 +32343,7 @@ index 8d244d6081a706c1fd0872c016879b173ab4f496..e71b0704852f81cc8c3bd6b4a75d776c
  		const root = await mkdtemp(join(tmpdir(), "step-plugins-requires-env-"));
  		roots.push(root);
  		const pluginDir = join(root, "steppage");
-@@ -408,15 +451,15 @@ describe("Step plugin marketplace facade", () => {
+@@ -408,15 +452,15 @@ describe("Step plugin marketplace facade", () => {
  			JSON.stringify({ step: { type: "oauth", access: "login-key", refresh: "r", expires: 0 } }),
  		);
  
@@ -32345,6 +32363,34 @@ index 8d244d6081a706c1fd0872c016879b173ab4f496..e71b0704852f81cc8c3bd6b4a75d776c
  	});
  
  	test("accepts a requirement satisfied by the provisioned server's own declared env", async () => {
+@@ -564,13 +608,17 @@ describe("Step plugin marketplace facade", () => {
+ 		expect(added.source?.kind).toBe("git");
+ 		expect((await listMarketplaceSources(marketplacesDir))[0]?.kind).toBe("git");
+ 
++		await writeFile(join(origin, ".gitattributes"), "updated.txt text eol=lf\n");
+ 		await writeFile(join(origin, "updated.txt"), "updated\n");
+ 		await execFileAsync("git", ["add", "."], { cwd: origin });
+ 		await execFileAsync("git", ["commit", "-qm", "updated"], { cwd: origin });
+ 		await expect(updateMarketplaceSource({ name: "origin", marketplacesDir })).resolves.toMatchObject({
+ 			warnings: [],
+ 		});
+-		expect(await readFile(join(marketplacesDir, "origin", "updated.txt"), "utf8")).toBe("updated\n");
++		const installed = join(marketplacesDir, "origin");
++		expect(await readFile(join(installed, "updated.txt"), "utf8")).toBe("updated\n");
++		const revision = (cwd: string) => execFileAsync("git", ["rev-parse", "HEAD"], { cwd });
++		expect((await revision(installed)).stdout.trim()).toBe((await revision(origin)).stdout.trim());
+ 	});
+ 
+ 	test("rejects absolute and traversal paths in declarative manifests", () => {
+@@ -623,7 +671,7 @@ async function writeMarketplace(
+ /** A plugin exposing one conventional `skills/` directory. */
+ async function writeMarketplacePlaceholder(pluginDir: string, skillName: string): Promise<void> {
+ 	await mkdir(join(pluginDir, "skills", skillName), { recursive: true });
+-	await writeFile(join(pluginDir, "step.plugin.json"), JSON.stringify({ id: pluginDir.split("/").pop() }));
++	await writeFile(join(pluginDir, "step.plugin.json"), JSON.stringify({ id: basename(pluginDir) }));
+ }
+ 
+ async function writePlugin(root: string, directory: string, id: string, name: string): Promise<void> {
 diff --git a/packages/coding-agent/test/step-provider.test.ts b/packages/coding-agent/test/step-provider.test.ts
 index 7c48385ba0d296be49dc8b3402a47a72304622f8..afd272f4976142f66db09c38bafb0ed7532ce9f2 100644
 --- a/packages/coding-agent/test/step-provider.test.ts
@@ -32902,21 +32948,72 @@ index f57f44f62d19000c2fdec54fd45a4ed3fbafd94a..ed8ac17152f5d414acc16170784ccc5e
  		const harness = extensionHarness();
  		await harness.tools
 diff --git a/packages/coding-agent/test/step-session-wrapper.test.ts b/packages/coding-agent/test/step-session-wrapper.test.ts
-index d553cff452e6a3bd5af306c332e80408e9a19db6..d02f780ce5561ec18c1cb323d763a00472620e11 100644
+index d553cff452e6a3bd5af306c332e80408e9a19db6..20275cb339d2b3e614e5b368f86655ec8f8095a4 100644
 --- a/packages/coding-agent/test/step-session-wrapper.test.ts
 +++ b/packages/coding-agent/test/step-session-wrapper.test.ts
-@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
+@@ -1,8 +1,9 @@
+ import { chmodSync, existsSync } from "node:fs";
+ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
  import { tmpdir } from "node:os";
- import { join } from "node:path";
+-import { join } from "node:path";
++import { isAbsolute, join, relative, sep } from "node:path";
  import { afterEach, describe, expect, test, vi } from "vitest";
 +import { withResidentAdmission } from "../src/core/resident-admission.ts";
  import { SessionManager } from "../src/core/session-manager.ts";
  import { runMigrations } from "../src/migrations.ts";
  import {
-@@ -153,6 +154,25 @@ describe("Step Pi storage wrappers", () => {
- 		expect(fork.getSessionDir()).not.toContain(`${join(root, ".pi")}/`);
+@@ -22,6 +23,12 @@ import { getToolPath } from "../src/utils/tools-manager.ts";
+ 
+ const roots: string[] = [];
+ 
++function isChildPath(root: string, path: string | null | undefined): boolean {
++	if (!path || !isAbsolute(path)) return false;
++	const child = relative(root, path);
++	return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
++}
++
+ afterEach(async () => {
+ 	vi.unstubAllEnvs();
+ 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+@@ -47,8 +54,8 @@ describe("Step Pi storage wrappers", () => {
+ 		const expectedDir = join(agentDir, "sessions", safeCwd);
+ 
+ 		expect(manager.getSessionDir()).toBe(expectedDir);
+-		expect(manager.getSessionFile()?.startsWith(`${expectedDir}/`)).toBe(true);
+-		expect(manager.getSessionFile()).not.toContain(`${join(root, ".pi")}/`);
++		expect(isChildPath(expectedDir, manager.getSessionFile())).toBe(true);
++		expect(isChildPath(join(root, ".pi"), manager.getSessionFile())).toBe(false);
+ 		expect(existsSync(join(root, ".pi"))).toBe(false);
  	});
  
+@@ -103,7 +110,7 @@ describe("Step Pi storage wrappers", () => {
+ 		const manager = createStepSessionManager(cwd, { sessionDir });
+ 
+ 		expect(manager.getSessionDir()).toBe(sessionDir);
+-		expect(manager.getSessionFile()?.startsWith(`${sessionDir}/`)).toBe(true);
++		expect(isChildPath(sessionDir, manager.getSessionFile())).toBe(true);
+ 	});
+ 
+ 	test("resolves managed fd/rg binaries lazily from the active Step agent directory", async () => {
+@@ -117,7 +124,7 @@ describe("Step Pi storage wrappers", () => {
+ 		await copyFile(process.execPath, rgPath);
+ 
+ 		expect(getToolPath("rg", agentDir)).toBe(rgPath);
+-		expect(getToolPath("rg", agentDir)).not.toContain(`${join(root, ".pi")}/`);
++		expect(isChildPath(join(root, ".pi"), getToolPath("rg", agentDir))).toBe(false);
+ 	});
+ 
+ 	test("keeps all native session operations inside the Step namespace", async () => {
+@@ -149,8 +156,27 @@ describe("Step Pi storage wrappers", () => {
+ 			agentDir: stepAgentDir,
+ 			newSession: { id: "step-fork" },
+ 		});
+-		expect(fork.getSessionDir()).toContain(`${join(stepAgentDir, "sessions")}/`);
+-		expect(fork.getSessionDir()).not.toContain(`${join(root, ".pi")}/`);
++		expect(isChildPath(join(stepAgentDir, "sessions"), fork.getSessionDir())).toBe(true);
++		expect(isChildPath(join(root, ".pi"), fork.getSessionDir())).toBe(false);
++	});
++
 +	test("defers legacy transcript relocation to the dedicated CLI", async () => {
 +		const root = await mkdtemp(join(tmpdir(), "step-session-relocation-"));
 +		roots.push(root);
@@ -32934,11 +33031,27 @@ index d553cff452e6a3bd5af306c332e80408e9a19db6..d02f780ce5561ec18c1cb323d763a004
 +		expect(restored.getSessionId()).toBe("legacy");
 +		expect(restored.getSessionFile()).not.toBe(sourcePath);
 +		expect(await readFile(restored.getSessionFile()!, "utf8")).toBe(original);
-+	});
-+
+ 	});
+ 
  	test("keeps colliding project paths out of each other's session listings", async () => {
- 		const root = await mkdtemp(join(tmpdir(), "step-session-collision-"));
- 		roots.push(root);
+@@ -234,7 +260,7 @@ describe("Step Pi storage wrappers", () => {
+ 		);
+ 		expect(factory.continueRecent(firstCwd).getSessionId()).toBe("factory-source");
+ 		expect(factory.inMemory(firstCwd).getSessionFile()).toBeUndefined();
+-		expect(fork.getSessionDir()).not.toContain(`${join(root, ".pi")}/`);
++		expect(isChildPath(join(root, ".pi"), fork.getSessionDir())).toBe(false);
+ 	});
+ 
+ 	test("honors the Step agent environment without mutating Pi's environment", async () => {
+@@ -247,7 +273,7 @@ describe("Step Pi storage wrappers", () => {
+ 		vi.stubEnv("PI_CODING_AGENT_DIR", join(root, ".pi", "agent"));
+ 
+ 		const manager = StepSessionManager.create(cwd, { newSession: { id: "env-step" } });
+-		expect(manager.getSessionDir()).toContain(`${join(agentDir, "sessions")}/`);
++		expect(isChildPath(join(agentDir, "sessions"), manager.getSessionDir())).toBe(true);
+ 		expect(process.env.PI_CODING_AGENT_DIR).toBe(join(root, ".pi", "agent"));
+ 	});
+ 
 diff --git a/packages/coding-agent/test/step-subagent-description.test.ts b/packages/coding-agent/test/step-subagent-description.test.ts
 index 29cda365bc9857d31b8d469e5e21540a863c1a2f..1f0a166d103417c70a9aba2929f454a11ff5a751 100644
 --- a/packages/coding-agent/test/step-subagent-description.test.ts

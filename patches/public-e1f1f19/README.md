@@ -2,8 +2,18 @@
 
 This is an evaluation-only port of the existing v018 Desktop stack to
 StepFun public commit `e1f1f19b2c7196061e989a02bac79f3bef026e60`. It is not
-the vendor's 0.2.0 package and is not consumed by DFSC staging, CI, or the
-shipping patch applier. The v018 pin and its rollback path are unchanged.
+the vendor's 0.2.0 package and is not consumed by shipping staging, v018 CI,
+or the shipping patch applier. The v018 pin and its rollback path are unchanged.
+
+`Public Step Code candidate` runs separately on native Windows x64 and macOS
+ARM64. Both replay the reviewed commit in a fresh directory, install the frozen
+lockfile, build offline, typecheck, and run the plugin and session wrapper
+regressions. Windows builds an unsigned evaluation package and exercises its
+bundled runtime, alongside a separately built v018 rollback control. macOS
+verifies real shell descendant cancellation and sibling survival only:
+that neither verifies a macOS resident host nor proves descendant cleanup
+after a host crash. This workflow does not alter either shipping gate or
+qualify the candidate for cutover.
 
 ## Replay and build
 

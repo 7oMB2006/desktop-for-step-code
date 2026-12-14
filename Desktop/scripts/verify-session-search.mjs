@@ -75,6 +75,7 @@ try {
   const message = page.getByRole('textbox', { name: '消息', exact: true });
   await message.fill('Keep my draft while searching');
   const searchToggle = page.getByRole('button', { name: '搜索', exact: true });
+  await settleLayout(searchToggle);
   const anchor = await searchToggle.boundingBox();
   await searchToggle.press('Enter');
   assert.equal(await search.evaluate(input => document.activeElement === input && !input.readOnly), true);
@@ -290,11 +291,8 @@ try {
       const toggle = page.locator('.window-sidebar-toggle');
       const sidebar = page.locator('.sidebar');
       await toggle.click();
-      await settleLayout(sidebar);
-      assert.deepEqual(await sidebar.evaluate(element => {
-        const style = getComputedStyle(element);
-        return { inert: element.inert, display: style.display, opacity: style.opacity };
-      }), { inert: true, display: 'flex', opacity: '0' });
+      await sidebar.waitFor({ state: 'hidden' });
+      assert.equal(await sidebar.evaluate(element => element.inert), true);
       await toggle.click();
     }
     await openLabelMenu();

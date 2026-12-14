@@ -211,15 +211,14 @@ select:disabled { cursor: not-allowed; opacity: .45; }
   position: fixed; left: 0; top: var(--window-bar-height); bottom: 0; z-index: 10;
   display: flex; width: var(--sidebar-width); padding: 16px 12px 10px;
   transform: translateX(0);
-  opacity: 1;
-  transition: transform 280ms var(--sidebar-ease), opacity 0s;
+  transition: transform 280ms var(--sidebar-ease), display 280ms allow-discrete;
 }
 .sidebar-hidden { --sidebar-track: 0px; }
-/* The closed sidebar is inert. Hide its paint without transitioning inherited visibility. */
+/* Keep painting the inert sidebar until it slides out, without animating inherited visibility. */
 .sidebar-hidden .sidebar {
-  display: flex; transform: translateX(-100%); opacity: 0; pointer-events: none;
-  transition: transform 280ms var(--sidebar-ease), opacity 0s 280ms;
+  display: none; transform: translateX(-100%); pointer-events: none;
 }
+@starting-style { .sidebar { transform: translateX(-100%); } }
 .sidebar-backdrop {
   position: fixed; inset: var(--window-bar-height) 0 0; z-index: 9;
   width: 100%; height: auto; min-height: 0; padding: 0;

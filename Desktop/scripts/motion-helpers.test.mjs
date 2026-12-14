@@ -212,6 +212,53 @@ test('Cron review waits for the expanding disclosure before pointer input and st
   }
 });
 
+test('the macOS sidebar surface stays aligned while the inert sidebar slides to display none', { timeout: 10000 }, async () => {
+  const css = await readFile(new URL('../src/layout.css', import.meta.url), 'utf8');
+  const page = await browser.newPage({ viewport: { width: 1024, height: 684 } });
+  try {
+    await page.setContent(`<style>
+      * { box-sizing: border-box; }
+      :root { --side: #e4ebf2; --border: #aaa; }
+      body { margin: 0; }
+      .app { display: flex; }
+      .sidebar { background: var(--side); }
+      ${css}
+    </style><div class="app platform-macos">
+      <header class="window-bar window-bar-macos window-fullscreen"><div class="window-tools">
+        <button type="button">Sidebar</button>
+      </div></header>
+      <aside class="sidebar"><button type="button">New session</button></aside>
+    </div>`);
+    const sidebar = page.locator('.sidebar');
+    const toggle = page.getByRole('button', { name: 'Sidebar' });
+    await toggle.evaluate(button => button.addEventListener('click', () => {
+      const app = button.closest('.app');
+      app.querySelector('.sidebar').inert = app.classList.toggle('sidebar-hidden');
+    }));
+    for (const direction of ['close', 'open']) {
+      const closing = direction === 'close';
+      await settleLayout(page.locator('.app'));
+      const sample = await sampleMotion(page, {
+        label: `macOS sidebar ${direction}`,
+        state: { selector: closing ? '.app.sidebar-hidden' : '.app:not(.sidebar-hidden)' },
+        targets: [{ name: 'sidebar', selector: '.sidebar', properties: ['transform', ...(closing ? ['display'] : [])] },
+          { name: 'tools', selector: '.window-tools', pseudoProperties: { '::before': ['transform'] }, pseudoElements: ['::before'] },
+          { name: 'app', selector: '.app', pseudoProperties: { '::before': ['flex-basis'] } }],
+        duration: 280, easing: 'cubic-bezier(0.65, 0, 0.35, 1)',
+      }, () => toggle.click());
+      assert.ok(sample.frames.some(frame => frame.sidebar.right > 1 && frame.sidebar.right < 200));
+      for (const frame of sample.frames) {
+        const surface = frame.tools.pseudo['::before'];
+        assert.ok(Math.abs(frame.tools.x + surface.width + surface.transformMatrixX - frame.sidebar.right) < 1);
+        assert.equal(surface.backgroundColor, frame.sidebar.backgroundColor);
+        assert.equal(frame.sidebar.inert, closing);
+      }
+      await sidebar.waitFor({ state: closing ? 'hidden' : 'visible' });
+    }
+    await page.getByRole('button', { name: 'New session' }).click();
+  } finally { await page.close(); }
+});
+
 test('session search acceptance waits for sidebar entrance and still rejects persistent focus clipping', { timeout: 15000 }, async () => {
   // Execute the verifier's own geometry block so a misplaced wait cannot pass.
   const source = ts.createSourceFile('verify-session-search.mjs',

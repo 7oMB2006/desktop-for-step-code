@@ -211,7 +211,7 @@ select:disabled { cursor: not-allowed; opacity: .45; }
   position: fixed; left: 0; top: var(--window-bar-height); bottom: 0; z-index: 10;
   display: flex; width: var(--sidebar-width); padding: 16px 12px 10px;
   transform: translateX(0);
-  transition: transform 280ms var(--sidebar-ease), display 280ms allow-discrete;
+  transition: transform 280ms var(--sidebar-ease), display 280ms var(--sidebar-ease) allow-discrete;
 }
 .sidebar-hidden { --sidebar-track: 0px; }
 /* Keep painting the inert sidebar until it slides out, without animating inherited visibility. */

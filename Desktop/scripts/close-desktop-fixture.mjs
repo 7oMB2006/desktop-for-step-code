@@ -66,22 +66,29 @@ export function releaseExitedFixturePipes(app) {
 export async function closeDesktopFixtureAndWait(app, timeout = 30000) {
   const child = app.process();
   const context = app.context();
+  let contextFinished = false;
+  let launcherFinished = child.exitCode !== null;
+  let controllerFinished = false;
   let onContextClose;
   const contextClosed = new Promise(resolve => {
-    onContextClose = resolve;
+    onContextClose = () => { contextFinished = true; resolve(); };
     context.once('close', onContextClose);
   });
   let onExit;
   const exited = new Promise(resolve => {
-    if (child.exitCode !== null) resolve();
-    else { onExit = resolve; child.once('exit', onExit); }
+    if (launcherFinished) resolve();
+    else {
+      onExit = () => { launcherFinished = true; resolve(); };
+      child.once('exit', onExit);
+    }
   });
   let timer;
   try {
     await Promise.race([
-      Promise.all([closeDesktopFixture(app), exited, contextClosed]),
+      Promise.all([closeDesktopFixture(app).then(() => { controllerFinished = true; }), exited, contextClosed]),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`Fixture shutdown timed out after ${timeout}ms`)), timeout);
+        timer = setTimeout(() => reject(new Error(`Fixture shutdown timed out after ${timeout}ms `
+          + `(controllerClosed=${controllerFinished}, launcherExited=${launcherFinished}, contextClosed=${contextFinished})`)), timeout);
       }),
     ]);
   } finally {

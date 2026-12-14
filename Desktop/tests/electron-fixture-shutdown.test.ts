@@ -50,11 +50,31 @@ test('a stalled driver close keeps the bounded shutdown failure', async () => {
   const child = Object.assign(new EventEmitter(), { exitCode: null as number | null });
   let release!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });
-  await assert.rejects(closeDesktopFixtureAndWait({ process: () => child, windows: () => [], context: () => new EventEmitter(), close: () => stalled }, 20), /shutdown timed out/);
+  const context = new EventEmitter();
+  await assert.rejects(closeDesktopFixtureAndWait({ process: () => child, windows: () => [], context: () => context, close: () => stalled }, 20), /shutdown timed out/);
   assert.equal(child.listenerCount('exit'), 1, 'only the in-flight close helper pipe guard remains, not the wait listener');
+  assert.equal(context.listenerCount('close'), 0);
   release();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(child.listenerCount('exit'), 0);
+});
+
+test('shutdown timeout identifies which lifecycle milestones completed', async () => {
+  const child = Object.assign(new EventEmitter(), { exitCode: null as number | null });
+  const context = new EventEmitter();
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await assert.rejects(closeDesktopFixtureAndWait({
+      process: () => child, windows: () => [], context: () => context,
+      close: async () => { child.exitCode = 0; child.emit('exit', 0); await stalled; },
+    }, 20), /controllerClosed=false, launcherExited=true, contextClosed=false/);
+  } finally {
+    release();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(child.listenerCount('exit'), 0);
+  assert.equal(context.listenerCount('close'), 0);
 });
 
 test('orderly fixture shutdown answers existing and changed quit reviews without forcing application exit', async () => {

@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
+import { mkdir, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import type { RuntimeState } from '../src/contracts';
 import { stepModelAccount as bvrSelection, StepModelAccountError, type StepModelAccount as Selection } from './step-model-account';
 import { STEP_ASR_MODEL, StepAsrError, transcribeStepAudio } from './step-asr';
+import { bvrFollowsSessionAccount } from './bvr-settings';
 export { stepModelAccount as bvrSelection } from './step-model-account';
 
 const MAX_BODY = 32 * 1024 * 1024;
@@ -44,14 +45,7 @@ export class BvrBridge {
     private request: typeof fetch = fetch) {
     this.descriptor = join(root, 'bvr', 'host.json');
   }
-  private async enabled() {
-    try {
-      const raw = await readFile(join(this.root, 'bvr', 'config.json'), 'utf8');
-      if (raw.length > 65536) return false;
-      const config = JSON.parse(raw);
-      return config.schemaVersion === 2 && config.mode === 'dfsc' && config.hostAccess === 'confirm';
-    } catch { return false; }
-  }
+  private enabled() { return bvrFollowsSessionAccount(this.root); }
   private async selection(worker: SessionRuntime) {
     const rpc = worker.rpc;
     const state = await rpc.request('get_state', {}, 10000) as RuntimeState;
@@ -93,8 +87,11 @@ export class BvrBridge {
           chunks.push(chunk);
         }
         const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        const worker = [...this.pool.workers.values()].find(item => item.rpc.pid === data.runtimePid);
-        if (!Number.isSafeInteger(data.runtimePid) || data.runtimePid <= 0 || !worker)
+        const pid = data.runtimePid;
+        const worker = Number.isSafeInteger(pid) && pid > 0
+          ? [...this.pool.workers.values()].find(item => !item.rpc.isResident && item.rpc.pid === pid)
+          : undefined;
+        if (!worker)
           return reply(403, { error: 'BVR session connection expired' });
         const lease = await this.lease(worker);
         if (req.url === '/context') return reply(200, {

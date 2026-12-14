@@ -79,7 +79,9 @@
 .session-label-check { flex: 0 0 14px; display: grid; place-items: center; color: var(--primary); }
 .session-label-quick .session-label-check { position: absolute; bottom: 2px; width: 10px; height: 2px; border-radius: 2px; background: currentColor; }
 .session-label-panel-heading { padding: 5px 8px; color: var(--muted); font-size: 12px; }
-.session-label-list { max-height: min(203px, 48vh); overflow-y: auto; scrollbar-width: thin; }
+.session-label-scroll { position: relative; padding-inline-end: 12px; }
+.session-label-list { max-height: min(203px, 48vh); overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain; }
+.session-label-scroll .session-label-scroll-track { inset: 2px 0 2px auto; width: 12px; }
 .sidebar-context .session-label-add { align-items: center; gap: 7px; }
 .session-label-editor { padding: 4px; font-size: 12px; }
 .session-label-editor label { display: grid; gap: 5px; margin: 0; }

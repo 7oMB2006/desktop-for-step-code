@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { parseHTML } from 'linkedom';
 
 const assets = new URL('../src/assets/providers/', import.meta.url).href;
-const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPlaceholder, wheeledEffortIndex } = await (async () => {
+const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPicker, wheeledEffortIndex } = await (async () => {
   const hook = registerHooks({ load(url, context, next) {
     if (!url.startsWith(assets) || !url.endsWith('.svg')) return next(url, context);
     const asset = `data:image/svg+xml;base64,${readFileSync(new URL(url)).toString('base64')}`;
@@ -16,20 +16,61 @@ const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPlaceho
   try { return await import('../src/ModelEffortPicker'); }
   finally { hook.deregister(); }
 })();
+const renderPicker = (options: Partial<Parameters<typeof ModelEffortPicker>[0]>) =>
+  parseHTML(renderToStaticMarkup(createElement(ModelEffortPicker, { language: 'en', models: [], levels: [],
+    disabled: false, onModel: async () => {}, onEffort: async () => {}, ...options }))).document;
 
-test('navigation placeholders are disabled, localized and contain no model or effort selection', () => {
+test('an ongoing lookup has the same neutral model label as a completed unknown lookup', () => {
   for (const language of ['zh', 'en'] as const) {
-    for (const failed of [false, true]) {
-      const { document } = parseHTML(renderToStaticMarkup(createElement(ModelEffortPlaceholder, { language, failed })));
-      const root = document.querySelector('.model-effort-placeholder')!;
-      assert.equal(root.getAttribute('aria-hidden'), 'true', 'The shared navigation status announces restoration');
+    for (const stage of ['reading', 'unconfirmed', 'unavailable'] as const) {
+      const failed = stage === 'unavailable';
+      const name = language === 'zh' ? failed ? '模型未就绪' : '模型待确认'
+        : failed ? 'Model unavailable' : 'Model not confirmed';
+      const root = renderPicker({ language, disabled: true, preview: { name, stage } }).querySelector('.model-effort')!;
       assert.ok(root.querySelector('button[disabled]'));
-      assert.equal(root.textContent, language === 'zh' ? failed ? '模型未就绪' : '正在恢复模型'
-        : failed ? 'Model unavailable' : 'Restoring model');
-      assert.equal(root.querySelector('.model-effort-loading-icon') !== null, !failed);
+      assert.equal(root.textContent, name);
+      assert.equal(root.getAttribute('data-selection'), stage);
+      assert.equal(root.querySelector('.model-effort-loading-icon'), null);
       assert.equal(root.querySelector('.model-effort-level, .model-effort-popover'), null);
     }
   }
+});
+
+test('persisted model and effort display independently of connection or composer readiness', () => {
+  for (const [name, level, stage] of [
+    ['Target', undefined, 'saved'],
+    ['Model not confirmed', 'high', 'unconfirmed'],
+    ['Target', 'low', 'saved'],
+  ] as const) {
+    const document = renderPicker({ preview: { name, stage }, level, disabled: true });
+    assert.equal(document.querySelector('.model-effort-name')?.textContent, name);
+    assert.equal(document.querySelector('.model-effort-level')?.textContent, level);
+    assert.equal(document.querySelector('.model-effort-loading-icon'), null);
+  }
+});
+
+test('a configured public model name can be identical to its ID', () => {
+  const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'gpt-6.2-sol' };
+  const name = renderPicker({ model }).querySelector('.model-effort-name');
+  assert.equal(name?.textContent, 'gpt-6.2-sol');
+  assert.equal(name?.hasAttribute('title'), false);
+});
+
+test('read-only presentation matches a service-controlled model without inventing its effort', () => {
+  const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'gpt-6.2-sol', thinkingServiceDefault: true };
+  const live = renderPicker({ model, level: 'low' }).querySelector('.model-effort-trigger');
+  const saved = renderPicker({ disabled: true, level: 'low', preview: { stage: 'saved', name: model.name,
+    thinkingServiceDefault: true } }).querySelector('.model-effort-trigger');
+  assert.equal(live?.textContent, 'gpt-6.2-solService default');
+  assert.equal(saved?.innerHTML, live?.innerHTML, 'The preview renders the original trigger content');
+});
+
+test('the live trigger keeps the bound model label and ID fallback, independent of the catalog', () => {
+  const model = { id: 'gpt-6.2-sol', provider: 'desktop-custom-target', name: 'Target GPT' };
+  const other = { ...model, provider: 'desktop-custom-other', name: 'Other connection GPT' };
+  const named = { ...model, name: 'Catalog-only GPT' };
+  assert.equal(renderPicker({ model, models: [other, named] }).querySelector('.model-effort-name')?.textContent, 'Target GPT');
+  assert.equal(renderPicker({ model: { ...model, name: '' }, models: [other] }).querySelector('.model-effort-name')?.textContent, model.id);
 });
 
 test('localized effort labels preserve every upstream level and unknown values', () => {

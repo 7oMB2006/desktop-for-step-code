@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, Bot, ChevronRight, Copy, FileText, Pencil, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { ArrowLeft, Bot, ChevronRight, Copy, FileText, Pencil, Plus, Puzzle, RotateCcw, Save, ShieldOff, Trash2 } from 'lucide-react';
 import { AgentRoleIcon, roleFor } from './AgentRole';
 import { DisclosureSelect } from './DisclosureSelect';
 import { RoleRow, SubagentModelSection } from './SubagentRoleSettings';
 import type { DesktopBridge, Model } from './contracts';
-import type { PersonalSubagent, SubagentDefinition, SubagentDefinitionCatalog, SubagentDefinitionDraft } from './subagent-definitions';
+import { conflictingSubagentNames, type PersonalSubagent, type PluginNameSource,
+  type SubagentDefinition, type SubagentDefinitionCatalog, type SubagentDefinitionDraft } from './subagent-definitions';
 import { isSubagentRole, subagentModelLevels, type SubagentRoleSettings } from './subagent-role-models';
 import './subagent-definitions-settings.css';
 
 type Editor = SubagentDefinitionDraft & { revision: string | null };
 type Language = 'zh' | 'en';
-const blank: Editor = { slug: '', description: '', prompt: '', model: null, profile: 'read', revision: null };
+type CurrentSession = { runtimeId: string; sessionId: string; name?: string };
+type PluginRole = Extract<SubagentDefinition, { source: 'plugin' }>;
+const blank: Editor = { slug: '', displayName: '', description: '', prompt: '', model: null, profile: 'read', revision: null };
 const newId = '@new';
-const groups = ['builtin', 'personal', 'file'] as const;
+const groups = ['builtin', 'personal', 'plugin', 'file'] as const;
 const labels = (language: Language) => (zh: string, en: string) => language === 'zh' ? zh : en;
 const modelId = (model: Pick<Model, 'provider' | 'id'>) => `${model.provider}/${model.id}`;
 const profileLabels = (t: ReturnType<typeof labels>) => ({
@@ -20,10 +23,28 @@ const profileLabels = (t: ReturnType<typeof labels>) => ({
   command: t('读取和命令', 'Read and run commands'),
   edit: t('读取、修改和命令', 'Read, edit and run commands'),
 });
-const editable = ({ slug, description, prompt, model, profile, revision }: PersonalSubagent): Editor =>
-  ({ slug, description, prompt, model, profile, revision });
+const editable = ({ slug, displayName, description, prompt, model, profile, revision }: PersonalSubagent): Editor =>
+  ({ slug, displayName: displayName ?? slug, description, prompt, model, profile, revision });
 const effortLabel = (effort: string, language: Language) =>
   effort === 'off' ? labels(language)('关闭', 'Off') : effort[0].toUpperCase() + effort.slice(1);
+
+function suggestedSlug(name: string, fallback: string, ids: readonly string[]) {
+  const stem = /^[\x20-\x7e]+$/u.test(name)
+    ? name.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 48)
+    : '';
+  const base = stem || fallback;
+  let slug = base;
+  for (let index = 2; ids.includes(`custom:${slug}`); index++) {
+    const suffix = `-${index}`;
+    slug = `${base.slice(0, 48 - suffix.length)}${suffix}`;
+  }
+  return slug;
+}
+
+function duplicateName(name: string, suffix: string) {
+  const prefix = name.slice(0, 72).replace(/[\uD800-\uDBFF]$/u, '');
+  return `${prefix} ${suffix}`;
+}
 
 function ModelValue({ label, value }: { label: string; value: string }) {
   return <div className="subagent-definition-model-value"><span>{label}</span><span>{value}</span></div>;
@@ -49,8 +70,9 @@ function RoleDialog({ title, cancel, children }: { title: string; cancel(): void
   </dialog>;
 }
 
-function PersonalEditor({ initial, language, models, onSave, onClose }: {
+function PersonalEditor({ initial, language, models, names, roleIds, namesAvailable, onSave, onClose }: {
   initial: Editor; language: Language; models: Model[];
+  names: string[]; roleIds: string[]; namesAvailable: boolean;
   onSave(value: Editor): Promise<void>; onClose(): void;
 }) {
   const t = labels(language);
@@ -58,10 +80,15 @@ function PersonalEditor({ initial, language, models, onSave, onClose }: {
   const [busy, setBusy] = useState(false);
   const [discard, setDiscard] = useState(false);
   const [error, setError] = useState('');
+  const [customSlug, setCustomSlug] = useState(false);
   const firstField = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => { firstField.current?.focus(); }, []);
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
-  const valid = /^[a-z0-9][a-z0-9-]{0,47}$/u.test(draft.slug) && draft.description.trim() && draft.prompt.trim();
+  const normalizedName = draft.displayName.trim().normalize('NFC');
+  const validName = !namesAvailable || normalizedName && draft.displayName.length <= 80 && normalizedName.length <= 80
+    && !/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\uD800-\uDFFF]/u.test(draft.displayName);
+  const valid = /^[a-z0-9][a-z0-9-]{0,47}$/u.test(draft.slug) && validName && draft.description.trim() && draft.prompt.trim();
+  const duplicateName = conflictingSubagentNames([draft.displayName], names).length > 0;
   const set = (patch: Partial<Editor>) => { setDraft(current => ({ ...current, ...patch })); setError(''); };
   function cancel() {
     if (busy) return;
@@ -85,12 +112,26 @@ function PersonalEditor({ initial, language, models, onSave, onClose }: {
     onSubmit={event => { event.preventDefault(); void save(); }}
     onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancel(); } }}>
     <fieldset disabled={busy || discard}>
+      {namesAvailable && <label>{t('显示名称', 'Display name')}
+        <input ref={firstField} value={draft.displayName} maxLength={80} required
+          onChange={event => set({ displayName: event.target.value, ...(!initial.revision && !customSlug
+            ? { slug: suggestedSlug(event.target.value, initial.slug, roleIds) } : {}) })}/>
+        {normalizedName.length > 80 && <small className="muted" role="alert">
+          {t('名称规范化后超过长度限制。', 'The normalized name exceeds the length limit.')}</small>}
+        {duplicateName && <small className="muted">{t('名称与其他角色重复，调用时需要选择具体角色。',
+          'Another role has this name. Choose the intended role when delegating.')}</small>}
+      </label>}
       {!initial.revision && <label>{t('角色标识', 'Role identifier')}
-        <input ref={firstField} value={draft.slug} maxLength={48} required pattern={'[a-z0-9][a-z0-9\\-]{0,47}'}
-          placeholder="release-review" onChange={event => set({ slug: event.target.value })}/>
+        <input ref={!namesAvailable ? firstField : undefined} value={draft.slug} maxLength={48} required pattern={'[a-z0-9][a-z0-9\\-]{0,47}'}
+          placeholder="release-review" onChange={event => {
+            setCustomSlug(true);
+            set({ slug: event.target.value, ...(!namesAvailable ? { displayName: event.target.value } : {}) });
+          }}/>
+        <small className="muted">{t('仅支持小写英文、数字和连字符；保存后不可更改。',
+          'Use lowercase letters, digits and hyphens. The identifier cannot change after saving.')}</small>
       </label>}
       <label>{t('职责', 'Description')}
-        <input ref={initial.revision ? firstField : undefined} value={draft.description} maxLength={240} required
+        <input ref={!namesAvailable && initial.revision ? firstField : undefined} value={draft.description} maxLength={240} required
           onChange={event => set({ description: event.target.value })}/>
       </label>
       <SubagentModelSection title={t('模型设置', 'Model settings')}>
@@ -130,11 +171,12 @@ function PersonalEditor({ initial, language, models, onSave, onClose }: {
   </form>;
 }
 
-export function SubagentDefinitionsSettings({ bridge, language, models }: {
+export function SubagentDefinitionsSettings({ bridge, language, models, currentSession }: {
   bridge: Pick<DesktopBridge, 'subagentDefinitions' | 'saveSubagentDefinition' | 'removeSubagentDefinition' | 'copyText' |
-    'subagentRoleSettings' | 'saveSubagentRole'>;
+    'subagentRoleSettings' | 'saveSubagentRole' | 'revokePluginSubagentRole'>;
   language: Language;
   models: Model[];
+  currentSession?: CurrentSession;
 }) {
   const t = labels(language);
   const [catalog, setCatalog] = useState<SubagentDefinitionCatalog>();
@@ -144,6 +186,8 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
   const [drafts, setDrafts] = useState<Record<string, Editor>>({});
   const [pendingDelete, setPendingDelete] = useState<PersonalSubagent>();
   const [deleting, setDeleting] = useState(false);
+  const [pendingRevoke, setPendingRevoke] = useState<{ role: PluginRole; session: CurrentSession }>();
+  const [revoking, setRevoking] = useState(false);
   const [loading, setLoading] = useState(true);
   const [catalogError, setCatalogError] = useState(false);
   const [builtinError, setBuiltinError] = useState(false);
@@ -154,17 +198,33 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
   const addButton = useRef<HTMLButtonElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const editFocus = useRef<string | null>(null);
+  const currentSessionRef = useRef(currentSession);
   const roles = catalog?.roles ?? [];
+  const namesAvailable = catalog?.nameMappingAvailable === true;
   const newDraft = drafts[newId];
   const editableModels = models.filter(model => subagentModelLevels(model).length);
   const inherit = t('继承主会话', 'Inherit conversation');
   const modelTitle = (id: string | null) => models.find(model => modelId(model) === id)?.name ?? id ?? inherit;
   const roleTitle = (role: SubagentDefinition) => role.source === 'builtin' ? roleFor(role.id).name[language === 'zh' ? 0 : 1]
-    : role.source === 'personal' ? role.slug : role.id;
+    : role.source === 'personal' ? role.displayName || role.slug
+    : role.source === 'plugin' ? role.displayName || role.id : role.id;
+  const roleNames = (role: SubagentDefinition) => [
+    role.id,
+    ...(role.source === 'builtin' ? roleFor(role.id).name
+      : role.source === 'personal' ? [role.displayName || role.slug]
+      : role.source === 'plugin' && role.displayName ? [role.displayName] : []),
+    ...(role.source === 'plugin' ? role.aliases ?? [] : []),
+    ...(role.source === 'builtin' && role.id === 'general' ? ['general-purpose', 'general purpose', 'general_purpose'] : []),
+  ];
+  const otherNames = (id: string) => roles.filter(role => role.id !== id).flatMap(roleNames);
+  const pluginNameSource = (source: PluginNameSource) => source === 'compatibility'
+    ? t('Desktop 兼容映射（非插件作者声明）', 'Desktop compatibility mapping (not declared by the plugin author)')
+    : t('插件作者声明', 'Declared by the plugin author');
   const sourceLabel = (source: SubagentDefinition['source']) => source === 'builtin' ? t('内置角色', 'Built-in role')
-    : source === 'file' ? t('本地配置文件 · 只读', 'Local configuration file · Read only') : t('个人角色', 'Personal role');
+    : source === 'file' ? t('本地配置文件 · 只读', 'Local configuration file · Read only')
+    : source === 'plugin' ? t('插件角色 · 只读', 'Plugin role · Read only') : t('个人角色', 'Personal role');
   const groupTitle = { builtin: t('内置角色', 'Built-in roles'), personal: t('个人角色', 'Personal roles'),
-    file: t('本地配置文件', 'Local configuration files') };
+    plugin: t('插件角色', 'Plugin roles'), file: t('本地配置文件', 'Local configuration files') };
 
   const refresh = useCallback(async (active: () => boolean = () => true) => {
     setLoading(true);
@@ -186,6 +246,12 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
     void refresh(() => active);
     return () => { active = false; };
   }, [refresh]);
+  useLayoutEffect(() => {
+    currentSessionRef.current = currentSession;
+    setPendingRevoke(undefined);
+    setStatus('');
+    setError('');
+  }, [currentSession?.runtimeId, currentSession?.sessionId]);
 
   function select(id: string) {
     setSelectedId(id);
@@ -203,12 +269,18 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
   }
   function startNew(role?: SubagentDefinition) {
     if (newDraft) { select(newId); return; }
-    const stem = role?.id.split(':').at(-1)?.replace(/[^a-z0-9-]/gu, '-').replace(/^-+/u, '').slice(0, 39);
-    let slug = stem ? `${stem}-copy` : '';
-    for (let index = 2; slug && roles.some(item => item.id === `custom:${slug}`); index++) slug = `${stem}-copy-${index}`;
+    let slug: string;
+    do slug = `agent-${crypto.randomUUID().replace(/-/gu, '').slice(0, 12)}`;
+    while (roles.some(item => item.id === `custom:${slug}`));
     // Duplication must not grant the source role's permissions or model.
-    setDrafts(current => ({ ...current, [newId]: role ? { ...blank, slug, description: role.description.slice(0, 240),
-      prompt: role.prompt.slice(0, 12000) } : blank }));
+    const displayName = role ? duplicateName(roleTitle(role), t('副本', 'copy')) : '';
+    if (!namesAvailable) {
+      const stem = role?.id.split(':').at(-1)?.replace(/[^a-z0-9-]/gu, '-').replace(/^-+/u, '').slice(0, 39);
+      slug = stem ? suggestedSlug(`${stem}-copy`, slug, roles.map(item => item.id)) : '';
+    } else if (role) slug = suggestedSlug(displayName, slug, roles.map(item => item.id));
+    setDrafts(current => ({ ...current, [newId]: role ? { ...blank, slug,
+      displayName: namesAvailable ? displayName : slug, description: role.description.slice(0, 240),
+      prompt: role.prompt.slice(0, 12000) } : { ...blank, slug, displayName: namesAvailable ? '' : slug } }));
     setSelectedId(newId);
     setShowDetail(true);
     setStatus('');
@@ -254,6 +326,26 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
         'This role changed elsewhere. Reload before deleting it.') : t('无法删除角色。', 'Could not delete the role.'));
     } finally { setDeleting(false); setPendingDelete(undefined); }
   }
+  async function revoke() {
+    const target = pendingRevoke;
+    if (!target || revoking) return;
+    setRevoking(true);
+    setError('');
+    setStatus('');
+    try {
+      await bridge.revokePluginSubagentRole(target.session.runtimeId, target.session.sessionId, target.role.id);
+      if (currentSessionRef.current?.runtimeId === target.session.runtimeId
+        && currentSessionRef.current?.sessionId === target.session.sessionId)
+        setStatus(t('当前会话中此角色的授权已撤销。', 'This role authorization was revoked in the current conversation.'));
+    } catch {
+      if (currentSessionRef.current?.runtimeId === target.session.runtimeId
+        && currentSessionRef.current?.sessionId === target.session.sessionId)
+        setError(t('未能确认撤销结果，请返回原会话后重试。', 'Could not confirm revocation. Return to the original conversation and try again.'));
+    } finally {
+      setRevoking(false);
+      setPendingRevoke(current => current === target ? undefined : current);
+    }
+  }
 
   return <section className="subagent-definitions" data-detail={showDetail ? 'open' : 'closed'} aria-labelledby="subagent-definitions-title">
     <header className="subagent-definition-header">
@@ -273,12 +365,14 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
     {catalog && !catalog.available && <p className="muted subagent-definition-message">
       {t('当前运行时不支持自定义角色。内置模型设置仍可在「通用」中使用。',
         'This runtime does not support custom roles. Built-in model settings are still in General.')}</p>}
+    {catalog?.available && !namesAvailable && <p className="muted subagent-definition-message" role="status">
+      {t('当前运行时仅支持使用角色标识调用，中文名称映射不可用。', 'This runtime only supports role IDs; display-name mapping is unavailable.')}</p>}
     {catalog?.available && <div className="subagent-definition-workspace">
       <div className="subagent-definition-list" ref={list} aria-label={t('角色列表', 'Role list')}>
         <div className="subagent-definition-columns"><span>{t('角色', 'Role')}</span><span>{t('当前模型', 'Current model')}</span></div>
         {groups.map(group => {
           const items = roles.filter(role => role.source === group);
-          if (group === 'file' && !items.length) return null;
+          if ((group === 'file' || group === 'plugin') && !items.length) return null;
           if (group !== 'builtin') items.sort((a, b) => a.id.localeCompare(b.id));
           return <section key={group} className="subagent-definition-group" aria-labelledby={`subagent-group-${group}`}>
             <h4 id={`subagent-group-${group}`}>{groupTitle[group]}</h4>
@@ -291,7 +385,7 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
             {items.map(role => {
               const config = role.source === 'builtin' && isSubagentRole(role.id) ? builtin?.values[role.id] : undefined;
               const model = modelTitle(config ? modelId(config) : role.model);
-              const Icon = role.source === 'file' ? FileText : Bot;
+              const Icon = role.source === 'file' ? FileText : role.source === 'plugin' ? Puzzle : Bot;
               return <button key={role.id} type="button" className="subagent-definition-row" data-role-id={role.id}
                 aria-controls="subagent-inspector" aria-current={selectedId === role.id || undefined} onClick={() => select(role.id)}>
                 {role.source === 'builtin' ? <span aria-hidden="true"><AgentRoleIcon agent={role.id} language={language}/></span> : <Icon size={15} aria-hidden="true"/>}
@@ -311,7 +405,9 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
           <ArrowLeft size={15}/>{t('返回角色列表', 'Back to roles')}</button>
         {newDraft && <section hidden={selectedId !== newId}>
           <div className="subagent-definition-heading"><h3>{t('新建子代理', 'New subagent')}</h3></div>
-          <PersonalEditor initial={newDraft} language={language} models={models} onSave={draft => save(newId, draft)} onClose={() => {
+          <PersonalEditor initial={newDraft} language={language} models={models} names={otherNames(newId)}
+            roleIds={roles.map(role => role.id)} namesAvailable={namesAvailable}
+            onSave={draft => save(newId, draft)} onClose={() => {
             closeDraft(newId);
             setSelectedId('review');
             returnToList();
@@ -320,6 +416,8 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
         {roles.map(role => {
           const editing = drafts[role.id];
           const modelRole = role.source === 'builtin' && isSubagentRole(role.id) ? role.id : undefined;
+          const conflicts = role.source === 'personal' || role.source === 'plugin'
+            ? conflictingSubagentNames(roleNames(role), otherNames(role.id)) : [];
           if (selectedId !== role.id && !editing && !modelRole) return null;
           return <section key={role.id} data-definition-id={role.id} hidden={selectedId !== role.id} aria-label={`${roleTitle(role)} ${t('详情', 'details')}`}>
             <div className="subagent-definition-heading">
@@ -337,9 +435,15 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
                 aria-label={t('删除角色', 'Delete role')} data-tooltip={t('删除角色', 'Delete role')}
                 onClick={() => { setError(''); setPendingDelete(role); }}><Trash2 size={15}/></button>}
             </div>
-            {editing ? <PersonalEditor initial={editing} language={language} models={models} onSave={draft => save(role.id, draft)}
+            {editing ? <PersonalEditor initial={editing} language={language} models={models} names={otherNames(role.id)}
+              roleIds={roles.map(item => item.id)} namesAvailable={namesAvailable}
+              onSave={draft => save(role.id, draft)}
               onClose={() => { editFocus.current = role.id; closeDraft(role.id); }}/> : <>
               <p className="subagent-definition-duty">{role.description}</p>
+              {conflicts.length > 0 && <p className="muted subagent-definition-name-conflict" role="status">
+                {t('以下名称与其他角色重复，调用时需要选择具体角色：', 'These names also identify other roles; choose the intended role when delegating:')}
+                {' '}<code>{conflicts.join('、')}</code>
+              </p>}
               {modelRole && builtin?.available ? <RoleRow role={modelRole} language={language} models={editableModels} detail
                 saved={builtin.values[modelRole]} onSave={async value => {
                   const values = await bridge.saveSubagentRole(modelRole, value);
@@ -356,13 +460,35 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
               </SubagentModelSection>}
               <RoleDefinition title={t('角色定义', 'Role definition')}>
                 <dl className="subagent-definition-properties">
+                  {role.source === 'plugin' && <>
+                    <dt>{t('所属插件', 'Plugin')}</dt><dd><code>{role.pluginId}</code></dd>
+                    {role.displayNameSource && <>
+                      <dt>{t('显示名称来源', 'Display name source')}</dt><dd>{pluginNameSource(role.displayNameSource)}</dd>
+                    </>}
+                    {role.aliases !== undefined && <>
+                      <dt>{t('可调用别名', 'Callable aliases')}</dt><dd>
+                        {role.aliases.length ? <code>{role.aliases.join('、')}</code> : t('无', 'None')}
+                        {role.aliasesSource && <> · {pluginNameSource(role.aliasesSource)}</>}
+                      </dd>
+                    </>}
+                  </>}
                   <dt>{t('可用工具', 'Available tools')}</dt>
                   <dd>{role.source === 'personal' ? profileLabels(t)[role.profile] : role.tools
                     ? <code>{role.tools.join(', ')}</code> : t('默认子代理工具', 'Default subagent tools')}</dd>
                   <dt>{t('系统提示词', 'System prompt')}</dt><dd className="subagent-definition-prompt">{role.prompt}</dd>
                 </dl>
-                <button type="button" disabled={Boolean(newDraft)} onClick={() => startNew(role)}>
-                  <Copy size={14}/>{t('复制为个人角色', 'Duplicate as personal role')}</button>
+                <div className="subagent-definition-actions subagent-definition-role-actions">
+                  <button type="button" disabled={Boolean(newDraft)} onClick={() => startNew(role)}>
+                    <Copy size={14}/>{t('复制为个人角色', 'Duplicate as personal role')}</button>
+                  {role.source === 'plugin' && <button type="button"
+                    disabled={!catalog.pluginAuthorityAvailable || !currentSession || revoking}
+                    onClick={() => currentSession && setPendingRevoke({ role, session: currentSession })}>
+                    <ShieldOff size={14}/>{t('撤销本会话授权', 'Revoke for this conversation')}</button>}
+                </div>
+                {role.source === 'plugin' && (!catalog.pluginAuthorityAvailable || !currentSession) &&
+                  <p className="muted">{!catalog.pluginAuthorityAvailable
+                    ? t('当前运行时不支持撤销插件角色授权。', 'This runtime does not support revoking plugin role authorization.')
+                    : t('没有可用的当前运行会话。', 'No current running conversation is available.')}</p>}
               </RoleDefinition>
             </>}
           </section>;
@@ -375,6 +501,19 @@ export function SubagentDefinitionsSettings({ bridge, language, models }: {
       <footer className="subagent-definition-actions">
         <button type="button" autoFocus disabled={deleting} onClick={() => setPendingDelete(undefined)}>{t('取消', 'Cancel')}</button>
         <button type="button" disabled={deleting} onClick={() => void remove()}>{t('确认删除', 'Confirm delete')}</button>
+      </footer>
+    </RoleDialog>}
+    {pendingRevoke && <RoleDialog cancel={() => { if (!revoking) setPendingRevoke(undefined); }}
+      title={t('撤销本会话授权？', 'Revoke for this conversation?')}>
+      <div className="skills-preview-dialog-content">
+        <p>{t('角色', 'Role')}: <strong>{roleTitle(pendingRevoke.role)}</strong> <code>{pendingRevoke.role.id}</code></p>
+        <p>{t('当前会话', 'Current conversation')}: {pendingRevoke.session.name || pendingRevoke.session.sessionId}</p>
+        <p>{t('只影响当前会话，将中止此角色在该会话中的相关运行。不会卸载插件或影响其他会话。',
+          'This affects only the current conversation and stops this role’s related runs there. It does not uninstall the plugin or affect other conversations.')}</p>
+      </div>
+      <footer className="subagent-definition-actions">
+        <button type="button" autoFocus disabled={revoking} onClick={() => setPendingRevoke(undefined)}>{t('取消', 'Cancel')}</button>
+        <button type="button" disabled={revoking} onClick={() => void revoke()}>{t('确认撤销', 'Confirm revocation')}</button>
       </footer>
     </RoleDialog>}
   </section>;

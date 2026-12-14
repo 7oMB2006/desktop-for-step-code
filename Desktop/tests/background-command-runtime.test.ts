@@ -151,7 +151,7 @@ test('real RPC shell processes survive session navigation and fork, and stop onl
     await assertCommands(fork, 0);
     await pool.recycle();
     assert.deepEqual([alive(pidA), alive(pidB)], [true, true]);
-    await assert.rejects(pool.assertIdle(a, { stopHost: true }), /bash_kill/);
+    await assert.rejects(pool.assertIdle(a, { stopHost: true }), /Stop background commands/);
     await pool.assertIdle(a, { stopHost: true, allowStoppingBackgroundCommands: true });
     await pool.remove(a);
     await waitFor('A process exit', () => !alive(pidA));

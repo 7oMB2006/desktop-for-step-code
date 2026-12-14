@@ -112,7 +112,8 @@ export function ComposerMenu(props: Props) {
     textarea.setAttribute('aria-expanded', String(open));
     if (open) { textarea.setAttribute('aria-controls', menuId); if (filtered.length) textarea.setAttribute('aria-activedescendant', `${menuId}-option-${active}`); else textarea.removeAttribute('aria-activedescendant'); }
     else { textarea.removeAttribute('aria-controls'); textarea.removeAttribute('aria-activedescendant'); }
-  }, [open, active, filtered.length, menuId]);
+  // The toolbar persists across owners, but the editor is keyed to the composer scope.
+  }, [open, active, filtered.length, menuId, props.scope]);
   useEffect(() => {
     if (!open) return;
     const outside = (e: Event) => { if (!root.current?.contains(e.target as Node)) close(); };

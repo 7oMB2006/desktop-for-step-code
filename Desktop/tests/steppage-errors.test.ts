@@ -11,6 +11,7 @@ test('StepPage messages distinguish a protected Cron restart from installation o
   assert.match(stepPageOperationError(new Error('Shared settings operation in progress'), 'prepare', 'zh'), /其他设置/);
   assert.match(stepPageOperationError(new Error('Pause the active goal first'), 'prepare', 'zh'), /Goal/);
   assert.match(stepPageOperationError(new Error('Send or withdraw the pending messages first'), 'prepare', 'en'), /queued messages/);
+  assert.match(stepPageOperationError(new Error('capability:restart-state-changed'), 'restart', 'zh'), /本次没有重启/);
   assert.doesNotMatch(stepPageOperationError(new Error('private-token raw subprocess'), 'prepare', 'en'), /private|subprocess/);
 });
 test('preparation and capability edits retain idle checks without stopping Cron hosts; polling keeps feedback', async () => {
@@ -33,7 +34,7 @@ test('preparation and capability edits retain idle checks without stopping Cron 
   const entry = app.slice(app.indexOf('<CapabilitySettings'), app.indexOf('/> : null}', app.indexOf('<CapabilitySettings')));
   assert.doesNotMatch(entry, /applySnapshot/);
   assert.match(entry, /onRestart=\{restartCapabilitySession\}/);
-  assert.match(app, /const restartCapabilitySession = async \(\) => \{\s*const next = await bridge!\.restart\(\)/);
+  assert.match(app, /const restartCapabilitySession = async \(\) => \{\s*const next = await bridge!\.restart\(viewId\.current\)/);
   const view = await readFile(new URL('../src/StepPageSettings.tsx', import.meta.url), 'utf8');
   assert.match(view, /setState\(value\); setReadError\(''\)/);
   assert.doesNotMatch(view, /setState\(value\); setError\(''\)/);
@@ -41,7 +42,7 @@ test('preparation and capability edits retain idle checks without stopping Cron 
 test('StepPage setup supports both platforms and startup carries failed Desktop verification to the config lock', async () => {
   const main = await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8');
   assert.match(main, /const stepPage = new StepPagePreparer/);
-  assert.match(main, /desktopBundle \|\| rejectedBundlePath \|\| process\.platform !== 'win32' \? stepPage\.bundlePath/);
+  assert.match(main, /residentPreview \|\| desktopBundle \|\| rejectedBundlePath \|\| process\.platform !== 'win32'\s*\? stepPage\.bundlePath : join\(homedir\(\), '\.steppage-mcp'/);
   assert.match(main, /steppageBundle === stepPage\.bundlePath \? \{ homePath: stepPage\.homePath \}/);
   assert.doesNotMatch(main, /StepPage preparation is Windows-only/);
   assert.match(main, /const rejectedBundlePath = !desktopBundle && existsSync\(stepPage\.bundlePath\) \? stepPage\.bundlePath : undefined/);

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { SessionRuntimes, runtimeUpdateTarget, type RuntimeUpdateLease, type SessionRuntime, type WorkerTransport } from '../electron/session-runtimes';
 import type { HistoryEntry } from '../electron/session-branching';
+import type { TaskWorkspace } from '../electron/task-workspaces';
 import type { Message, Model, PermissionPreset, RuntimeEvent, RuntimeState, SessionStats } from '../src/contracts';
+import type { PluginUpdateRestorationFailure } from '../src/plugin-update';
 
 const original: Model = { provider: 'fixture', id: 'original', name: 'Original' };
 const fallback: Model = { provider: 'fixture', id: 'fallback', name: 'Fallback' };
@@ -41,6 +43,7 @@ interface RestoreOptions {
   effortFalseSuccess?: boolean;
   permissionFalseSuccess?: boolean;
   permissionResult?: PermissionPreset;
+  startupPermission?: PermissionPreset;
   changedSession?: boolean;
   changedLeaf?: boolean;
   startupMetadata?: 'trusted' | 'foreign-session' | 'invocation';
@@ -50,8 +53,10 @@ interface RestoreOptions {
 
 class UpdateTransport implements WorkerTransport {
   calls: { type: string; args?: Record<string, unknown> }[] = [];
+  startedIn: string[] = [];
   stopCalls = 0;
   updateStopCalls = 0;
+  responses: Record<string, unknown>[] = [];
   state: RuntimeState;
   messages: Message[];
   entries: HistoryEntry[];
@@ -86,15 +91,25 @@ class UpdateTransport implements WorkerTransport {
     }
   }
 
-  start() {}
-  respond() {}
+  start(_node: string, _entry: string, cwd: string) { this.startedIn.push(cwd); }
+  respond(value: Record<string, unknown>) { this.responses.push(value); }
   async stop() { this.stopCalls++; }
   async stopForUpdate() { this.updateStopCalls++; }
+  permission(preset: PermissionPreset) {
+    const label = { ask: 'Ask', 'approve-for-me': 'Approve for Me', 'full-access': 'Full Access' }[preset];
+    this.receive({ type: 'extension_ui_request', method: 'setStatus',
+      statusKey: 'step-permission', statusText: `Mode: ${label}` });
+  }
 
   async request(type: string, args?: Record<string, unknown>): Promise<any> {
     this.calls.push({ type, args });
     switch (type) {
       case 'get_state': return structuredClone(this.state);
+      case 'get_desktop_summary': return { sessionId: this.state.sessionId, status: { trusted: true } };
+      case 'switch_session':
+        if (this.options.startupPermission) this.permission(this.options.startupPermission);
+        return {};
+      case 'get_commands': return { commands: [{ name: 'permissions', source: 'extension' }] };
       case 'get_messages': return { messages: structuredClone(this.messages) };
       case 'get_available_models': return { models: structuredClone(this.models) };
       case 'get_session_stats': return structuredClone(this.stats);
@@ -108,11 +123,8 @@ class UpdateTransport implements WorkerTransport {
         if (!this.options.effortFalseSuccess) this.state.thinkingLevel = String(args?.level);
         return {};
       case 'prompt':
-        if (!this.options.permissionFalseSuccess && args?.message === '/permissions ask') {
-          const label = { ask: 'Ask', 'approve-for-me': 'Approve for Me', 'full-access': 'Full Access' }[this.options.permissionResult ?? 'ask'];
-          this.receive({ type: 'extension_ui_request', method: 'setStatus',
-            statusKey: 'step-permission', statusText: `Mode: ${label}` });
-        }
+        if (!this.options.permissionFalseSuccess && args?.message === '/permissions ask --session')
+          this.permission(this.options.permissionResult ?? 'ask');
         return {};
       default: return {};
     }
@@ -143,7 +155,7 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
 
   return {
     pool, transports, events,
-    async open(name = `session-${sessions.size}`) {
+    async open(name = `session-${sessions.size}`, task?: TaskWorkspace, options?: RestoreOptions) {
       const messages: Message[] = [
         { role: 'user', content: `Question for ${name}`, timestamp: 1 },
         { role: 'assistant', content: `Saved answer for ${name}`, timestamp: 2, stopReason: 'stop' },
@@ -155,11 +167,17 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
         ...session.entries.map(entry => JSON.stringify(entry)),
       ].join('\n') + '\n', 'utf8');
       sessions.set(name, session);
-      next = { session, restoring: false };
-      const worker = await pool.open('node', 'step', root, {}, session.file);
-      transports.at(-1)!.receive({ type: 'extension_ui_request', method: 'setStatus',
-        statusKey: 'step-permission', statusText: 'Mode: Ask' });
+      next = { session, restoring: false, options };
+      const worker = task ? await pool.prepare('node', 'step', root, {}, session.file, undefined, true, { sessionId: name, workspace: task })
+        : await pool.open('node', 'step', root, {}, session.file);
+      transports.at(-1)!.permission(options?.startupPermission ?? 'ask');
       return worker;
+    },
+    refresh(worker: SessionRuntime, options?: RestoreOptions) {
+      const session = sessions.get(worker.state!.sessionId!);
+      assert.ok(session);
+      next = { session, restoring: true, options };
+      return pool.refresh(worker, 'node', 'step', {});
     },
     restore(lease: RuntimeUpdateLease, options: RestoreOptions = {}) {
       const session = sessions.get(lease.sessionId);
@@ -170,6 +188,42 @@ async function fixture(t: TestContext, hooks: ConstructorParameters<typeof Sessi
   };
 }
 
+const hookTask: TaskWorkspace = {
+  path: '/task', branch: 'task-branch', project: '/project', gitDirectory: '/project/.git/worktrees/task',
+  directoryIdentity: '1:2', gitDirectoryIdentity: '3:4', projectGitIdentity: '5:6',
+};
+
+test('cold task open and refresh only announce the verified session on the new transport', async t => {
+  const restored: WorkerTransport[] = [], opened: WorkerTransport[] = [];
+  const f = await fixture(t, {
+    validateWorkspace: async () => hookTask,
+    taskWorkspaceRestored: async (worker, verified, pending) => {
+      assert.equal(verified, hookTask);
+      assert.equal(pending, false);
+      restored.push(worker.rpc);
+    },
+    desktopHookOpened: worker => {
+      assert.equal(restored.at(-1), worker.rpc);
+      opened.push(worker.rpc);
+    },
+  });
+  await assert.rejects(f.open('wrong-session', hookTask, { changedSession: true }), /identity changed during startup/);
+  assert.equal(restored.length, 0);
+  const worker = await f.open('bound-session', hookTask);
+  assert.deepEqual(opened, [f.transports[1]]);
+  await f.refresh(worker);
+  assert.deepEqual(opened, [f.transports[1], f.transports[2]]);
+  await assert.rejects(f.refresh(worker, { changedSession: true }), /identity changed during startup/);
+  assert.deepEqual(restored, opened);
+  assert.equal(worker.status, 'disconnected');
+});
+
+test('cold task open refuses altered binding metadata before starting the transport', async t => {
+  const f = await fixture(t, { validateWorkspace: async () => ({ ...hookTask, gitDirectoryIdentity: '7:8' }) });
+  await assert.rejects(f.open('bound-session', hookTask), /association changed during startup/);
+  assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), []);
+});
+
 async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   const leases: RuntimeUpdateLease[] = [];
   await pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases);
@@ -177,6 +231,77 @@ async function release(pool: SessionRuntimes, worker: SessionRuntime) {
   assert.equal(pool.isReleasedForUpdate(leases[0]), true);
   return leases[0];
 }
+
+for (const operation of ['provider refresh', 'plugin restore'] as const) {
+  test(`${operation} does not start a replacement after workspace validation rejects`, async t => {
+    const targets: [string, string | undefined, string | undefined][] = [];
+    const error = new Error('The task workspace no longer matches the saved session');
+    let reject = false;
+    const f = await fixture(t, { validateWorkspace: (cwd, sessionFile, sessionId) => {
+      targets.push([cwd, sessionFile, sessionId]);
+      if (reject) return Promise.reject(error);
+    } });
+    const worker = await f.open('task-session');
+    const { cwd, state } = worker;
+    assert.ok(state?.sessionFile);
+    const { sessionFile, sessionId } = state;
+    const originalFile = await readFile(sessionFile, 'utf8');
+    assert.deepEqual(targets, [[cwd, sessionFile, undefined]]);
+
+    reject = true;
+    const replacing = operation === 'provider refresh'
+      ? f.refresh(worker) : f.restore(await release(f.pool, worker));
+    if (operation === 'provider refresh') await assert.rejects(replacing, error);
+    else await assert.rejects(replacing, { code: 'runtime-open', cause: error });
+
+    assert.deepEqual(targets, [[cwd, sessionFile, undefined], [cwd, sessionFile, sessionId]]);
+    assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), [cwd]);
+    assert.equal(worker.status, 'disconnected');
+    assert.equal(worker.cwd, cwd);
+    assert.equal(worker.state?.sessionId, sessionId);
+    assert.equal(worker.state?.sessionFile, sessionFile);
+    assert.equal(await readFile(sessionFile, 'utf8'), originalFile);
+  });
+}
+
+test('ordinary persisted sessions open, refresh and restore on the original workspace', async t => {
+  const targets: [string, string | undefined, string | undefined][] = [];
+  const f = await fixture(t, { validateWorkspace: (cwd, sessionFile, sessionId) => {
+    targets.push([cwd, sessionFile, sessionId]);
+    return undefined;
+  } });
+  const worker = await f.open('ordinary-session');
+  const { cwd, state } = worker;
+  const { sessionFile, sessionId } = state!;
+
+  await f.refresh(worker);
+  await f.restore(await release(f.pool, worker));
+
+  assert.deepEqual(targets, [[cwd, sessionFile, undefined], [cwd, sessionFile, sessionId], [cwd, sessionFile, sessionId]]);
+  assert.deepEqual(f.transports.map(transport => transport.startedIn), [[cwd], [cwd], [cwd]]);
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.cwd, cwd);
+  assert.equal(worker.state?.sessionId, sessionId);
+  assert.equal(worker.state?.sessionFile, sessionFile);
+});
+
+test('stopping during asynchronous workspace validation prevents the initial process from starting', { timeout: 10000 }, async t => {
+  const validating = deferred<void>();
+  const proceed = deferred<void>();
+  const f = await fixture(t, { validateWorkspace: () => {
+    validating.resolve();
+    return proceed.promise;
+  } });
+  const opening = f.open();
+  try {
+    await Promise.race([validating.promise, opening.then(() => assert.fail('Process started before workspace validation'))]);
+    await f.pool.stopAll();
+  } finally { proceed.resolve(); }
+
+  await assert.rejects(opening, /Session runtime stopped during startup/);
+  assert.deepEqual(f.transports.flatMap(transport => transport.startedIn), []);
+  assert.equal(f.pool.workers.size, 0);
+});
 
 test('a removed runtime remains a resource-write blocker until its transport exits', async t => {
   const f = await fixture(t);
@@ -274,8 +399,49 @@ test('background update restoration preserves navigation, unread state, recency 
   assert.equal(replacement.calls.some(call => call.type === 'switch_session' && call.args?.sessionPath === lease.sessionFile), true);
   assert.equal(replacement.calls.some(call => call.type === 'set_model'), true);
   assert.equal(replacement.calls.some(call => call.type === 'set_thinking_level' && call.args?.level === 'high'), true);
-  assert.equal(replacement.calls.some(call => call.type === 'prompt' && call.args?.message === '/permissions ask'), true);
+  assert.equal(replacement.calls.some(call => call.type === 'prompt' && call.args?.message === '/permissions ask --session'), true);
   assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
+});
+
+test('release after a completed turn restores its saved reply even if the Desktop leaf is stale', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const transport = f.transports[0];
+  const question: Message = { role: 'user', content: 'New question', timestamp: 3 };
+  const answer: Message = { role: 'assistant', content: 'Just finished', timestamp: 4, stopReason: 'stop' };
+  const entries: HistoryEntry[] = [
+    { id: 'new-question', parentId: 'answer', type: 'message', message: question },
+    { id: 'new-answer', parentId: 'new-question', type: 'message', message: answer },
+  ];
+  await appendFile(transport.session.file, entries.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+  transport.session.entries.push(...entries);
+  transport.entries.push(...entries);
+  transport.session.leafId = transport.leafId = 'new-answer';
+  transport.receive({ type: 'message_end', message: question });
+  transport.receive({ type: 'message_end', message: answer });
+  await new Promise<void>(done => setImmediate(done));
+  assert.equal(worker.leafId, 'answer');
+
+  const lease = await release(f.pool, worker);
+  assert.equal(lease.leafId, 'new-answer');
+  assert.equal(lease.messages.at(-1)?.entryId, 'new-answer');
+  await f.restore(lease, { startupMetadata: 'trusted' });
+
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.messages.at(-1)?.content, 'Just finished');
+  assert.equal(worker.state?.sessionId, lease.sessionId);
+});
+
+test('release does not interrupt a runtime if its saved history cannot be read', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const transport = f.transports[0], request = transport.request.bind(transport);
+  transport.request = (type, args) => type === 'get_entries' ? Promise.reject(new Error('Fixture read failed')) : request(type, args);
+  const leases: RuntimeUpdateLease[] = [];
+  await assert.rejects(f.pool.releaseForUpdate([runtimeUpdateTarget(worker)], leases), /capability:runtime-history-unavailable/);
+  assert.deepEqual(leases, []);
+  assert.equal(transport.updateStopCalls, 0);
+  assert.equal(worker.status, 'connected');
 });
 
 test('update accepts only native startup metadata extending the original history branch', async t => {
@@ -294,21 +460,21 @@ for (const startupMetadata of ['foreign-session', 'invocation'] as const) {
     const f = await fixture(t);
     const worker = await f.open();
     const lease = await release(f.pool, worker);
-    await assert.rejects(f.restore(lease, { startupMetadata }), /Runtime history restoration is unconfirmed/);
+    await assert.rejects(f.restore(lease, { startupMetadata }), { code: 'history' });
     assert.equal(worker.status, 'disconnected');
     assert.equal(worker.leafId, lease.leafId);
     assert.equal(worker.messages, lease.messages);
   });
 }
 
-const failedRestorations: { name: string; options: RestoreOptions; error: RegExp }[] = [
-  { name: 'model false success', options: { modelFalseSuccess: true }, error: /Model fixture\/original is unavailable/ },
-  { name: 'effort false success', options: { effortFalseSuccess: true }, error: /restoration is unconfirmed/ },
-  { name: 'permission false success', options: { permissionFalseSuccess: true }, error: /restoration is unconfirmed/ },
-  { name: 'unexpected Full Access', options: { permissionResult: 'full-access' }, error: /restoration is unconfirmed/ },
-  { name: 'session identity drift', options: { changedSession: true }, error: /changed session identity/ },
-  { name: 'history leaf drift', options: { changedLeaf: true }, error: /restoration is unconfirmed/ },
-  { name: 'unavailable effort', options: { levels: ['low'] }, error: /Runtime effort is unavailable/ },
+const failedRestorations: { name: string; options: RestoreOptions; code: PluginUpdateRestorationFailure }[] = [
+  { name: 'model false success', options: { modelFalseSuccess: true }, code: 'model' },
+  { name: 'effort false success', options: { effortFalseSuccess: true }, code: 'model' },
+  { name: 'permission false success', options: { permissionFalseSuccess: true }, code: 'permission' },
+  { name: 'unexpected Full Access', options: { permissionResult: 'full-access' }, code: 'permission' },
+  { name: 'session identity drift', options: { changedSession: true }, code: 'session-identity' },
+  { name: 'history leaf drift', options: { changedLeaf: true }, code: 'history' },
+  { name: 'unavailable effort', options: { levels: ['low'] }, code: 'model' },
 ];
 
 for (const failure of failedRestorations) {
@@ -321,7 +487,7 @@ for (const failure of failedRestorations) {
     const file = await readFile(worker.state!.sessionFile!, 'utf8');
     const lease = await release(f.pool, worker);
 
-    await assert.rejects(f.restore(lease, failure.options), failure.error);
+    await assert.rejects(f.restore(lease, failure.options), { code: failure.code });
 
     assert.equal(worker.status, 'disconnected');
     assert.equal(worker.failed, true);
@@ -341,7 +507,7 @@ for (const failure of failedRestorations) {
     assert.equal(worker.touched, lease.touched);
     assert.equal(f.pool.isReleasedForUpdate(lease), false);
     assert.equal(f.transports.at(-1)!.stopCalls, 1);
-      assert.notEqual(worker.permissionPreset, 'full-access');
+    assert.notEqual(worker.permissionPreset, 'full-access');
     assert.equal(await readFile(lease.sessionFile!, 'utf8'), file);
   });
 }
@@ -349,16 +515,114 @@ for (const failure of failedRestorations) {
 test('a process-local Full Access grant is not replayed after update', async t => {
   const f = await fixture(t);
   const worker = await f.open();
-  f.transports[0].receive({ type: 'extension_ui_request', method: 'setStatus',
-    statusKey: 'step-permission', statusText: 'Mode: Full Access' });
+  f.transports[0].permission('full-access');
   const lease = await release(f.pool, worker);
 
-  await f.restore(lease);
+  await f.restore(lease, { startupPermission: 'ask' });
 
   assert.equal(worker.status, 'connected');
-  assert.equal(worker.permissionPreset, undefined);
+  assert.equal(worker.permissionPreset, 'ask');
   assert.equal(f.transports.at(-1)!.calls.some(call =>
     call.type === 'prompt' && String(call.args?.message).startsWith('/permissions')), false);
+});
+
+test('update accepts remembered Full Access from the new session without sending a permission command', async t => {
+  const reads: [string, boolean][] = [];
+  const f = await fixture(t, { hasRememberedFullAccess: async (cwd, trusted) => { reads.push([cwd, trusted]); return true; } });
+  const worker = await f.open('remembered-full-access', undefined, { startupPermission: 'full-access' });
+  const lease = await release(f.pool, worker);
+
+  await f.restore(lease, { startupPermission: 'full-access' });
+
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.permissionPreset, 'full-access');
+  assert.equal(worker.state?.sessionId, lease.sessionId);
+  assert.deepEqual(worker.messages, lease.messages);
+  assert.deepEqual(reads, [[worker.cwd, true]]);
+  assert.equal(f.transports.at(-1)!.calls.some(call => call.type === 'prompt'), false);
+});
+
+test('update restores a lower tier for the session only when startup reads a higher default', async t => {
+  const f = await fixture(t, { hasRememberedFullAccess: async () => assert.fail('The lower tier needs no Full Access proof') });
+  const worker = await f.open();
+  const lease = await release(f.pool, worker);
+
+  await f.restore(lease, { startupPermission: 'full-access' });
+
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.permissionPreset, 'ask');
+  assert.deepEqual(f.transports.at(-1)!.calls.filter(call => call.type === 'prompt'),
+    [{ type: 'prompt', args: { message: '/permissions ask --session' } }]);
+});
+
+test('matching old and new Full Access statuses cannot stand in for a persisted acknowledgment', async t => {
+  const f = await fixture(t, { hasRememberedFullAccess: async () => false });
+  const worker = await f.open('transient-full-access', undefined, { startupPermission: 'full-access' });
+  const lease = await release(f.pool, worker);
+
+  await assert.rejects(f.restore(lease, { startupPermission: 'full-access' }), { code: 'permission' });
+
+  assert.equal(worker.status, 'disconnected');
+  assert.equal(worker.permissionPreset, undefined);
+  assert.equal(f.transports.at(-1)!.calls.some(call => call.type === 'prompt'), false);
+});
+
+test('update refuses Full Access attestation from another session', async t => {
+  let settingsReads = 0;
+  const f = await fixture(t, { hasRememberedFullAccess: async () => { settingsReads++; return true; } });
+  const worker = await f.open('full-access', undefined, { startupPermission: 'full-access' });
+  const lease = await release(f.pool, worker);
+
+  await assert.rejects(f.restore(lease, { startupPermission: 'full-access', configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'get_desktop_summary') return { sessionId: 'another-session', status: { trusted: true } };
+      return request(type, args);
+    };
+  } }), { code: 'permission' });
+  assert.equal(settingsReads, 0);
+  assert.equal(worker.status, 'disconnected');
+});
+
+test('a plugin restart cannot prompt for a new Full Access grant', async t => {
+  const f = await fixture(t);
+  const worker = await f.open('previous-full-access', undefined, { startupPermission: 'full-access' });
+  const lease = await release(f.pool, worker);
+
+  await f.restore(lease, { startupPermission: 'approve-for-me', configure: transport => {
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'switch_session') transport.receive({ type: 'extension_ui_request', method: 'select', id: 'grant',
+        title: 'Enable full access?\n\nFixture', options: [
+          'Yes, continue anyway \u2014 apply full access for this session',
+          "Yes, and don't ask again \u2014 enable full access and remember this choice",
+          'Cancel \u2014 go back without enabling full access',
+        ] });
+      return request(type, args);
+    };
+  } });
+
+  assert.equal(worker.status, 'connected');
+  assert.equal(worker.permissionPreset, 'approve-for-me');
+  assert.equal(worker.pendingUI.size, 0);
+  assert.deepEqual(f.transports.at(-1)!.responses, [{ id: 'grant', cancelled: true }]);
+  assert.ok(!f.events.some(event => event.type === 'extension_ui_request' && event.id === 'grant'));
+});
+
+test('history failure remains identifiable even if stopping the replacement cannot be confirmed', async t => {
+  const f = await fixture(t);
+  const worker = await f.open();
+  const lease = await release(f.pool, worker);
+
+  await assert.rejects(f.restore(lease, { changedLeaf: true, configure: transport => {
+    transport.stop = async () => {
+      if (++transport.stopCalls === 1) throw new Error('Unexpected stop failure');
+    };
+  } }), { code: 'history' });
+
+  assert.equal(worker.status, 'disconnected');
+  assert.equal(f.pool.hasUnreleasedTransports, true);
+  await assert.rejects(f.pool.assertUpdateIdle([]), /runtime-cleanup-unconfirmed/);
 });
 
 for (const delayedAt of ['rpc', 'decoration'] as const) {

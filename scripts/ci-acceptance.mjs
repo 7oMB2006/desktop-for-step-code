@@ -21,11 +21,13 @@ export const acceptanceGroups = {
     'verify-conversation-scroll.mjs',
     'verify-selection-inheritance.mjs',
     'verify-import-performance.mjs',
+    'verify-migrated-session-performance.mjs',
     'verify-task-progress.mjs',
     'verify-settings-dialog.mjs',
     'verify-capabilities.mjs',
     'verify-capability-diagnostics.mjs',
     'verify-plugin-center.mjs',
+    'verify-plugin-cards-preview.mjs',
     'verify-runtime-startup-status.mjs',
     'verify-plugin-host-settings-ui.mjs',
     'verify-plugin-host-settings-electron.mjs',
@@ -33,10 +35,15 @@ export const acceptanceGroups = {
     'verify-plugin-workspace.mjs',
     'verify-plugin-shell.mjs',
     'verify-plugin-surfaces-electron.mjs',
+    'verify-plugin-frontends.mjs',
     'verify-external-connectors.mjs',
+    // Both source and package rounds exercise their own built browser assets.
+    'verify-web-remote.mjs',
     'verify-plugin-input-mcp.mjs',
     'verify-desktop-tray.mjs',
     'verify-notifications.mjs',
+    'verify-hooks-runtime-ui.mjs',
+    'verify-hooks-electron.mjs',
     'verify-notice-toast.mjs',
     'verify-composer-menu.mjs',
     'verify-command-dispatch.mjs',
@@ -53,6 +60,8 @@ export const acceptanceGroups = {
     'verify-message-links.mjs',
     'verify-turn-artifacts.mjs',
     'verify-file-preview.mjs',
+    'verify-visual-file-preview.mjs',
+    'verify-file-preview-interaction.mjs',
     'verify-sidebar-scrollbar.mjs',
     'verify-sidebar-order.mjs',
     'verify-session-search.mjs',
@@ -63,6 +72,7 @@ export const acceptanceGroups = {
     'verify-usage-account.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',
+    'verify-workbench-layout.mjs',
     'verify-theme-cascade.mjs',
     'verify-account-allowance.mjs',
     'verify-account-balance.mjs',
@@ -84,7 +94,9 @@ export const acceptanceGroups = {
     'verify-clm-cancellation.mjs',
     'verify-hidden-messages.mjs',
     'verify-session-concurrency.mjs',
+    'verify-task-workspaces.mjs',
     'verify-session-navigation.mjs',
+    'verify-cold-submission-electron.mjs',
     'verify-feedback-electron.mjs',
     'verify-session-reading.mjs',
     'verify-session-startup.mjs',
@@ -97,15 +109,21 @@ export const acceptanceGroups = {
     'verify-model-switch.mjs',
     'verify-cross-session.mjs',
     'verify-session-attachments.mjs',
+    'verify-composer-paste-electron.mjs',
     'verify-conversation-media.mjs',
     'verify-session-import.mjs',
     'verify-migration-center.mjs',
     'verify-session-move.mjs',
+    'verify-project-source-folders.mjs',
     'verify-import-large-electron.mjs',
   ],
   runtime: [
     'verify-electron.mjs',
     'verify-profile-lifecycle.mjs',
+    'verify-hooks-runtime-boundaries.mjs',
+    'verify-hooks-runtime-electron.mjs',
+    'verify-task-workspace-hooks.mjs',
+    'verify-hooks-upgrade-electron.mjs',
     'verify-plugin-update-electron.mjs',
     'verify-plugin-reload-electron.mjs',
     'verify-cron-v018-upgrade.mjs',
@@ -120,6 +138,7 @@ export const acceptanceGroups = {
     'verify-performance-runtime.mjs',
     'verify-subagent-status.mjs',
     'verify-subagent-role-models.mjs',
+    'verify-subagent-team-fixture.mjs',
     'verify-workflow.mjs',
     'verify-chain-runtime.mjs',
     'verify-windows-commands.mjs',
@@ -128,6 +147,7 @@ export const acceptanceGroups = {
     'verify-summary-runtime.mjs',
     'verify-task-progress-electron.mjs',
     'verify-usage-worker.mjs',
+    'verify-usage-ledger.mjs',
     'verify-usage-overview-runtime.mjs',
     'verify-background-subagents.mjs',
     'verify-background-agent-controls.mjs',
@@ -149,6 +169,8 @@ export const acceptanceGroups = {
 // Local-only checks are explicitly registered rather than silently skipped.
 // A new verify-*.mjs must be explicitly assigned; never silently default to local-only.
 export const localOnly = [
+  // Browser-only checks of the narrow recovery surface with a simulated preload.
+  'verify-startup-recovery-surface.mjs',
   // Menu state/copy preview; native creation/read-only enforcement also has runtime tests.
   'verify-project-instructions-preview.mjs',
   // Chromium renderer fixture; the sessions group covers native feedback IPC and disk output.
@@ -159,6 +181,19 @@ export const localOnly = [
   'verify-cron-management.mjs',
   // Requires an unpacked Windows installer build, not the Windows source runner.
   'verify-v018-process-electron.mjs',
+  // The opt-in resident overlay and its Job helper are intentionally not in
+  // the regular candidate. These runners take explicit preview/control paths
+  // or the two recorded Windows packages for the daily opt-in and rollback.
+  'verify-resident-daily-opt-in.mjs',
+  'verify-resident-desktop-update.mjs',
+  'verify-resident-launcher.mjs',
+  'verify-resident-plugin-host-electron.mjs',
+  'verify-resident-profile-guard.mjs',
+  // Exact published payloads and BVR's separately pinned Node project are local inputs.
+  'verify-resident-published-marketplace.mjs',
+  'verify-resident-step-executor.mjs',
+  'verify-resident-switch-performance.mjs',
+  'verify-windows-resident-job.mjs',
   // Cross-repository/native fixtures require explicit isolated paths and/or a prepared BVR checkout.
   // Native plugin protocol and consumer coverage also run in plugin-skeleton-native.test.ts.
   'verify-bvr-electron.mjs',
@@ -174,9 +209,16 @@ export const localOnly = [
   // Cross-package SDK startup diagnostics and an explicitly supplied StepAudio release.
   'verify-session-plugin-startup.mjs',
   'verify-stepaudio-release.mjs',
+  // Requires the independent managed StepAudio package from its own repository.
+  'verify-managed-stepaudio-webui.mjs',
+  // Actual pinned marketplace payloads; verified separately from the broker/unit fixtures.
+  'verify-plugin-frontend-capabilities.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',
+  // Windows LAN host wiring injects a source Electron entry and requires an
+  // explicitly prepared v018 runtime. Loopback TLS is not phone or LAN acceptance.
+  'verify-web-remote-electron.mjs',
   // Design-only Hermes onboarding fixture; installed resource coverage is checked separately.
   'verify-hermes-preview.mjs',
   // Standalone manager harness writes compiled native fixtures to an explicit local D: evidence root.
@@ -245,6 +287,9 @@ export const localOnly = [
   // Requires a separately obtained official bundle; deterministic protocol coverage is in unit tests.
   'verify-steppage-bundle.mjs',
   'verify-steppage-prepare.mjs',
+  // Native preview loads a public HTTPS page; official modes use Step's CDN
+  // and may require a dedicated test account. Protocol tests run in CI.
+  'verify-sites-workbench.mjs',
   // Status RPC coverage runs in verify-summary-runtime; this is the visual fixture.
   'verify-session-status-view.mjs',
   // CLM visual fixtures; protocol tests and verify-command-dispatch cover the integration in CI.
@@ -324,11 +369,13 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
   }
 }
 
-// macOS inherits shared coverage except explicit Windows-only native probes.
+// macOS inherits shared coverage except explicit native or source-only probes.
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
+  'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
+  'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',
 };
 // Append moved fixtures after each group's existing work (notably native RPC).
 // Weights are source + packaged seconds from macOS receipts; see docs/CI.md.

@@ -290,7 +290,7 @@ try {
   await panel().getByRole('button', { name: '确认卸载', exact: true }).click();
   await card('bvr').waitFor({ state: 'detached' });
   await panel().waitFor({ state: 'detached' });
-  assert.equal(await page.getByRole('textbox', { name: '搜索插件', exact: true }).evaluate(element => document.activeElement === element), true);
+  assert.equal(await page.getByRole('searchbox', { name: '搜索插件', exact: true }).evaluate(element => document.activeElement === element), true);
   await page.getByText('插件已卸载，会话记录已保留。', { exact: true }).waitFor();
   checks.push('uninstall requires separate destructive confirmation and remains usable with reduced motion');
   const motionPage = await browser.newPage({ viewport: { width: 1000, height: 760 },

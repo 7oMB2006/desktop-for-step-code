@@ -159,6 +159,13 @@ the final gate. Installation and native-module preparation remain per runner.
 The three callers all depend only on classification, not on one another.
 No matrix fail-fast can hide another group's diagnosis.
 
+Windows `sessions` additionally builds and verifies an unsigned unpacked resident
+candidate for `verify-cold-submission-electron.mjs`. A clean checkout at the
+same pin and an isolated staged runtime leave the default source acceptance
+unchanged. Only this fixture consumes the packaged executable and its bundled
+Node; its receipt is part of the ordinary sessions gate and uploaded timings.
+It is excluded from macOS, where this Windows resident runtime is unavailable.
+
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
 stops on the first failure and prints named log groups. Every script has a
 five-minute deadline, within the 45-minute group job limit.

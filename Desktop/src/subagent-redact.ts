@@ -37,6 +37,14 @@ export function redactSensitiveText(text: string): string {
   return redactSensitiveLines(text).text;
 }
 
+/** Only a bounded recorded name may replace the stable ID in subagent views. */
+export function safeSubagentDisplayName(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim() || value.length > 80
+    || /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\uD800-\uDFFF]/u.test(value)) return;
+  const normalized = value.trim().normalize('NFC');
+  return normalized.length <= 80 ? redactSensitiveText(normalized) : undefined;
+}
+
 /** The wrapper is structure, not an output line: its opener/closer can share sensitive lines. */
 function redactNotificationLines(text: string): { text: string; redacted: number } {
   const wrapper = /^(\s*<agent-notification\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*)(<\/agent-notification>\s*)$/u.exec(text);

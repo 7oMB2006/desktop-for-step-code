@@ -43,7 +43,7 @@ export function UsageOverviewPanel({ onBack, language }: { onBack: () => void; l
       }
     }}>
     <PageLoadingState pending={pending && !overview.scannedAt} message={zh ? '正在加载本机用量统计…' : 'Loading local usage overview...'}>
-      <Overview embedded language={language} overview={overview} pending={pending} error={error} onRefresh={() => { void refresh(); }}/>
+      <Overview embedded language={language} overview={overview} pending={pending} error={error} onBack={onBack} onRefresh={() => { void refresh(); }}/>
     </PageLoadingState>
   </section>;
 }

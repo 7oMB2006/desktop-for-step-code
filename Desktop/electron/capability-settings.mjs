@@ -4,14 +4,16 @@ import { execFile } from 'node:child_process';
 import { link, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, rmdir, cp, writeFile, open, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { dataOnlyThemeFingerprint, installationReceipt, object, optionalFile, packageFingerprint, plainFile, readReceipts, scanInstalled,
-  sourceIdentity, writePrivateData, writePrivateJson, writeReceipts } from './plugin-files.mjs';
+import { dataOnlyThemeFingerprint, installationReceipt, isAgentTeamOriginalReceipt, object, optionalFile,
+  packageFingerprint, plainFile, readReceipts, recordedPackageFingerprint, scanInstalled, sourceIdentity, writePrivateData,
+  writePrivateJson, writeReceipts } from './plugin-files.mjs';
 import { applyPluginUpdate, inspectPluginUpdate, updateBinding } from './plugin-update.mjs';
 import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import { compareConfigurationSchemas, compareHostedConfigurationSchemas, migrateConfigurationSnapshot, parseConfigurationJson, strictConfigurationSchema,
   validateConfigurationSnapshot } from './plugin-schema-update.mjs';
 import { capabilityFailureCode, capabilityFailureDetails, marketplaceFailureCode } from './capability-failure.mjs';
 import { auditPluginRelease } from './plugin-release.mjs';
+import { hasPluginHooks, readPluginHooks } from './plugin-hooks.mjs';
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -213,8 +215,13 @@ export function createCapabilitySettings(upstream, options) {
     if (await optionalFile(root, 'desktop-plugins/update-transaction.json', 65536))
       throw new CapabilityError('update-recovery-required');
   }
-  async function assertRelease(directory) {
+  async function assertRelease(directory, requireHooks = false) {
     if (!(await auditPluginRelease(directory)).ok) throw new CapabilityError('invalid-release');
+    const hooks = await readPluginHooks(directory);
+    // Retain the data-only contract across same-source updates, even if the
+    // candidate removes the marker. A different extension type needs reinstall.
+    if (requireHooks && !hooks) throw new CapabilityError('invalid-hooks');
+    return Boolean(hooks);
   }
   async function initialize() {
     await assertNoPendingUpdate();
@@ -431,10 +438,16 @@ export function createCapabilitySettings(upstream, options) {
       if (result.invalid || result.rawNames.filter(value => value === entry.name).length > 1) conflicts.add(entry.name);
     return { entries, conflicts, warnings: results.flatMap(value => value.warnings) };
   }
-  async function packageDescriptor(directory, fields) {
+  async function packageDescriptor(directory, fields, receipt) {
     try {
       await plainPath(directory);
-      return { root: directory, fingerprint: await packageFingerprint(directory), ...fields };
+      const legacy = fields.kind === 'installed' && receipt?.state === 'installed'
+        && receipt.id === fields.id && isAgentTeamOriginalReceipt(receipt.id, receipt.fingerprint);
+      let fingerprint = legacy
+        ? await recordedPackageFingerprint(directory, receipt.id, receipt.fingerprint)
+        : await packageFingerprint(directory);
+      if (legacy && fingerprint !== receipt.fingerprint) fingerprint = await packageFingerprint(directory);
+      return { root: directory, fingerprint, ...fields };
     } catch { return undefined; }
   }
   async function userSkills(writable = false) {
@@ -551,7 +564,7 @@ export function createCapabilitySettings(upstream, options) {
     const receipts = await readReceipts(root);
     const receipt = receipts.installations.find(item => item.id === input.pluginId && item.folder === raw[0].folder
       && item.state === 'installed');
-    if (!receipt || await packageFingerprint(directory) !== receipt.fingerprint)
+    if (!receipt || await recordedPackageFingerprint(directory, receipt.id, receipt.fingerprint) !== receipt.fingerprint)
       throw new CapabilityError('host-unavailable');
     // Startup validates only the native consumer, not marketplace presentation or updates.
     return { root: directory, fingerprint: receipt.fingerprint, kind: 'installed', provenance: 'recorded',
@@ -707,7 +720,10 @@ export function createCapabilitySettings(upstream, options) {
       try {
         const bytes = await optionalFile(directory, 'dfsc.plugin.json', 65536);
         const metadata = bytes && JSON.parse(bytes.toString('utf8'));
-        if (!record(metadata) || !metadata.desktop) continue;
+        if (!record(metadata)) continue;
+        const sidebar = Array.isArray(metadata.frontends) && metadata.frontends.some(entry =>
+          record(entry) && Array.isArray(entry.surfaces) && entry.surfaces.includes('sidebar'));
+        if (!metadata.desktop && !sidebar && !record(metadata.webui)) continue;
         const presentation = await pluginPresentation(directory, iconBudget);
         // Navigation is inert, bounded data. The receipt supplies the expected
         // fingerprint; opening documents or performing an action still verifies it.
@@ -740,6 +756,7 @@ export function createCapabilitySettings(upstream, options) {
     const iconBudget = { remaining: 2 * 1024 * 1024 };
     const builtinFingerprints = new Map();
     const availablePlugins = [];
+    let builtinStepPage;
     for (const entry of available.entries) {
       const presentation = await pluginPresentation(entry.sourcePath, iconBudget);
       const builtinEntry = markets.some(source => source.kind === 'builtin' && inside(source.path, entry.sourcePath));
@@ -748,7 +765,7 @@ export function createCapabilitySettings(upstream, options) {
         && item.source === sourceIdentity(entry.desktopSource) && raw.some(plugin => plugin.folder === item.folder && plugin.id === item.id));
       const blocked = available.conflicts.has(entry.name) || duplicateIds.has(presentation.id)
         || raw.some(item => item.id === presentation.id || item.folder === entry.name) && !receipt;
-      availablePlugins.push({ name: entry.name, marketplace: entry.marketplace,
+      const projected = { name: entry.name, marketplace: entry.marketplace,
         description: capabilityText(entry.description, 2048), installed: Boolean(receipt), blocked,
         id: presentation.id, displayName: presentation.displayName, version: presentation.version,
         installedId: receipt?.id,
@@ -756,7 +773,10 @@ export function createCapabilitySettings(upstream, options) {
           source: sourceIdentity(entry.desktopSource), marketplace: entry.marketplace, name: entry.name,
           provenance: blocked ? 'conflict' : 'recorded' }),
         repository: presentation.repository ?? (builtinEntry && entry.name === 'playwright' ? 'https://github.com/microsoft/playwright-mcp' : undefined),
-        icon: presentation.icon ?? (builtinEntry ? { kind: 'step' } : undefined) });
+        icon: presentation.icon ?? (builtinEntry ? { kind: 'step' } : undefined) };
+      availablePlugins.push(projected);
+      if (entry.desktopSource.kind === 'builtin' && entry.name === 'steppage' && presentation.id === 'steppage')
+        builtinStepPage = projected;
     }
     const plugins = [];
     for (const plugin of list.plugins) {
@@ -764,7 +784,8 @@ export function createCapabilitySettings(upstream, options) {
       const builtinCopy = presentation.fingerprint
         && builtinFingerprints.get(basename(plugin.rootPath)) === presentation.fingerprint;
       const receipt = receipts.installations.find(item => item.folder === basename(plugin.rootPath) && item.id === plugin.id);
-      const descriptor = await packageDescriptor(plugin.rootPath, { kind: 'installed', id: plugin.id, name: basename(plugin.rootPath) });
+      const descriptor = await packageDescriptor(plugin.rootPath,
+        { kind: 'installed', id: plugin.id, name: basename(plugin.rootPath) }, receipt);
       const recoveryBlocked = recovery?.required && (!recovery.pluginId || recovery.pluginId === plugin.id);
       const provenance = duplicateIds.has(plugin.id) ? 'conflict' : recoveryBlocked ? 'unknown'
         : receipt?.state === 'installed' && descriptor?.fingerprint === receipt.fingerprint ? 'recorded' : 'unknown';
@@ -784,6 +805,18 @@ export function createCapabilitySettings(upstream, options) {
           source: provenance === 'recorded' ? receipt.source : undefined,
           marketplace: provenance === 'recorded' ? receipt.marketplace : undefined } : undefined,
       });
+    }
+    if (builtinStepPage?.blocked && !receiptWarning && !recovery && !available.conflicts.has('steppage')
+      && !receipts.installations.some(item => item.id === 'steppage' || item.folder === 'steppage')) {
+      const copies = raw.filter(item => item.id === 'steppage' || item.folder === 'steppage');
+      const installedStepPage = plugins.find(plugin => plugin.id === 'steppage')?.packageDescriptor;
+      if (copies.length === 1 && copies[0].folder === 'steppage' && copies[0].id === 'steppage'
+        && installedStepPage && installedStepPage.fingerprint === builtinStepPage.packageDescriptor?.fingerprint) {
+        const preinstalled = await optionalFile(pluginsDir, '.stepcode-preinstalled', 16 * 1024)
+          .then(bytes => bytes && JSON.parse(bytes.toString('utf8'))).catch(() => undefined);
+        // Explain the runtime copy without treating it as a Desktop installation receipt.
+        if (Array.isArray(preinstalled) && preinstalled.includes('steppage')) builtinStepPage.runtimePreinstalled = true;
+      }
     }
     for (const entry of availablePlugins) if (entry.installedId
       && !plugins.some(plugin => plugin.id === entry.installedId && plugin.packageDescriptor?.provenance === 'recorded')) {
@@ -937,6 +970,9 @@ export function createCapabilitySettings(upstream, options) {
         if (raw.filter(item => item.id === id).length !== 1 || raw.find(item => item.id === id)?.folder !== requested)
           throw new CapabilityError('plugin-conflict');
         const target = await plainPath(join(pluginsDir, requested), pluginsDir);
+        // This release can create state after a check; replacement cannot safely migrate it yet.
+        if (isAgentTeamOriginalReceipt(previous.id, previous.fingerprint))
+          throw new CapabilityError('plugin-state-preservation-required');
         if (await packageFingerprint(target) !== previous.fingerprint) throw new CapabilityError('stale');
         const available = await marketEntries(await sources());
         const entry = available.entries.find(item => item.name === requested && item.marketplace === market);
@@ -944,7 +980,7 @@ export function createCapabilitySettings(upstream, options) {
         if (available.conflicts.has(requested)) throw new CapabilityError('plugin-conflict');
         await plainPath(entry.sourcePath, marketplacesDir);
         await rejectLinks(entry.sourcePath);
-        await assertRelease(entry.sourcePath);
+        const hookRelease = await assertRelease(entry.sourcePath, await hasPluginHooks(target));
         const stagingRoot = await plainPath(join(root, 'desktop-plugins'));
         const transaction = randomUUID(), transactionRoot = join(stagingRoot, `update-${transaction}`);
         await mkdir(transactionRoot);
@@ -952,7 +988,7 @@ export function createCapabilitySettings(upstream, options) {
         try {
           const result = await upstream.installMarketplacePlugin(entry, transactionRoot, { provision: false });
           const snapshot = join(transactionRoot, requested);
-          await assertRelease(snapshot);
+          await assertRelease(snapshot, hookRelease);
           const checked = await upstream.readStepPluginManifest(snapshot);
           const old = await upstream.readStepPluginManifest(target);
           if (!checked.manifest || checked.errors.length || !old.manifest || checked.manifest.id !== id
@@ -1069,7 +1105,7 @@ export function createCapabilitySettings(upstream, options) {
         if (available.conflicts.has(requested)) throw new CapabilityError('plugin-conflict');
         await plainPath(entry.sourcePath, marketplacesDir);
         await rejectLinks(entry.sourcePath);
-        await assertRelease(entry.sourcePath);
+        const hookRelease = await assertRelease(entry.sourcePath);
         const stagingRoot = await plainPath(join(root, 'desktop-plugins'));
         await mkdir(stagingRoot, { recursive: true });
         await plainPath(stagingRoot);
@@ -1080,7 +1116,7 @@ export function createCapabilitySettings(upstream, options) {
           const result = await upstream.installMarketplacePlugin(entry, staging, { provision: false });
           const snapshot = join(staging, requested);
           await rejectLinks(snapshot);
-          await assertRelease(snapshot);
+          await assertRelease(snapshot, hookRelease);
           const checked = await upstream.readStepPluginManifest(snapshot);
           if (!checked.manifest || checked.errors.length) throw new CapabilityError('invalid-input');
           const fingerprint = await packageFingerprint(snapshot);
@@ -1125,13 +1161,18 @@ export function createCapabilitySettings(upstream, options) {
         await plainPath(plugin.rootPath, pluginsDir);
         const folder = basename(plugin.rootPath);
         if (targets.length && targets[0].folder !== folder) throw new CapabilityError('stale');
-        if (input.expectedFingerprint && await packageFingerprint(plugin.rootPath) !== input.expectedFingerprint)
-          throw new CapabilityError('stale');
         const receipts = await readReceipts(root);
         // Bind revocation to the unique on-disk installation, not every receipt with this runtime ID.
         const receipt = receipts.installations.find(item => item.folder === folder);
         if (receipt && receipt.id !== id) throw new CapabilityError('stale');
         if (input.expectedInstance && receipt?.instance !== input.expectedInstance) throw new CapabilityError('stale');
+        if (id === 'agent-team' && (!receipt || receipt.state !== 'installed'
+          || isAgentTeamOriginalReceipt(receipt.id, receipt.fingerprint)))
+          throw new CapabilityError('plugin-state-preservation-required');
+        if (id === 'agent-team' && await packageFingerprint(plugin.rootPath) !== receipt.fingerprint)
+          throw new CapabilityError('plugin-state-preservation-required');
+        if (input.expectedFingerprint && await packageFingerprint(plugin.rootPath) !== input.expectedFingerprint)
+          throw new CapabilityError('stale');
         const recheckTheme = async () => {
           if (input.preserveRuntime === true && (typeof input.expectedFingerprint !== 'string'
             || await dataOnlyThemeFingerprint(plugin.rootPath, id) !== input.expectedFingerprint))
@@ -1154,7 +1195,11 @@ export function createCapabilitySettings(upstream, options) {
         }
         // Keep the removing receipt and revocation if native deletion fails.
         await recheckTheme();
-        await upstream.uninstallPlugin(pluginsDir, folder);
+        if (id === 'agent-team' && receipt) {
+          await upstream.uninstallPlugin(pluginsDir, folder, { desktopRemoval: {
+            instance: receipt.instance, source: receipt.source, fingerprint: receipt.fingerprint,
+          } });
+        } else await upstream.uninstallPlugin(pluginsDir, folder);
         receipts.installations = receipts.installations.filter(item => item !== receipt);
         await writeReceipts(root, receipts);
         break;

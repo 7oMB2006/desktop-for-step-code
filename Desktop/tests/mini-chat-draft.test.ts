@@ -1,19 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { ComposerStore } from '../electron/composer-store';
+import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { modelPreference, preferredModel } from '../electron/model-preference';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
 import type { SessionRuntime } from '../electron/session-runtimes';
+import { TaskWorkspaces, type TaskWorkspace } from '../electron/task-workspaces';
+import { registeredWorkspace, sessionProject } from '../electron/workspace-management';
 import type { Model, Preferences, Snapshot } from '../src/contracts';
 import { draftLaunchChanges, emptyLaunch } from '../src/launch-state';
+import { projectSourceFolders } from '../src/project-source-folders';
+import { composerKey } from '../src/window-conversation';
 
 type Surface = 'main' | 'mini';
 const projectA = 'C:/mini-chat-fixture/project-A';
 const projectB = 'C:/mini-chat-fixture/project-B';
+const fixtureProfile = join(tmpdir(), 'dfsc-mini-chat-fixture-profile');
 
 function deferred() {
   let resolve!: () => void;
@@ -22,12 +29,14 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function fixture() {
+async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<TaskWorkspace>) {
   const source = ts.createSourceFile('main.ts', await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
-    'selectedDraft', 'draftHasContent', 'selectDraft', 'selectedRuntime', 'selectRuntime'];
+    'selectedDraft', 'draftHasContent', 'parkDraft', 'selectDraft', 'selectedRuntime', 'selectRuntime',
+    'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace',
+    'isIndependentPath', 'primaryWorkspace', 'assignSessionProject'];
   const declarations = names.map(name => {
     const declaration = source.statements.find(node =>
       ts.isFunctionDeclaration(node) && node.name?.text === name
@@ -41,7 +50,8 @@ async function fixture() {
   const model: Model = { provider: 'fixture', id: 'selected-model', name: 'Selected model' };
   let availableModels = [model];
   const draft = { id: 'shared-draft', workspace: projectA, model, models: [model],
-    modelChanged: true, launch: emptyLaunch() };
+    modelChanged: true, launch: emptyLaunch(),
+    isolatedTask: undefined as boolean | undefined, taskCandidate: undefined as TaskWorkspace | undefined };
   type Draft = typeof draft;
   const worker = { id: 'worker-A', cwd: projectA, status: 'connected',
     state: { sessionId: 'session-A', isStreaming: false, model }, models: [model], messages: [],
@@ -59,7 +69,9 @@ async function fixture() {
   const removalStarted = deferred(), removal = deferred();
   let pauseRemoval = false;
   const observedMainDrafts: (string | undefined)[] = [];
+  const frontendChecks: (string | undefined)[] = [];
   const sessionOptions: string[] = [];
+  const providerEffects: string[] = [];
   const removed: string[] = [];
   let sequence = 0;
   let api!: {
@@ -106,17 +118,22 @@ async function fixture() {
   const context = {
     readingSelections: new Map<string, { sessionId: string }>(),
     rendererGenerations: new Map([[1, 0], [2, 0]]),
-    window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } }, browser: undefined,
-    sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences,
+    window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } },
+    browser: undefined, pluginSidebar: undefined, composerKey,
+    pluginFrontendIpc: { closeInvalid: () => frontendChecks.push(api.selectedDraft('main')?.id) },
+    sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences, process,
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
-    updateInstalling: false, status: 'ready', sessionNavigation: { busy: false },
+    updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
     providerSettingsPending: true, canApplyProviders: () => true, guardIdle: async () => {},
-    projectProviders: async () => {}, authData: {}, dataRoot: 'fixture-data',
+    projectProviders: async () => { providerEffects.push('projectProviders'); }, authData: {}, dataRoot: 'fixture-data',
     text: (value: string) => value, pathKey: (value: string) => value.toLowerCase(),
-    workspaceDirectory: async (value: string) => value,
+    workspaceDirectory: async (value: string) => value, projectSourceFolders, registeredWorkspace, sessionProject,
+    workerProject: (value: SessionRuntime) => sessionProject(preferences, value.state?.sessionId, value.cwd),
+    taskWorkspaces: new TaskWorkspaces(fixtureProfile), verifyTaskSession: verifyTaskSession ?? (async () => undefined),
     cronWakeLaunches: { hasWorkspace: (workspace: string) => wakingWorkspaces.has(workspace) },
     samePath: async (a: string, b: string) => a === b,
-    admin: { stop: async () => {}, start: () => {}, request: async (method: string, args: { cwd: string }) => {
+    admin: { stop: async () => { providerEffects.push('admin.stop'); },
+      start: () => { providerEffects.push('admin.start'); }, request: async (method: string, args: { cwd: string }) => {
       assert.equal(method, 'session_options'); sessionOptions.push(args.cwd);
       return { model: availableModels[0], models: availableModels, permissionPreset: 'ask' };
     } },
@@ -124,6 +141,8 @@ async function fixture() {
     randomUUID: () => `new-draft-${++sequence}`,
     preferredModel, modelPreference,
     emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {},
+    workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
+    queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},
     nodePath: 'fixture-node', runtimeRoot: 'fixture-runtime', independentRoot: 'fixture-independent', join,
     authEnvironment: () => ({}), movedSessionEnvironment: () => ({}), crashLog: { setPhase() {} },
     capabilityService: { recover: async () => {} },
@@ -163,7 +182,7 @@ async function fixture() {
     return { started: removalStarted.promise, release: removal.resolve };
   };
   return { api, draft, worker, miniView, runtimes, setup, composers, creatingDrafts, createdDrafts, externalWorkers,
-    observedMainDrafts, sessionOptions, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
+    observedMainDrafts, frontendChecks, sessionOptions, providerEffects, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
     readingSelections: context.readingSelections,
     setModels: (models: Model[]) => { availableModels = models; } };
 }
@@ -174,8 +193,31 @@ test('global New restores the parked draft in its original project', async () =>
   f.navigateAway('main');
   const resumed = await f.api.handle('beginSession', [projectB, true], 'main');
   assert.equal(resumed.draftId, f.draft.id);
+  assert.equal(f.frontendChecks.at(-1), f.draft.id, 'Check bound frontends after restoring the main draft');
   assert.equal(resumed.preferences.workspace, projectA);
   assert.equal(f.composers.read({ draftId: resumed.draftId! }).value.text, 'Unsent text');
+});
+
+test('either window can resume a shared draft held only by pending paste recovery', async () => {
+  const f = await fixture();
+  f.composers.setPasteRecovery({ draftId: f.draft.id }, 1, true);
+  f.navigateAway('main');
+  f.navigateAway('mini');
+  for (const surface of ['mini', 'main'] as const) {
+    const resumed = await f.api.handle('beginSession', [projectB, true], surface);
+    assert.equal(resumed.draftId, f.draft.id);
+    assert.equal(resumed.preferences.workspace, projectA);
+  }
+  await assert.rejects(f.api.handle('createDraftSession', [f.draft.id], 'mini'), /Resolve the pending paste/);
+});
+
+test('ordinary draft creation refuses to connect directly to a managed task worktree', async () => {
+  const f = await fixture();
+  f.draft.workspace = join(fixtureProfile, 'task-worktrees', 'existing-task');
+  await assert.rejects(f.api.handle('createDraftSession', [f.draft.id], 'main'), /Open this worktree from its original task/);
+  assert.equal(f.api.selectedDraft('main'), f.draft);
+  assert.equal(f.runtimes.workers.size, 0);
+  assert.equal(f.createdDrafts.size, 0);
 });
 
 for (const surface of ['main', 'mini'] as const) test(`read-only ${surface} target rejects execution and old-runtime controls in the main process`, async () => {
@@ -258,6 +300,44 @@ for (const mode of ['shared', 'mini-only', 'separate'] as const) {
     assert.equal(f.api.selectedDraft('mini')?.model?.provider, 'replacement', 'the refreshed catalog permits an explicit replacement choice');
   });
 }
+
+test('provider refresh preserves the candidate of an unsent isolated project draft', async () => {
+  const f = await fixture();
+  const taskId = '00000000-0000-0000-0000-000000000001';
+  const candidate: TaskWorkspace = { project: projectA, path: join(fixtureProfile, 'task-worktrees', taskId),
+    branch: `dfsc-task-${taskId}`, gitDirectory: join(projectA, '.git', 'worktrees', taskId),
+    directoryIdentity: '1:1', gitDirectoryIdentity: '1:2', projectGitIdentity: '1:3' };
+  Object.assign(f.draft, { isolatedTask: true, taskCandidate: candidate });
+  f.setModels([{ provider: 'replacement', id: 'replacement-model', name: 'Replacement model' }]);
+
+  await f.api.performProviderSettings();
+
+  const refreshed = f.api.selectedDraft('main');
+  assert.ok(refreshed);
+  assert.notEqual(refreshed, f.draft);
+  assert.equal(refreshed.id, f.draft.id);
+  assert.deepEqual(f.sessionOptions, [projectA]);
+  assert.equal(refreshed.isolatedTask, true);
+  assert.equal(refreshed.taskCandidate, candidate);
+});
+
+test('provider refresh rejects a broken task before changing shared providers or the admin runtime', async () => {
+  const cwd = join(fixtureProfile, 'task-worktrees', 'existing-task');
+  const failure = new Error('Task workspace checkout changed');
+  const f = await fixture(async (sessionId, workspace) => {
+    assert.equal(sessionId, 'session-B');
+    assert.equal(workspace, cwd);
+    throw failure;
+  });
+  const task = f.navigateAway('main');
+  task.cwd = cwd;
+
+  await assert.rejects(f.api.performProviderSettings(), error => error === failure);
+  assert.deepEqual(f.providerEffects, []);
+  assert.deepEqual(f.sessionOptions, []);
+  assert.equal(f.runtimes.active, task);
+  assert.equal(f.api.selectedDraft('mini'), f.draft);
+});
 
 test('shared draft project changes reject during post-connect setup and promote the original project', async () => {
   const f = await fixture();

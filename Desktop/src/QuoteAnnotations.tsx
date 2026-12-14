@@ -64,11 +64,12 @@ function refreshHighlights() {
   }
 }
 
-export function QuoteAnnotations({ root, quotes: allQuotes, language, scope, annotate, remove, focusedId }: {
+export function QuoteAnnotations({ root, quotes: allQuotes, language, scope, annotate, remove, focusedId, anchorBounds }: {
   root: RefObject<HTMLDivElement | null>; quotes: ChatQuote[]; language: 'zh' | 'en'; scope: string;
   annotate: (id: string, text: string) => void;
   remove: (id: string) => void;
   focusedId?: string | null;
+  anchorBounds?: RefObject<HTMLElement | null>;
 }) {
   const zh = language === 'zh';
   const quotes = useMemo(() => allQuotes.filter(quote => quote.annotation !== undefined), [allQuotes]);
@@ -223,6 +224,15 @@ export function QuoteAnnotations({ root, quotes: allQuotes, language, scope, ann
     if (!element) return;
     if (!element.matches(':popover-open')) element.showPopover();
     const place = () => {
+      const bounds = anchorBounds?.current?.getBoundingClientRect();
+      const leftEdge = Math.max(0, bounds?.left ?? 0) + 12;
+      const rightEdge = Math.min(innerWidth, bounds?.right ?? innerWidth) - 12;
+      const topEdge = Math.max(0, bounds?.top ?? 0) + 12;
+      const bottomEdge = Math.min(innerHeight, bounds?.bottom ?? innerHeight) - 12;
+      if (bounds) {
+        element.style.maxWidth = `${Math.max(0, rightEdge - leftEdge)}px`;
+        element.style.maxHeight = `${Math.max(0, bottomEdge - topEdge)}px`;
+      }
       const box = element.getBoundingClientRect();
       const viewport = root.current?.closest('[data-quote-viewport], .conversation')?.getBoundingClientRect();
       const visible = [...(rangesRef.current.get(quote.id)?.getClientRects() ?? [])].filter(rect =>
@@ -232,22 +242,23 @@ export function QuoteAnnotations({ root, quotes: allQuotes, language, scope, ann
         top: Math.max(viewport?.top ?? 0, visible[0].top),
         bottom: Math.min(viewport?.bottom ?? innerHeight, visible.at(-1)!.bottom),
       } : null;
-      const left = Math.max(12, Math.min(text?.left ?? marker.left, innerWidth - box.width - 12));
+      const left = Math.max(leftEdge, Math.min(text?.left ?? marker.left, rightEdge - box.width));
       const below = text ? text.bottom + 10 : marker.top + 38;
-      const top = below + box.height < innerHeight - 12
-        ? below : Math.max(12, (text?.top ?? marker.top) - box.height - 8);
+      const top = below + box.height < bottomEdge
+        ? below : Math.max(topEdge, (text?.top ?? marker.top) - box.height - 8);
       setPosition({ left, top });
     };
     place();
     const resize = new ResizeObserver(place);
     resize.observe(element);
+    if (anchorBounds?.current) resize.observe(anchorBounds.current);
     return () => resize.disconnect();
-  }, [marker, quote?.id, pinned, root]);
+  }, [marker, quote?.id, pinned, root, anchorBounds]);
   useLayoutEffect(() => {
     if (!position || !focusRequested.current) return;
     focusRequested.current = false;
     panel.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
-  }, [position, active, pinned]);
+  }, [position, active, pinned, editing]);
   return createPortal(<>
     {markers.filter(item => quotes[item.index]?.id === item.id).map(item => <button key={item.id} type="button" className="annotation-footnote"
       style={{ left: item.left, top: item.top }} aria-label={zh ? `查看批注 ${item.index + 1}` : `View annotation ${item.index + 1}`}
@@ -275,7 +286,10 @@ export function QuoteAnnotations({ root, quotes: allQuotes, language, scope, ann
         {editing ? <><textarea autoFocus rows={3} maxLength={MAX_ANNOTATION_LENGTH} aria-label={zh ? '编辑正文批注' : 'Edit inline annotation'}
           value={quote.annotation ?? ''} onChange={event => annotate(quote.id, event.target.value)}/>
         <footer><button type="button" className="icon-button" aria-label={zh ? '完成编辑' : 'Finish editing'}
-          title={zh ? '完成编辑' : 'Finish editing'} onClick={() => setEditing(false)}><Check size={16}/></button></footer></>
+          title={zh ? '完成编辑' : 'Finish editing'} onClick={() => {
+            focusRequested.current = true;
+            setEditing(false);
+          }}><Check size={16}/></button></footer></>
           : <div className="annotation-note-text">{quote.annotation}</div>}
       </>}
     </div>

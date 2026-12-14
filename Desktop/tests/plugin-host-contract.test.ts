@@ -108,6 +108,20 @@ test('a host-only consumer follows without any independent configuration and wri
   assert.equal(broker.counts.provider, 0);
   assert.deepEqual((await readdir(directory)).sort(), ['dfsc.host.json', 'step.plugin.json']);
 });
+test('overlapping launches for one installation preserve its owner marker and keep separate identities', async t => {
+  const { descriptor, store } = await fixture(t);
+  const broker = await mockHost(); t.after(() => broker.close());
+  const selection = await store.select(descriptor, { revision: 'unconfigured', mode: 'follow', account: fixtureAccount });
+  const sessions = ['first', 'second', 'third', 'fourth'];
+  const launches = await Promise.all(sessions.map(sessionId => store.launch(descriptor, broker.launch({ sessionId }))));
+  assert.deepEqual(launches.map(item => item.sessionId), sessions);
+  assert.equal(new Set(launches.map(item => item.launchId)).size, sessions.length);
+  for (const launch of launches) {
+    assert.equal(launch.revision, selection.revision);
+    assert.deepEqual(JSON.parse(await readFile(join(launch.dataDirectory, '.dfsc-owner.json'), 'utf8')),
+      { version: 1, instance: descriptor.instance });
+  }
+});
 test('host-only model selections create new revisions without changing the v1 launch format', async t => {
   const { root, directory, descriptor, receipt } = await fixture(t);
   await writeFile(join(directory, 'dfsc.host.json'), JSON.stringify({ ...declaration,

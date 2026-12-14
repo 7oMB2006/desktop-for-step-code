@@ -40,9 +40,9 @@ await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   theme: 'dark', language: 'zh', workspaces: [fixture.workspace], workspace: fixture.workspace,
 }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
-  // Packaged macOS startup needs the native login HOME for safeStorage.
-  ...(process.platform === 'darwin' ? {} : { HOME: nativeHome }),
-  USERPROFILE: nativeHome, DSH_HOME: join(nativeHome, '.dsh'),
+  // Keep the native login home for Electron (macOS safeStorage and Windows known folders).
+  ...(['darwin', 'win32'].includes(process.platform) ? {} : { HOME: nativeHome, USERPROFILE: nativeHome }),
+  DSH_HOME: join(nativeHome, '.dsh'),
   STEP_CODING_AGENT_DIR: join(nativeHome, '.stepcode', 'agent'),
   XDG_DATA_HOME: join(nativeHome, '.local', 'share'), STEP_CODING_AGENT_SESSION_DIR: native['step-cli'] };
 delete env.ELECTRON_RUN_AS_NODE;
@@ -74,32 +74,41 @@ async function scanDefaultSession(source, answer) {
   assert.equal(await scanButton().isEnabled(), false);
   await sessionScope().check();
   // Only ZCode's default path needs homedir(); other fixtures use source-specific env.
-  const redirectHome = process.platform === 'darwin' && source === 'zcode';
-  const oldHome = redirectHome ? await app.evaluate((_, home) => {
-    const previous = process.env.HOME;
-    process.env.HOME = home;
+  const redirectHome = ['darwin', 'win32'].includes(process.platform) && source === 'zcode';
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+  const oldHome = redirectHome ? await app.evaluate((_, { homeKey, home }) => {
+    const previous = process.env[homeKey];
+    process.env[homeKey] = home;
     return previous;
-  }, nativeHome) : undefined;
+  }, { homeKey, home: nativeHome }) : undefined;
   try {
     await scanButton().click();
     await page.getByRole('button', { name: /^预览 / }).click();
     await page.locator('.import-preview pre').filter({ hasText: answer }).waitFor();
     assert.equal(await page.locator('.import-candidate').count(), 1);
   } finally {
-    if (redirectHome) await app.evaluate((_, home) => {
-      if (home === undefined) delete process.env.HOME;
-      else process.env.HOME = home;
-    }, oldHome);
+    if (redirectHome) await app.evaluate((_, { homeKey, home }) => {
+      if (home === undefined) delete process.env[homeKey];
+      else process.env[homeKey] = home;
+    }, { homeKey, home: oldHome });
   }
 }
 async function importSelection() {
   const previous = (await page.evaluate(() => window.desktop.importJobs())).map(job => job.id);
   await page.getByRole('button', { name: '导入所选会话', exact: true }).click();
-  await page.getByRole('dialog', { name: '确认导入会话' }).getByRole('button', { name: '确认导入', exact: true }).click();
+  const confirmation = page.getByRole('dialog', { name: '确认导入会话' });
+  await confirmation.getByRole('button', { name: '确认导入', exact: true }).click();
   for (let attempt = 0; attempt < 100; attempt++) {
     const jobs = await page.evaluate(() => window.desktop.importJobs());
     const job = jobs.find(value => !previous.includes(value.id) && value.status !== 'running');
-    if (job) return job.results[0];
+    if (job) {
+      // Main can report completion before the renderer clears the previous selection.
+      await Promise.all([
+        confirmation.waitFor({ state: 'hidden' }),
+        page.locator('.import-selection').getByText('已选 0 / 100', { exact: true }).waitFor(),
+      ]);
+      return job.results[0];
+    }
     await delay(100);
   }
   throw new Error('Import selection did not finish');

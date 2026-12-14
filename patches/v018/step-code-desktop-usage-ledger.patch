@@ -1,0 +1,26 @@
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -15,5 +15,6 @@
+ } from "fs";
+ import { readdir, stat } from "fs/promises";
++import { createRequire } from "node:module";
+ import { join, resolve } from "path";
+ import { createInterface } from "readline";
+ import { StringDecoder } from "string_decoder";
+@@ -1122,4 +1123,15 @@
+ 	private _appendEntry(entry: SessionEntry): void {
++		const usageRoot = process.env.STEPCODE_DESKTOP_USAGE_ROOT;
++		const usageModule = process.env.STEPCODE_DESKTOP_USAGE_MODULE;
++		if (usageRoot && usageModule && process.env.STEP_CLIENT === "desktop-for-step-code") {
++			try {
++				const writer = createRequire(import.meta.url)(usageModule);
++				writer.recordEntry(usageRoot, this.sessionId, entry);
++			} catch {
++				// A statistics helper failure must not replay a completed model request.
++				process.stderr.write("Desktop usage ledger helper unavailable\n");
++			}
++		}
+ 		const previousLeaf = this.leafId;
+ 		const previousFlushed = this.flushed;
+ 		this.fileEntries.push(entry);

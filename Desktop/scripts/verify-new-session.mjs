@@ -75,6 +75,23 @@ try {
   assert.equal(await input.isEnabled(), true);
   await page.screenshot({ path: 'test-results/new-session-dark.png' });
   const selector = page.locator('.new-session-project-trigger');
+  const independent = page.getByRole('region', { name: '独立会话', exact: true })
+    .getByRole('button', { name: '独立会话', exact: true });
+  assert.equal(await independent.locator('small').textContent(), '0');
+  assert.equal(await independent.getAttribute('aria-expanded'), null);
+  await independent.press('Enter');
+  await page.getByRole('button', { name: '会话归属: 独立会话', exact: true }).waitFor();
+  const independentDraft = await snapshot();
+  assert.equal(independentDraft.draftId, initial.draftId, 'use the existing draft instead of creating a saved session');
+  assert.equal(independentDraft.independent, true);
+  assert.equal(independentDraft.preferences.workspace, undefined);
+  assert.equal(independentDraft.runtimeId, undefined);
+  assert.equal(independentDraft.runtimes.length, 0);
+  assert.deepEqual(independentDraft.sessions, initial.sessions);
+  assert.deepEqual(independentDraft.preferences.collapsedWorkspaces, initial.preferences.collapsedWorkspaces);
+  assert.deepEqual(await readdir(join(profile, 'step-runtime', 'sessions')), historyBefore);
+  await assert.rejects(readdir(join(profile, 'workspaces', 'independent')), /ENOENT/);
+  assert.deepEqual(fixture.requests, []);
   await selector.click();
   const picker = page.getByRole('dialog', { name: '选择项目', exact: true });
   await picker.waitFor();

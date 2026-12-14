@@ -3,7 +3,8 @@ import type { DesktopBridge } from './contracts';
 import { composerKey, emptyComposer, type ComposerOwner, type ComposerReceipt, type ComposerSnapshot, type ComposerUpdate, type ComposerValue } from './window-conversation';
 
 type RecordState = {
-  owner: ComposerOwner; value: ComposerValue; confirmed?: ComposerSnapshot; loading?: Promise<void>;
+  owner: ComposerOwner; value: ComposerValue; confirmed?: ComposerSnapshot; loading?: Promise<void>; promoting?: Promise<void>;
+  promotionPending?: boolean;
   writing?: Promise<void>; pending?: { revision: number; version: number; value: ComposerValue };
   taking?: { revision: number; version: number }; resyncing?: Promise<void>; dirty: boolean; conflict: boolean; version: number; failed?: unknown;
 };
@@ -16,8 +17,9 @@ export class WindowComposerClient {
   private aliases = new Map<string, ComposerOwner>();
   active?: RecordState;
   constructor(private bridge: DesktopBridge | undefined, private changed: () => void, private error: (message: string) => void) {}
+  resolveOwner(owner: ComposerOwner) { return this.aliases.get(composerKey(owner)) ?? owner; }
   private record(owner: ComposerOwner) {
-    owner = this.aliases.get(composerKey(owner)) ?? owner;
+    owner = this.resolveOwner(owner);
     const key = composerKey(owner);
     let record = this.records.get(key);
     if (!record) {
@@ -33,7 +35,7 @@ export class WindowComposerClient {
       }
       for (const [id, cached] of this.records) {
         if (this.records.size <= 128) break;
-        if (cached !== this.active && !cached.dirty && !cached.loading && !cached.writing && !cached.taking
+        if (cached !== this.active && !cached.dirty && !cached.loading && !cached.promotionPending && !cached.writing && !cached.taking
           && !cached.value.text && !cached.value.quotes.length && !cached.value.attachments.length) this.records.delete(id);
       }
     }
@@ -75,7 +77,16 @@ export class WindowComposerClient {
     this.records.delete(key);
     record.owner = { sessionId };
     this.records.set(composerKey(record.owner), record);
-    void this.bridge?.composerRead(record.owner).then(snapshot => this.accept(snapshot, record)).catch(reason => this.error(String(reason)));
+    // Promotion advances the host revision even if the text did not change.
+    record.promotionPending = Boolean(this.bridge?.composerRead);
+    void this.refreshPromotion(record)?.catch(reason => this.error(String(reason)));
+  }
+  private refreshPromotion(record: RecordState) {
+    if (!record.promotionPending || !this.bridge?.composerRead) return;
+    return record.promoting ??= this.bridge.composerRead(record.owner).then(snapshot => {
+      this.accept(snapshot, record);
+      record.promotionPending = false;
+    }).finally(() => { record.promoting = undefined; });
   }
   update(owner: ComposerOwner, action: (value: ComposerValue) => ComposerValue) {
     const record = this.record(owner);
@@ -89,6 +100,7 @@ export class WindowComposerClient {
   }
   private async flushRecord(record: RecordState): Promise<void> {
     await record.loading;
+    await this.refreshPromotion(record);
     await record.resyncing;
     if (record.failed) throw record.failed;
     if (record.writing) { await record.writing; return this.flushRecord(record); }
@@ -126,8 +138,9 @@ export class WindowComposerClient {
     finally { record.writing = undefined; record.pending = undefined; this.changed(); }
     if (record.dirty) await this.flushRecord(record);
   }
-  async flush() {
-    if (this.active) await this.flushRecord(this.active);
+  async flush(owner?: ComposerOwner) {
+    const record = owner ? this.records.get(composerKey(this.resolveOwner(owner))) : this.active;
+    if (record) await this.flushRecord(record);
   }
   matches(expected: ComposerValue, version: number) {
     const record = this.active;
@@ -153,6 +166,26 @@ export class WindowComposerClient {
       if (record.dirty) void this.flushRecord(record).catch(reason => this.error(String(reason)));
     }
   }
+  track(owner: ComposerOwner) { this.record(owner); }
+  conflict(owner: ComposerOwner) { return this.records.get(composerKey(owner))?.conflict; }
+  async takeCold(owner: ComposerOwner, navigation: number, expected: ComposerValue, valid: () => boolean) {
+    const record = this.record(owner);
+    const version = record.version;
+    await this.flushRecord(record);
+    if (!valid()) return;
+    if (record.version !== version || !same(record.value, expected) || !record.confirmed
+      || record.taking || !this.bridge?.coldComposerTake)
+      throw new Error('Composer changed; review the current draft before sending');
+    record.taking = { revision: record.confirmed.revision, version };
+    try {
+      const result = await this.bridge.coldComposerTake(record.owner, record.confirmed.revision, navigation);
+      this.accept(result.snapshot, record);
+    } finally {
+      record.taking = undefined;
+      this.changed();
+      if (record.dirty) void this.flushRecord(record).catch(reason => this.error(String(reason)));
+    }
+  }
   async restore(receipt: ComposerReceipt) {
     const record = this.record(receipt.owner);
     await this.flushRecord(record).catch(() => {});
@@ -166,7 +199,7 @@ export class WindowComposerClient {
     record.conflict = false; this.changed();
     await this.flushRecord(record);
   }
-  peek(owner: ComposerOwner) { return this.records.get(composerKey(owner))?.value; }
+  peek(owner: ComposerOwner) { return this.records.get(composerKey(this.resolveOwner(owner)))?.value; }
 }
 
 export function useWindowComposer(bridge: DesktopBridge | undefined, onError: (message: string) => void) {

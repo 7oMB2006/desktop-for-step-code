@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
@@ -123,7 +123,10 @@ try {
   assert.deepEqual(errors, []);
   assert.equal(createHash('sha256').update(await readFile(sessionFile)).digest('hex'),
     createHash('sha256').update(contents).digest('hex'), 'Statistics must not mutate sessions');
-  console.log('PASS real Usage: native local data/bridge, no samples, official/custom/hour/models/cache/cost, draft, main view, Settings, Cron, 390px, no session writes');
+  await unlink(sessionFile);
+  const retained = await page.evaluate(() => window.desktop.usageOverview());
+  assert.deepEqual(retained.days, data.days, 'Independent statistics must survive removal of the source conversation');
+  console.log('PASS real Usage: native local data/bridge, official/custom/hour/models/cache/cost, draft, Settings, Cron, 390px, source removal retains usage');
 } catch (error) {
   if (app) await (await app.firstWindow()).screenshot({ path: join(evidence, 'failure.png') }).catch(() => {});
   throw error;

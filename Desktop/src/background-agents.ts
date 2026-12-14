@@ -2,6 +2,7 @@ export type BackgroundAgentStatus = 'queued' | 'running' | 'completed' | 'failed
 export interface BackgroundAgentStep {
   index: number;
   agent: string;
+  displayName?: string;
   task: string;
   status: BackgroundAgentStatus | 'unknown';
   model?: string;

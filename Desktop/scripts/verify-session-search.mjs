@@ -135,10 +135,17 @@ try {
   await search.fill('登录');
   assert.equal(await rowIds().then(ids => ids.length), 2);
   const alpha = tree.locator('[data-reorder-id="search-alpha"] > button').first();
+  const openLabelMenu = async () => {
+    // Search expands the filtered group; a pending tree scroll dismisses its menu.
+    await settleLayout(alpha);
+    await alpha.scrollIntoViewIfNeeded();
+    await settleLayout(alpha);
+    await alpha.click({ button: 'right' });
+    await labelMenu.waitFor();
+  };
   const titleX = () => alpha.locator(':scope > span').first().evaluate(text => text.getBoundingClientRect().x);
   const originalTitleX = await titleX();
-  await alpha.click({ button: 'right' });
-  await labelMenu.waitFor();
+  await openLabelMenu();
   assert.equal(await quick.getByRole('button').count(), 6, 'Five quick tags and a chevron');
   assert.equal(await labelMenu.getByRole('menuitem', { name: '重命名' }).isVisible(), true);
   const checkQuickAlignment = async () => {
@@ -195,6 +202,29 @@ try {
   await setTag(resume, true);
   await more.press('ArrowRight');
   await allLabels.waitFor();
+  const labelScroll = allLabels.getByRole('scrollbar', { name: '滚动标签列表' });
+  const labelList = allLabels.locator('.session-label-list');
+  await settleLayout(allLabels);
+  assert.equal(await labelScroll.getAttribute('aria-controls'), await labelList.getAttribute('id'));
+  assert.equal(await labelList.evaluate(list => getComputedStyle(list).scrollbarWidth), 'none');
+  await labelList.hover();
+  await page.mouse.wheel(0, 80);
+  await page.waitForFunction(() => document.querySelector('.session-label-list')?.scrollTop > 0);
+  await labelScroll.press('Home');
+  assert.equal(await labelList.evaluate(list => list.scrollTop), 0);
+  await labelScroll.press('End');
+  assert.equal(await labelList.evaluate(list => list.scrollTop), await labelList.evaluate(list => list.scrollHeight - list.clientHeight));
+  assert.equal(await labelScroll.evaluate(track => track === document.activeElement), true);
+  await labelScroll.press('Home');
+  await labelScroll.and(page.locator('[aria-valuenow="0"]')).waitFor();
+  const trackBox = await labelScroll.boundingBox();
+  const thumbBox = await labelScroll.locator('.conversation-scroll-thumb').boundingBox();
+  await page.mouse.move(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(thumbBox.x + thumbBox.width / 2, trackBox.y + trackBox.height - thumbBox.height / 2, { steps: 6 });
+  await page.mouse.up();
+  assert.ok(await labelList.evaluate(list => list.scrollTop > 0));
+  await labelScroll.press('Home');
   await setTag(allLabels.getByRole('button', { name: '红', exact: true }), true);
   await setTag(allLabels.getByRole('button', { name: '黄', exact: true }), true);
   await alpha.locator('.session-label-gutter', { hasText: '🟡' }).waitFor();
@@ -242,17 +272,26 @@ try {
     }, width);
     await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height, size);
     await page.evaluate(theme => window.desktop.preferences({ theme }), theme);
+    await page.locator(`:root[data-theme="${theme}"]`).waitFor();
     if (width < 760) {
       await page.waitForFunction(() => document.querySelector('.app')?.classList.contains('sidebar-compact'));
       const toggle = page.locator('.window-sidebar-toggle');
       if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
     }
+    // Native resize can change the sidebar mode before its entrance finishes.
+    await settleLayout(searchToggle);
     await searchToggle.click();
     await search.fill('修复登录');
-    await alpha.click({ button: 'right' });
+    await page.waitForFunction(() => {
+      const rows = document.querySelectorAll('.workspace-tree .session-row');
+      return rows.length === 1 && rows[0].getAttribute('data-reorder-id') === 'search-alpha';
+    });
+    await openLabelMenu();
     await checkQuickAlignment();
     if (theme === 'dark') await quick.screenshot({ path: 'test-results/session-label-quick-dark.png' });
     await more.click();
+    await settleLayout(allLabels);
+    await allLabels.screenshot({ path: `test-results/session-label-scroll-${theme}-${width}.png` });
     await allLabels.getByRole('button', { name: '新建标签…', exact: true }).click();
     await settleLayout(allLabels);
     assert.equal(await allLabels.evaluate(element => {
@@ -360,6 +399,35 @@ try {
   console.error(`Session search phase: ${phase}`);
   const page = await app?.firstWindow().catch(() => null);
   if (page) {
+    if (phase === 'bounded label popovers') {
+      const layout = await page.evaluate(() => {
+        const inspect = element => {
+          if (!element) return null;
+          const { x, y, width, height } = element.getBoundingClientRect();
+          const { display, visibility, opacity, overflowY, transform, gridTemplateRows } = getComputedStyle(element);
+          return { x, y, width, height, display, visibility, opacity, overflowY, transform, gridTemplateRows,
+            scrollTop: element.scrollTop, scrollHeight: element.scrollHeight, clientHeight: element.clientHeight,
+            hidden: element.getAttribute('aria-hidden'), inInertTree: Boolean(element.closest('[inert]')),
+            motion: element.getAnimations().map(animation => ({
+              state: animation.playState, progress: animation.effect?.getComputedTiming().progress,
+            })),
+          };
+        };
+        const alpha = document.querySelector('[data-reorder-id="search-alpha"] > button');
+        const project = alpha?.closest('.workspace-group');
+        const center = alpha?.getBoundingClientRect();
+        const hits = center ? document.elementsFromPoint(center.x + center.width / 2, center.y + center.height / 2)
+          .slice(0, 8).map(element => [element.localName, element.getAttribute('class'), getComputedStyle(element).pointerEvents]) : [];
+        return { viewport: [innerWidth, innerHeight], theme: document.documentElement.dataset.theme, hits,
+          app: document.querySelector('.app')?.className,
+          sidebar: inspect(document.querySelector('.sidebar')), tree: inspect(document.querySelector('.workspace-tree')),
+          pinned: inspect(document.querySelector('.pinned-projects')), project: inspect(project),
+          heading: inspect(project?.querySelector('.workspace-heading')), disclosure: inspect(project?.querySelector('.workspace-disclosure')),
+          row: inspect(alpha?.parentElement), button: inspect(alpha),
+        };
+      }).catch(() => null);
+      if (layout) console.error(`Session search layout: ${JSON.stringify(layout)}`);
+    }
     await page.screenshot({ path: 'test-results/session-search-failure.png' }).catch(() => {});
     console.error(await page.locator('.app-error-banner').allTextContents().catch(() => []));
   }

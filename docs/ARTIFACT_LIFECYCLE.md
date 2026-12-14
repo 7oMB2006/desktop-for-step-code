@@ -24,6 +24,8 @@ Tests retain their existing process/server teardown. The helper is not a process
 
 For cleanup between cases, call `removeTestProfile(profile)` after shutdown. It refuses unregistered paths and honors `DESKTOP_KEEP_TEST_PROFILES=1`. That opt-in retains profiles and prints each exact path once, including directories registered later in the run. Default success and failure both remove disposable profiles; retained failure evidence must be explicitly requested.
 
+If an owned fixture process cannot be confirmed terminated, call `retainTestProfile(profile)` before exiting. This exceptional safety retention prints the exact path and excludes only that profile from automatic deletion; it must fail acceptance and must not retain normal successful runs.
+
 Screenshots, logs and summaries belong outside disposable profiles. A unique fixture directory under an evidence root remains disposable and must not be mistaken for evidence. Keep only evidence needed to support the current verification claim.
 
 The macOS packaging staging directory has its own exact-path `finally` cleanup; it is not an application profile and is not covered by the profile-retention switch.

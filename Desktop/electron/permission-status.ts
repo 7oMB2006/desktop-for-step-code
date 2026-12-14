@@ -1,4 +1,8 @@
 export const permissionPresets = ['ask', 'approve-for-me', 'full-access'] as const;
+
+export function isPermissionPreset(value: unknown): value is typeof permissionPresets[number] {
+  return permissionPresets.some(preset => preset === value);
+}
 export type PermissionPreset = typeof permissionPresets[number];
 
 const statusLabels: Record<string, PermissionPreset> = {

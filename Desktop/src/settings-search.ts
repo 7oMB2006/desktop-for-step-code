@@ -1,5 +1,11 @@
 export type SettingsCategory = readonly [id: string, label: string, alternateLabel: string];
 
+export const runtimeExecutionSetting = {
+  anchor: 'runtime-execution',
+  zh: '常驻 Runtime（Beta）',
+  en: 'Resident runtime (Beta)',
+} as const;
+
 const entries = [
   ['account', 'usage', '用量统计', 'Usage overview', 'token 用量 消耗'],
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
@@ -7,12 +13,21 @@ const entries = [
   ['browser', 'browser-presets', 'Agent 打开预设', 'Agent opening presets', '匿名 会话 站点 anonymous website'],
   ['github', 'github-accounts', 'GitHub 账户', 'GitHub accounts', '令牌 连接 断开 重连 token credentials connect reconnect disconnect'],
   ['subagents', '', '子代理模型', 'Subagent models', '自定义 角色 提示词 内置角色 思考强度 agent role model tools thinking effort'],
+  ['hooks', 'hook-rules', 'Hook 规则', 'Hook rules', '钩子 自动化 项目授权 插件 工具进度 本地提醒 automation project plugin progress notification'],
+  ['hooks', 'hook-import', '导入项目 Hooks', 'Import project Hooks', '钩子 导入 预览 工作区 workspace preview'],
+  ['hooks', 'hook-runs', 'Hook 执行记录', 'Hook activity', '钩子 运行 送达 历史 日志 run delivery history audit'],
+  ['hooks', 'hook-runtime-grants', '事件处理器与保护', 'Event handlers and protections', '钩子 项目授权 拦截 阻止 handler grants block'],
+  ['hooks', 'hook-local-scripts', '可信本地脚本', 'Trusted local scripts', '钩子 cjs 本机 授权 script local'],
+  ['hooks', 'hook-action-resources', 'Hook 动作资源', 'Hook action resources', '钩子 配方 程序 目的地 HTTP command recipe endpoint'],
+  ['hooks', 'hook-runtime-activity', 'Hook 处理器活动', 'Hook handler activity', '钩子 执行 日志 history audit'],
   ['general', 'approvalNotifications', '审批请求通知', 'Approval request notifications', '审批 提醒 banner'],
   ['general', 'completionNotifications', '任务完成通知', 'Task completion notifications', '提醒 banner'],
   ['general', 'completionSound', '完成提示音', 'Completion sound', '声音 音效 铃声 audio'],
   ['general', 'session-order', '会话排序', 'Session order', '左栏 固定顺序 最近更新 sidebar sort'],
   ['general', 'auto-session-title', '自动生成会话标题', 'Generate session titles automatically', '自动命名 首句 额度 naming quota'],
   ['general', 'session-title-model', '会话标题模型', 'Session title model', '供应商 step plan provider naming'],
+  ['general', runtimeExecutionSetting.anchor, runtimeExecutionSetting.zh, runtimeExecutionSetting.en,
+    '常驻后端 冷切 共享进程 执行模式 CLI session execution shared host'],
   ['general', 'context-maintenance', '上下文整理', 'Context maintenance', '上下文压缩 token compaction'],
   ['general', 'speech', '语音听写', 'Voice dictation', '语音输入 麦克风 speech microphone'],
   ['general', 'network', '网络', 'Network', '代理 proxy'],
@@ -24,18 +39,20 @@ const entries = [
   ['about', 'app-updates', '版本更新', 'Updates', '检查更新 下载更新 更新通道 自动检查 installer update channel'],
 ] as const;
 
-export function searchSettings(query: string, categories: readonly SettingsCategory[], language: 'zh' | 'en') {
+export function searchSettings(query: string, categories: readonly SettingsCategory[], language: 'zh' | 'en',
+  { runtimeExecution = false }: { runtimeExecution?: boolean } = {}) {
   const normalized = query.normalize('NFKC').trim().toLowerCase();
   if (!normalized) return [];
   const terms = normalized.split(/\s+/);
   return categories.flatMap(([category, categoryLabel, otherCategoryLabel]) =>
     [{ category, categoryLabel, anchor: '', label: categoryLabel, text: otherCategoryLabel },
-      ...entries.filter(entry => entry[0] === category).map(([, anchor, zh, en, aliases]) => ({
-        category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,
-      }))].flatMap(result => {
-      const label = result.label.toLowerCase();
-      const text = `${label} ${result.text} ${categoryLabel} ${otherCategoryLabel}`.toLowerCase();
-      const ownText = `${label} ${result.text}`.toLowerCase();
+      ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution))
+        .map(([, anchor, zh, en, aliases]) => ({
+          category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,
+        }))].flatMap(result => {
+      const label = result.label.normalize('NFKC').toLowerCase();
+      const ownText = `${label} ${result.text}`.normalize('NFKC').toLowerCase();
+      const text = `${ownText} ${categoryLabel} ${otherCategoryLabel}`.normalize('NFKC').toLowerCase();
       return terms.every(term => text.includes(term)) && terms.some(term => ownText.includes(term))
         ? [{ ...result, rank: label === normalized ? 0 : label.includes(normalized) ? 1 : 2 }]
         : [];

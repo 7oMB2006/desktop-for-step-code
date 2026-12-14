@@ -1,15 +1,17 @@
-import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Check, ChevronLeft, Search, Star, X } from 'lucide-react';
 import type { Model } from './contracts';
 import { ProviderBrand } from './ProviderBrand';
 import { groupModelsByConnection, modelConnectionLabel, modelKey, modelListGroups, normalizeFavoriteModels, type ModelIdentity } from './model-favorites';
 import { providerBillingLabels } from './provider-presets';
 
-export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack }: {
+export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack, notice, selecting }: {
   models: Model[]; favoriteModels?: ModelIdentity[]; selected?: Model; language: 'zh' | 'en';
   onSelect: (model: Model) => Promise<unknown>;
   onFavorite?: (model: Model, favorite: boolean) => Promise<unknown>;
   onBack: () => void;
+  notice?: ReactNode;
+  selecting?: boolean;
 }) {
   const [query, setQuery] = useState('');
   const [savingKey, setSavingKey] = useState<string | null>(null);
@@ -76,8 +78,8 @@ export function ModelPickerList({ models, favoriteModels, selected, language, on
     const identity = `${model.name || model.id} · ${providerLabel}`;
     const action = starred ? zh ? '取消收藏' : 'Remove favorite' : zh ? '收藏模型' : 'Favorite model';
     return <div className={`model-picker-row${active ? ' is-selected' : ''}`} key={key} data-model-key={key}>
-      <button type="button" className="model-picker-select" aria-pressed={active}
-        title={identity} aria-label={inProviderGroup ? identity : undefined} onClick={() => void onSelect(model)}>
+      <button type="button" className="model-picker-select" aria-pressed={active} aria-disabled={selecting || undefined}
+        title={identity} aria-label={inProviderGroup ? identity : undefined} onClick={() => { if (!selecting) void onSelect(model); }}>
         {!inProviderGroup && <ProviderBrand model={model} variant="row"/>}
         <span className="model-picker-identity"><span>{model.name || model.id}</span>
           {!inProviderGroup && <small>{providerLabel}</small>}</span>
@@ -94,8 +96,8 @@ export function ModelPickerList({ models, favoriteModels, selected, language, on
   return <>
     <div className="model-picker-toolbar">
       <button type="button" className="icon-button model-picker-back" onClick={onBack}
-        aria-label={zh ? '返回思考强度' : 'Back to thinking level'}
-        data-tooltip={zh ? '返回思考强度' : 'Back to thinking level'}><ChevronLeft size={16} aria-hidden="true"/></button>
+        aria-label={notice ? zh ? '关闭模型列表' : 'Close model list' : zh ? '返回思考强度' : 'Back to thinking level'}
+        data-tooltip={notice ? zh ? '关闭模型列表' : 'Close model list' : zh ? '返回思考强度' : 'Back to thinking level'}><ChevronLeft size={16} aria-hidden="true"/></button>
       <div className="model-picker-search">
         <Search size={14} aria-hidden="true"/>
         <input type="search" value={query} aria-label={zh ? '搜索模型' : 'Search models'} aria-controls={listId}
@@ -116,6 +118,7 @@ export function ModelPickerList({ models, favoriteModels, selected, language, on
     </div>
     <div ref={list} id={listId} className="model-effort-list model-picker-list" role="group"
       aria-label={zh ? '模型' : 'Models'} onKeyDown={onListKey}>
+      {notice}
       {groups.favorites.length > 0 && <div role="group" aria-label={zh ? '已收藏' : 'Favorites'}>
         <div className="model-picker-section" aria-hidden="true">{zh ? '已收藏' : 'Favorites'}</div>
         {groups.favorites.map(model => option(model))}

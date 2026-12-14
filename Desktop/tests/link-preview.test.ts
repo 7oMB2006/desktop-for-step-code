@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { fetchFavicon, fetchSameOriginFavicon, inlineFavicon, previewMetadata, previewUrl, publicAddress } from '../electron/link-preview';
+import { fetchFavicon, fetchSameOriginFavicon, fetchSiteFavicon, inlineFavicon, previewMetadata, previewUrl, publicAddress } from '../electron/link-preview';
 
 test('preview excludes private destinations and unsupported URL forms', () => {
   for (const address of ['127.0.0.1', '10.0.0.4', '172.31.2.3', '192.168.1.4', '169.254.169.254', '100.64.1.2', '::1', '::ffff:127.0.0.1', 'fc00::1'])
@@ -16,6 +16,36 @@ test('metadata uses parsed text, normalizes whitespace and resolves relative ico
   assert.equal(result.title, 'Hello & world');
   assert.equal(result.description, 'A page');
   assert.equal(result.iconUrl, 'https://example.com/brand.png');
+});
+
+test('StepPage favicon discovery prefers declared same-origin images and strips the page query', async () => {
+  const page = new URL('https://example.com/sites/live?private=1#anchor');
+  const seen: string[] = [];
+  const dns = async (authority: string) => { assert.equal(authority, 'example.com:443'); return null; };
+  const icon = await fetchSiteFavicon(page, AbortSignal.timeout(5000), dns, async (url, _signal, _limit, _redirects, localOrigin, route) => {
+    assert.equal(localOrigin, undefined);
+    assert.equal(route?.origin, page.origin);
+    await route?.resolve(url);
+    seen.push(url.href);
+    if (url.pathname === '/sites/live') return { url, type: 'text/html', bytes: Buffer.from(
+      '<base href="/assets/"><link rel="icon" href="//other.example/icons/remote.png">'
+      + '<link rel="icon" href="http://example.com/insecure.png"><link rel="shortcut ICON" href="brand.svg?v=2">') };
+    return { url, type: 'image/svg+xml', bytes: Buffer.from('<svg/>') };
+  });
+  assert.deepEqual(seen, ['https://example.com/sites/live', 'https://example.com/assets/brand.svg?v=2']);
+  assert.equal(icon, `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}`);
+});
+
+test('StepPage favicon discovery falls back to /favicon.ico and ignores non-image responses', async () => {
+  const page = new URL('https://example.com/');
+  const seen: string[] = [];
+  const icon = await fetchSiteFavicon(page, AbortSignal.timeout(5000), async () => null, async url => {
+    seen.push(url.pathname);
+    if (url.pathname === '/') return { url, type: 'text/html', bytes: Buffer.from('<link rel="icon" href="/broken.png">') };
+    return { url, type: 'text/html', bytes: Buffer.from('<h1>Not an icon</h1>') };
+  });
+  assert.deepEqual(seen, ['/', '/broken.png', '/favicon.ico']);
+  assert.equal(icon, undefined);
 });
 
 test('browser-session favicon requests stay on the page origin and omit credentials and redirects', async () => {

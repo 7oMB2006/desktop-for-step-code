@@ -4,8 +4,8 @@ const record = value => value && typeof value === 'object' && !Array.isArray(val
 const result = (value, isError = false) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
 const failed = reason => result({ delivered: false, reason }, true);
 
-export default function registerDesktopRemote(pi) {
-  const url = process.env.DESKTOP_SESSION_URL, token = process.env.DESKTOP_SESSION_TOKEN;
+export default function registerDesktopRemote(pi, binding) {
+  const url = binding?.url ?? process.env.DESKTOP_SESSION_URL, token = binding?.token ?? process.env.DESKTOP_SESSION_TOKEN;
   if (!url || !token || process.env.STEPCODE_SUBAGENT_CHILD === '1') return;
   try {
     const endpoint = new URL(url);

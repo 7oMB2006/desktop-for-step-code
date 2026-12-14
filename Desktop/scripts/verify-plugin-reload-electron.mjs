@@ -143,6 +143,9 @@ try {
   assert.equal(resolve(await app.evaluate(({ app }) => app.getPath('userData'))), resolve(profile));
   await page.waitForFunction(() => Boolean(window.desktop?.pluginReloadPreview));
   assert.equal(await page.evaluate(() => typeof window.require), 'undefined');
+  // The preload is visible before the initial workspace transition finishes.
+  const startupDraft = await snapshot();
+  assert.ok(startupDraft.draftId && !startupDraft.runtimeId, 'The isolated Desktop started with a ready draft');
   await ipc('capabilityMutate', { action: 'marketplace-add', source: pathToFileURL(market).href });
   const available = (await ipc('capabilityCatalog')).available.find(plugin => plugin.name === id);
   assert.ok(available?.package?.ref);

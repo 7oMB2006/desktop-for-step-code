@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Rover workbench</title>
+    <link rel="stylesheet" href="./rover.css">
+    <script type="module" src="./workbench.js"></script>
+  </head>
+  <body class="workbench">
+    <main class="bench">
+      <header class="bench-heading">
+        <h1 data-text="workbench">Rover workbench</h1>
+      </header>
+      <section class="preview" aria-labelledby="preview-title">
+        <div class="preview-heading">
+          <h2 id="preview-title" data-text="preview">Preview</h2>
+          <div class="preview-status" role="status">
+            <span class="state-dot" aria-hidden="true"></span>
+            <span id="preview-status" data-text="paused">Paused</span>
+          </div>
+        </div>
+        <div class="track" id="track">
+          <div class="track-line" aria-hidden="true"></div>
+          <button class="rover rover-preview" id="rover" type="button" data-label="greet" aria-label="Greet the rover" title="Greet the rover">
+            <span class="rover-shadow" aria-hidden="true"></span>
+            <img src="./rover.svg" width="96" height="76" alt="" draggable="false">
+            <span class="rover-spark" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div class="preview-controls">
+          <button class="icon-button" id="toggle" type="button" aria-label="Resume preview" title="Resume preview" disabled>
+            <svg class="play-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg>
+            <svg class="pause-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/></svg>
+          </button>
+          <div class="pace">
+            <label for="pace" data-text="pace">Preview pace</label>
+            <input id="pace" type="range" min="0" max="2" step="1" value="1">
+            <output id="pace-name" for="pace">Standard</output>
+          </div>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

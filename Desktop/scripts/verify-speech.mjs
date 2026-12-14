@@ -391,10 +391,14 @@ const begin = async () => {
   await page.getByRole('button', { name: '语音听写', exact: true }).click();
   await page.getByRole('button', { name: '结束听写', exact: true }).waitFor();
 };
-const finish = async () => {
+const finish = async (keyboard = false) => {
   const voiced = await page.evaluate(() => window.__speechFixtureCapture.voicedSamples);
   await page.waitForFunction(voiced => window.__speechFixtureCapture.voicedSamples >= voiced + 6400, voiced, { timeout: 20000 });
-  await page.getByRole('button', { name: '结束听写', exact: true }).click();
+  const button = page.getByRole('button', { name: '结束听写', exact: true });
+  if (keyboard) {
+    await button.focus();
+    await page.keyboard.press('Enter');
+  } else await button.click();
 };
 const until = async (condition, label, timeout = 20000) => {
   const end = Date.now() + timeout;
@@ -529,8 +533,14 @@ try {
   assert.equal(await text(), '保留已有草稿\n语音输入验收文本');
   await input().fill('保留已有草稿\n语音输入验收文本，手动补充');
   await page.screenshot({ path: join(evidence, 'continuous-text-before-finish.png') });
-  await finish();
+  await finish(true);
+  assert.equal(await input().evaluate(element => element === document.activeElement), true,
+    'Enter on Finish returns focus to the editor without waiting for the final transcript');
   await page.getByRole('button', { name: '语音听写', exact: true }).waitFor();
+  assert.equal(await input().evaluate(element => element === document.activeElement), true,
+    'A fresh Enter will reach the editor, not restart dictation');
+  assert.equal(await page.getByRole('button', { name: '发送', exact: true }).isEnabled(), true,
+    'The completed transcript is ready to send');
   assert.match(await text(), /^保留已有草稿\n语音输入验收文本，手动补充/);
   assert.equal((await text()).split('语音输入验收文本').length - 1, calls.length);
   assert.ok(calls.length >= 2, 'Finish sends only the remaining PCM, not the whole recording');
@@ -802,7 +812,7 @@ try {
     'login/logout preservation and overseas API route', 'persisted consent',
     'centered shared context row without composer resize', 'equal diff/dictation halves with quotes and queue',
     '240ms cubic entrance/exit, frozen closing status, live changes recentering and reduced motion',
-    'status focus outline and trigger focus return',
+    'status focus outline, Cancel returns to the trigger, keyboard Finish returns to the editor',
   ], boundary: 'Loopback fixtures only. Native synthetic microphone covers continuous ASR and Finish; controlled PCM covers queue backpressure, not 24 seconds of real-time capture. No real account, entitlement, billing, physical microphone or installer acceptance.' };
   await writeFile(join(evidence, 'verification.json'), JSON.stringify(result, null, 2));
   console.log(JSON.stringify(result, null, 2));

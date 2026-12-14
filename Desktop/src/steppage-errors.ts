@@ -1,8 +1,12 @@
+import { capabilityErrorText } from './capability-errors';
+
 /** Project only known lifecycle failures, never raw IPC/runtime messages. */
 export function stepPageOperationError(error: unknown, operation: 'prepare' | 'restart', language: string) {
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   const message = error instanceof Error ? error.message : '';
+  if (operation === 'restart' && /capability:(?:restart-[a-z-]+|runtime-history-unavailable|remote-maintenance-unavailable)\b/u.test(message))
+    return capabilityErrorText(error, zh);
   if (operation === 'restart' && message.includes('Delete scheduled Cron jobs before restarting or changing this runtime; Cron state must be available'))
     return t('当前会话承载定时任务或其状态尚未确认，未执行重启。可在新会话中使用已准备的插件。',
       'This session hosts scheduled tasks or its Cron state is unavailable, so it was not restarted. Use the prepared plugin in a new session.');

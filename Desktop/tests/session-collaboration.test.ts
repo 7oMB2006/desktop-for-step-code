@@ -31,17 +31,20 @@ class Transport implements WorkerTransport {
 }
 async function fixture(beforePrompt?: (worker: import('../electron/session-runtimes').SessionRuntime, message: string) => Promise<void>,
   remote?: ConstructorParameters<typeof SessionCollaboration>[4], attachments?: SessionAttachmentExports,
-  openPreview?: ConstructorParameters<typeof SessionCollaboration>[6]) {
+  openPreview?: ConstructorParameters<typeof SessionCollaboration>[6],
+  desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit'],
+  projectSources?: ConstructorParameters<typeof SessionCollaboration>[9]) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const pool: SessionRuntimes = new SessionRuntimes(event => events.push(event), () => {
     const transport = new Transport(`session-${transports.length}`);
     transports.push(transport);
     return transport;
-  }, { beforePrompt, launch: worker => broker.attach(worker), dispose: worker => broker.detach(worker) });
+  }, { beforePrompt, desktopHookBeforeSubmit, launch: worker => broker.attach(worker), dispose: worker => broker.detach(worker) });
   const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message));
   const broker: SessionCollaboration = new SessionCollaboration(pool, 'extension.mjs', () => 'zh',
-    (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview);
+    (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview,
+    undefined, undefined, projectSources);
   await broker.start();
   const a = await pool.open('node', 'step', 'workspace-a', {});
   const b = await pool.open('node', 'step', 'workspace-b', {});
@@ -53,6 +56,38 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   };
   return { pool, broker, queue, events, transports, a, b, close, approve };
 }
+
+test('project source lookup is scoped to the authenticated conversation and drops revoked responses', async () => {
+  let release: (() => void) | undefined, entered: (() => void) | undefined;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  let blocked = false;
+  const f = await fixture(undefined, undefined, undefined, undefined, undefined, async (worker, current) => {
+    assert.ok(current());
+    if (blocked) { entered!(); await hold; }
+    return worker.cwd === 'workspace-a' ? ['shared-fixture-directory'] : [];
+  });
+  try {
+    const call = (index: number, sessionId: string) => {
+      const env = f.transports[index].env;
+      return fetch(env.DESKTOP_SESSION_URL!, {
+        method: 'POST', headers: { authorization: `Bearer ${env.DESKTOP_SESSION_TOKEN}` },
+        body: JSON.stringify({ action: 'project-source-folders', sessionId }),
+      });
+    };
+    assert.equal(f.transports[0].env.DESKTOP_PROJECT_SOURCE_FOLDERS, '1');
+    assert.equal((await call(1, 'session-0')).status, 400);
+    assert.deepEqual(await (await call(1, 'session-1')).json(), { paths: [] });
+    assert.deepEqual(await (await call(0, 'session-0')).json(), { paths: ['shared-fixture-directory'] });
+    blocked = true;
+    const pending = call(0, 'session-0');
+    await reading;
+    f.broker.detach(f.a);
+    release!();
+    assert.deepEqual(await (await pending).json(), { paths: [] });
+    assert.equal((await call(0, 'session-0')).status, 403);
+  } finally { release!(); await f.close(); }
+});
 
 test('prose snapshots exclude thinking, tool payloads and images and bound their output', () => {
   const snapshot = publicMessages([
@@ -246,6 +281,30 @@ test('each cross-session message requires source-scoped approval even with Full 
     assert.ok(String(prompt.args?.message).includes('not the peer'));
     assert.equal(f.b.submissions, 0);
     assert.ok(!f.transports[1].calls.some(call => ['abort', 'steer'].includes(call.type)));
+  } finally { await f.close(); }
+});
+
+test('approved peer delivery to an idle session still needs the target hook admission', async () => {
+  const admissions: string[] = [];
+  let supported = false;
+  const f = await fixture(undefined, undefined, undefined, undefined, async (worker, origin) => {
+    admissions.push(`${worker.state?.sessionId}:${origin}`);
+    if (!supported) throw new Error('hooks:unsupported');
+  });
+  try {
+    const send = () => {
+      const pending = f.broker.dispatch(f.a, { action: 'send', sessionId: 'session-1', message: 'Inspect your test fixture.' });
+      f.approve(true);
+      return pending;
+    };
+    await assert.rejects(send(), /hooks:unsupported/);
+    assert.equal(f.transports[1].calls.some(call => call.type === 'prompt'), false);
+    assert.equal(f.b.submissions, 0);
+    supported = true;
+    assert.deepEqual(await send(), { delivered: true, sessionId: 'session-1', delivery: 'started',
+      note: 'Delivery acknowledgement, not task completion' });
+    assert.deepEqual(admissions, ['session-1:local', 'session-1:local']);
+    assert.equal(f.transports[1].calls.filter(call => call.type === 'prompt').length, 1);
   } finally { await f.close(); }
 });
 

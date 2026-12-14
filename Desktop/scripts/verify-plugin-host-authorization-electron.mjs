@@ -234,11 +234,18 @@ try {
   assert.deepEqual(calls, []);
   assert.equal((await settings()).runtime.capabilities[0].authorization, 'required');
 
-  mark('approval and same-launch reuse');
-  pending = await tool('summarize_text', 'approved');
+  mark('advance approval from plugin configuration and same-launch reuse');
+  await page.getByRole('button', { name: '插件市场', exact: true }).click();
+  await page.getByRole('button', { name: '配置 DFSC SDK Host Example', exact: true }).click();
+  const authorize = page.getByRole('button', { name: '立即授权：文本', exact: true });
+  await authorize.click();
   await confirmation().waitFor();
+  assert.match(await confirmation().innerText(), /不发起模型请求/);
   assert.deepEqual(calls, []);
   await confirmation().getByRole('button', { name: '确认', exact: true }).click();
+  await page.locator('.pc-host-form').getByText('本次启动已授权', { exact: true }).waitFor();
+  assert.deepEqual(calls, [], 'Advance consent itself must never call the model');
+  pending = await tool('summarize_text', 'approved');
   assert.match(JSON.stringify(await result(pending)), /Isolated summary: approved/);
   assert.equal((await settings()).runtime.capabilities[0].authorization, 'approved');
   assert.match(JSON.stringify(await result(await tool('summarize_text', 'approved-again'))), /Isolated summary: approved-again/);

@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, open, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -337,36 +336,11 @@ function immutableDatabase(path) {
 const databaseTables = db => new Set(db.prepare(
   "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table'").all().map(row => row.name));
 
-async function readZcode(path, query) {
-  await noDatabaseJournal(path);
-  const { bytes, modified } = await stableRead(path);
-  await noDatabaseJournal(path);
-  if (bytes.subarray(0, 16).toString('ascii') !== 'SQLite format 3\0') throw new Error('Not a SQLite database');
-  // SQLite never receives the source path, even in read-only WAL mode.
-  const temp = await mkdtemp(join(tmpdir(), 'dfsc-zcode-migration-'));
-  const snapshot = join(temp, 'snapshot.sqlite');
-  let db;
-  try {
-    await writeFile(snapshot, bytes, { flag: 'wx', mode: 0o600 });
-    db = immutableDatabase(snapshot);
-    db.exec('PRAGMA trusted_schema = OFF');
-    const tables = databaseTables(db);
-    if (!['schema_migration', 'session_entry', 'session', 'message', 'part'].every(name => tables.has(name))
-      || !db.prepare("SELECT 1 FROM schema_migration WHERE id = '0001_base_session_store'").get())
-      throw new Error('Not a supported ZCode CLI database');
-    return query(db, modified);
-  } finally {
-    db?.close();
-    await unlink(snapshot).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    await rmdir(temp);
-  }
-}
-
-async function readOpenCodeDatabase(path, query) {
+async function readSessionDatabase(source, path, query) {
   await noDatabaseJournal(path);
   if (await realpath(path) !== path) throw new Error('Source moved');
   const before = await lstat(path, { bigint: true });
-  if (!before.isFile()) throw new Error('Invalid OpenCode database');
+  if (!before.isFile()) throw new Error('Invalid session database');
   // Immutable prevents creating sidecars. Discard reads if an external writer
   // touches the database or leaves journal data before the read settles.
   const db = immutableDatabase(path);
@@ -374,8 +348,13 @@ async function readOpenCodeDatabase(path, query) {
   try {
     db.exec('PRAGMA trusted_schema = OFF');
     const tables = databaseTables(db);
-    if (!['__drizzle_migrations', 'session', 'message', 'part'].every(name => tables.has(name)))
+    if (source === 'zcode') {
+      if (!['schema_migration', 'session_entry', 'session', 'message', 'part'].every(name => tables.has(name))
+        || !db.prepare("SELECT 1 FROM schema_migration WHERE id = '0001_base_session_store'").get())
+        throw new Error('Not a supported ZCode CLI database');
+    } else if (!['__drizzle_migrations', 'session', 'message', 'part'].every(name => tables.has(name))) {
       throw new Error('Not a supported OpenCode database');
+    }
     result = query(db, before.mtime.toISOString());
   } finally { db.close(); }
   const after = await lstat(path, { bigint: true });
@@ -444,14 +423,15 @@ export async function discoverExternalSessions(source, input, activeSessionRoot)
     if (!match.test(path)) return;
     const openCodeDb = source === 'opencode' && databaseFile.test(path);
     if (openCodeDb && inDirectory && basename(path).toLowerCase() !== 'opencode.db') return;
+    const database = source === 'zcode' || openCodeDb;
     const info = await lstat(path);
-    const scanBytes = openCodeDb ? 4096 : info.size;
+    // Database discovery queries metadata, so the on-disk transcript size is not the scan cost.
+    const scanBytes = database ? 4096 : info.size;
     if (scanBytes > budget) { errors.push(error()); budget = 0; return; }
     budget -= scanBytes;
     try {
-      if (source === 'zcode' || openCodeDb) {
-        const readDatabase = openCodeDb ? readOpenCodeDatabase : readZcode;
-        const { rows, modified } = await readDatabase(path, (db, modified) => ({
+      if (database) {
+        const { rows, modified } = await readSessionDatabase(source, path, (db, modified) => ({
           rows: db.prepare(`SELECT id, title, directory, version, time_archived, time_updated FROM session
             WHERE parent_id IS NULL ORDER BY time_updated DESC, id DESC LIMIT ?`).all(MAX_SESSIONS - files.length + 1),
           modified,
@@ -461,7 +441,7 @@ export async function discoverExternalSessions(source, input, activeSessionRoot)
           const time = epoch(row.time_updated);
           add(path, { sessionId: row.id, title: string(row.title, 120) || basename(path), cwd: string(row.directory),
             archived: row.time_archived !== null, modified: time ? new Date(time).toISOString() : modified, version: string(row.version) },
-          () => readDatabase(path, db => databaseTranscript(source, db, row.id)));
+            () => readSessionDatabase(source, path, db => databaseTranscript(source, db, row.id)));
         }
       } else {
         const read = async (skipChild = false) => {

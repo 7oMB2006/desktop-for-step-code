@@ -19,9 +19,21 @@ test('summary reuses per-task structured records and never counts dispatch succe
   assert.deepEqual(messages, before);
 });
 
-test('unobserved legacy and interrupted histories stay unknown; planned work stays queued', () => {
-  assert.deepEqual(summaryAgents([call], true).map(record => record.status), ['queued', 'queued']);
-  assert.deepEqual(summaryAgents([call], false).map(record => record.status), ['unknown', 'unknown']);
+test('summary presents the recorded display name while navigation retains the role ID', () => {
+  const messages: Message[] = [call, result([
+    { agent: 'custom:reviewer', displayName: '代码审查员', task: 'Read', status: 'completed' },
+    { agent: 'legacy', task: 'Old record', status: 'completed' },
+  ])];
+  const [named, legacy] = summaryAgents(JSON.parse(JSON.stringify(messages)), false);
+  assert.equal(named.agent, '代码审查员');
+  assert.equal(named.target.type, 'subagent');
+  if (named.target.type === 'subagent') assert.equal(named.target.task.agent, 'custom:reviewer');
+  assert.equal(legacy.agent, 'legacy');
+});
+
+test('unconfirmed dispatches are not agent records; unobserved legacy records stay unknown', () => {
+  assert.deepEqual(summaryAgents([call], true), []);
+  assert.deepEqual(summaryAgents([call], false), []);
   const records = summaryAgents([call, result([{ agent: 'legacy', task: 'Old' }])], false);
   assert.equal(records[0].status, 'unknown');
   assert.equal(summaryActivity([], records), 'unknown');

@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { SessionRuntimes, taskOutcome, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, SessionRuntimes, runtimeUpdateTarget, taskOutcome,
+  type DesktopHookRuntimeEvent, type WorkerTransport, type RuntimeStartupDiagnostic, type SessionRuntime } from '../electron/session-runtimes';
 import { WORKSPACE_POLICY, DESKTOP_SYSTEM_POLICY, DESKTOP_CRON_POLICY, desktopSystemPolicy } from '../electron/workspace-policy';
 import type { RuntimeEvent } from '../src/contracts';
 import { QUESTION_TITLE } from '../src/questionnaire';
@@ -10,6 +11,9 @@ import { MessageRevision } from '../src/message-revision';
 import { applyToolResult } from '../src/message-events';
 import { quitReasons } from '../electron/quit-review';
 import type { RuntimeStartup } from '../src/runtime-startup';
+import { restoreSelectedModel } from '../electron/model-preference';
+import { RpcCommandError } from '../electron/runtime';
+import { MobilePermissionConsent } from '../electron/web-remote-permission';
 
 class Transport implements WorkerTransport {
   stopped = false;
@@ -40,6 +44,235 @@ function fixture(hooks: ConstructorParameters<typeof SessionRuntimes>[2] = {}) {
   const open = (cwd = `workspace-${transports.length}`) => pool.open('node', 'step', cwd, {});
   return { pool, transports, events, open };
 }
+
+function hookUser(transport: Transport, text: string, timestamp = 100) {
+  transport.receive({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text }], timestamp } });
+}
+
+function hookFinish(transport: Transport) {
+  transport.receive({ type: 'message_end', message: { role: 'assistant', content: 'private reply', stopReason: 'stop' } });
+  transport.receive({ type: 'agent_end' });
+  transport.receive({ type: 'agent_settled' });
+}
+
+test('a failed unbound start keeps blocking writes until its resident generation is proven retired', async () => {
+  const sessionFile = resolve('resident-recovery.jsonl');
+  let retired!: () => void;
+  const residentRetired = new Promise<void>(resolve => { retired = resolve; });
+  let sequence = 0;
+  const pool = new SessionRuntimes(() => {}, receive => {
+    const index = ++sequence;
+    const transport = new Transport(receive, `session-${index}`);
+    if (index === 1) return Object.assign(transport, {
+      isResident: true, residentRetired,
+      openBound: async () => { throw new Error('Open reply lost'); },
+      stop: async () => { throw new Error('Release unconfirmed'); },
+    });
+    return transport;
+  });
+  try {
+    await assert.rejects(pool.prepare('node', 'step', 'unbound', {}, sessionFile), /Release unconfirmed/);
+    assert.equal(pool.hasUnreleasedTransports, true);
+    assert.equal(pool.hasSessionRetirement(undefined, sessionFile), true, 'Keep the file reserved before session identity is read');
+    assert.equal(pool.workers.size, 1);
+    await assert.rejects(pool.prepare('node', 'step', 'dedicated', { STEP_PERMISSION_PRESET: 'ask' }, sessionFile),
+      /capability:runtime-cleanup-unconfirmed/);
+    assert.equal(sequence, 1, 'An unknown opening result must not permit a second writer');
+    const peer = await pool.open('node', 'step', 'other', {});
+    assert.equal(pool.hasUnreleasedTransports, true);
+    retired();
+    await residentRetired;
+    assert.equal(pool.hasUnreleasedTransports, false);
+    assert.equal(pool.hasSessionRetirement(undefined, sessionFile), false);
+    assert.deepEqual([...pool.workers.values()], [peer]);
+    assert.equal(pool.active, peer);
+  } finally { await pool.stopAll(); }
+});
+
+test('release of an idle session excludes every same-history launch but does not delay an unrelated session', async () => {
+  const { pool, transports } = fixture({ idleLimit: () => 0 });
+  const worker = await pool.prepare('node', 'step', 'project', {});
+  const { sessionId, sessionFile } = worker.state!;
+  worker.messages = [{ role: 'user', content: 'saved' }];
+  let release!: () => void;
+  const receipt = new Promise<void>(resolve => { release = resolve; });
+  transports[0].stop = () => receipt;
+  const recycling = pool.recycle();
+  try {
+    assert.equal(pool.workers.has(worker.id), false);
+    assert.equal(pool.hasSessionRetirement(sessionId), true);
+    assert.equal(pool.hasSessionRetirement(undefined, resolve(sessionFile!)), true);
+    for (const env of [{}, { STEP_PERMISSION_PRESET: 'ask' }, { DESKTOP_CRON_RECOVERY: '1' }])
+      await assert.rejects(pool.prepare('node', 'step', 'destination', env, sessionFile), /capability:runtime-cleanup-unconfirmed/);
+    assert.equal(transports.length, 1);
+    const peer = await pool.prepare('node', 'step', 'other', {}, 'other.jsonl');
+    assert.equal(peer.status, 'connected');
+    release();
+    await recycling;
+    assert.equal(pool.hasSessionRetirement(sessionId, sessionFile), false);
+    assert.equal((await pool.prepare('node', 'step', 'destination', {}, sessionFile)).status, 'connected');
+  } finally { release(); await recycling; await pool.stopAll(); }
+});
+
+test('Hooks correlate accepted local input and sanitize tool phases while backgrounded', async () => {
+  const signals: DesktopHookRuntimeEvent[] = [];
+  let epoch = 14;
+  const { pool, transports, events, open } = fixture({
+    desktopHookEpoch: () => epoch, desktopHookEvent: (_worker, event) => signals.push(event),
+  });
+  try {
+    const owner = await open('same-workspace');
+    const peer = await open('another-workspace');
+    const [transport, peerTransport] = transports;
+    const request = transport.request.bind(transport);
+    let accept!: () => void;
+    let observed!: () => void;
+    const dispatched = new Promise<void>(resolve => { observed = resolve; });
+    transport.request = (type, args) => type === 'prompt' ? new Promise(resolve => {
+      accept = () => resolve({});
+      observed();
+    }) : request(type, args);
+    const sent = pool.submitPrompt(owner, { message: 'secret user input' }, true, 600000, undefined, undefined, true);
+    await dispatched;
+    transport.receive({ type: 'agent_start' });
+    hookUser(transport, 'secret user input');
+    transport.receive({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'secret call ID', args: { command: 'secret command' } });
+    epoch = 15;
+    transport.receive({ type: 'tool_execution_update', toolName: 'bash', toolCallId: 'secret call ID', partialResult: { content: 'secret partial' } });
+    assert.equal(signals.length, 0);
+    epoch = 16;
+    accept();
+    await sent;
+    const runId = signals[0].runId;
+    assert.equal(pool.active, peer);
+    assert.ok(pool.ownsDesktopHookRun(owner, runId));
+    assert.equal(pool.ownsDesktopHookRun(owner, runId, true), false);
+    peerTransport.receive({ type: 'agent_start' });
+    hookUser(peerTransport, 'secret user input');
+    hookFinish(peerTransport);
+    transport.receive({ type: 'desktop_task_completed', desktopHookRunId: 'forged notice' });
+    transport.receive({ type: 'tool_execution_end', toolName: 'bash', toolCallId: 'secret call ID',
+      desktopHookRunId: 'forged marker', isError: true, notExecuted: { kind: 'blocked', reason: 'secret reason' },
+      result: { content: 'secret result' } });
+    hookFinish(transport);
+    transport.receive({ type: 'agent_end' });
+    await pool.read(owner);
+    assert.deepEqual(signals.map(event => event.type), ['run.started', 'tool.phase', 'tool.phase', 'tool.phase', 'task.completed']);
+    const phases = signals.filter(event => event.type === 'tool.phase');
+    assert.deepEqual(phases.map(event => [event.phase, event.category, event.outcome]), [
+      ['announced', 'command', undefined], ['updated', 'command', undefined], ['ended', 'command', 'not_executed'],
+    ]);
+    assert.equal(new Set(phases.map(event => event.callId)).size, 1);
+    assert.ok(signals.every(event => event.runId === runId && event.sessionId === owner.state?.sessionId));
+    assert.deepEqual(signals.map(event => event.epoch), [14, 14, 15, 16, 16]);
+    assert.doesNotMatch(JSON.stringify(signals), /secret|private|forged/);
+    assert.ok(events.some(event => event.type === 'desktop_task_completed' && event.desktopHookRunId === runId));
+    assert.ok(events.every(event => event.desktopHookRunId === undefined || event.desktopHookRunId === runId));
+    assert.ok(pool.ownsDesktopHookRun(owner, runId, true));
+    transport.receive({ type: 'agent_start' });
+    assert.equal(pool.ownsDesktopHookRun(owner, runId), false);
+  } finally { await pool.stopAll(); }
+});
+
+test('Hooks exclude non-local, disconnected, transformed and scheduled inputs', async () => {
+  const signals: DesktopHookRuntimeEvent[] = [];
+  const { pool, transports, open } = fixture({ desktopHookEpoch: () => 4,
+    desktopHookEvent: (_worker, event) => signals.push(event) });
+  try {
+    for (const origin of ['remote', 'cron', 'transformed', 'replacement'] as const) {
+      const worker = await open(origin);
+      const transport = transports.at(-1)!;
+      if (origin === 'cron') worker.cron = { version: 1, status: 'unavailable', jobs: [] };
+      await pool.submitPrompt(worker, { message: 'local input' }, true, 600000, undefined, undefined, origin !== 'remote');
+      if (origin === 'replacement') await pool.suspend([worker]);
+      transport.receive({ type: 'agent_start' });
+      hookUser(transport, origin === 'transformed' ? 'different source' : 'local input');
+      hookFinish(transport);
+    }
+    assert.deepEqual(signals, []);
+  } finally { await pool.stopAll(); }
+});
+
+test('Goal slash commands check the Goal origin before dispatch without changing the transport origin', async () => {
+  const admitted: string[] = [];
+  const sent: Record<string, unknown>[] = [];
+  const grant = 'local-goal-episode';
+  let permitGoal = false;
+  const { pool, transports, open } = fixture({
+    desktopHookPacket: () => false,
+    desktopHookLocalGoalApproval: () => grant,
+    desktopHookBeforeSubmit: async (_worker, origin) => {
+      admitted.push(origin);
+      if (origin === 'goal' && !permitGoal) throw new Error('hooks:unsupported');
+    },
+  });
+  try {
+    const worker = await open();
+    const [transport] = transports;
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      if (type === 'prompt') sent.push(args!);
+      return request(type, args);
+    };
+    const submit = (message: string, source: 'local' | 'queue' | 'remote' = 'local', interactive = false) =>
+      pool.submitPrompt(worker, { message, desktopHookGoalApproval: 'untrusted-input' },
+        interactive, undefined, undefined, () => { assert.ok(permitGoal, 'Do not dispatch a denied command'); }, false, source);
+    for (const [message, source] of [
+      ['/goal start Objective', 'local'], ['/goal Objective', 'queue'], ['/goal  RESUME', 'local'],
+      ['/goal off and running', 'queue'],
+    ] as const) {
+      await assert.rejects(submit(message, source), /hooks:unsupported/);
+      assert.deepEqual(admitted.splice(0), [source, 'goal']);
+    }
+    assert.equal(sent.length, 0);
+    for (const message of ['/goal', '/goal pause', '/goal clear', '/goal off', '/goal budget none']) {
+      await pool.submitPrompt(worker, { message });
+      assert.deepEqual(admitted.splice(0), []);
+    }
+    await pool.submitPrompt(worker, { message: '/goals Objective' });
+    assert.deepEqual(admitted.splice(0), ['local']);
+    permitGoal = true;
+    for (const [source, interactive, expected] of [
+      ['queue', true, undefined], ['remote', true, undefined], ['local', false, undefined], ['local', true, grant],
+    ] as const) {
+      await submit('/goal resume', source, interactive);
+      assert.deepEqual(admitted.splice(0), [source, 'goal']);
+      assert.equal(sent.at(-1)?.desktopHookOrigin, source);
+      assert.equal(sent.at(-1)?.desktopHookUnattended, undefined);
+      assert.equal(sent.at(-1)?.desktopHookGoalApproval, expected);
+    }
+  } finally { await pool.stopAll(); }
+});
+
+test('Hooks keep native recovery in one run and stop attributing progress after a mixed input', async () => {
+  const signals: DesktopHookRuntimeEvent[] = [];
+  const { pool, transports, open } = fixture({ desktopHookEpoch: () => 4,
+    desktopHookEvent: (_worker, event) => signals.push(event) });
+  try {
+    const worker = await open();
+    const [transport] = transports;
+    const send = () => pool.submitPrompt(worker, { message: 'local input' }, true, 600000, undefined, undefined, true);
+    await send();
+    transport.receive({ type: 'agent_start' });
+    hookUser(transport, 'local input');
+    transport.receive({ type: 'message_end', message: { role: 'assistant', content: '', stopReason: 'length', incomplete: 'length' } });
+    transport.receive({ type: 'agent_end', willRetry: false });
+    transport.receive({ type: 'agent_start' });
+    hookFinish(transport);
+    await Promise.resolve();
+    assert.deepEqual(signals.map(event => event.type), ['run.started', 'task.completed']);
+    assert.equal(signals[0].runId, signals[1].runId);
+    await send();
+    transport.receive({ type: 'agent_start' });
+    hookUser(transport, 'local input', 200);
+    await Promise.resolve();
+    hookUser(transport, 'local input', 201);
+    hookFinish(transport);
+    await Promise.resolve();
+    assert.deepEqual(signals.slice(2).map(event => event.type), ['run.started', 'run.closed']);
+    assert.equal(signals[2].runId, signals[3].runId);
+  } finally { await pool.stopAll(); }
+});
 
 test('a snapshot rejected after its runtime is retired does not fail the current view', async () => {
   const { pool, open, transports } = fixture();
@@ -75,6 +308,40 @@ test('snapshot errors from the current runtime still reach the caller', async ()
       return request(type, args);
     };
     await assert.rejects(pool.read(worker), error => error === failure);
+    assert.equal(worker.operations, 0);
+  } finally { await pool.stopAll(); }
+});
+
+test('manual refresh can retire a read-only snapshot but not a session operation', async () => {
+  const transports: Transport[] = [];
+  const pool = new SessionRuntimes(() => {}, receive => {
+    const transport = new Transport(receive, 'same-session');
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => type === 'get_state'
+      ? { ...await request(type, args), isCompacting: false, pendingMessageCount: 0 }
+      : request(type, args);
+    transports.push(transport);
+    return transport;
+  });
+  try {
+    const worker = await pool.open('node', 'step', 'workspace', {});
+    const transport = transports[0], request = transport.request.bind(transport);
+    let cancelRead!: (error: Error) => void;
+    transport.request = (type, args) => type === 'get_entries'
+      ? new Promise((_resolve, reject) => { cancelRead = reject; })
+      : request(type, args);
+    transport.stop = async () => { transport.stopped = true; cancelRead(new Error('Runtime stopped')); };
+    const reading = pool.read(worker);
+    const restart = () => pool.refresh(worker, 'node', 'step', {}, { manualRestart: { validate() {} } });
+    worker.operations++;
+    await assert.rejects(restart(), /Session operation in progress/);
+    worker.operations--;
+    assert.equal(transport.stopped, false);
+    await assert.rejects(pool.refresh(worker, 'node', 'step', {}), /Session operation in progress/);
+    await Promise.all([reading, restart()]);
+    assert.equal(transport.stopped, true);
+    assert.equal(pool.active, worker);
+    assert.equal(worker.rpc, transports[1]);
     assert.equal(worker.operations, 0);
   } finally { await pool.stopAll(); }
 });
@@ -994,8 +1261,8 @@ test('live background commands keep only their owner resident without making the
     assert.equal(transports[0].stopped, false);
     assert.equal(pool.isBusy(owner), false);
     await pool.assertIdle(owner);
-    await assert.rejects(pool.assertIdle(owner, { stopHost: true }), /bash_kill/);
-    await assert.rejects(pool.assertBackgroundCommandsMayStop(owner), /bash_kill/);
+    await assert.rejects(pool.assertIdle(owner, { stopHost: true }), BackgroundCommandsRunningError);
+    await assert.rejects(pool.assertBackgroundCommandsMayStop(owner), BackgroundCommandsRunningError);
     await pool.assertIdle(owner, { stopHost: true, allowStoppingBackgroundCommands: true });
     pool.activate(owner);
     pool.activate(active);
@@ -1056,6 +1323,72 @@ test('recycling requires a current, valid zero command count from the owning ses
     transport.request = async () => zero;
     await pool.recycle();
     assert.equal(transport.stopped, true);
+  } finally { await pool.stopAll(); }
+});
+
+test('a restart approval is usable only for the same verified command state on the same worker', async () => {
+  const { pool, open, transports } = fixture({ backgroundCommandsAvailable: () => true });
+  try {
+    const worker = await open();
+    const rpc = transports[0];
+    const base = { sessionId: rpc.sessionId, isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+    const live = { ...base, desktopBackgroundCommands: { version: 1, count: 1 } };
+    rpc.request = async () => live;
+    await assert.rejects(pool.assertIdle(worker, { stopHost: true, verifyState: true }),
+      error => error instanceof BackgroundCommandsRunningError && error.count === 1);
+    const approval = { ...runtimeUpdateTarget(worker), revision: worker.revision, count: 1 };
+    await pool.assertConfirmedRestartIdle(approval);
+    await assert.rejects(pool.assertIdle(worker, { stopHost: true }), BackgroundCommandsRunningError,
+      'An approval is never used by another maintenance operation');
+
+    for (const count of [0, 2]) {
+      rpc.request = async () => ({ ...live, desktopBackgroundCommands: { version: 1, count } });
+      await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-changed/);
+    }
+    for (const state of [base, { ...live, sessionId: 'other-session' }, { ...live, pendingMessageCount: undefined }]) {
+      rpc.request = async () => state;
+      await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-unknown/);
+    }
+    rpc.request = async () => { throw new Error('timed out'); };
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-unknown/);
+    rpc.request = async () => ({ ...live, isStreaming: true });
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /Stop this session task first/);
+    rpc.request = async () => live;
+    worker.queued = true;
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /pending messages/);
+    worker.queued = false;
+    worker.remoteAttached = true;
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /Unbind Remote/);
+    await pool.assertConfirmedRestartIdle(approval, true);
+    worker.remoteAttached = false;
+    await assert.rejects(pool.refresh(worker, 'node', 'step', {}, { manualRestart: { approval, validate() {
+      throw new Error('Origin window changed');
+    } } }), /Origin window changed/);
+    const peer = await open();
+    const oldTransport = worker.rpc;
+    worker.rpc = peer.rpc;
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-changed/);
+    worker.rpc = oldTransport;
+    assert.equal(rpc.stopped, false);
+    assert.equal(transports[1].stopped, false);
+  } finally { await pool.stopAll(); }
+});
+
+test('a positive count from an older revision cannot trigger a restart confirmation', async () => {
+  const { pool, open, transports } = fixture({ backgroundCommandsAvailable: () => true });
+  try {
+    const worker = await open();
+    const rpc = transports[0];
+    const approval = { ...runtimeUpdateTarget(worker), revision: worker.revision, count: 1 };
+    rpc.request = async () => {
+      rpc.receive({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'fixture-revision' });
+      return { sessionId: rpc.sessionId, isStreaming: false, isCompacting: false, pendingMessageCount: 0,
+        desktopBackgroundCommands: { version: 1, count: 1 } };
+    };
+    await assert.rejects(pool.assertIdle(worker, { stopHost: true }),
+      error => error instanceof BackgroundCommandStateError && !(error instanceof BackgroundCommandsRunningError));
+    await assert.rejects(pool.assertConfirmedRestartIdle(approval), /restart-state-changed/);
+    assert.equal(rpc.stopped, false);
   } finally { await pool.stopAll(); }
 });
 
@@ -1364,7 +1697,7 @@ test('configuration refresh suspends a missing selected model instead of applyin
   } finally { await pool.stopAll(); }
 });
 
-test('provider saves can suspend an unavailable model and restore only that identity when enabled again', async () => {
+test('provider saves keep an unavailable conversation open and restore only that identity when enabled again', async () => {
   const transports: Transport[] = [];
   const step = { provider: 'step', id: 'step-5', name: 'Step 5' };
   const sol = { provider: 'fixture', id: 'sol', name: 'Sol' };
@@ -1391,20 +1724,20 @@ test('provider saves can suspend an unavailable model and restore only that iden
     const worker = await pool.open('node', 'step', 'workspace', {});
     enabled = false;
     await pool.refresh(worker, 'node', 'step', {}, { allowUnavailableModel: true });
-    assert.equal(worker.modelUnavailable, true);
-    assert.equal(worker.status, 'disconnected');
-    assert.equal(worker.state?.model?.id, step.id);
-    assert.equal(transports[1].stopped, true);
+    assert.deepEqual(worker.modelUnavailable, { model: step, reason: 'not-listed' });
+    assert.equal(worker.status, 'connected');
+    await assert.rejects(pool.submitPrompt(worker, { message: 'Do not send' }), /select an available model/);
+    assert.equal(transports[1].stopped, false);
     assert.equal(transports[1].calls.includes('set_model'), false);
     enabled = true;
     await pool.refresh(worker, 'node', 'step', {}, { allowUnavailableModel: true });
-    assert.equal(worker.modelUnavailable, false);
+    assert.equal(worker.modelUnavailable, undefined);
     assert.equal(worker.status, 'connected');
     assert.equal(worker.state?.model?.id, step.id);
     assert.equal(worker.state?.sessionId, 'same-session');
     broken = true;
     await assert.rejects(pool.refresh(worker, 'node', 'step', {}, { allowUnavailableModel: true }), /Transport failed/);
-    assert.equal(worker.modelUnavailable, false, 'unrelated failures are not treated as a disabled model');
+    assert.equal(worker.modelUnavailable, undefined, 'unrelated failures are not treated as a disabled model');
   } finally { await pool.stopAll(); }
 });
 
@@ -1421,10 +1754,64 @@ test('model initialization verifies saved sessions before activation and does no
   } });
   try {
     const original = await pool.open('node', 'step', 'workspace', {});
-    await assert.rejects(pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl'), /Saved model unavailable/);
+    await assert.rejects(pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true), /Saved model unavailable/);
     assert.equal(pool.active, original);
     assert.equal(transports[1].stopped, true);
     assert.deepEqual(initializing, [false, true]);
+  } finally { await pool.stopAll(); }
+});
+
+test('saved chats with a missing model require a confirmed explicit replacement even when it matches the provisional default', async () => {
+  const missing = { provider: 'deleted', id: 'alpha-c', name: 'Alpha C' };
+  const replacement = { provider: 'local', id: 'replacement', name: 'Replacement' };
+  let saved = missing;
+  let fail = true;
+  let attaches = 0;
+  const transports: Transport[] = [];
+  const pool = new SessionRuntimes(() => {}, receive => {
+    const transport = new Transport(receive, 'saved');
+    const request = transport.request.bind(transport);
+    transport.request = async (type, args) => {
+      await request(type, args);
+      if (type === 'get_state') return { sessionId: 'saved', isStreaming: false, model: replacement };
+      if (type === 'get_available_models') return { models: [replacement] };
+      if (type === 'set_model') {
+        if (fail) throw new Error('Credential rejected');
+        assert.deepEqual(args, { provider: replacement.provider, modelId: replacement.id });
+        saved = replacement;
+      }
+      if (type === 'get_entries') return { entries: [], leafId: null };
+      return {};
+    };
+    transports.push(transport);
+    return transport;
+  }, {
+    initializeModel: worker => restoreSelectedModel(worker, saved),
+    pluginsReady: async () => { attaches++; },
+  });
+  try {
+    await assert.rejects(pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl'), /deleted\/alpha-c/);
+    const worker = await pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true);
+    assert.equal(worker.status, 'connected');
+    assert.deepEqual(worker.modelUnavailable, { model: missing, reason: 'not-listed' });
+    assert.equal(attaches, 0);
+    await assert.rejects(worker.rpc.request('prompt', { message: 'legacy direct call' }), /select an available model/);
+    await assert.rejects(worker.rpc.request('compact'), /select an available model/);
+    await assert.rejects(pool.recoverModel(worker, replacement), /Credential rejected/);
+    await assert.rejects(pool.submitPrompt(worker, { message: 'still blocked' }), /select an available model/);
+    assert.equal(transports[1].calls.includes('prompt'), false);
+    assert.equal(saved, missing);
+    fail = false;
+    await pool.recoverModel(worker, replacement);
+    assert.equal(worker.modelUnavailable, undefined);
+    assert.equal(attaches, 1);
+    assert.equal(saved, replacement);
+    await pool.submitPrompt(worker, { message: 'ready' });
+    assert.equal(transports[1].calls.filter(type => type === 'prompt').length, 1);
+    await pool.remove(worker);
+    const reopened = await pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true);
+    assert.equal(reopened.modelUnavailable, undefined);
+    assert.equal(reopened.state?.model?.id, replacement.id);
   } finally { await pool.stopAll(); }
 });
 
@@ -1531,6 +1918,75 @@ test('only explicit native Full Access cancellation records a cancellation resul
     assert.equal(worker.fullAccessCancellationRevision, 2);
   } finally { await pool.stopAll(); }
 });
+
+test('an unsent mobile worker cannot appear, become active, or be reused by a Desktop draft', async () => {
+  const { pool, open } = fixture();
+  try {
+    const pending = await pool.prepare('node', 'step', 'shared-workspace', {}, undefined, undefined, false, undefined, true);
+    assert.deepEqual(pool.summaries(), []);
+    assert.throws(() => pool.require(pending.id), /not connected/);
+    assert.throws(() => pool.activate(pending), /mobile draft/);
+    const desktop = await open('shared-workspace');
+    assert.notEqual(desktop, pending);
+    assert.equal(pool.active, desktop);
+    assert.deepEqual(pool.summaries().map(worker => worker.runtimeId), [desktop.id]);
+    await pool.remove(pending);
+    assert.equal(pool.active, desktop);
+  } finally { await pool.stopAll(); }
+});
+
+for (const outcome of ['session', 'remember', 'cancel', 'expired', 'revoked'] as const) {
+  test(`mobile Full Access maps ${outcome} to the originating native select only`, { timeout: 5000 }, async () => {
+    const { pool, events, transports, open } = fixture();
+    const worker = await open();
+    const native = transports[0];
+    const options = [
+      'Yes, continue anyway \u2014 apply full access for this session',
+      "Yes, and don't ask again \u2014 enable full access and remember this choice",
+      'Cancel \u2014 go back without enabling full access',
+    ];
+    const value = options[outcome === 'session' ? 0 : outcome === 'remember' ? 1 : 2];
+    let now = 0;
+    const consent = new MobilePermissionConsent(() => now);
+    let asked!: () => void, responded!: () => void;
+    const asking = new Promise<void>(resolve => { asked = resolve; });
+    worker.permissionPreset = 'ask';
+    native.request = async (type, data) => {
+      if (type === 'get_commands') return { commands: [{ name: 'permissions', source: 'extension' }] };
+      assert.equal(type, 'prompt');
+      assert.equal(data?.message, '/permissions full-access');
+      await new Promise<void>(resolve => {
+        responded = resolve;
+        native.receive({ type: 'extension_ui_request', method: 'select', id: 'native-full-access',
+          title: 'Enable full access?\n\nRisk', options, timeout: 700 });
+        asked();
+      });
+      return {};
+    };
+    native.respond = answer => {
+      native.answers.push(answer);
+      if (answer.value === options[0] || answer.value === options[1])
+        native.receive({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'step-permission', statusText: 'Mode: Full Access' });
+      responded();
+    };
+    try {
+      const change = pool.setPermissionPreset(worker, 'full-access', { consent, recheck: async () => consent.signal.throwIfAborted() });
+      await asking;
+      const token = consent.confirmation!.token;
+      assert.equal(worker.pendingUI.size, 0);
+      assert.ok(!events.some(event => event.id === 'native-full-access'));
+      assert.throws(() => pool.respondToRequest(worker, { id: 'native-full-access', value: options[0] }), /expired/);
+      if (outcome === 'expired') {
+        now += 700;
+        assert.equal(consent.answer({ id: randomUUID(), token, choice: 'session' }), false);
+      } else if (outcome === 'revoked') consent.cancel();
+      else assert.equal(consent.answer({ id: randomUUID(), token, choice: outcome }), true);
+      assert.deepEqual(await change, value === options[2] ? { cancelled: true } : undefined);
+      assert.deepEqual(native.answers, [{ id: 'native-full-access', value }]);
+      assert.equal(worker.permissionPreset, value === options[2] ? 'ask' : 'full-access');
+    } finally { consent.cancel(); await pool.stopAll(); }
+  });
+}
 
 test('failed replacement preserves the active session and suspends all configuration peers', async () => {
   const transports: Transport[] = [];
@@ -1819,6 +2275,18 @@ test('new sessions reuse background empties only in the same workspace', async (
   await pool.stopAll();
 });
 
+test('an empty worker at the same cwd is not reused across project owners', async () => {
+  const { pool, transports, open } = fixture();
+  try {
+    const empty = await open('same-cwd');
+    const other = await pool.open('node', 'step', 'same-cwd', {}, undefined, undefined, false, worker => worker !== empty);
+    assert.notEqual(other, empty);
+    assert.equal(await pool.open('node', 'step', 'same-cwd', {}, undefined, undefined, false, worker => worker === empty), empty);
+    assert.equal(transports.length, 2);
+    assert.equal(transports[0].stopped, false);
+  } finally { await pool.stopAll(); }
+});
+
 test('restoring a saved session never reuses an unrelated empty worker', async () => {
   const { pool, transports, open } = fixture();
   const empty = await open('workspace');
@@ -1899,8 +2367,8 @@ function branchFixture(outcome: 'success' | 'cancelled' | 'changed' = 'success')
   return { pool, transports, events };
 }
 
-function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'rejected' = 'success', withImages = true,
-  hooks: ConstructorParameters<typeof SessionRuntimes>[2] = {}) {
+function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'rejected' | 'uncertain' = 'success', withImages = true,
+  hooks: ConstructorParameters<typeof SessionRuntimes>[2] = {}, resident = false) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const image = { type: 'image', mimeType: 'image/png', data: 'fixture' };
@@ -1914,18 +2382,26 @@ function retryFixture(outcome: 'success' | 'cancelled' | 'unsupported' | 'reject
   const submitted: Record<string, unknown>[] = [];
   const pool = new SessionRuntimes(event => events.push(event), receive => {
     const transport = new Transport(receive, 'source');
+    Object.defineProperty(transport, 'isResident', { value: resident });
     transport.request = async (type, args) => {
+      transport.calls.push(type);
       if (type === 'get_state') return { sessionId: 'source', sessionFile: 'source.jsonl', isStreaming: false };
       if (type === 'get_entries') return { entries, leafId };
       if (type === 'get_available_models') return { models: [] };
       if (type === 'get_commands') return { commands: outcome === 'unsupported' ? [] : [{ name: '_desktop_retry', source: 'extension' }] };
       if (type === 'switch_session') { leafId = 'a2'; return {}; }
+      if (type === 'desktop_restore_retry') {
+        assert.deepEqual(args, { sessionId: 'source', expectedLeaf: 'a1', leafId: 'a2' });
+        leafId = 'a2';
+        return {};
+      }
       if (type === 'prompt') {
         if (args?.message === '/_desktop_retry u2') {
           if (outcome !== 'cancelled') leafId = 'a1';
         } else if (args?.message !== '/permissions approve-for-me') {
           submitted.push(args!);
-          if (outcome === 'rejected') throw new Error('Submission rejected');
+          if (outcome === 'rejected') throw new RpcCommandError('Submission rejected');
+          if (outcome === 'uncertain') throw new Error('Runtime timed out');
           assert.equal(events.some(event => event.type === 'desktop_history'), true);
         }
       }
@@ -1994,6 +2470,24 @@ test('rejected submission without a persisted user turn restores history and per
   assert.equal(worker.messages.length, 4);
   assert.equal(events.filter(event => event.type === 'desktop_history').length, 2);
   assert.equal(worker.submissions, 0);
+});
+test('resident retry restores the same generation only after a confirmed rejection', async () => {
+  for (const outcome of ['rejected', 'uncertain'] as const) {
+    const { pool, events, transports, submitted } = retryFixture(outcome, false, {
+      pluginsReset: () => assert.fail('Resident history restore must not reset plugin leases'),
+    }, true);
+    const worker = await pool.open('node', 'step', 'cwd', {});
+    worker.permissionPreset = 'approve-for-me';
+    const calls = transports[0].calls;
+    const previousSwitches = calls.filter(type => type === 'switch_session').length;
+    await assert.rejects(pool.retryLatest(worker, 'u2', 'edited'), /Submission rejected|Runtime timed out/);
+    assert.equal(worker.leafId, outcome === 'rejected' ? 'a2' : 'a1');
+    assert.equal(calls.includes('desktop_restore_retry'), outcome === 'rejected');
+    assert.equal(calls.filter(type => type === 'switch_session').length, previousSwitches);
+    assert.equal(events.filter(event => event.type === 'desktop_history').length, outcome === 'rejected' ? 2 : 1);
+    assert.deepEqual(submitted, [{ message: 'edited' }]);
+    assert.equal(worker.submissions, 0);
+  }
 });
 test('rejected retry resets hosted leases and rebinds the restored startup epoch before model and host readiness', { timeout: 10000 }, async t => {
   const steps: string[] = [];

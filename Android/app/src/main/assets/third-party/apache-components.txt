@@ -1,0 +1,6 @@
+AndroidX libraries, ZXing Core, and ZXing Android Embedded are licensed
+under the Apache License, Version 2.0. See apache-2.0.txt.
+
+AndroidX: The Android Open Source Project
+ZXing Core: ZXing authors
+ZXing Android Embedded: Journey Apps and contributors

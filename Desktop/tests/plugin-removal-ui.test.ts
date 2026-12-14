@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
-import type { PluginUpdateOperation } from '../src/plugin-update';
+import { pluginRemovalInProgress, type PluginUpdateOperation } from '../src/plugin-update';
 
 const source = readFileSync(new URL('../src/PluginCenter.tsx', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('PluginCenter.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -31,7 +31,7 @@ function fixture(previous: PluginUpdateOperation | null) {
       return { token: 'new-consent', readiness: 'needs-release' };
     },
   };
-  const create = new Function('operation', 'bridge', 'state', `
+  const create = new Function('operation', 'bridge', 'state', 'pluginRemovalInProgress', `
     const updateOperation = { current: false }, bvrState = { pending: false }, alive = { current: true };
     const nativeRemovals = true, removalPanel = undefined, language = 'en';
     const setPending = value => state.pending = value;
@@ -42,7 +42,7 @@ function fixture(previous: PluginUpdateOperation | null) {
     ${javascript}
     return requestRemoval;
   `);
-  return { state, request: create(operation, bridge, state) as (input: unknown) => Promise<void> };
+  return { state, request: create(operation, bridge, state, pluginRemovalInProgress) as (input: unknown) => Promise<void> };
 }
 const plugin = { id: 'example', name: 'Example', package: { ref: 'installed-ref' } };
 
@@ -64,6 +64,17 @@ test('a known completed removal does not grant consent for a new installation', 
   assert.equal(f.state.preflights, 1);
   assert.equal(f.state.panel.preflight.token, 'new-consent');
   assert.equal(f.state.panel.operation, undefined);
+  assert.equal(f.state.open, true);
+});
+
+test('renderer reopens a queued uninstall instead of asking for a second confirmation', async () => {
+  const previous: PluginUpdateOperation = { id: 'existing-consent', pluginId: 'example', version: '1.0.0',
+    installation: 'unchanged', phase: 'waiting', sessions: [], warnings: [] };
+  const f = fixture(previous);
+  await f.request(plugin);
+  assert.equal(f.state.preflights, 0);
+  assert.equal(f.state.panel.operation, previous);
+  assert.equal(f.state.panel.automatic, true);
   assert.equal(f.state.open, true);
 });
 

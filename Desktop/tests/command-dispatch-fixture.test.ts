@@ -6,14 +6,29 @@ const { prepareDispatchInput, taskSectionIsRevealed, waitForTaskSectionReveal } 
 
 function dispatchFixture(menuExpected = true) {
   const events: string[] = [];
-  let value = '', pending = '', empty = true, menuReady = false, expanded = false, menuMounted = false, disposed = false;
+  let value = '', pending = '', domSource: string | undefined, empty = true, menuReady = false;
+  let expanded: string | null = 'false', menuMounted = false, disposed = false;
   const document = { activeElement: null as unknown };
   const handle = {
     get value() { return value; },
     get dataset() { return { empty: String(empty) }; },
     isConnected: true,
     ownerDocument: document,
-    getAttribute: () => String(expanded),
+    getAttribute: () => expanded,
+    querySelector: (selector: string) => {
+      assert.equal(selector, '.composer-text');
+      return { cloneNode: (deep: boolean) => {
+        assert.equal(deep, true);
+        let widget = 'o/compact';
+        return {
+          querySelectorAll: (selector: string) => {
+            assert.equal(selector, '[contenteditable="false"]');
+            return [{ remove: () => { widget = ''; } }];
+          },
+          get textContent() { return widget + (domSource ?? value); },
+        };
+      } };
+    },
     closest: () => ({ querySelector: () => menuMounted ? {} : null }),
     dispose: async () => { disposed = true; },
   };
@@ -32,7 +47,7 @@ function dispatchFixture(menuExpected = true) {
         assert.equal(document.activeElement, handle, 'Keyboard input stays on the already focused editor');
         assert.equal(value, pending, 'Escape cannot race ahead of the editor model');
         assert.ok(!menuExpected || menuReady, 'Escape must not race ahead of menu readiness');
-        events.push('Escape'); expanded = false; menuMounted = false;
+        events.push('Escape'); expanded = 'false'; menuMounted = false;
       },
     },
     locator: (selector: string) => {
@@ -47,7 +62,7 @@ function dispatchFixture(menuExpected = true) {
         return { waitFor: async ({ timeout }: { timeout: number }) => {
           assert.equal(timeout, 5000);
           assert.equal(value, pending, 'An old completion cannot stand in for an uncommitted editor value');
-          events.push(`ready:${text}`); menuReady = true; expanded = true; menuMounted = true;
+          events.push(`ready:${text}`); menuReady = true; expanded = 'true'; menuMounted = true;
         } };
       } };
     },
@@ -62,6 +77,9 @@ function dispatchFixture(menuExpected = true) {
         assert.equal(predicate(argument), false, 'React must also commit the editor state');
         empty = !value;
         assert.equal(predicate(argument), true);
+        domSource = `${value}/extra`;
+        assert.equal(predicate(argument), false, 'A matching editor model cannot hide incorrect source text');
+        domSource = undefined;
         document.activeElement = null;
         assert.equal(predicate(argument), false, 'A different focus owner cannot be treated as ready');
         document.activeElement = handle;
@@ -72,9 +90,11 @@ function dispatchFixture(menuExpected = true) {
       }
       events.push('dismissed');
       assert.equal(predicate(argument), true);
-      expanded = true;
+      expanded = null;
+      assert.equal(predicate(argument), false, 'A replacement editor must receive the menu accessibility state');
+      expanded = 'true';
       assert.equal(predicate(argument), false, 'An open menu cannot be treated as dismissed');
-      expanded = false; menuMounted = true;
+      expanded = 'false'; menuMounted = true;
       assert.equal(predicate(argument), false, 'The menu must actually unmount');
       menuMounted = false; value += ' ';
       assert.equal(predicate(argument), false, 'Autocomplete must not silently replace the intended input');

@@ -14,9 +14,10 @@ import { composerDocument, composerSchema, composerSelection, composerValueSync,
 import './composer-input.css';
 
 interface Props {
-  value: string; disabled: boolean; placeholder: string; label: string; language: 'zh' | 'en';
+  value: string; disabled: boolean; placeholder: string; label: string; language: 'zh' | 'en'; plainText?: boolean;
   onChange: (value: string) => void;
   onPaste: (event: ClipboardEvent<HTMLDivElement>) => void;
+  onTextPaste?: (text: string, draft: string, selection: ReturnType<typeof composerSelection>) => boolean;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
 }
 export function ComposerInput(props: Props) {
@@ -47,6 +48,7 @@ export function ComposerInput(props: Props) {
   const decorations = useMemo(() => {
     const items: Decoration[] = [];
     const portals: { element: HTMLSpanElement; content: React.ReactNode; key: string }[] = [];
+    if (props.plainText) return { items, portals };
     for (const link of composerLinkRanges(props.value)) {
       const element = document.createElement('span');
       element.className = 'composer-inline-link-icon';
@@ -67,7 +69,7 @@ export function ComposerInput(props: Props) {
         Decoration.inline(command.from + 2, command.to + 1, { class: 'composer-command-name' }));
     }
     return { items, portals };
-  }, [props.value, props.language, commands]);
+  }, [props.value, props.language, props.plainText, commands]);
 
   useLayoutEffect(() => {
     const element = root.current!;
@@ -98,6 +100,17 @@ export function ComposerInput(props: Props) {
           if (references.current.length) updateReferenceSelection(editor.state);
           element.dispatchEvent(new Event('select', { bubbles: true }));
         }
+      },
+      handleDOMEvents: {
+        paste(editor, event) {
+          const handler = latest.current.onTextPaste;
+          if (!handler || !editor.editable || event.clipboardData?.files.length) return false;
+          const text = event.clipboardData?.getData('text/plain');
+          // Decide before ProseMirror parses the clipboard or constructs a document.
+          if (!text || !handler(text, editor.state.doc.textContent, composerSelection(editor.state))) return false;
+          event.preventDefault();
+          return true;
+        },
       },
       handlePaste(editor, event) {
         if (event.clipboardData?.files.length) return true;

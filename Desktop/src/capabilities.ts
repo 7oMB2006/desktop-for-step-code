@@ -28,20 +28,49 @@ export interface PluginRequirements {
   dfsc?: string;
   external?: { name: string; description?: string; url?: string; optional?: boolean }[];
 }
+export type PluginFrontendSurface = 'sidebar' | 'window' | 'floating';
+export interface PluginFrontendEntry {
+  id: string; title: string; entry: string; surfaces: PluginFrontendSurface[];
+  host?: import('./plugin-frontend-capabilities.mjs').FrontendCapabilities;
+  floating?: { width: number; height: number; movable: boolean; alwaysOnTop: boolean; shaped: boolean };
+}
+export interface PluginFrontendInstance {
+  id: string; entry: string; surface: PluginFrontendSurface;
+}
+export type PluginFrontendAction = { ref: string } & (
+  { action: 'list' | 'close-all' }
+  | { action: 'close'; id: string }
+  | { action: 'open'; entry: string; surface: PluginFrontendSurface; context?: number }
+);
+export type PluginWebuiServiceAction = { ref: string } & (
+  { action: 'status' | 'stop' } | { action: 'save' | 'start' | 'restart'; port: number | null }
+);
+export type PluginWebuiServiceState = {
+  customPort: number | null; state: 'stopped' | 'occupied'; activePort?: never;
+} | { customPort: number | null; state: 'running'; activePort: number };
 export interface PluginPackage {
   ref: string; provenance: 'recorded' | 'unknown' | 'conflict';
+  installationId?: string;
   author?: string; maintainer?: string; license?: string;
   categories?: string[]; keywords?: string[];
   documentation: { readme?: string; changelog?: string };
+  webui?: { port: number; path: string; guide: string; auth: 'local-ticket-v1'; managedEntry: string;
+    host?: import('./plugin-frontend-capabilities.mjs').FrontendCapabilities };
   tutorials: { title: string; creator: string; source: string; url: string; kind: 'author' | 'community' }[];
   links: { title: string; url: string }[]; warnings: string[];
   stars?: PluginStarSnapshot;
   configurationAvailable?: boolean;
   hostConfiguration?: 'custom-background-v1';
   hostSettingsAvailable?: boolean;
+  hooksAvailable?: boolean;
+  hooksProgressAvailable?: boolean;
+  hooksRuntimeAvailable?: boolean;
+  hooksRuntimePanelAvailable?: boolean;
+  hooksIssue?: 'unsupported' | 'invalid';
   dataOnlyTheme?: boolean;
   locales?: Partial<Record<'zh' | 'en', PluginLocale>>;
   desktop?: PluginDesktop;
+  frontends?: PluginFrontendEntry[];
   requirements?: PluginRequirements;
   confirmations?: import('./plugin-confirmations').PluginConfirmation[];
 }
@@ -72,10 +101,16 @@ export interface PluginHostRuntime {
   status: 'unsupported' | 'no-session' | 'unconfigured' | 'disabled' | 'restart-required' | 'connected' | 'unavailable'
     | 'source-paused' | 'choose-account' | 'account-unavailable' | 'account-expired' | 'account-changed';
   source?: PluginHostSource;
+  approvalRef?: string;
   independentCapabilities?: PluginHostCapability[];
   capabilities?: { id: PluginHostCapability; available: boolean; model?: string; channel?: 'plan' | 'api';
     region?: 'cn' | 'oversea'; unavailable?: import('./step-host-catalog').StepHostUnavailable;
     authorization: 'required' | 'approved' | 'unavailable' }[];
+}
+export interface PluginHostApprovalInput {
+  ref: string;
+  approvalRef: string;
+  capability: PluginHostCapability;
 }
 export interface PluginHostSettings {
   ref: string; revision: string; mode: 'account' | 'independent' | 'paused' | 'routed' | null; consumer: string;
@@ -109,7 +144,7 @@ export interface CapabilityPlugin {
 export interface MarketplacePlugin {
   name: string; marketplace: string; description?: string; installed: boolean; icon?: CapabilityPluginIcon;
   id?: string; displayName?: string; version?: string; repository?: string; installedId?: string;
-  blocked?: boolean; package?: PluginPackage;
+  blocked?: boolean; runtimePreinstalled?: true; package?: PluginPackage;
 }
 export interface CapabilityMarketplace {
   name: string; kind: 'builtin' | 'git' | 'local'; origin: string | null;

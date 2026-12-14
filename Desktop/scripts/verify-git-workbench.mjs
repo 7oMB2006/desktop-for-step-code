@@ -9,7 +9,8 @@ import { mkdtemp } from './test-profile.mjs';
 
 const exec = promisify(execFile);
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-git-workbench-')));
-const project = join(profile, 'Workspace Git');
+const projectId = join(profile, 'Workspace Git');
+const project = join(profile, 'Primary Git source');
 const parallel = join(profile, 'Parallel Git');
 const unregistered = join(profile, 'Unregistered repo');
 const remote = join(profile, 'Local remote.git');
@@ -24,6 +25,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 const gitAt = async (cwd, ...args) => (await exec('git', ['-C', cwd, ...args], { env, windowsHide: true })).stdout.trim();
 const git = (...args) => gitAt(project, ...args);
 await mkdir(join(project, 'docs'), { recursive: true });
+await mkdir(projectId);
 await mkdir(unregistered);
 await gitAt(profile, 'init', '--bare', remote);
 await git('init', '-b', 'main');
@@ -50,7 +52,11 @@ await writeFile(join(project, 'previous.txt'), 'pre-existing staged contents\n')
 await git('add', '--', 'previous.txt');
 await writeFile(join(project, 'untracked.txt'), 'untracked workspace file\n');
 await writeFile(join(parallel, 'parallel-only.txt'), 'parallel worktree file\n');
-await writeFile(join(profile, 'preferences.json'), JSON.stringify({ theme: 'light', language: 'en', workspaces: [project, parallel] }));
+const projectKey = process.platform === 'win32' ? projectId.replaceAll('\\', '/').toLowerCase() : projectId;
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+  theme: 'light', language: 'en', workspaces: [projectId, parallel],
+  workspaceSourceFolders: { [projectKey]: { primary: project, additional: [] } },
+}));
 await mkdir('test-results', { recursive: true });
 
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
@@ -90,7 +96,7 @@ try {
     return button && !button.disabled;
   });
   const open = async title => {
-    const projectRow = page.getByRole('region', { name: title === 'Workspace Git' ? project : parallel, exact: true });
+    const projectRow = page.getByRole('region', { name: title === 'Workspace Git' ? projectId : parallel, exact: true });
     await projectRow.locator('.workspace-heading').hover();
     await projectRow.getByRole('button', { name: `${title} · Git`, exact: true }).click();
     await panel.waitFor();
@@ -113,7 +119,8 @@ try {
   assert.equal(await panel.getByText('untracked.txt', { exact: true }).count(), 0);
   await open('Workspace Git');
   await assert.rejects(page.evaluate(path => window.desktop.repositoryStatus({ kind: 'project', path }), unregistered));
-  checks.push('project-title entry opens the actual worktree; registered linked worktrees keep independent files and index');
+  await assert.rejects(page.evaluate(path => window.desktop.repositoryStatus({ kind: 'project', path }), project));
+  checks.push('the registered project opens its configured primary checkout without registering its raw path; linked worktrees keep independent files and index');
 
   phase = 'safe hunk staging and unstaging';
   await group('Unstaged').getByRole('button', { name: `Preview diff ${path}`, exact: true }).click();
@@ -251,7 +258,7 @@ try {
   const checkoutHead = await git('rev-parse', 'HEAD');
   assert.equal(checkoutHead, head);
   assert.equal(await git('rev-parse', `${upstreamHead}^`), checkoutHead);
-  const displayedHistory = await page.evaluate(workspace => window.desktop.repositoryGitHistory({ kind: 'project', path: workspace }), project);
+  const displayedHistory = await page.evaluate(workspace => window.desktop.repositoryGitHistory({ kind: 'project', path: workspace }), projectId);
   const upstreamPosition = displayedHistory.commits.findIndex(commit => commit.sha === upstreamHead);
   const checkoutPosition = displayedHistory.commits.findIndex(commit => commit.sha === checkoutHead);
   assert.ok(upstreamPosition >= 0 && checkoutPosition > upstreamPosition, 'the newer upstream commit must precede the checkout HEAD in the history response');

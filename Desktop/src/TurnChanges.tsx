@@ -19,8 +19,8 @@ for (const [name, grammar] of Object.entries({ javascript, typescript, css, json
 const languages: Record<string, string> = { js: 'javascript', jsx: 'javascript', mjs: 'javascript', ts: 'typescript', tsx: 'typescript',
   css: 'css', json: 'json', py: 'python', html: 'xml', svg: 'xml', xml: 'xml' };
 
-export function FilePreview({ file, language, onError, layout = 'unified' }: {
-  file: TurnFile; language: 'zh' | 'en'; onError: (error: string) => void; layout?: DiffLayout;
+export function FilePreview({ file, language, onError, layout = 'unified', copyText }: {
+  file: TurnFile; language: 'zh' | 'en'; onError: (error: string) => void; layout?: DiffLayout; copyText?: (text: string) => Promise<void>;
 }) {
   const [operation, setOperation] = useState(file.edits.length - 1);
   const [copied, setCopied] = useState(false);
@@ -53,8 +53,9 @@ export function FilePreview({ file, language, onError, layout = 'unified' }: {
       <button type="button" className="icon-button" aria-label={zh ? '复制变更片段' : 'Copy changed excerpt'}
         data-tooltip={zh ? '复制变更片段' : 'Copy changed excerpt'} onClick={() => {
           const text = edit.rows.filter(row => row.kind !== 'hunk' && row.kind !== 'note' && row.kind !== 'remove').map(row => row.text).join('\n');
-          if (!window.desktop) { onError(zh ? '剪贴板不可用' : 'Clipboard unavailable'); return; }
-          void window.desktop.copyText(text).then(() => setCopied(true)).catch(error => onError(String(error)));
+          const write = copyText ?? window.desktop?.copyText;
+          if (!write) { onError(zh ? '剪贴板不可用' : 'Clipboard unavailable'); return; }
+          void write(text).then(() => setCopied(true)).catch(error => onError(String(error)));
         }}>{copied ? <Check size={13}/> : <Copy size={13}/>}</button>
     </div>
     <div className="turn-diff-scroll" tabIndex={0} role="region" aria-label={`${file.path} ${zh ? '变更预览' : 'diff preview'}`}>

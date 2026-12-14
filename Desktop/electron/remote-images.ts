@@ -2,7 +2,7 @@ import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { artifactFile } from './artifact-files';
-import { IMAGE_MIMES, MAX_IMAGES, MAX_IMAGE_BYTES, imageMime } from './attachment-utils';
+import { IMAGE_MIMES, MAX_REMOTE_IMAGES, MAX_IMAGE_BYTES, imageMime } from './attachment-utils';
 
 export const REMOTE_IMAGE_CHUNK_BYTES = 24 * 1024;
 export const REMOTE_IMAGE_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -93,7 +93,7 @@ export async function receiveRemoteImages(channel: RemoteImageChannel, bindingId
   keys: readonly string[], stillCurrent: StillCurrent): Promise<RemoteImage[]> {
   const current = fence(stillCurrent);
   current();
-  if (!identifier(bindingId, 80) || !identifier(messageId) || !Array.isArray(keys) || keys.length > MAX_IMAGES
+  if (!identifier(bindingId, 80) || !identifier(messageId) || !Array.isArray(keys) || keys.length > MAX_REMOTE_IMAGES
     || keys.some(key => !identifier(key, 512)) || new Set(keys).size !== keys.length)
     throw new ImageError('Invalid Remote image references (maximum 5 images)');
   if (!keys.length) return [];

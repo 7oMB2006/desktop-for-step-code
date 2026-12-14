@@ -40,6 +40,84 @@ test('a failed native startup releases only its own lease', async t => {
   assert.equal((await second.client.context()).capabilities[0].model, 'step-5-preview');
 });
 
+test('foreground advance authorization shares the launch grant without calling the model', async t => {
+  const fixture = await hostService(t);
+  const { launch, client } = await clientFor(t, fixture);
+  const state = await fixture.broker.status(launch);
+  const active = () => true;
+  assert.ok(state.approvalRef);
+  assert.equal((await post(launch, 'approve', { approvalRef: state.approvalRef })).status, 403);
+  assert.equal((await post(launch, 'context')).value.approvalRef, undefined);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.tts', active), /CAPABILITY_UNAVAILABLE/);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, 'wrong-ref', 'model.text', active), /STALE_CONTEXT/);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => false), /STALE_CONTEXT/);
+  assert.equal(fixture.state.confirmations.length, 0);
+  assert.equal(await fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', active), 'approved');
+  assert.equal(fixture.calls.length, 0);
+  assert.equal((await fixture.broker.status(launch)).capabilities?.[0].authorization, 'approved');
+  await client.invoke(input((await client.context()).revision));
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.state.confirmations.length, 1);
+  assert.match(fixture.state.confirmations[0], /does not start a model request|不发起模型请求/);
+  fixture.broker.release(launch);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', active), /STALE_CONTEXT/);
+});
+
+test('a declined advance authorization blocks first use until the user explicitly retries', async t => {
+  const fixture = await hostService(t);
+  const { launch, client } = await clientFor(t, fixture);
+  const state = await fixture.broker.status(launch);
+  assert.ok(state.approvalRef);
+  fixture.state.approved = false;
+  assert.equal(await fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => true), 'declined');
+  await assert.rejects(client.invoke(input((await client.context()).revision)), /DENIED/);
+  assert.equal(fixture.calls.length, 0);
+  assert.equal(fixture.state.confirmations.length, 1);
+  fixture.state.approved = true;
+  assert.equal(await fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => true), 'approved');
+  assert.equal(fixture.state.confirmations.length, 2);
+});
+
+test('only an explicit retry can reopen an expired first-use confirmation', async t => {
+  const fixture = await hostService(t, { budgets: { confirmation: 600 } });
+  const { launch, client } = await clientFor(t, fixture);
+  const { approvalRef } = await fixture.broker.status(launch);
+  const { revision } = await client.context();
+  assert.ok(approvalRef);
+  fixture.state.confirm = () => new Promise(() => {});
+  await assert.rejects(client.invoke(input(revision)), /TIMEOUT/);
+  fixture.state.confirm = undefined;
+  await assert.rejects(client.invoke(input(revision)), /TIMEOUT/);
+  assert.equal(fixture.state.confirmations.length, 1);
+  assert.equal(fixture.calls.length, 0);
+
+  assert.equal(await fixture.broker.approveFromSettings(launch, approvalRef, 'model.text', () => true), 'approved');
+  assert.equal(fixture.state.confirmations.length, 2);
+  assert.equal(fixture.calls.length, 0);
+  await client.invoke(input(revision));
+  assert.equal(fixture.state.confirmations.length, 2);
+  assert.equal(fixture.calls.length, 1);
+});
+
+test('an advance confirmation cannot approve after losing the current settings context', async t => {
+  const fixture = await hostService(t);
+  const { launch, client } = await clientFor(t, fixture);
+  const state = await fixture.broker.status(launch);
+  assert.ok(state.approvalRef);
+  const entered = deferred<void>(), answer = deferred<boolean>();
+  fixture.state.confirm = () => { entered.resolve(); return answer.promise; };
+  let current = true;
+  const approval = fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => current);
+  await entered.promise;
+  current = false;
+  answer.resolve(true);
+  await assert.rejects(approval, /STALE_CONTEXT/);
+  assert.equal((await fixture.broker.status(launch)).capabilities?.[0].authorization, 'required');
+  fixture.state.confirm = undefined;
+  await client.invoke(input((await client.context()).revision));
+  assert.equal(fixture.state.confirmations.length, 2);
+});
+
 test('a temporary identity-check interruption does not revoke the lease or its grant', async t => {
   const fixture = await hostService(t);
   const { launch, client } = await clientFor(t, fixture);

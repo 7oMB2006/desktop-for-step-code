@@ -80,9 +80,9 @@ import { SourceTextModule, SyntheticModule, createContext } from 'node:vm';
 const scenario = process.argv[1], filename = process.argv[2];
 const root = path.resolve('virtual-fingerprint-package'), nodes = new Map(), hooks = {};
 let serial = 0, opened = 0, closed = 0, active = 0, maximum = 0, reads = 0;
-function put(name, size = 0, kind = 'file') {
+function put(name, size = 0, kind = 'file', byte = 0) {
   const target = name ? path.join(root, name) : root;
-  nodes.set(target, { kind, size, ino: ++serial, mtimeMs: serial });
+  nodes.set(target, { kind, size, byte, ino: ++serial, mtimeMs: serial });
   return target;
 }
 function lookup(target) {
@@ -118,7 +118,7 @@ const fs = {
         assert.ok(!done); reads++;
         await hooks.beforeRead?.(path.resolve(target), node);
         const bytesRead = Math.min(length, node.size);
-        buffer.fill(0, offset, offset + bytesRead);
+        buffer.fill(node.byte, offset, offset + bytesRead);
         return { bytesRead };
       },
       async close() { assert.ok(!done); done = true; active--; closed++; },
@@ -206,6 +206,26 @@ if (scenario === 'entries-exact') {
   };
   await assert.rejects(fingerprint(), /fixture-read-failed/);
   assert.equal(opened, 8); complete();
+} else if (scenario === 'same-read-snapshot') {
+  put('hooks', 0, 'directory');
+  put('manifest.json', 3, 'file', 0x20);
+  put('hooks/observer.wasm', 8, 'file', 0x7f);
+  const limits = { entryLimit: 3, byteLimit: 11, fileLimit: name => name.endsWith('.wasm') ? 8 : 3 };
+  const snapshot = await module.namespace.packageSnapshot(root, limits);
+  assert.deepEqual([...snapshot.directories], ['hooks']);
+  const expectedFiles = [['hooks/observer.wasm', Buffer.alloc(8, 0x7f)], ['manifest.json', Buffer.alloc(3, 0x20)]];
+  assert.deepEqual([...snapshot.files.keys()], expectedFiles.map(([name]) => name));
+  const hash = crypto.createHash('sha256');
+  for (const [name, bytes] of expectedFiles) {
+    const captured = snapshot.files.get(name);
+    assert.deepEqual(captured, bytes);
+    hash.update(JSON.stringify([name, captured.length])).update(captured);
+  }
+  assert.equal(snapshot.fingerprint, hash.digest('hex'));
+  assert.equal(reads, expectedFiles.length);
+  complete();
+  await assert.rejects(module.namespace.packageSnapshot(root, { ...limits, fileLimit: () => 7 }), /too-large/);
+  assert.equal(reads, expectedFiles.length, 'an oversized package never opens payload files');
 } else throw new Error('unknown scenario: ' + scenario);
 `;
 
@@ -213,7 +233,7 @@ const source = fileURLToPath(new URL('../electron/plugin-files.mjs', import.meta
 for (const scenario of [
   'entries-exact', 'entries-directory-budget', 'size-exact', 'size-aggregate', 'size-single',
   'growth-before-read', 'mutation-during-read', 'link-before-read', 'non-file',
-  'concurrent-ordered', 'failed-batch-drains',
+  'concurrent-ordered', 'failed-batch-drains', 'same-read-snapshot',
 ]) test(`fingerprint bounded-read protocol: ${scenario}`, { timeout: 20000 }, () => {
   const result = spawnSync(process.execPath, ['--experimental-vm-modules', '--input-type=module', '-e',
     harness, scenario, resolve(source)], { encoding: 'utf8', windowsHide: true, timeout: 18000 });

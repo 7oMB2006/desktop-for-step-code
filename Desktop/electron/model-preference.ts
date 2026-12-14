@@ -1,4 +1,4 @@
-import type { Model } from '../src/contracts';
+import type { Model, ModelAvailabilityIssue } from '../src/contracts';
 import { activeHistory, type HistoryEntry } from './session-branching';
 import { isImportedHistoryEntry } from './session-transcript';
 import type { SessionRuntime } from './session-runtimes';
@@ -35,20 +35,26 @@ export function savedSessionModel(entries: HistoryEntry[], leafId: string | null
   }
 }
 
-export class UnavailableModelError extends Error {}
-
-export function unavailableModel(model: ModelPreference, language: 'zh' | 'en' = 'en') {
-  return new UnavailableModelError(language === 'zh'
-    ? `模型 ${model.provider}/${model.id} 当前不可用。请检查供应商配置或稍后重试，未自动切换到其他模型。`
-    : `Model ${model.provider}/${model.id} is unavailable. Check its provider configuration or retry; no alternative model was selected.`);
+export class UnavailableModelError extends Error {
+  constructor(message: string, readonly issue: ModelAvailabilityIssue) { super(message); }
 }
 
-export async function restoreSelectedModel(worker: SessionRuntime, expected?: ModelPreference, language: 'zh' | 'en' = 'en') {
-  if (!expected || worker.state?.model?.provider === expected.provider && worker.state.model.id === expected.id) return;
+export function unavailableModel(model: ModelPreference, language: 'zh' | 'en' = 'en', reason: ModelAvailabilityIssue['reason'] = 'not-listed') {
+  return new UnavailableModelError(language === 'zh'
+    ? `模型 ${model.provider}/${model.id} 当前不可用。请检查供应商配置或稍后重试，未自动切换到其他模型。`
+    : `Model ${model.provider}/${model.id} is unavailable. Check its provider configuration or retry; no alternative model was selected.`, { model, reason });
+}
+
+export async function restoreSelectedModel(worker: SessionRuntime, expected?: ModelPreference, language: 'zh' | 'en' = 'en', explicit = false) {
+  if (!expected) return;
   const selected = worker.models.find(model => model.provider === expected.provider && model.id === expected.id);
   if (!selected) throw unavailableModel(expected, language);
-  await worker.rpc.request('set_model', { provider: selected.provider, modelId: selected.id });
-  worker.state = await worker.rpc.request('get_state');
-  if (worker.state?.model?.provider !== expected.provider || worker.state.model.id !== expected.id)
-    throw unavailableModel(expected, language);
+  if (!explicit && worker.state?.model?.provider === expected.provider && worker.state.model.id === expected.id) return;
+  const rpc = worker.rpc, sessionId = worker.state?.sessionId;
+  await rpc.request('set_model', { provider: selected.provider, modelId: selected.id });
+  const state = await rpc.request('get_state');
+  if (worker.rpc !== rpc || sessionId !== state.sessionId) throw new Error('Session changed while selecting model');
+  if (state.model?.provider !== expected.provider || state.model.id !== expected.id)
+    throw unavailableModel(expected, language, 'not-confirmed');
+  worker.state = state;
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChevronDown, FileText, Hourglass, RotateCcw, TriangleAlert, X } from 'lucide-react';
 import type { StartupRecoveryBridge, StartupRecoveryState } from './startup-recovery-contract';
+import { startupPluginUpdateRecoveryNotice } from './startup-recovery-copy';
 import './startup-recovery.css';
 
 export function mountStartupRecovery(bridge: StartupRecoveryBridge) {
@@ -19,10 +20,14 @@ export function mountStartupRecovery(bridge: StartupRecoveryBridge) {
       : recovery ? '启动等待已超时' : '启动耗时较长';
     const detail = state?.busy ? '正在安全关闭，完成后执行所选操作。'
       : state?.failure === 'STOP_FAILED' ? '关闭未完成，请重试关闭或重新启动。'
+        : state?.failure === 'PLUGIN_UPDATE_RECOVERY_REQUIRED'
+          ? startupPluginUpdateRecoveryNotice
         : failed ? '工作区未能就绪，可以重新启动。'
           : recovery ? '初始化尚未返回结果，可以继续等待或重新启动。'
             : '仍在准备工作区，暂未收到完成信号。';
-    return <section className="startup-surface" data-surface={surface} role={recovery ? 'dialog' : undefined}
+    return <section className="startup-surface" data-surface={surface}
+      data-plugin-recovery={state?.failure === 'PLUGIN_UPDATE_RECOVERY_REQUIRED' ? 'true' : undefined}
+      role={recovery ? 'dialog' : undefined}
       aria-label={recovery ? 'Desktop for Step Code 启动恢复' : undefined}>
       <header className="startup-caption" aria-hidden={surface === 'transparent'}>
         <span>Desktop for Step Code</span>

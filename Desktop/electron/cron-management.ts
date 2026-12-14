@@ -3,6 +3,13 @@ import type { CronCreateInput, CronJobData, CronOverview, CronTask, CronUpdateIn
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import { normalizedWorkspaceKey } from '../src/workspace-key';
 import type { CronBindings } from './cron-bindings';
+import { cronRevision } from '../src/cron-revision';
+
+export interface CronWriteGate {
+  assertHost(worker: SessionRuntime): void;
+  recheck(): Promise<void>;
+  expected?: string;
+}
 
 export interface CronRuntimeJob extends CronJobData {
   sessionId?: string; sessionFile?: string; status?: 'enabled' | 'paused' | 'expired' | 'completed';
@@ -81,6 +88,7 @@ export function cronCreation(input: unknown, owned = false): CronCreateInput {
 }
 
 export class CronManagement {
+  private writing = new Set<string>();
   constructor(private pool: SessionRuntimes,
     private saved: (cwd: string) => Promise<SavedCronJobs>,
     private changed: () => void, private bindings?: CronBindings,
@@ -101,42 +109,65 @@ export class CronManagement {
     if (this.pool.require(worker.id) !== worker || worker.rpc !== rpc || worker.stopping
       || worker.state?.sessionId !== sessionId) throw new Error('Cron host changed; refresh and retry');
   }
-  async list(workspaces: string[]): Promise<CronOverview> {
+  async list(workspaces: string[], scopedHost?: (worker: SessionRuntime) => boolean): Promise<CronOverview> {
     const tasks = new Map<string, CronTask>();
     const liveDurable = new Map<string, { job: CronRuntimeJob; task: CronTask }>();
     const overview: CronOverview = { tasks: [], hosts: [], issues: [], ...(this.ownership ? { sessionOwned: true } : {}) };
     const liveProjects = new Set<string>();
     const projects = new Map(workspaces.map(cwd => [this.key(cwd), cwd]));
     const residentOwners = new Set<string>();
-    for (const worker of this.pool.workers.values()) {
+    const eligible = (worker: SessionRuntime) => !scopedHost || projects.has(this.key(worker.cwd)) && scopedHost(worker);
+    const assertEligible = (worker: SessionRuntime) => {
+      if (!eligible(worker) || worker.status !== 'connected' || worker.cronGated)
+        throw new Error('Cron host changed; refresh and retry');
+    };
+    const read = async (worker: SessionRuntime) => {
       const sessionId = worker.state?.sessionId;
       if (this.ownership && worker.status !== 'disconnected' && sessionId)
         residentOwners.add(JSON.stringify([this.key(worker.cwd), sessionId]));
-      if (worker.status !== 'connected' || worker.stopping || worker.cronGated) continue;
+      if (!eligible(worker) || worker.status !== 'connected' || worker.stopping || worker.cronGated || worker.mobileProposal) return;
       if (this.ownership && !projects.has(this.key(worker.cwd))) projects.set(this.key(worker.cwd), worker.cwd);
-      const rpc = worker.rpc;
+      const rpc = worker.rpc, cwd = worker.cwd, sessionFile = worker.state?.sessionFile;
       worker.operations++;
       try {
         if (this.ownership && !sessionId) throw new Error('Cron host has no session');
-        const result = await rpc.request('desktop_cron', { action: 'list', ...(this.ownership ? { sessionId } : {}) }, 15000);
+        const result = await rpc.request('desktop_cron', { action: 'list', ...(this.ownership ? { sessionId } : {}) }, scopedHost ? 4500 : 15000);
         this.assertCurrent(worker, rpc, sessionId);
+        assertEligible(worker);
+        if (cwd !== worker.cwd) throw new Error('Cron host changed; refresh and retry');
         const jobs = cronJobs(result.jobs, Boolean(this.ownership));
         if (typeof result.trusted !== 'boolean') throw new Error('Invalid Cron trust state');
+        if (this.ownership && jobs.some(job => job.sessionId !== sessionId || !job.revision))
+          throw new Error('Cron task did not match its native owner');
+        const matchingDurable = new Set<string>();
+        if (this.ownership && result.trusted && sessionFile) {
+          for (const job of jobs) if (job.durable && job.sessionFile
+            && await this.ownership.sameSessionFile(job.sessionFile, sessionFile)) matchingDurable.add(job.id);
+        }
+        return { worker, rpc, cwd, sessionId, sessionFile, jobs, matchingDurable, trusted: result.trusted as boolean };
+      } catch {
+        overview.issues.push({ workspace: cwd, reason: 'unavailable' });
+      } finally { worker.operations--; }
+    };
+    const record = (result: Awaited<ReturnType<typeof read>>) => {
+      if (!result) return;
+      const { worker, rpc, cwd, sessionId, sessionFile, jobs, matchingDurable, trusted } = result;
+      try {
+        this.assertCurrent(worker, rpc, sessionId);
+        assertEligible(worker);
+        if (cwd !== worker.cwd || sessionFile !== worker.state?.sessionFile)
+          throw new Error('Cron host changed; refresh and retry');
         const name = worker.state?.sessionName || worker.state?.sessionId?.slice(0, 8) || worker.id.slice(0, 8);
-        overview.hosts.push({ runtimeId: worker.id, workspace: worker.cwd, name, sessionId: worker.state?.sessionId, trusted: result.trusted,
+        overview.hosts.push({ runtimeId: worker.id, workspace: worker.cwd, name, sessionId: worker.state?.sessionId, trusted,
           busy: this.pool.isBusy(worker) || worker.mutating || Boolean(worker.launch?.goal?.status === 'active'),
           model: worker.state?.model?.name ?? worker.state?.model?.id, permission: worker.permissionPreset });
-        if (result.trusted) liveProjects.add(this.key(worker.cwd));
+        if (trusted) liveProjects.add(this.key(worker.cwd));
         for (const job of jobs) {
           const key = this.taskKey(worker.cwd, job, worker.id);
           if (this.ownership) {
-            if (job.sessionId !== sessionId || !job.revision)
-              throw new Error('Cron task did not match its native owner');
             const task = ownedTask(job, { key, workspace: worker.cwd, runtimeId: worker.id, hostName: name });
             if (!job.durable) tasks.set(key, task);
-            else if (result.trusted && job.sessionFile && worker.state?.sessionFile
-              && await this.ownership.sameSessionFile(job.sessionFile, worker.state.sessionFile)) {
-              this.assertCurrent(worker, rpc, sessionId);
+            else if (matchingDurable.has(job.id)) {
               if (!liveDurable.has(key) || worker.id === this.pool.activeId) liveDurable.set(key, { job, task });
             }
             continue;
@@ -146,8 +177,15 @@ export class CronManagement {
             tasks.set(key, { ...job, key, workspace: worker.cwd, runtimeId: worker.id, hostName: name });
         }
       } catch {
-        overview.issues.push({ workspace: worker.cwd, reason: 'unavailable' });
-      } finally { worker.operations--; }
+        overview.issues.push({ workspace: cwd, reason: 'unavailable' });
+      }
+    };
+    if (scopedHost) {
+      const workers = [...this.pool.workers.values()].filter(eligible);
+      if (workers.length > 8) overview.issues.push({ workspace: workspaces[0], reason: 'unavailable' });
+      (await Promise.all(workers.slice(0, 8).map(read))).forEach(record);
+    } else {
+      for (const worker of this.pool.workers.values()) record(await read(worker));
     }
     for (const cwd of this.ownership ? projects.values() : new Set(workspaces)) {
       if (!this.ownership && liveProjects.has(this.key(cwd))) continue;
@@ -176,19 +214,36 @@ export class CronManagement {
     }
     return overview;
   }
-  private async mutate(runtimeId: string, args: Record<string, unknown>, expectedSessionId?: string) {
-    const worker = this.pool.require(runtimeId);
-    if (worker.mutating || worker.operations || worker.stopping) throw new Error('Cron host is busy; refresh and retry');
+  private async mutate(runtimeId: string, args: Record<string, unknown>, expectedSessionId?: string, gate?: CronWriteGate) {
+    const worker = gate ? this.host(runtimeId) : this.pool.require(runtimeId);
+    const workspace = this.key(worker.cwd);
+    if (worker.mutating || worker.operations || worker.stopping || this.writing.has(workspace))
+      throw new Error('Cron host is busy; refresh and retry');
+    gate?.assertHost(worker);
     const rpc = worker.rpc;
     const sessionId = worker.state?.sessionId;
     if (expectedSessionId !== undefined && sessionId !== expectedSessionId) throw new Error('Cron host changed; refresh and retry');
     if (this.ownership && !sessionId) throw new Error('Cron host has no session');
+    this.writing.add(workspace);
     worker.mutating = true;
     try {
       await this.pool.assertIdle(worker);
       this.assertCurrent(worker, rpc, sessionId);
+      if (gate) {
+        const current = await rpc.request('desktop_cron', { action: 'list', ...(this.ownership ? { sessionId } : {}) }, 4500);
+        this.assertCurrent(worker, rpc, sessionId);
+        const job = cronJobs(current.jobs, Boolean(this.ownership)).find(job => job.id === args.jobId);
+        if (args.action !== 'create' && (!job || (this.ownership
+          ? job.sessionId !== sessionId || !job.revision || job.revision !== gate.expected
+          : cronRevision(job) !== gate.expected))) throw new Error('Cron task changed');
+        if ((args.durable === true || job?.durable) && current.trusted !== true) throw new Error('Cron host is not trusted');
+        await gate.recheck();
+        gate.assertHost(worker);
+        this.assertCurrent(worker, rpc, sessionId);
+      }
       if (args.action === 'update') {
         await this.beforeUpdate?.(worker.cwd, sessionId);
+        if (gate) { await gate.recheck(); gate.assertHost(worker); }
         this.assertCurrent(worker, rpc, sessionId);
       }
       const result = await rpc.request('desktop_cron', this.ownership ? { ...args, sessionId } : args, 15000);
@@ -205,22 +260,26 @@ export class CronManagement {
       if (!this.ownership && args.action === 'create' && args.durable && this.bindings && worker.state?.sessionId) {
         await this.bindings.set(worker.cwd, cronJobs([result.result]), worker.state.sessionId, 'created');
       }
+      if (gate && (args.action === 'create' && !this.ownership && !cronJobs([result.result]).length
+        || args.action === 'delete' && (result.result?.id !== args.jobId || result.result?.found !== true)))
+        throw new Error('Unconfirmed Cron write');
     } finally {
       worker.mutating = false;
+      this.writing.delete(workspace);
       this.pool.publish();
       this.changed();
     }
   }
-  create(input: unknown) {
+  create(input: unknown, gate?: CronWriteGate) {
     const { runtimeId, expectedSessionId, ...value } = cronCreation(input, Boolean(this.ownership));
-    return this.mutate(runtimeId, { action: 'create', ...value }, expectedSessionId);
+    return this.mutate(runtimeId, { action: 'create', ...value }, expectedSessionId, gate);
   }
-  delete(runtimeId: unknown, jobId: unknown, expected?: unknown) {
+  delete(runtimeId: unknown, jobId: unknown, expected?: unknown, gate?: CronWriteGate) {
     if (typeof runtimeId !== 'string' || runtimeId.length > 80 || typeof jobId !== 'string' || !idPattern(Boolean(this.ownership)).test(jobId)
       || this.ownership && (typeof expected !== 'string' || !revisionPattern.test(expected))) throw new Error('Invalid Cron deletion');
-    return this.mutate(runtimeId, { action: 'delete', jobId, ...(this.ownership ? { expected } : {}) });
+    return this.mutate(runtimeId, { action: 'delete', jobId, ...(this.ownership ? { expected } : {}) }, undefined, gate);
   }
-  update(input: unknown) {
+  update(input: unknown, gate?: CronWriteGate) {
     const value = input as CronUpdateInput;
     if (!value || typeof value.runtimeId !== 'string' || !value.runtimeId || value.runtimeId.length > 80
       || typeof value.jobId !== 'string' || !idPattern(Boolean(this.ownership)).test(value.jobId)
@@ -232,6 +291,6 @@ export class CronManagement {
     return this.mutate(value.runtimeId, { action: 'update', jobId: value.jobId, expected: value.expected,
       ...(value.cron === undefined ? {} : { cron: value.cron.trim() }),
       ...(value.prompt === undefined ? {} : { prompt: value.prompt.trim() }),
-      ...(value.paused === undefined ? {} : { paused: value.paused }) });
+      ...(value.paused === undefined ? {} : { paused: value.paused }) }, undefined, gate);
   }
 }

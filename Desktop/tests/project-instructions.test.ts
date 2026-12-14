@@ -139,51 +139,115 @@ test('native adapter restricts the whole run, persists only /init and restores t
   assert.equal(await readFile(join(cwd, 'AGENTS.md'), 'utf8'), '# Human rules\n');
 }));
 
-async function submissionFixture(cwd: string) {
+async function submissionFixture(cwd: string, isResident = false) {
   const source = ts.createSourceFile('main.ts', await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
-  const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'handle')!;
-  const javascript = ts.transpileModule(declaration.getText(source), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const declarations = ['handle', 'declarativeHookWorkspace'].map(name => {
+    const declaration = source.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+    assert.ok(declaration, `Missing main-process function: ${name}`);
+    return declaration.getText(source);
+  });
+  const javascript = ts.transpileModule(declarations.join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const sent: string[] = [];
   const sentPayloads: Record<string, unknown>[] = [];
   const externalWorkers = new Set<SessionRuntime>();
+  const hookWorkspace = new WeakMap<SessionRuntime, Promise<string | undefined>>();
+  const state = { sessionId: 'session', isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+  const freshSession = { runtimeId: 'fresh-runtime', state: { sessionId: 'fresh-session' } };
+  const freshOpenings: unknown[][] = [];
   let hold: (() => Promise<unknown>) | undefined;
-  const worker = { id: 'worker', cwd, status: 'connected', state: { sessionId: 'session' },
+  const worker = { id: 'worker', cwd, status: 'connected', state,
     busy: false, submissions: 0, operations: 0, mutating: false, pendingUI: new Map(),
-    rpc: { request: async (type: string, args: any) => {
-      if (type === 'get_state') return hold ? hold() : { isStreaming: false };
+    rpc: { isResident, request: async (type: string, args: any) => {
+      if (type === 'get_state') return hold ? hold() : state;
       if (type === 'prompt') { sent.push(args.message); sentPayloads.push(args); }
       return {};
     } },
   } as unknown as SessionRuntime;
-  const runtimes = {
-    activeId: worker.id, workers: new Map([[worker.id, worker]]), require: () => worker,
-    publish() {}, publishLaunch() {}, preparePrompt: async () => {},
-    isBusy: SessionRuntimes.prototype.isBusy,
-    assertIdle: SessionRuntimes.prototype.assertIdle,
-    readStartup: SessionRuntimes.prototype.readStartup,
-    assertExecutionReady: SessionRuntimes.prototype.assertExecutionReady,
-    submitPrompt: SessionRuntimes.prototype.submitPrompt,
-  };
-  const controls = new LaunchControls(runtimes as unknown as SessionRuntimes);
+  const runtimes = new SessionRuntimes(() => {});
+  runtimes.workers.set(worker.id, worker);
+  runtimes.activeId = worker.id;
+  runtimes.publish = () => {};
+  runtimes.publishLaunch = () => {};
+  runtimes.preparePrompt = async () => {};
+  const controls = new LaunchControls(runtimes);
   const pendingMessages = new PendingMessages(() => {}, (_worker, error) => assert.fail(String(error)));
+  const coldStates = new Map<string, { status: 'waiting' }>();
+  const externallyOwned = (value: SessionRuntime) => externalWorkers.has(value);
   const handle = runInNewContext(javascript + '\nhandle', {
     Error,
-    readingSelections: new Map(),
+    window: { webContents: { id: 1 } }, rendererGenerations: new Map([[1, 0]]), readingSelections: new Map(),
     playwrightPreviewEnabled: false, localPreviewRuns: new WeakMap(), browser: undefined,
     updateInstalling: false, transition: false, sessionNavigation: {}, sessionDraft: null, runtimes,
-    selectedDraft: () => undefined, selectedRuntime: () => worker.id,
+    settingsMutation: false, undoBusy: false, deletingArchived: false, quitting: false, quitPending: false,
+    selectedDraft: () => undefined, selectedRuntime: () => runtimes.activeId,
+    coldSubmissions: { state: (id: string) => coldStates.get(id) },
+    workerProject: () => cwd, primaryWorkspace: (project: string) => project,
+    connect: async (...args: unknown[]) => { freshOpenings.push(args); return freshSession; },
     text: (value: string) => value, isProjectInstructionsCommand, projectInstructionsMessage, promptNeedsQueue,
     isProjectTrustInput: () => false, preferences: { language: 'zh' }, pendingMessages, emptyLaunch, reviewPayload, reserveReview,
     sessionTitles: { accepted() {} },
     launchControls: controls,
-    externalTasks: { retains: (value: SessionRuntime) => externalWorkers.has(value) },
+    hookWorkspace, hookWorkspaceSuspended: new WeakSet(), taskHookWorkspaces: { required: () => false },
+    externallyOwned, externalTasks: { retains: externallyOwned },
     externalSessionCommandAllowed,
   });
-  return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, externalWorkers, hold: (read: typeof hold) => { hold = read; },
+  return { worker, runtimes, controls, sent, sentPayloads, pendingMessages, coldStates, externalWorkers, hookWorkspace, state, freshSession, freshOpenings,
+    hold: (read: typeof hold) => { hold = read; },
     edit: (id: string, message: string) => handle('command', ['queue_edit', { id, version: 0, message }, worker.id]),
-    send: (message: string) => handle('command', ['prompt', { message }, worker.id]) };
+    send: (message: string, attachments?: Record<string, unknown>) => handle('command', ['prompt', { message, ...attachments }, worker.id]) };
 }
+
+test('local plain /clear opens a fresh session only for the resident transport', () => fixture(async cwd => {
+  const resident = await submissionFixture(cwd, true);
+  const legacy = await submissionFixture(cwd);
+  assert.equal((await resident.send('/clear', { files: [], images: [] })).freshSession, resident.freshSession);
+  assert.deepEqual(resident.freshOpenings, [[cwd, undefined, false, false, 'main', undefined, cwd]]);
+  assert.deepEqual(resident.sent, []);
+  assert.equal(resident.worker.mutating, false);
+  await assert.rejects(resident.send('/clear', { files: { length: 0 } }), /Invalid attachments/);
+  assert.equal(resident.freshOpenings.length, 1);
+  await legacy.send('/clear');
+  assert.deepEqual(legacy.sent, ['/clear']);
+  assert.deepEqual(legacy.freshOpenings, []);
+}));
+
+test('resident /clear cannot commit a stale selection after its native idle check', () => fixture(async cwd => {
+  const f = await submissionFixture(cwd, true);
+  let settle!: (state: unknown) => void;
+  const check = new Promise(resolve => { settle = resolve; });
+  f.hold(() => check);
+  const clearing = f.send('/clear');
+  assert.equal(f.worker.mutating, true);
+  f.runtimes.activeId = 'other';
+  settle(f.state);
+  await assert.rejects(clearing, /Session selection changed/);
+  assert.deepEqual(f.freshOpenings, []);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.worker.mutating, false);
+}));
+
+test('actual IPC does not dispatch or queue a prompt while the saved model is unavailable', () => fixture(async cwd => {
+  const f = await submissionFixture(cwd);
+  f.worker.modelUnavailable = { model: { provider: 'fixture', id: 'removed', name: 'Removed model' }, reason: 'not-listed' };
+  f.worker.busy = true;
+  await assert.rejects(f.send('ordinary task'), /select an available model first/);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.worker.queued, undefined);
+  assert.equal(f.worker.submissions, 0);
+}));
+
+test('actual IPC fences another prompt while the same session has a cold submission', () => fixture(async cwd => {
+  const f = await submissionFixture(cwd);
+  f.coldStates.set(f.state.sessionId, { status: 'waiting' });
+  await assert.rejects(f.send('/init'), /Resolve the pending submission first/);
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.worker.queued, undefined);
+  assert.equal(f.worker.submissions, 0);
+  f.coldStates.delete(f.state.sessionId);
+  await f.send('ordinary task after cancellation');
+  assert.deepEqual(f.sent, ['ordinary task after cancellation']);
+}));
 
 for (const reason of ['wait for tools', 'submission was not accepted']) {
   test(`actual IPC restores one-shot launch choices after definite startup rejection: ${reason}`, () => fixture(async cwd => {
@@ -212,16 +276,24 @@ test('actual IPC consumes accepted launch choices but never restores an unconfir
   assert.equal(f.worker.failed, true);
 }));
 
-test('actual IPC init preserves a preselected completion review for the next ordinary task', () => fixture(async cwd => {
+test('actual IPC init stays out of Hook runs and preserves completion review for the next ordinary task', () => fixture(async cwd => {
   const f = await submissionFixture(cwd);
   f.worker.launch = { ...emptyLaunch(), reviewArmed: true };
   f.worker.state!.desktopCompletionReview = 1;
+  f.hookWorkspace.set(f.worker, Promise.resolve('registered-project'));
+  const submitPrompt = f.runtimes.submitPrompt.bind(f.runtimes);
+  const hookLocal: (boolean | undefined)[] = [];
+  f.runtimes.submitPrompt = (...args) => {
+    hookLocal.push(args[6]);
+    return submitPrompt(...args);
+  };
   await f.send('/init');
   assert.equal(f.worker.launch.reviewArmed, true);
   assert.equal(f.sentPayloads[0].completionReview, undefined);
   assert.match(String(f.sentPayloads[0].message), /Mode: create/);
   await f.send('ordinary task');
   assert.equal(f.sentPayloads[1].completionReview, true);
+  assert.deepEqual(hookLocal, [false, true], 'Only the ordinary local prompt belongs to a declarative Hook run');
   assert.equal(f.worker.launch.reviewArmed, false);
   assert.equal(f.worker.submissions, 0);
   assert.equal(f.worker.operations, 0);

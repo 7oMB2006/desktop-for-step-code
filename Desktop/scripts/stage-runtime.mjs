@@ -6,16 +6,17 @@ import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { assertStagingNodeVersion } from './staging-node-version.mjs';
 import { buildRemoteAdapter } from './build-remote-adapter.mjs';
-import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
+import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
+import { buildWindowsHookJob } from './build-windows-hook-job.mjs';
+import { buildWindowsResidentJob } from './build-windows-resident-job.mjs';
 
 const upstream = resolve(process.argv[2] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
 const runtime = resolve(process.argv[3] ?? 'runtime');
 if (!((process.platform === 'win32' && process.arch === 'x64') || (process.platform === 'darwin' && ['arm64', 'x64'].includes(process.arch)))) throw new Error('Stage on Windows x64 or macOS arm64/x64');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
-const { name: baseline, manifest: integrationManifest } = await readRuntimeBaseline();
+const { name: baseline, manifest: integrationManifest, patchFile } = await readRuntimeBaseline();
 const platformManifest = integrationManifest.platforms?.[process.platform];
 const PINNED_COMMIT = integrationManifest.commit;
-const patchFile = `patches/${baseline}/step-code-desktop.patch`;
 const isolatedBaseline = baseline !== defaultRuntimeBaseline;
 if (isolatedBaseline) {
   const localRuntime = resolve('runtime');
@@ -58,7 +59,7 @@ for (const [name, relative, expected] of patchedFiles) {
   // produced instead of rejecting a correctly patched tree.
   const hash = execFileSync('git', ['hash-object', relative], { cwd: upstream, encoding: 'utf8' }).trim();
   if (hash !== expected) {
-    throw new Error(`Patched source ${relative} does not match the expected content; apply scripts/apply-step-code-desktop-patch.mjs to the pinned checkout before staging`);
+    throw new Error(`Patched source ${relative} does not match the expected content; apply ${patchFile} with scripts/apply-step-code-desktop-patch.mjs before staging`);
   }
   patchedSourceHashes[name] = hash;
 }
@@ -85,10 +86,14 @@ else {
 }
 
 const source = join(upstream, 'packages/coding-agent');
-// Source hashes alone do not prove that dist/bundle contains those sources.
-// Recompile the agent before bundling; the bundle helper only rebuilds the CLI.
+// Source hashes do not prove the bundle contains those sources. Rebuild patched
+// loop code first; the CLI's bundle helper does not rebuild these packages.
 const npmEntry = resolve(dirname(process.execPath), process.platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : '../lib/node_modules/npm/bin/npm-cli.js');
 await readFile(npmEntry);
+if (integrationManifest.patchIds?.includes('desktop-hooks-bridge')) {
+  execFileSync(process.execPath, [npmEntry, '--prefix', join(upstream, 'packages/agent-core'), 'run', 'build'],
+    { cwd: upstream, stdio: 'inherit' });
+}
 execFileSync(process.execPath, [npmEntry, '--prefix', source, 'run', 'build'], { cwd: upstream, stdio: 'inherit' });
 for (const worker of ['activity-worker.js', 'session-index-worker.js', 'image-resize-worker.js']) {
   // Worker URLs are relative to their owning bundle chunk, not always the root.
@@ -131,13 +136,21 @@ for (const name of ['package.json', 'README.md']) await cp(join(source, name), j
 for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) await cp(join(upstream, name), join(runtime, name));
 await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
 await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
-await cp('electron/windows-runtime-job.ps1', join(runtime, 'windows-runtime-job.ps1'));
+const windowsRuntimeJob = join(runtime, 'windows-runtime-job.ps1');
+await cp('electron/windows-runtime-job.ps1', windowsRuntimeJob);
+const windowsHookJobSha256 = process.platform === 'win32'
+  ? await buildWindowsHookJob(join(runtime, 'windows-hook-job.exe'), windowsRuntimeJob) : undefined;
+const windowsResidentJobSha256 = baseline === residentRuntimeBaseline
+  ? await buildWindowsResidentJob(join(runtime, 'windows-resident-job.exe')) : undefined;
 await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
   bundle: true, platform: 'node', format: 'esm', target: 'node24' });
 await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
 await cp('electron/capability-failure.mjs', join(runtime, 'capability-failure.mjs'));
 await cp('electron/marketplace-refresh.mjs', join(runtime, 'marketplace-refresh.mjs'));
 await cp('electron/capability-settings.mjs', join(runtime, 'capability-settings.mjs'));
+await cp('electron/plugin-hooks.mjs', join(runtime, 'plugin-hooks.mjs'));
+await cp('electron/hooks-schema.mjs', join(runtime, 'hooks-schema.mjs'));
+await cp('electron/hook-runtime-schema.mjs', join(runtime, 'hook-runtime-schema.mjs'));
 await cp('electron/plugin-files.mjs', join(runtime, 'plugin-files.mjs'));
 await cp('electron/plugin-read-scope.mjs', join(runtime, 'plugin-read-scope.mjs'));
 await cp('electron/plugin-release.mjs', join(runtime, 'plugin-release.mjs'));
@@ -155,6 +168,8 @@ await build({ entryPoints: ['electron/session-reading-worker.ts'], outfile: join
 await cp('electron/session-search.mjs', join(runtime, 'session-search.mjs'));
 await cp('electron/steppage-config.mjs', join(runtime, 'steppage-config.mjs'));
 await cp('electron/usage-overview.mjs', join(runtime, 'usage-overview.mjs'));
+await cp('electron/usage-ledger.cjs', join(runtime, 'usage-ledger.cjs'));
+await cp('electron/usage-ledger-overview.mjs', join(runtime, 'usage-ledger-overview.mjs'));
 await cp('electron/desktop-sessions.mjs', join(runtime, 'desktop-sessions.mjs'));
 await cp('electron/desktop-remote.mjs', join(runtime, 'desktop-remote.mjs'));
 await cp('electron/desktop-web-search.mjs', join(runtime, 'desktop-web-search.mjs'));
@@ -187,6 +202,7 @@ for (const name of ['jiti', '@silvia-odwyer/photon-node']) {
 const patchIds = integrationManifest.patchIds ?? ['windows-build', 'desktop-auth-exports', 'desktop-memory-auth', 'subagent-child-env', 'desktop-summary-rpc', 'desktop-plan-review', 'desktop-clarification-beta', 'desktop-cron-state', 'desktop-cron-management', 'desktop-plugin-management', 'desktop-cron-recovery', 'desktop-cron-management-beta', 'desktop-cron-recovery-guard', 'desktop-session-import', 'desktop-session-cron-scope', 'desktop-auto-resume-origin', 'desktop-background-lifecycle', 'desktop-background-control', 'desktop-btw', 'desktop-template-input', 'desktop-subagent-redaction', 'desktop-background-reply', 'desktop-completion-review', 'desktop-mcp-credential-isolation', 'desktop-plugin-host-launch', 'desktop-ultra-effort', 'desktop-workflow-role', 'desktop-async-startup', 'desktop-plugin-mcp-reload', 'desktop-subagent-role-models', 'desktop-subagent-session-privacy'];
 if (baseline === 'v017') patchIds.push('desktop-gemini-api', 'desktop-web-search');
 await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ commit, upstreamCommits: (integrationManifest.upstream?.commits ?? []).map(entry => entry.sha),
-  platform: process.platform, arch: process.arch, node: process.version, nodeSha256, entry: 'step/dist/bundle/step.js',
+  platform: process.platform, arch: process.arch, node: process.version, nodeSha256, windowsHookJobSha256, windowsResidentJobSha256,
+  entry: 'step/dist/bundle/step.js',
   patches: [...patchIds, ...(platformManifest?.patchIds ?? [])], patchedSourceHashes }, null, 2));
 console.log(`Staged Step Code ${commit} with ${process.version}`);

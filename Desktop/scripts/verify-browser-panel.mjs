@@ -697,29 +697,41 @@ try {
   assert.equal((await list()).tabs.length, 0, 'closing the last tab does not silently create another');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   assert.equal(await panel.evaluate(element => getComputedStyle(element).transitionDuration), '0s');
-  await page.locator('.new-chat').click();
+  const newChat = page.locator('.new-chat');
+  const readyProposal = page.locator('.new-session-project-trigger:enabled');
+  await newChat.click();
   const draft = await waitForBrowserFixtureSnapshot(page, snapshot => snapshot.owner.startsWith('draft:'), 'a new proposal owns its browser');
   assert.deepEqual(draft.tabs, []);
+  // Native tabs switch owners before the renderer installs the proposal.
+  await readyProposal.waitFor();
+  assert.equal(await rail.getAttribute('aria-pressed'), 'false', 'a new proposal starts with the browser closed');
   await rail.click();
-  await page.evaluate(url => window.desktop.browserOpenLink(url), `${url}draft`);
+  await panel.getByRole('tab', { selected: true }).waitFor();
+  const draftAddress = panel.getByRole('textbox', { name: '网页地址', exact: true });
+  await draftAddress.fill(`${url}draft`);
+  await draftAddress.press('Enter');
   const draftPage = await waitForBrowserFixtureSnapshot(page, snapshot =>
-    snapshot.tabs.some(tab => tab.id === snapshot.activeId && tab.url === `${url}draft` && !tab.loading), 'the proposal page');
+    snapshot.owner === draft.owner && snapshot.tabs.some(tab => tab.id === snapshot.activeId && tab.url === `${url}draft` && !tab.loading),
+    'the proposal page');
+  const draftTab = tabRow(draftPage.activeId).getByRole('tab', { selected: true });
+  await draftTab.waitFor();
   const draftPageId = await app.evaluate(({ webContents }, url) =>
     webContents.getAllWebContents().find(contents => contents.getURL() === url)?.id, `${url}draft`);
   assert.ok(draftPageId);
   await selectSession('browser-a');
   assert.deepEqual((await list()).tabs, [], 'proposal pages do not enter an existing conversation');
-  await page.locator('.new-chat').click();
+  await newChat.click();
   const resumed = await waitForBrowserFixtureSnapshot(page, snapshot => snapshot.owner === draft.owner, 'the same parked proposal');
   assert.equal(resumed.activeId, draftPage.activeId);
-  await panel.getByRole('tab', { selected: true }).waitFor();
+  await readyProposal.waitFor();
+  await draftTab.waitFor();
   const created = await page.evaluate(id => window.desktop.createDraftSession(id), draft.owner.slice('draft:'.length));
   assert.ok(created.state?.sessionId);
   const promoted = await waitForBrowserFixtureSnapshot(page, snapshot =>
     snapshot.owner === `session:${created.state.sessionId}`, 'the promoted proposal browser');
   assert.deepEqual(promoted.tabs.map(tab => tab.id), draftPage.tabs.map(tab => tab.id));
   assert.equal(promoted.activeId, draftPage.activeId, 'first creation transfers the original tab selection');
-  await panel.getByRole('tab', { selected: true }).waitFor();
+  await draftTab.waitFor();
   assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id)?.isDestroyed(), draftPageId), false,
     'first creation keeps the native proposal page');
   assert.deepEqual(errors, []);

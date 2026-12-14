@@ -1,7 +1,7 @@
 import { lstat, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { dataOnlyThemeFingerprint, digest, object, optionalFile, packageFingerprint, readReceipts, writePrivateData, writePrivateJson,
-  writeReceipts, PluginFileError } from './plugin-files.mjs';
+import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalFingerprint, isAgentTeamOriginalReceipt, object, optionalFile, packageFingerprint, readReceipts,
+  recordedPackageFingerprint, writePrivateData, writePrivateJson, writeReceipts, PluginFileError } from './plugin-files.mjs';
 
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const fail = () => { throw new PluginFileError('update-recovery-required'); };
@@ -92,6 +92,12 @@ async function fingerprint(path) {
   try { await directory(path); return await packageFingerprint(path); }
   catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
 }
+async function previousFingerprint(path, receipt) {
+  try {
+    await directory(path);
+    return await recordedPackageFingerprint(path, receipt.id, receipt.fingerprint);
+  } catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+}
 async function observed(root, journal) {
   const receipts = await readReceipts(root);
   const index = receipts.installations.findIndex(item => item.folder === journal.previous.folder);
@@ -109,6 +115,10 @@ async function cleanup(root, journal, staging, expectedJournal) {
   // Every recursive removal is confined to one validated, private transaction directory.
   await paths(root, journal);
   if (expectedJournal !== undefined) await assertJournal(root, expectedJournal);
+  if (isAgentTeamOriginalReceipt(journal.previous.id, journal.previous.fingerprint)) {
+    try { await lstat(join(staging, 'previous')); fail(); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   if (journal.version === 2) {
     await rm(staging, { recursive: true, force: true, maxRetries: 3 });
     await rm(join(root, journalPath), { force: true });
@@ -148,20 +158,24 @@ export async function recoverPluginUpdate(root, options = {}) {
   if (options.allowRecovery === false) fail();
   const journalFingerprint = digest(bytes);
   const journal = readJournal(bytes);
+  // An old Agent Team process may still write inside either package directory.
+  // Retain the whole transaction until recovery can prove those writers exited.
+  if (isAgentTeamOriginalFingerprint(journal.previous.fingerprint)) fail();
   const location = await paths(root, journal);
   const state = await observed(root, journal);
   if (journal.version === 2) await assertSnapshot(root, journal.previous, journal.binding);
-  const current = await fingerprint(location.target);
   if (journal.phase === 'committed') {
+    const current = await fingerprint(location.target);
     if (current !== journal.next.fingerprint || !equal(state.receipts.installations[state.index], journal.next)
       || !equal(state.binding, nextBinding(journal))) fail();
     if (journal.version === 2) await assertSnapshot(root, journal.next, journal.nextBinding);
     await cleanup(root, journal, location.staging, journalFingerprint);
     return;
   }
-  const backup = await fingerprint(location.backup);
+  const backup = await previousFingerprint(location.backup, journal.previous);
   if (backup !== undefined && backup !== journal.previous.fingerprint) fail();
   if (backup) {
+    const current = await fingerprint(location.target);
     if (current !== undefined) {
       if (current !== journal.next.fingerprint || await fingerprint(location.discard) !== undefined) fail();
       await assertJournal(root, journalFingerprint);
@@ -169,8 +183,8 @@ export async function recoverPluginUpdate(root, options = {}) {
     }
     await assertJournal(root, journalFingerprint);
     await rename(location.backup, location.target);
-  } else if (current !== journal.previous.fingerprint) fail();
-  if (await fingerprint(location.target) !== journal.previous.fingerprint) fail();
+  } else if (await previousFingerprint(location.target, journal.previous) !== journal.previous.fingerprint) fail();
+  if (await previousFingerprint(location.target, journal.previous) !== journal.previous.fingerprint) fail();
   await assertJournal(root, journalFingerprint);
   if (!equal(state.binding, journal.binding)) await writePrivateData(root, bindingPath(journal.previous), journal.binding);
   state.receipts.installations[state.index] = journal.previous;
@@ -188,6 +202,8 @@ export async function applyPluginUpdate(root, transaction, options = {}) {
   readJournal(Buffer.from(JSON.stringify(journal)));
   const location = await paths(root, journal);
   const state = await observed(root, journal);
+  if (isAgentTeamOriginalReceipt(journal.previous.id, journal.previous.fingerprint))
+    throw new PluginFileError('plugin-state-preservation-required');
   if (!equal(state.receipts.installations[state.index], journal.previous)
     || !equal(state.binding, journal.binding)
     || await fingerprint(location.target) !== journal.previous.fingerprint
@@ -222,5 +238,8 @@ export async function applyPluginUpdate(root, transaction, options = {}) {
     throw error;
   }
   try { await cleanup(root, journal, location.staging); return []; }
-  catch { return ['Plugin updated; temporary update files could not be removed.']; }
+  catch (error) {
+    return [error.code === 'update-recovery-required' ? 'capability:update-recovery-required'
+      : 'Plugin updated; temporary update files could not be removed.'];
+  }
 }

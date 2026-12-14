@@ -1,0 +1,75 @@
+.android-settings-frame {
+  position: fixed;
+  inset: var(--android-frame-top) auto auto var(--android-frame-left);
+  width: var(--android-frame-width);
+  height: var(--android-frame-height);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 12px;
+  border: 0;
+  border-radius: var(--android-frame-radius);
+  overflow: clip;
+  place-items: center;
+  color: var(--ink);
+  background: oklch(0 0 0 / .12);
+  backdrop-filter: blur(5px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms var(--right-panel-ease), display 220ms allow-discrete, overlay 220ms allow-discrete;
+}
+.android-settings-frame[open] { display: grid; opacity: 1; pointer-events: auto; }
+.android-settings-frame::backdrop { background: transparent; }
+.android-settings-frame:not([open])::backdrop { pointer-events: none; }
+@starting-style { .android-settings-frame[open] { opacity: 0; } }
+
+.android-settings-frame .settings-dialog {
+  width: min(1060px, 100%);
+  height: min(740px, 100%);
+  max-height: none;
+  overflow: hidden;
+}
+.android-settings-frame .settings-dialog > header { padding: 4px 12px 4px 16px; }
+.android-settings-frame .icon-button, .android-settings-frame .settings-layout > nav button,
+.android-settings-select > button, .android-settings-frame .app-menu > button, .android-settings-disconnect { min-height: 44px; }
+.android-settings-frame .icon-button { width: 44px; }
+.android-settings-frame .settings-layout > nav button { -webkit-tap-highlight-color: transparent; }
+.android-settings-frame .settings-content { min-width: 0; scroll-padding: 8px; }
+.android-settings-select { display: grid; gap: 8px; max-width: 280px; margin-bottom: 18px; font-size: 13px; }
+.android-settings-select > button { justify-content: space-between; min-width: 0; text-align: start; scroll-margin: 4px; }
+.android-settings-select > button > span { min-width: 0; overflow-wrap: anywhere; }
+.android-settings-select > button > svg { color: var(--muted); transition: transform 180ms var(--right-panel-ease); }
+.android-settings-select > button[aria-expanded=true] > svg { transform: rotate(180deg); }
+.android-settings-frame .app-menu { max-height: min(calc(100dvh - 76px), calc(var(--android-frame-height) - 20px)); }
+.android-settings-connection { max-width: 560px; margin: 0; }
+.android-settings-connection > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) fit-content(58%);
+  align-items: center;
+  gap: 8px 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.android-settings-connection dt, .android-settings-connection dd { margin: 0; overflow-wrap: anywhere; font-size: 13px; }
+.android-settings-connection dt { color: var(--muted); }
+.android-settings-connection dd { text-align: end; }
+.android-settings-connection i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--green);
+  vertical-align: 2px;
+}
+.android-settings-disconnect { color: var(--danger); }
+
+@container (max-width: 600px) {
+  .android-settings-frame .settings-dialog .settings-layout > nav { width: 53px; padding: 12px 4px; }
+  .android-settings-frame .settings-dialog .settings-layout > nav button { justify-content: center; gap: 0; padding: 4px; }
+  .android-settings-frame .settings-layout > nav button span { display: none; }
+  .android-settings-frame .settings-dialog .settings-content { padding: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .android-settings-frame, .android-settings-select > button > svg { transition: none; }
+}

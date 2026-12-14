@@ -80,7 +80,7 @@ function FollowUpComposer({ draft, disabled, running, language, onChange, onSend
 export type BackgroundAgentStepProps = { step: BackgroundAgentStep; live: boolean; language: 'zh' | 'en'; showIdentity?: boolean }
   & Pick<Parameters<typeof Text>[0], 'openImage' | 'onError'>;
 export interface BackgroundAgentPresentation {
-  label: (agent: string, language: 'zh' | 'en') => ReactNode;
+  label: (agent: string, language: 'zh' | 'en', displayName?: string) => ReactNode;
   Step: ComponentType<BackgroundAgentStepProps>;
 }
 
@@ -96,9 +96,9 @@ export function BackgroundAgentStatusIcon({ status, language }: { status: Backgr
 function AgentStep({ step, live, language, showIdentity = true, ...props }: BackgroundAgentStepProps) {
   const zh = language === 'zh';
   const format = (value?: number) => value === undefined ? '--' : value.toLocaleString(zh ? 'zh-CN' : 'en-US');
-  return <section className="background-agent-step" aria-label={`${step.agent || (zh ? '子代理' : 'Subagent')} ${step.index + 1}`}>
+  return <section className="background-agent-step" aria-label={`${step.displayName || step.agent || (zh ? '子代理' : 'Subagent')} ${step.index + 1}`}>
     {showIdentity && <><div className="background-agent-step-head">
-      <BackgroundAgentStatusIcon status={!live && ['running', 'queued'].includes(step.status) ? 'unknown' : step.status} language={language}/><strong>{step.agent || (zh ? '子代理' : 'Subagent')}</strong>
+      <BackgroundAgentStatusIcon status={!live && ['running', 'queued'].includes(step.status) ? 'unknown' : step.status} language={language}/><strong>{step.displayName || step.agent || (zh ? '子代理' : 'Subagent')}</strong>
       <span>{!live && (zh ? '记录：' : 'Recorded: ')}{agentStatus(step.status, zh)}</span>
     </div>
     <p className="background-agent-task">{step.task || (zh ? '无任务描述' : 'No task description')}</p></>}
@@ -148,8 +148,8 @@ function AgentLane({ lane, selected, active, stopping, onStop, onInspect, langua
   const status = !active ? zh ? '上次记录' : 'Last recorded'
     : stopping || lane.settling ? zh ? '正在收尾' : 'Settling' : agentStatus(lane.status, zh);
   const mode = { single: zh ? '单任务' : 'Single', parallel: zh ? '并行' : 'Parallel', chain: zh ? '顺序执行' : 'Chain' }[lane.mode];
-  const agents = [...new Set(lane.steps.map(step => step.agent).filter(Boolean))];
-  const label = agents.join(' / ') || (zh ? '后台任务' : 'Background task');
+  const agents = [...new Map(lane.steps.filter(step => step.agent).map(step => [step.agent, step])).values()];
+  const label = agents.map(step => step.displayName || step.agent).join(' / ') || (zh ? '后台任务' : 'Background task');
   const Step = presentation?.Step ?? AgentStep;
   const canStop = active && lane.status === 'running' && !lane.settling && !stopping;
   const running = lane.status === 'running' || lane.settling;
@@ -163,7 +163,7 @@ function AgentLane({ lane, selected, active, stopping, onStop, onInspect, langua
     <summary onClick={event => { event.preventDefault(); setExpanded(value => !value); }} aria-expanded={expanded}>
       <span className="background-agent-symbol"><BackgroundAgentStatusIcon status={!active ? 'unknown' : lane.settling || stopping ? 'running' : lane.status} language={language}/></span>
       <span className="background-agent-heading"><span><strong>{presentation && agents.length
-        ? agents.map((agent, index) => <span key={agent}>{index > 0 && ' / '}{presentation.label(agent, language)}</span>) : label}</strong><small>{mode}</small></span>
+        ? agents.map((step, index) => <span key={step.agent}>{index > 0 && ' / '}{presentation.label(step.agent, language, step.displayName)}</span>) : label}</strong><small>{mode}</small></span>
         <span className="background-agent-preview">{lane.steps[0]?.task || lane.id}</span>
         <span className="background-agent-meta"><span>{status}</span>
           {timing ? <ElapsedLabel timing={timing} language={language} active={active && (lane.status === 'running' || lane.settling)}/>
@@ -204,7 +204,7 @@ function AgentLane({ lane, selected, active, stopping, onStop, onInspect, langua
       {lane.steps.length > 1 && <AppMenu anchor={detailButton} open={agentMenuOpen} onClose={closeAgentMenu}
         label={zh ? '选择代理步骤' : 'Choose agent step'} maxVisibleItems={5}
         items={lane.steps.map(step => ({ id: String(step.index),
-          label: `${zh ? `第 ${step.index + 1} 步` : `Step ${step.index + 1}`} · ${step.agent || (zh ? '子代理' : 'Subagent')} · ${step.task || (zh ? '无任务描述' : 'No task description')}`,
+          label: `${zh ? `第 ${step.index + 1} 步` : `Step ${step.index + 1}`} · ${step.displayName || step.agent || (zh ? '子代理' : 'Subagent')} · ${step.task || (zh ? '无任务描述' : 'No task description')}`,
           icon: <BackgroundAgentStatusIcon status={!active && ['running', 'queued'].includes(step.status) ? 'unknown' : step.status} language={language}/>,
         }))}
         onSelect={id => {
@@ -386,7 +386,7 @@ export function BackgroundAgentsView({ open, runtimeId, sessionId, connected, se
           : 'This agent step is not in the current runtime snapshot. No other agent was substituted.'}</p>
           : <>
             <div className="background-agent-inspector-title">
-              <strong>{presentation?.label(selectedStep.agent, language) || selectedStep.agent || (zh ? '子代理' : 'Subagent')}</strong>
+              <strong>{presentation?.label(selectedStep.agent, language, selectedStep.displayName) || selectedStep.displayName || selectedStep.agent || (zh ? '子代理' : 'Subagent')}</strong>
               <span><BackgroundAgentStatusIcon status={!live && ['running', 'queued'].includes(selectedStep.status) ? 'unknown' : selectedStep.status} language={language}/>
                 {live ? agentStatus(selectedStep.status, zh) : zh ? '上次记录' : 'Last recorded'}</span>
             </div>

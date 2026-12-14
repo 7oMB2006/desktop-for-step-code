@@ -53,6 +53,7 @@ const tools = {
   navigate: input => ['browser_navigate', { url: input.url }],
   click: input => ['browser_click', { target: input.ref }],
   type: input => ['browser_type', { target: input.ref, text: input.text }],
+  select: input => ['browser_select_option', { target: input.ref, values: input.values }],
   press: input => ['browser_press_key', { key: input.key }],
   console: input => ['browser_console_messages', { level: input.level ?? 'error' }],
   network: () => ['browser_network_requests', { static: false }],

@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "authors": [{ "name": "DFSC example contributors" }],
+  "license": "MIT",
+  "documentation": { "readme": "README.md" },
+  "frontends": [
+    {
+      "id": "workbench",
+      "title": "巡游工作台",
+      "entry": "frontend/workbench.html",
+      "surfaces": ["sidebar", "window"]
+    },
+    {
+      "id": "companion",
+      "title": "桌面巡游员",
+      "entry": "frontend/companion.html",
+      "surfaces": ["floating"],
+      "floating": {
+        "width": 180,
+        "height": 128,
+        "movable": true,
+        "alwaysOnTop": true,
+        "shaped": true
+      }
+    }
+  ]
+}

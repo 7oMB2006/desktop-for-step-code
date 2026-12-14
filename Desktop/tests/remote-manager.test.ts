@@ -6,6 +6,7 @@ import type { RuntimeEvent, UIRequest } from '../src/contracts';
 import { remoteWorkspaceLimit, type RemoteSession, type RemoteSnapshot } from '../src/remote';
 import type { RemotePersistence, SavedRemote } from '../electron/remote-store';
 import { QUESTION_TITLE } from '../src/questionnaire';
+import { webRemoteDecision } from '../electron/web-remote-decisions';
 import { submitAnswer, cancelAnswer } from '../electron/remote-form.mjs';
 import { pauseRemoteForAccountChange } from '../electron/account-remote';
 import { accountRemoteError } from '../src/account-remote';
@@ -351,6 +352,44 @@ function planRequest(worker: SessionRuntime, id = 'plan'): UIRequest {
   worker.pendingUI.set(id, request);
   return request;
 }
+
+test('Web decision identities bind the native request object and the complete action content', () => {
+  const { workers: [worker] } = fixture();
+  const request = approval(worker);
+  const view = webRemoteDecision(request, worker)!;
+  assert.equal(view.view.kind, 'permission');
+  assert.match(view.view.text, /echo fixture/);
+  assert.deepEqual(view.answer(0, undefined), { id: request.id, confirmed: true });
+  assert.deepEqual(view.answer(1, undefined), { id: request.id, confirmed: false });
+  assert.equal(view.answer(0, { confirmed: true }), undefined);
+  assert.equal(webRemoteDecision(request, worker)?.view.id, view.view.id);
+  assert.notEqual(webRemoteDecision({ ...request }, worker)?.view.id, view.view.id);
+  const content = worker.messages[0].content;
+  assert.ok(Array.isArray(content));
+  content[0].arguments = { command: 'echo revised' };
+  assert.notEqual(webRemoteDecision(request, worker)?.view.id, view.view.id);
+  content[0].arguments = { command: 'echo password=fixture-secret' };
+  assert.match(remoteDecision(request, worker)!.text, /\[redacted\]/);
+  assert.equal(webRemoteDecision(request, worker), undefined);
+  const question = questions(worker);
+  const form = webRemoteDecision(question, worker)!;
+  assert.equal(form.view.kind, 'question');
+  assert.equal(form.answer(0, { q0: '0' }), undefined);
+  assert.deepEqual(JSON.parse(String(form.answer(0, { q0: '1', c1: ' both devices ' })?.value)), [
+    { id: 'scope', value: 'ui-test', wasCustom: false },
+    { id: 'notes', value: 'both devices', wasCustom: true },
+  ]);
+  const plan = planRequest(worker);
+  const review = webRemoteDecision(plan, worker)!;
+  assert.equal(review.view.kind, 'plan');
+  assert.deepEqual(review.answer(1, undefined), { id: plan.id, value: 'Request refinements' });
+  assert.deepEqual(review.answer(0, undefined), { id: plan.id, value: 'Approve plan' });
+  const feedback = webRemoteDecision({ ...plan, method: 'input', id: 'feedback', title: 'Desktop Plan refinements' }, worker)!;
+  assert.equal(feedback.view.kind, 'plan-feedback');
+  assert.deepEqual(feedback.answer(0, { c0: 'Test both devices' }), { id: 'feedback', value: 'Test both devices' });
+  assert.equal(webRemoteDecision({ ...plan, title: `${plan.title}\npassword=example` }, worker), undefined);
+  assert.equal(webRemoteDecision({ ...request, projectTrust: { cwd: worker.cwd } }, worker), undefined);
+});
 
 test('question permission is explicitly not an answer or command authorization', async t => {
   const f = fixture(); t.after(() => f.manager.shutdown()); await f.connect(); const bindingId = await f.bind();

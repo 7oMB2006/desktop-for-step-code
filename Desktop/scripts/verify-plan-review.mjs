@@ -418,10 +418,16 @@ try {
   app = await electron.launch(launchOptions);
   const restored = await app.firstWindow();
   restored.setDefaultTimeout(30000);
-  await restored.waitForFunction(() => !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input')?.disabled, undefined, { timeout: 60000 });
-  await restored.evaluate(id => window.desktop.switchSession(id), sessionId);
+  const waitForRestoredComposer = () => restored.waitForFunction(() =>
+    !document.querySelector('.composer-wrap[aria-busy="true"]')
+    && document.querySelector('.composer > .composer-input')?.getAttribute('contenteditable') === 'true',
+  undefined, { timeout: 60000 });
+  await waitForRestoredComposer();
+  // Use the sidebar navigation path, which waits for main-process startup.
+  const reopened = await restored.evaluate(id => window.desktop.navigateSession(id), sessionId);
+  assert.equal(reopened?.state?.sessionId, sessionId, 'Navigation restores the saved Plan session after startup');
   await restored.reload();
-  await restored.waitForFunction(() => !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input')?.disabled, undefined, { timeout: 60000 });
+  await waitForRestoredComposer();
   await waitForSessionFixtureSnapshot(restored, snapshot => snapshot.state?.sessionId === sessionId && snapshot.launch.plan === true,
     'the original Plan session to be restored', 60000);
   assert.equal((await restored.evaluate(() => window.desktop.snapshot())).requests.length, 0, 'Restart does not restore a grant or pending approval');

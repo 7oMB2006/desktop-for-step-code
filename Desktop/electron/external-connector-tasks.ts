@@ -39,7 +39,7 @@ interface Submission {
   keyHash: string;
   inputHash: string;
   queueId?: string;
-  receipt?: QueueReceiptEvent;
+  receipt?: Exclude<QueueReceiptEvent, 'rejected'>;
   delivered?: boolean;
 }
 export interface SavedExternalTask {
@@ -100,6 +100,7 @@ export class ExternalConnectorTasks {
   private mutations: Promise<unknown> = Promise.resolve();
   private writes: Promise<void> = Promise.resolve();
   private initialized?: Promise<void>;
+  private indexReady = false;
   private storageFailed = false;
   private cleanups = new Set<Promise<void>>();
   private cleanupFailed = false;
@@ -180,7 +181,7 @@ export class ExternalConnectorTasks {
               || submission.delivered !== undefined && typeof submission.delivered !== 'boolean') return fail('storage');
             task.submission = { keyHash: submission.keyHash as string, inputHash: submission.inputHash as string,
               ...(submission.queueId ? { queueId: submission.queueId as string } : {}),
-              ...(submission.receipt ? { receipt: submission.receipt as QueueReceiptEvent } : {}),
+              ...(submission.receipt ? { receipt: submission.receipt as Submission['receipt'] } : {}),
               ...(submission.delivered ? { delivered: true } : {}) };
           }
           if (!terminal(task.phase)) { task.phase = 'interrupted'; task.reason = 'desktop-restarted'; }
@@ -189,8 +190,10 @@ export class ExternalConnectorTasks {
         // Never reattach a prior process or replay a persisted input.
         await this.persist();
       } catch { this.storageFailed = true; fail('storage'); }
-    })();
+    })().then(() => { this.indexReady = true; });
   }
+
+  get sessionIndexAvailable() { return this.indexReady && !this.storageFailed; }
 
   private persist() {
     for (const id of this.expiredPolicies) this.policyLeases.delete(id);
@@ -726,7 +729,7 @@ export class ExternalConnectorTasks {
   queueEvent(worker: SessionRuntime, id: string, event: QueueReceiptEvent) {
     const attached = this.attachments.get(worker), submission = attached?.task.submission;
     if (!attached || !submission || submission.queueId !== id || terminal(attached.task.phase)) return;
-    submission.receipt = event;
+    submission.receipt = event === 'rejected' ? 'unknown' : event;
     if (event === 'delivered') submission.delivered = true;
     if (event === 'removed') this.finish(attached.task, 'stopped', 'queued-input-removed');
     this.remember();
@@ -751,6 +754,7 @@ export class ExternalConnectorTasks {
     this.finish(attached.task, 'interrupted', 'native-session-disposed'); this.remember();
   }
   retains(worker: SessionRuntime) { return this.attachments.has(worker) || this.releasing.has(worker); }
+  ownsSession(sessionId: string) { return this.tasks.some(task => task.sessionId === sessionId); }
   invalidate(agentId?: string, shutdown = false) {
     if (!shutdown) {
       for (const p of this.policies) if (agentId === undefined || p.agentId === agentId) {

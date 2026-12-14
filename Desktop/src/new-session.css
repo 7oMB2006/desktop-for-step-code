@@ -25,6 +25,11 @@
 .new-session-project-picker button svg { flex-shrink: 0; }
 .new-session-project-picker button:hover, .new-session-project-picker button:focus-visible, .new-session-project-picker button[aria-pressed="true"] { background: var(--surface); }
 .new-session-project-options { padding-top: 5px; border-top: 1px solid var(--border); }
+.new-session-worktree { width: min(320px, 100%); margin-top: 4px; color: var(--muted); font-size: 12px; }
+.new-session-worktree label { display: inline-flex; align-items: center; gap: 7px; margin: 0; padding: 5px 8px; }
+.new-session-worktree input { flex-shrink: 0; width: 15px; height: 15px; padding: 0; margin: 0; }
+.new-session-worktree label:focus-within { color: var(--ink); }
+.new-session-worktree p { margin: 3px 0 0; line-height: 1.5; }
 .new-session-settings { margin: 20px auto 0; padding: 6px 9px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
 .new-session .community-note { margin-top: 18px; }
 @media (max-width: 740px) { .new-session h1 { font-size: 22px; } }

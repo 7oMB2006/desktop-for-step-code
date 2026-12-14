@@ -47,6 +47,14 @@ for (const isPackaged of [false, true]) for (const admin of [false, true]) {
       { ...spec, args: ['--require', preload, ...spec.args] });
     assert.deepEqual([...supervised.args.slice(0, 4)], args.slice(0, 4));
     assert.deepEqual(args, ['-NoProfile', '-File', jobScript, '-Spec', encode(spec)], 'Supervisor input is not mutated');
+    if (process.platform === 'win32') {
+      const windowsAlias = (value: string) => value.toUpperCase().replaceAll('\\', '/');
+      const alias = { ...spec, args: [windowsAlias(sessionEntry), ...spec.args.slice(1)] };
+      const aliased = ['-NoProfile', '-File', windowsAlias(jobScript), '-Spec', encode(alias)];
+      cp.spawn('powershell.exe', aliased, options);
+      assert.deepEqual(JSON.parse(Buffer.from(launches.at(-1)!.args[4], 'base64').toString('utf8')),
+        { ...alias, args: ['--require', preload, ...alias.args] }, 'Windows casing and separator aliases still reach the worker');
+    }
     for (const untouched of [
       ['-File', jobScript, '-Spec', 'invalid'],
       ['-File', jobScript, '-Spec', encode({ ...spec, args: null })],

@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+def desktop = rootProject.file('../Desktop')
+def workbenchAssets = layout.buildDirectory.dir('generated/android-workbench/assets')
+def bundleWorkbench = tasks.register('bundleWorkbench', Exec) {
+    workingDir desktop
+    commandLine 'node', 'scripts/build-android-remote.mjs',
+            workbenchAssets.get().dir('workbench').asFile.absolutePath
+    inputs.files(fileTree(new File(desktop, 'src')), fileTree(new File(desktop, 'web-remote')),
+            fileTree(new File(desktop, 'android-remote')), new File(desktop, 'public/StepCode.svg'),
+            new File(desktop, 'scripts/build-android-remote.mjs'), new File(desktop, 'package.json'),
+            new File(desktop, 'pnpm-lock.yaml'), new File(desktop, 'build/remark-math.LICENSE.txt'),
+            rootProject.file('../LICENSE'))
+    outputs.dir workbenchAssets
+}
+
+android {
+    namespace 'community.stepcode.remote'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+    sourceSets.main.assets.srcDir(workbenchAssets)
+
+    defaultConfig {
+        applicationId 'community.stepcode.remote'
+        minSdk 28
+        targetSdk 36
+        versionCode 5
+        versionName '0.3.2'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    testOptions.unitTests.all {
+        // Match Android's URLConnection, which permits the literal Origin request header.
+        systemProperty 'sun.net.http.allowRestrictedHeaders', 'true'
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn bundleWorkbench }
+
+dependencies {
+    implementation 'androidx.activity:activity:1.10.1'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250107'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    testImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+}

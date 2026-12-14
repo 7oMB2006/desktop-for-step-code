@@ -14,6 +14,21 @@ node scripts/apply-step-code-desktop-patch.mjs Step-Code patches/v018/step-code-
 
 See [v0.1.8 integration](../docs/UPSTREAM_V018.md) for the runtime changes.
 
+`step-code-desktop-subagent-display-names.patch` adds the Desktop role-name
+catalog, name-to-ID checks, recorded name snapshots, and a development
+candidate for installed plugin roles. Plugin roles use stable
+`plugin:<plugin-id>:<role-id>` identities and may declare a display name and
+aliases; their tools require session-scoped approval and remain subject to the
+parent's policy. Agent Team 2.0.0 receives host-provided Chinese compatibility
+names where the package supplies none. Unverified installations retain their
+names for collision checks but cannot dispatch a role. An unmanaged plugin's
+legacy MCP connection does not grant role bindings. This does not change Workflow or
+scheduled role resolution, and command or MCP execution is not an OS sandbox.
+Independent-package and isolated real Agent Team acceptance are still required
+before describing this as a publicly supported plugin contract. An older
+Desktop executable can discard the display-name field when rewriting a
+personal role; its stable invocation ID and role definition remain unchanged.
+
 ## Historical v0.1.7 Baseline
 
 The previous pin `29eb460780489801ce8afc8bffc1a2efae7cbded` already contains the two v016 upstream overlays, so v017 applies

@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Check, Plus, Tag } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
+import { ScrollThumb } from './ConversationScrollThumb';
 import {
   SESSION_LABEL_ICON_PAGES, SESSION_LABEL_NAME_LIMIT, SESSION_LABEL_PRESETS, SESSION_LABEL_STATUSES,
   sessionLabelIds, type SessionLabel, type SessionLabelAction, type SessionLabelState,
@@ -67,6 +68,8 @@ export function SessionLabelContext({ x, y, id, language, state, onAction, close
   const root = useRef<HTMLDivElement>(null), primary = useRef<HTMLDivElement>(null), panel = useRef<HTMLDivElement>(null);
   const more = useRef<HTMLButtonElement>(null), nameInput = useRef<HTMLInputElement>(null), add = useRef<HTMLButtonElement>(null);
   const panelId = useId();
+  const labelListId = useId();
+  const labelList = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState(false);
   const [side, setSide] = useState<Side>('right');
@@ -182,7 +185,7 @@ export function SessionLabelContext({ x, y, id, language, state, onAction, close
     quick={isQuick} selected={selected?.includes(label.id) ?? false} onClick={() => { void toggle(label); }}/>;
   return <div ref={root} className="session-label-context" onPointerDown={event => event.stopPropagation()}
     onKeyDown={event => {
-      if (event.nativeEvent.isComposing) return;
+      if (event.nativeEvent.isComposing || event.defaultPrevented) return;
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation();
         if (expanded && editing) { if (!submitting.current) switchPage(false); }
@@ -195,7 +198,7 @@ export function SessionLabelContext({ x, y, id, language, state, onAction, close
         event.key === (side === 'left' ? 'ArrowRight' : 'ArrowLeft')) {
         event.preventDefault(); dismissPanel();
       } else if (event.key === 'Tab') {
-        const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(controls)].filter(node => !node.closest('[inert]'));
+        const nodes = [...event.currentTarget.querySelectorAll<HTMLElement>(`${controls}, [role=scrollbar][tabindex="0"]`)].filter(node => !node.closest('[inert]'));
         if (event.shiftKey && document.activeElement === nodes[0] || !event.shiftKey && document.activeElement === nodes.at(-1)) {
           event.preventDefault(); close(true);
         }
@@ -226,10 +229,18 @@ export function SessionLabelContext({ x, y, id, language, state, onAction, close
       aria-label={t('全部标签', 'All labels')} aria-hidden={!expanded} inert={!expanded} data-open={expanded} data-side={side}>
       <div className="session-label-page" data-page="list" data-current={!editing} inert={editing} aria-hidden={editing}>
         <div className="session-label-panel-heading">{t('全部标签', 'All labels')}</div>
-        <div className="session-label-list">{normal.map(label => choice(label))}
-          <div className="context-separator" aria-hidden="true"/>
-          <div className="session-label-panel-heading">{t('手动状态', 'Manual status')}</div>
-          {SESSION_LABEL_STATUSES.map(label => choice(label))}
+        <div className="session-label-scroll">
+          <div ref={labelList} id={labelListId} className="session-label-list">
+            <div className="session-label-list-content">
+              {normal.map(label => choice(label))}
+              <div className="context-separator" aria-hidden="true"/>
+              <div className="session-label-panel-heading">{t('手动状态', 'Manual status')}</div>
+              {SESSION_LABEL_STATUSES.map(label => choice(label))}
+            </div>
+          </div>
+          <ScrollThumb scrollRef={labelList} scrollId={labelListId} language={language}
+            label={t('滚动标签列表', 'Scroll labels')} messageCount={all.length} contentSelector=".session-label-list-content"
+            className="session-label-scroll-track" compact/>
         </div>
         {error && expanded && !editing && <p className="session-label-error" role="alert">{error}</p>}
         <div className="context-separator" aria-hidden="true"/>

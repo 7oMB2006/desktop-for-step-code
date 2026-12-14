@@ -1,11 +1,12 @@
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanDesktopUsage } from './usage-overview.mjs';
+import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.mjs';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { reconcileStepPageServers, prepareStepPageServers } from './steppage-config.mjs';
+import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
 import { assertHistoryUnchanged, readHistorySource, readSessionHistory } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
@@ -26,6 +27,43 @@ const sessionSearch = createDesktopSessionSearch(upstream, { storageRoot: proces
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 let login;
 let stepModelCache;
+let usageMigration;
+const usageRoot = process.env.STEPCODE_DESKTOP_USAGE_ROOT;
+const prepareUsage = () => {
+  if (!usageRoot || !sessions) return;
+  usageMigration ??= migrateUsage(usageRoot, sessions).catch(error => {
+    usageMigration = undefined;
+    throw error;
+  });
+  return usageMigration;
+};
+let sessionListing;
+let usageScan;
+const scanProjectUsage = project => {
+  if (!sessions || !agentDir) throw new Error('Desktop usage requires an isolated profile');
+  if (usageScan) {
+    if (usageScan.project === project) return usageScan.result;
+    throw new Error('A usage scan is already in progress');
+  }
+  const cache = join(agentDir, 'desktop-project-usage-cache');
+  const result = scanDesktopUsage(upstream, sessions, cache, new Date(), project).finally(() => { usageScan = undefined; });
+  usageScan = { project, result };
+  return result;
+};
+function listDesktopSessions() {
+  if (!sessions) return Promise.reject(new Error('Desktop sessions require an isolated profile'));
+  return sessionListing ??= (async () => {
+    // A timed-out caller cannot start another scan while either tree is still reading.
+    const results = await Promise.allSettled([
+      upstream.SessionManager.listAll(sessions),
+      upstream.SessionManager.listAll(join(sessions, 'imported')),
+    ]);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    return results.flatMap(result => result.value).sort((a, b) => new Date(b.modified) - new Date(a.modified))
+      .map(({ allMessagesText, ...session }) => session);
+  })().finally(() => { sessionListing = undefined; });
+}
 const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name, item]) => [name, {
   command: item.command, args: item.args, cwd: item.cwd, url: item.url, enabled: item.enabled !== false,
   configuredSecrets: [...Object.keys(item.env ?? {}), ...Object.keys(item.http_headers ?? {})],
@@ -39,6 +77,22 @@ async function dispatch(message) {
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
     case 'session_search': return sessionSearch.query(message.query);
     case 'cancel_session_search': sessionSearch.cancel(message.queryId); return null;
+    case 'steppage_workbench_access':
+      return stepPageWorkbenchAccess(upstream.readGlobalStepConfig().mcp_servers ?? {}, message.bundlePath);
+    case 'steppage_workbench_key': {
+      if (!agentDir || !validStepPageKey(message.key)) return { ok: false, issue: 'authorization' };
+      let issue;
+      upstream.updateGlobalMcpConfig(process.env, servers => {
+        const access = stepPageWorkbenchAccess(servers, message.bundlePath);
+        if (access.issue && access.issue !== 'authorization') {
+          issue = access.issue;
+          return servers;
+        }
+        const server = servers[STEPPAGE_SERVER];
+        return { ...servers, [STEPPAGE_SERVER]: { ...server, env: { ...server.env, STEPFUN_API_KEY: message.key.trim() } } };
+      });
+      return issue ? { ok: false, issue } : { ok: true, value: null };
+    }
     case 'prepare_steppage':
     case 'reconcile_steppage': {
       if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || typeof message.bundlePath !== 'string')
@@ -53,9 +107,23 @@ async function dispatch(message) {
       }));
       return null;
     }
+    case 'prepare_usage': {
+      await prepareUsage();
+      return null;
+    }
     case 'usage_overview': {
       if (!sessions || !agentDir) throw new Error('Desktop usage requires an isolated profile');
+      if (usageRoot) {
+        await prepareUsage();
+        const recovered = await recoverUsage(usageRoot);
+        return readUsage(usageRoot, new Date(), recovered);
+      }
       return scanDesktopUsage(upstream, sessions, join(agentDir, 'desktop-usage-cache'));
+    }
+    case 'project_usage': {
+      if (typeof message.cwd !== 'string' || message.cwd.length > 4096 || !isAbsolute(message.cwd))
+        throw new Error('Invalid usage project');
+      return scanProjectUsage(message.cwd);
     }
     case 'cron_saved': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim()) throw new Error('Invalid Cron project');
@@ -72,6 +140,21 @@ async function dispatch(message) {
       }
       if (warnings.length) throw new Error('Cron storage is unavailable');
       return { trusted: true, jobs };
+    }
+    case 'project_is_trusted':
+    case 'project_trust_state': {
+      if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim() || message.cwd.length > 32768)
+        throw new Error('Desktop project trust requires an isolated profile and folder');
+      return new upstream.ProjectTrustStore(agentDir).get(message.cwd) === true;
+    }
+    case 'has_remembered_full_access': {
+      if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim()
+        || message.cwd.length > 32768 || typeof message.projectTrusted !== 'boolean')
+        throw new Error('Invalid permission settings scope');
+      const settings = upstream.createStepSettingsManager(message.cwd, agentDir, {
+        configDirName: '.stepcode', projectTrusted: message.projectTrusted,
+      }).getStepSettings();
+      return settings.permissionPreset === 'full-access' && settings.fullAccessAcknowledged === true;
     }
     case 'trust_project': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim())
@@ -138,17 +221,7 @@ async function dispatch(message) {
         }),
       };
     }
-    case 'sessions': {
-      if (!sessions) throw new Error('Desktop sessions require an isolated profile');
-      // A custom native root lists only its direct files. Imported copies live
-      // in a separate child directory, not in the personal CLI session tree.
-      const lists = await Promise.all([
-        upstream.SessionManager.listAll(sessions),
-        upstream.SessionManager.listAll(join(sessions, 'imported')),
-      ]);
-      return lists.flat().sort((a, b) => new Date(b.modified) - new Date(a.modified))
-        .map(({ allMessagesText, ...s }) => s);
-    }
+    case 'sessions': return listDesktopSessions();
     case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId);
     case 'rename_session': {
       const { sessionPath, sessionId, name } = message;

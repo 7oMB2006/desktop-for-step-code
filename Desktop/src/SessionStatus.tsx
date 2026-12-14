@@ -3,6 +3,7 @@ import { Brain, Check, Copy, Cpu, Folder, Hash, Shield, UserRound, Lightbulb, Li
 import type { Snapshot, SessionStatusDetails } from './contracts';
 import { effortLabel } from './ModelEffortPicker';
 import { DisclosureChevron } from './DisclosureChevron';
+import { projectSourceFolders } from './project-source-folders';
 import './session-status.css';
 
 export function SessionStatus({ snapshot, title, onError, revision = 0, busy }: {
@@ -23,10 +24,14 @@ export function SessionStatus({ snapshot, title, onError, revision = 0, busy }: 
   const [detailsOpen, setDetailsOpen] = useState(false);
   const connected = snapshot.status === 'ready' || snapshot.status === 'connected';
   const canRead = connected && !snapshot.draftId && Boolean(snapshot.runtimeId && state?.sessionId);
-  const detailKey = JSON.stringify([snapshot.runtimeId, state?.sessionId, model?.provider, model?.id, snapshot.launch?.plan, revision, canRead]);
+  const project = snapshot.projectPath ?? (snapshot.draftId ? snapshot.preferences.workspace : undefined);
+  const folders = project && projectSourceFolders(snapshot.preferences, project, window.desktop?.platform ?? 'win32');
+  const cwd = (snapshot.draftId && folders ? folders.primary : snapshot.preferences.workspace) || undefined;
+  const detailKey = JSON.stringify([snapshot.runtimeId, state?.sessionId, model?.provider, model?.id, snapshot.launch?.plan, revision, canRead, project, folders]);
   const [reading, setReading] = useState<{ key: string; data?: SessionStatusDetails; failed?: boolean }>({ key: '' });
   const details = reading.key === detailKey ? reading.data : undefined;
   const readFailed = reading.key === detailKey && reading.failed;
+  const sourceFolders = snapshot.draftId && folders ? folders.additional : details?.sourceFolders;
   useEffect(() => {
     if (!canRead || !window.desktop) return;
     let cancelled = false;
@@ -101,9 +106,11 @@ export function SessionStatus({ snapshot, title, onError, revision = 0, busy }: 
     <section><h3>{t('位置与会话', 'Workspace and session')}</h3><dl>
       {row(t('项目信任', 'Project trust'), details?.trusted === undefined ? notRead
         : details.trusted ? t('已信任', 'Trusted') : t('未信任', 'Not trusted'), <Shield size={14}/>)}
-      {row(t('工作目录', 'Workspace'), snapshot.preferences.workspace
-        ? <div className="session-status-copy"><code>{snapshot.preferences.workspace}</code>{copy(snapshot.preferences.workspace, t('工作目录', 'workspace'))}</div>
+      {row(t('工作目录', 'Workspace'), cwd
+        ? <div className="session-status-copy"><code>{cwd}</code>{copy(cwd, t('工作目录', 'workspace'))}</div>
         : t('未选择项目', 'No project selected'), <Folder size={14}/>)}
+      {Boolean(sourceFolders?.length) && row(t('附加源文件夹', 'Additional source folders'),
+        <ul className="session-status-agents">{sourceFolders!.map(path => <li key={path}><code>{path}</code></li>)}</ul>)}
       {row(t('会话 ID', 'Session ID'), state?.sessionId
         ? <div className="session-status-copy"><code>{state.sessionId}</code>{copy(state.sessionId, t('会话 ID', 'session ID'))}</div>
         : t('尚未创建', 'Not created'), <Hash size={14}/>)}

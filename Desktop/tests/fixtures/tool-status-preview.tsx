@@ -257,7 +257,7 @@ function Preview() {
           : <PluginCenter bridge={bridge} language="zh" busy={false} active
           target={marketTab ? { page: 'plugins', tab: marketTab } : undefined}
           runtimeId="web-preview" settings={settings} startup={state} startupDisabled={false}
-          onChanged={async () => {}} onRestart={async () => changeMode('ready')}
+          onChanged={async () => {}} onRestart={async () => { changeMode('ready'); return true; }}
           onOpenSession={async id => { setSessionName(id === 'preview-research' ? '每周资料整理' : '插件联调记录'); navigate('chat'); }}
           onOpenRemote={() => { setSessionName('Remote'); navigate('chat'); }}
           onManageMcp={() => setMcpOpen(true)} onBack={() => lifecycle && marketTab ? setMarketTab(undefined) : navigate('chat')}/>

@@ -1,4 +1,4 @@
-import type { BrowserBounds } from '../src/contracts';
+import type { BrowserBounds, BrowserHandoffMode } from '../src/contracts';
 import { publicBrowserSite } from './public-browser-policy';
 
 export const MAX_BROWSER_TABS = 12;
@@ -33,7 +33,7 @@ export function browserPreviewUrl(input: unknown): string {
 }
 
 export type AutomationScope = { kind: 'local'; origin: string } | { kind: 'public'; site: string; signedIn?: boolean }
-  | { kind: 'attached'; origin: string };
+  | { kind: 'attached'; origin: string; mode: BrowserHandoffMode };
 
 export function browserAutomationTarget(input: unknown): { url: string; scope: AutomationScope } {
   try {

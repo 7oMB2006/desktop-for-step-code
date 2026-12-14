@@ -2,9 +2,9 @@ import { request } from 'node:http';
 
 const NAME = 'search_web';
 
-export default function registerDesktopWebSearch(pi) {
-  const url = process.env.DESKTOP_SESSION_URL;
-  const token = process.env.DESKTOP_SESSION_TOKEN;
+export default function registerDesktopWebSearch(pi, binding) {
+  const url = binding?.url ?? process.env.DESKTOP_SESSION_URL;
+  const token = binding?.token ?? process.env.DESKTOP_SESSION_TOKEN;
   if (!url || !token || process.env.STEPCODE_SUBAGENT_CHILD === '1') {
     pi.setUnavailableTools([NAME]);
     return;
@@ -38,7 +38,7 @@ export default function registerDesktopWebSearch(pi) {
     });
   }
 
-  let available = process.env.DESKTOP_WEB_SEARCH_READY === '1';
+  let available = binding ? binding.webSearchReady === true : process.env.DESKTOP_WEB_SEARCH_READY === '1';
   pi.setUnavailableTools(available ? [] : [NAME]);
   const refresh = async () => {
     let ready = false;

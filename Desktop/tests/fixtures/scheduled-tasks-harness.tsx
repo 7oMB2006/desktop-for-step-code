@@ -50,6 +50,7 @@ function Harness() {
     </aside>}
     <main>{notice && <div className="cron-preview-notice" role="status">{notice}</div>}
       {view === 'tasks' ? <ScheduledTasks jobs={jobs} onDelete={id => { setJobs(value => value.filter(job => job.id !== id)); setNotice('已从演示列表移除，未修改真实任务。'); }}
+        onReturnToConversation={() => { setView('new'); setNotice(''); }}
         onOpenHost={async runtimeId => {
           const host = jobs.find(job => job.runtimeId === runtimeId && job.host === 'online');
           if (!host?.hostName) throw new Error('Preview host is offline');

@@ -21,6 +21,23 @@ test('completed previous-turn tasks leave current counts without mutating canoni
   assert.deepEqual(summaryTasks(summary, messages.slice(0, 1)).tasks, summary.tasks, 'completion remains visible in its original turn');
 });
 
+test('saving a live turn does not reset history disclosure, but a new turn does', () => {
+  const summary = snapshot([task('1', 'completed', 200)]);
+  const live = summaryTasks(summary, messages);
+  const savedInput = { ...messages[1], entryId: 'saved-turn' };
+  const savedMessages = [messages[0], savedInput];
+  assert.deepEqual(summaryTasks(summary, savedMessages), live);
+  assert.notEqual(summaryTasks(summary, messages.slice(0, 1)).turnKey, live.turnKey);
+  assert.notEqual(summaryTasks(summary, [...savedMessages, { ...messages[1], entryId: 'next-turn' }]).turnKey, live.turnKey);
+  assert.notEqual(summaryTasks(summary, [messages[0], { ...savedInput, timestamp: 400 }]).turnKey, live.turnKey);
+});
+
+test('undated turns still use their persisted entry ID when available', () => {
+  const oldInput: Message = { role: 'user', content: 'Old record', entryId: 'old' };
+  assert.notEqual(summaryTasks(undefined, [oldInput]).turnKey,
+    summaryTasks(undefined, [{ ...oldInput, entryId: 'different' }]).turnKey);
+});
+
 test('unfinished work carries across turns, new work and reopened tasks have independent progress', () => {
   const summary = snapshot([task('1', 'completed', 200), task('2', 'pending', 200),
     task('3', 'in_progress', 200), task('4', 'failed', 200), task('5', 'completed', 400)]);

@@ -4,6 +4,10 @@ const headers = [
 ];
 export interface AttachmentReference { path: string; name: string }
 
+export function pastedTextReferenceId(path: string) {
+  return /[\\/]attachments[\\/]pasted-text[\\/]([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})[\\/]pasted-text\.txt$/u.exec(path)?.[1];
+}
+
 /** Recognize only the complete, trailing Desktop-generated reference block. */
 export function attachmentPresentation(text: string): { draft: string; files: AttachmentReference[] } | undefined {
   for (const header of headers) {

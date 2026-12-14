@@ -1,0 +1,15 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="48dp" android:height="48dp" android:viewportWidth="720" android:viewportHeight="720">
+    <!-- Native vector equivalent of Desktop/public/StepCode.svg. -->
+    <path android:pathData="M260,40h190v190h-190z M490,40h190v190h-190z M260,270h190v190h-190z M30,500h190v190h-190z M260,500h190v190h-190z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="720" android:startY="0" android:endX="0" android:endY="720" android:type="linear">
+                <item android:offset="0" android:color="#9E72FB"/>
+                <item android:offset="0.34" android:color="#D58FEF"/>
+                <item android:offset="0.68" android:color="#FDB3A2"/>
+                <item android:offset="1" android:color="#FFDC62"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

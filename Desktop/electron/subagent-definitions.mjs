@@ -4,6 +4,25 @@ import { join, relative, resolve } from 'node:path';
 
 const missing = error => error?.code === 'ENOENT';
 const roleError = code => new Error(`subagent:${code}`);
+const pluginRoleId = /^plugin:([a-z0-9][a-z0-9._-]{0,79}):[a-z0-9][a-z0-9._-]{0,79}$/u;
+const unsafeName = /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\uD800-\uDFFF]/u;
+
+function normalizedName(value) {
+  if (typeof value !== 'string' || value.length > 80 || unsafeName.test(value)) return null;
+  const normalized = value.trim().normalize('NFC');
+  return normalized.length > 0 && normalized.length <= 80 ? normalized : null;
+}
+
+function normalizedAliases(value) {
+  if (!Array.isArray(value) || value.length > 12) return null;
+  const names = [];
+  for (const alias of value) {
+    const normalized = normalizedName(alias);
+    if (!normalized) return null;
+    if (!names.includes(normalized)) names.push(normalized);
+  }
+  return names;
+}
 
 export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
   const profiles = upstream.desktopSubagentProfiles;
@@ -13,13 +32,17 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
   const pathFor = slug => join(directory, `dfsc-personal-${slug}.md`);
   const idFor = slug => `custom:${slug}`;
 
-  function validate({ slug, description, prompt, model, profile } = {}) {
+  function validate({ slug, displayName = slug, description, prompt, model, profile } = {}) {
+    const normalizedName = typeof displayName === 'string' ? displayName.trim().normalize('NFC') : '';
     if (typeof slug !== 'string' || !slugPattern.test(slug) ||
+        typeof displayName !== 'string' || !normalizedName || displayName.length > 80 || normalizedName.length > 80 ||
+        /[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\uD800-\uDFFF]/u.test(displayName) ||
         typeof description !== 'string' || !description.trim() || description.length > 240 || /[\x00-\x1f\x7f]/u.test(description) ||
         typeof prompt !== 'string' || !prompt.trim() || prompt.length > 12_000 || prompt.includes('\0') ||
         typeof profile !== 'string' || !Object.hasOwn(profiles, profile) ||
         (model !== null && !upstream.desktopSubagentModel(model))) throw roleError('invalid');
-    return { slug, description: description.trim(), prompt: prompt.trim().replace(/\r\n?/gu, '\n'), model, profile };
+    return { slug, displayName: normalizedName, description: description.trim(),
+      prompt: prompt.trim().replace(/\r\n?/gu, '\n'), model, profile };
   }
 
   async function ownerDirectory() {
@@ -39,7 +62,8 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     const content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     const { frontmatter, body } = upstream.parseFrontmatter(content);
     if (frontmatter.name !== idFor(slug) || frontmatter['dfsc-managed'] !== true) throw roleError('conflict');
-    const draft = validate({ slug, description: frontmatter.description, prompt: body,
+    const draft = validate({ slug, displayName: Object.hasOwn(frontmatter, 'display-name') ? frontmatter['display-name'] : slug,
+      description: frontmatter.description, prompt: body,
       model: frontmatter.model ?? null, profile: frontmatter['dfsc-tool-profile'] });
     const tools = profiles[draft.profile];
     if (!Array.isArray(frontmatter.tools) || frontmatter.tools.length !== tools.length ||
@@ -53,6 +77,23 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     const { agents } = await upstream.discoverStepAgents(storageRoot, { agentDir, scope: 'user', desktopStorageRoot: storageRoot });
     const definitions = await Promise.all(agents.map(async role => {
       if (role.source === 'personal') return readPersonal(role.name.slice(7)).catch(() => null);
+      if (role.source === 'plugin') {
+        const match = typeof role.name === 'string' && pluginRoleId.exec(role.name);
+        const compatibility = role.compatibilityNames;
+        if (compatibility !== undefined && (!compatibility || typeof compatibility !== 'object' || Array.isArray(compatibility))) return null;
+        const nameInput = role.displayName !== undefined ? role.displayName : compatibility?.displayName;
+        const aliasInput = role.aliases !== undefined ? role.aliases : compatibility?.aliases;
+        const displayName = nameInput === undefined ? undefined : normalizedName(nameInput);
+        const aliases = aliasInput === undefined ? undefined : normalizedAliases(aliasInput);
+        if (!match || match[1] !== role.pluginId || typeof role.description !== 'string' || typeof role.systemPrompt !== 'string' ||
+            displayName === null || aliases === null ||
+            (role.tools != null && (!Array.isArray(role.tools) || role.tools.some(tool => typeof tool !== 'string'))) ||
+            (role.model != null && typeof role.model !== 'string')) return null;
+        return { id: role.name, source: 'plugin', pluginId: role.pluginId,
+          ...(displayName === undefined ? {} : { displayName, displayNameSource: role.displayName === undefined ? 'compatibility' : 'author' }),
+          ...(aliases === undefined ? {} : { aliases, aliasesSource: role.aliases === undefined ? 'compatibility' : 'author' }),
+          description: role.description, prompt: role.systemPrompt, tools: role.tools ?? null, model: role.model ?? null };
+      }
       if (role.source !== 'builtin' && role.source !== 'user') return null;
       return { id: role.name, source: role.source === 'user' ? 'file' : 'builtin',
         description: role.description, prompt: role.systemPrompt, tools: role.tools ?? null, model: role.model ?? null };
@@ -73,9 +114,11 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
         await unlink(target);
         return null;
       }
-      const draft = validate(input);
+      // Clients predating display names must not erase one when saving another field.
+      const draft = validate({ ...input, displayName: input.displayName === undefined ? previous?.displayName ?? input.slug : input.displayName });
       const scalars = { name: idFor(draft.slug), description: draft.description, tools: profiles[draft.profile],
-        'dfsc-managed': true, 'dfsc-tool-profile': draft.profile, ...(draft.model ? { model: draft.model } : {}) };
+        'display-name': draft.displayName, 'dfsc-managed': true, 'dfsc-tool-profile': draft.profile,
+        ...(draft.model ? { model: draft.model } : {}) };
       const source = `---\n${Object.entries(scalars).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join('\n')}\n---\n${draft.prompt}\n`;
       await mkdir(directory, { recursive: true });
       const temporary = join(directory, `.dfsc-role-${randomUUID()}.tmp`);

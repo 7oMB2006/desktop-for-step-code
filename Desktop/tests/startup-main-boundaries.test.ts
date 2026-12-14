@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
+import { residentCandidateProof } from '../electron/resident-daily-runtime';
 import { MessageRevision } from '../src/message-revision';
 
 const main = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
@@ -21,6 +23,132 @@ function find(file: ts.SourceFile, predicate: (node: ts.Node) => boolean): ts.No
 const javascript = (source: string) => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
+
+const stagedResident = JSON.stringify({ entry: 'step.js', patches: ['desktop-resident-executor-v1'] });
+const sha256 = (bytes: string) => createHash('sha256').update(bytes).digest('hex');
+const candidateProof = { manifestSha256: sha256(stagedResident), entrySha256: sha256('entry'),
+  windowsRuntimeJobSha256: sha256('verifier') };
+function startupLaunches() {
+  const start = main.text.indexOf('const runtimeRoot =');
+  const end = main.text.indexOf('const workflowBindings =', start);
+  assert.ok(start >= 0 && end > start);
+  const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
+    'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
+    javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
+  return ({ preview = false, candidate, staged, requested, resident, invalidAsset }: {
+    preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
+    resident?: string; invalidAsset?: string;
+  }) => {
+    const events: string[] = [];
+    const assets = new Map([
+      ['resources/runtime/step.js', candidateProof.entrySha256],
+      ['resources/runtime/windows-runtime-job.ps1', candidateProof.windowsRuntimeJobSha256],
+    ]);
+    const result = () => run({
+      isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
+      setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
+      setAppUserModelId: (id: string) => events.push(`shell:${id}`),
+    }, {
+      platform: 'win32', arch: 'x64', resourcesPath: 'resources',
+      env: { DESKTOP_TEST_USER_DATA: requested, DFSC_RESIDENT_EXECUTOR: resident },
+      stderr: { write: (message: string) => events.push(message) },
+      exit: (code: number) => { throw new Error(`exit ${code}`); },
+    }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
+      if (path.endsWith('package.json'))
+        return JSON.stringify({ dfscResidentPreview: preview, dfscResidentCandidate: candidate });
+      if (staged === undefined) throw new Error('manifest missing');
+      return Buffer.from(staged);
+    }, { native: (path: string) => path }, (profile?: string) => {
+      if (!profile || profile === 'daily') throw new Error('separate profile required');
+      return profile;
+    }, () => 'home', () => {
+      events.push('install crash log');
+      return { setPhase: (phase: string) => events.push(phase) };
+    }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash);
+    return { events, result };
+  };
+}
+
+test('startup protects preview profiles even with a missing overlay and keeps normal manifest failures logged', () => {
+  const launch = startupLaunches();
+  for (const staged of [undefined, '{invalid', '{"patches":[]}']) {
+    for (const requested of [undefined, 'daily']) {
+      const protectedPreview = launch({ preview: true, staged, requested });
+      assert.throws(protectedPreview.result, /exit 1/);
+      assert.deepEqual(protectedPreview.events, ['separate profile required\n']);
+    }
+    const isolatedPreview = launch({ preview: true, staged, requested: 'test' });
+    assert.throws(isolatedPreview.result, /manifest missing|JSON|missing its staged Step Code overlay/);
+    assert.deepEqual(isolatedPreview.events, [
+      'profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log', 'reading runtime manifest',
+    ]);
+  }
+  const stock = launch({});
+  assert.throws(stock.result, /manifest missing/);
+  assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
+});
+
+test('daily candidate validates its overlay and launch mode before setting up any profile', () => {
+  const launch = startupLaunches();
+  const valid = { candidate: candidateProof, staged: stagedResident };
+  for (const { options, message } of [
+    { options: { staged: undefined }, message: /does not match its staged Windows runtime/ },
+    { options: { staged: `${stagedResident}\n` }, message: /does not match its staged Windows runtime/ },
+    { options: { preview: true }, message: /does not match its staged Windows runtime/ },
+    { options: { invalidAsset: 'resources/runtime/step.js' }, message: /missing verified runtime files/ },
+    { options: { invalidAsset: 'resources/runtime/windows-runtime-job.ps1' }, message: /missing verified runtime files/ },
+    { options: { resident: '1' }, message: /not with DFSC_RESIDENT_EXECUTOR/ },
+    { options: { requested: 'daily' }, message: /separate profile required/ },
+  ]) {
+    const rejected = launch({ ...valid, ...options });
+    assert.throws(rejected.result, /exit 1/);
+    assert.equal(rejected.events.length, 1);
+    assert.match(rejected.events[0], message);
+  }
+  const daily = launch(valid);
+  assert.deepEqual(daily.result(), JSON.parse(stagedResident));
+  assert.deepEqual(daily.events, ['shell:community.stepcode.desktop', 'install crash log']);
+  const isolated = launch({ ...valid, requested: 'test' });
+  assert.deepEqual(isolated.result(), JSON.parse(stagedResident));
+  assert.deepEqual(isolated.events, ['profile:test', 'shell:community.stepcode.desktop.resident-preview', 'install crash log']);
+  const unmarked = launch({ staged: stagedResident });
+  assert.throws(unmarked.result, /exit 1/);
+  assert.deepEqual(unmarked.events, ['separate profile required\n']);
+});
+
+test('Windows previews and the daily candidate skip the system toast probe; stock builds still request notifications', () => {
+  const expression = find(main, node => ts.isNewExpression(node)
+    && node.expression.getText(main) === 'DesktopNotifications') as ts.NewExpression;
+  const factory = (expression.arguments![0] as ts.ObjectLiteralExpression).properties.find(
+    node => ts.isPropertyAssignment(node) && node.name.getText(main) === 'create') as ts.PropertyAssignment;
+  assert.ok(factory);
+  const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
+    && node.name.getText(main) === name).getText(main);
+  const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
+    'process', 'Notification', 'app', 'join', 'resolve',
+    javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
+      return (${factory.initializer.getText(main)});`));
+  const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
+  for (const { platform, preview, request, daily, testProfile, expected } of [
+    { platform: 'win32', preview: true, request: false, expected: [] },
+    { platform: 'win32', preview: true, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: true, expected: [] },
+    { platform: 'win32', preview: false, request: false, daily: true, testProfile: 'test', expected: [] },
+    { platform: 'win32', preview: false, request: false, daily: true, expected: [] },
+    { platform: 'win32', preview: false, request: false, expected: ['probe', options] },
+    { platform: 'darwin', preview: false, request: false, expected: ['probe', { ...options, icon: 'resources/icon.png' }] },
+  ]) {
+    const calls: unknown[] = [];
+    class NativeNotification {
+      static isSupported() { calls.push('probe'); return true; }
+      constructor(received: unknown) { calls.push(received); }
+    }
+    const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
+      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path)(options);
+    assert.equal(Boolean(result), expected.length > 0);
+    assert.deepEqual(calls, expected);
+  }
+});
 
 for (const method of ['cloneSession', 'branchSession']) {
   test(`actual main ${method} copies Workflow bindings from authoritative history even when the UI snapshot is empty`, async () => {
@@ -68,6 +196,26 @@ for (const method of ['cloneSession', 'branchSession']) {
     assert.deepEqual(order, ['model', 'history', 'bindings', 'hydrate']);
   });
 }
+
+test('failed session-copy startup removes history only after the copy no longer owns a runtime', async () => {
+  const clause = find(main, node => ts.isCaseClause(node) && node.expression.getText(main) === "'cloneSession'");
+  const cleanup = find(main, node => ts.isCatchClause(node) && node.parent.pos > clause.pos && node.end < clause.end);
+  const execute = new Function('copyPath', 'runtimes', 'deleteManagedSessionFile', javascript(`
+    const dataRoot = 'data', copyOpened = false, join = (...parts) => parts.join('/');
+    return (async () => {
+      try { throw new Error('copy startup failed'); } ${cleanup.getText(main)}
+    })();
+  `));
+  for (const retiring of [true, false]) {
+    const copies: string[] = [];
+    await assert.rejects(execute('copy.jsonl', { hasSessionRetirement(id: unknown, path: string) {
+      assert.equal(id, undefined);
+      assert.equal(path, 'copy.jsonl');
+      return retiring;
+    } }, async (root: string, path: string) => copies.push(`${root}/${path}`)), /copy startup failed/);
+    assert.deepEqual(copies, retiring ? [] : ['data/sessions/copy.jsonl']);
+  }
+});
 
 function submitCallback(constructor: 'RemoteManager' | 'ExternalConnectorTasks') {
   const expression = find(main, node => ts.isNewExpression(node)
@@ -317,11 +465,14 @@ function rendererHandoffFixture() {
   const pending = { current: { sequence: 7, session: { id: 'session-b' }, reading: { messages: [] } } as object | null };
   const switching = { current: false }, preview = { current: { follow: false, top: 180 } as object | undefined };
   const saved = { current: new Map([['session-b', { draft: 'Unsent B', quotes: [], attachments: [] }]]) };
+  const coldRequests = { current: new Map([['session-b', new AbortController()], ['session-a', new AbortController()]]) };
   const state = { snapshot: {} as object, target: { sessionId: 'session-b', failed: true } as object | null,
-    installed: [] as object[], cancelled: [] as number[], aborted: 0, loading: false, remembered: 0, restored: 0, sendsCancelled: 0 };
-  const create = new Function('navigationPending', 'switching', 'previewPosition', 'composerBySession', 'state', javascript(`
+    installed: [] as object[], cancelled: [] as number[], cancelledCold: [] as string[], aborted: 0, loading: false, remembered: 0, restored: 0, sendsCancelled: 0,
+    sitesOpen: true };
+  const create = new Function('navigationPending', 'switching', 'previewPosition', 'composerBySession', 'coldRequests', 'state', javascript(`
     const isMini = false, pendingPresentationRestores = { current: 0 }, viewId = { current: 'runtime-a' };
     const bridge = { snapshot: async () => state.snapshot,
+      coldCancel: async id => { state.cancelledCold.push(id); },
       cancelSessionReading: async sequence => { state.cancelled.push(sequence); } };
     const markdownPreparation = { current: { abort: () => { state.aborted++; } } };
     const setPreparedMarkdown = () => {};
@@ -329,6 +480,7 @@ function rendererHandoffFixture() {
     const setLoading = value => { state.loading = value; };
     const cancelFirstSend = () => { state.sendsCancelled++; };
     const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {};
+    const setSitesOpen = value => { state.sitesOpen = value; };
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = () => { state.remembered++; };
     const installSnapshot = value => { state.installed.push(value); return true; };
@@ -339,10 +491,10 @@ function rendererHandoffFixture() {
     ${declaration('refresh')}
     return { receive: ${registration.arguments[0].getText(renderer)}, refresh, settle: () => Promise.all(running) };
   `));
-  const handler = create(pending, switching, preview, saved, state) as {
+  const handler = create(pending, switching, preview, saved, coldRequests, state) as {
     receive(event: Record<string, unknown>): void; refresh(): Promise<void>; settle(): Promise<unknown>;
   };
-  return { ...handler, pending, switching, preview, saved, state };
+  return { ...handler, pending, switching, preview, saved, coldRequests, state };
 }
 for (const draft of [false, true]) {
   test(`authoritative ${draft ? 'draft' : 'session'} view handoff leaves failed reading and preserves its draft`, async () => {
@@ -356,7 +508,11 @@ for (const draft of [false, true]) {
     assert.equal(f.preview.current, undefined);
     assert.equal(f.switching.current, false);
     assert.equal(f.state.loading, false);
+    assert.equal(f.state.sitesOpen, false);
     assert.deepEqual(f.state.cancelled, [7]);
+    assert.deepEqual(f.state.cancelledCold, ['session-b']);
+    assert.ok(f.coldRequests.current.get('session-b')?.signal.aborted);
+    assert.equal(f.coldRequests.current.get('session-a')?.signal.aborted, false);
     assert.equal(f.state.aborted, 1);
     assert.deepEqual(f.state.installed, [snapshot]);
     assert.equal(f.state.sendsCancelled, 1);
@@ -374,5 +530,8 @@ test('an ordinary refresh cannot abandon a failed reading or release its pending
   assert.notEqual(f.state.target, null);
   assert.equal(f.state.installed.length, 0);
   assert.equal(f.state.cancelled.length, 0);
+  assert.equal(f.state.cancelledCold.length, 0);
+  assert.equal(f.coldRequests.current.get('session-b')?.signal.aborted, false);
   assert.equal(f.state.aborted, 0);
+  assert.equal(f.state.sitesOpen, true);
 });

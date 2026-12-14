@@ -1,5 +1,96 @@
 # Verification
 
+## 插件前端宿主能力 v1（2026-12-13，Windows x64）
+
+基线为 `f687cf2df2bb5e4cae342d24e985f17b32a83df6`。候选为隔离源码
+Electron 构建，沿用同一运行时 pin 和补丁。原包与 SDK 适配实验分别验收；
+复跑命令、固定输入及适配内容见[前端 SDK 文档](PLUGIN_FRONTEND_CAPABILITIES.md)。
+
+- **StepAudio 市场原包 0.4.2**：在基线和候选的相同空配置下都进入设置页、
+  显示零张音色卡且不暴露 `dfscHost`；旧独立 API 路径以隔离合成服务验证。
+  这与更新版的未配置引导行为不同。
+- **StepAudio SDK 适配副本**：包内和托管入口都通过冷启动自动加载、39 个
+  默认音色与独立账户复刻音色共存、普通关闭重开复用只读授权、撤销重开拒绝、
+  试听及合成。换号销毁两个旧页面，迟到的旧账户读结果不投递。分别更新和
+  卸载重装两种入口，托管入口复用原端口，旧确认不提交任务或产生收费调用。
+  两种入口在确认前取消及重放均未调用合成端点，目录错误允许用新请求恢复；
+  换会话时待确认任务未进入原会话或目标会话。
+  合成的 WAV 在原生工具回执中与提供商响应逐字节一致（16,044 字节，
+  SHA-256 `56d4af65701c26df20bd4021eda95b6e830348ce3a746086079fe89285548dc9`），
+  同一 Agent 轮继续一次。
+- **Catalyst 市场原包 preview.1**：固定独立运行时
+  `613ac8aef9754b5cceaa566b8368ddc8058da8d2`，新会话发现 11 个普通 MCP
+  工具。安装前已运行的会话不含该插件，热重载预检不会把它列为目标；
+  显式重连后仍为原会话，并发现相同 11 个工具。这个包没有托管页面。
+- **Catalyst preview.2 SDK 适配副本**：实际托管页面由 Agent 打开并预填，
+  读取模拟账户的目录、回传文件，并让原轮继续。页面主动发起的任务通过
+  原生 Agent 提交、明确分享确认和 `respond` 回传 `review.txt`，进度绑定
+  同一请求，只提交一次，不向页面投递聊天历史。
+
+全量协议 353 个文件，3,942 项通过、52 项跳过、0 失败。类型检查、SDK
+NodeNext 类型检查、通用旧前端原生回归通过。CI 框架自测 69 项通过、1 项平台跳过。
+
+本机证据保存在 `D:/DFSC Builds/plugin-frontend-capabilities-20261213-market/`：
+`legacy-stepaudio-baseline/` 与 `legacy-stepaudio-final/` 为原包冷启动对照，
+`sdk-catalyst-original-b/result.json` 为 Catalyst 原包对照，
+`sdk-r/result.json` 为完整 SDK 实包报告。
+页面、托管服务、Electron 和 Step Code 为实际程序；账户、模型与提供商响应均为
+隔离模拟。不代表真实 Step Plan 音色接口、额度、真实扣费、Catalyst 媒体执行
+或 macOS、安装器、正式发布已验收。
+
+## 包内插件前端与自定义右栏（2026-12-05，Windows x64）
+
+基于 `main` 的 `3fdd03e2`，沿用 v018；隔离构建比对运行时清单的全部
+97 项补丁哈希。未改 WebUI、Broker、运行时 pin 或正式用户配置。
+
+- 最终源码生产构建、类型检查、313 项插件与浏览器定向测试通过。
+  两个样例分别通过 15 和 3 项测试；CI 清单及运行器测试 40 通过、1 平台跳过。
+  初次扩大测试的 5 项失败已查明：4 项旧测试夹具未接入右栏状态，1 项缺少
+  固定运行时。补齐夹具并使用正确运行时后整组复跑通过。
+- Windows 原生验收覆盖离线页面实际安装、会话右栏与普通独窗、原 Browser
+  与 Context 面板、跨会话状态隔离、退出清理。右栏覆盖内置项显隐、拖动和
+  键盘排序、重启保序、独立固定同包两个入口，以及包图标解码、回退和拖动预览。
+  更新保留有效固定项并换图标，结束旧页面且不自动打开新页面；卸载移除入口。
+- 文本整理台在两处前端与已安装 stdio MCP 产生逐字一致的 Markdown，Skill
+  与命令仍可用。桌面巡游员原生浮窗验证透明像素、置顶、原生形状设置、位置
+  改变和找回原窗；未验证系统级点击穿透、实际跨屏操作、从宿主 Tab 进入
+  插件页面或系统剪贴板。未执行 macOS 本地验收、安装器或公开市场发布。
+
+从 `Desktop/` 复跑。先将 `DESKTOP_TEST_RUNTIME` 指向有当前 pin 的隔离运行时
+目录，再选择尚不存在的输出目录。每个验收模式在独立输出及临时 profile 中运行。
+
+```powershell
+$build = 'D:\DFSC Builds\plugin-frontends-source'
+node scripts/build-plugin-center-verification.mjs $build
+$env:DESKTOP_VERIFY_MAIN = $build
+$env:DESKTOP_VERIFY_CWD = $build
+$env:DESKTOP_VERIFY_OUTPUT = Join-Path $build 'acceptance-right-rail'
+node scripts/verify-plugin-frontends.mjs --right-rail
+```
+
+设置新的输出后可分别运行默认模式、`--right-rail-update`、`--text-workbench`
+及 Windows 的 `--with-update`（含独立浮窗）；单独检查浮窗可用 `--floating`。
+MCP/Skill 复跑见[文本整理台验收记录](../examples/community/text-workbench/VERIFICATION.md)。
+本机源码证据在 `D:/DFSC Builds/plugin-frontends-right-rail-20261205-source-r3/` 的
+`acceptance-final-*`；原 Browser、Context 回归和定向 TAP 日志另存于同名 `-r2` 目录。
+
+## 2026-12-05：子代理中文名称与派发（Windows 本地）
+
+- 个人角色的显示名与稳定 ID 分离；中文名称可用于派发，重名时由用户选择，历史记录保留当时的名称。插件角色发现、名称映射和按会话授权为本地开发候选，尚未作为公开插件契约发布。
+- 个人角色的真实模型验收使用隔离资料、空工作区和合成代码，通过本机 CPA 的 `gpt-6.2-sol` 路由完成。主模型将“代码审查员”派发到 `custom:live-review`，独立子代理请求返回并完成，主模型随后给出答复；成功轮包含 2 次主模型请求及 1 次子模型请求。这不构成插件角色或 Agent Team 的真实验收。
+- 验收网关在内存中转发凭据，并拦截无关工具调用；询问模式下只确认匹配此次子代理调用的请求。此前一轮真实模型验收因夹具取消了必要确认而停止，产生 2 次主模型请求，不计为通过。两轮共收到 5 次模型推理响应；路由名称不证明上游模型身份。
+- 桌面定向测试 83 项通过；运行时定向测试 168 项通过、8 项因 Windows 文件符号链接权限跳过。类型检查通过；临时验收进程与资料已清理。脱敏结果和本地验收脚本位于 `Desktop/test-results/live-chinese-role-result.json` 和 `Desktop/test-results/live-chinese-role-acceptance.mjs`，均不提交。
+- 旧版客户端编辑同一角色文件可能移除中文显示名。此结果来自源码构建，未验证安装包、macOS、云端 CI 或正式发布。
+
+### Agent Team 预设角色与旧安装保护
+
+- 只读比对固定的 Agent Team 2.0.0 社区包：12 个原版角色的稳定 ID、工具声明、中文兼容名称和别名均已核对。兼容名称不会覆盖作者显式声明；“代码审查员”映射到 `plugin:agent-team:reviewer`。
+- Windows 源码 Electron 使用自建合成包与回环模拟模型，验证显示名和别名派发、明确授权、同一 MCP 实例中的父子汇报/完成/等待，以及团队或轮次不匹配时的拒绝。证据由 `Desktop/scripts/verify-subagent-team-fixture.mjs` 生成。`verify-subagent-role-models.mjs` 另验证了内置模型路由、个人角色中文重名选择、插件授权拒绝/复用/撤销及历史名称。
+- 旧插件无安装记录时，已有普通 MCP 可按原路径连接，但不获得插件子代理工具绑定。无法验证的角色仍参与重名检查，不会静默改派；无关角色不受这一安装记录错误影响。原版 Agent Team 的状态在更新、卸载和恢复不确定时保留；未自动认领未登记的旧副本。
+- 本次运行时定向测试 215 项通过、11 项跳过，桌面端定向测试 142 项通过、1 项因 Windows 文件符号链接权限跳过。两端类型检查、固定提交的完整补丁回放、Windows 运行时暂存与桌面生产构建通过。启动恢复界面另验证 360×480 和 288×360 下的提示、焦点、诊断及操作。
+- 同步 `main` 后，Windows 源码 Electron 重跑合成团队验收通过。桌面端定向测试 232 项通过、33 项跳过，常驻与角色运行时定向测试 184 项通过、2 项跳过。常驻预览发现可运行的插件角色时仍使用独立 CLI 路径，不通过 Windows Job 包装器传递角色 IPC。
+- 原版社区包没有在日常宿主执行。仍须在无共享目录、无宿主凭据的隔离 Windows 来宾机中验收原版包的安装、状态持久化、派发、等待及取消；真实模型的 Agent Team 派发、未登记旧安装的认领流程、安装器、macOS 和正式发布均未验收。
+
 ## 星辰巡航客户端增强对齐 DFSC 1.0.0（2026-11-25，Windows x64）
 
 基线为 [v1.0.0 正式 Release](https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.0)
@@ -14349,6 +14440,58 @@ The 2026-10-07 preview adds icon-bearing web links with hover-only dashed underl
 The split opening control uses application-rendered anchored menus. Selecting an application opens once and updates the primary button's icon/name. Successful explicit choices persist per extension across reload and application restart without changing Windows associations. Unavailable associations fall back to the internal destination; the native other-application picker remains a one-time action. The deferred new-session model/thinking selector and sidebar hover/focus scrollbar were also corrected.
 
 Source and packaged checks passed for links, deliveries, File Preview and general Electron behavior. File Preview tests exercise real file IPC, association enumeration and preference persistence, but intercept third-party application launches. HTML checks cover moving nonblank content, declared local assets, denied neighboring files, blocked external network, tab reuse and renderer isolation. Screenshots cover light/dark, narrow, wide and fullscreen layouts. These checks do not establish paid-model behavior, third-party editor compatibility or installer lifecycle acceptance. The Step Code upstream checkout and pinned runtime baseline are unchanged.
+
+#### DOCX visual preview
+
+From `Desktop/`, install locked dependencies, stage the pinned runtime and run
+`corepack pnpm build`. Run `node scripts/verify-visual-file-preview.mjs` for DOCX
+and `node scripts/verify-file-preview.mjs` for the existing SVG/image, PDF,
+table, opening and local HTML regressions. For the DOCX script, set
+`DESKTOP_VISUAL_PREVIEW_EVIDENCE` to a dedicated evidence root; otherwise it
+writes a unique run directory under `test-results/`. For a separate packaged
+check, either script accepts `DESKTOP_VERIFY_EXE`.
+
+The DOCX fixture uses the production renderer, typed file IPC and an isolated
+profile. It supplies synthetic chat messages and intercepts only the native
+picker response and external launches. It checks body, tables, embedded SVG and
+PNG, the pagination notice, dark/narrow layout and keyboard focus, delivery card
+and chat link routes, refresh, picker scope, corrupt/oversized fallback and
+legacy `.doc`. The loopback resource counter must stay at zero. This verifies
+read-only viewing, not Word layout fidelity, Windows file associations or an
+installer. The compressed DOCX limit is 16 MiB; XML, ZIP entry counts and
+embedded media are separately bounded. Static PNG/JPEG/GIF/WebP and passive SVG
+are supported; other embedded media may show an unavailable image placeholder.
+
+On December 10, 2026, both checks passed on Windows x64 source Electron 44.4.5
+with the freshly staged pinned v018 runtime. This handoff did not build or test
+a packaged candidate, run a real model, or verify macOS.
+
+#### File preview drop, tabs, and text zoom
+
+From `Desktop/` after the source build and runtime staging, run
+`node scripts/verify-file-preview-interaction.mjs`. Set
+`DESKTOP_FILE_PREVIEW_EVIDENCE` to a dedicated evidence root. The interaction
+script creates a unique run directory; for `verify-file-preview.mjs`, provide
+a different, empty evidence directory because that script uses fixed filenames.
+
+This test launches the real Electron app with a disposable no-focus profile.
+Chromium CDP `Input.dispatchDragEvent` supplies real disk paths outside the
+test workspace and delivers a trusted file event to the production preload,
+IPC and reader. A separately constructed script `File` and a URL-only drag must
+not open a preview. This does not certify a Windows Explorer or macOS Finder
+drag; verify that with a manual drag to the isolated app, not the daily app.
+The test also covers folder and malformed skips, scoped grants, narrow/wide tab
+layout, restored reading mode and position, keyboard focus and close behavior,
+text scale and resets, and unchanged chat and PDF sizing.
+
+On Windows the interaction script also uses Chromium CDP trusted wheel events
+with the pointer over the reading viewport and focus still in the composer.
+It verifies both zoom directions in code, plain text, Markdown rendered/source
+and DOCX; ordinary scrolling; and isolation from the toolbar, PDF, images, SVG
+source, CSV table, closed/replaced preview, chat, the loopback embedded webpage
+and window zoom. A constructed DOM-event burst checks fractional input
+throttling alongside the timed unit test. These checks do not exercise a
+physical mouse, trackpad or Windows foreground wheel routing.
 
 ### Proposed Session and Greetings
 

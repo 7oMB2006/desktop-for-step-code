@@ -15,21 +15,69 @@ import { mockHost } from '../../examples/plugins/host-client/testing.mjs';
 import type { RuntimeEvent } from '../src/contracts';
 import { PluginConfigurationStore } from '../electron/plugin-configuration.mjs';
 
-async function fixture(hostAvailable = false) {
+async function fixture(hostAvailable = false, starter = 'config-starter') {
   const folder = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-skeleton-native-'))), root = join(folder, 'profile');
   await mkdir(join(root, 'agent'), { recursive: true });
   const runtime = join(folder, 'runtime'), cached = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
   await mkdir(runtime);
   for (const name of ['step', 'node']) await symlink(join(cached, name), join(runtime, name), process.platform === 'win32' ? 'junction' : 'dir');
-  for (const name of ['capability-admin.mjs', 'capability-failure.mjs', 'marketplace-refresh.mjs', 'capability-settings.mjs', 'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs', 'theme-composition.mjs', 'plugin-update.mjs', 'plugin-configuration.mjs', 'plugin-schema-update.mjs', 'windows-runtime-job.ps1'])
+  for (const name of ['capability-admin.mjs', 'capability-failure.mjs', 'marketplace-refresh.mjs', 'capability-settings.mjs',
+    'plugin-files.mjs', 'plugin-read-scope.mjs', 'plugin-release.mjs', 'plugin-hooks.mjs', 'hooks-schema.mjs', 'hook-runtime-schema.mjs',
+    'theme-composition.mjs', 'plugin-update.mjs', 'plugin-configuration.mjs', 'plugin-schema-update.mjs', 'windows-runtime-job.ps1'])
     await copyFile(resolve('electron', name), join(runtime, name));
   const service = new CapabilityService({ root, runtime, node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
     environment: () => isolatedEnvironment(root), hostAvailable: () => hostAvailable,
     hostAccountChoice: () => fixtureAccountChoice, selectHostAccount: selectFixtureAccount });
   const market = join(folder, 'market');
-  await cp(resolve('../examples/plugins/config-starter'), market, { recursive: true });
+  await cp(resolve('../examples/plugins', starter), market, { recursive: true });
   return { folder, root, runtime, service, market };
 }
+test('native installation and update preserve the data-only Hook package contract', { timeout: 90000 }, async () => {
+  const { folder, root, service, market } = await fixture(false, 'hooks-starter');
+  const id = 'dfsc-progress-board';
+  try {
+    await service.mutate({ action: 'marketplace-add', source: market });
+    const discovered = await service.catalog();
+    const localName = discovered.marketplaces.find(item => item.kind === 'local')!.name;
+    const marketplace = discovered.available.find(item => item.id === id)!.marketplace;
+    const source = join(root, 'marketplaces', localName, 'plugins', id);
+    const manifestPath = join(source, 'step.plugin.json'), declarationPath = join(source, 'dfsc.hooks.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    await writeFile(manifestPath, JSON.stringify({ ...manifest,
+      mcpServers: { executable: { command: 'node', args: ['unapproved.mjs'] } } }));
+    const install = () => service.mutate({ action: 'plugin-install', name: id, marketplace });
+    await assert.rejects(install(), /capability:invalid-hooks/u);
+    assert.deepEqual(await service.hookInstallations(), []);
+    assert.ok(!(await service.catalog()).plugins.some(plugin => plugin.id === id));
+
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    await install();
+    const [original] = await service.hookInstallations();
+    const catalog = await service.catalog(), plugin = catalog.plugins.find(item => item.id === id)!;
+    assert.equal(plugin.package?.hooksAvailable, true);
+    assert.equal(service.hookPluginRef(plugin.package?.ref), original.instance);
+    assert.ok(!catalog.mcp.some(server => server.pluginId === id));
+
+    const declaration = await readFile(declarationPath);
+    await rm(declarationPath);
+    await writeFile(manifestPath, JSON.stringify({ ...manifest, version: '1.1.0' }));
+    const update = async () => {
+      const selected = (await service.catalog()).plugins.find(item => item.id === id)!;
+      assert.equal(selected.update?.status, 'available');
+      return service.mutate({ action: 'plugin-update', id, ref: selected.package!.ref, candidate: selected.update!.ref! });
+    };
+    await assert.rejects(update(), /capability:invalid-hooks/u);
+    assert.equal((await service.hookInstallations())[0]?.fingerprint, original.fingerprint);
+
+    await writeFile(declarationPath, declaration);
+    await update();
+    const [updated] = await service.hookInstallations();
+    assert.equal(updated.instance, original.instance);
+    assert.notEqual(updated.fingerprint, original.fingerprint);
+    assert.equal(service.hookPluginRef(plugin.package?.ref), undefined);
+    assert.equal((await service.catalog()).plugins.find(item => item.id === id)?.version, '1.1.0');
+  } finally { await service.stop(); await rm(folder, { recursive: true, force: true, maxRetries: 5 }); }
+});
 test('explicit update check refreshes a real Git marketplace before installing its new pinned package', { timeout: 90000 }, async () => {
   const { folder, service, market } = await fixture();
   const git = (...args: string[]) => execFileSync('git', ['-C', market, ...args], { encoding: 'utf8', windowsHide: true });

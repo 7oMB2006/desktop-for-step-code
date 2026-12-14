@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, localOnly, platformOnly, validateInventory, windowsGroups } from './ci-acceptance.mjs';
+import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, localOnly, macosGroupScripts,
+  platformOnly, validateInventory, windowsGroups } from './ci-acceptance.mjs';
 import { executeScript, groupScripts, runGroup } from './ci-windows.mjs';
 import { assertStagingNodeVersion } from '../Desktop/scripts/staging-node-version.mjs';
 
@@ -37,6 +38,8 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   assert.ok(!localOnly.includes('verify-profile-lifecycle.mjs'));
   assert.ok(acceptanceGroups.interface.includes('verify-runtime-startup-status.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-optional-mcp-loop.mjs'));
+  assert.ok(acceptanceGroups.sessions.includes('verify-task-workspaces.mjs'));
+  assert.ok(acceptanceGroups.runtime.includes('verify-task-workspace-hooks.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-conversation-media.mjs'));
   assert.ok(localOnly.includes('verify-tool-status-web.mjs'));
   for (const script of ['verify-model-catalog.mjs', 'verify-network-settings.mjs', 'verify-provider-proxy.mjs']) {
@@ -47,6 +50,22 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   for (const [script, timeout] of Object.entries(acceptanceTimeouts)) {
     assert.ok(Object.values(acceptanceGroups).flat().includes(script));
     assert.equal(timeout, 300000);
+  }
+});
+
+test('LAN browser checks use Chromium CI on both platforms while native host checks stay local', () => {
+  const browser = 'verify-web-remote.mjs', native = 'verify-web-remote-electron.mjs';
+  assert.ok(groupScripts('interface').includes(browser));
+  assert.ok(macosGroupScripts('interface').includes(browser));
+  assert.ok(localOnly.includes(native));
+  assert.ok(!Object.values(acceptanceGroups).flat().includes(native));
+  assert.ok(!macosGroupScripts('all').includes(native));
+});
+
+test('file preview fixtures run in interface acceptance on both platforms', () => {
+  for (const script of ['verify-file-preview.mjs', 'verify-visual-file-preview.mjs', 'verify-file-preview-interaction.mjs']) {
+    assert.ok(groupScripts('interface').includes(script));
+    assert.ok(macosGroupScripts('interface').includes(script));
   }
 });
 

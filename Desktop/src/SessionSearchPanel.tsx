@@ -236,7 +236,8 @@ export function SessionSearchPanel({ active, request, returnRequest = 0, bridge,
         {t('已找到消息，但当前可见正文没有匹配关键词。', 'Message found, but the query is not in the visible text.')}</div>}
       <div className="fulltext-history" ref={history}>
         {previewBusy ? <div className="fulltext-empty" role="status"><LoaderCircle className="fulltext-spinner" size={23}/>{t('读取记录…', 'Reading history…')}</div>
-          : reading ? <div className="messages"><ConversationMessages messages={reading.messages} modelChanges={reading.modelChanges}
+          : reading ? <div className="messages"><ConversationMessages key={reading.sessionId} messages={reading.messages} modelChanges={reading.modelChanges}
+            transcriptViewport={history} startAt="start"
             language={preferences.language} busy={false} canEdit={false} interfaceSettings={interfaceSettings}
             searchTarget={{ entryId: selected.entryId, text, requestId: request.id }}
             openImage={openImage} edit={cannotMutate} branch={() => void cannotMutate()} onError={setPreviewError}

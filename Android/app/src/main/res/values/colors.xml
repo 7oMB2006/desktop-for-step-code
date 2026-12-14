@@ -1,0 +1,14 @@
+<resources>
+    <color name="canvas">#FAFAFA</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="ink">#222228</color>
+    <color name="quiet">#5D5D67</color>
+    <color name="divider">#DEDEE2</color>
+    <color name="tint">#F3F0F2</color>
+    <color name="accent">#9F315E</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="success">#216846</color>
+    <color name="warning">#8A5100</color>
+    <color name="danger">#AD3535</color>
+    <bool name="light_bars">true</bool>
+</resources>

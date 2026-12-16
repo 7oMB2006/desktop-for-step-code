@@ -23,3 +23,10 @@ export async function pollCapabilityDiagnostic(read, predicate, description, tim
   } while (Date.now() < deadline);
   throw new Error(`Timed out: ${description}`);
 }
+
+export async function waitForNewCapabilityDiagnostic(readId, perform, description, timeoutMs = 30000) {
+  const previousId = await readId();
+  await perform();
+  // The message panel retains the previous error while the next mutation runs.
+  return pollCapabilityDiagnostic(readId, id => Boolean(id && id !== previousId), description, timeoutMs);
+}

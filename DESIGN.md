@@ -39,6 +39,13 @@ force-stop action. Uninstall remains destructive even without runtime owners and
 always requires confirmation. Keep conversation history, unrelated MCP settings
 and production profiles outside removal scope. A failed release blocks deletion;
 an uncertain result offers review instead of an automatic retry.
+If the target has a running managed frontend, show shutdown in that same
+confirmation. Verify the target service stopped before uninstalling. When the
+package is proven intact after a failed removal, show the stopped service and
+offer a fresh removal check without restarting it.
+New catalog issues open the inline Plugin Messages popover without taking focus.
+Dismiss automatic openings five seconds after the latest issue; leave manual
+openings and previously shown messages available without replaying on navigation.
 Reopening a committed update result can show a failed restoration as
 reconnected once the host observes the same conversation fully usable. This
 does not replay the update or rewrite its journal. Unresolved remote forwarding
@@ -1260,7 +1267,7 @@ Local HTML uses an ephemeral, credential-free browser partition and a loopback s
 ## Subagent Models
 
 Settings > General uses an unframed row per built-in Step Code role with
-provider-qualified model selection, a supported thinking-level selector and
+provider-qualified model selection, an optional thinking-level override and
 an explicit per-row save. Inherit is the default; an unavailable saved value
 remains visible until repaired or cleared. Keep focus and report save failures
 in place. Saves apply to new ordinary delegations, without switching or
@@ -1277,7 +1284,9 @@ Use a grouped list and one detail inspector; narrow settings show the list or th
 detail, with a return action that restores focus. The detail shows identity, duty,
 model settings, and role definition in that order. Built-in model and effort use
 the shared selects and an inline save; older runtimes retain those controls in
-General. Personal roles share the model layout, but show editable fields only
+General. Both pickers use the same available catalog and keep models selectable
+without a manual effort. A model-only choice uses the child's defaults, not
+the parent's effort. Personal roles keep their model-only definition and show editable fields only
 after Edit. Switching roles keeps drafts; cancel requires an explicit discard
 for changed drafts, and failed writes retain them. Local-file definitions stay
 read-only in Settings. Confirm deletion in a modal.

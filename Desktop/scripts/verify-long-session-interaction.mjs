@@ -596,29 +596,40 @@ try {
         return legacy.apply(this, args);
       };
     });
+    const readMessageTimes = ({ language, timeZone }) => {
+      const zh = language === 'zh';
+      const locale = zh ? 'zh-CN' : 'en-GB';
+      const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone });
+      const now = new Date();
+      const yesterday = new Date(now);
+      yesterday.setDate(now.getDate() - 1);
+      const options = { month: zh ? 'long' : 'short', day: 'numeric', timeZone };
+      const monthDay = new Intl.DateTimeFormat(locale, options);
+      const yearMonthDay = new Intl.DateTimeFormat(locale, { ...options, year: 'numeric' });
+      const times = [...document.querySelectorAll('.message-time')];
+      return times.length && times.every(time => {
+        const date = new Date(time.dateTime);
+        const value = clock.format(date);
+        if (!time.closest('.assistant-actions') || date.toDateString() === now.toDateString()) return time.textContent === value;
+        const label = date.toDateString() === yesterday.toDateString() ? (zh ? '昨天' : 'Yesterday')
+          : (date.getFullYear() === now.getFullYear() ? monthDay : yearMonthDay).format(date);
+        return time.textContent === `${label} ${value}`;
+      }) ? { count: times.length, formats: window.messageTimeFormats, legacy: window.legacyMessageTimeCalls } : null;
+    };
     for (const [language, timeZone] of [['en', 'America/New_York'], ['zh', 'Asia/Shanghai']]) {
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.setViewportSize({ width: 1440, height: 900 });
       await cdp.send('Emulation.setTimezoneOverride', { timezoneId: timeZone });
       await page.goto(`${url}?size=long&language=${language}`);
       await page.locator('.response-text').last().waitFor();
-      const times = await page.evaluate(({ language, timeZone }) => {
-        const formatter = new Intl.DateTimeFormat(language === 'zh' ? 'zh-CN' : 'en-GB',
-          { hour: '2-digit', minute: '2-digit', hour12: false, timeZone });
-        const times = [...document.querySelectorAll('.message-time')];
-        return { count: times.length, formats: window.messageTimeFormats, legacy: window.legacyMessageTimeCalls,
-          correct: times.every(time => time.textContent === formatter.format(new Date(time.dateTime))) };
-      }, { language, timeZone });
+      const times = await page.evaluate(readMessageTimes, { language, timeZone });
+      assert.ok(times, 'Reply dates and all clock times match the current locale and time zone');
       assert.ok(times.count > 0 && times.count < 40, `Only near-viewport timestamps should mount: ${times.count}`);
       assert.ok(times.formats < 30, 'Formatters must not scale with the number of messages');
       assert.equal(times.legacy, 0, 'No per-message locale formatter reconstruction');
-      assert.equal(times.correct, true);
       await cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'Australia/Perth' });
       await page.evaluate(() => window.interactionFixture.setContextUsage(47));
-      await page.waitForFunction(() => [...document.querySelectorAll('.message-time')].every(time =>
-        time.textContent === new Intl.DateTimeFormat(undefined, {
-          hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Australia/Perth',
-        }).format(new Date(time.dateTime))));
+      await page.waitForFunction(readMessageTimes, { language, timeZone: 'Australia/Perth' });
       await page.evaluate(() => window.interactionFixture.setHistory(
         [undefined, 0, NaN, Infinity, 9e15].flatMap((timestamp, index) => [
           { role: 'user', entryId: `invalid-${index}`, content: 'Invalid date', timestamp },

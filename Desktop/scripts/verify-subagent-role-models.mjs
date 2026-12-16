@@ -185,7 +185,9 @@ try {
   await page.evaluate(id => window.desktop.createDraftSession(id), draft);
   await waitForSessionFixtureTools(page);
   const before = await page.evaluate(() => window.desktop.snapshot());
-  assert.deepEqual(await page.evaluate(() => window.desktop.subagentRoleSettings()), { available: true, values: {} });
+  const initialRoles = await page.evaluate(() => window.desktop.subagentRoleSettings());
+  assert.equal(initialRoles.available, true);
+  assert.deepEqual(initialRoles.values, {});
   await page.evaluate(async ({ parent, review }) => {
     await Promise.all([
       window.desktop.saveSubagentRole('explore', { provider: parent, id: 'fast', effort: 'low' }),
@@ -449,7 +451,7 @@ try {
     assert.equal(await page.getByRole('button', { name: '删除角色', exact: true }).count(), 0);
     await chooseRole('planner');
     const planner = page.locator('[data-definition-id="planner"]');
-    await planner.getByRole('combobox', { name: '规划 模型' }).selectOption(JSON.stringify([ids.review, 'same-id']));
+    await planner.getByRole('combobox', { name: '规划 模型' }).selectOption(`${ids.review}/same-id`);
     await planner.getByRole('combobox', { name: '规划 思考强度' }).selectOption('high');
     await planner.getByRole('button', { name: '保存 规划' }).click();
     await planner.getByRole('status').getByText('已保存').waitFor();

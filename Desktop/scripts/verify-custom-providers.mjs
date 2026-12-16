@@ -157,7 +157,7 @@ try {
   const subscriptionChoice = variants.getByRole('button', { name: /Kimi Code 国内.*套餐/ });
   assert.deepEqual(await dialog.boundingBox(), shell, 'picker uses the same settings shell');
   assert.deepEqual(await presets.locator('[data-preset-brand]').evaluateAll(tiles => tiles.map(tile => tile.dataset.presetBrand)),
-    ['stepfun', 'deepseek', 'kimi', 'zhipu', 'bailian', 'minimax', 'openai', 'anthropic', 'gemini', 'siliconflow', 'ark']);
+    ['stepfun', 'deepseek', 'kimi', 'zhipu', 'bailian', 'minimax', 'openai', 'anthropic', 'gemini', 'siliconflow', 'ark', 'opencode', 'command-code']);
   await page.waitForFunction(() => [...document.querySelectorAll('.provider-preset-tile img')].every(img => img.naturalWidth > 0));
   const stepfun = presets.locator('[data-preset-brand="stepfun"]');
   const stepfunChoices = presets.locator('.provider-preset-variants[aria-labelledby$="-stepfun-name"]');
@@ -198,6 +198,7 @@ try {
     ['gemini', 'Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', /^Chat Completions/],
     ['siliconflow', '硅基流动', 'https://api.siliconflow.cn/v1', /^Chat Completions/],
     ['ark', '火山方舟', 'https://ark.cn-beijing.volces.com/api/v3', /^Chat Completions/],
+    ['opencode', 'OpenCode Go', 'https://opencode.ai/inference/go/openai/v1', /^Chat Completions/],
   ]) {
     const tile = presets.locator(`[data-preset-brand="${brand}"]`);
     await assertFocusVisible(page, tile, `${name} tile`);
@@ -223,6 +224,10 @@ try {
     } else {
       assert.equal(await discover.isDisabled(), true);
     }
+    if (brand === 'opencode') {
+      await settleLayout(dialog);
+      await dialog.screenshot({ path: join(evidence, 'opencode-go-form.png') });
+    }
     if (brand === 'ark') {
       await page.getByRole('button', { name: '添加模型', exact: true }).click();
       assert.match(await input('模型 ID 1').getAttribute('placeholder'), /ep-/);
@@ -233,6 +238,34 @@ try {
       await page.getByRole('button', { name: '返回供应商预设' }).press('Enter');
     }
     await assertFocusVisible(page, tile, `return to ${name} tile`, { focus: false });
+  }
+  const commandCode = presets.locator('[data-preset-brand="command-code"]');
+  await assertFocusVisible(page, commandCode, 'Command Code tile');
+  await page.keyboard.press('Enter');
+  const commandVariants = presets.locator('.provider-preset-variants[aria-labelledby$="-command-code-name"]');
+  await assertFocusVisible(page, commandVariants.getByRole('button').last(), 'Command Code Messages option');
+  await settleLayout(commandVariants);
+  await dialog.screenshot({ path: join(evidence, 'command-code-variants.png') });
+  for (const [shortName, protocol, version] of [
+    ['Chat', /^Chat Completions/, '/v1'],
+    ['Responses', /^Responses/, '/v1'],
+    ['Messages', /^Anthropic Messages.*\/v1\/messages$/, ''],
+  ]) {
+    const name = `Command Code（${shortName}）`;
+    const choice = commandVariants.getByRole('button').filter({ hasText: name });
+    await assertFocusVisible(page, choice, name);
+    await page.keyboard.press('Enter');
+    assert.equal(await input('名称').inputValue(), name);
+    assert.equal(await input('Base URL').inputValue(), `https://api.commandcode.ai/provider${version}`);
+    assert.match(await format.textContent(), protocol);
+    assert.equal(await input('API Key').inputValue(), '');
+    assert.equal(await page.getByRole('button', { name: '从上游获取', exact: true }).isDisabled(), true);
+    if (shortName === 'Messages') {
+      await settleLayout(dialog);
+      await dialog.screenshot({ path: join(evidence, 'command-code-form.png') });
+    }
+    await page.getByRole('button', { name: '返回供应商预设' }).press('Enter');
+    await assertFocusVisible(page, commandCode, 'return to Command Code tile', { focus: false });
   }
   for (const [brand, name, baseUrl] of [
     ['bailian', '百炼 Token Plan', 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1'],

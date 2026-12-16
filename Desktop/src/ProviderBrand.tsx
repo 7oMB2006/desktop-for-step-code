@@ -12,9 +12,11 @@ import anthropic from './assets/providers/claude-color.svg';
 import gemini from './assets/providers/gemini-color.svg';
 import siliconflow from './assets/providers/siliconcloud-color.svg';
 import ark from './assets/providers/volcengine-color.svg';
+import opencode from './assets/migration/opencode-light.svg';
+import commandCode from './assets/providers/command-code.png';
 
 const marks: Record<ProviderBrandId, string> = {
-  stepfun, deepseek, kimi, zhipu, bailian, minimax, openai, anthropic, gemini, siliconflow, ark,
+  stepfun, deepseek, kimi, zhipu, bailian, minimax, openai, anthropic, gemini, siliconflow, ark, opencode, 'command-code': commandCode,
 };
 
 function ProviderMarkImage({ brand, size, className }: { brand: ProviderBrandId; size: number; className?: string }) {

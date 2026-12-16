@@ -293,7 +293,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
           <label>Base URL<input required type="url" readOnly={fixedPlanRoute} maxLength={2048} value={draft.baseUrl} placeholder="https://api.example.com/v1" onChange={e => update({ baseUrl: e.target.value })}/></label>
           <div className="provider-format"><span id="provider-api-label">{t('API 格式', 'API format')}</span>
             <button type="button" className="form-focus-trigger" ref={anchor} disabled={fixedPlanRoute} aria-labelledby="provider-api-label provider-api-value" aria-haspopup="menu" aria-expanded={menu}
-              onClick={() => setMenu(v => !v)}><span id="provider-api-value">{preset?.brand === 'anthropic' ? 'Anthropic Messages · /v1/messages' : formats.find(f => f.id === draft.api)?.label}</span><DisclosureChevron/></button>
+              onClick={() => setMenu(v => !v)}><span id="provider-api-value">{draft.api === 'anthropic-messages' && (preset?.brand === 'anthropic' || preset?.brand === 'command-code') ? 'Anthropic Messages · /v1/messages' : formats.find(f => f.id === draft.api)?.label}</span><DisclosureChevron/></button>
             <AppMenu anchor={anchor} open={menu} label={t('API 格式', 'API format')} items={formats} selected={draft.api}
               onSelect={id => update({ api: id as ProviderApi })} onClose={closeMenu}/>
           </div>

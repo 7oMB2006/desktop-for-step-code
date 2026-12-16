@@ -75,8 +75,9 @@ const restorationReasons: Record<PluginUpdateRestorationFailure, [string, string
   permission: ['无法确认会话权限', 'Session permissions could not be verified'],
   unconfirmed: ['运行时恢复未确认', 'Runtime recovery unverified'],
 };
-export function PluginUpdateDialog({ panel, open, language, onClose, onApply, onCheck, onSession, onRemote, onWait, onCancelWait }: {
+export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApply, onCheck, onSession, onRemote, onWait, onCancelWait }: {
   panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(): void; onCheck(): void;
+  busy?: boolean;
   onSession?(sessionId: string): void;
   onRemote?(sessionId?: string): void;
   onWait?(): void;
@@ -107,6 +108,7 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
   const blocked = preflight?.readiness === 'blocked';
   const canWait = removing && preflight?.canWaitForIdle && onWait;
   const ready = preflight?.readiness === 'ready';
+  const closeFrontend = removing && preflight?.frontendRunning;
   const sessions: (PluginUpdateSession | PluginUpdateOperation['sessions'][number])[] = operation?.sessions ?? preflight?.sessions ?? [];
   const backgroundCommandsRunning = sessions.some(item => item.reason === 'background-commands-running');
   const pauseRemote = (needsRelease || canWait) && sessions.some(item => item.remotePause);
@@ -179,6 +181,11 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
           'DFSC will wait for work to finish, release affected sessions, uninstall the plugin, and restore those sessions. Runtime-only state resets; conversation history is not deleted.')
       : preflight?.readiness === 'blocked' ? t('请按下方原因处理后重新检查。不会强行停止任务或删除会话记录。', 'Review the reasons below, then check again. Work will not be forcibly stopped and history will not be deleted.')
         : t('卸载后将不再加载此插件，会话记录不会删除。', 'The plugin will no longer load. Conversation history is not deleted.')}</p>}
+    {!operation && closeFrontend && <p>{blocked
+      ? t('此插件的前端服务仍在运行。在满足上面的卸载条件前，不会关闭服务。',
+        'This plugin’s frontend service is running. It will not stop until the removal conditions are met.')
+      : t('卸载前需要关闭此插件的前端服务，已打开的前端面板也会关闭。其他插件的服务不会停止。',
+        'This plugin’s frontend service must stop before uninstalling. Its open frontend panels will close. Other plugin services will keep running.')}</p>}
     {waiting && <p>{t('关闭此窗口仍会继续等待。退出 DFSC 或等待超过 30 分钟将取消自动卸载。',
       'Closing this dialog keeps the request active. Quitting DFSC or waiting more than 30 minutes cancels automatic uninstall.')}</p>}
     {!operation && !removing && preflight?.readiness === 'needs-release' && <p>{t(
@@ -200,6 +207,9 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
     {!operation && preflight && !canWait && <ul className="pc-update-reasons">{[...preflight.changes, ...preflight.blockers.map(code => ({ code }))].map((change, index) =>
       <li key={index}>{'field' in change && typeof change.field === 'string' && <code>{change.field}: </code>}{pluginUpdateChangeText(change.code, zh)}</li>)}</ul>}
     {operation?.error && <p role="alert">{(removing ? capabilityErrorText : pluginUpdateErrorText)(operation.error, zh)}</p>}
+    {removing && operation?.frontendStopped && operation.installation !== 'committed' && <p>{operation.installation === 'unknown'
+      ? t('前端服务已停止，但卸载结果尚未核实。', 'The frontend service stopped, but the removal outcome is unverified.')
+      : t('前端服务已停止，但插件未卸载。', 'The frontend service stopped, but the plugin was not uninstalled.')}</p>}
     {panel.error && <p role="alert">{panel.error}</p>}
     {removing && operation?.installation === 'unknown' && <p>{t(
       '暂不能确认卸载结果。请保留现场并核对插件和会话状态，不要重复卸载。',
@@ -212,18 +222,22 @@ export function PluginUpdateDialog({ panel, open, language, onClose, onApply, on
       '远程回传未恢复。请在远程访问中检查对应会话，不必重复插件操作。',
       'Remote forwarding did not resume. Check the affected session in Remote Access; do not repeat the plugin operation.')}</p>}
     <footer><button autoFocus onClick={onClose}>{running || operation ? t('关闭', 'Close') : t('取消', 'Cancel')}</button>
-      {!running && !operation && (needsRelease || ready) && <button className={removing ? 'pc-danger-button' : 'primary'} onClick={onApply}>
-        {removing ? <Trash2 size={14}/> : <RotateCcw size={14}/>}{pauseRemote
+      {!running && !operation && (needsRelease || ready) && <button className={removing ? 'pc-danger-button' : 'primary'} disabled={busy} onClick={onApply}>
+        {removing ? <Trash2 size={14}/> : <RotateCcw size={14}/>}{closeFrontend
+          ? pauseRemote ? t('关闭服务、暂停回传并卸载', 'Close service, pause forwarding and uninstall')
+            : needsRelease ? t('关闭服务、释放占用并卸载', 'Close service, release sessions and uninstall')
+              : t('关闭服务并卸载', 'Close service and uninstall')
+          : pauseRemote
           ? removing ? t('暂停回传并卸载', 'Pause forwarding and uninstall') : t('暂停回传并更新', 'Pause forwarding and update')
           : removing ? needsRelease ? t('释放占用并卸载', 'Release sessions and uninstall') : t('卸载插件', 'Uninstall plugin')
           : needsRelease ? t('重启相关会话并更新', 'Restart affected sessions and update') : t('安装更新', 'Install update')}</button>}
-      {!running && !operation && canWait && <button className="pc-danger-button" onClick={onWait}>
+      {!running && !operation && canWait && <button className="pc-danger-button" disabled={busy} onClick={onWait}>
         <Clock size={14}/>{pauseRemote ? t('空闲后暂停回传并卸载', 'Pause forwarding and uninstall when idle')
           : t('空闲后自动卸载', 'Uninstall when idle')}</button>}
-      {!running && waiting && onCancelWait && <button onClick={onCancelWait}>{t('取消卸载', 'Cancel uninstall')}</button>}
+      {!running && waiting && onCancelWait && <button disabled={busy} onClick={onCancelWait}>{t('取消卸载', 'Cancel uninstall')}</button>}
       {!running && !waiting && !cancelled && !canWait && !panel.checkUnavailable && (!operation && !needsRelease && !ready
-        || operation?.installation === 'unchanged') && <button onClick={onCheck}>
-        <RotateCcw size={14}/>{t('重新检查', 'Check again')}</button>}
+        || operation?.installation === 'unchanged') && <button disabled={busy} onClick={onCheck}>
+        <RotateCcw size={14}/>{operation?.frontendStopped ? t('重试卸载', 'Retry uninstall') : t('重新检查', 'Check again')}</button>}
     </footer>
   </dialog>;
 }

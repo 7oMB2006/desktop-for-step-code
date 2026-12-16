@@ -9,7 +9,8 @@ import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
-import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, PluginFileError, scanInstalled } from './plugin-files.mjs';
+import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, packageFingerprint, PluginFileError,
+  readReceipts, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
 import { readFrontendPackage } from './plugin-frontend-package.mjs';
 import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
@@ -20,6 +21,7 @@ import { STEP_5_MODEL, stepHostUnavailable, type Step5CatalogUnavailable } from 
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, CapabilityResult,
   CapabilitySkillDetail, CapabilitySkillText } from '../src/capabilities';
 import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateRequest } from '../src/plugin-update';
+import type { RemovalFrontendProgress } from './plugin-update-coordinator';
 import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src/plugin-confirmations';
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
@@ -797,17 +799,20 @@ export class CapabilityService {
       || Object.keys(input).some(key => !['id', 'ref'].includes(key))
       || typeof input.id !== 'string' || !input.id || input.id.length > 128
       || typeof input.ref !== 'string') throw new Error('capability:invalid-input');
-    this.webuiServices.assertUnused(input.id);
     return this.withTarget(input.ref, false, async ({ plugin, descriptor }) => {
       if (descriptor.kind !== 'installed' || descriptor.id !== input.id) throw new Error('capability:stale');
       if (descriptor.id === 'agent-team' && (descriptor.provenance !== 'recorded'
         || isAgentTeamOriginalReceipt(descriptor.id, descriptor.fingerprint)))
         throw new Error('capability:plugin-state-preservation-required');
-      const expected = { expectedFingerprint: descriptor.fingerprint,
-        ...(descriptor.instance ? { expectedInstance: descriptor.instance } : {}) };
+      const frontendRunning = this.webuiServices.hasRemovalService(descriptor) ? true as const : undefined;
+      // A failed removal can leave an intact package with a revoked, removing receipt.
+      const retry = descriptor.provenance === 'unknown' && (await readReceipts(this.options.root)).installations.find(item =>
+        item.state === 'removing' && item.folder === descriptor.name && item.id === descriptor.id && item.fingerprint === descriptor.fingerprint);
+      const instance = descriptor.instance || (retry ? retry.instance : undefined);
+      const expected = { expectedFingerprint: descriptor.fingerprint, ...(instance ? { expectedInstance: instance } : {}) };
       const identity = digest(JSON.stringify([descriptor.root, descriptor.id, descriptor.name,
-        descriptor.instance, descriptor.source, descriptor.marketplace, descriptor.fingerprint]));
-      return { status: 'compatible' as const, changes: [], stamp: identity, identity,
+        instance, descriptor.source, descriptor.marketplace, descriptor.fingerprint]));
+      return { status: 'compatible' as const, changes: [], stamp: identity, identity, frontendRunning, descriptor, retry: Boolean(retry),
         version: plugin.version || 'unknown',
         scope: await dataOnlyThemeFingerprint(descriptor.root, input.id) === descriptor.fingerprint
           ? 'theme' as const : 'runtime' as const, expected };
@@ -834,11 +839,13 @@ export class CapabilityService {
             ? [await optionalFile(this.options.root, 'bvr/config.json', 1024 * 1024)] : [])])) };
     }));
   }
-  remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string }) {
-    return this.mutate({ action: 'plugin-remove', id: input.id }, guard, { ...checked, removal: { ...input } });
+  remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string; frontendRunning?: true },
+    frontendProgress?: RemovalFrontendProgress) {
+    return this.mutate({ action: 'plugin-remove', id: input.id }, guard, { ...checked, removal: { ...input }, frontendProgress });
   }
   mutate(input: CapabilityMutation, guard?: CapabilityGuard,
-    checked?: { stamp: string; identity: string; removal?: PluginRemovalRequest }): Promise<CapabilityResult> {
+    checked?: { stamp: string; identity: string; removal?: PluginRemovalRequest; frontendRunning?: true;
+      frontendProgress?: RemovalFrontendProgress }): Promise<CapabilityResult> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('capability:invalid-input');
     const request = JSON.stringify(input);
     // A 128 KiB UTF-8 document can expand to six JSON characters per byte.
@@ -848,10 +855,12 @@ export class CapabilityService {
     input = JSON.parse(request);
     return this.enqueue(async () => {
       this.assertHealthy();
-      if (input.action === 'plugin-remove' || input.action === 'plugin-update') this.webuiServices.assertUnused(input.id);
+      if (input.action === 'plugin-update' || input.action === 'plugin-remove' && !checked?.frontendRunning)
+        this.webuiServices.assertUnused(input.id);
       capabilityPolicy(input.action);
       let expected: Record<string, string> | undefined;
       let themeId: string | undefined;
+      let removal: Awaited<ReturnType<CapabilityService['removalExpected']>> | undefined;
       const fingerprint = await this.themeRemovalFingerprint(input);
       const installation = await this.installExpected(input);
       if (fingerprint && input.action === 'plugin-remove') {
@@ -871,7 +880,7 @@ export class CapabilityService {
           themeId = input.id;
       }
       if (input.action === 'plugin-remove' && checked?.removal) {
-        const removal = await this.removalExpected(checked.removal);
+        removal = await this.removalExpected(checked.removal);
         if (checked.removal.id !== input.id || removal.identity !== checked.identity || removal.stamp !== checked.stamp)
           throw new Error('capability:stale');
         expected = removal.expected;
@@ -904,6 +913,11 @@ export class CapabilityService {
           expected ??= { expectedFingerprint: descriptor.fingerprint, expectedSource: descriptor.source };
         }
         await this.initializeStorage();
+        if (removal && checked?.frontendRunning) {
+          await this.webuiServices.stopForRemoval(removal.descriptor);
+          checked.frontendProgress?.('stopped');
+          await recheck?.();
+        }
         if (input.action.startsWith('marketplace-') || ['plugin-install', 'plugin-remove', 'plugin-update', 'plugin-check-updates'].includes(input.action)) {
           this.library.invalidate();
           this.desktopRevision++;
@@ -917,14 +931,32 @@ export class CapabilityService {
             this.options.beforeFrontendReplacement?.(input.id);
           }
         }
-        return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
-          policy.scope === 'runtime');
+        checked?.frontendProgress?.('writing');
+        try {
+          return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
+            policy.scope === 'runtime');
+        } catch (error) {
+          if (removal && (checked?.frontendRunning || removal.retry) && await this.removalIntact(removal))
+            checked?.frontendProgress?.('intact');
+          throw error;
+        }
       } finally {
         if (desktopInvalidated) this.desktopRevision++;
         try { release?.(); }
         finally { if (hookInstallationsChanged) this.options.afterHookPluginChange?.(); }
       }
     });
+  }
+  private async removalIntact({ descriptor, expected }: Awaited<ReturnType<CapabilityService['removalExpected']>>) {
+    if (!expected.expectedInstance || !this.available || !this.runtimeAvailable) return false;
+    try {
+      const matches = (await scanInstalled(this.options.root)).filter(item => item.id === descriptor.id);
+      if (matches.length !== 1 || matches[0].folder !== descriptor.name
+        || await packageFingerprint(descriptor.root) !== expected.expectedFingerprint) return false;
+      const receipt = (await readReceipts(this.options.root)).installations.find(item => item.folder === descriptor.name);
+      return receipt?.instance === expected.expectedInstance && receipt.id === descriptor.id
+        && receipt.fingerprint === expected.expectedFingerprint && ['installed', 'removing'].includes(receipt.state);
+    } catch { return false; }
   }
   importSkill(path: string): Promise<CapabilityResult> { return this.enqueue(async () => {
     await this.initializeStorage();

@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, readOptional, seedFixtureSession, text, wait, within, writeJson } from './resident-executor-fixture.mjs';
 import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
@@ -92,6 +92,97 @@ Object.assign(hostEnv, {
 
 let model;
 let host;
+let processObserver;
+
+function observeProcesses() {
+  const child = spawn(faultExecutable, ['observe', process.execPath], { env: hostEnv, windowsHide: true, stdio: 'pipe' });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const replies = lines[Symbol.asyncIterator]();
+  const watched = new Map();
+  let tail = Promise.resolve();
+  let failure;
+  let stderr = '';
+  child.on('error', error => { failure ??= error; });
+  child.stdin.on('error', error => { failure ??= error; });
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
+  const closed = new Promise(done => child.once('close', (code, signal) => done({ code, signal })));
+  function send(request) {
+    const result = tail.then(async () => {
+      if (failure) throw failure;
+      child.stdin.write(`${request}\n`);
+      const reply = await within(replies.next(), 'native process observer reply').catch(error => {
+        failure ??= error;
+        throw error;
+      });
+      assert.equal(reply.done, false, `Native process observer closed: ${stderr}`);
+      if (reply.value.startsWith('error:')) throw new Error(reply.value.slice(6));
+      return reply.value;
+    });
+    tail = result.catch(() => {});
+    return result;
+  }
+  return {
+    watched,
+    async track(pid) {
+      assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+      const nativeStarted = await send(`watch ${pid}`);
+      assert.match(nativeStarted, /^[1-9][0-9]*$/);
+      watched.set(pid, { pid, nativeStarted });
+      return nativeStarted;
+    },
+    async exited({ pid, nativeStarted }) {
+      assert.ok(Number.isSafeInteger(pid) && pid > 0);
+      assert.match(nativeStarted, /^[1-9][0-9]*$/);
+      const status = await send(`exited ${pid} ${nativeStarted}`);
+      assert.ok(status === 'live' || status === 'exited');
+      return status === 'exited';
+    },
+    async close() {
+      await tail;
+      child.stdin.end();
+      try {
+        assert.deepEqual(await within(closed, 'native process observer exit'), { code: 0, signal: null }, stderr);
+        if (failure) throw failure;
+      } catch (error) {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await within(closed, 'native process observer termination');
+        throw error;
+      } finally { lines.close(); }
+    },
+  };
+}
+
+async function verifyProcessObserver() {
+  const fixture = () => {
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+      env: hostEnv, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const closed = new Promise((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); });
+    return { child, closed };
+  };
+  const [original, replacement] = [fixture(), fixture()];
+  try {
+    const pid = original.child.pid;
+    const nativeStarted = await processObserver.track(pid);
+    const secondPid = replacement.child.pid;
+    assert.notEqual(secondPid, pid);
+    const secondStarted = await processObserver.track(secondPid);
+    assert.equal(await processObserver.exited({ pid, nativeStarted }), false, 'A live fixture is not retired');
+    original.child.stdin.end();
+    assert.equal(await within(original.closed, 'observer control process exit'), 0);
+    assert.equal(await processObserver.exited({ pid, nativeStarted }), true, 'The original native handle must signal');
+    const wrongBirth = (BigInt(secondStarted) + 1n).toString();
+    await assert.rejects(processObserver.exited({ pid: secondPid, nativeStarted: wrongBirth }), /Fixture identity mismatch/);
+    assert.equal(await processObserver.exited({ pid: secondPid, nativeStarted: secondStarted }), false,
+      'A stale marker must not affect a different live fixture');
+    report.processObserverControl = { liveRejected: true, exactExitObserved: true, staleIdentityRejected: true };
+  } finally {
+    original.child.stdin.end();
+    replacement.child.stdin.end();
+    for (const { closed } of [original, replacement]) assert.equal(await within(closed, 'observer control cleanup'), 0);
+  }
+}
+
 class ResidentHost {
   records = [];
   requests = new Map();
@@ -286,7 +377,7 @@ async function project(name) {
 
 async function savePlugin({ cwd, name, pluginRoot }, version) {
   await writeJson(join(pluginRoot, 'step.plugin.json'), {
-    id: name, version, mcpServers: { proof: fixtureMcpDeclaration(tracks, name, version, cwd) },
+    id: name, version, mcpServers: { proof: fixtureMcpDeclaration(tracks, name, version, cwd, process.execPath, model.observerUrl) },
   });
 }
 
@@ -297,7 +388,7 @@ async function unsupportedLauncher(directory, { keepNative }) {
   const unsupported = { command: launcher };
   await writeJson(join(directory.pluginRoot, 'step.plugin.json'), {
     id: directory.name, version: '1.0.2', mcpServers: keepNative ? {
-      proof: fixtureMcpDeclaration(tracks, directory.name, '1.0.2', directory.cwd), unsupported,
+      proof: fixtureMcpDeclaration(tracks, directory.name, '1.0.2', directory.cwd, process.execPath, model.observerUrl), unsupported,
     } : { proof: unsupported },
   });
   return marker;
@@ -544,7 +635,8 @@ async function verifyApprovalDidNotCommit(run, file) {
 
 async function proveDead(member) {
   const members = [validProcess(member), validProcess(member.child)];
-  await wait(() => members.every(row => !alive(row.pid)), 'actual fixture PIDs terminated');
+  await wait(async () => (await Promise.all(members.map(processObserver.exited))).every(Boolean),
+    'the original fixture process handles to signal');
 }
 
 function nativeJobStatus(job) {
@@ -1374,6 +1466,13 @@ try {
     'defaultProvider = "fixture"', 'defaultModel = "fixture"', 'permissionPreset = "approve-for-me"',
     '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false', '',
   ].join('\n'));
+  await command(join(windows, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    ['/nologo', '/target:exe', '/platform:x64', '/optimize+', `/out:${faultExecutable}`, faultSource],
+    { ...jobOptions, timeout: 120_000, env: hostEnv });
+  processObserver = observeProcesses();
+  if (loadOnly) await verifyProcessObserver();
+  model = await fixtureModel(stepRoot, { subagentNotifications: subagentsOnly, imageInput: imagesOnly,
+    observeProcess: pid => processObserver.track(pid) });
   const [projectA, projectB, shared, unsupported, shim] = await Promise.all([
     project('project-a'), project('project-b'), project('shared-project'), unsupportedProject(), project('launch-admission'),
   ]);
@@ -1381,15 +1480,11 @@ try {
   const trusted = await Promise.all([projectA, projectB, shared, unsupported, shim].map(({ cwd }) => realpath(cwd)));
   await writeJson(join(hostEnv.STEP_CODING_AGENT_DIR, 'trust.json'), Object.fromEntries(trusted.map(cwd => [cwd, true])));
   const fallback = await seedSession(unsupported, 'fallback');
-  model = await fixtureModel(stepRoot, { subagentNotifications: subagentsOnly, imageInput: imagesOnly });
   if (imagesOnly) report.sessionImages = await sessionImageScenario(projectA, projectB);
   else if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
   else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
   else if (loadOnly) await nativeLifecycles(projectA, projectB);
   else {
-    await command(join(windows, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
-      ['/nologo', '/target:exe', '/platform:x64', '/optimize+', `/out:${faultExecutable}`, faultSource],
-      { ...jobOptions, timeout: 120_000, env: hostEnv });
     host = new ResidentHost(bundle, true);
     report.hostPid = host.child.pid;
     await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
@@ -1416,20 +1511,44 @@ try {
   if (runDirs) {
     for (const entry of runDirs.filter(entry => entry.isDirectory())) {
       const folder = join(tracks, entry.name);
-      await cleanup('unblock any still-running fixture', () => writeFile(join(folder, 'release'), ''));
       for (const name of ['mcp.json', 'child.json']) await cleanup(`check ${name} ${entry.name}`, async () => {
         const member = await readJson(join(folder, name));
-        if (member) await wait(() => !alive(validProcess(member).pid), `fixture process ${member.pid} exit`);
+        if (!member) return;
+        validProcess(member);
+        assert.deepEqual({ pid: member.pid, nativeStarted: member.nativeStarted }, processObserver?.watched.get(member.pid),
+          'A fixture marker must match a process observed while live');
       });
     }
   }
-  if (!report.cleanupErrors) await cleanup('remove disposable profile', () => removeTestProfile(profile));
+  if (processObserver) {
+    const pending = new Map(processObserver.watched);
+    await cleanup('verify fixture process exits', async () => {
+      try {
+        await wait(async () => {
+          for (const member of pending.values()) if (await processObserver.exited(member)) pending.delete(member.pid);
+          return pending.size === 0;
+        }, 'registered fixture process handles to signal');
+      } catch (error) {
+        throw new Error(`${error.message}; unconfirmed identities: ${JSON.stringify([...pending.values()])}`);
+      }
+    });
+    report.fixtureProcesses = { observed: processObserver.watched.size, unconfirmed: pending.size };
+    if (pending.size && runDirs) {
+      // Emergency cleanup is not evidence of native retirement.
+      for (const entry of runDirs.filter(entry => entry.isDirectory()))
+        await cleanup('unblock a disposable fixture', () => writeFile(join(tracks, entry.name, 'release'), ''));
+    }
+    await cleanup('close native process observer', () => processObserver.close());
+  }
+  if (report.cleanupErrors) retainTestProfile(profile);
+  else await cleanup('remove disposable profile', () => removeTestProfile(profile));
   const modelErrors = model?.errors ?? [];
   report.hostExit = host?.exit;
   report.modelErrors = modelErrors;
   const verified = imagesOnly ? report.sessionImages?.v018Replay === true
     : subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
-    : loadOnly ? report.nativeLifecycles?.completed === 500
+    : loadOnly ? report.nativeLifecycles?.completed === 500 && report.processObserverControl?.staleIdentityRejected === true
+    && report.fixtureProcesses?.observed >= 502 // One MCP per lane plus the two observer controls.
     : reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3

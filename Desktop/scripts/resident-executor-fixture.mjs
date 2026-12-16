@@ -61,9 +61,10 @@ function sse(response, id) {
   return { delta, finish };
 }
 
-export async function fixtureModel(root, { subagentNotifications = false, imageInput = false } = {}) {
+export async function fixtureModel(root, { subagentNotifications = false, imageInput = false, observeProcess } = {}) {
   const requests = new Map();
   const errors = [];
+  const observerPath = observeProcess && `/fixture-process/${randomUUID()}`;
   const server = createServer(async (request, response) => {
     try {
       if (request.method === 'GET' && request.url === '/v1/models') {
@@ -71,12 +72,17 @@ export async function fixtureModel(root, { subagentNotifications = false, imageI
         return;
       }
       assert.equal(request.method, 'POST');
-      assert.equal(request.url, '/v1/chat/completions');
+      assert.ok(request.url === '/v1/chat/completions' || (observerPath && request.url === observerPath));
       assert.ok(request.headers.authorization === `Bearer ${fixtureKey}`, 'Only the synthetic fixture credential is allowed');
       let raw = '';
       for await (const part of request) {
         raw += part;
         assert.ok(raw.length < 8 * 1024 * 1024, 'Fixture model request too large');
+      }
+      if (observerPath && request.url === observerPath) {
+        const started = await observeProcess(JSON.parse(raw));
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(started));
+        return;
       }
       const { messages, model, tools } = JSON.parse(raw);
       assert.equal(model, 'fixture');
@@ -156,6 +162,7 @@ export async function fixtureModel(root, { subagentNotifications = false, imageI
   }
   return {
     errors,
+    observerUrl: observerPath && `http://127.0.0.1:${port}${observerPath}`,
     plan(lane, peer, name, options) {
       const id = `call_${randomUUID().replaceAll('-', '')}`;
       const prompt = options?.prompt ?? `Resident fixture ${name} ${id}`;
@@ -171,8 +178,8 @@ export async function fixtureModel(root, { subagentNotifications = false, imageI
   };
 }
 
-export function fixtureMcpDeclaration(tracks, name, version, cwd, executable = process.execPath) {
-  return { command: executable, cwd, args: [fixture, 'mcp', tracks, name, version] };
+export function fixtureMcpDeclaration(tracks, name, version, cwd, executable = process.execPath, observerUrl) {
+  return { command: executable, cwd, args: [fixture, 'mcp', tracks, name, version, ...(observerUrl ? [observerUrl] : [])] };
 }
 
 export async function seedFixtureSession(sessionRoot, cwd, name) {
@@ -201,6 +208,18 @@ function processBirth(nonce, port) {
     startedAt: Date.now() - Math.ceil(process.uptime() * 1000) - 2000, expiresAt: Date.now() + lifetimeMs };
 }
 
+async function observedBirth(birth, observerUrl) {
+  if (!observerUrl) return birth;
+  const response = await fetch(observerUrl, {
+    method: 'POST', headers: { authorization: `Bearer ${fixtureKey}` }, body: JSON.stringify(birth.pid),
+    signal: AbortSignal.timeout(15_000),
+  });
+  assert.equal(response.status, 200, 'Native fixture handle was not registered');
+  const nativeStarted = await response.json();
+  assert.match(nativeStarted, /^[1-9][0-9]*$/);
+  return { ...birth, nativeStarted };
+}
+
 // Use active listener/nonce proofs as well as Windows Job membership; neither
 // a stale PID file nor an unrelated process reusing the PID can pass a challenge.
 function proofListener(nonce) {
@@ -214,12 +233,13 @@ function proofListener(nonce) {
   });
 }
 
-async function runMcp(tracks, name, version) {
+async function runMcp(tracks, name, version, observerUrl) {
   const nonce = randomUUID();
   const path = join(tracks, nonce);
   const listener = proofListener(nonce);
   try {
-    const birth = { ...processBirth(nonce, await listen(listener)), cwd: process.cwd(), name, version };
+    const birth = { ...await observedBirth(processBirth(nonce, await listen(listener)), observerUrl),
+      cwd: process.cwd(), name, version };
     await mkdir(path);
     await writeJson(join(path, 'mcp.json'), birth, { flag: 'wx' });
     const close = async () => {
@@ -240,7 +260,8 @@ async function runMcp(tracks, name, version) {
         } else if (method === 'tools/call' && params.name === 'identify') {
           const pathToChild = join(path, 'child.json');
           if (!await readJson(pathToChild)) {
-            const child = spawn(process.execPath, [fixture, 'child', path, nonce], { stdio: 'ignore', windowsHide: true });
+            const child = spawn(process.execPath, [fixture, 'child', path, nonce, ...(observerUrl ? [observerUrl] : [])],
+              { stdio: 'ignore', windowsHide: true });
             child.on('error', error => { process.stderr.write(`${error.message}\n`); process.stdin.destroy(); });
             child.unref();
           }
@@ -258,10 +279,10 @@ async function runMcp(tracks, name, version) {
   } finally { listener.close(); }
 }
 
-async function runMcpChild(path, nonce) {
+async function runMcpChild(path, nonce, observerUrl) {
   const listener = proofListener(nonce);
   try {
-    const birth = processBirth(nonce, await listen(listener));
+    const birth = await observedBirth(processBirth(nonce, await listen(listener)), observerUrl);
     await writeJson(join(path, 'child.json'), birth, { flag: 'wx' });
     while (Date.now() < birth.expiresAt && await readOptional(join(path, 'release')) === undefined) await delay(100);
   } finally { listener.close(); }

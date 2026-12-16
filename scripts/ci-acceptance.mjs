@@ -331,7 +331,10 @@ export const localOnly = [
 ];
 
 // Platform-specific checks are covered by their native workflow, not Windows.
-export const platformOnly = { macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'] };
+export const platformOnly = {
+  macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'],
+  darwinCandidate: ['verify-darwin-resident-admission.mjs'],
+};
 
 // Every script is bounded, including assertion cleanup that never finishes.
 export const defaultAcceptanceTimeout = 300_000;

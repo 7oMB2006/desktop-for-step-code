@@ -98,22 +98,31 @@ jobs:
           ' "$EVIDENCE/darwin-shell-cleanup.json"
       - name: Check the Darwin crash-recovery ownership boundary (OS control only)
         if: matrix.target == 'darwin-arm64'
-        run: node scripts/ci-darwin-resident-ownership.mjs "$EVIDENCE/darwin-ownership-control.json"
-      - name: Build isolated v018 resident rollback control
-        if: matrix.target == 'win32-x64'
+        run: |
+          node scripts/ci-darwin-resident-ownership.mjs "$EVIDENCE/darwin-ownership-control.json"
+          swift -e 'import Virtualization; print(VZVirtualMachine.isSupported ? "true" : "false")' \
+            > "$EVIDENCE/darwin-virtualization-supported.txt"
+          grep -Ex 'true|false' "$EVIDENCE/darwin-virtualization-supported.txt"
+      - name: Build isolated v018 control resources
         run: |
           node scripts/ci-step-code.mjs fetch
-          node scripts/apply-step-code-desktop-patch.mjs Step-Code patches/v018/step-code-desktop-resident.patch
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            node scripts/apply-step-code-desktop-patch.mjs Step-Code patches/v018/step-code-desktop-resident.patch
+          else
+            node scripts/ci-step-code.mjs patch
+          fi
           cd Step-Code
           corepack pnpm install --frozen-lockfile
           corepack pnpm build:offline
-      - name: Build the unsigned Windows evaluation package
-        if: matrix.target == 'win32-x64'
+      - name: Build the unsigned native evaluation package
         working-directory: Desktop
-        env:
-          DESKTOP_RUNTIME_BASELINE: v018-resident
         run: |
           scratch="$(dirname "$CANDIDATE")"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export DESKTOP_RUNTIME_BASELINE=v018-resident
+          else
+            export DESKTOP_RUNTIME_BASELINE=v018
+          fi
           corepack pnpm install --frozen-lockfile
           node ../scripts/ci-electron-prebuild.mjs "$electron_config_cache"
           node node_modules/electron/install.js
@@ -122,6 +131,14 @@ jobs:
           node scripts/package-public-image-evaluation.mjs \
             "$CANDIDATE" "$scratch/dfsc-v018-control" "$scratch/dfsc-public-package"
           cp "$scratch/dfsc-public-package/package-integrity.json" "$EVIDENCE/package-integrity.json"
+      - name: Prove Darwin candidate refuses unqualified resident admission (packaged negative)
+        if: matrix.target == 'darwin-arm64'
+        working-directory: Desktop
+        run: |
+          scratch="$(dirname "$CANDIDATE")"
+          node scripts/verify-darwin-resident-admission.mjs \
+            "$scratch/dfsc-public-package/package/mac-arm64/DFSC Public Image Evaluation.app" \
+            "$EVIDENCE/package-integrity.json" "$EVIDENCE/darwin-resident-denial"
       - name: Exercise the Windows resident host from packaged resources
         if: matrix.target == 'win32-x64'
         working-directory: Desktop
@@ -165,6 +182,7 @@ jobs:
             ${{ runner.temp }}/dfsc-public-evidence/upstream-regressions.json
             ${{ runner.temp }}/dfsc-public-evidence/darwin-shell-cleanup.json
             ${{ runner.temp }}/dfsc-public-evidence/darwin-ownership-control.json
+            ${{ runner.temp }}/dfsc-public-evidence/darwin-virtualization-supported.txt
             ${{ runner.temp }}/dfsc-public-evidence/package-integrity.json
             ${{ runner.temp }}/dfsc-public-evidence/*/result.json
             ${{ runner.temp }}/dfsc-public-evidence/electron-session-isolation/failure.png

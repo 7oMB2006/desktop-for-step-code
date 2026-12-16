@@ -644,6 +644,16 @@ requires an independent peer to keep responding and reclaims the fixture
 using its own loopback channels. A passing control makes the limitation
 reproducible; it does **not** qualify the candidate Desktop runtime.
 
+The ARM64 workflow also builds a separate, unsigned public-source evaluation
+`.app` with the replayed bundle and v018 carrier resources. Its packaged
+Desktop entry rejects before profile initialization (whether or not the
+resident environment flag is set). Its bundled Node/CLI entry independently
+rejects resident stdio even with explicit test paths. The harness checks the
+replay, carrier, app and runtime identities and compares the isolated profile,
+home and project trees before and after each refusal. This is packaged
+**negative** evidence (`darwin-resident-denial/result.json`); the ordinary
+v018 package is tested separately and is not enrolled in the preview guard.
+
 Do not enable a Darwin resident route that can release the writer on
 `ESRCH` for a PID or group, or on a missing `ps` row. For unrestricted
 native subprocesses we still need a lifetime boundary independent of
@@ -655,6 +665,18 @@ when the monitor or its event stream is lost. An isolated execution
 environment would require explicit validation of filesystem, tool and
 service parity. Restricting evaluation to cooperative commands would not
 qualify the existing shell, MCP, browser and plugin scope.
+
+Virtualization.framework is one candidate for an OS-owned boundary, not a
+drop-in replacement. A Linux guest would need an explicit workspace and
+credential bridge, compatibility checks for Darwin toolchains, and proof that
+a lost controller cannot leave a guest or host-side bridge writing. A write
+lease cannot return on a lost reply: recovery must establish both guest
+termination and withdrawal of that generation's host-side write rights.
+The ARM64 job records `VZVirtualMachine.isSupported` as a capability only.
+A positive result would still not prove entitlement, guest launch, teardown,
+or parity. A native test host must be isolated from daily use and able to run
+the selected backend; a regular hosted runner's job duration is also
+insufficient for a 24-hour continuous soak.
 
 Until that boundary is available, macOS packaged resident approval,
 independent stop, crash and normal-exit reclamation and no-replay

@@ -205,6 +205,17 @@ import { isUserMessage } from '../src/user-message';
 import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
+const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
+const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
+const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
+const refuseResidentPackage = (message: string): never => {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+};
+// An explicit resident request must not fall back to a dedicated writer.
+if (process.platform === 'darwin' && (packagedResidentPreview || process.env.DFSC_RESIDENT_EXECUTOR === '1'))
+  refuseResidentPackage('Darwin resident execution refused: native writer retirement is unconfirmed');
+
 app.setName('Desktop for Step Code');
 registerPluginFrontendScheme();
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -213,9 +224,6 @@ if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplat
     { type: 'separator' }, { role: 'togglefullscreen' }] },
   { role: 'windowMenu' },
 ]));
-const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
-const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
-const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
 const runtimeSetup = (() => {
   try {
     const bytes = readFileSync(join(runtimeRoot, 'manifest.json'));
@@ -226,10 +234,6 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
-const refuseResidentPackage = (message: string): never => {
-  process.stderr.write(`${message}\n`);
-  process.exit(1);
-};
 const residentJobVerifier = join(runtimeRoot, 'windows-runtime-job.ps1');
 const residentDaily = (() => {
   try {

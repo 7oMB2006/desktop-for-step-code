@@ -1,4 +1,4 @@
-// Isolated, unsigned Windows evaluation only; does not use the shipping stager.
+// Isolated, unsigned evaluation only; never use this output for shipping.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cp, lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
@@ -10,7 +10,9 @@ import { sha256File, sha256Tree } from './verification-artifacts.mjs';
 
 const desktop = dirname(dirname(fileURLToPath(import.meta.url)));
 const [source, control, output, ...extra] = process.argv.slice(2);
-assert.ok(process.platform === 'win32' && process.arch === 'x64');
+const windows = process.platform === 'win32' && process.arch === 'x64';
+const darwin = process.platform === 'darwin' && process.arch === 'arm64';
+assert.ok(windows || darwin, 'Build natively on Windows x64 or macOS arm64');
 assert.ok(!extra.length && [source, control, output].every(path => path && isAbsolute(path)),
   'Usage: node scripts/package-public-image-evaluation.mjs <replayed built checkout> <v018 packaged resources/runtime> <new absolute output>');
 const [checkout, v018] = await Promise.all([realpath(source), realpath(control)]);
@@ -24,11 +26,15 @@ assert.equal(git('rev-parse', 'HEAD'), manifest.upstreamCommit);
 assert.equal(git('write-tree'), manifest.patchedTree);
 assert.equal(git('diff', '--name-only'), '');
 const runtimeManifest = JSON.parse(await readFile(join(v018, 'manifest.json'), 'utf8'));
+const carrierManifestSha256 = await sha256File(join(v018, 'manifest.json'));
 const baseline = JSON.parse(await readFile(join(desktop, '../patches/v018/manifest.json'), 'utf8'));
 assert.equal(runtimeManifest.commit, baseline.commit);
+assert.equal(runtimeManifest.platform, process.platform);
+assert.equal(runtimeManifest.arch, process.arch);
 assert.equal(runtimeManifest.entry, 'step/dist/bundle/step.js');
-assert.equal(await sha256File(join(v018, 'node/node.exe')), runtimeManifest.nodeSha256);
-assert.equal(await sha256File(join(v018, 'windows-resident-job.exe')), runtimeManifest.windowsResidentJobSha256);
+assert.equal(await sha256File(join(v018, 'node', windows ? 'node.exe' : 'node')), runtimeManifest.nodeSha256);
+if (windows)
+  assert.equal(await sha256File(join(v018, 'windows-resident-job.exe')), runtimeManifest.windowsResidentJobSha256);
 const candidateBundle = join(checkout, 'packages/coding-agent/dist/bundle');
 const candidateBundleSha256 = await sha256Tree(candidateBundle);
 const { name, version, author, license, type, main, description, build: config, devDependencies } =
@@ -38,7 +44,8 @@ const stage = join(target, 'build-app');
 await mkdir(stage);
 for (const name of ['dist', 'build', 'scripts'])
   await cp(join(desktop, name), join(stage, name), { recursive: true });
-await symlink(await realpath(join(desktop, 'terminal-runtime')), join(stage, 'terminal-runtime'), 'junction');
+if (windows) await symlink(await realpath(join(desktop, 'terminal-runtime')), join(stage, 'terminal-runtime'), 'junction');
+else await cp(join(desktop, 'terminal-runtime'), join(stage, 'terminal-runtime'), { recursive: true });
 const runtime = join(stage, 'runtime');
 await cp(v018, runtime, { recursive: true, filter: path => !contains(join(v018, 'step/dist/bundle'), path) });
 await cp(candidateBundle, join(runtime, 'step/dist/bundle'), { recursive: true });
@@ -55,11 +62,13 @@ for (const [entry, outfile, extra] of [
 }
 await writeFile(join(runtime, 'manifest.json'), JSON.stringify({
   commit: manifest.upstreamCommit, patchedTree: manifest.patchedTree, patchSha256: manifest.patchSha256,
-  platform: 'win32', arch: 'x64', entry: runtimeManifest.entry, nodeSha256: runtimeManifest.nodeSha256,
-  windowsResidentJobSha256: runtimeManifest.windowsResidentJobSha256,
+  platform: process.platform, arch: process.arch, entry: runtimeManifest.entry, nodeSha256: runtimeManifest.nodeSha256,
   // Expose only the evaluation features proven by this package, not v018's
   // entire feature manifest. Keep the preview guard on any launch.
-  patches: ['desktop-resident-executor-v1', 'desktop-async-startup', 'desktop-plugin-host-launch'],
+  ...(windows ? {
+    windowsResidentJobSha256: runtimeManifest.windowsResidentJobSha256,
+    patches: ['desktop-resident-executor-v1', 'desktop-async-startup', 'desktop-plugin-host-launch'],
+  } : { patches: [] }),
   evaluationOnly: true,
 }));
 await writeFile(join(stage, 'package.json'), JSON.stringify({
@@ -68,19 +77,23 @@ await writeFile(join(stage, 'package.json'), JSON.stringify({
 const packageOutput = join(target, 'package');
 const productName = 'DFSC Public Image Evaluation';
 await build({
-  projectDir: stage, targets: Platform.WINDOWS.createTarget('dir', Arch.x64), publish: 'never',
+  projectDir: stage, targets: windows ? Platform.WINDOWS.createTarget('dir', Arch.x64) : Platform.MAC.createTarget('dir', Arch.arm64),
+  publish: 'never',
   config: { ...config, productName, appId: 'community.stepcode.desktop.public-image-evaluation',
     publish: null, npmRebuild: false, electronDist: join(desktop, 'node_modules/electron/dist'),
     electronVersion: devDependencies.electron, directories: { output: packageOutput } },
 });
-const unpacked = join(packageOutput, 'win-unpacked');
-const resources = join(unpacked, 'resources');
+const unpacked = windows ? join(packageOutput, 'win-unpacked') : join(packageOutput, 'mac-arm64', `${productName}.app`);
+const resources = join(unpacked, windows ? 'resources' : 'Contents/Resources');
+const executable = join(unpacked, windows ? `${productName}.exe` : `Contents/MacOS/${productName}`);
 await assert.rejects(lstat(join(resources, 'app-update.yml')), { code: 'ENOENT' });
 assert.equal(await sha256Tree(join(resources, 'runtime/step/dist/bundle')), candidateBundleSha256);
 await writeFile(join(target, 'package-integrity.json'), JSON.stringify({
   candidate: manifest, candidateBundleSha256, electron: devDependencies.electron,
+  carrier: { commit: runtimeManifest.commit, platform: runtimeManifest.platform, arch: runtimeManifest.arch,
+    manifestSha256: carrierManifestSha256 },
   appAsarSha256: await sha256File(join(resources, 'app.asar')),
-  executableSha256: await sha256File(join(unpacked, `${productName}.exe`)),
+  executableSha256: await sha256File(executable),
   runtimeSha256: await sha256Tree(join(resources, 'runtime')),
 }, null, 2) + '\n');
-console.log(join(unpacked, `${productName}.exe`));
+console.log(executable);

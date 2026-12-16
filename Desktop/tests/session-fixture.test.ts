@@ -253,6 +253,16 @@ test('new-session acceptance awaits IPC draft persistence instead of browser Pro
   assert.equal(draftPolls, 1);
 });
 
+test('settings acceptance waits for the title switch save before asserting the snapshot and disk value', async () => {
+  const text = await readFile(new URL('../scripts/verify-settings-dialog.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(text, /waitForFunction\(\s*async\b/);
+  const toggle = text.indexOf('for (const enabled of [false, true])');
+  const settled = text.indexOf("return input?.checked === expected && !input.hasAttribute('aria-disabled');", toggle);
+  const snapshot = text.indexOf('assert.equal(saved, enabled);', settled);
+  const disk = text.indexOf("assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, enabled);", snapshot);
+  assert.ok(toggle >= 0 && toggle < settled && settled < snapshot && snapshot < disk);
+});
+
 test('new-session cleanup always awaits orderly shutdown and releases its loopback server', async () => {
   const source = ts.createSourceFile('verify-new-session.mjs',
     await readFile(new URL('../scripts/verify-new-session.mjs', import.meta.url), 'utf8'),

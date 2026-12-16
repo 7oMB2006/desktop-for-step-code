@@ -107,12 +107,13 @@ try {
     await tooltip.waitFor();
     for (const enabled of [false, true]) {
       await titleSwitch.setChecked(enabled);
-      // A snapshot can see the in-memory value while the atomic file replacement is still pending.
-      await page.waitForFunction(async expected => {
+      // The switch clears its saving state only after the preference IPC finishes writing.
+      await page.waitForFunction(expected => {
         const input = document.querySelector('[data-settings-anchor="auto-session-title"] input');
-        return input?.checked === expected && !input.hasAttribute('aria-disabled')
-          && (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles === expected;
+        return input?.checked === expected && !input.hasAttribute('aria-disabled');
       }, enabled);
+      const saved = await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles);
+      assert.equal(saved, enabled);
       assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, enabled);
     }
     const threshold = page.getByRole('spinbutton', { name: '触发比例百分比', exact: true });

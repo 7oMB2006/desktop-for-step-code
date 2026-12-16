@@ -20,7 +20,8 @@ application launch with no test profile and no acceptance mode is unchanged.
 | `foreground` | Only following the owner's approval for this run. Set `DESKTOP_ACCEPTANCE_FOREGROUND_APPROVAL` to a JSON object containing the current `machine` (hostname), `reason` and integer `estimatedMinutes`. The launcher checks the declaration; it does not grant permission. |
 | `isolated-ci` | Explicit GitHub-hosted CI only. Preserves existing native checks and the historical `DESKTOP_TEST_NO_FOCUS` behavior on those runners. It is not a local fallback. |
 
-The full `verify-electron`, tray, MiniChat, floating frontend
+The full `verify-electron`, tray, MiniChat, cross-repository
+`verify-plugin-broker-workflows`, floating frontend
 (`verify-plugin-frontends --floating` or Windows `--with-update`), installer,
 timing-sensitive packaged cold submission, and intentionally invalid resident
 startup probes require a visible-capable route.

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { catalystWebuiInput, projectCatalystSettings } from '../electron/catalyst-webui-settings';
 import type { UnconfiguredHostBinding } from '../electron/plugin-host-contract.mjs';
-import type { PluginConfiguration } from '../src/capabilities';
+import type { PluginConfiguration, PluginHostSourceChoice } from '../src/capabilities';
 
 const current: PluginConfiguration = {
   ref: 'installed', revision: 'current', configured: true, values: { provider: 'stepfun', runtime_directory: '/retained',
@@ -50,4 +50,14 @@ test('route saves require the current rendered account and the exact available m
   assert.throws(() => catalystWebuiInput(current, binding, {
     ...change, routing: { ...routing, models: { 'model.text': 'fixture-unsupported' } },
   }, choice), /invalid-configuration/u);
+});
+
+test('Catalyst only advertises exact Step 5 with positive catalog evidence on the supported route', () => {
+  const models = (account: PluginHostSourceChoice = choice) => projectCatalystSettings(current, binding, account).routing.capabilities
+    .find(row => row.id === 'model.text')!.models;
+  assert.deepEqual(models(), ['step-5-preview', 'step-3.7-flash']);
+  assert.deepEqual(models({ ...choice, step5Catalog: 'model-not-listed' }), models());
+  assert.deepEqual(models({ ...choice, step5Catalog: 'listed' }), ['step-5', ...models()]);
+  assert.ok(!projectCatalystSettings(current, binding, { ...choice, channel: 'api', step5Catalog: 'listed' })
+    .routing.capabilities.some(row => row.models.includes('step-5')));
 });

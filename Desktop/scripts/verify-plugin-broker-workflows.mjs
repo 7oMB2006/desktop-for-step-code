@@ -6,10 +6,13 @@ import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
 import { packageFingerprint } from '../electron/plugin-files.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { fixtureModel, seedFixtureSession, wait } from './resident-executor-fixture.mjs';
 import { restartIdleSessionFixture, submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 
+const visibleReason = 'Cross-repository plugin workbench acceptance with native menu and WebUI interactions';
+requireVisibleDesktop(visibleReason);
 const audioId = 'dfsc-stepaudio', catalystId = 'catalyst';
 const candidate = await realpath(process.env.DESKTOP_VERIFY_MAIN);
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT);
@@ -55,7 +58,8 @@ try {
   } });
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   for (const key of Object.keys(env)) if (/^ELECTRON_RUN_AS_NODE$|^DESKTOP_DEV_URL$|^(?:DFSC_)?STEP.*(?:KEY|TOKEN)$/iu.test(key)) delete env[key];
-  desktop = await electron.launch({ args: [candidate], cwd: candidate, env, timeout: 60000 });
+  desktop = await launchDesktopAcceptance(electron, { args: [candidate], cwd: candidate, env, timeout: 60000 },
+    { visibleReason });
   const main = await desktop.firstWindow();
   main.setDefaultTimeout(20000);
   assert.equal(await desktop.evaluate(({ app }) => app.getPath('userData')).then(realpath), profile);

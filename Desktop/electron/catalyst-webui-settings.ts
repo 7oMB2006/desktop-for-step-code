@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import type { PluginConfiguration, PluginConfigurationInput, PluginHostSourceChoice } from '../src/capabilities';
-import { stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
+import { STEP_5_MODEL, stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
 import { digest, optionalFile } from './plugin-files.mjs';
 import { parseHostIndependent, parseHostModels, type HostBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 
@@ -25,7 +25,8 @@ export function projectCatalystSettings(current: PluginConfiguration, binding: B
   const active = 'mode' in binding ? binding : undefined;
   const capabilities = binding.declaration.capabilities.map(id => ({
     id, independent: binding.declaration.independentCapabilities?.includes(id) === true,
-    models: choice ? stepHostModels(id).filter(model => !stepHostUnavailable(id, choice, model)) : [],
+    models: choice ? stepHostModels(id).filter(model => !stepHostUnavailable(id, choice, model)
+      && (model !== STEP_5_MODEL || choice.step5Catalog === 'listed')) : [],
   }));
   const writable = !active || active.mode === 'paused' || active.mode === 'follow'
     || active.mode === 'routed' && active.configurationCurrent;

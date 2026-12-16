@@ -212,6 +212,8 @@ export const localOnly = [
   'verify-managed-stepaudio-webui.mjs',
   // Actual pinned marketplace payloads; verified separately from the broker/unit fixtures.
   'verify-plugin-frontend-capabilities.mjs',
+  // Independent candidate packages and native menus require isolated CI or approved foreground.
+  'verify-plugin-broker-workflows.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',

@@ -830,7 +830,12 @@ async function hostSettingsAcceptance() {
         assert.ok(!poll, 'the independent consumer readiness check must be unique');
         poll = node;
       }
-      if (node.expression.getText(source) === 'electron.launch') launch = node;
+      assert.notEqual(node.expression.getText(source), 'electron.launch', 'native fixture must not bypass launch preflight');
+      if (node.expression.getText(source) === 'launchDesktopAcceptance') {
+        assert.ok(!launch, 'the guarded fixture launch must be unique');
+        assert.equal(node.arguments[0]?.getText(source), 'electron');
+        launch = node;
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -897,7 +902,7 @@ test('native host settings acceptance launches the selected source or packaged t
   for (const selected of [undefined, 'verified-packaged-app']) {
     const env = { DESKTOP_TEST_USER_DATA: 'isolated-profile' };
     const options = runInNewContext(`const executablePath = ${executable.getText(source)};
-      (${launch.arguments[0].getText(source)})`, {
+      (${launch.arguments[1].getText(source)})`, {
       process: { env: { DESKTOP_VERIFY_EXE: selected } }, env,
       resolve: (path: string) => path === '.' ? 'source-entry' : `normalized/${path}`,
     });

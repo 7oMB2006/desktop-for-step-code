@@ -487,19 +487,35 @@ export class CapabilityService {
           || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
           throw new Error('capability:configuration-consumer-conflict');
         if (!alive()) throw new Error('capability:stale');
+        if (!catalyst && body === undefined) return projectStepAudioSettings(current, binding);
         const choice = catalyst ? this.options.hostAccountChoice?.() : undefined;
-        const currentAccount = choice && this.options.selectHostAccount?.(choice.ticket);
-        const project = (config: typeof current, selection: typeof binding) => catalyst
-          ? projectCatalystSettings(config, selection, choice,
-            Boolean(currentAccount && 'mode' in selection && selection.account?.id === currentAccount.id))
-          : projectStepAudioSettings(config, selection);
-        if (body === undefined) return project(current, binding);
+        const withStep5Catalog = async (account: PluginHostSourceChoice): Promise<PluginHostSourceChoice | undefined> => {
+          const step5Catalog = this.options.hostStep5Status
+            ? await this.options.hostStep5Status(account.ticket) ?? 'listed' : 'account-catalog-missing';
+          if (!alive()) throw new Error('capability:stale');
+          if (this.options.selectHostAccount?.(account.ticket)) return { ...account, step5Catalog };
+        };
+        const project = (config: typeof current, selection: typeof binding, account?: PluginHostSourceChoice) => projectCatalystSettings(
+          config, selection, account, Boolean(account && 'mode' in selection && selection.account
+            && this.options.selectHostAccount?.(account.ticket)?.id === selection.account.id));
+        const step5Choice = choice && this.options.hostAvailable?.() && binding.declaration.capabilities
+          .some(id => !stepHostUnavailable(id, choice, STEP_5_MODEL)) ? choice : undefined;
+        if (body === undefined) return project(current, binding, step5Choice ? await withStep5Catalog(step5Choice) : choice);
         if (!this.runtimeAvailable || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
           throw new Error('capability:update-recovery-required');
         if (catalyst) {
           const { configuration, routing } = catalystWebuiInput(current, binding, body, choice);
+          const currentAccount = choice && this.options.selectHostAccount?.(choice.ticket);
           if (!alive() || routing?.needsAccount && !currentAccount) throw new Error('capability:stale-configuration');
           if (routing && !this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
+          let verifiedChoice = choice;
+          if (step5Choice) {
+            verifiedChoice = await withStep5Catalog(step5Choice);
+            if (routing?.needsAccount && !verifiedChoice) throw new Error('capability:stale-configuration');
+            if (routing && Object.values(routing.models).includes(STEP_5_MODEL) && verifiedChoice?.step5Catalog !== 'listed')
+              throw new Error(`capability:${verifiedChoice?.step5Catalog ?? 'account-catalog-missing'}`);
+          }
+          if (!alive()) throw new Error('capability:stale');
           const restore = !routing && 'mode' in binding && binding.mode === 'routed' && binding.configurationCurrent ? binding : undefined;
           this.options.beforePluginMutation?.(descriptor.instance);
           const saved = await this.configurations.save(descriptor, configuration);
@@ -511,7 +527,7 @@ export class CapabilityService {
             models: routing?.models ?? restore?.models,
             independentCapabilities: routing?.independentCapabilities ?? restore?.independentCapabilities,
           }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
-          return project(saved, next);
+          return project(saved, next, verifiedChoice);
         }
         const input = stepAudioWebuiInput(current, binding, body);
         if (!alive()) throw new Error('capability:stale');

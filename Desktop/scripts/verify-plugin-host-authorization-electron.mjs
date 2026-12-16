@@ -139,6 +139,24 @@ let ref;
 const settings = () => page.evaluate(ref => window.desktop.pluginHostSettings({ ref }), ref);
 const confirmationTitle = '允许插件使用已选额度账户？';
 const confirmation = () => page.getByRole('dialog', { name: confirmationTitle, exact: true });
+const capture = async name => {
+  if (process.env.DESKTOP_ACCEPTANCE_MODE && process.env.DESKTOP_ACCEPTANCE_MODE !== 'background')
+    return page.screenshot({ path: join(output, name) });
+  const png = await app.evaluate(async ({ BrowserWindow }, url) => {
+    const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === url);
+    if (!window || window.isVisible() || window.isFocused()) throw new Error('Expected a hidden authorization window');
+    let timer;
+    try {
+      const image = await Promise.race([
+        window.webContents.capturePage(undefined, { stayHidden: true }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Hidden page capture timed out')), 10000); }),
+      ]);
+      if (image.isEmpty() || window.isVisible() || window.isFocused()) throw new Error('Hidden page capture failed');
+      return image.toPNG().toString('base64');
+    } finally { clearTimeout(timer); }
+  }, page.url());
+  await writeFile(join(output, name), Buffer.from(png, 'base64'));
+};
 const assertPrivate = value => assert.doesNotMatch(JSON.stringify(value),
   /isolated-host-account-|DFSC_INDEPENDENT_PLUGIN|dfsc-launch-v1|DFSC_LAUNCH_CONTEXT|declarationHash|executionHash|"broker"|"token"/);
 try {
@@ -217,7 +235,7 @@ try {
   assert.match(await confirmation().innerText(), /开放平台 API（按量计费）.*cn/s);
   assert.match(await confirmation().innerText(), /插件提供的文字.*可能产生按量费用/s);
   assert.deepEqual(calls, []);
-  await page.screenshot({ path: join(output, 'confirmation-cn.png') });
+  await capture('confirmation-cn.png');
   await confirmation().getByRole('button', { name: '取消', exact: true }).click();
   assert.match(JSON.stringify(await result(pending)), /dfsc-host:DENIED/);
   assert.deepEqual(calls, []);
@@ -330,7 +348,7 @@ try {
   await confirmation().waitFor();
   assert.match(await confirmation().innerText(), /开放平台 API（按量计费）.*oversea/s);
   assert.equal(calls.length, 3, 'Replacement account is not invoked before its own approval');
-  await page.screenshot({ path: join(output, 'confirmation-oversea.png') });
+  await capture('confirmation-oversea.png');
   await confirmation().getByRole('button', { name: '确认', exact: true }).click();
   assert.match(JSON.stringify(await result(pending)), /Isolated summary: new-account/);
   assert.deepEqual(calls.map(call => call.region), ['cn', 'cn', 'cn', 'oversea']);
@@ -340,7 +358,7 @@ try {
   console.log('Production Electron authorization passed: real SDK/native consumer, versioned confirmation and reload restoration, production denial/approval, MCP pending/in-flight cancellation, per-launch reuse and account replacement. Only isolated loopback provider requests were made; no real account or paid model.');
 } catch (error) {
   console.error(`Host authorization failure during ${phase}`);
-  if (page && !page.isClosed()) await page.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  if (page && !page.isClosed()) await capture('failure.png').catch(() => {});
   throw error;
 } finally {
   try { if (app) await closeDesktopFixtureAndWait(app); }

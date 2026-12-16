@@ -204,6 +204,7 @@ async function verify() {
   const pkg = await realpath(join(output, 'package'));
   const exe = await realpath(join(pkg, 'win-unpacked', executableName));
   const integrity = JSON.parse(await readFile(join(output, 'package-integrity.json'), 'utf8'));
+  assert.equal(integrity.acceptanceContract, 'dfsc-desktop-acceptance-v1', 'Do not run an old resident launcher on a work desktop');
   const asar = join(dirname(exe), 'resources', 'app.asar');
   assert.equal(await hash(exe), integrity.sha256);
   assert.equal(await hash(asar), integrity.appAsarSha256);

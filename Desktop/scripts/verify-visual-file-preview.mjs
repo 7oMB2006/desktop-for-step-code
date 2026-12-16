@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -31,13 +32,13 @@ const errors = [];
 try {
   const pickedBytes = createDocx({ external, imageExtension: 'png', drawingImage: png });
   await writeFile(picked, pickedBytes);
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow();
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1500, 900);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1500, 900);
   });
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
   const snapshot = await prepareSessionFixture(page);

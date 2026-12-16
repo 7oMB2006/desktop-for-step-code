@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
@@ -9,6 +10,7 @@ import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const output = resolve(process.env.DESKTOP_PREVIEW_OUTPUT ?? 'test-results/tool-status-preview');
 await mkdir(output, { recursive: true });
+requireVisibleDesktop('Interactive startup-status preview');
 const profile = await mkdtemp(join(output, 'profile-'));
 const project = join(profile, 'project'), root = join(profile, 'step-runtime');
 await mkdir(project);
@@ -74,7 +76,7 @@ await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture
 try {
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
-  app = await electron.launch({ args: [resolve('.')], env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { args: [resolve('.')], env, timeout: 60000 });
   const page = await app.firstWindow();
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];

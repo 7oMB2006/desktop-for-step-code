@@ -45,6 +45,7 @@ type FixtureOptions = {
   error?: unknown;
   window?: boolean;
   background?: boolean;
+  legacyNoFocus?: boolean;
   cancelled?: boolean;
   frontendStarted?: boolean;
 };
@@ -56,7 +57,8 @@ function mainFixture(options: FixtureOptions = {}) {
   const quit = new Promise<void>(resolve => { state.finish = resolve; });
   const create = new Function('state', 'capabilityFailureCode', 'startupPluginUpdateRecoveryNotice', javascript(`
     let startupFailure = 'INIT_FAILED', quitting = false, quitPending = false;
-    const startupCancelled = Boolean(state.cancelled), backgroundAcceptance = Boolean(state.background);
+    const startupCancelled = Boolean(state.cancelled);
+    const noAcceptanceFocus = Boolean(state.background || state.legacyNoFocus);
     const startupWindow = state.window === false ? undefined : {
       active: true, fail(code) { state.failures.push(code); },
     };
@@ -123,13 +125,13 @@ test('other startup recovery errors stay generic and successful recovery continu
 });
 
 test('the native fallback uses the same safe notice and retains headless shutdown', async () => {
-  for (const background of [false, true]) {
+  for (const mode of [{}, { background: true }, { legacyNoFocus: true }]) {
     const error = Object.assign(new Error('C:\\private\\secret-config'), { code: 'update-recovery-required' });
-    const f = mainFixture({ failAt: 'recover', error, window: false, background });
+    const f = mainFixture({ failAt: 'recover', error, window: false, ...mode });
     await f.run();
     await f.quit;
     assert.deepEqual(f.state.failures, []);
-    assert.deepEqual(f.state.dialogs, background ? [] : [startupPluginUpdateRecoveryNotice]);
+    assert.deepEqual(f.state.dialogs, mode.background || mode.legacyNoFocus ? [] : [startupPluginUpdateRecoveryNotice]);
     assert.equal(f.state.logs[0][1], error);
     assert.equal(f.state.lanStops, 1);
   }

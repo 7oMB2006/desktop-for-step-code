@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { mkdtemp, retainTestProfile } from './test-profile.mjs';
 import { settleLayout } from './settle-layout.mjs';
-import { prepareSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { prepareSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { previewPdf } from './file-preview-fixtures.mjs';
 import { createDocx, png } from '../tests/fixtures/docx-preview.mjs';
 
@@ -54,7 +55,7 @@ let app, page, result, server;
 let stage = 'startup';
 try {
   const network = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
-  app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [resolve('.')]), network], env, timeout: 60000 });
   page = await app.firstWindow();
   page.setDefaultTimeout(10000);
@@ -68,7 +69,10 @@ try {
   assert.equal(launch.focusable, false);
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1500, 880);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1500, 880);
   });
   await page.locator('.connection .online').waitFor({ state: 'attached', timeout: 60000 });
   const snapshot = await prepareSessionFixture(page);
@@ -393,13 +397,19 @@ try {
   assert.equal(await identity.textContent(), 'brief.pdf');
   assert.equal(await page.evaluate(async grantId => (await window.desktop.fileOpen({ grantId }, 'preview')).destination,
     oldGrant), 'preview');
-  await page.locator('.new-chat').click();
-  await waitForSessionFixtureSnapshot(page, value => Boolean(value.draftId && !value.runtimeId),
-    'the new conversation draft', 10000);
-  // The IPC snapshot can reach the test before React closes the old owner's panel.
-  await waitForNewSessionButton(page);
-  await panel.waitFor({ state: 'hidden' });
-  await rail.and(page.locator('[aria-pressed="false"]')).click();
+  const oldPanel = await panel.elementHandle();
+  try {
+    const newChat = page.locator('.new-chat');
+    await newChat.click();
+    await waitForSessionFixtureSnapshot(page, value => Boolean(value.draftId && !value.runtimeId),
+      'the new conversation draft', 10000);
+    // The main-process draft can become observable before React replaces the preview surface.
+    await page.waitForFunction(node => !node.isConnected && document.querySelector('.new-chat')?.disabled === false, oldPanel);
+    await panel.waitFor({ state: 'hidden' });
+    await rail.and(page.locator('[aria-pressed="false"]')).click();
+  } finally {
+    await oldPanel.dispose();
+  }
   await panel.locator('.file-preview-empty').waitFor();
   await assert.rejects(page.evaluate(grantId => window.desktop.fileOpen({ grantId }, 'preview'), oldGrant), /Unknown file permission/);
   if (windows) {

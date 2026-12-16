@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { mkdtemp } from './test-profile.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-github-workspace-')));
@@ -23,13 +24,16 @@ let app, page;
 let phase = 'launch';
 const errors = [];
 try {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
+  app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE
     ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow, ipcMain }, { project, head, base, repository }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1170, 850);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1170, 850);
     const fixture = { installed: false, enabled: false, accounts: [], selected: undefined, calls: [], staged: null, receipts: [],
       requiredState: 'failed', includeMergeProof: true };
     globalThis.githubWorkspaceFixture = fixture;

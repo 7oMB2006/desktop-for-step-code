@@ -29,6 +29,12 @@
 - Reproduce the smallest relevant check on the failing platform and in the failing mode. A source pass does not verify a packaged failure.
 - Report targeted results separately from required CI. Follow `docs/CI.md` for reruns and candidate reuse; do not weaken acceptance gates to obtain green CI.
 
+## Desktop Automation
+
+- Development and acceptance automation must run in the background by default: do not show test windows, take desktop focus, move the physical pointer, or send system-wide input. Run ordinary GUI development launches only when requested. Use an isolated test profile and the background acceptance launcher; minimizing, making a window transparent, or hiding it after launch does not count.
+- Tests requiring native dialogs, a visible desktop, OS focus, or physical input must declare that requirement and refuse an accidental launch. Obtain the owner's explicit approval for this run before using their desktop, naming the machine, reason and estimated duration. A mode flag is not authorization.
+- If background operation is unsupported, stop and report it or use an isolated CI runner with no user's desktop attached. Do not switch to foreground automatically, skip required assertions, or report weaker evidence as equivalent. GitHub-hosted native CI may explicitly retain its isolated interactive coverage; local shells and self-hosted runners do not inherit that allowance.
+
 ## Windows Package Handoff
 
 - Follow `docs/ARTIFACT_LIFECYCLE.md` for generated profiles, scratch output, retained evidence and preview-package ownership. Honor locally configured package retention, protect actively referenced or explicitly retained packages, and obtain authorization before deleting older artifacts.

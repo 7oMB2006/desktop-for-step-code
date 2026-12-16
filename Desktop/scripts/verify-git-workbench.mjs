@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { mkdtemp } from './test-profile.mjs';
 
 const exec = promisify(execFile);
@@ -66,14 +67,16 @@ let phase = 'workbench launch';
 const checks = [];
 const errors = [];
 try {
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow, dialog }) => {
     const main = BrowserWindow.getAllWindows()[0];
-    main.setOpacity(0);
-    main.setIgnoreMouseEvents(true);
-    main.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      main.setOpacity(0);
+      main.setIgnoreMouseEvents(true);
+      main.showInactive();
+    }
     main.setSize(1380, 870);
     globalThis.gitFixture = { calls: [], mode: 'cancel', finish: null };
     dialog.showMessageBox = async (...args) => {

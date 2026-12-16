@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -26,6 +27,7 @@ assert.ok([withUpdate, withTextWorkbench, withFloating, withRightRail, withRight
   'Run --with-update, --text-workbench, --floating, --right-rail, and --right-rail-update separately.');
 assert.ok(!withFloating || windows, '--floating requires an interactive Windows desktop.');
 const checkFloating = windows && (withFloating || withUpdate);
+if (checkFloating) requireVisibleDesktop('Native floating window shape, visibility and z-order');
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-frontend-acceptance-')));
 const market = join(profile, marketName);
 const source = join(market, id);
@@ -156,7 +158,7 @@ async function boot() {
   for (const key of ['ELECTRON_RUN_AS_NODE', 'DESKTOP_DEV_URL', 'STEP_API_KEY', 'STEPFUN_API_KEY', 'DFSC_STEP_PLAN_API_KEY']) {
     delete env[key];
   }
-  desktop = await electron.launch({
+  desktop = await launchDesktopAcceptance(electron, {
     ...(executablePath ? { executablePath } : { args: [resolve(process.env.DESKTOP_VERIFY_MAIN ?? desktopRoot)] }),
     ...(process.env.DESKTOP_VERIFY_CWD ? { cwd: process.env.DESKTOP_VERIFY_CWD } : {}),
     env, timeout: 60000,
@@ -186,15 +188,16 @@ async function boot() {
   await main.getByRole('button', { name: 'Plugin marketplace', exact: true }).waitFor();
   await until('a proposal owning the browser right panel', () =>
     main.evaluate(async () => Boolean((await window.desktop.browserList()).owner)));
-  // The dock does not render into a hidden main window. Only reveal this verified, non-focusable fixture.
-  const fixtureWindow = await desktop.browserWindow(main);
-  await fixtureWindow.evaluate(window => {
-    if (window.isFocusable()) throw new Error('Frontend fixture window must not take focus');
-    if (process.platform === 'win32') window.setSkipTaskbar(true);
-    window.showInactive();
-  });
-  await until('the isolated native panel fixture to be visible without focus', () =>
-    fixtureWindow.evaluate(window => window.isVisible() && !window.isFocused()));
+  if (await desktop.evaluate(() => process.env.DESKTOP_ACCEPTANCE_MODE !== 'background')) {
+    const fixtureWindow = await desktop.browserWindow(main);
+    await fixtureWindow.evaluate(window => {
+      if (window.isFocusable()) throw new Error('Frontend fixture window must not take focus');
+      if (process.platform === 'win32') window.setSkipTaskbar(true);
+      window.showInactive();
+    });
+    await until('the isolated native panel fixture to be visible without focus', () =>
+      fixtureWindow.evaluate(window => window.isVisible() && !window.isFocused()));
+  }
 }
 
 const marketplaceButton = () => main.getByRole('button', { name: 'Plugin marketplace', exact: true });

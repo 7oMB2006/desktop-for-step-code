@@ -200,9 +200,12 @@ $env:CI_WINDOWS_GROUP = 'interface' # or sessions / runtime
 node scripts/ci-windows.mjs --list
 ```
 
-After building and staging the runtime in a Windows checkout, remove `--list`
-to run that group. Do not run multiple groups on the same interactive desktop:
-separate user-data directories alone do not isolate clipboard and window focus.
+The full groups include native desktop checks. The GitHub-hosted jobs explicitly
+use `DESKTOP_ACCEPTANCE_MODE=isolated-ci`; the same switch does not opt a local
+shell or self-hosted runner into visible execution. On a working desktop use the
+individual, background-capable scripts described in
+[Desktop acceptance modes](DESKTOP_ACCEPTANCE.md). Do not run multiple native
+groups on the same interactive desktop: profiles do not isolate clipboard or focus.
 
 The October 13 serial baseline runs `38341876201` and `38336441946` took about
 14m43s and 15m16s. The first spent 11m06s in serial Electron acceptance.

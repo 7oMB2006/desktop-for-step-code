@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -177,7 +178,7 @@ const shot = async (filename, dialogName = 'Plugin update') => {
   screenshots.push(filename);
 };
 const launch = async () => {
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     ...(executablePath ? { executablePath, args: [] } : { args: [entry ?? executionRoot] }),
     cwd: executionRoot, env, timeout: 60000,
   });
@@ -186,7 +187,7 @@ const launch = async () => {
   page.setDefaultTimeout(30000);
   await app.evaluate(({ BrowserWindow, dialog }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1440, 960);
     dialog.showMessageBox = async () => ({ response: 1 });
   });
   ownerPid = await app.evaluate(() => process.pid);

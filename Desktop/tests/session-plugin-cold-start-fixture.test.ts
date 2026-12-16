@@ -39,13 +39,15 @@ test('cold-start fixture persists the host selection and duplicates a functional
 
 test('cold-start acceptance never warms the capability catalog or diagnostic before measuring interaction', async () => {
   const source = await readFile(new URL('../scripts/verify-session-plugin-cold-start.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /capabilityCatalog\s*\(|diagnose-plugin-startup|await\s+configure\s*\(/);
+  assert.doesNotMatch(source, /capabilityCatalog\s*\(|diagnose-plugin-startup|await\s+configure\s*\(|electron\.launch\s*\(/);
   const setup = source.indexOf('fixture = await createColdStartPluginFixture');
-  const launch = source.indexOf('app = await electron.launch');
+  const launch = source.indexOf('app = await launchDesktopAcceptance(electron,');
   const interaction = source.indexOf('entry.interactionStartedMs = elapsed()');
   const click = source.indexOf('await target.click()');
   const reply = source.indexOf('entry.replyReceivedMs = elapsed()');
   assert.ok(setup >= 0 && setup < launch && launch < interaction && interaction < click && click < reply);
+  assert.match(source.slice(launch, interaction),
+    /onLaunch: \(\) => \{\s*launched = performance\.now\(\);\s*entry\.launchStartedAt = new Date\(\)\.toISOString\(\);/);
   assert.match(source, /entry\.appReadyObservedMs = elapsed\(\)/);
   assert.match(source, /entry\.firstActionableMs = elapsed\(\)/);
   assert.match(source, /entry\.runtimeStartupTiming = answered\.runtimeStartupTiming/);

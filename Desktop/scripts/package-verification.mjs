@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
 import { inventoryFiles, sha256 as hash, sha256Tree } from './verification-artifacts.mjs';
+import { acceptanceContract } from '../electron/acceptance-mode.mjs';
 
 const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = dirname(desktop);
@@ -135,6 +136,8 @@ const resources = join(packageOutput, 'win-unpacked/resources');
 const appAsar = join(resources, 'app.asar');
 const { extractFile } = require('@electron/asar');
 const packagedMetadata = JSON.parse(extractFile(appAsar, 'package.json').toString());
+assert.ok(extractFile(appAsar, packagedMetadata.main).includes(Buffer.from(`"${acceptanceContract}"`)),
+  'Packaged app must implement the desktop acceptance launch contract');
 assert.equal(packagedMetadata.dfscResidentPreview, preview ? true : undefined,
   'Packaged preview profile guard must not depend on the staged runtime');
 assert.deepEqual(packagedMetadata.dfscResidentCandidate, candidateMetadata, 'Packaged resident candidate authorization');
@@ -176,6 +179,7 @@ if (preview) {
 }
 await writeFile(join(output, 'package-integrity.json'), JSON.stringify({
   ...artifactRecord, sha256, appAsarSha256: hash(await readFile(appAsar)), stepBundleSha256, stepBundleTreeSha256, runtimeTreeSha256,
+  acceptanceContract,
   desktopFiles: Object.keys(built).length, helpers: Object.keys(helpers).length,
   ...(preview ? { launcherFiles } : candidate ? { residentCandidate: candidateMetadata } : {}),
   runtimePin: manifest.commit, scope: 'File integrity only; application behavior is verified separately.',

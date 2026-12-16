@@ -115,6 +115,7 @@ jobs:
         working-directory: Desktop
         timeout-minutes: 12
         env:
+          DESKTOP_ACCEPTANCE_MODE: isolated-ci
           DFSC_CANDIDATE_DIRECTORY: ${{ steps.candidate.outputs.directory }}
         run: |
           node ../scripts/ci-windows-git-package.mjs smoke "$env:DFSC_CANDIDATE_DIRECTORY" "$env:DFSC_CANDIDATE_SHA"

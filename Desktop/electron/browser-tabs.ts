@@ -43,7 +43,7 @@ export class BrowserTabs {
   readonly profilesReady = this.profiles.restore();
 
   constructor(private window: BrowserWindow, private emit: (event: BrowserEvent) => void,
-    private language: () => 'zh' | 'en', private currentOwner: () => string) {
+    private language: () => 'zh' | 'en', private currentOwner: () => string, private hidden = false) {
     this.owner = currentOwner();
     for (const profile of ['personal', 'agent'] as const) {
       const browserSession = session.fromPartition(partitions[profile]);
@@ -395,9 +395,9 @@ export class BrowserTabs {
       nodeIntegration: false, nodeIntegrationInSubFrames: false,
       contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false,
       navigateOnDragDrop: false,
-      disableDialogs: Boolean(automationScope),
+      disableDialogs: this.hidden || Boolean(automationScope),
       backgroundThrottling: Boolean(automationScope)
-        || !(process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA)),
+        || !(this.hidden || process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA)),
     } });
     const tab: Tab = { view, owner, navigation: 0, document: 0, faviconRevision: 0, previewOrigin, automationScope, info: { id, title: '', url: 'about:blank', loading: false, profile,
       canGoBack: false, canGoForward: false, zoom: 1, localFile: local?.path } };
@@ -519,7 +519,7 @@ export class BrowserTabs {
       const primary = process.platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta;
       if (input.type !== 'keyDown' || !primary || input.alt) return;
       const key = input.key.toLowerCase();
-      if (key === 'l') { event.preventDefault(); this.emit({ type: 'address', context: this.context }); this.window.webContents.focus(); }
+      if (key === 'l') { event.preventDefault(); this.emit({ type: 'address', context: this.context }); if (!this.hidden) this.window.webContents.focus(); }
       else if (key === 't') { event.preventDefault(); this.fromTab(tab); }
       else if (key === 'w') { event.preventDefault(); this.close(id); }
       else if (key === 'r') { event.preventDefault(); void this.action(id, 'reload'); }
@@ -558,7 +558,7 @@ export class BrowserTabs {
         if (this.tabs.get(id) === tab && !contents.isDestroyed()) return this.load(tab, url);
       });
     } else if (url !== 'about:blank') tab.initialLoad = this.load(tab, url);
-    else if (activate && this.bounds) { this.window.webContents.focus(); this.emit({ type: 'address', context: this.context }); }
+    else if (activate && this.bounds) { if (!this.hidden) this.window.webContents.focus(); this.emit({ type: 'address', context: this.context }); }
     this.render();
     return tab;
   }

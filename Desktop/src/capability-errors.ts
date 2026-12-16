@@ -1,7 +1,21 @@
+import type { StepHostUnavailable } from './step-host-catalog';
+
+export const stepHostUnavailableLabels: Record<StepHostUnavailable, [string, string]> = {
+  'channel-unconfirmed': ['当前渠道未确认支持此模型', 'This model is not confirmed for this channel'],
+  'region-unconfirmed': ['当前地区未确认支持此模型', 'This model is not confirmed for this region'],
+  'model-not-adapted': ['DFSC 尚未为此能力适配该模型', 'DFSC has not integrated this model for this capability'],
+  'model-not-selected': ['未选择插件模型', 'No plugin model selected'],
+  'model-not-listed': ['当前账户目录未列出 step-5', 'step-5 is not listed for this account'],
+  'account-catalog-denied': ['当前账户未获准读取模型目录', 'This account was not authorized to read the model catalog'],
+  'account-catalog-missing': ['当前渠道未提供可核验的账户模型目录', 'No verifiable account model catalog on this route'],
+  'account-catalog-failed': ['无法读取账户模型目录', 'Could not read the account model catalog'],
+};
+
 export function capabilityErrorText(error: unknown, zh: boolean) {
   const message = String(error instanceof Error ? error.message : error);
   const code = /capability:([a-z-]+)/u.exec(message)?.[1];
   const messages: Record<string, [string, string]> = {
+    ...stepHostUnavailableLabels,
     'invalid-input': ['输入无效，请检查名称、来源和内容。', 'Invalid input. Check the name, source and content.'],
     'already-exists': ['同名资源已存在，未覆盖已有内容。', 'This resource already exists. Existing files were not replaced.'],
     'not-found': ['资源已变化或不存在，请刷新后重试。', 'The resource changed or no longer exists. Refresh and retry.'],

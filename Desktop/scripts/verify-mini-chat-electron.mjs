@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -103,7 +104,8 @@ const executablePath = process.env.DESKTOP_VERIFY_EXE;
 let app, mini;
 const errors = [];
 try {
-  app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+  requireVisibleDesktop('Native MiniChat show, hide and placement');
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'],
     env, timeout: 60000 });

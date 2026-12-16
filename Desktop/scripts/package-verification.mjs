@@ -118,7 +118,8 @@ for (const path of [...new Set(files)]) sourceHashes[path] = hash(await readFile
 const receipt = {
   kind: candidate ? 'local-unpublished-unsigned-resident-candidate' : 'local-unpublished-unsigned-verification',
   builtAt: new Date().toISOString(),
-  desktopBase: git('rev-parse', 'HEAD'), includesUncommittedChanges: !resident,
+  desktopBase: git('rev-parse', 'HEAD'),
+  includesUncommittedChanges: git('status', '--porcelain=v1', resident ? '--untracked-files=no' : '--untracked-files=all') !== '',
   runtime: manifest, desktopRuntimeHelpers: helpers, stepBundleTreeSha256, runtimeTreeSha256,
   ...(candidate ? { residentCandidate: candidateMetadata } : {}),
   sourceHashes, distHashes: built,

@@ -11,6 +11,7 @@ const entries = [
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
   ['browser', 'browser-profiles', '浏览器资料', 'Browser profiles', 'Cookie 登录 站点数据 sign-in storage'],
   ['browser', 'browser-presets', 'Agent 打开预设', 'Agent opening presets', '匿名 会话 站点 anonymous website'],
+  ['github', 'github-accounts', 'GitHub 账户', 'GitHub accounts', '令牌 连接 断开 重连 token credentials connect reconnect disconnect'],
   ['subagents', '', '子代理模型', 'Subagent models', '自定义 角色 提示词 内置角色 思考强度 agent role model tools thinking effort'],
   ['hooks', 'hook-rules', 'Hook 规则', 'Hook rules', '钩子 自动化 项目授权 插件 工具进度 本地提醒 automation project plugin progress notification'],
   ['hooks', 'hook-import', '导入项目 Hooks', 'Import project Hooks', '钩子 导入 预览 工作区 workspace preview'],

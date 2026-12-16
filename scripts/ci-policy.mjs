@@ -54,6 +54,13 @@ export function docsOnly(paths) {
   return paths.length > 0 && paths.every(isDocumentation);
 }
 
+export function githubMarketplaceChanged(paths) {
+  return paths.some(path => path.startsWith('.github/actions/verify-github-marketplace-https/')
+    || path.startsWith('github-marketplace/plugins/dfsc-github/')
+    || path === 'Desktop/scripts/verify-github-workspace.mjs'
+    || /^Desktop\/(?:(?:electron|tests)\/github-|src\/(?:GitHub|github-))/u.test(path));
+}
+
 export function checkConclusion(results) {
   const route = results?.changes?.outputs?.['docs-only'];
   const expected = ['changes', 'documentation', ...windowsGroups.map(group => `windows-${group}`)];
@@ -73,7 +80,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const { BASE_SHA, HEAD_SHA, GITHUB_OUTPUT } = process.env;
     if (!GITHUB_OUTPUT) throw new Error('Missing classification output');
     if (process.env.CI_EVENT_NAME && process.env.CI_EVENT_NAME !== 'pull_request') {
-      appendFileSync(GITHUB_OUTPUT, 'docs-only=false\n');
+      appendFileSync(GITHUB_OUTPUT, 'docs-only=false\ngithub-marketplace-https=false\n');
       console.log('Non-PR event: full integration');
     } else {
       if (![BASE_SHA, HEAD_SHA].every(value => /^[a-f0-9]{40}$/.test(value ?? ''))) {
@@ -82,7 +89,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const output = execFileSync('git', ['diff', '--name-status', '-z', '-M', `${BASE_SHA}...${HEAD_SHA}`], { encoding: 'utf8' });
       const paths = changedPaths(output);
       const route = docsOnly(paths);
-      appendFileSync(GITHUB_OUTPUT, `docs-only=${route}\n`);
+      appendFileSync(GITHUB_OUTPUT, `docs-only=${route}\ngithub-marketplace-https=${githubMarketplaceChanged(paths)}\n`);
       console.log(`${paths.length} changed paths: ${route ? 'documentation checks' : 'full integration'}`);
     }
   } else if (process.argv[2] === 'shared-receipt') {

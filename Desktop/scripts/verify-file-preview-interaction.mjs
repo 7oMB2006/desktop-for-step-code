@@ -393,6 +393,10 @@ try {
   await drop([pdf]);
   await page.waitForFunction(() => Boolean(window.fixtureFileDrop?.files.length));
   const oldGrant = await page.evaluate(() => window.fixtureFileDrop.files[0].id);
+  await panel.locator('canvas[data-ready=true]').waitFor();
+  assert.equal(await identity.textContent(), 'brief.pdf');
+  assert.equal(await page.evaluate(async grantId => (await window.desktop.fileOpen({ grantId }, 'preview')).destination,
+    oldGrant), 'preview');
   const oldPanel = await panel.elementHandle();
   try {
     const newChat = page.locator('.new-chat');
@@ -401,7 +405,8 @@ try {
       'the new conversation draft', 10000);
     // The main-process draft can become observable before React replaces the preview surface.
     await page.waitForFunction(node => !node.isConnected && document.querySelector('.new-chat')?.disabled === false, oldPanel);
-    if (await rail.getAttribute('aria-pressed') === 'false') await rail.click();
+    await panel.waitFor({ state: 'hidden' });
+    await rail.and(page.locator('[aria-pressed="false"]')).click();
   } finally {
     await oldPanel.dispose();
   }
@@ -490,7 +495,13 @@ try {
       'code, DOCX, CSV, and SVG source zoom', 'chat and window zoom unchanged', 'PDF page and actual-size state remains separate'] };
 } catch (error) {
   await page?.screenshot({ path: join(evidence, 'failure.png'), timeout: 2000 }).catch(() => {});
-  await writeFile(join(evidence, 'failure.json'), JSON.stringify({ stage, error: String(error), errors, wheelChecks }, null, 2) + '\n');
+  const preview = stage === 'conversation-boundary' && await page.evaluate(() => {
+    const panel = document.querySelector('#file-panel');
+    return { pressed: document.querySelector('[aria-controls="file-panel"]')?.getAttribute('aria-pressed'),
+      hidden: panel?.getAttribute('aria-hidden'), visibility: panel && getComputedStyle(panel).visibility,
+      empty: Boolean(panel?.querySelector('.file-preview-empty')) };
+  }).catch(() => undefined);
+  await writeFile(join(evidence, 'failure.json'), JSON.stringify({ stage, error: String(error), errors, wheelChecks, preview }, null, 2) + '\n');
   console.error(`File-preview interaction failed at ${stage}; evidence: ${evidence}`);
   throw error;
 } finally {

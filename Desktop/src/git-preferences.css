@@ -1,0 +1,51 @@
+.git-preferences-form {
+  display: grid;
+  gap: 12px;
+  max-width: 640px;
+  padding: 4px;
+}
+.git-preferences-form > :is(h3, p),
+.git-template-field > p {
+  margin: 0;
+}
+.git-preferences-form > button {
+  justify-self: start;
+}
+.git-template-field {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+.git-template-field code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workspace-git-button {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 3px;
+  min-width: 22px;
+  max-width: 94px;
+  padding: 2px 3px;
+  background: transparent;
+  border-color: transparent;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.workspace-git-button svg {
+  flex: none;
+}
+.workspace-git-button span {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.workspace-git-button :is(span, small) {
+  font-size: 10px;
+}
+.workspace-git-button:hover {
+  background: var(--control-bg, var(--surface));
+  color: var(--text);
+}

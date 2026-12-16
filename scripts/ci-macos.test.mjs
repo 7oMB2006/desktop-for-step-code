@@ -23,10 +23,12 @@ test('macOS inherits shared feature coverage with only explicit native exclusion
   const scripts = macosGroupScripts('all');
   const expected = Object.values(acceptanceGroups).flat().filter(script => !(script in macosExclusions));
   assert.deepEqual([...scripts].sort(), [...expected, 'verify-macos-updater.mjs', 'verify-turn-undo.mjs'].sort());
-  for (const name of ['sessions', 'runtime']) {
-    const original = acceptanceGroups[name].filter(script => !(script in macosExclusions));
-    assert.deepEqual(macosGroupScripts(name).slice(0, original.length), original);
-  }
+  const cronUpgrade = 'verify-cron-v018-upgrade.mjs';
+  const sessions = acceptanceGroups.sessions.filter(script => !(script in macosExclusions) && script !== cronUpgrade);
+  assert.deepEqual(macosGroupScripts('sessions').slice(0, sessions.length), sessions);
+  const runtime = acceptanceGroups.runtime.filter(script => !(script in macosExclusions));
+  runtime.splice(runtime.indexOf('verify-cron-transcript-electron.mjs'), 0, cronUpgrade);
+  assert.deepEqual(macosGroupScripts('runtime').slice(0, runtime.length), runtime);
   assert.ok(!scripts.includes('verify-plugin-update-electron.mjs'));
   assert.ok(!scripts.includes('verify-task-workspaces.mjs'));
   assert.ok(macosGroupScripts('runtime').includes('verify-task-workspace-hooks.mjs'));
@@ -66,8 +68,12 @@ test('Mac CI runs the same serial inventory against source and package and stage
   assert.match(workflow, /^  group: macos-preview-\$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}$/m);
   assert.match(workflow, /^  cancel-in-progress: true$/m);
   for (const group of Object.keys(macosAcceptanceGroups)) {
-    assert.match(workflow, new RegExp(`  ${group}:\\n    needs: prepare\\n    uses: ./\\.github/workflows/macos-acceptance.yml\\n    with:\\n      group: ${group}`));
+    const needed = group === 'interface' ? '\\[changes, prepare\\]' : 'prepare';
+    assert.match(workflow, new RegExp(`  ${group}:\\n    needs: ${needed}\\n    uses: ./\\.github/workflows/macos-acceptance.yml\\n    with:\\n      group: ${group}`));
   }
+  assert.match(workflow, /needs\.changes\.outputs\.github-marketplace-https == 'true'/);
+  assert.match(acceptance, /if: inputs\.group == 'interface' && inputs\.github-marketplace-https/);
+  assert.ok(acceptance.indexOf('Verify and extract this run\'s candidate') < acceptance.indexOf('Packaged official HTTPS GitHub marketplace acceptance'));
   assert.doesNotMatch(workflow, /continue-on-error|strategy:|fail-fast:/);
   assert.doesNotMatch(acceptance, /continue-on-error|strategy:|fail-fast:/);
   assert.match(workflow, /needs: \[changes, documentation, prepare, interface, sessions, runtime\]/);

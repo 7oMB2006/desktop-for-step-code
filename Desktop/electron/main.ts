@@ -44,6 +44,8 @@ import { PastedTextAttachments } from './pasted-text-attachments';
 import { MiniChatWindow } from './mini-chat-window';
 import { PluginWindows } from './plugin-windows';
 import { PluginConnections } from './plugin-connection';
+import { registerGitHubIpc } from './github-ipc';
+import { fail as githubFailure } from './github-rest';
 import { pluginWindowMethodAllowed } from './plugin-window-policy';
 import { parseWindowPresentation } from './window-presentation';
 import { composerKey, type ComposerOwner, type WindowPresentation } from '../src/window-conversation';
@@ -116,6 +118,12 @@ import { installCrashLog } from './crash-log';
 import { isPermissionPreset } from './permission-status';
 import { TurnUndoStore } from './turn-undo';
 import { repositoryDiff, repositoryFileDiff } from './repository-diff';
+import { repositoryStatusForWorkbench } from './repository-status';
+import { GitWorkbenchService } from './git-workbench';
+import { gitHistory, gitHistoryCommit } from './git-history';
+import { readGitGuidance } from './git-guidance';
+import { gitTemplatesFor, normalizeGitPreferences, parseGitTemplates } from '../src/git-preferences';
+import { gitTemplateToolEnvironment } from './git-template-tool';
 import { sessionSummary } from './session-summary';
 import { submittedInputContent } from '../src/template-input';
 import { clmSnapshot } from './clm';
@@ -215,6 +223,7 @@ const backgroundAcceptance = acceptanceMode === 'background';
 const legacyNoFocus = (acceptanceMode === 'isolated-ci' || acceptanceMode === 'foreground')
   && process.env.DESKTOP_TEST_NO_FOCUS === '1';
 const noAcceptanceFocus = backgroundAcceptance || legacyNoFocus;
+const traceFixtureQuit = noAcceptanceFocus && process.env.CI_DFSC_QUIT_TRACE === '1';
 if (backgroundAcceptance) {
   installBackgroundDesktopGuards();
   if (process.platform === 'darwin') app.once('will-finish-launching', () => app.setActivationPolicy('prohibited'));
@@ -437,6 +446,10 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
   pluginFrontendIpc?.closeInvalid();
 };
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
+const repositoryStatusReads = new Map<string, ReturnType<typeof repositoryStatusForWorkbench>>();
+const gitWorkbench = new GitWorkbenchService();
+const gitApprovalOwners = new Map<string, { owner: string; deadline: number }>();
+let gitTemplateWrites: Promise<unknown> = Promise.resolve();
 function replaceMiniRuntime(worker: SessionRuntime) {
   const previous = miniView.worker;
   if (!previous || previous === worker || previous.state?.sessionId !== worker.state?.sessionId) return;
@@ -1197,7 +1210,12 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     if (preparingExternal) externalPreparing.add(worker);
     usageEstimates.attach(worker);
     const launch = collaboration.attach(worker);
-    return { ...launch, env: { ...launch.env,
+    const gitProject = pathKey(worker.cwd);
+    const templates = gitTemplateToolEnvironment({
+      templates: gitTemplatesFor(preferences.git, gitProject),
+      project: preferences.workspaceNames?.[gitProject] ?? basename(worker.cwd),
+    });
+    return { ...launch, env: { ...launch.env, ...templates,
       DFSC_WEB_SEARCH_ROUTING: '1',
       DESKTOP_WEB_SEARCH_READY: webSearchReady() ? '1' : '0',
       DFSC_HOOK_BRIDGE_V1: hookExecutionAvailable ? '1' : '0',
@@ -3392,6 +3410,51 @@ function sitePreviewKey(value: unknown) {
   return value;
 }
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
+async function projectGitDirectory(project: string) {
+  const directory = primaryWorkspace(project);
+  const cwd = await workspaceDirectory(directory);
+  return { cwd, isCurrent: async () => preferences.workspaces.includes(project)
+    && primaryWorkspace(project) === directory
+    && await realpath(directory).then(value => pathKey(value) === pathKey(cwd), () => false)
+    && preferences.workspaces.includes(project) && primaryWorkspace(project) === directory };
+}
+
+async function gitTarget(raw: unknown, surface: Surface) {
+  if (surface !== 'main' || !raw || typeof raw !== 'object') throw new Error('Git workbench is unavailable in this window');
+  const scope = raw as { kind?: unknown; path?: unknown; runtimeId?: unknown };
+  const sender = window.webContents;
+  const generation = rendererGenerations.get(sender.id);
+  const windowCurrent = () => !sender.isDestroyed() && window.webContents === sender
+    && rendererGenerations.get(sender.id) === generation && !quitting && !quitPending && !updateInstalling;
+  if (scope.kind === 'project') {
+    const requested = text(scope.path, 4096);
+    const project = preferences.workspaces.find(path => path === requested);
+    if (!project) throw new Error('Project is no longer registered');
+    const target = await projectGitDirectory(project);
+    return { cwd: target.cwd, owner: JSON.stringify([generation, 'project', project, target.cwd]),
+      isCurrent: async () => windowCurrent() && await target.isCurrent() && windowCurrent() };
+  }
+  if (scope.kind !== 'session') throw new Error('Invalid Git workbench selection');
+  const runtimeId = text(scope.runtimeId, 80);
+  const worker = runtimes.require(runtimeId);
+  const cwd = worker.cwd;
+  const sessionId = worker.state?.sessionId;
+  const rpc = worker.rpc;
+  return {
+    cwd, owner: JSON.stringify([generation, 'session', runtimeId, sessionId]),
+    isCurrent: () => windowCurrent() && runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
+      && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
+      && worker.cwd === cwd && worker.rpc === rpc && worker.state?.sessionId === sessionId,
+  };
+}
+
+async function gitTargetIdle(cwd: string) {
+  if (transition || undoBusy || settingsMutation) return false;
+  const active = [...runtimes.workers.values()].filter(worker => worker.busy || worker.submissions || worker.runActive
+    || worker.stopping || worker.mutating || worker.operations || worker.state?.isCompacting);
+  const same = await Promise.all(active.map(worker => samePath(worker.cwd, cwd)));
+  return !same.some(Boolean);
+}
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
   { hookAdminCurrent = () => true, configuringTask, cold }: {
@@ -4330,6 +4393,111 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
       summary.status = { ...summary.status, ...build, sourceFolders };
       return summary;
+    }
+    case 'repositoryStatus':
+    case 'repositoryGitDetails':
+    case 'repositoryGitGuidance':
+    case 'repositoryGitDiff':
+    case 'repositoryGitPrepare':
+    case 'repositoryGitPreviewDiff':
+    case 'repositoryGitApply':
+    case 'repositoryGitHistory':
+    case 'repositoryGitCommit': {
+      const target = await gitTarget(args[0], surface);
+      const { cwd, owner, isCurrent } = target;
+      if (!await isCurrent()) throw new Error('Git workbench target changed');
+      let result: unknown;
+      switch (method) {
+        case 'repositoryStatus': {
+          let pending = repositoryStatusReads.get(cwd);
+          if (!pending) {
+            pending = repositoryStatusForWorkbench(cwd);
+            repositoryStatusReads.set(cwd, pending);
+            const captured = pending;
+            void pending.finally(() => {
+              if (repositoryStatusReads.get(cwd) === captured) repositoryStatusReads.delete(cwd);
+            }).catch(() => {});
+          }
+          result = await pending;
+          break;
+        }
+        case 'repositoryGitGuidance':
+          result = await readGitGuidance(cwd);
+          break;
+        case 'repositoryGitDetails':
+          result = await gitWorkbench.details(cwd);
+          break;
+        case 'repositoryGitDiff':
+          result = await gitWorkbench.diff(cwd, args[1], text(args[2], 4096));
+          break;
+        case 'repositoryGitHistory':
+          result = await gitHistory(cwd, args[1]);
+          break;
+        case 'repositoryGitCommit':
+          result = await gitHistoryCommit(cwd, text(args[1], 64),
+            args[2] === undefined ? undefined : text(args[2], 64), args[3] === undefined ? undefined : text(args[3], 4096));
+          break;
+        case 'repositoryGitPrepare': {
+          if (!await gitTargetIdle(cwd)) throw new Error('The project is busy. Wait before changing Git state.');
+          const approval = await gitWorkbench.prepare(cwd, args[1]);
+          if (!await isCurrent()) throw new Error('Git workbench target changed');
+          const now = Date.now();
+          for (const [id, entry] of gitApprovalOwners) {
+            if (entry.deadline <= now || gitApprovalOwners.size >= 128) gitApprovalOwners.delete(id);
+          }
+          gitApprovalOwners.set(approval.id, { owner, deadline: now + 5 * 60_000 });
+          return approval;
+        }
+        case 'repositoryGitPreviewDiff':
+        case 'repositoryGitApply': {
+          const id = text(args[1], 128);
+          const approvalOwner = gitApprovalOwners.get(id);
+          if (approvalOwner?.owner !== owner || approvalOwner.deadline <= Date.now()) throw new Error('Git preview expired. Review the operation again.');
+          if (method === 'repositoryGitPreviewDiff') {
+            result = await gitWorkbench.previewDiff(cwd, id, text(args[2], 4096));
+            break;
+          }
+          gitApprovalOwners.delete(id);
+          const validate = async () => await isCurrent() && await gitTargetIdle(cwd);
+          if (!await validate()) throw new Error('The project changed or is busy. Review the operation again.');
+          return gitWorkbench.apply(cwd, id, async approval => {
+            if (approval.operation.kind.startsWith('stage-') || approval.operation.kind.startsWith('unstage-')) return true;
+            if (!await validate()) return false;
+            const zh = preferences.language === 'zh';
+            const answer = await dialog.showMessageBox(window, {
+              type: 'warning', title: approval.title, message: approval.message,
+              detail: approval.detail, buttons: [zh ? '取消' : 'Cancel', zh ? '确认执行' : 'Confirm'],
+              defaultId: 0, cancelId: 0, noLink: true,
+            });
+            return answer.response === 1;
+          }, validate);
+        }
+      }
+      if (!await isCurrent()) throw new Error('Git workbench target changed');
+      return result;
+    }
+    case 'saveGitTemplates': {
+      if (surface !== 'main') throw new Error('Git settings are available in the main window');
+      const path = args[0] === null ? null : text(args[0], 4096);
+      const templates = parseGitTemplates(args[1]);
+      const operation = gitTemplateWrites.catch(() => {}).then(async () => {
+        if (path !== null && !preferences.workspaces.includes(path)) throw new Error('Project is no longer registered');
+        const previous = preferences.git;
+        const next = normalizeGitPreferences(previous);
+        if (path === null) next.defaults = templates;
+        else if (Object.keys(templates).length) next.projects[pathKey(path)] = templates;
+        else delete next.projects[pathKey(path)];
+        preferences.git = next;
+        try { await savePreferences(); }
+        catch (error) {
+          preferences.git = previous;
+          throw error;
+        }
+        emit({ type: 'desktop_preferences', preferences });
+        return preferences;
+      });
+      gitTemplateWrites = operation;
+      return operation;
     }
     case 'repositoryDiff': {
       const worker = runtimes.require(text(args[0], 80));
@@ -6272,6 +6440,11 @@ app.on('before-quit', event => {
   quitPending = true;
   void (async () => {
     let quitStage = 'review';
+    const advanceQuit = (stage: string) => {
+      quitStage = stage;
+      if (traceFixtureQuit) console.error(`DFSC fixture quit stage: ${stage}`);
+    };
+    advanceQuit(quitStage);
     try {
       const reasons = { ...quitReasons(runtimes, transition), coldSubmissions: coldSubmissions.count };
       if (!sessionEnding && needsQuitReview(reasons) && window && !window.isDestroyed()) {
@@ -6292,27 +6465,27 @@ app.on('before-quit', event => {
           }
         } else if (!await quitReview.ask(reasons)) { quitPending = false; restartAfterStartupQuit = false; return; }
       }
-      quitStage = 'capability-writer';
+      advanceQuit('capability-writer');
       detachColdNavigation('main'); detachColdNavigation('mini');
       await capabilityGate.whenIdle();
-      quitStage = 'terminals';
+      advanceQuit('terminals');
       await terminals.stopAll();
-      quitStage = 'windows';
+      advanceQuit('windows');
       await miniChat?.dispose();
       pluginWindows?.dispose();
       pluginFrontends?.invalidate();
-      quitStage = 'session-imports';
+      advanceQuit('session-imports');
       await sessionImports.close();
-      quitStage = 'remote';
+      advanceQuit('remote');
       await remote.shutdown();
       await webRemote.stop();
-      quitStage = 'external-connectors';
+      advanceQuit('external-connectors');
       await externalConnectors.shutdown();
-      quitStage = 'services';
+      advanceQuit('services');
       await pluginReloads.close();
       await Promise.all([historyReaders.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), bvrBridge.stop(), pluginHosts.close()]);
       await network.stop();
-      quitStage = 'persistence';
+      advanceQuit('persistence');
       await runtimeExecution?.flush();
       await externalTasks.flush().catch(() => crashLog.record('external-connectors', new Error('External task state could not be saved')));
       await conversationTiming.flush();
@@ -6325,6 +6498,7 @@ app.on('before-quit', event => {
       pluginSidebar?.dispose();
       await Promise.all([hooks.dispose(), hookRuntime.dispose()]);
       quitting = true;
+      advanceQuit('app-quit');
       app.quit();
     } catch (error) {
       quitPending = false;
@@ -6334,6 +6508,7 @@ app.on('before-quit', event => {
       if (startupCancelled) startupWindow?.fail('STOP_FAILED');
       else if (!sessionEnding) showMainWindow();
       void crashLog.record('quit-failure', error, { stage: quitStage });
+      if (traceFixtureQuit) console.error('DFSC fixture quit stage: failed');
       emit({ type: 'desktop_error', message: quitStage === 'terminals'
         ? preferences.language === 'zh' ? '无法结束终端，请关闭终端后重试退出。' : 'Could not stop terminals. Close them and try exiting again.'
         : preferences.language === 'zh' ? '退出未完成，窗口已保留。请重试退出；若仍失败，可查看诊断日志。'
@@ -6409,6 +6584,7 @@ else app.whenReady().then(async () => {
   await network.start(preferences.network ?? { mode: 'system', proxyUrl: '' });
   startupCheckpoint('appearance');
   preferences = migrateWorkspaceIdentity(preferences);
+  if (preferences.git !== undefined) preferences.git = normalizeGitPreferences(preferences.git);
   Object.assign(preferences, normalizePanelPreferences(preferences));
   if (preferences.rightRail !== undefined) preferences.rightRail = normalizeRightRailLayout(preferences.rightRail);
   Object.assign(preferences, notificationPreferences(preferences));
@@ -6496,6 +6672,26 @@ else app.whenReady().then(async () => {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
+  registerGitHubIpc({
+    window, root: dataRoot, language: () => preferences.language,
+    generation: () => rendererGenerations.get(window.webContents.id),
+    available: () => !quitting && !quitPending && !updateInstalling,
+    installation: () => capabilityService.githubInstallation(),
+    async resolveScope(scope) {
+      const registered = preferences.workspaces.find(path => pathKey(path) === pathKey(scope.workspace));
+      if (!registered) return githubFailure('WORKSPACE_REQUIRED');
+      const target = await projectGitDirectory(registered).catch(() => githubFailure('WORKSPACE_REQUIRED'));
+      if (!scope.sessionId) {
+        if (!await target.isCurrent()) return githubFailure('WORKSPACE_REQUIRED');
+        return { project: pathKey(registered), worktree: target.cwd };
+      }
+      const worker = runtimes.active;
+      if (sessionDraft || !worker || worker.status !== 'connected' || worker.state?.sessionId !== scope.sessionId
+        || !await samePath(worker.cwd, target.cwd) || !await target.isCurrent() || runtimes.active !== worker || sessionDraft
+        || worker.status !== 'connected' || worker.state?.sessionId !== scope.sessionId) return githubFailure('SESSION_CHANGED');
+      return { project: pathKey(registered), worktree: worker.cwd, sessionId: scope.sessionId };
+    },
+  });
   miniChat = new MiniChatWindow({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
     devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,

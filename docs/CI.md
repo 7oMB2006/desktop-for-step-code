@@ -166,6 +166,13 @@ unchanged. Only this fixture consumes the packaged executable and its bundled
 Node; its receipt is part of the ordinary sessions gate and uploaded timings.
 It is excluded from macOS, where this Windows resident runtime is unavailable.
 
+Windows `sessions` also owns the plugin-update and Cron v018 upgrade Electron
+checks. In run `49785197354`, `runtime` spent 19m06s on protocol tests and hit
+its 45-minute job limit just after starting its final Electron script. The
+two upgrade checks accounted for 4m18s of runtime acceptance, while the
+sessions job finished in 21m01s. Reassigning them preserves every check and
+deadline and does not change the macOS schedule.
+
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
 stops on the first failure and prints named log groups. Every script has a
 five-minute deadline, within the 45-minute group job limit.
@@ -214,8 +221,35 @@ time, failure rate and total runner-minutes before claiming a speed improvement.
 An 8-10 minute wall-clock target is experimental, not a guarantee; runner
 queueing and duplicated preparation affect both duration and cost.
 
-No installer build is required for a CI-only change. Real model and release
-acceptance still follow `VERIFICATION.md`.
+The regular PR CI verifies source. Real model and release acceptance still
+follow `VERIFICATION.md`.
+
+## Windows x64 Git candidate
+
+The separate `Windows x64 Git candidate` workflow runs for ordinary same-repository
+PRs against `main` that touch the Git workbench, GitHub integration, or the
+candidate and marketplace verification inputs. The existing `CI result` and its
+source acceptance inventory are independent of this workflow.
+
+The Windows runner checks out the exact PR head without retained checkout
+credentials. It builds an unsigned NSIS candidate with publishing disabled, then
+runs both packaged Electron fixtures against the `win-unpacked` executable using
+disposable profiles. The installer, tested executable and `app.asar` hashes are
+recorded separately. A passing run retains the installer and selected verification
+evidence for seven days as an Actions artifact under the repository's artifact
+access rules. Installer execution and real account writes require separate
+acceptance.
+
+The reusable `verify-github-marketplace-https` action uses the reviewed, pinned
+market commit and the caller's packaged executable. Windows runs it before
+uploading its candidate. For relevant PRs, the macOS interface group runs the
+same verifier using the already checked archive, on the same runner as packaged
+interface acceptance. The verifier clones the official source over anonymous
+GitHub HTTPS in an isolated profile, records the default HEAD, and obtains the
+reviewed PR snapshot from the same remote for the install, settings, restart and
+removal checks. The receipt records both market revisions and the actual app and
+executable hashes. The Windows and macOS callers are read-only on GitHub and use
+the normal `pull_request` event without repository secrets.
 
 ## macOS Apple Silicon Preview
 

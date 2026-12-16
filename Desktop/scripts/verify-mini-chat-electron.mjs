@@ -346,6 +346,14 @@ try {
   await nativePicker.getByRole('option', { name: 'Mini one', exact: true }).click();
   await mini.waitForFunction(() => document.querySelector('main .composer-input')?.textContent === 'Shared from mini');
   assert.equal(requests.length, 0, 'Project search, navigation and draft creation never invoke the model');
+  const reloadMainForHandoff = async sessionId => {
+    await main.evaluate(id => window.desktop.navigateSession(id), sessionId);
+    await main.reload();
+    // The rail can render before the new document installs its session snapshot.
+    await main.waitForFunction(id => document.querySelector('main .messages:not(.session-reading-preview)')?.dataset.transcriptSession === id
+      && document.querySelector('.composer-wrap')?.getAttribute('aria-busy') === 'false'
+      && document.querySelector('main .composer-input')?.getAttribute('contenteditable') === 'true', sessionId);
+  };
   const expandMainTerminal = async () => {
     const panel = main.locator('#terminal-panel');
     if (await panel.getAttribute('aria-hidden') !== 'false')
@@ -368,8 +376,7 @@ try {
     await main.locator('#terminal-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
   };
   // The clicked historical workflow, not the latest run or saved catalog, wins.
-  await main.evaluate(() => window.desktop.navigateSession('two'));
-  await main.reload();
+  await reloadMainForHandoff('two');
   await mini.locator('article.message.assistant').filter({ hasText: 'Answer 4' }).locator('.historical-agents > summary').click();
   const workflowCard = mini.locator('.workflow-heading').filter({ hasText: 'Selected Mini workflow' });
   const reopenMini = async () => {
@@ -778,8 +785,7 @@ try {
   await link.waitFor();
   await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
   await editor.fill('Keep this draft during web handoff');
-  await main.evaluate(() => window.desktop.navigateSession('two'));
-  await main.reload();
+  await reloadMainForHandoff('two');
   const webTerminal = await expandMainTerminal();
   const beforeLinkRequests = requests.length;
   await link.click();

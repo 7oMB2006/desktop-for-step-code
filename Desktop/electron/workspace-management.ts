@@ -72,10 +72,12 @@ export function removeWorkspace(preferences: Preferences, path: string, platform
   const owners = preferences.workspaceSessionProjects && Object.fromEntries(Object.entries(preferences.workspaceSessionProjects)
     .map(([id, owner]) => [id, owner && identity(owner) === key ? null : owner]));
   delete names[key];
+  const git = preferences.git && { ...preferences.git, projects: { ...preferences.git.projects } };
+  if (git) delete git.projects[key];
   if (sourceFolders) delete sourceFolders[key];
   return { ...preferences, workspaces: preferences.workspaces.filter(value => identity(value) !== key),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? undefined : preferences.workspace,
-    workspaceNames: names, workspaceSourceFolders: sourceFolders, workspaceSessionProjects: owners,
+    workspaceNames: names, workspaceSourceFolders: sourceFolders, workspaceSessionProjects: owners, ...(git ? { git } : {}),
     pinnedWorkspaces: preferences.pinnedWorkspaces?.filter(value => identity(value) !== key),
     collapsedWorkspaces: preferences.collapsedWorkspaces?.filter(value => identity(value) !== key) };
 }
@@ -99,6 +101,13 @@ export function relocateWorkspace(preferences: Preferences, path: string, destin
   const name = names[key];
   delete names[key];
   if (name) names[nextKey] = name;
+  const git = preferences.git && { ...preferences.git, projects: { ...preferences.git.projects } };
+  if (git && key !== nextKey) {
+    const templates = git.projects[key];
+    delete git.projects[key];
+    if (templates) git.projects[nextKey] = templates;
+  }
+  // Bind existing histories, never future sessions created at a reused path.
   const owners = Object.fromEntries(Object.entries(preferences.workspaceSessionProjects ?? {})
     .map(([id, owner]) => [id, owner && identity(owner) === key ? nextProject : owner]));
   const belongs = (id: string, fallback: string) =>
@@ -118,7 +127,7 @@ export function relocateWorkspace(preferences: Preferences, path: string, destin
   return { ...preferences, workspaces: preferences.workspaces.map(value => identity(value) === key ? nextProject : value),
     workspace: preferences.workspace && identity(preferences.workspace) === key ? nextProject : preferences.workspace,
     workspaceNames: names, workspaceSessionRedirects: redirects,
-    workspaceSessionProjects: owners, workspaceSourceFolders: sourceFolders,
+    workspaceSessionProjects: owners, workspaceSourceFolders: sourceFolders, ...(git ? { git } : {}),
     pinnedWorkspaces: preferences.pinnedWorkspaces?.map(value => identity(value) === key ? nextKey : value),
     collapsedWorkspaces: preferences.collapsedWorkspaces?.map(value => identity(value) === key ? nextKey : value) };
 }

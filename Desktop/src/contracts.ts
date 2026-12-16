@@ -1,3 +1,4 @@
+import type { GitHubBridge } from './github-contract';
 import type { WorkflowState } from './workflow-state';
 import type { SessionImportBridge } from './session-import';
 import type { SkillMigrationBridge } from './skill-migration';
@@ -127,6 +128,7 @@ export interface Model { capabilitySources?: CapabilitySources; officialDocument
 export interface NetworkConfig { mode: 'system' | 'direct' | 'manual'; proxyUrl: string }
 export interface NetworkProbe { outcome: 'reachable' | 'timeout' | 'network'; status?: number; route: 'direct' | 'proxy' | 'unknown'; elapsedMs: number }
 export interface Preferences { network?: NetworkConfig }
+export interface Preferences { git?: import('./git-preferences').GitPreferences }
 export interface DesktopBridge {
   networkSettings(): Promise<NetworkConfig>;
   saveNetwork(config: NetworkConfig): Promise<NetworkConfig>;
@@ -196,7 +198,7 @@ export interface PluginWindowSnapshot {
   };
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
-  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge, GitHubBridge {
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
   pluginWebuiOpen?(input: { ref: string; context: number }): Promise<PluginSidebarSnapshot>;
@@ -300,6 +302,16 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   terminalPasteText(): Promise<string>;
   onTerminalEvent(callback: (event: TerminalEvent) => void): () => void;
   reviewMenu(runtimeId: string | undefined, kind: 'source' | 'base', selected: string, position: { x: number; y: number }): Promise<string | undefined>;
+  repositoryStatus(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<RepositoryWorkbenchStatus>;
+  repositoryGitGuidance(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<import('./git-workbench-scope').GitRepositoryGuidance>;
+  repositoryGitDetails(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<import('./git-workbench-contracts').GitWorkbenchDetails>;
+  repositoryGitDiff(scope: import('./git-workbench-scope').GitWorkbenchScope, group: RepositoryStatusGroup, path: string): Promise<import('./git-workbench-contracts').GitWorkbenchDiff>;
+  repositoryGitPrepare(scope: import('./git-workbench-scope').GitWorkbenchScope, operation: import('./git-workbench-contracts').GitWorkbenchOperation): Promise<import('./git-workbench-contracts').GitWorkbenchApproval>;
+  repositoryGitPreviewDiff(scope: import('./git-workbench-scope').GitWorkbenchScope, id: string, path: string): Promise<RepositoryFileDiff>;
+  repositoryGitApply(scope: import('./git-workbench-scope').GitWorkbenchScope, id: string): Promise<import('./git-workbench-contracts').GitWorkbenchResult>;
+  repositoryGitHistory(scope: import('./git-workbench-scope').GitWorkbenchScope, cursor?: import('./git-history').GitHistoryCursor): Promise<import('./git-history').GitHistoryPage>;
+  repositoryGitCommit(scope: import('./git-workbench-scope').GitWorkbenchScope, sha: string, parent?: string, path?: string): Promise<import('./git-history').GitHistoryChanges>;
+  saveGitTemplates(project: string | null, templates: import('./git-preferences').GitTemplateValues): Promise<Preferences>;
   repositoryDiff(runtimeId: string, base?: string): Promise<RepositoryDiff>;
   repositoryFileDiff(runtimeId: string, base: string, path: string): Promise<RepositoryFileDiff>;
   turnUndo(runtimeId: string, toolIds: string[], action: 'status' | 'prepare' | 'undo', token?: string): Promise<TurnUndoState>;
@@ -477,6 +489,29 @@ export type TerminalEvent = { type: 'state'; terminal: TerminalInfo } | { type: 
 export interface RepositoryFile {
   path: string; status: 'M' | 'A' | 'D' | '?'; added: number; removed: number; binary: boolean; unavailable?: boolean;
 }
+export interface RepositoryStatusEntry {
+  path: string;
+  code: string;
+  originalPath?: string;
+}
+
+export interface RepositoryStatusSnapshot {
+  branch: string | null;
+  head: string | null;
+  upstream: string | null;
+  ahead: number | null;
+  behind: number | null;
+  staged: RepositoryStatusEntry[];
+  unstaged: RepositoryStatusEntry[];
+  untracked: RepositoryStatusEntry[];
+  conflicts: RepositoryStatusEntry[];
+}
+
+export type RepositoryStatusGroup = 'staged' | 'unstaged' | 'untracked' | 'conflicts';
+export type RepositoryWorkbenchStatus =
+  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; changedCount: number; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
+  | { state: 'not-git' | 'unavailable' | 'failed' };
+
 export interface RepositoryDiff {
   state: 'ready' | 'not-git' | 'unborn' | 'unavailable';
   root?: string; branch?: string; bases: string[]; base?: string; revision?: string;

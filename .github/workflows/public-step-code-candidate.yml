@@ -125,13 +125,20 @@ jobs:
           scratch="$(dirname "$CANDIDATE")"
           runtime="$scratch/dfsc-public-package/package/win-unpacked/resources/runtime"
           export DFSC_VERIFY_V018_BUNDLE="$scratch/dfsc-v018-control/step/dist/bundle/step.js"
-          for scenario in isolation reviewed-mcp resident-subagents session-images; do
+          for scenario in isolation reviewed-mcp resident-subagents session-images native-lifecycle; do
             args=()
             if [[ "$scenario" != isolation ]]; then args+=("--$scenario"); fi
             "$runtime/node/node.exe" scripts/verify-resident-step-executor.mjs \
               "$runtime/step/dist/bundle/step.js" "$runtime/windows-resident-job.exe" \
               "$EVIDENCE/$scenario" "${args[@]}"
           done
+      - name: Verify 200 background workspace switches from the same Windows package
+        if: matrix.target == 'win32-x64'
+        working-directory: Desktop
+        env:
+          DESKTOP_VERIFY_EXE: ${{ runner.temp }}/dfsc-public-package/package/win-unpacked/DFSC Public Image Evaluation.exe
+          DESKTOP_VERIFY_OUTPUT: ${{ runner.temp }}/dfsc-public-evidence/electron-session-isolation
+        run: node scripts/verify-resident-session-isolation.mjs --public-candidate
       - name: 'Exercise #319 plugin host authorization from the same Windows package'
         if: matrix.target == 'win32-x64'
         working-directory: Desktop
@@ -155,4 +162,5 @@ jobs:
             ${{ runner.temp }}/dfsc-public-evidence/darwin-shell-cleanup.json
             ${{ runner.temp }}/dfsc-public-evidence/package-integrity.json
             ${{ runner.temp }}/dfsc-public-evidence/*/result.json
+            ${{ runner.temp }}/dfsc-public-evidence/electron-session-isolation/failure.png
           retention-days: 7

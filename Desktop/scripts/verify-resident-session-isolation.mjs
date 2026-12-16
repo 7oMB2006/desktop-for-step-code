@@ -10,13 +10,34 @@ import { closeFixtureInputHelper } from './close-fixture-input-helper.mjs';
 import { fixtureRuntimeChildren } from './fixture-runtime-children.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
+import { sha256File, sha256Tree } from './verification-artifacts.mjs';
 
-assert.equal(process.platform, 'win32', 'This verifier requires the pinned v018 Windows resident runtime');
+assert.equal(process.platform, 'win32', 'This verifier requires native Windows resident process ownership');
+const args = process.argv.slice(2);
+const publicCandidate = args.length === 1 && args[0] === '--public-candidate';
+assert.ok(!args.length || publicCandidate, 'Only --public-candidate is supported');
 const executablePath = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE;
 const evidence = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? (process.env.CI_COLD_SUBMISSION_OUTPUT
   ? join(dirname(process.env.CI_COLD_SUBMISSION_OUTPUT), 'resident-session-isolation') : 'test-results/resident-session-isolation'));
-assert.ok(!process.env.CI_WINDOWS_GROUP || executablePath, 'CI requires the unpacked Windows resident candidate');
+assert.ok(!(process.env.CI_WINDOWS_GROUP || publicCandidate) || executablePath, 'An unpacked Windows resident package is required');
 assert.ok(!executablePath || isAbsolute(executablePath), 'Use an absolute path to the resident candidate');
+const json = async file => JSON.parse(await readFile(file, 'utf8'));
+let packageSource;
+if (publicCandidate) {
+  const resources = join(dirname(await realpath(executablePath)), 'resources');
+  const manifest = await json(join(resources, 'runtime/manifest.json'));
+  const source = await json(new URL('../../patches/public-e1f1f19/manifest.json', import.meta.url));
+  assert.equal(manifest.evaluationOnly, true);
+  assert.equal(manifest.commit, source.upstreamCommit);
+  assert.equal(manifest.patchedTree, source.patchedTree);
+  assert.equal(manifest.patchSha256, source.patchSha256);
+  packageSource = {
+    commit: manifest.commit, patchedTree: manifest.patchedTree, patchSha256: manifest.patchSha256,
+    executableSha256: await sha256File(executablePath),
+    appAsarSha256: await sha256File(join(resources, 'app.asar')),
+    stepBundleTreeSha256: await sha256Tree(join(resources, 'runtime/step/dist/bundle')),
+  };
+}
 await mkdir(dirname(evidence), { recursive: true });
 await mkdir(evidence);
 const scratch = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-resident-session-isolation-')));
@@ -80,8 +101,11 @@ try {
     ].map(value => JSON.stringify(value)).join('\n') + '\n');
   }
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
-  await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'en', workspaces: Object.values(projects) }));
-  if (executablePath) await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
+  await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+    language: 'en', workspaces: Object.values(projects), autoGenerateSessionTitles: false,
+  }));
+  if (executablePath && !publicCandidate)
+    await writeFile(join(profile, 'runtime-execution.json'), JSON.stringify({ mode: 'resident' }));
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
@@ -93,7 +117,7 @@ try {
     LOCALAPPDATA: join(scratch, 'AppData/Local'), APPDATA: join(scratch, 'AppData/Roaming'), TEMP: scratch, TMP: scratch,
     HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', ALL_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1' });
   await Promise.all([env.LOCALAPPDATA, env.APPDATA, join(scratch, 'Documents')].map(path => mkdir(path, { recursive: true })));
-  if (!executablePath) env.DFSC_RESIDENT_EXECUTOR = '1';
+  if (!executablePath || publicCandidate) env.DFSC_RESIDENT_EXECUTOR = '1';
   phase = 'open distinct projects';
   app = await electron.launch({ executablePath, args: [...(executablePath ? [] : [resolve('.')]),
     '--disable-background-networking', '--proxy-server=http://127.0.0.1:9'],
@@ -102,15 +126,22 @@ try {
   page.on('pageerror', error => pageErrors.push(error.message));
   const owner = await app.evaluate(({ app, BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    globalThis.fixtureWindowEvents = [];
+    for (const event of ['show', 'focus']) window.on(event, () => globalThis.fixtureWindowEvents.push(event));
     return { pid: process.pid, profile: app.getPath('userData'), packaged: app.isPackaged, executable: process.execPath };
   });
+  const assertBackground = async () => assert.deepEqual(await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    return { visible: window.isVisible(), focused: window.isFocused(), focusable: window.isFocusable(),
+      events: globalThis.fixtureWindowEvents };
+  }), { visible: false, focused: false, focusable: false, events: [] });
+  await assertBackground();
   assert.equal(owner.profile, profile);
   assert.equal(owner.packaged, Boolean(executablePath));
   if (executablePath) assert.equal(await realpath(owner.executable), await realpath(executablePath));
   await page.getByText('Step Code connected', { exact: true }).waitFor({ timeout: 60000 });
   const snapshot = () => page.evaluate(() => window.desktop.snapshot());
-  if (executablePath) assert.equal((await snapshot()).runtimeExecution?.active, 'resident');
+  if (executablePath && !publicCandidate) assert.equal((await snapshot()).runtimeExecution?.active, 'resident');
   const select = async lane => {
     const id = `isolation-${lane}`;
     await page.locator(`[data-reorder-kind="session"][data-reorder-id="${id}"]`).locator('button').first().click();
@@ -173,9 +204,29 @@ try {
     message.role === 'assistant' && content(message).includes('B stayed active after A stopped.')), 'B to settle normally');
   assert.deepEqual(requests, [{ turn: 'ISOLATION-B', toolResult: false }, { turn: 'ISOLATION-A', toolResult: false },
     { turn: 'ISOLATION-A', toolResult: true }], 'No duplicate or replayed provider requests');
+  const switches = [];
+  if (publicCandidate) {
+    phase = '200 background Electron session switches';
+    const owners = { a, b };
+    for (let i = 0; i < 200; i++) {
+      const lane = i % 2 ? 'b' : 'a';
+      const from = performance.now();
+      const selected = await select(lane);
+      assert.equal(selected.runtimeId, owners[lane].runtimeId, 'Switch must retain the same native lane');
+      assert.equal(selected.permissionPreset, lane === 'a' ? 'ask' : 'approve-for-me');
+      const history = selected.messages.map(message => content(message)).join('\n');
+      assert.match(history, new RegExp(`Seed for project ${lane}`));
+      assert.ok(!history.includes(`Seed for project ${lane === 'a' ? 'b' : 'a'}`), 'Switch must not display peer history');
+      switches.push({ lane, historySelectedMs: performance.now() - from });
+    }
+    proveResident();
+    assert.equal(requests.length, 3, 'History switches do not execute new turns');
+  }
+  await assertBackground();
   assert.deepEqual(pageErrors, []);
   assert.equal(providerError, undefined);
-  receipt = { mode: owner.packaged ? 'packaged' : 'source', hostPid, projects: Object.keys(projects), requests, wrongLaneApprovalRejected: true,
+  receipt = { mode: owner.packaged ? 'packaged' : 'source', packageSource, hostPid, projects: Object.keys(projects),
+    backgroundWindow: true, switches, requests, wrongLaneApprovalRejected: true,
     onlyAWasInterrupted: true, peerCompleted: true, dedicatedWorkers: 0 };
 } catch (error) {
   console.error(`Resident isolation failed during ${phase}:`, error);

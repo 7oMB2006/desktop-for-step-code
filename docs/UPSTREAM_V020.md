@@ -411,6 +411,47 @@ specific reminder and keeps its tool-exclusion and account assertions.
 This verifies #319's host-authorization contract, not every frontend task
 flow, nor Electron issuance of cross-lane shared MCP grants.
 
+### December 16 Windows candidate qualification
+
+The recorded public upstream `main` is still
+`e1f1f19b2c7196061e989a02bac79f3bef026e60`; the replay tree remains
+`0d19244ce60dbc3564ec224840faeb2906f2ca7a`. DFSC `origin/main` at
+`b489384368c5e6966fa02eec0290742446a2020c` remains an ancestor. On the
+previous draft head `bdcc3b1cb1ef68500f4e0ca9684b6922cdef2a93`, 15
+checks passed with 2 documentation skips. The macOS product checks were
+for v018, and the Darwin public-candidate job covered build, focused
+upstream tests and shell cleanup, not a resident package.
+
+The candidate workflow now invokes two additional Windows checks using
+the same unpacked candidate as the reviewed MCP, subagent, attachment and
+#319 host authorization cases:
+
+- The packaged Node, Step bundle and Job helper run 500 native lane
+  lifecycles in 61 batches at 1, 5, 10 and 20 concurrent sessions. Every
+  batch proves simultaneous model streams, private saved history, a single
+  provider request per turn, independent Job retirement and a stale-lane
+  rejection. The local Windows run passed and the host exited normally
+  without provider or cleanup errors. Receipt SHA-256:
+  `ac1bf21e4404c449933199e6dae52166c2890dc91ee718972b728f7b80793151`.
+- The packaged Electron fixture verifies wrong-lane approval denial,
+  independent stop and peer continuity before driving 200 real session
+  list clicks. It checks selected history, permission preset and lane
+  identity without exposing or focusing a desktop window. The local
+  Windows run passed with three expected provider requests, no dedicated
+  worker and a clean host exit. Its receipt SHA-256 is
+  `6d565644a29e7d9709c104540301519d2ec161590ce474838b97c3b1bf4982a9`;
+  the CLI and Electron receipts refer to the same packaged bundle tree
+  `9fca03ae459c8db41a65c792a66f26e38c93adb07320881986d0774a197f6bb2`.
+  Its isolated synthetic histories and provider are not live account or
+  foreground acceptance. Switch timings measure the click and selected
+  snapshot, not a controlled P95 history or CPU/working-set comparison.
+
+This adds packaged Windows coverage, not a prerequisite waiver or pin
+change. The 24-hour soak needs an isolated native environment with an
+uninterrupted 24-hour lease on each OS; consecutive short CI jobs do not
+substitute for it. The v018 production and public-candidate receipts remain
+separate.
+
 ### Design and acceptance still open
 
 The candidate is buildable and has narrow Windows package evidence. This
@@ -423,12 +464,12 @@ does not finish common runtime ownership or the production migration.
 | Resident child production parity | The evaluation path covers ordinary same-project children. Bind the approval surface to production Desktop and its trusted account/permission authority; qualify scoped workflow and plugin roles without bypassing their policy. Retain old transcripts for inspection; qualify cross-generation user-authorized recovery, native host-crash cleanup, Goal actions through actual Electron, Darwin descendant ownership and dual-platform packages. |
 | Durable image references and rollback | Windows evaluation covers the verified copy path above. Before enabling this in production, qualify bounded projection on long image-heavy histories (current reference expansion fails explicitly at the byte budget), project relocation and archive lifecycle with the path-bound format, orphan collection with concurrent writers, filesystem crash/power-loss behavior (Node cannot fsync Windows directories), macOS native persistence, and post-rollback search/settings/workflow parity. The managed root must be protected by the host; path checks do not sandbox arbitrary tools already running as the same OS user with full filesystem access. |
 
-Do not advance the pin on this overlay. In addition to the new mechanisms,
-both Electron packages, the packaged plugin-host account/revocation and
-bidirectional task cases, entry cutover and removal of legacy fallbacks,
-reference-aware data rollback, authorized account acceptance, concurrency
-1/5/10/20, 200 actual switches, 500 actual lifecycles, fault and resource
-comparison and a 24-hour soak are still required.
+The production pin can advance only after the open gates are met. The
+Windows evaluation does not cover the cutover entry points or remove old
+fallbacks; the Darwin resident package and equivalent native load and
+failure tests remain outstanding. Packaged bidirectional plugin tasks,
+full data rollback, authorized accounts, matched performance and resource
+comparison and a 24-hour soak also remain required.
 
 ### #319 integration baseline
 

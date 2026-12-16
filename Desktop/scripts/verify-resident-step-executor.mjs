@@ -15,11 +15,12 @@ const args = process.argv.slice(2);
 const reviewedMcpOnly = args.includes('--reviewed-mcp');
 const subagentsOnly = args.includes('--resident-subagents');
 const imagesOnly = args.includes('--session-images');
+const loadOnly = args.includes('--native-lifecycle');
 const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] =
-  args.filter(arg => !['--reviewed-mcp', '--resident-subagents', '--session-images'].includes(arg));
+  args.filter(arg => !['--reviewed-mcp', '--resident-subagents', '--session-images', '--native-lifecycle'].includes(arg));
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
-  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents | --session-images]');
-assert.ok([reviewedMcpOnly, subagentsOnly, imagesOnly].filter(Boolean).length <= 1);
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents | --session-images | --native-lifecycle]');
+assert.ok([reviewedMcpOnly, subagentsOnly, imagesOnly, loadOnly].filter(Boolean).length <= 1);
 const oldImageBundle = imagesOnly ? await realpath(process.env.DFSC_VERIFY_V018_BUNDLE ?? '') : undefined;
 if (imagesOnly) assert.equal(basename(oldImageBundle), 'step.js', 'Specify the unchanged v018 packaged step.js');
 assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
@@ -1314,6 +1315,55 @@ async function sessionImageScenario(projectA, projectB) {
     v018BundleSha256: await sha256(oldImageBundle), imageSha256: ref.sha256, imageBytes: bytes.length };
 }
 
+async function nativeLifecycles(projectA, projectB) {
+  const groups = [[1, 20], [5, 16], [10, 10], [20, 15]];
+  const result = report.nativeLifecycles = { batches: [], completed: 0 };
+  host = new ResidentHost();
+  report.hostPid = host.child.pid;
+  for (const [concurrency, batches] of groups) {
+    for (let batch = 0; batch < batches; batch++) {
+      const tag = `${concurrency}-${batch + 1}`;
+      result.activeBatch = tag;
+      const began = performance.now();
+      const lanes = await Promise.all(Array.from({ length: concurrency }, (_, i) =>
+        seedSession(i % 2 ? projectB : projectA, `load-${tag}-${i}`)));
+      await Promise.all(lanes.map(open));
+      assert.equal(new Set(lanes.map(lane => lane.job)).size, concurrency, 'Native ownership must be distinct per lane');
+      const runs = lanes.map((lane, i) => turn(lane, concurrency > 1 ? lanes[(i + 1) % concurrency] : {},
+        `load ${tag}`, {
+          hold: true,
+          checkHistory: history => assert.deepEqual(history.filter(item => item.startsWith('SAVED_HISTORY_')), [lane.seed]),
+        }));
+      const ackMs = await Promise.all(runs.map(started));
+      assert.ok(runs.every(run => run.plan.started && !run.plan.closed), 'Every lane must stream concurrently');
+      for (const run of runs) run.plan.finish();
+      await Promise.all(runs.map(settled));
+      assert.ok(runs.every(run => run.plan.requests === 1), 'No provider retry or replay is permitted under load');
+      await Promise.all(lanes.map(async lane => {
+        const receipt = await host.control('close', closeFields(lane));
+        assert.equal(receipt?.job, lane.job);
+        assert.equal(receipt?.active, 0);
+        assert.equal(await nativeJobStatus(lane.job), 'missing', 'A closed generation must release its native Job');
+        host.lanes.delete(lane.key);
+      }));
+      assert.equal(host.requests.size, 0);
+      assert.equal(host.lanes.size, 0);
+      assert.ok(lanes.every(lane => lane.hookTickets.size === 0), 'No pending approvals may survive a closed generation');
+      const stale = await host.rpc(lanes[0], 'get_state');
+      assert.equal(stale.value.success, false, 'A retired lane must reject RPC');
+      host.check();
+      result.completed += concurrency;
+      result.batches.push({ concurrency, batch: batch + 1, ackMs, elapsedMs: performance.now() - began });
+      // All lanes are retired before the next batch; keep fixture memory bounded.
+      host.records.length = 0;
+    }
+    console.log(`Native lifecycle group ${concurrency}: ${batches} batches passed (${result.completed} cumulative)`);
+  }
+  delete result.activeBatch;
+  assert.equal(result.completed, 500);
+  await host.shutdown();
+}
+
 try {
   for (const path of [hostCwd, sessionRoot, tracks, hostEnv.HOME, hostEnv.APPDATA, hostEnv.LOCALAPPDATA,
     hostEnv.TEMP, join(stepRoot, 'plugins'), hostEnv.STEP_CODING_AGENT_DIR])
@@ -1335,6 +1385,7 @@ try {
   if (imagesOnly) report.sessionImages = await sessionImageScenario(projectA, projectB);
   else if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
   else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
+  else if (loadOnly) await nativeLifecycles(projectA, projectB);
   else {
     await command(join(windows, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
       ['/nologo', '/target:exe', '/platform:x64', '/optimize+', `/out:${faultExecutable}`, faultSource],
@@ -1378,6 +1429,7 @@ try {
   report.modelErrors = modelErrors;
   const verified = imagesOnly ? report.sessionImages?.v018Replay === true
     : subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
+    : loadOnly ? report.nativeLifecycles?.completed === 500
     : reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3

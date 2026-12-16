@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -45,7 +46,7 @@ async function runCase(label) {
     delete env.ELECTRON_RUN_AS_NODE;
     const launched = performance.now(), elapsed = () => Math.round(performance.now() - launched);
     entry.launchStartedAt = new Date().toISOString();
-    app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+    app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
       args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 90000 });
     ownedElectronProcess = app.process();
@@ -61,7 +62,7 @@ async function runCase(label) {
     entry.mainWindowReadyObservedMs = elapsed();
     await app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
-      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1440, 960);
     });
     const input = page.getByRole('textbox', { name: '\u6d88\u606f', exact: true });
     const target = label === 'historical-session'

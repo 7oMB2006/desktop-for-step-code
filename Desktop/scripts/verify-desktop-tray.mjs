@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
@@ -8,6 +9,7 @@ import { submitColdSessionFixture } from './session-fixture.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+requireVisibleDesktop('Native tray, tray menu and window state');
 let chunks = 0;
 let streamClosed = false;
 let phase = 'fixture setup';
@@ -40,7 +42,7 @@ let app;
 let exited = false;
 try {
   mark('Electron launch');
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
+  app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE
     ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
   mark('first window');
   const page = await app.firstWindow();

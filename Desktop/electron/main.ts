@@ -9,7 +9,9 @@ import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { appendFile, mkdir, readFile, writeFile, rename, realpath, rmdir, stat } from 'node:fs/promises';
-import { freemem, homedir } from 'node:os';
+import { freemem, homedir, hostname } from 'node:os';
+import { acceptanceContract, desktopAcceptanceMode } from './acceptance-mode.mjs';
+import { installBackgroundDesktopGuards } from './background-desktop';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RpcProcess, isolatedEnvironment } from './runtime';
 import { matchesResidentAsset, residentCandidateProof, RuntimeExecutionPreference } from './resident-daily-runtime';
@@ -205,6 +207,19 @@ import { isUserMessage } from '../src/user-message';
 import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
+const acceptanceMode = (() => {
+  try { return desktopAcceptanceMode(process.env, hostname()); }
+  catch (error) { process.stderr.write(`${(error as Error).message}\n`); return process.exit(1); }
+})();
+const backgroundAcceptance = acceptanceMode === 'background';
+const legacyNoFocus = (acceptanceMode === 'isolated-ci' || acceptanceMode === 'foreground')
+  && process.env.DESKTOP_TEST_NO_FOCUS === '1';
+const noAcceptanceFocus = backgroundAcceptance || legacyNoFocus;
+if (backgroundAcceptance) {
+  installBackgroundDesktopGuards();
+  if (process.platform === 'darwin') app.once('will-finish-launching', () => app.setActivationPolicy('prohibited'));
+}
+
 app.setName('Desktop for Step Code');
 registerPluginFrontendScheme();
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -261,7 +276,7 @@ const testUserData = (() => {
 if (testUserData) app.setPath('userData', testUserData);
 const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
 app.setAppUserModelId(isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
-const backgroundAcceptance = process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA);
+if (testUserData) Object.defineProperty(app, Symbol.for(acceptanceContract), { value: acceptanceMode });
 const crashLog = installCrashLog();
 if (!runtimeSetup.manifest || packagedResidentPreview && !residentPatch) {
   crashLog.setPhase('reading runtime manifest');
@@ -356,13 +371,14 @@ let tray: DesktopTray | undefined;
 let sessionEnding = false;
 let restoreRequested = false;
 function showMainWindow() {
+  if (backgroundAcceptance) return;
   if (startupCancelled) return;
   if (startupWindow?.active && !quitPending) { restoreRequested = true; return; }
   if (!window || window.isDestroyed()) { restoreRequested = true; return; }
   startupWindow?.destroy();
   if (window.isMinimized()) window.restore();
   window.show();
-  if (!backgroundAcceptance) window.focus();
+  if (!noAcceptanceFocus) window.focus();
 }
 let startup: Promise<void> = Promise.resolve();
 let externalReady: Promise<void> = Promise.resolve();
@@ -1223,7 +1239,7 @@ const taskbarBadge = process.platform === 'darwin' ? new TaskbarBadge({
   archived: id => preferences.archivedSessionIds?.includes(id) ?? false,
   apply: count => {
     try {
-      if (!app.isReady() || !app.dock) return false;
+      if (backgroundAcceptance || !app.isReady() || !app.dock) return false;
       app.dock.setBadge(completionBadgeText(count));
       return true;
     } catch { return false; }
@@ -1235,7 +1251,7 @@ const notifications = new DesktopNotifications({
   foreground: isForegroundSession,
   create: options => {
     // Even probing Electron's Windows toast presenter registers its real Start Menu shortcut and COM activator.
-    if (isolatedWindowsShell || residentDaily || !Notification.isSupported()) return undefined;
+    if (backgroundAcceptance || isolatedWindowsShell || residentDaily || !Notification.isSupported()) return undefined;
     return new Notification(process.platform === 'win32' ? options : {
       ...options, icon: app.isPackaged ? join(process.resourcesPath, 'icon.png') : resolve('build/icon.png'),
     });
@@ -6329,8 +6345,8 @@ app.on('second-instance', showMainWindow);
 app.on('activate', showMainWindow);
 if (!app.requestSingleInstanceLock()) { quitting = true; app.quit(); }
 else app.whenReady().then(async () => {
-  if (!backgroundAcceptance || process.env.DESKTOP_TEST_STARTUP_WINDOW === '1')
-    startupWindow = new StartupWindow(backgroundAcceptance, !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
+  if (!noAcceptanceFocus || process.env.DESKTOP_TEST_STARTUP_WINDOW === '1')
+    startupWindow = new StartupWindow(noAcceptanceFocus, !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
       { pending: true }, { retry: () => stopStartup(true), close: () => stopStartup(false) });
   // Detect older profiles before startup creates runtime configuration or preferences.
   startupCheckpoint('profile');
@@ -6475,13 +6491,15 @@ else app.whenReady().then(async () => {
     return runtimeExecution.save(mode, current);
   });
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'"] } }));
-  window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !backgroundAcceptance, webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true, ...(backgroundAcceptance ? { backgroundThrottling: false } : {}) } });
+  window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !noAcceptanceFocus,
+    webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
+      ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
   miniChat = new MiniChatWindow({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
     devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
     stateFile: join(app.getPath('userData'), 'mini-chat-window.json'),
-    background: () => resolvedColors().tokens['--bg'], noFocus: backgroundAcceptance,
+    background: () => resolvedColors().tokens['--bg'], noFocus: noAcceptanceFocus, hidden: backgroundAcceptance,
     changed: state => emit({ type: 'desktop_mini_chat', state }),
     error: error => { void crashLog.record('mini-chat-window', error); },
     created: view => {
@@ -6492,7 +6510,7 @@ else app.whenReady().then(async () => {
   pluginWindows = new PluginWindows({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
     devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
-    background: () => resolvedColors().tokens['--bg'], noFocus: backgroundAcceptance,
+    background: () => resolvedColors().tokens['--bg'], noFocus: noAcceptanceFocus, hidden: backgroundAcceptance,
     openExternal: url => shell.openExternal(url),
   });
   let shellShown = false;
@@ -6502,7 +6520,7 @@ else app.whenReady().then(async () => {
     clearTimeout(shellFallback);
     const show = () => {
       restoreRequested = false;
-      if (!startupCancelled && !quitting && !quitPending && !window.isDestroyed() && !backgroundAcceptance) window.show();
+      if (!startupCancelled && !quitting && !quitPending && !window.isDestroyed() && !noAcceptanceFocus) window.show();
     };
     if (startupWindow) startupWindow.finish(show);
     else show();
@@ -6537,13 +6555,13 @@ else app.whenReady().then(async () => {
   crashLog.setPhase('window created');
   browser = new BrowserTabs(window, event => {
     if (!window.isDestroyed()) window.webContents.send('browser-event', event);
-  }, () => preferences.language, () => browserOwner(sessionDraft, runtimes.active));
+  }, () => preferences.language, () => browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
   pluginSidebar = new PluginSidebarDock(window, () => browserOwner(sessionDraft, runtimes.active), snapshot => {
     if (!window.isDestroyed()) window.webContents.send('plugin-sidebar-changed', snapshot);
-  });
+  }, backgroundAcceptance);
   pluginFrontends = new PluginFrontends(join(__dirname, 'plugin-frontend-preload.cjs'), () => {
     if (!window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
-  }, backgroundAcceptance);
+  }, noAcceptanceFocus, backgroundAcceptance);
   pluginFrontendIpc = new PluginFrontendIpc(frontendBroker, () => preferences.language);
   sitePreview = new SitePreview(window);
   const windowState = () => window.webContents.send('runtime-event', { type: 'desktop_window_state', maximized: window.isMaximized(), fullscreen: window.isFullScreen(), focused: window.isFocused() });
@@ -6596,11 +6614,11 @@ else app.whenReady().then(async () => {
       key: input.key, ctrlKey: input.control, metaKey: input.meta, altKey: input.alt, isComposing: input.isComposing,
     }, process.platform === 'darwin')));
   });
-  try {
+  if (!backgroundAcceptance) try {
     tray = new DesktopTray(app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'tray.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/tray.png' : 'build/icon.ico'),
       () => preferences.language, showMainWindow, () => app.quit(), {
         theme: resolvedTheme, colors: resolvedColors, material: themeMaterial, motion: () => preferences.themeMotion !== false,
-        quitting: () => quitting, noFocus: backgroundAcceptance,
+        quitting: () => quitting, noFocus: noAcceptanceFocus,
         devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
         onError: error => { void crashLog.record('tray-menu', error); },
       });
@@ -6958,7 +6976,7 @@ else app.whenReady().then(async () => {
   }
 
   // Update checks are independent of runtime/model startup and never block first paint.
-  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !backgroundAcceptance && !residentPreview && !residentDaily) {
+  if (['win32', 'darwin'].includes(process.platform) && app.isPackaged && !noAcceptanceFocus && !residentPreview && !residentDaily) {
     const check = () => { if (!quitting && preferences.autoCheckUpdates !== false) void updates.check(); };
     setTimeout(check, 10_000).unref();
     setInterval(check, 6 * 60 * 60 * 1000).unref();
@@ -6967,7 +6985,7 @@ else app.whenReady().then(async () => {
   if (startupCancelled || quitting || quitPending) return;
   await crashLog.record('startup-failure', error, (error as { details?: Record<string, unknown> }).details ?? {});
   if (startupWindow?.active) { startupWindow.fail(startupFailure); return; }
-  if (!backgroundAcceptance) dialog.showErrorBox('Desktop for Step Code',
+  if (!noAcceptanceFocus) dialog.showErrorBox('Desktop for Step Code',
     startupFailure === 'PLUGIN_UPDATE_RECOVERY_REQUIRED' ? startupPluginUpdateRecoveryNotice : String(error));
   pluginFrontends?.invalidate();
   quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), webRemote.stop(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());

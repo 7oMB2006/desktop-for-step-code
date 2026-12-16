@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -52,7 +53,7 @@ await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({
+const app = await launchDesktopAcceptance(electron, {
   ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000,
 });
 const errors = [];

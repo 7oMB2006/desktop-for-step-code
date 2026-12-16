@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -54,7 +55,7 @@ let app, page, result, server;
 let stage = 'startup';
 try {
   const network = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
-  app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [resolve('.')]), network], env, timeout: 60000 });
   page = await app.firstWindow();
   page.setDefaultTimeout(10000);
@@ -68,7 +69,10 @@ try {
   assert.equal(launch.focusable, false);
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1500, 880);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1500, 880);
   });
   await page.locator('.connection .online').waitFor({ state: 'attached', timeout: 60000 });
   const snapshot = await prepareSessionFixture(page);

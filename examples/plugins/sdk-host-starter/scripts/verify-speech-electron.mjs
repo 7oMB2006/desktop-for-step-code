@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import { mkdtemp } from '../../../../Desktop/scripts/test-profile.mjs';
+import { launchDesktopAcceptance } from '../../../../Desktop/scripts/desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from '../../../../Desktop/scripts/close-desktop-fixture.mjs';
 import { installRuntimeFixturePreload } from '../../../../Desktop/scripts/runtime-transport-fixture.mjs';
 import { installationReceipt, packageFingerprint, writeReceipts } from '../../../../Desktop/electron/plugin-files.mjs';
@@ -115,13 +116,16 @@ const result = async current => {
 const tool = (text, format = 'wav') => send({ name: 'synthesize_speech', arguments: { text, voice: 'cixingnansheng', format } });
 const confirmation = () => page.getByRole('dialog', { name: '允许插件使用已选额度账户？', exact: true });
 try {
-  app = await electron.launch({ executablePath, env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { executablePath, env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => pageErrors.push(error.message));
   await app.evaluate(installRuntimeFixturePreload, { preload });
   await app.evaluate(({ BrowserWindow, net, dialog }, base) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1280, 900);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1280, 900);
     dialog.showMessageBox = async () => ({ response: 1 });
     net.fetch = (input, init) => {
       const url = new URL(String(input));

@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { sampleMotion } from './sample-motion.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { _electron as electron } from 'playwright';
@@ -38,7 +39,8 @@ const executablePath = process.env.DESKTOP_VERIFY_EXE;
 const launchOptions = { ...(executablePath ? { executablePath } : {}),
   args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding'], env, timeout: 60000 };
-const app = await electron.launch(launchOptions);
+requireVisibleDesktop('Full Electron suite (native window minimize and restore)');
+const app = await launchDesktopAcceptance(electron, launchOptions);
 const errors = [];
 try {
   const page = await app.firstWindow();
@@ -1613,7 +1615,7 @@ try {
 // Existing profiles bypass onboarding; fresh profiles can skip into a draft.
 const cleanProfile = await realpath(await mkdtemp(join(tmpdir(), 'step-desktop-first-run-')));
 for (const userData of [profile, cleanProfile]) {
-  const relaunched = await electron.launch({ ...launchOptions, env: { ...env, DESKTOP_TEST_USER_DATA: userData } });
+  const relaunched = await launchDesktopAcceptance(electron, { ...launchOptions, env: { ...env, DESKTOP_TEST_USER_DATA: userData } });
   try {
     const page = await relaunched.firstWindow();
     await relaunched.evaluate(({ BrowserWindow }) => {

@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { _electron as electron } from 'playwright';
@@ -191,7 +192,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     LOCALAPPDATA: join(scratch, 'AppData/Local'), APPDATA: join(scratch, 'AppData/Roaming'), TEMP: scratch, TMP: scratch,
     HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', ALL_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1' });
   phase = 'launch';
-  app = await electron.launch({ executablePath: exe, cwd: project, env, timeout: 60000,
+  app = await launchDesktopAcceptance(electron, { executablePath: exe, cwd: project, env, timeout: 60000,
     args: ['--disable-background-networking', '--proxy-server=http://127.0.0.1:9'] });
   const page = await app.firstWindow();
   page.on('pageerror', error => pageErrors.push(error.message));
@@ -213,7 +214,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }, { targetProvider, unnamedProvider, otherProvider, gpt, baseUrl: `http://127.0.0.1:${server.address().port}` });
   await waitForSessionFixtureSnapshot(page, value => !value.providerSettingsPending, 'the provider-qualified model identities');
   await app.evaluate(({ BrowserWindow }) => {
-    const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); view.showInactive();
+    const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') view.showInactive();
   });
   await app.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get('desktop');

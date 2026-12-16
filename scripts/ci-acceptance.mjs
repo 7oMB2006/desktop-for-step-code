@@ -4,6 +4,7 @@ export const windowsGroups = ['interface', 'sessions', 'runtime'];
 export const acceptanceGroups = {
   interface: [
     'verify-startup.mjs',
+    'verify-background-desktop.mjs',
     'verify-first-run.mjs',
     'verify-app-updates.mjs',
     'verify-update-installer.mjs',

@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
@@ -15,7 +16,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 delete env.STEP_API_KEY;
 let app, page;
 try {
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
     env, timeout: 60000,
   });
@@ -46,7 +47,7 @@ try {
   };
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
     window.setSize(1440, 960);
   });
   await page.getByRole('textbox', { name: '消息', exact: true }).fill('Unsent settings fixture');

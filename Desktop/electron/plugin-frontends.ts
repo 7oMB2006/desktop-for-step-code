@@ -46,7 +46,7 @@ export class PluginFrontends {
   private readonly contents = new Map<WebContents, FrontendRun>();
   private readonly slots = new Set<number>();
   revision = 0;
-  constructor(private preload: string, private changed: () => void, private noFocus: boolean) {
+  constructor(private preload: string, private changed: () => void, private noFocus: boolean, private hidden = false) {
     ipcMain.handle('dfsc-frontend-window', event => {
       const run = this.authorized(event);
       if (!run?.window || run.window.isDestroyed()) return null;
@@ -156,7 +156,8 @@ export class PluginFrontends {
       const webPreferences = { session: isolated, preload: this.preload, nodeIntegration: false,
         nodeIntegrationInSubFrames: false, sandbox: true, contextIsolation: true, webSecurity: true,
         ...(attach && { additionalArguments: ['--dfsc-frontend-host-v1'] }),
-        navigateOnDragDrop: false, disableDialogs: true, disableHtmlFullscreenWindowResize: true };
+        navigateOnDragDrop: false, disableDialogs: true, disableHtmlFullscreenWindowResize: true,
+        ...(this.hidden ? { backgroundThrottling: false } : {}) };
       const view = surface === 'sidebar' ? new WebContentsView({ webPreferences }) : undefined;
       if (!view) nativeWindow = new BrowserWindow({
         title: `${target.plugin} · ${target.entry.title}`, show: false, autoHideMenuBar: true, fullscreenable: false,
@@ -213,6 +214,7 @@ export class PluginFrontends {
 
   private show(window: BrowserWindow, floatingTopmost?: boolean) {
     if (window.isDestroyed()) return;
+    if (this.hidden) return;
     if (window.isMinimized()) window.restore();
     if (floatingTopmost !== undefined) {
       window.showInactive();

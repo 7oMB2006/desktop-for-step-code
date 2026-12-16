@@ -34,28 +34,32 @@ function startupLaunches() {
   assert.ok(start >= 0 && end > start);
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
     'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
+    'registerPluginFrontendScheme', 'Menu',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  return ({ preview = false, candidate, staged, requested, resident, invalidAsset }: {
+  return ({ preview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
-    resident?: string; invalidAsset?: string;
+    resident?: string; invalidAsset?: string; platform?: 'win32' | 'darwin';
   }) => {
     const events: string[] = [];
+    const setup: string[] = [];
     const assets = new Map([
       ['resources/runtime/step.js', candidateProof.entrySha256],
       ['resources/runtime/windows-runtime-job.ps1', candidateProof.windowsRuntimeJobSha256],
     ]);
     const result = () => run({
       isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
+      setName: (name: string) => setup.push(`name:${name}`),
       setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
       setAppUserModelId: (id: string) => events.push(`shell:${id}`),
     }, {
-      platform: 'win32', arch: 'x64', resourcesPath: 'resources',
+      platform, arch: platform === 'win32' ? 'x64' : 'arm64', resourcesPath: 'resources',
       env: { DESKTOP_TEST_USER_DATA: requested, DFSC_RESIDENT_EXECUTOR: resident },
       stderr: { write: (message: string) => events.push(message) },
       exit: (code: number) => { throw new Error(`exit ${code}`); },
     }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
       if (path.endsWith('package.json'))
         return JSON.stringify({ dfscResidentPreview: preview, dfscResidentCandidate: candidate });
+      setup.push('read manifest');
       if (staged === undefined) throw new Error('manifest missing');
       return Buffer.from(staged);
     }, { native: (path: string) => path }, (profile?: string) => {
@@ -64,8 +68,12 @@ function startupLaunches() {
     }, () => 'home', () => {
       events.push('install crash log');
       return { setPhase: (phase: string) => events.push(phase) };
-    }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash);
-    return { events, result };
+    }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash,
+    () => setup.push('register plugin scheme'), {
+      buildFromTemplate: (template: unknown) => template,
+      setApplicationMenu: () => setup.push('set menu'),
+    });
+    return { events, result, setup };
   };
 }
 
@@ -114,6 +122,19 @@ test('daily candidate validates its overlay and launch mode before setting up an
   const unmarked = launch({ staged: stagedResident });
   assert.throws(unmarked.result, /exit 1/);
   assert.deepEqual(unmarked.events, ['separate profile required\n']);
+});
+
+test('Darwin refuses resident startup before initializing the app or reading the runtime manifest', () => {
+  const launch = startupLaunches();
+  for (const options of [{ preview: true }, { resident: '1', requested: 'test' }]) {
+    const rejected = launch({ platform: 'darwin', ...options });
+    assert.throws(rejected.result, /exit 1/);
+    assert.deepEqual(rejected.events, ['Darwin resident execution refused: native writer retirement is unconfirmed\n']);
+    assert.deepEqual(rejected.setup, []);
+  }
+  const stock = launch({ platform: 'darwin', staged: '{"patches":[]}' });
+  assert.deepEqual(stock.result(), { patches: [] });
+  assert.deepEqual(stock.setup, ['name:Desktop for Step Code', 'register plugin scheme', 'set menu', 'read manifest']);
 });
 
 test('Windows previews and the daily candidate skip the system toast probe; stock builds still request notifications', () => {

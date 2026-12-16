@@ -44,6 +44,7 @@ jobs:
       CI_MACOS_GROUP: ${{ inputs.group }}
       CI_MACOS_COMMIT: ${{ inputs.commit }}
       CI_MACOS_CANDIDATE_SHA256: ${{ inputs.sha256 }}
+      DESKTOP_ACCEPTANCE_MODE: isolated-ci
     outputs:
       group: ${{ steps.receipt.outputs.group }}
       complete: ${{ steps.receipt.outputs.complete }}

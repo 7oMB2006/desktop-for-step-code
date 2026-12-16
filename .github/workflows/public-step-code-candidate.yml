@@ -164,6 +164,7 @@ jobs:
         if: matrix.target == 'win32-x64'
         working-directory: Desktop
         env:
+          DESKTOP_ACCEPTANCE_MODE: isolated-ci
           DESKTOP_VERIFY_EXE: ${{ runner.temp }}/dfsc-public-package/package/win-unpacked/DFSC Public Image Evaluation.exe
           DESKTOP_VERIFY_OUTPUT: ${{ runner.temp }}/dfsc-public-evidence/plugin-host-authorization
           DFSC_RESIDENT_EXECUTOR: '1'

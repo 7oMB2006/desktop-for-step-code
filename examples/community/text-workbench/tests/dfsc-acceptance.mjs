@@ -21,6 +21,7 @@ await mkdir(output, { recursive: false });
 const desktopScript = name => pathToFileURL(join(options['--desktop'], 'scripts', name)).href;
 const { mkdtemp, removeTestProfile } = await import(desktopScript('test-profile.mjs'));
 const { closeDesktopFixtureAndWait } = await import(desktopScript('close-desktop-fixture.mjs'));
+const { launchDesktopAcceptance } = await import(desktopScript('desktop-acceptance.mjs'));
 const { restartIdleSessionFixture, waitForSessionFixtureSnapshot } = await import(desktopScript('session-fixture.mjs'));
 const require = createRequire(join(options['--desktop'], 'package.json'));
 const { _electron: electron } = require('playwright');
@@ -56,7 +57,7 @@ try {
     api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'local-unused',
     models: [{ id: 'fixture', name: 'Offline verification', contextWindow: 32768, maxTokens: 1024 }],
   } } }));
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     args: [resolve(options['--main']), '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'],
     cwd: dirname(options['--main']), env, timeout: 60000,
   });
@@ -65,7 +66,9 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows().find(item => item.webContents.getURL().includes('index.html'));
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
     window.setSize(1440, 1000);
   });
   await page.waitForFunction(() => Boolean(window.desktop));

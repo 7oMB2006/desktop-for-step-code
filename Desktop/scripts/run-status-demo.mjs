@@ -1,17 +1,19 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareSessionFixture } from './session-fixture.mjs';
 
+requireVisibleDesktop('Interactive runtime-status demonstration');
 const executablePath = process.argv[2];
 if (!executablePath) throw new Error('A packaged executable is required');
 const profile = await mkdtemp(join(tmpdir(), 'step-status-demo-'));
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ theme: 'dark', language: 'zh', workspaces: [] }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({ executablePath, env, timeout: 60000 });
+const app = await launchDesktopAcceptance(electron, { executablePath, env, timeout: 60000 });
 try {
   const page = await app.firstWindow();
   await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].hide(); });

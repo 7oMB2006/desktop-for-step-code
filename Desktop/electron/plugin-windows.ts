@@ -4,7 +4,7 @@ import type { CapabilityPlugin } from '../src/capabilities';
 export class PluginWindows {
   private windows = new Map<string, { ref: string; window: BrowserWindow; ready: Promise<void> }>();
   constructor(private options: {
-    preload: string; file: string; devUrl?: string; background(): string; noFocus: boolean;
+    preload: string; file: string; devUrl?: string; background(): string; noFocus: boolean; hidden?: boolean;
     openExternal?(url: string): Promise<void> | void;
   }) {}
   owner(event: IpcMainEvent | IpcMainInvokeEvent) {
@@ -29,7 +29,8 @@ export class PluginWindows {
         autoHideMenuBar: true, backgroundColor: this.options.background(),
         focusable: !this.options.noFocus,
         webPreferences: { preload: this.options.preload, nodeIntegration: false, contextIsolation: true, sandbox: true,
-          additionalArguments: ['--desktop-plugin-window'] },
+          additionalArguments: ['--desktop-plugin-window'],
+          ...(this.options.hidden ? { backgroundThrottling: false, disableDialogs: true } : {}) },
       });
       window.on('page-title-updated', event => event.preventDefault());
       window.webContents.on('will-navigate', event => event.preventDefault());
@@ -59,7 +60,7 @@ export class PluginWindows {
       try { await ready; } catch (error) { window.destroy(); throw error; }
     } else await entry.ready;
     if (entry.window.isDestroyed()) throw new Error('capability:stale');
-    if (entry.window.isMinimized()) entry.window.restore();
+    if (!this.options.hidden && entry.window.isMinimized()) entry.window.restore();
     if (!this.options.noFocus) { entry.window.show(); entry.window.focus(); }
   }
   broadcast(event: { type: string; [key: string]: unknown }) {

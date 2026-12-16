@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import { createServer } from 'node:http';
@@ -15,6 +16,7 @@ const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE
 const output = process.env.DESKTOP_VERIFY_OUTPUT ?? process.env.CI_COLD_SUBMISSION_OUTPUT;
 assert.equal(process.platform, 'win32', 'This fixture requires a packaged Windows resident runtime');
 assert.ok(exe && output && isAbsolute(exe) && isAbsolute(output));
+requireVisibleDesktop('Packaged cold-submission frame timing needs a native rendering cadence');
 await mkdir(dirname(output), { recursive: true });
 await mkdir(output);
 const scratch = await realpath(await mkdtemp(join(tmpdir(), 'cold-submit-fixture-')));
@@ -172,7 +174,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     LOCALAPPDATA: join(scratch, 'AppData/Local'), APPDATA: join(scratch, 'AppData/Roaming'), TEMP: scratch, TMP: scratch,
     HTTP_PROXY: 'http://127.0.0.1:9', HTTPS_PROXY: 'http://127.0.0.1:9', ALL_PROXY: 'http://127.0.0.1:9', NO_PROXY: '127.0.0.1' });
   phase = 'launch';
-  app = await electron.launch({ executablePath: exe, cwd: project, env, timeout: 60000,
+  app = await launchDesktopAcceptance(electron, { executablePath: exe, cwd: project, env, timeout: 60000,
     args: ['--disable-background-networking', '--proxy-server=http://127.0.0.1:9'] });
   const page = await app.firstWindow();
   page.on('pageerror', error => pageErrors.push(error.message));

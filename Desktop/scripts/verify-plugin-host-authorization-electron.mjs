@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -162,10 +163,28 @@ let ref;
 const settings = () => page.evaluate(ref => window.desktop.pluginHostSettings({ ref }), ref);
 const confirmationTitle = '允许插件使用已选额度账户？';
 const confirmation = () => page.getByRole('dialog', { name: confirmationTitle, exact: true });
+const capture = async name => {
+  if (process.env.DESKTOP_ACCEPTANCE_MODE && process.env.DESKTOP_ACCEPTANCE_MODE !== 'background')
+    return page.screenshot({ path: join(output, name) });
+  const png = await app.evaluate(async ({ BrowserWindow }, url) => {
+    const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === url);
+    if (!window || window.isVisible() || window.isFocused()) throw new Error('Expected a hidden authorization window');
+    let timer;
+    try {
+      const image = await Promise.race([
+        window.webContents.capturePage(undefined, { stayHidden: true }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Hidden page capture timed out')), 10000); }),
+      ]);
+      if (image.isEmpty() || window.isVisible() || window.isFocused()) throw new Error('Hidden page capture failed');
+      return image.toPNG().toString('base64');
+    } finally { clearTimeout(timer); }
+  }, page.url());
+  await writeFile(join(output, name), Buffer.from(png, 'base64'));
+};
 const assertPrivate = value => assert.doesNotMatch(JSON.stringify(value),
   /isolated-host-account-|DFSC_INDEPENDENT_PLUGIN|dfsc-launch-v1|DFSC_LAUNCH_CONTEXT|declarationHash|executionHash|"broker"|"token"/);
 try {
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     ...(executablePath ? { executablePath } : { args: [desktop] }),
     env, timeout: 60000,
   });
@@ -179,7 +198,7 @@ try {
   await app.evaluate(installRuntimeFixturePreload, { preload });
   await app.evaluate(({ BrowserWindow, net, dialog }, { base }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1280, 900);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1280, 900);
     dialog.showMessageBox = async () => ({ response: 1 });
     net.fetch = (input, init) => {
       const url = new URL(String(input));
@@ -245,7 +264,7 @@ try {
   assert.match(await confirmation().innerText(), /开放平台 API（按量计费）.*cn/s);
   assert.match(await confirmation().innerText(), /插件提供的文字.*可能产生按量费用/s);
   assert.deepEqual(calls, []);
-  await page.screenshot({ path: join(output, 'confirmation-cn.png') });
+  await capture('confirmation-cn.png');
   await confirmation().getByRole('button', { name: '取消', exact: true }).click();
   assert.match(JSON.stringify(await result(pending)), /dfsc-host:DENIED/);
   assert.deepEqual(calls, []);
@@ -358,7 +377,7 @@ try {
   await confirmation().waitFor();
   assert.match(await confirmation().innerText(), /开放平台 API（按量计费）.*oversea/s);
   assert.equal(calls.length, 3, 'Replacement account is not invoked before its own approval');
-  await page.screenshot({ path: join(output, 'confirmation-oversea.png') });
+  await capture('confirmation-oversea.png');
   await confirmation().getByRole('button', { name: '确认', exact: true }).click();
   assert.match(JSON.stringify(await result(pending)), /Isolated summary: new-account/);
   assert.deepEqual(calls.map(call => call.region), ['cn', 'cn', 'cn', 'oversea']);
@@ -383,7 +402,7 @@ try {
       hostStatus: current?.runtime.status, discovery: startup?.discovery,
       hostedTools: startup?.tools?.filter(tool => tool.hosted).map(tool => ({ status: tool.status })),
     }, null, 2) + '\n').catch(() => {});
-    await page.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+    await capture('failure.png').catch(() => {});
   }
   throw error;
 } finally {

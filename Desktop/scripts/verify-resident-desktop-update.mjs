@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -522,13 +523,13 @@ try {
   model = await fixtureModel(storage);
 
   mark('launch isolated Electron and open different MCP ownership sets');
-  app = await electron.launch({ ...(packaged ? { executablePath: build, args: [] } : { args: [build] }),
+  app = await launchDesktopAcceptance(electron, { ...(packaged ? { executablePath: build, args: [] } : { args: [build] }),
     cwd: root, env, timeout: 60_000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   const owner = await app.evaluate(({ app, BrowserWindow, dialog }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
     dialog.showMessageBox = async () => ({ response: 1 });
     return { pid: process.pid, profile: app.getPath('userData') };
   });
@@ -613,7 +614,7 @@ try {
   await mini.waitForFunction(() => window.desktop?.surface === 'mini' && document.querySelector('.mini-chat-session'));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows().find(window => window.getTitle() === 'MiniChat');
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
   });
   assert.equal((await mini.evaluate(() => window.desktop.snapshot())).runtimeId, bId);
   const openWritesForA = async () => (await trace()).openWrites.filter(row => row.sessionId === a.sessionId);

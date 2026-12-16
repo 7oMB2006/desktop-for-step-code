@@ -5,6 +5,7 @@ import { lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import test from 'node:test';
+import { acceptanceContract } from '../electron/acceptance-mode.mjs';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 import { defaultRuntimeBaseline } from '../scripts/runtime-baseline.mjs';
 
@@ -43,8 +44,8 @@ async function fixture(action: (value: Fixture) => Promise<void>,
   };
   try {
     const script = join(desktop, 'scripts/package-verification.mjs');
-    for (const name of ['package-verification.mjs', 'runtime-baseline.mjs', 'verification-artifacts.mjs']) {
-      const path = `scripts/${name}`;
+    for (const path of ['scripts/package-verification.mjs', 'scripts/runtime-baseline.mjs',
+      'scripts/verification-artifacts.mjs', 'electron/acceptance-mode.mjs']) {
       await file(join(desktop, path), await readFile(new URL(`../${path}`, import.meta.url)));
     }
     for (const path of [runtime, terminal, electron, join(desktop, 'node_modules/electron')])
@@ -86,17 +87,20 @@ async function fixture(action: (value: Fixture) => Promise<void>,
     for (const name of bundledHelpers)
       if (name !== missing) await file(join(runtime, name), `// Synthetic bundled helper: ${name}\n`);
     await file(join(desktop, 'package.json'), JSON.stringify({
-      name: 'desktop-package-test', version: '1.0.0', devDependencies: { electron: '0.0.0' },
+      name: 'desktop-package-test', version: '1.0.0', main: 'dist/main.cjs', devDependencies: { electron: '0.0.0' },
       build: { extraResources: [], publish: { provider: 'generic', url: 'https://fixture.invalid' } }, ...metadata,
     }));
     if (fakeBuilder) {
-      await Promise.all(['dist', 'build'].map(name => mkdir(join(desktop, name))));
+      await mkdir(join(desktop, 'build'));
+      await file(join(desktop, 'dist/main.cjs'), `const contract = "${acceptanceContract}";\n`);
       for (const name of launchers) await file(join(desktop, 'scripts', name), '// Fixture launcher, never executed.\n');
       await file(join(desktop, 'node_modules/@electron/asar/index.js'), `
-        const assert = require('node:assert/strict');
+        const { readFileSync } = require('node:fs');
         exports.extractFile = (path, name) => {
-          assert.equal(name, 'package.json');
-          return require('node:fs').readFileSync(path);
+          const entries = JSON.parse(readFileSync(path));
+          const bytes = entries[name.split(require('node:path').sep).join('/')];
+          if (bytes === undefined) throw new Error('Unknown fixture archive entry: ' + name);
+          return Buffer.from(bytes, 'base64');
         };
       `);
       await file(join(desktop, 'node_modules/electron-builder/index.js'), `
@@ -117,7 +121,12 @@ async function fixture(action: (value: Fixture) => Promise<void>,
           await cp(await realpath(join(projectDir, 'runtime')), join(resources, 'runtime'), { recursive: true });
           if (process.env.DFSC_FIXTURE_MUTATION === 'runtime')
             await writeFile(join(resources, 'runtime', 'untracked-fixture-resource'), 'Unexpected packaged content');
-          await writeFile(join(resources, 'app.asar'), bytes);
+          const entry = process.env.DFSC_FIXTURE_MUTATION === 'acceptance'
+            ? Buffer.from('// Legacy app without the acceptance contract.')
+            : await readFile(join(projectDir, metadata.main));
+          await writeFile(join(resources, 'app.asar'), JSON.stringify({
+            'package.json': bytes.toString('base64'), [metadata.main]: entry.toString('base64'),
+          }));
           await writeFile(join(app, 'Desktop for Step Code.exe'), 'Fixture executable, never executed.');
         };
       `);
@@ -265,8 +274,11 @@ for (const mode of ['stock', 'preview', 'candidate']) {
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
     const resources = join(output, 'package/win-unpacked/resources');
-    const metadata = JSON.parse(await readFile(join(resources, 'app.asar'), 'utf8'));
+    const archive = JSON.parse(await readFile(join(resources, 'app.asar'), 'utf8'));
+    const metadata = JSON.parse(Buffer.from(archive['package.json'], 'base64').toString());
     const receipt = JSON.parse(await readFile(join(output, 'package-integrity.json'), 'utf8'));
+    assert.equal(receipt.acceptanceContract, acceptanceContract);
+    assert.equal(receipt.desktopFiles, 1);
     assert.equal(metadata.dfscResidentPreview, preview ? true : undefined);
     if (candidate) {
       const hashRuntime = async (path: string) => sha256(await readFile(join(resources, 'runtime', path)));
@@ -296,3 +308,14 @@ for (const mode of ['stock', 'preview', 'candidate']) {
     }
   }, { resident: mode !== 'stock', fakeBuilder: true }));
 }
+
+test('a packaged app without the acceptance contract cannot receive an integrity receipt', windowsOnly,
+  () => fixture(async value => {
+    const output = join(value.root, 'verification-output');
+    const result = invokePackage(value, output, ['--dir'], { DFSC_FIXTURE_MUTATION: 'acceptance' });
+    assert.ifError(result.error);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.signal, null);
+    assert.match(result.stderr, /Packaged app must implement the desktop acceptance launch contract/);
+    await assert.rejects(lstat(join(output, 'package-integrity.json')), { code: 'ENOENT' });
+  }, { fakeBuilder: true }));

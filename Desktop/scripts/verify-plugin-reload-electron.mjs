@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -131,13 +132,13 @@ const navigate = async fixture => {
   await page.getByText(fixture.text, { exact: true }).first().waitFor();
 };
 try {
-  app = await electron.launch({ ...(executablePath ? { executablePath, args: [] } : { args: [entry ?? executionRoot] }),
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath, args: [] } : { args: [entry ?? executionRoot] }),
     cwd: executionRoot, env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1440, 960);
   });
   ownerPid = await app.evaluate(() => process.pid);
   assert.equal(resolve(await app.evaluate(({ app }) => app.getPath('userData'))), resolve(profile));

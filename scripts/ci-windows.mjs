@@ -3,6 +3,7 @@ import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, validateInventory, windowsGroups } from './ci-acceptance.mjs';
+import { requireVisibleDesktop } from '../Desktop/scripts/desktop-acceptance.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -88,6 +89,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } else if (process.argv.length !== 2) {
     throw new Error('Expected no argument or --list');
   } else {
+    requireVisibleDesktop('Windows CI group includes native desktop acceptance');
     const controller = new AbortController();
     const interrupt = () => controller.abort(new Error('Acceptance interrupted'));
     process.once('SIGINT', interrupt);

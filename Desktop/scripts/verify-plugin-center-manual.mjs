@@ -1,16 +1,19 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, cp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
+import { mkdtemp } from './test-profile.mjs';
 
 assert.equal(process.argv[2], '--output');
 assert.ok(isAbsolute(process.argv[3] ?? ''));
 assert.equal(process.argv.length, 4);
-const output = resolve(process.argv[3]), profile = join(output, 'manual-preview-profile');
+const output = resolve(process.argv[3]), profile = await realpath(await mkdtemp(join(output, 'acceptance-profile-')));
+await cp(join(output, 'manual-preview-profile'), profile, { recursive: true });
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({
+const app = await launchDesktopAcceptance(electron, {
   executablePath: join(output, 'win-unpacked/Desktop for Step Code.exe'),
   args: ['--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'],
   env, timeout: 60000,
@@ -22,9 +25,9 @@ try {
   await page.waitForFunction(() => Boolean(window.desktop));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().includes('index.html'));
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
   });
-  assert.equal((await app.evaluate(({ app }) => app.getPath('userData'))).replaceAll('\\', '/'), profile.replaceAll('\\', '/'));
+  assert.equal(await realpath(await app.evaluate(({ app }) => app.getPath('userData'))), profile);
   await page.getByRole('button', { name: '插件市场', exact: true }).click();
   await page.getByRole('button', { name: '配置 Bilibili Video Research', exact: true }).click();
   assert.equal(await page.getByLabel('BVR 运行目录', { exact: true }).inputValue(), join(output, 'bvr-runtime'));

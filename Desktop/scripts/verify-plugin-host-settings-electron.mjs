@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -52,11 +53,24 @@ await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({
+const app = await launchDesktopAcceptance(electron, {
   ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000,
 });
 const errors = [];
 try {
+  await app.evaluate(({ net }) => {
+    const fetch = net.fetch.bind(net);
+    globalThis.hostSettingsCatalog = { listed: true, reads: 0 };
+    net.fetch = (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === '127.0.0.1') return fetch(input, init);
+      if (url.href !== 'https://api.stepfun.com/step_plan/v1/models' || init?.method !== 'GET'
+        || new Headers(init.headers).get('authorization') !== 'Bearer offline-plugin-settings-account')
+        throw new Error('External route blocked by the offline host settings fixture');
+      globalThis.hostSettingsCatalog.reads++;
+      return Response.json({ data: [{ id: 'step-5-preview' }, ...(globalThis.hostSettingsCatalog.listed ? [{ id: 'step-5' }] : [])] });
+    };
+  });
   const page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await page.getByRole('heading', { name: /^(让想法阶跃星辰|星辰因你而阶跃)$/ }).waitFor();
@@ -69,10 +83,16 @@ try {
   assert.equal(first.mode, null);
   assert.equal(first.runtime.status, 'unconfigured');
   await assert.rejects(page.evaluate(ref => window.desktop.pluginHostSettings({ ref, runtimeId: 'forged-runtime' }), first.ref), /invalid-input/);
-  const account = { mode: 'account', accountTicket: first.account.ticket, models: { 'model.text': 'step-5-preview' } };
+  assert.equal(first.account.step5Catalog, 'listed');
+  const account = { mode: 'account', accountTicket: first.account.ticket, models: { 'model.text': 'step-5' } };
+  await app.evaluate(() => { globalThis.hostSettingsCatalog.listed = false; });
+  await assert.rejects(page.evaluate(input => window.desktop.pluginSaveHostSettings(input),
+    { ref: first.ref, revision: 'unconfigured', ...account }), /model-not-listed/u);
+  await app.evaluate(() => { globalThis.hostSettingsCatalog.listed = true; });
   const saved = await page.evaluate(input => window.desktop.pluginSaveHostSettings(input),
     { ref: first.ref, revision: 'unconfigured', ...account });
   assert.equal(saved.mode, 'account');
+  assert.deepEqual(saved.models, account.models);
   assert.equal(saved.independent.configured, false, 'Broker mode does not require or save a key');
   assert.ok(!(await page.evaluate(() => window.desktop.snapshot())).runtimeId, 'Reading and saving settings do not create a worker');
   const responses = await page.evaluate(async input => Promise.allSettled([
@@ -149,6 +169,7 @@ try {
   }, 'native mixed-route consumer');
   assert.deepEqual(routedLive.runtime.independentCapabilities, ['model.asr']);
   assert.deepEqual(routedLive.runtime.capabilities.map(({ id, authorization }) => [id, authorization]), [['model.text', 'required']]);
+  assert.equal(routedLive.runtime.capabilities[0].model, 'step-5');
   await waitForSessionFixtureSnapshot(page, async () => {
     const observed = await readFile(evidence, 'utf8').catch(error => {
       if (error.code === 'ENOENT') return '';
@@ -175,7 +196,8 @@ try {
   assert.doesNotMatch(JSON.stringify([first, saved, current, independent, connected, switched, observed, snapshot, paused, stopped, routed, routedLive]),
     /electron-private-independent-key|offline-plugin-settings-account|dfsc-launch-v1|DFSC_LAUNCH_CONTEXT|declarationHash|executionHash|"broker"|"token"/);
   assert.deepEqual(errors, []);
-  console.log('Production Electron host settings passed: native tools-only and mixed startup, concurrent gates, paused restart, retained settings and no secret exposure. No real account/model invocation.');
+  assert.ok(await app.evaluate(() => globalThis.hostSettingsCatalog.reads) > 0);
+  console.log('Production Electron host settings passed: exact Step 5 catalog and save, native tools-only and mixed startup, concurrent gates, paused restart, retained settings and no secret exposure. Synthetic catalog only; no real account/model invocation.');
 } finally {
   await closeDesktopFixtureAndWait(app);
 }

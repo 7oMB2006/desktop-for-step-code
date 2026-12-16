@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -75,7 +76,7 @@ try {
   await writeJson(join(profile, 'preferences.json'), { language: 'en', theme: 'light', workspaces: [], autoCheckUpdates: false });
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   for (const name of ['ELECTRON_RUN_AS_NODE', 'DESKTOP_DEV_URL', 'STEP_API_KEY', 'STEPFUN_API_KEY', 'DFSC_STEP_PLAN_API_KEY']) delete env[name];
-  desktop = await electron.launch({ args: [app], cwd: app, env, timeout: 60000 });
+  desktop = await launchDesktopAcceptance(electron, { args: [app], cwd: app, env, timeout: 60000 });
   const main = await desktop.firstWindow();
   main.setDefaultTimeout(20000);
   const errors = [];
@@ -85,7 +86,7 @@ try {
   await window.evaluate(win => {
     if (win.isFocusable()) throw new Error('Unexpected focusable acceptance window');
     if (process.platform === 'win32') win.setSkipTaskbar(true);
-    win.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') win.showInactive();
   });
   const pluginCenter = main.getByRole('button', { name: 'Plugin marketplace', exact: true });
   await pluginCenter.click();

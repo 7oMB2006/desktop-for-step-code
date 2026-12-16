@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -323,7 +324,7 @@ try {
     models: [{ id: 'fixture', name: 'Process fixture', contextWindow: 32768, maxTokens: 2048 }],
   } } }));
   progress(`launching isolated ${requested ? 'packaged' : 'source'} Electron`);
-  app = await electron.launch({ executablePath, ...(requested ? {} : { args: [desktop] }),
+  app = await launchDesktopAcceptance(electron, { executablePath, ...(requested ? {} : { args: [desktop] }),
     cwd: requested ? workspace : desktop, env, timeout: 60000 });
   const electronProcess = app.process();
   const exit = new Promise(resolve => electronProcess.once('exit', (code, signal) => resolve({ code, signal })));
@@ -348,7 +349,7 @@ try {
       const window = BrowserWindow.getAllWindows()[0];
       window.setOpacity(0);
       window.setIgnoreMouseEvents(true);
-      window.showInactive();
+      if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
     }
     const original = dialog.showMessageBox.bind(dialog);
     globalThis.v018FixtureDeleteCount = 0;

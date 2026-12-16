@@ -122,9 +122,20 @@ TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允�
 设置页使用通用模型菜单保存到原 `models['model.tts']` 修订，不继承聊天模型或新增付费授权。
 模型菜单和宿主调用共用 `Desktop/src/step-host-catalog.ts`。新渠道或模型须按官方
 文档及具体路由更新目录与回归；允许调用不代表已验证该用户的权益或额度。
-文本、图片与视频目录优先包含官方 Step Plan 推理文档所列的 `step-5-preview` 和
-`step-3.7-flash`；海外开放平台未确认的 `step-3.7-flash` 不开放。未选择模型的能力
+正式 `step-5` 仅适配中国大陆 Step Plan，通过 `/chat/completions` 提供文本、图片与
+视频理解（本适配器仅接受 MP4 视频），输出均为文本；不适配图片生成、TTS 或 ASR。
+依据[官方 Step Plan 推理接入](https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api.md)
+及 [Step 5 模型规格](https://platform.stepfun.com/docs/zh/guides/models/step-5.md)。
+`step-5-preview` 和 `step-3.7-flash` 保留原有独立模型及路由；海外开放平台未确认的
+`step-3.7-flash` 不开放。未选择模型的能力
 不调用，也不取聊天模型补齐。旧 `follow` 快照只保留为待确认草稿；新选择不向旧版降级为跟随。
+
+正式版在设置、Broker 上下文及提交前均要求同一已绑定账户、同一渠道的认证
+`GET /models` 返回精确 `step-5`。目录没有该 ID、拒绝访问、没有目录或服务失败时，
+设置显示对应原因，无推理、重试或回退。旧 SDK 协议保留规范错误码。目录可见仅表示
+该账户列出了这个 ID，不保证推理权限、套餐充足或成功；原有确认及上游计费规则不变。
+前端的 `account.models` 保留原始账户 ID 列表，`capabilities` 仅在适配且目录列出时
+才展示正式 `step-5`；不因此将任意目录模型变成可调用模型。
 
 单次最多 1000 个 Unicode 字符、音色 ID 最多 128 字符，拒绝空白及音色控制字符；
 不自动拆分长文本、转换格式、上传音频、复刻/管理音色或请求下载 URL。
@@ -136,7 +147,7 @@ TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允�
 [国内](https://platform.stepfun.com/docs/zh/api-reference/audio/create-audio)、
 [海外](https://platform.stepfun.ai/docs/en/api-reference/audio/create-audio)。
 两份文档均明确给出各自 `/step_plan/v1/audio/speech`，但不据此承诺实际账户的
-模型权益、套餐包含范围或免费调用。上下文可用性只检查受支持的适配组合，
+模型权益、套餐包含范围或免费调用。除正式 `step-5` 的只读目录校验外，上下文只检查受支持的适配组合，
 不通过隐式付费请求探测权限；实际拒绝返回规范错误，不自动重试或改走 API。
 插件接入说明见 [TTS 接入与交付边界](PLUGIN_TTS_ADAPTER.md)。
 

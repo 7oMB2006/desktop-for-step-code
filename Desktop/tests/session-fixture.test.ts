@@ -253,6 +253,18 @@ test('new-session acceptance awaits IPC draft persistence instead of browser Pro
   assert.equal(draftPolls, 1);
 });
 
+test('settings acceptance waits for the title switch save before asserting the snapshot and disk value', async () => {
+  const text = await readFile(new URL('../scripts/verify-settings-dialog.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(text, /waitForFunction\(\s*async\b/);
+  const toggle = text.indexOf('for (const enabled of [false, true])');
+  const settled = text.indexOf("return input?.checked === expected && !input.hasAttribute('aria-disabled');", toggle);
+  const snapshot = text.indexOf('assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles), enabled);', settled);
+  const disk = text.indexOf('assert.equal(await readTitlePreference(), enabled);', snapshot);
+  assert.match(text, /const preferencesFile = join\(profile, 'preferences\.json'\);/);
+  assert.match(text, /const readTitlePreference = async \(path = preferencesFile\) => JSON\.parse\(await readFile\(path, 'utf8'\)\)\.autoGenerateSessionTitles;/);
+  assert.ok(toggle >= 0 && toggle < settled && settled < snapshot && snapshot < disk);
+});
+
 test('new-session cleanup always awaits orderly shutdown and releases its loopback server', async () => {
   const source = ts.createSourceFile('verify-new-session.mjs',
     await readFile(new URL('../scripts/verify-new-session.mjs', import.meta.url), 'utf8'),
@@ -830,7 +842,12 @@ async function hostSettingsAcceptance() {
         assert.ok(!poll, 'the independent consumer readiness check must be unique');
         poll = node;
       }
-      if (node.expression.getText(source) === 'electron.launch') launch = node;
+      assert.notEqual(node.expression.getText(source), 'electron.launch', 'native fixture must not bypass launch preflight');
+      if (node.expression.getText(source) === 'launchDesktopAcceptance') {
+        assert.ok(!launch, 'the guarded fixture launch must be unique');
+        assert.equal(node.arguments[0]?.getText(source), 'electron');
+        launch = node;
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -897,7 +914,7 @@ test('native host settings acceptance launches the selected source or packaged t
   for (const selected of [undefined, 'verified-packaged-app']) {
     const env = { DESKTOP_TEST_USER_DATA: 'isolated-profile' };
     const options = runInNewContext(`const executablePath = ${executable.getText(source)};
-      (${launch.arguments[0].getText(source)})`, {
+      (${launch.arguments[1].getText(source)})`, {
       process: { env: { DESKTOP_VERIFY_EXE: selected } }, env,
       resolve: (path: string) => path === '.' ? 'source-entry' : `normalized/${path}`,
     });

@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -336,7 +337,7 @@ try {
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DESKTOP_EXPERIMENTAL_PLAYWRIGHT_PREVIEW;
-  const launch = () => _electron.launch({ ...(executablePath ? { executablePath } : {}),
+  const launch = () => launchDesktopAcceptance(_electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [desktop]), `--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`],
     cwd: profile, env, timeout: 60_000 });
   app = await launch();
@@ -355,7 +356,7 @@ try {
     }
     window.setOpacity(0);
     window.setIgnoreMouseEvents(true);
-    window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
     window.setSize(1500, 960);
   });
   await page.getByText('Step Code connected', { exact: true }).waitFor({ state: 'attached', timeout: 60_000 });

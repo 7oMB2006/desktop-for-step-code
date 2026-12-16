@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -248,7 +249,7 @@ async function launch(label, build, active) {
   assert.equal(app, undefined, 'Close the previous fixture before relaunching its profile');
   currentBuild = build;
   launching = true;
-  app = await electron.launch({ executablePath: build.exe, cwd: workspace, env, timeout: 60_000 });
+  app = await launchDesktopAcceptance(electron, { executablePath: build.exe, cwd: workspace, env, timeout: 60_000 });
   launching = false;
   launcher = app.process();
   current = { label, active: active ?? 'stock', launcherPid: launcher.pid, routes: [] };
@@ -272,7 +273,7 @@ async function launch(label, build, active) {
     await view.evaluate(window => {
       window.setOpacity(0);
       window.setIgnoreMouseEvents(true);
-      window.showInactive();
+      if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
       if (window.isFocused()) throw new Error('Fixture unexpectedly gained native focus');
     });
   } finally { await view.dispose(); }

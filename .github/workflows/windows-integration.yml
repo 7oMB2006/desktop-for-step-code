@@ -262,6 +262,7 @@ jobs:
         id: acceptance
         env:
           CI_WINDOWS_GROUP: ${{ inputs.group }}
+          DESKTOP_ACCEPTANCE_MODE: isolated-ci
           CI_COLD_SUBMISSION_EXE: ${{ steps.cold_submission_package.outputs.exe }}
           CI_COLD_SUBMISSION_OUTPUT: ${{ github.workspace }}/Desktop/test-results/cold-submission
         run: node scripts/ci-windows.mjs

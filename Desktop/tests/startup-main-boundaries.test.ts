@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
+import { acceptanceContract, desktopAcceptanceMode } from '../electron/acceptance-mode.mjs';
 import { residentCandidateProof } from '../electron/resident-daily-runtime';
 import { MessageRevision } from '../src/message-revision';
 
@@ -34,7 +35,8 @@ function startupLaunches() {
   assert.ok(start >= 0 && end > start);
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
     'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
-    'registerPluginFrontendScheme', 'Menu',
+    'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
+    'acceptanceContract',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
   return ({ preview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
@@ -49,6 +51,7 @@ function startupLaunches() {
     const result = () => run({
       isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
       setName: (name: string) => setup.push(`name:${name}`),
+      once: (event: string) => setup.push(`app-event:${event}`),
       setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
       setAppUserModelId: (id: string) => events.push(`shell:${id}`),
     }, {
@@ -72,7 +75,7 @@ function startupLaunches() {
     () => setup.push('register plugin scheme'), {
       buildFromTemplate: (template: unknown) => template,
       setApplicationMenu: () => setup.push('set menu'),
-    });
+    }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract);
     return { events, result, setup };
   };
 }
@@ -135,9 +138,13 @@ test('Darwin refuses resident startup before initializing the app or reading the
   const stock = launch({ platform: 'darwin', staged: '{"patches":[]}' });
   assert.deepEqual(stock.result(), { patches: [] });
   assert.deepEqual(stock.setup, ['name:Desktop for Step Code', 'register plugin scheme', 'set menu', 'read manifest']);
+  const isolated = launch({ platform: 'darwin', requested: 'test', staged: '{"patches":[]}' });
+  assert.deepEqual(isolated.result(), { patches: [] });
+  assert.deepEqual(isolated.setup, ['install background guards', 'app-event:will-finish-launching',
+    'name:Desktop for Step Code', 'register plugin scheme', 'set menu', 'read manifest']);
 });
 
-test('Windows previews and the daily candidate skip the system toast probe; stock builds still request notifications', () => {
+test('background acceptance, Windows previews and the daily candidate skip the system toast probe; normal stock still requests notifications', () => {
   const expression = find(main, node => ts.isNewExpression(node)
     && node.expression.getText(main) === 'DesktopNotifications') as ts.NewExpression;
   const factory = (expression.arguments![0] as ts.ObjectLiteralExpression).properties.find(
@@ -146,11 +153,12 @@ test('Windows previews and the daily candidate skip the system toast probe; stoc
   const declaration = (name: string) => find(main, node => ts.isVariableDeclaration(node)
     && node.name.getText(main) === name).getText(main);
   const create = new Function('residentPreview', 'residentRequested', 'residentDaily', 'testUserData',
-    'process', 'Notification', 'app', 'join', 'resolve',
+    'process', 'Notification', 'app', 'join', 'resolve', 'backgroundAcceptance',
     javascript(`const ${declaration('isolatedPreview')}, ${declaration('isolatedWindowsShell')};
       return (${factory.initializer.getText(main)});`));
   const options = { title: 'Approval requested', body: 'Review in the app', silent: true };
-  for (const { platform, preview, request, daily, testProfile, expected } of [
+  for (const { platform, preview, request, daily, testProfile, background, expected } of [
+    { platform: 'win32', preview: false, request: false, background: true, expected: [] },
     { platform: 'win32', preview: true, request: false, expected: [] },
     { platform: 'win32', preview: true, request: true, expected: [] },
     { platform: 'win32', preview: false, request: true, expected: [] },
@@ -165,10 +173,28 @@ test('Windows previews and the daily candidate skip the system toast probe; stoc
       constructor(received: unknown) { calls.push(received); }
     }
     const result = create(preview, request, daily, testProfile, { platform, resourcesPath: 'resources' }, NativeNotification,
-      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path)(options);
+      { isPackaged: true }, (...parts: string[]) => parts.join('/'), (path: string) => path, background)(options);
     assert.equal(Boolean(result), expected.length > 0);
     assert.deepEqual(calls, expected);
   }
+});
+
+test('main-window activation keeps ordinary GUI behavior and does nothing in background acceptance', () => {
+  const show = find(main, node => ts.isFunctionDeclaration(node) && node.name?.text === 'showMainWindow');
+  const invoke = new Function('window', 'backgroundAcceptance', 'noAcceptanceFocus',
+    javascript(`const startupCancelled = false, startupWindow = undefined, quitPending = false;
+      let restoreRequested = false;
+      ${show.getText(main)}
+      showMainWindow();`));
+  const calls: string[] = [];
+  const window = {
+    isDestroyed: () => false, isMinimized: () => true,
+    restore: () => calls.push('restore'), show: () => calls.push('show'), focus: () => calls.push('focus'),
+  };
+  invoke(window, true, true);
+  assert.deepEqual(calls, []);
+  invoke(window, false, false);
+  assert.deepEqual(calls, ['restore', 'show', 'focus']);
 });
 
 for (const method of ['cloneSession', 'branchSession']) {

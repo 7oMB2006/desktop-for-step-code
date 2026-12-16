@@ -16,7 +16,7 @@ import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
 import type { PluginConfigurationInput, PluginHostRuntime, PluginHostSettings, PluginHostSettingsInput } from '../src/capabilities';
 import type { PluginHostSourceChoice } from '../src/capabilities';
-import { stepHostUnavailable } from '../src/step-host-catalog';
+import { STEP_5_MODEL, stepHostUnavailable, type Step5CatalogUnavailable } from '../src/step-host-catalog';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, CapabilityResult,
   CapabilitySkillDetail, CapabilitySkillText } from '../src/capabilities';
 import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateRequest } from '../src/plugin-update';
@@ -27,6 +27,7 @@ import type { HookInstallation } from '../src/hooks-contract';
 import { PluginWebuiServices } from './plugin-webui-service';
 import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings, stepAudioConnectionChanged,
   stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
+import { catalystSettingsProtocol, catalystWebuiInput, projectCatalystSettings, supportsCatalystSettings } from './catalyst-webui-settings';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 
 type WebuiLaunch = { pluginId: string; instance: string; fingerprint: string; port: number; ticket: string;
@@ -68,6 +69,7 @@ export class CapabilityService {
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
     hostAccountChoice?(): PluginHostSourceChoice | undefined;
+    hostStep5Status?(ticket: string): Promise<Step5CatalogUnavailable | undefined>;
     selectHostAccount?(ticket: unknown): PluginHostAccountBinding | undefined;
     hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding): Promise<PluginHostRuntime>;
     createWorker?(): RpcProcess;
@@ -439,11 +441,12 @@ export class CapabilityService {
         if (mayStart && (!this.runtimeAvailable
           || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined))
           throw new Error('capability:update-recovery-required');
-        const shared = mayStart && await supportsStepAudioSettings(descriptor, webui.managedEntry);
-        const identity = shared ? this.library.referenceSnapshot(ref).descriptor : undefined;
+        const protocol = mayStart && (await supportsStepAudioSettings(descriptor, webui.managedEntry) ? stepAudioSettingsProtocol
+          : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
+        const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
-          settings: identity ? { protocol: stepAudioSettingsProtocol,
-            request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, body, alive) } : undefined };
+          settings: identity && protocol ? { protocol,
+            request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
         if (input) {
           const state = await this.webuiServices.control(target, input);
           if (mayStart) started = instance;
@@ -466,13 +469,15 @@ export class CapabilityService {
       throw error;
     }
   }
-  private webuiSettings(identity: PluginReferenceSnapshot['descriptor'], body: unknown, alive: () => boolean) {
+  private webuiSettings(identity: PluginReferenceSnapshot['descriptor'], protocol: string, body: unknown, alive: () => boolean) {
     return this.enqueue(async () => {
       if (!alive()) throw new Error('capability:stale');
       // An owned child outlives navigation references. Reverify its exact installation, not the current plugin ID.
       return this.withTargetIdentity(identity, true, async ({ catalog, plugin, descriptor, scope }) => {
         if (!alive()) throw new Error('capability:stale');
-        if (!plugin.package?.hostSettingsAvailable || !await supportsStepAudioSettings(descriptor, plugin.package.webui?.managedEntry))
+        const catalyst = protocol === catalystSettingsProtocol;
+        const supports = catalyst ? supportsCatalystSettings : supportsStepAudioSettings;
+        if (!plugin.package?.hostSettingsAvailable || !await supports(descriptor, plugin.package.webui?.managedEntry))
           throw new Error('capability:read-only');
         const binding = await this.hostBindings.current(descriptor, scope);
         const current = await this.configurations.read(descriptor, scope);
@@ -482,9 +487,48 @@ export class CapabilityService {
           || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
           throw new Error('capability:configuration-consumer-conflict');
         if (!alive()) throw new Error('capability:stale');
-        if (body === undefined) return projectStepAudioSettings(current, binding);
+        if (!catalyst && body === undefined) return projectStepAudioSettings(current, binding);
+        const choice = catalyst ? this.options.hostAccountChoice?.() : undefined;
+        const withStep5Catalog = async (account: PluginHostSourceChoice): Promise<PluginHostSourceChoice | undefined> => {
+          const step5Catalog = this.options.hostStep5Status
+            ? await this.options.hostStep5Status(account.ticket) ?? 'listed' : 'account-catalog-missing';
+          if (!alive()) throw new Error('capability:stale');
+          if (this.options.selectHostAccount?.(account.ticket)) return { ...account, step5Catalog };
+        };
+        const project = (config: typeof current, selection: typeof binding, account?: PluginHostSourceChoice) => projectCatalystSettings(
+          config, selection, account, Boolean(account && 'mode' in selection && selection.account
+            && this.options.selectHostAccount?.(account.ticket)?.id === selection.account.id));
+        const step5Choice = choice && this.options.hostAvailable?.() && binding.declaration.capabilities
+          .some(id => !stepHostUnavailable(id, choice, STEP_5_MODEL)) ? choice : undefined;
+        if (body === undefined) return project(current, binding, step5Choice ? await withStep5Catalog(step5Choice) : choice);
         if (!this.runtimeAvailable || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
           throw new Error('capability:update-recovery-required');
+        if (catalyst) {
+          const { configuration, routing } = catalystWebuiInput(current, binding, body, choice);
+          const currentAccount = choice && this.options.selectHostAccount?.(choice.ticket);
+          if (!alive() || routing?.needsAccount && !currentAccount) throw new Error('capability:stale-configuration');
+          if (routing && !this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
+          let verifiedChoice = choice;
+          if (step5Choice) {
+            verifiedChoice = await withStep5Catalog(step5Choice);
+            if (routing?.needsAccount && !verifiedChoice) throw new Error('capability:stale-configuration');
+            if (routing && Object.values(routing.models).includes(STEP_5_MODEL) && verifiedChoice?.step5Catalog !== 'listed')
+              throw new Error(`capability:${verifiedChoice?.step5Catalog ?? 'account-catalog-missing'}`);
+          }
+          if (!alive()) throw new Error('capability:stale');
+          const restore = !routing && 'mode' in binding && binding.mode === 'routed' && binding.configurationCurrent ? binding : undefined;
+          this.options.beforePluginMutation?.(descriptor.instance);
+          const saved = await this.configurations.save(descriptor, configuration);
+          if (routing?.needsAccount && (!alive() || this.options.selectHostAccount?.(choice?.ticket)?.id !== currentAccount?.id))
+            throw new Error('capability:host-selection-incomplete');
+          const next = routing || restore ? await this.hostBindings.select(descriptor, {
+            revision: binding.revision, mode: 'routed', configurationRevision: saved.revision,
+            account: routing ? routing.needsAccount ? currentAccount : undefined : restore?.account,
+            models: routing?.models ?? restore?.models,
+            independentCapabilities: routing?.independentCapabilities ?? restore?.independentCapabilities,
+          }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+          return project(saved, next, verifiedChoice);
+        }
         const input = stepAudioWebuiInput(current, binding, body);
         if (!alive()) throw new Error('capability:stale');
         const active = activeStepAudioConfiguration(binding);
@@ -605,6 +649,7 @@ export class CapabilityService {
       const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${binding.declaration.consumer.server}`);
       if (servers.length !== 1 || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id
         || servers[0].transport !== 'stdio') throw new Error('capability:configuration-consumer-conflict');
+      let step5CheckedTicket: string | undefined;
       if (save) {
         this.assertHealthy();
         if (!this.runtimeAvailable
@@ -630,9 +675,20 @@ export class CapabilityService {
         if (!needsAccount && save.accountTicket !== undefined) throw new Error('capability:invalid-configuration');
         const account = needsAccount ? this.options.selectHostAccount?.(save.accountTicket) : undefined;
         if (needsAccount && !account) throw new Error('capability:stale-configuration');
-        if (account && models && Object.entries(models).some(([capability, model]) =>
-          stepHostUnavailable(capability as keyof typeof models, account, model)))
-          throw new Error('capability:invalid-configuration');
+        if (account && models) {
+          for (const [capability, model] of Object.entries(models)) {
+            const reason = stepHostUnavailable(capability as keyof typeof models, account, model);
+            if (reason) throw new Error(`capability:${model === STEP_5_MODEL ? reason : 'invalid-configuration'}`);
+          }
+          if (Object.values(models).includes(STEP_5_MODEL)) {
+            const reason = this.options.hostStep5Status
+              ? await this.options.hostStep5Status(save.accountTicket!)
+              : 'account-catalog-missing';
+            if (!this.options.selectHostAccount?.(save.accountTicket)) throw new Error('capability:stale-configuration');
+            if (reason) throw new Error(`capability:${reason}`);
+            step5CheckedTicket = save.accountTicket;
+          }
+        }
         const independentCapabilities = routed
           ? parseHostIndependent(save.independentCapabilities, binding.declaration.independentCapabilities ?? [], models!, independentTools) : undefined;
         const previous = direct ? await this.configurations.read(descriptor, scope) : undefined;
@@ -680,7 +736,14 @@ export class CapabilityService {
       // Construct the public projection explicitly; never spread a binding, receipt or launch.
       const source = selected?.account && { channel: selected.account.channel, region: selected.account.region };
       const legacyFollow = selected?.mode === 'follow' && !source;
-      const account = this.options.hostAccountChoice?.();
+      let account = this.options.hostAccountChoice?.();
+      if (account && this.options.hostAvailable?.() && binding.declaration.capabilities.some(id =>
+        !stepHostUnavailable(id, account!, STEP_5_MODEL))) {
+        const ticket = account.ticket;
+        const step5Catalog = step5CheckedTicket === ticket ? 'listed'
+          : this.options.hostStep5Status ? await this.options.hostStep5Status(ticket) ?? 'listed' : 'account-catalog-missing';
+        account = this.options.selectHostAccount?.(ticket) ? { ...account, step5Catalog } : undefined;
+      }
       const accountMatches = Boolean(account && selected?.account
         && this.options.selectHostAccount?.(account.ticket)?.id === selected.account.id);
       return { ref: input.ref, revision: binding.revision, consumer: binding.declaration.consumer.server,

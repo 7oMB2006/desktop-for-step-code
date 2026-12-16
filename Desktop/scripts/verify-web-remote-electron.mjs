@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID, X509Certificate } from 'node:crypto';
@@ -362,7 +363,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
     delete env.STEP_API_KEY;
     if (useResident) env.DFSC_RESIDENT_EXECUTOR = '1';
     else delete env.DFSC_RESIDENT_EXECUTOR;
-    app = await electron.launch({ executablePath, args: [entry], cwd: host, env, timeout: 60000 });
+    app = await launchDesktopAcceptance(electron, { executablePath, args: [entry], cwd: host, env, timeout: 60000 });
     const page = await app.firstWindow();
     page.on('pageerror', error => errors.push(error.message));
     await app.evaluate(({ BrowserWindow }) => {

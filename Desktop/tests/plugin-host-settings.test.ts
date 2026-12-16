@@ -9,7 +9,8 @@ import type { PluginHostSettingsInput } from '../src/capabilities';
 import { withPluginHostAccount } from '../electron/plugin-host-account';
 
 async function fixture(t: test.TestContext, settings = true, available = true,
-  options: Pick<NonNullable<Parameters<typeof hostService>[1]>, 'capabilities' | 'independentCapabilities' | 'independentTools'> = {}) {
+  options: Pick<NonNullable<Parameters<typeof hostService>[1]>,
+    'capabilities' | 'independentCapabilities' | 'independentTools' | 'profile' | 'request'> = {}) {
   const f = await hostService(t, { configured: false, settings, ...options });
   await f.broker.close();
   let invalidations = 0;
@@ -21,6 +22,7 @@ async function fixture(t: test.TestContext, settings = true, available = true,
     environment: () => ({}), hostAvailable: () => available, hostStatus: async (_descriptor, binding) =>
       ({ status: 'mode' in binding && binding.mode === 'paused' ? 'source-paused' : 'no-session' }),
     hostAccountChoice: () => f.provider.choice(), selectHostAccount: ticket => f.provider.select(ticket),
+    ...(options.request && { hostStep5Status: (ticket: string) => f.provider.step5Status(ticket) }),
     beforePluginMutation: () => { invalidations++; } });
   // Stub only the native catalog subprocess; receipts, files, projections and
   // the production management queue remain real.
@@ -31,6 +33,53 @@ async function fixture(t: test.TestContext, settings = true, available = true,
     ...(input.mode === 'account' ? { accountTicket: f.provider.choice()?.ticket } : {}), ...input });
   return { ...f, service, raw, ref, save, internals, invalidations: () => invalidations };
 }
+test('settings discover and save exact step-5 only on a verified account route', async t => {
+  let response = () => Response.json({ data: [{ id: 'step-5' }, { id: 'unadapted-model' }] });
+  const f = await fixture(t, false, true, { request: async () => response() });
+  const first = await f.service.hostSettings({ ref: f.ref });
+  assert.equal(first.account?.step5Catalog, 'listed');
+  const save = { revision: first.revision, mode: 'account' as const, models: { 'model.text': 'step-5' } };
+  for (const [respond, reason] of [
+    [() => Response.json({ data: [{ id: 'step-5-preview' }, { id: 'step/step-5' }] }), 'model-not-listed'],
+    [() => new Response(null, { status: 403 }), 'account-catalog-denied'],
+    [() => new Response(null, { status: 404 }), 'account-catalog-missing'],
+    [() => new Response(null, { status: 503 }), 'account-catalog-failed'],
+  ] as const) {
+    response = respond;
+    assert.equal((await f.service.hostSettings({ ref: f.ref })).account?.step5Catalog, reason);
+    await assert.rejects(f.save(save), { message: `capability:${reason}` });
+    assert.equal(f.invalidations(), 0);
+  }
+  response = () => {
+    f.state.auth = withPluginHostAccount({ step: { ...f.state.auth.step, access: 'new-fixture-account' } });
+    return Response.json({ data: [{ id: 'step-5' }] });
+  };
+  await assert.rejects(f.save(save), /stale-configuration/);
+  response = () => Response.json({ data: [{ id: 'step-5' }] });
+  const saved = await f.save(save);
+  assert.deepEqual(saved.models, save.models);
+  assert.deepEqual(saved.source, { channel: 'plan', region: 'cn' });
+  assert.equal(saved.account?.step5Catalog, 'listed');
+  assert.equal(f.invalidations(), 1);
+  assert.ok(f.calls.every(({ url, init }) =>
+    url === 'https://api.stepfun.com/step_plan/v1/models' && init?.method === 'GET'));
+});
+
+test('settings do not use account catalog to widen Step 5 channels or audio capabilities', async t => {
+  for (const [profile, capability, reason] of [
+    ['step_plan_oversea', 'model.video', 'region-unconfirmed'],
+    ['platform_cn', 'model.image', 'channel-unconfirmed'],
+    ['step_plan', 'model.asr', 'model-not-adapted'],
+    ['step_plan', 'model.tts', 'model-not-adapted'],
+  ] as const) {
+    const f = await fixture(t, false, true, { profile, capabilities: [capability],
+      request: async () => { assert.fail('Unsupported selections must not query models'); } });
+    assert.equal((await f.service.hostSettings({ ref: f.ref })).account?.step5Catalog, undefined);
+    await assert.rejects(f.save({ revision: 'unconfigured', mode: 'account', models: { [capability]: 'step-5' } }),
+      { message: `capability:${reason}` });
+    assert.equal(f.calls.length + f.invalidations(), 0);
+  }
+});
 test('independent tools retain their configuration with every model row unassigned', async t => {
   const f = await fixture(t, true, true, { independentTools: true });
   const first = await f.service.hostSettings({ ref: f.ref });

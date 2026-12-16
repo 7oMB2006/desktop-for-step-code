@@ -6,11 +6,13 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { requireVisibleDesktop } from './desktop-acceptance.mjs';
 
 const [evidenceArg, buildArg, ...unexpected] = process.argv.slice(2);
 assert.ok(evidenceArg && buildArg && !unexpected.length,
   'Usage: node verify-resident-profile-guard.mjs <new evidence dir> <built Desktop directory or win-unpacked EXE>');
 assert.equal(process.platform, 'win32');
+requireVisibleDesktop('Negative startup probes deliberately omit or invalidate the isolation profile');
 const build = await realpath(buildArg);
 const packaged = (await stat(build)).isFile();
 assert.ok(!packaged || build.toLowerCase().endsWith('.exe'));
@@ -58,7 +60,7 @@ try {
   await symlink(fakeSessions, join(redirectedSessions, 'step-runtime', 'sessions'), 'junction');
   await link(fixtureMarker, join(linkedPreferences, 'preferences.json'));
   const env = { ...process.env };
-  for (const key of Object.keys(env)) if (/^(APPDATA|LOCALAPPDATA|HOME|USERPROFILE|TEMP|TMP|ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|DESKTOP_TEST_|DFSC_RESIDENT_EXECUTOR|NODE_OPTIONS|STEP|PI_|AI_AGENT)/i.test(key)
+  for (const key of Object.keys(env)) if (/^(APPDATA|LOCALAPPDATA|HOME|USERPROFILE|TEMP|TMP|ELECTRON_RUN_AS_NODE|DESKTOP_DEV_URL|DESKTOP_TEST_|DESKTOP_ACCEPTANCE_|DFSC_RESIDENT_EXECUTOR|NODE_OPTIONS|STEP|PI_|AI_AGENT)/i.test(key)
     || /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET|PASSWORD|COOKIE)$/i.test(key)) delete env[key];
   Object.assign(env, { APPDATA: appData, LOCALAPPDATA: localAppData, HOME: home, USERPROFILE: home,
     TEMP: fakeTemp, TMP: fakeTemp, DESKTOP_TEST_NO_FOCUS: '1' });

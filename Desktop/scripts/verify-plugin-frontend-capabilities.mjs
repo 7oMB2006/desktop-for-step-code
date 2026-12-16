@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -181,7 +182,7 @@ enabled = false
   } });
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   for (const name of Object.keys(env)) if (/^ELECTRON_RUN_AS_NODE$|^DESKTOP_DEV_URL$|^(?:DFSC_)?STEP.*(?:KEY|TOKEN)$/iu.test(name)) delete env[name];
-  desktop = await electron.launch({ args: [app], cwd: app, env, timeout: 60000 });
+  desktop = await launchDesktopAcceptance(electron, { args: [app], cwd: app, env, timeout: 60000 });
   const main = await desktop.firstWindow();
   main.setDefaultTimeout(20000);
   assert.equal(await desktop.evaluate(({ app }) => app.getPath('userData')).then(realpath), profile);
@@ -189,7 +190,7 @@ enabled = false
     const win = BrowserWindow.getAllWindows()[0];
     win.setSkipTaskbar(true);
     win.setIgnoreMouseEvents(true);
-    win.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') win.showInactive();
     const fixture = { prompts: [], reads: 0, synthesis: [], consent: {}, unexpected: [], pendingReads: 0,
       pendingConfirmations: 0, abortedConfirmations: 0, releasedConfirmations: 0, shares: [] };
     globalThis.frontendFixture = fixture;

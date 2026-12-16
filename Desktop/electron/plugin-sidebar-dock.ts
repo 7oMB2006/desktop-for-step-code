@@ -23,7 +23,7 @@ export class PluginSidebarDock {
   private disposed = false;
 
   constructor(private window: BrowserWindow, private currentOwner: () => string,
-    private emit: (snapshot: PluginSidebarSnapshot) => void) {
+    private emit: (snapshot: PluginSidebarSnapshot) => void, private renderHidden = false) {
     this.owner = currentOwner();
     window.webContents.on('did-start-loading', () => this.hide());
     window.webContents.on('render-process-gone', () => this.hide());
@@ -273,7 +273,7 @@ export class PluginSidebarDock {
   private render() {
     if (this.disposed || this.window.isDestroyed()) return;
     const [width, height] = this.window.getContentSize();
-    const bounds = this.window.isVisible() && !this.window.isMinimized()
+    const bounds = (this.renderHidden || this.window.isVisible()) && !this.window.isMinimized()
       ? browserBounds(this.bounds, width, height) : null;
     const active = this.selected.get(this.owner);
     for (const tab of this.tabs.values()) {

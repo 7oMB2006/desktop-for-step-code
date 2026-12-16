@@ -4,7 +4,7 @@ import { withPluginHostAccount } from '../electron/plugin-host-account';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hostService } from './fixtures/plugin-host-service';
 import { PluginConfigurationStore } from '../electron/plugin-configuration.mjs';
@@ -32,6 +32,130 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { resolve, promise };
 }
+test('Step 5 discovers and submits exact CN Step Plan text, image and video requests only after consent', async t => {
+  const submitted: Array<{ path?: string; body: Record<string, unknown>; authorization?: string }> = [];
+  const backend = createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'GET') return response.end(JSON.stringify({ data: [{ id: 'step-5' }, { id: 'step-5-preview' }] }));
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    submitted.push({ path: request.url, body: JSON.parse(Buffer.concat(chunks).toString()),
+      authorization: request.headers.authorization });
+    response.end(JSON.stringify({ choices: [{ message: { content: 'isolated result' } }] }));
+  });
+  await new Promise<void>(resolve => backend.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => { backend.close(() => resolve()); backend.closeAllConnections(); }));
+  const address = backend.address();
+  assert.ok(address && typeof address === 'object');
+  const base = 'https://api.stepfun.com/step_plan/v1';
+  const f = await hostService(t, { model: 'step-5', capabilities: ['model.text', 'model.image', 'model.video'],
+    request: async (url, init) => {
+      assert.ok([`${base}/models`, `${base}/chat/completions`].includes(String(url)));
+      assert.equal(init?.redirect, 'error');
+      return fetch(`http://127.0.0.1:${address.port}${new URL(String(url)).pathname}`, init);
+    } });
+  const { client, launch } = await clientFor(t, f);
+  const context = await client.context();
+  const media = { data: 'AQID', mimeType: 'image/webp' };
+  const requests: Invocation[] = [input(context.revision),
+    { ...input(context.revision), capability: 'model.image', input: { ...input(context.revision).input, image: media } },
+    { ...input(context.revision), capability: 'model.video',
+      input: { ...input(context.revision).input, video: { ...media, mimeType: 'video/mp4' } } }];
+  const seen = await f.broker.status(launch);
+  assert.ok(seen.capabilities?.every(item => item.authorization === 'required' && item.model === 'step-5'));
+  assert.ok(context.capabilities.every(item => item.available && item.model === 'step-5'
+    && item.channel === 'plan' && item.region === 'cn'));
+  for (const [index, request] of requests.entries()) {
+    const confirming = deferred<void>(), approve = deferred<boolean>();
+    f.state.confirm = () => { confirming.resolve(); return approve.promise; };
+    const pending = client.invoke(request);
+    await Promise.race([confirming.promise, pending.then(() => assert.fail('Invoked before confirmation'))]);
+    assert.equal(submitted.length, index);
+    assert.match(f.state.confirmations[index], /模型 step-5。.*Step Plan 套餐.*cn/su);
+    approve.resolve(true);
+    assert.deepEqual(await pending, { type: 'text', text: 'isolated result' });
+    assert.equal(submitted.length, index + 1);
+    const messages = input(context.revision).input.messages;
+    const content = request.capability === 'model.text' ? messages[0].content : [
+      request.capability === 'model.image' ? { type: 'image_url', image_url: { url: 'data:image/webp;base64,AQID' } }
+        : { type: 'video_url', video_url: { url: 'data:video/mp4;base64,AQID' } },
+      { type: 'text', text: messages[0].content },
+    ];
+    assert.deepEqual(submitted[index], { path: '/step_plan/v1/chat/completions', authorization: 'Bearer fixture-main-private-key',
+      body: { model: 'step-5', messages: [{ role: 'user', content }] } });
+  }
+  await assert.rejects(client.invoke({ ...input(context.revision), capability: 'model.video',
+    input: { ...input(context.revision).input, video: { ...media, mimeType: 'video/webm' } } }), { code: 'INVALID_REQUEST' });
+  assert.equal(submitted.length, 3);
+});
+
+test('Step 5 reports catalog refusal reasons without showing consent or making a completion request', async t => {
+  for (const [response, reason, code] of [
+    [() => Response.json({ data: [{ id: 'step-5-preview' }, { id: 'step/step-5' }] }), 'model-not-listed', 'CAPABILITY_UNAVAILABLE'],
+    [() => new Response(null, { status: 401 }), 'account-catalog-denied', 'AUTHORIZATION_REQUIRED'],
+    [() => new Response(null, { status: 404 }), 'account-catalog-missing', 'CAPABILITY_UNAVAILABLE'],
+    [() => new Response(null, { status: 503 }), 'account-catalog-failed', 'PROVIDER_FAILED'],
+    [() => Response.json({ models: [{ id: 'step-5' }] }), 'account-catalog-failed', 'PROVIDER_FAILED'],
+    [() => { throw new Error('fixture network failure'); }, 'account-catalog-failed', 'PROVIDER_FAILED'],
+  ] as const) {
+    const f = await hostService(t, { model: 'step-5', request: async () => response() });
+    const { client, launch } = await clientFor(t, f);
+    const context = await client.context();
+    assert.deepEqual(context.capabilities, [{ id: 'model.text', available: false, reason: code }]);
+    assert.equal((await f.broker.status(launch)).capabilities?.[0].unavailable, reason);
+    await assert.rejects(client.invoke(input(context.revision)), { code });
+    assert.equal(f.state.confirmations.length, 0);
+    assert.equal(f.calls.length, 3);
+    assert.ok(f.calls.every(call => call.url === 'https://api.stepfun.com/step_plan/v1/models' && call.init?.method === 'GET'));
+  }
+});
+
+test('Step 5 cannot be enabled by a catalog on other channels or for audio', async t => {
+  for (const [profile, capability, reason] of [
+    ['step_plan_oversea', 'model.text', 'region-unconfirmed'],
+    ['platform_cn', 'model.text', 'channel-unconfirmed'],
+    ['platform_oversea', 'model.text', 'channel-unconfirmed'],
+    ['step_plan', 'model.asr', 'model-not-adapted'],
+    ['step_plan', 'model.tts', 'model-not-adapted'],
+  ] as const) {
+    const f = await hostService(t, { configured: false, profile, capabilities: [capability] });
+    await f.store.select(f.descriptor, { revision: 'unconfigured', mode: 'follow', account: f.account,
+      models: { [capability]: 'step-5' } });
+    const { client, launch } = await clientFor(t, f);
+    const context = await client.context();
+    assert.equal(context.capabilities[0].available, false);
+    assert.equal((await f.broker.status(launch)).capabilities?.[0].unavailable, reason);
+    const request = capability === 'model.asr'
+      ? { ...input(context.revision), capability, input: { audio: { mimeType: 'audio/wav', data: 'AQID' } } } as const
+      : capability === 'model.tts'
+        ? { ...input(context.revision), capability, input: { text: 'fixture', format: 'wav', voice: 'fixture' } } as const
+        : input(context.revision);
+    await assert.rejects(client.invoke(request), { code: 'CAPABILITY_UNAVAILABLE' });
+    assert.equal(f.calls.length + f.state.confirmations.length, 0);
+  }
+});
+
+test('Step 5 rechecks eligibility after consent and never falls back when the completion is denied or fails', async t => {
+  for (const [listedAtSubmission, status, code] of [
+    [false, 200, 'CAPABILITY_UNAVAILABLE'], [true, 403, 'DENIED'], [true, 402, 'DENIED'],
+    [true, 429, 'BUSY'], [true, 503, 'PROVIDER_FAILED'],
+  ] as const) {
+    let visible = true;
+    const f = await hostService(t, { model: 'step-5', request: async (_url, init) =>
+      init?.method === 'GET' ? Response.json({ data: [{ id: visible ? 'step-5' : 'step-5-preview' }] })
+        : new Response(null, { status }) });
+    f.state.confirm = async () => { visible = listedAtSubmission; return true; };
+    const { client } = await clientFor(t, f);
+    await assert.rejects(client.invoke(input((await client.context()).revision)), { code });
+    const calls = f.calls.filter(call => call.init?.method === 'POST');
+    assert.equal(calls.length, listedAtSubmission ? 1 : 0);
+    if (calls.length) {
+      assert.equal(calls[0].url, 'https://api.stepfun.com/step_plan/v1/chat/completions');
+      assert.equal(JSON.parse(String(calls[0].init?.body)).model, 'step-5');
+    }
+    assert.equal(f.state.confirmations.length, 1);
+  }
+});
 test('a failed native startup releases only its own lease', async t => {
   const fixture = await hostService(t);
   const first = await clientFor(t, fixture), second = await clientFor(t, fixture);

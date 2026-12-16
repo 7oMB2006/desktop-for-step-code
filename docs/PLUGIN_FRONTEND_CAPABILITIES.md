@@ -6,7 +6,7 @@ MCP grants and independent API settings do not carry over to frontend grants.
 
 | Capability | Host boundary | Never implicit |
 | --- | --- | --- |
-| `account.voices` | Read only; return voice IDs and display names | Cloning, writes, synthesis |
+| `account.voices` | Read only; return voice IDs, display names and an opaque per-plugin voice namespace | Cloning, writes, synthesis |
 | `account.models` | Read only; return models and route support | Selection of a chat or billing model |
 | `account.usage` | Read only; return supported allowance data | Probing by making a paid request |
 | `model.text`, `model.asr`, `model.tts`, `model.image` | Explicit per-capability approval and selected account route | Independent key fallback, arbitrary endpoints |
@@ -84,6 +84,9 @@ try {
 ```
 
 Show built-in resources immediately and keep them separate from scoped data.
+`voiceScope` namespaces local display names and preferences by plugin and the
+current account binding and route. It is not a credential, can change on a
+fresh sign-in, and should never be sent back to a model provider.
 Discard account data and locally created media URLs on invalidation or page
 retirement. Use `request.cancel()` to stop a request. Treat `DENIED`,
 `UNAVAILABLE`, `CANCELLED`, `STALE_CONTEXT`, `BUSY`, `TIMEOUT` and

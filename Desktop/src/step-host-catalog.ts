@@ -1,10 +1,13 @@
 import type { Capability } from '../../examples/plugins/host-client/protocol.mjs';
 
 export type StepHostRoute = { channel: 'plan' | 'api'; region: 'cn' | 'oversea' };
-export type StepHostUnavailable = 'channel-unconfirmed' | 'region-unconfirmed' | 'model-not-adapted' | 'model-not-selected';
+export type Step5CatalogUnavailable = 'model-not-listed' | 'account-catalog-denied' | 'account-catalog-missing' | 'account-catalog-failed';
+export type StepHostUnavailable = 'channel-unconfirmed' | 'region-unconfirmed' | 'model-not-adapted' | 'model-not-selected'
+  | Step5CatalogUnavailable;
 
 export const STEP_ASR_MODEL = 'stepaudio-2.5-asr';
 export const STEP_TTS_MODEL = 'stepaudio-2.5-tts';
+export const STEP_5_MODEL = 'step-5';
 export const STEP_VISUAL_MODELS: readonly string[] = ['step-5-preview', 'step-3.7-flash'];
 
 // Adapter allowlist, not a promise of individual account entitlement.
@@ -26,7 +29,8 @@ export function stepHostModels(id: Capability): readonly string[] {
   switch (id) {
     case 'model.asr': return [STEP_ASR_MODEL];
     case 'model.tts': return stepTtsModels.map(entry => entry.id);
-    default: return STEP_VISUAL_MODELS;
+    case 'model.text': case 'model.image': case 'model.video': return [STEP_5_MODEL, ...STEP_VISUAL_MODELS];
+    default: return [];
   }
 }
 
@@ -35,6 +39,18 @@ export function stepHostUnavailable(id: Capability, route: StepHostRoute,
   if (!model) return 'model-not-selected';
   if (!stepHostModels(id).includes(model)) return 'model-not-adapted';
   if (id === 'model.tts') return stepTtsUnavailable(route, model);
+  if (model === STEP_5_MODEL) {
+    if (route.channel !== 'plan') return 'channel-unconfirmed';
+    if (route.region !== 'cn') return 'region-unconfirmed';
+  }
   if (model === 'step-3.7-flash' && route.channel === 'api' && route.region === 'oversea')
     return 'region-unconfirmed';
+}
+
+export function step5CatalogCode(reason: Step5CatalogUnavailable) {
+  switch (reason) {
+    case 'account-catalog-denied': return 'AUTHORIZATION_REQUIRED';
+    case 'account-catalog-failed': return 'PROVIDER_FAILED';
+    default: return 'CAPABILITY_UNAVAILABLE';
+  }
 }

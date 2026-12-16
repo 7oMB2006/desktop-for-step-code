@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -392,7 +393,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   });
 
   progress(staged ? 'launching staged overlay' : 'launching verified-path packaged app');
-  app = await electron.launch({ executablePath, ...(staged ? { args: [desktop] } : {}), cwd: staged ? desktop : workspace, env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { executablePath, ...(staged ? { args: [desktop] } : {}), cwd: staged ? desktop : workspace, env, timeout: 60000 });
   const identity = await app.evaluate(({ app }) => ({
     pid: process.pid, exe: process.execPath, appPath: app.getAppPath(), packaged: app.isPackaged, profile: app.getPath('userData'),
   }));
@@ -403,7 +404,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
   await app.evaluate(installRuntimeFixturePreload, { preload });
   await app.evaluate(({ BrowserWindow, net }, base) => {
     const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().includes('index.html'));
-    if (window) { window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); }
+    if (window) { window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); }
     net.fetch = (input, init) => {
       const url = new URL(String(input));
       if (url.hostname !== 'api.stepfun.com') throw new Error('External fixture net.fetch blocked');

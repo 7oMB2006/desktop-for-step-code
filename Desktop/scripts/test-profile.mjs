@@ -1,5 +1,6 @@
 import { rmSync } from 'node:fs';
 import { mkdtemp as createDirectory, realpath, rm } from 'node:fs/promises';
+import { isAbsolute, relative, sep } from 'node:path';
 
 const profiles = new Set();
 const aliases = new Map();
@@ -31,6 +32,16 @@ function registeredTestProfile(profile) {
   const registered = aliases.get(profile) ?? profile;
   if (!profiles.has(registered)) throw new Error(`Unregistered test profile: ${profile}`);
   return registered;
+}
+
+export async function ownedTestProfile(profile) {
+  const canonical = await realpath(profile);
+  const root = [...profiles].find(root => {
+    const child = relative(root, canonical);
+    return !isAbsolute(child) && child !== '..' && !child.startsWith(`..${sep}`);
+  });
+  if (!root) throw new Error('Desktop acceptance profile is not owned by this fixture runner');
+  return root;
 }
 
 function forgetTestProfile(registered) {

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { homedir } from 'node:os';
 import { join, relative } from 'node:path';
 import { residueTestSafetyIssues } from './residue-test-safety.mjs';
+import { requireVisibleDesktop } from './desktop-acceptance.mjs';
 
 /**
  * Install / uninstall residue verification.
@@ -609,6 +610,7 @@ if (command === 'snapshot') {
   const installerIndex = args.indexOf('--installer');
   const installer = installerIndex >= 0 ? args[installerIndex + 1] : null;
   requireSafeResidueTestState(args);
+  requireVisibleDesktop('Native installer and uninstaller may present system dialogs');
   if (!installer || !existsSync(installer)) {
     console.error('  usage: verify-residue.mjs verify --installer <path-to-setup.exe> --disposable-account');
     process.exit(2);
@@ -680,6 +682,7 @@ if (command === 'snapshot') {
   const to = flag('--to');
   const baselineFiles = flag('--baseline-files') === null ? null : Number(flag('--baseline-files'));
   requireSafeResidueTestState(args);
+  requireVisibleDesktop('Native installer and uninstaller may present system dialogs');
   if (!from || !to || !existsSync(from) || !existsSync(to)) {
     console.error('  usage: verify-residue.mjs upgrade --from <v1-setup.exe> --to <v2-setup.exe> --baseline-files N --disposable-account');
     process.exit(2);

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { capabilityErrorText } from './CapabilitySettings';
+import { stepHostUnavailableLabels } from './capability-errors';
 import { PluginConnectionSources } from './PluginConnectionSources';
 import { editablePluginConfiguration, PluginConfigurationEnumField, PluginConfigurationFields } from './PluginConfigurationForm';
 import type { DesktopBridge } from './contracts';
 import type { PluginConfigurationInput, PluginHostCapability, PluginHostModels, PluginHostRuntime, PluginHostSettings, PluginPackage } from './capabilities';
-import { stepHostModels, stepHostUnavailable, type StepHostUnavailable } from './step-host-catalog';
+import { STEP_5_MODEL, stepHostModels, stepHostUnavailable, type StepHostUnavailable } from './step-host-catalog';
 
 type Bridge = Pick<DesktopBridge, 'pluginHostSettings' | 'pluginSaveHostSettings' | 'pluginChoosePath'>
   & Partial<Pick<DesktopBridge, 'pluginHostApprove'>>;
@@ -13,12 +14,6 @@ const labels: Record<PluginHostCapability, [string, string]> = {
   'model.text': ['文本', 'Text'], 'model.video': ['视频理解', 'Video understanding'],
   'model.asr': ['语音识别', 'Speech recognition'], 'model.tts': ['语音合成', 'Speech synthesis'],
   'model.image': ['图片理解', 'Image understanding'],
-};
-const unavailableLabels: Record<StepHostUnavailable, [string, string]> = {
-  'channel-unconfirmed': ['当前渠道未确认支持', 'Not confirmed for this channel'],
-  'region-unconfirmed': ['当前地区未确认支持', 'Not confirmed for this region'],
-  'model-not-adapted': ['DFSC 尚未适配此模型', 'Model not integrated in DFSC'],
-  'model-not-selected': ['未选择插件模型', 'No plugin model selected'],
 };
 function runtimeLabel(status: PluginHostRuntime['status'], zh: boolean) {
   const values: Record<PluginHostRuntime['status'], [string, string]> = {
@@ -76,13 +71,21 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
   draftState.current = dirty;
   const supported = saved?.runtime.status !== 'unsupported';
   const accountReady = Boolean(ticket && ticket === account?.ticket);
-  const ready = Boolean(saved && supported && mode && (!accountEnabled || accountReady && !incomplete)
-    && (!directEnabled || configuration) && !missingRoutes);
   const locked = busy || pending;
   const source = accountReady && account ? account : saved?.source;
   const channelName = (value: 'plan' | 'api') => value === 'plan' ? 'Step Plan' : t('开放平台 API', 'Open Platform API');
   const regionName = (value: 'cn' | 'oversea') => value === 'cn' ? t('中国大陆', 'China') : t('海外', 'Overseas');
-  const unavailable = (reason: StepHostUnavailable) => unavailableLabels[reason][zh ? 0 : 1];
+  const unavailable = (reason: StepHostUnavailable) => stepHostUnavailableLabels[reason][zh ? 0 : 1];
+  const modelUnavailable = (id: PluginHostCapability, model: string): StepHostUnavailable | undefined => {
+    const reason = source && stepHostUnavailable(id, source, model);
+    if (reason || model !== STEP_5_MODEL) return reason;
+    const catalog = accountReady && account?.step5Catalog;
+    if (catalog !== 'listed') return catalog || 'account-catalog-missing';
+  };
+  const unavailableDraft = selectedRows.map(id => models[id] === STEP_5_MODEL ? modelUnavailable(id, STEP_5_MODEL) : undefined)
+    .find(reason => reason !== undefined);
+  const ready = Boolean(saved && supported && mode && (!accountEnabled || accountReady && !incomplete && !unavailableDraft)
+    && (!directEnabled || configuration) && !missingRoutes);
   const accept = (value: PluginHostSettings) => {
     setSaved(value); setMode(value.mode); setModels({ ...value.models });
     setSelectedRows(value.capabilities.filter(id => Boolean(value.models[id])));
@@ -274,7 +277,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
                   { value: 'independent', label: t('由插件配置', 'Set by plugin'), disabled: true },
                   { value: '', label: t('选择模型', 'Select a model'), disabled: true },
                   ...stepHostModels(id).map(value => {
-                    const reason = source && stepHostUnavailable(id, source, value);
+                    const reason = modelUnavailable(id, value);
                     return { value, label: reason ? `${value} · ${unavailable(reason)}` : value, disabled: Boolean(reason) };
                   }),
                 ],
@@ -300,6 +303,8 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
             </li>;
           })}</ul>
           {incomplete && <p className="pc-hint" role="status">{t('请为已选来源的能力补选模型。', 'Select a model for each capability with a source.')}</p>}
+          {accountEnabled && unavailableDraft && <p className="pc-hint" role="status">
+            {unavailable(unavailableDraft)}</p>}
           {missingRoutes && <p className="pc-hint" role="status">{t('请为每个已启用的来源至少分配一项能力。',
             'Assign at least one capability to each enabled source.')}</p>}
           {accountEnabled && (!independentTools || selectedRows.length > 0) && <div className="pc-permission-row"><ShieldCheck size={17}/><div>

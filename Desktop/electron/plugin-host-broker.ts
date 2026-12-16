@@ -4,7 +4,7 @@ import { PluginHostBindingStore, usesHostBroker, type HostBinding, type PluginHo
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import type { PluginHostRuntime, PluginHostModels } from '../src/capabilities';
-import type { StepHostRoute, StepHostUnavailable } from '../src/step-host-catalog';
+import { step5CatalogCode, type Step5CatalogUnavailable, type StepHostRoute, type StepHostUnavailable } from '../src/step-host-catalog';
 import { HostClientError, LIMITS, boundedJson, keys, parseContext, parseInvoke, parseResult } from '../../examples/plugins/host-client/protocol.mjs';
 import type { Capability, FollowLaunch, HostContext, Invocation, LaunchContext, Results } from '../../examples/plugins/host-client/protocol.mjs';
 
@@ -16,7 +16,9 @@ export interface HostProviderSnapshot {
 export interface HostProvider {
   accountStatus?(account: PluginHostAccountBinding): 'account-unavailable' | 'account-expired' | 'account-changed' | undefined;
   read(worker: SessionRuntime, models: PluginHostModels, account?: PluginHostAccountBinding): Promise<HostProviderSnapshot>;
-  invoke(snapshot: HostProviderSnapshot, input: Invocation, signal: AbortSignal): Promise<Results[Capability]>;
+  catalogAvailability?(snapshot: HostProviderSnapshot, signal?: AbortSignal, capability?: Capability):
+    Promise<Partial<Record<Capability, Step5CatalogUnavailable>> | undefined>;
+  invoke(snapshot: HostProviderSnapshot, input: Invocation, signal: AbortSignal, revalidate?: () => Promise<void>): Promise<Results[Capability]>;
 }
 type Budgets = { -readonly [K in 'lease' | 'queue' | 'confirmation' | 'provider']: number };
 type Confirmation = { controller: AbortController; promise: Promise<void>; users: number; settled: boolean; denied?: boolean };
@@ -170,16 +172,20 @@ export class PluginHostBroker {
   async status(launch: FollowLaunch): Promise<PluginHostRuntime> {
     const lease = this.leases.get(launch.broker.token);
     if (!lease || lease.launch.launchId !== launch.launchId) return { status: 'restart-required' };
-    try { await this.current(lease, false); }
+    let snapshot: HostProviderSnapshot;
+    try {
+      await this.current(lease, false);
+      snapshot = await this.catalogContext(lease, lease.controller.signal, false);
+    }
     catch {
       return { status: lease.controller.signal.aborted || Date.now() >= lease.launch.broker.expiresAt
         || !this.sameRuntime(lease.worker, lease.rpc, lease.launch.sessionId) ? 'restart-required' : 'unavailable' };
     }
-    return { status: 'connected', source: lease.snapshot.source, approvalRef: lease.approvalRef, capabilities: lease.snapshot.capabilities
+    return { status: 'connected', source: snapshot.source, approvalRef: lease.approvalRef, capabilities: snapshot.capabilities
       .filter(item => launch.capabilities.includes(item.id)).map(item => ({
         id: item.id, available: item.available,
         ...(item.available ? { model: item.model, channel: item.channel, region: item.region } : {}),
-        ...(lease.snapshot.unavailable?.[item.id] ? { unavailable: lease.snapshot.unavailable[item.id] } : {}),
+        ...(snapshot.unavailable?.[item.id] ? { unavailable: snapshot.unavailable[item.id] } : {}),
         authorization: !item.available ? 'unavailable' : lease.grants.has(item.id) ? 'approved' : 'required',
       })) };
   }
@@ -193,6 +199,8 @@ export class PluginHostBroker {
     if (!foreground()) fail('STALE_CONTEXT');
     if (!lease.launch.capabilities.includes(capability)
       || !lease.snapshot.capabilities.some(item => item.id === capability && item.available)) fail('CAPABILITY_UNAVAILABLE');
+    await this.checkCatalog(lease, signal, capability);
+    if (!foreground()) fail('STALE_CONTEXT');
     try { await this.approve(lease, capability, signal, foreground); }
     catch (error) {
       if (error instanceof HostClientError && error.code === 'DENIED') return 'declined' as const;
@@ -224,6 +232,26 @@ export class PluginHostBroker {
       if (revokeOnFailure) this.revoke(lease);
       fail('STALE_CONTEXT');
     }
+  }
+  private async catalogContext(lease: Lease, signal: AbortSignal, revokeOnFailure = true): Promise<HostProviderSnapshot> {
+    const snapshot = lease.snapshot;
+    const catalog = await this.options.provider.catalogAvailability?.(snapshot, signal);
+    if (!catalog) return snapshot;
+    await this.current(lease, revokeOnFailure);
+    aborted(signal);
+    return { ...snapshot, unavailable: { ...snapshot.unavailable, ...catalog },
+      capabilities: snapshot.capabilities.map(item => {
+        const reason = catalog[item.id];
+        return reason ? { id: item.id, available: false, reason: step5CatalogCode(reason) } : item;
+      }) };
+  }
+  private async checkCatalog(lease: Lease, signal: AbortSignal, capability: Capability) {
+    const catalog = await this.options.provider.catalogAvailability?.(lease.snapshot, signal, capability);
+    if (!catalog) return;
+    const reason = catalog[capability];
+    if (reason) fail(step5CatalogCode(reason));
+    await this.current(lease);
+    aborted(signal);
   }
   private pump() {
     for (const item of [...this.waiting]) {
@@ -326,12 +354,14 @@ export class PluginHostBroker {
         AbortSignal.any([combined, AbortSignal.timeout(this.budgets.queue)]));
       await wait(this.current(lease), combined);
       if (!lease.snapshot.capabilities.some(item => item.id === invocation.capability && item.available)) fail('CAPABILITY_UNAVAILABLE');
+      await this.checkCatalog(lease, combined, invocation.capability);
       await this.approve(lease, invocation.capability, combined);
       await wait(this.current(lease), combined);
       aborted(combined);
       const providerSignal = AbortSignal.any([combined, AbortSignal.timeout(this.budgets.provider)]);
       let result;
-      try { result = await wait(this.options.provider.invoke(lease.snapshot, invocation, providerSignal), providerSignal); }
+      try { result = await wait(this.options.provider.invoke(lease.snapshot, invocation, providerSignal,
+        () => wait(this.current(lease), providerSignal)), providerSignal); }
       catch (error) { if (error instanceof HostClientError) throw error; return fail('PROVIDER_FAILED'); }
       await wait(this.current(lease), combined);
       aborted(providerSignal);
@@ -368,8 +398,9 @@ export class PluginHostBroker {
       await wait(this.current(lease), signal);
       if (request.url === '/v1/context') {
         keys(input, []);
+        const snapshot = await this.catalogContext(lease, signal);
         const context = parseContext({ version: 1, revision: lease.revision,
-          capabilities: lease.snapshot.capabilities.filter(item => lease.launch.capabilities.includes(item.id)) }, lease.launch.capabilities);
+          capabilities: snapshot.capabilities.filter(item => lease.launch.capabilities.includes(item.id)) }, lease.launch.capabilities);
         send(200, context);
       } else if (request.url === '/v1/cancel') {
         keys(input, ['requestId']);

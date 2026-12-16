@@ -22,10 +22,13 @@ application launch with no test profile and no acceptance mode is unchanged.
 
 The full `verify-electron`, tray, MiniChat, floating frontend
 (`verify-plugin-frontends --floating` or Windows `--with-update`), installer,
-and intentionally invalid resident startup probes require a visible-capable route.
+timing-sensitive packaged cold submission, and intentionally invalid resident
+startup probes require a visible-capable route.
 Run them only with the necessary authorization and applicable disposable
 environment. Source overrides that inject an alternate Electron entry are not
-approved by the background contract.
+approved by the background contract. On Windows the cold-submission fixture's
+hidden renderer sampled frames about once per second, allowing its held MCP
+gate to time out; it must not run with altered assertions in background mode.
 
 ## Coverage
 

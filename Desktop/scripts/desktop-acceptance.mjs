@@ -4,7 +4,6 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { hostname } from 'node:os';
 import { acceptanceContract, desktopAcceptanceMode } from '../electron/acceptance-mode.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
-import { ownedTestProfile, retainTestProfile } from './test-profile.mjs';
 
 const require = createRequire(import.meta.url);
 const appName = process.platform === 'win32' ? 'Desktop for Step Code.exe' : 'Desktop for Step Code';
@@ -61,6 +60,8 @@ export async function prepareDesktopAcceptance(options, { controller = process.e
   if (!profile || !isAbsolute(profile) || !(await stat(profile)).isDirectory()) {
     throw new Error('Desktop acceptance requires an existing absolute, isolated DESKTOP_TEST_USER_DATA directory');
   }
+  // Some fixture subprocesses select retention before allocating their profile.
+  const { ownedTestProfile } = await import('./test-profile.mjs');
   const profileRoot = await ownedTestProfile(profile);
   const mode = desktopAcceptanceMode({ ...controller, DESKTOP_TEST_USER_DATA: profile }, hostname());
   if (visibleReason) requireVisibleDesktop(visibleReason, controller);
@@ -100,6 +101,7 @@ export async function launchDesktopAcceptance(electron, options, settings) {
   } catch (error) {
     try { await closeDesktopFixtureAndWait(app); }
     catch (cleanup) {
+      const { retainTestProfile } = await import('./test-profile.mjs');
       retainTestProfile(prepared.profileRoot);
       throw new AggregateError([error, cleanup], 'Desktop launch contract and fixture shutdown failed');
     }

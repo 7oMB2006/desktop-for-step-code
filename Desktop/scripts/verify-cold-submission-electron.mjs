@@ -1,4 +1,4 @@
-import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { _electron as electron } from 'playwright';
@@ -17,6 +17,7 @@ const exe = process.env.DESKTOP_VERIFY_EXE ?? process.env.CI_COLD_SUBMISSION_EXE
 const output = process.env.DESKTOP_VERIFY_OUTPUT ?? process.env.CI_COLD_SUBMISSION_OUTPUT;
 assert.equal(process.platform, 'win32', 'This fixture requires a packaged Windows resident runtime');
 assert.ok(exe && output && isAbsolute(exe) && isAbsolute(output));
+requireVisibleDesktop('Packaged cold-submission frame timing needs a native rendering cadence');
 await mkdir(dirname(output), { recursive: true });
 await mkdir(output);
 const scratch = await realpath(await mkdtemp(join(tmpdir(), 'cold-submit-fixture-')));
@@ -214,7 +215,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }, { targetProvider, unnamedProvider, otherProvider, gpt, baseUrl: `http://127.0.0.1:${server.address().port}` });
   await waitForSessionFixtureSnapshot(page, value => !value.providerSettingsPending, 'the provider-qualified model identities');
   await app.evaluate(({ BrowserWindow }) => {
-    const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') view.showInactive();
+    const view = BrowserWindow.getAllWindows()[0]; view.setOpacity(0); view.setIgnoreMouseEvents(true); view.setSize(1400, 900); view.showInactive();
   });
   await app.evaluate(({ ipcMain }) => {
     const original = ipcMain._invokeHandlers.get('desktop');

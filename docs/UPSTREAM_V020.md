@@ -446,6 +446,22 @@ the same unpacked candidate as the reviewed MCP, subagent, attachment and
   foreground acceptance. Switch timings measure the click and selected
   snapshot, not a controlled P95 history or CPU/working-set comparison.
 
+The `--host-crash` check adds a separate Windows packaged-runtime case.
+It terminates the spawned resident host with one committed write awaiting
+turn completion and a second project's approval still pending. Before
+reopening, it checks the signalled handles of both MCP servers and their
+children and the disappearance of both named Jobs. The replacement uses
+fresh generations and admits a new explicit turn without replaying either
+old turn, applying the stale approval, or altering existing transcript
+bytes. Only the session-start usage-capability entry for that session is
+allowed on reopen. The local run used the unpacked evaluation package's
+Node, runtime bundle (`9fca03ae459c8db41a65c792a66f26e38c93adb07320881986d0774a197f6bb2`)
+and Job helper. See `public-candidate-host-crash-1c1c4f8d-r4/result.json`
+(SHA-256 `eb84c751c45812af9f22ce4620e1690bfe3272ab5641c3a6f1fefba79c746a25`).
+The fixture drives the resident protocol and explicitly waits for native
+retirement before restarting. This does not certify automatic recovery by
+the new Desktop package, loss of the *initial* prompt ACK, or any Darwin route.
+
 This adds packaged Windows coverage, not a prerequisite waiver or pin
 change. The 24-hour soak needs an isolated native environment with an
 uninterrupted 24-hour lease on each OS; consecutive short CI jobs do not
@@ -677,6 +693,32 @@ A positive result would still not prove entitlement, guest launch, teardown,
 or parity. A native test host must be isolated from daily use and able to run
 the selected backend; a regular hosted runner's job duration is also
 insufficient for a 24-hour continuous soak.
+
+The same-tree ARM64 candidate (`49779144605`, attempt 2, job
+`153367403714`, evidence artifact `16991476945`) returned `false` from
+`VZVirtualMachine.isSupported`. GitHub tested merge ref
+`64e92de139206be84417a8818491460bbabd0d4a`, whose tree matches draft head
+`1c1c4f8d34e0fed17b34adbde201ae2640fa0a2b`. The process control again
+observed the detached descendant responding after its original group
+disappeared; the package proved refusal only. The production macOS
+`49779144590` attempt 2 passed source and packaged sessions on v018;
+neither run establishes a Darwin resident writer.
+
+The next virtualization probe needs an authorized ARM64 Apple host where
+the framework reports support, a disposable native-compatible guest and a
+signed test controller with the virtualization entitlement. Keep the
+authoritative session store outside the guest: give the guest no writable
+host share for that store and no alternative direct writer. Have a separate
+host-side owner gate writes by an exact generation, revoke and drain
+already-admitted writes before handing over, and record retirement
+independently of the launch controller. Test both a crash before revocation
+and a lost revocation/termination receipt: a retained guest or outstanding
+write must fence the replacement; an old-generation request must still be
+rejected after explicit recovery. Independently establish guest and
+descendant termination, not merely the disappearance of a host process.
+Then test real Darwin tool, filesystem, plugin, browser and credential parity
+before positive package admission. This is a qualification plan, not a
+decision to replace native Darwin tools with Linux guest tools.
 
 Until that boundary is available, macOS packaged resident approval,
 independent stop, crash and normal-exit reclamation and no-replay

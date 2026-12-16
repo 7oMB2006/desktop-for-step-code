@@ -16,11 +16,12 @@ const reviewedMcpOnly = args.includes('--reviewed-mcp');
 const subagentsOnly = args.includes('--resident-subagents');
 const imagesOnly = args.includes('--session-images');
 const loadOnly = args.includes('--native-lifecycle');
+const crashOnly = args.includes('--host-crash');
 const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] =
-  args.filter(arg => !['--reviewed-mcp', '--resident-subagents', '--session-images', '--native-lifecycle'].includes(arg));
+  args.filter(arg => !['--reviewed-mcp', '--resident-subagents', '--session-images', '--native-lifecycle', '--host-crash'].includes(arg));
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
-  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents | --session-images | --native-lifecycle]');
-assert.ok([reviewedMcpOnly, subagentsOnly, imagesOnly, loadOnly].filter(Boolean).length <= 1);
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents | --session-images | --native-lifecycle | --host-crash]');
+assert.ok([reviewedMcpOnly, subagentsOnly, imagesOnly, loadOnly, crashOnly].filter(Boolean).length <= 1);
 const oldImageBundle = imagesOnly ? await realpath(process.env.DFSC_VERIFY_V018_BUNDLE ?? '') : undefined;
 if (imagesOnly) assert.equal(basename(oldImageBundle), 'step.js', 'Specify the unchanged v018 packaged step.js');
 assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
@@ -190,6 +191,7 @@ class ResidentHost {
   stderr = '';
   fatal = undefined;
   exit = undefined;
+  expectedCrash = false;
   keeperReceipts = new Map();
 
   constructor(entry = bundle, observeKeepers = false) {
@@ -350,13 +352,22 @@ class ResidentHost {
     }, label);
   }
 
+  async crash() {
+    this.check();
+    this.closing = true;
+    assert.equal(this.child.kill('SIGKILL'), true, 'Terminate only the spawned resident host');
+    this.expectedCrash = true;
+    await this.shutdown();
+  }
+
   async shutdown() {
     if (!this.closing) {
       this.closing = true;
       this.child.stdin.end();
     }
     try {
-      assert.deepEqual(await within(this.closed, 'resident host exit', 12_000), { code: 0, signal: null });
+      assert.deepEqual(await within(this.closed, 'resident host exit', 12_000),
+        this.expectedCrash ? { code: null, signal: 'SIGKILL' } : { code: 0, signal: null });
     } catch (error) {
       if (!this.exit) this.child.kill();
       await within(this.closed, 'resident host termination');
@@ -995,6 +1006,73 @@ async function verifyOpenAndEofRaces(projectA, projectB) {
     eofJobs: [a.job, b.job], eofStreamAndApprovalCancelled: true, eofNewOpenCancelled: true };
 }
 
+async function verifyHostCrash(projectA, projectB) {
+  const [a, b] = await Promise.all([seedSession(projectA, 'host-crash-a'), seedSession(projectB, 'host-crash-b')]);
+  host = new ResidentHost();
+  const original = host;
+  await Promise.all([open(a), open(b)]);
+  const [aProcess, bProcess] = await Promise.all([identify(a, b, 'crash MCP A'), identify(b, a, 'crash MCP B')]);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+
+  const committedFile = join(a.cwd, 'committed-before-crash.txt');
+  const heldFile = 'approval-at-crash.txt';
+  b.heldFiles.add(heldFile);
+  const committed = turn(a, b, 'write committed without turn completion', {
+    tool: 'write_file', args: { path: basename(committedFile), content: 'committed before crash' }, hold: true,
+  });
+  const held = turn(b, a, 'approval outstanding at host crash', {
+    tool: 'write_file', args: { path: heldFile, content: 'must not be written' },
+  });
+  await Promise.all([started(committed), ack(held)]);
+  const expiredApproval = await approval(held, heldFile);
+  const originalBytes = await sha256(committedFile);
+  assert.equal(await readFile(committedFile, 'utf8'), 'committed before crash');
+  assert.ok(!original.events(a, committed.from).some(event => event.type === 'agent_settled'));
+  const retired = [a.job, b.job];
+  const staleB = { ...b };
+  await original.crash();
+  await Promise.all([
+    proveDead(aProcess), proveDead(bProcess),
+    ...retired.map(job => wait(async () => await nativeJobStatus(job) === 'missing', 'crashed host Job retirement')),
+    wait(() => committed.plan.closed, 'crash disconnects the held model stream'),
+  ]);
+  await verifyApprovalDidNotCommit(held, heldFile);
+  const historyAfterCrash = await Promise.all([a, b].map(lane => readFile(lane.sessionFile)));
+
+  host = new ResidentHost();
+  for (const lane of [a, b]) {
+    advanceGeneration(lane);
+    lane.hookTickets.clear();
+  }
+  await Promise.all([open(a), open(b)]);
+  confirm(staleB, expiredApproval);
+  assert.equal((await host.rpc(staleB, 'get_state')).value.success, false, 'Old generation is fenced after host replacement');
+  for (const [index, lane] of [a, b].entries()) {
+    const before = historyAfterCrash[index];
+    const after = await readFile(lane.sessionFile);
+    assert.ok(after.subarray(0, before.length).equals(before), 'Reopening must preserve existing history byte for byte');
+    const appended = after.subarray(before.length).toString('utf8').trim().split(/\r?\n/).filter(Boolean)
+      .map(line => JSON.parse(line));
+    // The upstream session_start usage recorder writes one owner-bound capability record, not a turn.
+    assert.ok(appended.length <= 1 && appended.every(entry => entry.type === 'custom'
+      && entry.customType === 'step.activity_capabilities' && entry.data?.version === 1
+      && entry.data.sessionId === lane.sessionId && entry.data.sessionRole === 'user'),
+      `Reopening must not append conversation entries: ${JSON.stringify(appended.map(entry => [entry.type, entry.customType]))}`);
+  }
+  const fresh = turn(b, a, 'new explicit turn after crash');
+  await ack(fresh);
+  await settled(fresh);
+  await Promise.all([close(a), close(b)]);
+  await host.shutdown();
+  assert.equal(committed.plan.requests, 2, 'The committed tool call was not replayed');
+  assert.equal(held.plan.requests, 1, 'The pending approval was not replayed');
+  assert.equal(fresh.plan.requests, 1);
+  assert.equal(await sha256(committedFile), originalBytes);
+  assert.equal(await readOptional(join(b.cwd, heldFile)), undefined);
+  return { forcedHostExit: original.exit, retiredJobs: retired.length, exactDescendantsExited: 4,
+    staleApprovalRejected: true, unknownCompletionNotReplayed: true, explicitRecoverySucceeded: true };
+}
+
 function reviewedScript(revision) {
   return [
     'const r = require("node:readline").createInterface({input:process.stdin});',
@@ -1484,6 +1562,7 @@ try {
   else if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
   else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
   else if (loadOnly) await nativeLifecycles(projectA, projectB);
+  else if (crashOnly) report.hostCrash = await verifyHostCrash(projectA, projectB);
   else {
     host = new ResidentHost(bundle, true);
     report.hostPid = host.child.pid;
@@ -1549,6 +1628,8 @@ try {
     : subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
     : loadOnly ? report.nativeLifecycles?.completed === 500 && report.processObserverControl?.staleIdentityRejected === true
     && report.fixtureProcesses?.observed >= 502 // One MCP per lane plus the two observer controls.
+    : crashOnly ? report.hostCrash?.unknownCompletionNotReplayed === true
+    && report.hostCrash?.explicitRecoverySucceeded === true
     : reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3

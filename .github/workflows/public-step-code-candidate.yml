@@ -146,7 +146,7 @@ jobs:
           scratch="$(dirname "$CANDIDATE")"
           runtime="$scratch/dfsc-public-package/package/win-unpacked/resources/runtime"
           export DFSC_VERIFY_V018_BUNDLE="$scratch/dfsc-v018-control/step/dist/bundle/step.js"
-          for scenario in isolation reviewed-mcp resident-subagents session-images native-lifecycle; do
+          for scenario in isolation reviewed-mcp resident-subagents session-images native-lifecycle host-crash; do
             args=()
             if [[ "$scenario" != isolation ]]; then args+=("--$scenario"); fi
             "$runtime/node/node.exe" scripts/verify-resident-step-executor.mjs \

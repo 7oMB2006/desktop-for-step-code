@@ -5,6 +5,7 @@ on:
     paths:
       - 'patches/public-e1f1f19/**'
       - 'scripts/ci-public-step-code.mjs'
+      - 'scripts/ci-darwin-resident-ownership.mjs'
       - 'Desktop/**'
       - '.github/workflows/public-step-code-candidate.yml'
   workflow_dispatch:
@@ -95,6 +96,9 @@ jobs:
             assert.equal(real.length, 1);
             assert.equal(real[0].status, "passed");
           ' "$EVIDENCE/darwin-shell-cleanup.json"
+      - name: Check the Darwin crash-recovery ownership boundary (OS control only)
+        if: matrix.target == 'darwin-arm64'
+        run: node scripts/ci-darwin-resident-ownership.mjs "$EVIDENCE/darwin-ownership-control.json"
       - name: Build isolated v018 resident rollback control
         if: matrix.target == 'win32-x64'
         run: |
@@ -160,6 +164,7 @@ jobs:
             ${{ runner.temp }}/dfsc-public-evidence/desktop-commit.txt
             ${{ runner.temp }}/dfsc-public-evidence/upstream-regressions.json
             ${{ runner.temp }}/dfsc-public-evidence/darwin-shell-cleanup.json
+            ${{ runner.temp }}/dfsc-public-evidence/darwin-ownership-control.json
             ${{ runner.temp }}/dfsc-public-evidence/package-integrity.json
             ${{ runner.temp }}/dfsc-public-evidence/*/result.json
             ${{ runner.temp }}/dfsc-public-evidence/electron-session-isolation/failure.png

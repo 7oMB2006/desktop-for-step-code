@@ -625,6 +625,43 @@ containment and retirement on both OSes, and separately fence session revision,
 workspace, permission and principal. Generation numbers alone are not proof of
 these boundaries.
 
+### Darwin resident ownership qualification
+
+The existing Darwin shell test can discover detached children while the
+original ancestor is still alive. It does not prove cleanup after that
+ancestor has crashed. `launchd` documents its automatic cleanup in terms of
+the job's [process group ID](https://github.com/apple-oss-distributions/launchd/blob/d448a1c8f70a61202f8705f94337f686b87c30c4/man/launchd.plist.5),
+not all descendants. XNU's [EVFILT_PROC definitions](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/sys/event.h)
+also document that `NOTE_TRACK` is unsupported and a `NOTE_FORK` event
+does not return the child PID. Neither observation justifies an empty-group
+receipt or recovery by rescanning ancestors after a crash.
+
+The candidate workflow has a separate, non-Electron ARM64 OS control
+(`darwin-ownership-control.json`). It compares ordinary group termination
+with a detached descendant that can still answer on its original control
+channel after its leader dies and its original group no longer exists. It
+requires an independent peer to keep responding and reclaims the fixture
+using its own loopback channels. A passing control makes the limitation
+reproducible; it does **not** qualify the candidate Desktop runtime.
+
+Do not enable a Darwin resident route that can release the writer on
+`ESRCH` for a PID or group, or on a missing `ps` row. For unrestricted
+native subprocesses we still need a lifetime boundary independent of
+ancestry and process groups, with admission stopped before teardown and
+an independent, generation-bound retirement proof even after host or
+keeper failure. A privileged monitor would require a separate entitlement
+and deployment decision and would still have to prove failure handling
+when the monitor or its event stream is lost. An isolated execution
+environment would require explicit validation of filesystem, tool and
+service parity. Restricting evaluation to cooperative commands would not
+qualify the existing shell, MCP, browser and plugin scope.
+
+Until that boundary is available, macOS packaged resident approval,
+independent stop, crash and normal-exit reclamation and no-replay
+acceptance remain unverified. Retain the current pin and routes. The
+ARM64 runner can run the short native control; neither that nor repeated
+short jobs supplies an uninterrupted 24-hour soak on either platform.
+
 ## Patch decision ledger
 
 The v018 manifest is the authoritative ordered file/hash inventory. Keep the

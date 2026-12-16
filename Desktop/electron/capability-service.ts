@@ -27,6 +27,7 @@ import type { HookInstallation } from '../src/hooks-contract';
 import { PluginWebuiServices } from './plugin-webui-service';
 import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings, stepAudioConnectionChanged,
   stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
+import { catalystSettingsProtocol, catalystWebuiInput, projectCatalystSettings, supportsCatalystSettings } from './catalyst-webui-settings';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 
 type WebuiLaunch = { pluginId: string; instance: string; fingerprint: string; port: number; ticket: string;
@@ -439,11 +440,12 @@ export class CapabilityService {
         if (mayStart && (!this.runtimeAvailable
           || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined))
           throw new Error('capability:update-recovery-required');
-        const shared = mayStart && await supportsStepAudioSettings(descriptor, webui.managedEntry);
-        const identity = shared ? this.library.referenceSnapshot(ref).descriptor : undefined;
+        const protocol = mayStart && (await supportsStepAudioSettings(descriptor, webui.managedEntry) ? stepAudioSettingsProtocol
+          : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
+        const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
-          settings: identity ? { protocol: stepAudioSettingsProtocol,
-            request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, body, alive) } : undefined };
+          settings: identity && protocol ? { protocol,
+            request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
         if (input) {
           const state = await this.webuiServices.control(target, input);
           if (mayStart) started = instance;
@@ -466,13 +468,15 @@ export class CapabilityService {
       throw error;
     }
   }
-  private webuiSettings(identity: PluginReferenceSnapshot['descriptor'], body: unknown, alive: () => boolean) {
+  private webuiSettings(identity: PluginReferenceSnapshot['descriptor'], protocol: string, body: unknown, alive: () => boolean) {
     return this.enqueue(async () => {
       if (!alive()) throw new Error('capability:stale');
       // An owned child outlives navigation references. Reverify its exact installation, not the current plugin ID.
       return this.withTargetIdentity(identity, true, async ({ catalog, plugin, descriptor, scope }) => {
         if (!alive()) throw new Error('capability:stale');
-        if (!plugin.package?.hostSettingsAvailable || !await supportsStepAudioSettings(descriptor, plugin.package.webui?.managedEntry))
+        const catalyst = protocol === catalystSettingsProtocol;
+        const supports = catalyst ? supportsCatalystSettings : supportsStepAudioSettings;
+        if (!plugin.package?.hostSettingsAvailable || !await supports(descriptor, plugin.package.webui?.managedEntry))
           throw new Error('capability:read-only');
         const binding = await this.hostBindings.current(descriptor, scope);
         const current = await this.configurations.read(descriptor, scope);
@@ -482,9 +486,32 @@ export class CapabilityService {
           || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
           throw new Error('capability:configuration-consumer-conflict');
         if (!alive()) throw new Error('capability:stale');
-        if (body === undefined) return projectStepAudioSettings(current, binding);
+        const choice = catalyst ? this.options.hostAccountChoice?.() : undefined;
+        const currentAccount = choice && this.options.selectHostAccount?.(choice.ticket);
+        const project = (config: typeof current, selection: typeof binding) => catalyst
+          ? projectCatalystSettings(config, selection, choice,
+            Boolean(currentAccount && 'mode' in selection && selection.account?.id === currentAccount.id))
+          : projectStepAudioSettings(config, selection);
+        if (body === undefined) return project(current, binding);
         if (!this.runtimeAvailable || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
           throw new Error('capability:update-recovery-required');
+        if (catalyst) {
+          const { configuration, routing } = catalystWebuiInput(current, binding, body, choice);
+          if (!alive() || routing?.needsAccount && !currentAccount) throw new Error('capability:stale-configuration');
+          if (routing && !this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
+          const restore = !routing && 'mode' in binding && binding.mode === 'routed' && binding.configurationCurrent ? binding : undefined;
+          this.options.beforePluginMutation?.(descriptor.instance);
+          const saved = await this.configurations.save(descriptor, configuration);
+          if (routing?.needsAccount && (!alive() || this.options.selectHostAccount?.(choice?.ticket)?.id !== currentAccount?.id))
+            throw new Error('capability:host-selection-incomplete');
+          const next = routing || restore ? await this.hostBindings.select(descriptor, {
+            revision: binding.revision, mode: 'routed', configurationRevision: saved.revision,
+            account: routing ? routing.needsAccount ? currentAccount : undefined : restore?.account,
+            models: routing?.models ?? restore?.models,
+            independentCapabilities: routing?.independentCapabilities ?? restore?.independentCapabilities,
+          }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+          return project(saved, next);
+        }
         const input = stepAudioWebuiInput(current, binding, body);
         if (!alive()) throw new Error('capability:stale');
         const active = activeStepAudioConfiguration(binding);

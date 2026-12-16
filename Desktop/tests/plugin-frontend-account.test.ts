@@ -33,9 +33,9 @@ function fixture(profile = 'step_plan') {
   };
   const provider = new StepPluginHostProvider({ workers: new Map([[worker.id, worker]]) },
     () => auth, () => false, transport);
-  const prepare = (permission: FrontendPermission, input: unknown = {}, language = 'en') => frontendAccountOperation(
+  const prepare = (permission: FrontendPermission, input: unknown = {}, language = 'en', pluginId?: string) => frontendAccountOperation(
     { version: 1, permission, input, id: randomUUID() }, selection, worker, provider,
-    { query: async () => source.allowance }, transport, language);
+    { query: async () => source.allowance }, transport, language, pluginId);
   return { requests, source, prepare, replaceAccount: () => { auth = login(); } };
 }
 
@@ -62,6 +62,17 @@ test('voice discovery stays on the selected billing route and returns only voice
     assert.equal(requests[0].init.credentials, 'omit');
     assert.equal(requests[0].url.split('?')[0], `${endpoint}/audio/voices`);
   }
+});
+
+test('local voice scopes are stable for the same grant account but isolated across plugins and accounts', async () => {
+  const scope = async (host = fixture(), plugin = 'test-plugin') =>
+    (await host.prepare('account.voices', {}, 'en', plugin).invoke(signal, () => {}) as { voiceScope: string }).voiceScope;
+  const first = fixture();
+  const initial = await scope(first);
+  assert.match(initial, /^[a-f0-9]{64}$/u);
+  assert.equal(await scope(first), initial);
+  assert.notEqual(await scope(first, 'another-plugin'), initial);
+  assert.notEqual(await scope(), initial);
 });
 
 test('catalog and allowance reads do not probe paid models or expose unrelated account data', async () => {

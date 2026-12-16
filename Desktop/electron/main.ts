@@ -1482,7 +1482,7 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
       return result.canceled ? [] : result.filePaths;
     });
   return frontendAccountOperation(request, pluginHostAccount(appliedAuthData), runtimes.active,
-    pluginHostProvider, frontendAllowance, providerFetch, preferences.language);
+    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId);
 });
 
 function frontendAttachment(target: { pluginId: string; instance: string; fingerprint: string },

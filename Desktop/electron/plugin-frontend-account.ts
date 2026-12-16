@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { parseInvoke, parseResult, type Invocation } from '../../examples/plugins/host-client/protocol.mjs';
 import { stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
 import { FrontendFailure, type FrontendOperation } from './plugin-frontend-broker';
@@ -55,7 +56,7 @@ async function json(response: Response, signal: AbortSignal) {
 export function frontendAccountOperation(request: FrontendRequest, selection: Account | undefined,
   worker: SessionRuntime | undefined, provider: StepPluginHostProvider,
   allowance: Pick<AccountAllowanceService, 'query'>, fetcher: (input: string, init: RequestInit) => Promise<Response>,
-  language = 'en'): FrontendOperation {
+  language = 'en', pluginId?: string): FrontendOperation {
   if (!selection) throw unavailable();
   const { account, binding } = selection;
   const route = stepHostRoute(account);
@@ -103,7 +104,11 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
             ? label.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().slice(0, 128) : '';
           voices.set(id, { id, name: name || id });
         }
-        return { ...route, voices: [...voices.values()] };
+        return {
+          ...route, voices: [...voices.values()],
+          ...(pluginId && { voiceScope: createHmac('sha256', binding.id)
+            .update(JSON.stringify([pluginId, route.channel, route.region])).digest('hex') }),
+        };
       } };
   }
   const perm = request.permission as Model;

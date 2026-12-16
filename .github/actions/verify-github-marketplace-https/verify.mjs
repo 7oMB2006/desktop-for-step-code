@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -12,6 +12,20 @@ export const GITHUB_MARKETPLACE_ORIGIN = 'https://github.com/7oMB2006/dfsc-commu
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const launchEnvironmentKeys = /^(?:path|pathext|systemroot|windir|comspec|tmp|tmpdir|temp|lang|lc_all)$/iu;
 const fullSha = /^[a-f0-9]{40}$/u;
+
+export function marketplaceEnvironments(environment, scratch, platform, loginHome = () => userInfo().homedir) {
+  const isolated = Object.fromEntries(Object.entries(environment).filter(([key]) => launchEnvironmentKeys.test(key)));
+  Object.assign(isolated, { HOME: scratch, USERPROFILE: scratch, XDG_CONFIG_HOME: scratch });
+  const git = { ...isolated, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(scratch, 'gitconfig'), GIT_ATTR_NOSYSTEM: '1',
+    GIT_ALLOW_PROTOCOL: 'https', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', NETRC: join(scratch, '.netrc') };
+  if (platform !== 'darwin') return { git, verifier: isolated };
+  // Electron's login Keychain can block startup before the first window if its
+  // outer HOME is synthetic. The pinned fixture still isolates userData and its
+  // Git subprocess, and Desktop isolates the runtime and marketplace Git home.
+  const home = loginHome();
+  assert.ok(isAbsolute(home) && home !== scratch, 'Expected the native macOS login home for Electron');
+  return { git, verifier: { ...isolated, HOME: home } };
+}
 
 async function sha256(path) {
   const hash = createHash('sha256');
@@ -40,19 +54,14 @@ async function run() {
   const scratch = await mkdtemp(join(base, 'dfsc-marketplace-source-'));
   try {
     const checkout = join(scratch, 'market');
-    const config = join(scratch, 'gitconfig');
-    const netrc = join(scratch, '.netrc');
-    const childEnvironment = Object.fromEntries(Object.entries(process.env).filter(([key]) => launchEnvironmentKeys.test(key)));
-    Object.assign(childEnvironment, { HOME: scratch, USERPROFILE: scratch, XDG_CONFIG_HOME: scratch });
-    const gitEnvironment = { ...childEnvironment, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config, GIT_ATTR_NOSYSTEM: '1',
-      GIT_ALLOW_PROTOCOL: 'https', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', NETRC: netrc };
+    const { git: gitEnvironment, verifier: verifierEnvironment } = marketplaceEnvironments(process.env, scratch, platform);
     const git = (cwd, ...args) => execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
       cwd: scratch, env: gitEnvironment, encoding: 'utf8', timeout: 120000,
     }).trim();
 
     await mkdir(checkout);
-    await writeFile(netrc, '');
-    await writeFile(config, '[credential]\n\thelper =\n[http]\n\tsslVerify = true\n\tfollowRedirects = false\n\temptyAuth = false\n');
+    await writeFile(gitEnvironment.NETRC, '');
+    await writeFile(gitEnvironment.GIT_CONFIG_GLOBAL, '[credential]\n\thelper =\n[http]\n\tsslVerify = true\n\tfollowRedirects = false\n\temptyAuth = false\n');
     assert.equal(git(root, 'rev-parse', 'HEAD'), appSha, 'Package source must match the checked-out application commit');
     git(checkout, 'init', '--template=', '--initial-branch=main');
     git(checkout, 'fetch', '--depth=1', '--no-tags', '--no-recurse-submodules', '--', GITHUB_MARKETPLACE_ORIGIN, GITHUB_MARKETPLACE_SHA);
@@ -66,7 +75,7 @@ async function run() {
     execFileSync(process.execPath, [join(checkout, 'integration', 'verify-dfsc-github.mjs')], {
       cwd: checkout, stdio: 'inherit', timeout: 720000,
       // The market fixture passes this diagnostic flag through to isolated Electron.
-      env: { ...childEnvironment, DFSC_DESKTOP_ROOT: join(root, 'Desktop'), DFSC_VERIFY_EXE: executable,
+      env: { ...verifierEnvironment, DFSC_DESKTOP_ROOT: join(root, 'Desktop'), DFSC_VERIFY_EXE: executable,
         DFSC_VERIFY_REVISION: appSha, DFSC_VERIFY_MARKET_HTTPS_SHA: GITHUB_MARKETPLACE_SHA, DFSC_VERIFY_OUTPUT: output,
         CI_DFSC_QUIT_TRACE: '1' },
     });

@@ -164,5 +164,7 @@ jobs:
             Desktop/test-results/git-workbench-failure.png
             Desktop/test-results/github-workspace-failure.png
             ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/failure.png
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/plugin-installed.png
+            ${{ steps.candidate.outputs.directory }}/marketplace-https/market-install-*/github-settings.png
           if-no-files-found: ignore
           retention-days: 7

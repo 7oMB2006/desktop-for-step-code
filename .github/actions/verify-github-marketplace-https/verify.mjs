@@ -68,7 +68,7 @@ async function run() {
       // The market fixture passes this diagnostic flag through to isolated Electron.
       env: { ...childEnvironment, DFSC_DESKTOP_ROOT: join(root, 'Desktop'), DFSC_VERIFY_EXE: executable,
         DFSC_VERIFY_REVISION: appSha, DFSC_VERIFY_MARKET_HTTPS_SHA: GITHUB_MARKETPLACE_SHA, DFSC_VERIFY_OUTPUT: output,
-        ...(platform === 'darwin' ? { CI_DFSC_QUIT_TRACE: '1' } : {}) },
+        CI_DFSC_QUIT_TRACE: '1' },
     });
 
     const runs = (await readdir(output, { withFileTypes: true })).filter(entry => entry.isDirectory()

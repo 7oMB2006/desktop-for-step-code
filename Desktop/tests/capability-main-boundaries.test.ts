@@ -1084,7 +1084,7 @@ for (const exitConfirmed of [true, false]) {
     await assert.rejects(service.initialize(), /management-committed/);
     let settle!: () => void;
     const settled = new Promise<void>(resolve => { settle = resolve; });
-    const create = new Function('capabilityService', 'settle', javascript(`
+    const create = new Function('capabilityService', 'settle', 'traceFixtureQuit', 'console', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = false;
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
@@ -1116,7 +1116,8 @@ for (const exitConfirmed of [true, false]) {
         quitting: () => quitting, pending: () => quitPending,
       };
     `));
-    const f = create(service, settle);
+    const quitTrace: string[] = [];
+    const f = create(service, settle, true, { error: (message: string) => quitTrace.push(message) });
     f.start();
     await settled;
     assert.equal(f.state.prevented, 1);
@@ -1124,6 +1125,9 @@ for (const exitConfirmed of [true, false]) {
     assert.equal(f.state.quits, exitConfirmed ? 1 : 0);
     assert.equal(f.state.errors, exitConfirmed ? 0 : 1);
     assert.deepEqual(f.state.diagnostics, exitConfirmed ? [] : [{ kind: 'quit-failure', stage: 'services' }]);
+    assert.equal(quitTrace[0], 'DFSC fixture quit stage: review');
+    assert.ok(quitTrace.includes('DFSC fixture quit stage: services'));
+    assert.equal(quitTrace.at(-1), `DFSC fixture quit stage: ${exitConfirmed ? 'app-quit' : 'failed'}`);
     if (!exitConfirmed) assert.match(f.state.messages[0], /退出未完成/);
     assert.equal(f.state.externalShutdowns, 1);
     assert.equal(f.state.externalFlushes, exitConfirmed ? 1 : 0);
@@ -1156,7 +1160,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     } };
     const operation = gate.run(async () => { await writing; events.push('write-finished'); });
     const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
-      'disposeStarted', 'disposal', 'runtimeExecution', javascript(`
+      'disposeStarted', 'disposal', 'runtimeExecution', 'traceFixtureQuit', 'console', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
@@ -1192,7 +1196,8 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       return { detached, start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
-    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution);
+    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution,
+      false, { error: (message: string) => events.push(message) });
     f.start();
     assert.equal(f.pending(), true);
     assert.deepEqual(f.detached, ['main', 'mini'], 'Close cold navigation on both surfaces before draining the writer');

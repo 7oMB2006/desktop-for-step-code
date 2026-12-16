@@ -166,6 +166,13 @@ unchanged. Only this fixture consumes the packaged executable and its bundled
 Node; its receipt is part of the ordinary sessions gate and uploaded timings.
 It is excluded from macOS, where this Windows resident runtime is unavailable.
 
+Windows `sessions` also owns the plugin-update and Cron v018 upgrade Electron
+checks. In run `49785197354`, `runtime` spent 19m06s on protocol tests and hit
+its 45-minute job limit just after starting its final Electron script. The
+two upgrade checks accounted for 4m18s of runtime acceptance, while the
+sessions job finished in 21m01s. Reassigning them preserves every check and
+deadline and does not change the macOS schedule.
+
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
 stops on the first failure and prints named log groups. Every script has a
 five-minute deadline, within the 45-minute group job limit.

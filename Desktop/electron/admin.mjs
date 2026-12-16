@@ -312,7 +312,7 @@ createInterface({ input: process.stdin }).on('close', () => { void sessionSearch
   let request;
   try { request = JSON.parse(line); const data = await dispatch(request); send({ id: request.id, type: 'response', success: true, data }); }
   catch (error) {
-    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable))$/u.test(error.message)
+    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable|model-unavailable))$/u.test(error.message)
       ? error.message : `Management operation failed: ${request?.type ?? 'invalid request'}`;
     send({ id: request?.id, type: 'response', success: false, error: code });
   }

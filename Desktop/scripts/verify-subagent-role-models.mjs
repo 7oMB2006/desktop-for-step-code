@@ -3,11 +3,13 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron as electron } from 'playwright';
+import { desktopAcceptanceMode } from '../electron/acceptance-mode.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { fixtureRuntimeChildren } from './fixture-runtime-children.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
@@ -152,16 +154,37 @@ try {
     || /^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i.test(key)) delete env[key];
   const desktop = resolve(import.meta.dirname, '..');
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  const launch = () => electron.launch({ ...(executablePath ? { executablePath }
-    : { args: [desktop], cwd: process.argv[2] ? resolve(process.argv[2]) : desktop }), env, timeout: 60000 });
+  const showNativeWindows = desktopAcceptanceMode({ ...process.env, DESKTOP_TEST_USER_DATA: profile }, hostname()) !== 'background';
+  const launch = () => launchDesktopAcceptance(electron, {
+    ...(executablePath ? { executablePath } : { cwd: process.argv[2] ? resolve(process.argv[2]) : desktop }),
+    args: [...(executablePath ? [] : [desktop]), ...(!showNativeWindows ? ['--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'] : [])],
+    env, timeout: 60000,
+  });
+  const captureHidden = async (target, path, rect) => {
+    const window = await app.browserWindow(target);
+    try {
+      const png = await window.evaluate(async (window, rect) => {
+        if (window.isVisible() || window.isFocused()) throw new Error('Capture requires a hidden window');
+        const image = await window.capturePage(rect, { stayHidden: true });
+        if (image.isEmpty() || window.isVisible() || window.isFocused()) throw new Error('Hidden capture failed');
+        return image.toPNG().toString('base64');
+      }, rect);
+      await writeFile(path, Buffer.from(png, 'base64'));
+    } finally {
+      await window.dispose();
+    }
+  };
   app = await launch();
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile);
   page = await app.firstWindow();
-  const mainWindowId = await app.evaluate(({ BrowserWindow }) => {
+  const mainWindowId = await app.evaluate(({ BrowserWindow }, show) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (show) {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
     return window.id;
-  });
+  }, showNativeWindows);
   await page.waitForFunction(() => document.querySelector('.composer .composer-input') && !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer .composer-input').disabled);
   const ids = await page.evaluate(async ({ workspace, baseUrl }) => {
     const model = (id, levels) => ({ id, name: id, reasoning: true, vision: false, contextWindow: 128000, maxTokens: 16384,
@@ -169,10 +192,15 @@ try {
     for (const [name, route, models] of [
       ['Parent fixture', '/parent', [model('same-id', ['high']), model('fast', ['low'])]],
       ['Review fixture', '/review', [model('near-id', ['medium']), model('same-id', ['medium', 'high'])]],
+      ['Retiring fixture', '/retiring', [model('retiring', ['medium'])]],
     ]) await window.desktop.saveProvider({ id: '', name, baseUrl: baseUrl + route, api: 'openai-completions', enabled: true, keyless: false, models }, 'subagent-role-test');
     await window.desktop.beginSession(workspace);
     const providers = (await window.desktop.settings()).providers;
-    return { parent: providers.find(p => p.name === 'Parent fixture').id, review: providers.find(p => p.name === 'Review fixture').id };
+    return {
+      parent: providers.find(p => p.name === 'Parent fixture').id,
+      review: providers.find(p => p.name === 'Review fixture').id,
+      retiring: providers.find(p => p.name === 'Retiring fixture').id,
+    };
   }, { workspace, baseUrl: `http://127.0.0.1:${server.address().port}` });
   reviewProvider = ids.review;
 
@@ -440,6 +468,15 @@ try {
         return element === document.activeElement;
       }), true, 'focused control has a full 4px gutter');
     };
+    const screenshot = async (control, path) => {
+      if (showNativeWindows) return control.screenshot({ path });
+      await control.waitFor({ state: 'visible' });
+      await control.evaluate(element => element.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
+      const clip = await control.boundingBox();
+      assert.ok(clip?.width > 0 && clip?.height > 0, `Missing screenshot bounds for ${path}`);
+      const x = Math.floor(clip.x), y = Math.floor(clip.y);
+      return captureHidden(page, path, { x, y, width: Math.ceil(clip.x + clip.width) - x, height: Math.ceil(clip.y + clip.height) - y });
+    };
     await mkdir('test-results', { recursive: true });
     await mkdir(join(runtimeData, 'agent/agents'), { recursive: true });
     await writeFile(join(runtimeData, 'agent/agents/local-fixture.md'),
@@ -457,7 +494,7 @@ try {
     await planner.getByRole('status').getByText('已保存').waitFor();
     assert.deepEqual((await page.evaluate(() => window.desktop.subagentRoleSettings())).values.planner,
       { provider: ids.review, id: 'same-id', effort: 'high' });
-    await page.locator('.subagent-definitions').screenshot({ path: 'test-results/personal-subagent-catalog-wide-dark.png' });
+    await screenshot(page.locator('.subagent-definitions'), 'test-results/personal-subagent-catalog-wide-dark.png');
     await narrowDetail();
     await chooseRole('review');
     await back.click();
@@ -489,7 +526,7 @@ try {
     assert.equal(await prompt.inputValue(), 'PERSONAL-ROLE-SENTINEL-V1');
     await model.selectOption(`${ids.review}/same-id`);
     await focusVisible(tools);
-    await form.screenshot({ path: 'test-results/personal-subagent-editor-narrow-dark.png' });
+    await screenshot(form, 'test-results/personal-subagent-editor-narrow-dark.png');
     await save();
     assert.equal(await page.locator(`[data-definition-id="${personalId}"] select`).count(), 0);
     await duplicate.click();
@@ -579,7 +616,9 @@ try {
           && board.getAnimations().every(animation => animation.playState !== 'running');
       });
       await mkdir('output/playwright', { recursive: true });
-      await page.screenshot({ path: 'output/playwright/subagent-name-conversation.png' });
+      const conversationPath = 'output/playwright/subagent-name-conversation.png';
+      if (showNativeWindows) await page.screenshot({ path: conversationPath });
+      else await captureHidden(page, conversationPath);
       await summaryRow.click();
       await page.locator('#subagent-panel .lane-type').getByText('代码审查员', { exact: true }).waitFor();
       await page.locator('#subagent-panel').getByRole('button', { name: '关闭面板' }).click();
@@ -588,7 +627,7 @@ try {
       await page.getByRole('button', { name: 'MiniChat', exact: true }).click();
       const mini = await miniOpened;
       await mini.waitForFunction(() => window.desktop?.surface === 'mini' && document.querySelector('.composer .composer-input'));
-      await app.evaluate(({ BrowserWindow }) => {
+      if (showNativeWindows) await app.evaluate(({ BrowserWindow }) => {
         const window = BrowserWindow.getAllWindows().find(item => item.getTitle() === 'MiniChat');
         window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
       });
@@ -597,7 +636,9 @@ try {
       const miniRow = mini.locator(`.lane-row[data-lane-agent="${personalId}"]`).filter({ hasText: '代码审查员' }).last();
       await miniRow.waitFor();
       assert.equal(await miniRow.locator('.lane-type').textContent(), '代码审查员');
-      await mini.screenshot({ path: 'output/playwright/subagent-name-mini-chat.png' });
+      const miniPath = 'output/playwright/subagent-name-mini-chat.png';
+      if (showNativeWindows) await mini.screenshot({ path: miniPath });
+      else await captureHidden(mini, miniPath);
       await mini.getByRole('button', { name: '关闭小窗', exact: true }).click();
 
       await openRoles();
@@ -701,11 +742,11 @@ try {
             width: window.innerWidth, height: window.innerHeight };
         });
         assert.ok(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= bounds.width && bounds.bottom <= bounds.height);
-        await dialog.screenshot({ path: 'output/playwright/subagent-role-choice-narrow-dark.png' });
+        await screenshot(dialog, 'output/playwright/subagent-role-choice-narrow-dark.png');
         await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
         await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
         await focusVisible(last);
-        await dialog.screenshot({ path: 'output/playwright/subagent-role-choice-narrow-light.png' });
+        await screenshot(dialog, 'output/playwright/subagent-role-choice-narrow-light.png');
         await page.keyboard.press('Escape');
         await dialog.waitFor({ state: 'detached' });
         await page.waitForFunction(() => document.activeElement?.matches('.composer .composer-input'));
@@ -779,7 +820,7 @@ try {
     assert.equal(await prompt.inputValue(), 'PERSONAL-ROLE-SENTINEL-V2');
     await narrowDetail();
     await focusVisible(prompt);
-    await page.locator('.settings-dialog').screenshot({ path: 'test-results/personal-subagent-editor-narrow-light.png' });
+    await screenshot(page.locator('.settings-dialog'), 'test-results/personal-subagent-editor-narrow-light.png');
     await save();
     await closeRoles();
     const staleReply = 'ROLE-CHILD-personal-stale-reply';
@@ -796,7 +837,15 @@ try {
     const mutate = input => page.evaluate(input => window.desktop.saveSubagentDefinition(input), input);
     await assert.rejects(mutate({ ...current, revision: '0'.repeat(64) }), /subagent:conflict/);
     await assert.rejects(mutate({ ...current, profile: ['read'] }), /subagent:invalid/);
-    await mutate({ ...current, model: 'missing-provider/missing-model' });
+    await assert.rejects(mutate({ ...current, model: 'missing-provider/missing-model' }), /subagent:model-unavailable/);
+    assert.equal((await catalog()).roles.find(role => role.id === personalId).revision, current.revision);
+    const retiringModel = `${ids.retiring}/retiring`;
+    const saved = await mutate({ ...current, model: retiringModel });
+    assert.equal(saved.model, retiringModel);
+    await page.evaluate(id => window.desktop.deleteProvider(id), ids.retiring);
+    await waitForSnapshot(snapshot => snapshot.models?.length
+      && !snapshot.models.some(model => model.provider === ids.retiring), 'the retired model to leave the active catalog');
+    assert.equal((await catalog()).roles.find(role => role.id === personalId).model, retiringModel);
     const invalid = await delegate('personal-missing-model', personalId);
     assert.equal(invalid.row.status, 'failed');
     assert.match(invalid.row.errorMessage, /No fallback model was used/);
@@ -972,7 +1021,7 @@ try {
       app = await launch();
       assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), profile);
       page = await app.firstWindow();
-      await app.evaluate(({ BrowserWindow }) => {
+      if (showNativeWindows) await app.evaluate(({ BrowserWindow }) => {
         const window = BrowserWindow.getAllWindows()[0];
         window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
       });

@@ -16,7 +16,7 @@ import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
 import type { PluginConfigurationInput, PluginHostRuntime, PluginHostSettings, PluginHostSettingsInput } from '../src/capabilities';
 import type { PluginHostSourceChoice } from '../src/capabilities';
-import { stepHostUnavailable } from '../src/step-host-catalog';
+import { STEP_5_MODEL, stepHostUnavailable, type Step5CatalogUnavailable } from '../src/step-host-catalog';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, CapabilityResult,
   CapabilitySkillDetail, CapabilitySkillText } from '../src/capabilities';
 import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateRequest } from '../src/plugin-update';
@@ -69,6 +69,7 @@ export class CapabilityService {
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
     hostAccountChoice?(): PluginHostSourceChoice | undefined;
+    hostStep5Status?(ticket: string): Promise<Step5CatalogUnavailable | undefined>;
     selectHostAccount?(ticket: unknown): PluginHostAccountBinding | undefined;
     hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding): Promise<PluginHostRuntime>;
     createWorker?(): RpcProcess;
@@ -632,6 +633,7 @@ export class CapabilityService {
       const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${binding.declaration.consumer.server}`);
       if (servers.length !== 1 || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id
         || servers[0].transport !== 'stdio') throw new Error('capability:configuration-consumer-conflict');
+      let step5CheckedTicket: string | undefined;
       if (save) {
         this.assertHealthy();
         if (!this.runtimeAvailable
@@ -657,9 +659,20 @@ export class CapabilityService {
         if (!needsAccount && save.accountTicket !== undefined) throw new Error('capability:invalid-configuration');
         const account = needsAccount ? this.options.selectHostAccount?.(save.accountTicket) : undefined;
         if (needsAccount && !account) throw new Error('capability:stale-configuration');
-        if (account && models && Object.entries(models).some(([capability, model]) =>
-          stepHostUnavailable(capability as keyof typeof models, account, model)))
-          throw new Error('capability:invalid-configuration');
+        if (account && models) {
+          for (const [capability, model] of Object.entries(models)) {
+            const reason = stepHostUnavailable(capability as keyof typeof models, account, model);
+            if (reason) throw new Error(`capability:${model === STEP_5_MODEL ? reason : 'invalid-configuration'}`);
+          }
+          if (Object.values(models).includes(STEP_5_MODEL)) {
+            const reason = this.options.hostStep5Status
+              ? await this.options.hostStep5Status(save.accountTicket!)
+              : 'account-catalog-missing';
+            if (!this.options.selectHostAccount?.(save.accountTicket)) throw new Error('capability:stale-configuration');
+            if (reason) throw new Error(`capability:${reason}`);
+            step5CheckedTicket = save.accountTicket;
+          }
+        }
         const independentCapabilities = routed
           ? parseHostIndependent(save.independentCapabilities, binding.declaration.independentCapabilities ?? [], models!, independentTools) : undefined;
         const previous = direct ? await this.configurations.read(descriptor, scope) : undefined;
@@ -707,7 +720,14 @@ export class CapabilityService {
       // Construct the public projection explicitly; never spread a binding, receipt or launch.
       const source = selected?.account && { channel: selected.account.channel, region: selected.account.region };
       const legacyFollow = selected?.mode === 'follow' && !source;
-      const account = this.options.hostAccountChoice?.();
+      let account = this.options.hostAccountChoice?.();
+      if (account && this.options.hostAvailable?.() && binding.declaration.capabilities.some(id =>
+        !stepHostUnavailable(id, account!, STEP_5_MODEL))) {
+        const ticket = account.ticket;
+        const step5Catalog = step5CheckedTicket === ticket ? 'listed'
+          : this.options.hostStep5Status ? await this.options.hostStep5Status(ticket) ?? 'listed' : 'account-catalog-missing';
+        account = this.options.selectHostAccount?.(ticket) ? { ...account, step5Catalog } : undefined;
+      }
       const accountMatches = Boolean(account && selected?.account
         && this.options.selectHostAccount?.(account.ticket)?.id === selected.account.id);
       return { ref: input.ref, revision: binding.revision, consumer: binding.declaration.consumer.server,

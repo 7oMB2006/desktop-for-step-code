@@ -96,7 +96,8 @@ export interface PluginConfigurationInput {
 export type PluginHostCapability = import('../../examples/plugins/host-client/protocol.mjs').Capability;
 export type PluginHostModels = Partial<Record<PluginHostCapability, string>>;
 export type PluginHostSource = import('./step-host-catalog').StepHostRoute;
-export type PluginHostSourceChoice = PluginHostSource & { ticket: string };
+export type PluginHostSourceChoice = PluginHostSource & { ticket: string;
+  step5Catalog?: 'listed' | import('./step-host-catalog').Step5CatalogUnavailable };
 export interface PluginHostRuntime {
   status: 'unsupported' | 'no-session' | 'unconfigured' | 'disabled' | 'restart-required' | 'connected' | 'unavailable'
     | 'source-paused' | 'choose-account' | 'account-unavailable' | 'account-expired' | 'account-changed';

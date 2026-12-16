@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
-import { parseInvoke, parseResult, type Invocation } from '../../examples/plugins/host-client/protocol.mjs';
-import { stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
+import { HostClientError, parseInvoke, parseResult, type Invocation } from '../../examples/plugins/host-client/protocol.mjs';
+import { STEP_5_MODEL, stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
 import { FrontendFailure, type FrontendOperation } from './plugin-frontend-broker';
 import type { FrontendRequest } from '../src/plugin-frontend-capabilities.mjs';
 import type { SessionRuntime } from './session-runtimes';
@@ -8,6 +8,7 @@ import type { StepPluginHostProvider } from './plugin-host-step';
 import type { pluginHostAccount } from './plugin-host-account';
 import type { AccountAllowanceService } from './account-allowance';
 import { stepHostRoute } from './step-model-account';
+import { AccountCatalogError, readPluginAccountModels } from './plugin-host-models';
 
 const models = ['model.text', 'model.asr', 'model.tts', 'model.image'] as const;
 type Model = typeof models[number];
@@ -67,17 +68,19 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
   switch (request.permission) {
     case 'account.models':
       return { description, invoke: async parent => {
-        const payload = await accountJson('/models', account, parent, fetcher);
-        if (!record(payload) || !Array.isArray(payload.data) || payload.data.length > 2048) throw failed();
-        const accountModels = [...new Set(payload.data.map(item => {
-          if (!record(item) || typeof item.id !== 'string' || !/^[\w./:-]{1,160}$/u.test(item.id)) throw failed();
-          return item.id;
-        }))];
+        let accountModels: string[];
+        try { accountModels = await readPluginAccountModels(account, fetcher, parent); }
+        catch (error) {
+          if (!(error instanceof AccountCatalogError)) throw error;
+          throw error.reason === 'account-catalog-denied' ? new FrontendFailure('DENIED')
+            : error.reason === 'account-catalog-missing' ? unavailable() : failed();
+        }
         return {
           ...route, accountModels, kind: 'authenticated-catalog',
           capabilities: models.map(capability => ({
             capability, models: stepHostModels(capability)
-              .filter(model => !stepHostUnavailable(capability, route, model)),
+              .filter(model => !stepHostUnavailable(capability, route, model)
+                && (model !== STEP_5_MODEL || accountModels.includes(model))),
           })),
         };
       } };
@@ -123,12 +126,20 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
   return { description: `${description} · ${model}\n${modelSummary(invocation, language === 'zh')}`, invoke: async signal => {
     const snapshot = await provider.read(worker, { [perm]: model }, binding);
     signal.throwIfAborted();
-    const result = await provider.invoke(snapshot, { ...invocation, revision: snapshot.revision }, signal);
-    return parseResult({ version: 1, requestId: request.id, result }, invocation);
+    try {
+      const result = await provider.invoke(snapshot, { ...invocation, revision: snapshot.revision }, signal);
+      return parseResult({ version: 1, requestId: request.id, result }, invocation);
+    } catch (error) {
+      if (model !== STEP_5_MODEL || !(error instanceof HostClientError)) throw error;
+      if (error.code === 'AUTHORIZATION_REQUIRED' || error.code === 'DENIED') throw new FrontendFailure('DENIED');
+      if (error.code === 'BUSY' || error.code === 'STALE_CONTEXT') throw new FrontendFailure(error.code);
+      if (error.code === 'CAPABILITY_UNAVAILABLE') throw unavailable();
+      throw error;
+    }
   } };
 }
 
-async function accountJson(path: '/models' | '/audio/voices?limit=100&order=desc',
+async function accountJson(path: '/audio/voices?limit=100&order=desc',
   account: Account['account'], parent: AbortSignal, fetcher: (input: string, init: RequestInit) => Promise<Response>) {
   const signal = AbortSignal.any([parent, AbortSignal.timeout(12_000)]);
   signal.throwIfAborted();

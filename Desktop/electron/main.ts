@@ -683,6 +683,7 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
   },
   hostAvailable: () => runtimeManifest.patches?.includes('desktop-plugin-host-launch') === true,
   hostAccountChoice: () => pluginHostProvider.choice(),
+  hostStep5Status: ticket => pluginHostProvider.step5Status(ticket),
   selectHostAccount: ticket => pluginHostProvider.select(ticket),
   hostStatus: (descriptor, binding) => pluginHosts.status(descriptor, binding),
   guardRecovery: (id, recover) => capabilityGate.run(async () => {

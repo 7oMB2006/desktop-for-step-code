@@ -80,6 +80,8 @@ test('catalog and allowance reads do not probe paid models or expose unrelated a
   source.respond = () => Response.json({ data: [{ id: 'step-5', owner: credential }, { id: 'step-5' }] });
   const catalog = await prepare('account.models').invoke(signal, () => {});
   assert.deepEqual((catalog as { accountModels: string[] }).accountModels, ['step-5']);
+  assert.deepEqual((catalog as { capabilities: Array<{ capability: string; models: string[] }> }).capabilities
+    .filter(item => item.models.includes('step-5')).map(item => item.capability), ['model.text', 'model.image']);
   assert.doesNotMatch(JSON.stringify(catalog), /synthetic-host-only|stepaudio-3-tts/u);
   source.allowance = { status: 'ready', source: 'plan', meters: [], quota: { allowed: false, reason: credential } };
   const usage = await prepare('account.usage').invoke(signal, () => {});
@@ -90,6 +92,42 @@ test('catalog and allowance reads do not probe paid models or expose unrelated a
   source.allowance = { status: 'unsupported', meters: [] };
   await assert.rejects(prepare('account.usage').invoke(signal, () => {}), { code: 'UNAVAILABLE' });
   assert.deepEqual(requests.map(({ url }) => url), ['https://api.stepfun.com/step_plan/v1/models']);
+});
+
+test('frontend discovery separates listed IDs from Step 5 eligibility and never substitutes a completion', async () => {
+  for (const profile of ['step_plan', 'step_plan_oversea', 'platform_cn']) {
+    const { source, prepare, requests } = fixture(profile);
+    source.respond = () => Response.json({ data: [{ id: 'step-5' }, { id: 'unadapted-model' }] });
+    const catalog = await prepare('account.models').invoke(signal, () => {}) as {
+      accountModels: string[]; capabilities: Array<{ capability: string; models: string[] }>;
+    };
+    assert.deepEqual(catalog.accountModels, ['step-5', 'unadapted-model']);
+    assert.equal(catalog.capabilities.some(item => item.models.includes('step-5')), profile === 'step_plan');
+    assert.ok(catalog.capabilities.every(item => !item.models.includes('unadapted-model')));
+    const input = { model: 'step-5', parameters: { messages } };
+    if (profile !== 'step_plan') {
+      assert.throws(() => prepare('model.text', input), { code: 'UNAVAILABLE' });
+      assert.equal(requests.length, 1);
+      continue;
+    }
+    const operation = prepare('model.text', input);
+    for (const [respond, code] of [
+      [() => Response.json({ data: [{ id: 'step-5-preview' }] }), 'UNAVAILABLE'],
+      [() => new Response(null, { status: 403 }), 'DENIED'],
+      [() => new Response(null, { status: 503 }), 'PROVIDER_FAILED'],
+    ] as const) {
+      source.respond = respond;
+      await assert.rejects(operation.invoke(signal, () => {}), { code });
+    }
+    assert.ok(requests.every(({ init }) => init.method === 'GET'));
+    source.respond = () => requests.at(-1)?.init.method === 'GET' ? Response.json({ data: [{ id: 'step-5' }] })
+      : Response.json({ choices: [{ message: { content: 'isolated result' } }] });
+    assert.deepEqual(await operation.invoke(signal, () => {}), { type: 'text', text: 'isolated result' });
+    const paid = requests.filter(({ init }) => init.method === 'POST');
+    assert.equal(paid.length, 1);
+    assert.equal(paid[0].url, 'https://api.stepfun.com/step_plan/v1/chat/completions');
+    assert.deepEqual(JSON.parse(String(paid[0].init.body)), { model: 'step-5', messages });
+  }
 });
 
 test('unsupported routes and malformed provider responses never retry on an independent API', async () => {

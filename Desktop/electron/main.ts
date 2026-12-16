@@ -270,6 +270,7 @@ if (testUserData) app.setPath('userData', testUserData);
 const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
 app.setAppUserModelId(isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 const backgroundAcceptance = process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA);
+const traceFixtureQuit = backgroundAcceptance && process.env.CI_DFSC_QUIT_TRACE === '1';
 const crashLog = installCrashLog();
 if (!runtimeSetup.manifest || packagedResidentPreview && !residentPatch) {
   crashLog.setPhase('reading runtime manifest');
@@ -6422,6 +6423,11 @@ app.on('before-quit', event => {
   quitPending = true;
   void (async () => {
     let quitStage = 'review';
+    const advanceQuit = (stage: string) => {
+      quitStage = stage;
+      if (traceFixtureQuit) console.error(`DFSC fixture quit stage: ${stage}`);
+    };
+    advanceQuit(quitStage);
     try {
       const reasons = { ...quitReasons(runtimes, transition), coldSubmissions: coldSubmissions.count };
       if (!sessionEnding && needsQuitReview(reasons) && window && !window.isDestroyed()) {
@@ -6442,27 +6448,27 @@ app.on('before-quit', event => {
           }
         } else if (!await quitReview.ask(reasons)) { quitPending = false; restartAfterStartupQuit = false; return; }
       }
-      quitStage = 'capability-writer';
+      advanceQuit('capability-writer');
       detachColdNavigation('main'); detachColdNavigation('mini');
       await capabilityGate.whenIdle();
-      quitStage = 'terminals';
+      advanceQuit('terminals');
       await terminals.stopAll();
-      quitStage = 'windows';
+      advanceQuit('windows');
       await miniChat?.dispose();
       pluginWindows?.dispose();
       pluginFrontends?.invalidate();
-      quitStage = 'session-imports';
+      advanceQuit('session-imports');
       await sessionImports.close();
-      quitStage = 'remote';
+      advanceQuit('remote');
       await remote.shutdown();
       await webRemote.stop();
-      quitStage = 'external-connectors';
+      advanceQuit('external-connectors');
       await externalConnectors.shutdown();
-      quitStage = 'services';
+      advanceQuit('services');
       await pluginReloads.close();
       await Promise.all([historyReaders.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), bvrBridge.stop(), pluginHosts.close()]);
       await network.stop();
-      quitStage = 'persistence';
+      advanceQuit('persistence');
       await runtimeExecution?.flush();
       await externalTasks.flush().catch(() => crashLog.record('external-connectors', new Error('External task state could not be saved')));
       await conversationTiming.flush();
@@ -6475,6 +6481,7 @@ app.on('before-quit', event => {
       pluginSidebar?.dispose();
       await Promise.all([hooks.dispose(), hookRuntime.dispose()]);
       quitting = true;
+      advanceQuit('app-quit');
       app.quit();
     } catch (error) {
       quitPending = false;
@@ -6484,6 +6491,7 @@ app.on('before-quit', event => {
       if (startupCancelled) startupWindow?.fail('STOP_FAILED');
       else if (!sessionEnding) showMainWindow();
       void crashLog.record('quit-failure', error, { stage: quitStage });
+      if (traceFixtureQuit) console.error('DFSC fixture quit stage: failed');
       emit({ type: 'desktop_error', message: quitStage === 'terminals'
         ? preferences.language === 'zh' ? '无法结束终端，请关闭终端后重试退出。' : 'Could not stop terminals. Close them and try exiting again.'
         : preferences.language === 'zh' ? '退出未完成，窗口已保留。请重试退出；若仍失败，可查看诊断日志。'

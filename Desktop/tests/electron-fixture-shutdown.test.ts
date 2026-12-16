@@ -77,6 +77,54 @@ test('shutdown timeout identifies which lifecycle milestones completed', async (
   assert.equal(context.listenerCount('close'), 0);
 });
 
+test('shutdown identifies a stalled renderer before requesting application quit', async () => {
+  const { child, page, context, dispose } = fixture();
+  dispose();
+  let release!: () => void;
+  page.evaluate = () => new Promise<void>(resolve => { release = resolve; });
+  let quitRequested = false;
+  try {
+    await assert.rejects(closeDesktopFixtureAndWait({
+      process: () => child, windows: () => [page], context: () => context,
+      close: async () => { quitRequested = true; },
+    }, 20), /fixtureStage=quit-review-setup, hostStage=not-observed/);
+    assert.equal(quitRequested, false);
+  } finally {
+    release();
+  }
+});
+
+test('opt-in shutdown trace keeps the last host stage and the original caller', async t => {
+  const { child, page, context, dispose } = fixture();
+  dispose();
+  const prior = process.env.CI_DFSC_QUIT_TRACE;
+  process.env.CI_DFSC_QUIT_TRACE = '1';
+  t.after(() => {
+    if (prior === undefined) delete process.env.CI_DFSC_QUIT_TRACE;
+    else process.env.CI_DFSC_QUIT_TRACE = prior;
+  });
+  const logs = t.mock.method(console, 'error', () => {});
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  try {
+    await assert.rejects(closeDesktopFixtureAndWait({
+      process: () => child, windows: () => [page], context: () => context,
+      close: async () => {
+        child.stderr.write('unrelated stderr must not appear\nDFSC fixture quit st');
+        child.stderr.write('age: services\r\nDFSC fixture quit stage: failed\n');
+        await stalled;
+      },
+    }, 20), /controllerClosed=false, launcherExited=false, contextClosed=false, fixtureStage=app-close, hostStage=services/);
+    assert.equal(child.stderr.listenerCount('data'), 0);
+    const output = logs.mock.calls.flatMap(call => call.arguments).join('\n');
+    assert.match(output, /DFSC fixture quit stage: failed/);
+    assert.match(output, /Fixture shutdown requested here[\s\S]*electron-fixture-shutdown\.test\.ts/);
+    assert.doesNotMatch(output, /unrelated stderr/);
+  } finally {
+    release();
+  }
+});
+
 test('orderly fixture shutdown answers existing and changed quit reviews without forcing application exit', async () => {
   const replies: [string, boolean][] = [];
   let onEvent: (event: unknown) => void = () => {};

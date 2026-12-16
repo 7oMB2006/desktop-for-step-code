@@ -65,8 +65,10 @@ async function run() {
     const existing = new Set(await readdir(output));
     execFileSync(process.execPath, [join(checkout, 'integration', 'verify-dfsc-github.mjs')], {
       cwd: checkout, stdio: 'inherit', timeout: 720000,
+      // The market fixture passes this diagnostic flag through to isolated Electron.
       env: { ...childEnvironment, DFSC_DESKTOP_ROOT: join(root, 'Desktop'), DFSC_VERIFY_EXE: executable,
-        DFSC_VERIFY_REVISION: appSha, DFSC_VERIFY_MARKET_HTTPS_SHA: GITHUB_MARKETPLACE_SHA, DFSC_VERIFY_OUTPUT: output },
+        DFSC_VERIFY_REVISION: appSha, DFSC_VERIFY_MARKET_HTTPS_SHA: GITHUB_MARKETPLACE_SHA, DFSC_VERIFY_OUTPUT: output,
+        ...(platform === 'darwin' ? { CI_DFSC_QUIT_TRACE: '1' } : {}) },
     });
 
     const runs = (await readdir(output, { withFileTypes: true })).filter(entry => entry.isDirectory()

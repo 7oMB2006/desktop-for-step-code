@@ -125,12 +125,15 @@ jobs:
             Desktop/test-results/dfsc-github-https/market-install-*/github-settings.png
           retention-days: 7
           if-no-files-found: error
-      - name: Upload official marketplace failure screenshot
+      - name: Upload official marketplace failure screenshots
         if: failure() && steps.github-marketplace.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: macos-github-marketplace-https-failure-${{ github.run_attempt }}
-          path: Desktop/test-results/dfsc-github-https/market-install-*/failure.png
+          path: |
+            Desktop/test-results/dfsc-github-https/market-install-*/failure.png
+            Desktop/test-results/dfsc-github-https/market-install-*/plugin-installed.png
+            Desktop/test-results/dfsc-github-https/market-install-*/github-settings.png
           retention-days: 7
           if-no-files-found: ignore
       - name: Upload fixture diagnostics

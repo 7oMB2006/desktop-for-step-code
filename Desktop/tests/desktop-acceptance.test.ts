@@ -52,7 +52,7 @@ test('only hosted CI can launch the native fixture with validated flags restored
   await assert.rejects(launchDesktopAcceptance(electron, options, { visibleReason, controller: {} }), /approved foreground/);
   await assert.rejects(launchDesktopAcceptance(electron, options,
     { visibleReason, controller: { ...ci, RUNNER_ENVIRONMENT: 'self-hosted' } }), /GitHub-hosted/);
-  assert.deepEqual(calls, []);
+  assert.equal(calls.length, 0);
   await launchDesktopAcceptance(electron, options, { visibleReason, controller, onLaunch: () => calls.push('start-clock') });
   assert.deepEqual(calls, ['start-clock', { ...options, env: { ...options.env, ...controller } }]);
 });

@@ -44,11 +44,15 @@ async function runCase(label) {
     entry.inventory = fixture.inventory;
     const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
     delete env.ELECTRON_RUN_AS_NODE;
-    const launched = performance.now(), elapsed = () => Math.round(performance.now() - launched);
-    entry.launchStartedAt = new Date().toISOString();
+    let launched;
+    const elapsed = () => Math.round(performance.now() - launched);
     app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
       args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
-        '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 90000 });
+        '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 90000 },
+    { onLaunch: () => {
+      launched = performance.now();
+      entry.launchStartedAt = new Date().toISOString();
+    } });
     ownedElectronProcess = app.process();
     entry.ownedElectronPid = ownedElectronProcess.pid;
     app.process().stdout?.on('data', value => applicationLogs.push(value.toString()));

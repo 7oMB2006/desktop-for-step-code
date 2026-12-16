@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { mkdtemp, retainTestProfile } from './test-profile.mjs';
 import { settleLayout } from './settle-layout.mjs';
-import { prepareSessionFixture } from './session-fixture.mjs';
+import { prepareSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { previewPdf } from './file-preview-fixtures.mjs';
 import { createDocx, png } from '../tests/fixtures/docx-preview.mjs';
 
@@ -393,9 +393,18 @@ try {
   await drop([pdf]);
   await page.waitForFunction(() => Boolean(window.fixtureFileDrop?.files.length));
   const oldGrant = await page.evaluate(() => window.fixtureFileDrop.files[0].id);
-  await page.locator('.new-chat').click();
-  await page.waitForFunction(async () => Boolean((await window.desktop.snapshot()).draftId));
-  if (await panel.getAttribute('aria-hidden') === 'true') await rail.click();
+  const oldPanel = await panel.elementHandle();
+  try {
+    const newChat = page.locator('.new-chat');
+    await newChat.click();
+    await waitForSessionFixtureSnapshot(page, value => Boolean(value.draftId && !value.runtimeId),
+      'the new conversation draft', 10000);
+    // The main-process draft can become observable before React replaces the preview surface.
+    await page.waitForFunction(node => !node.isConnected && document.querySelector('.new-chat')?.disabled === false, oldPanel);
+    if (await rail.getAttribute('aria-pressed') === 'false') await rail.click();
+  } finally {
+    await oldPanel.dispose();
+  }
   await panel.locator('.file-preview-empty').waitFor();
   await assert.rejects(page.evaluate(grantId => window.desktop.fileOpen({ grantId }, 'preview'), oldGrant), /Unknown file permission/);
   if (windows) {

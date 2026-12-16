@@ -7,7 +7,7 @@ import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const appName = process.platform === 'win32' ? 'Desktop for Step Code.exe' : 'Desktop for Step Code';
-const acceptedSwitch = /^(?:--disable-backgrounding-occluded-windows|--disable-renderer-backgrounding|--disable-background-networking|--disable-features=CalculateNativeWinOcclusion|--proxy-server=http:\/\/127\.0\.0\.1:9)$/u;
+const acceptedSwitch = /^(?:--disable-backgrounding-occluded-windows|--disable-renderer-backgrounding|--disable-background-networking|--disable-features=CalculateNativeWinOcclusion|--proxy-server=http:\/\/127\.0\.0\.1:9|--host-resolver-rules=MAP \* ~NOTFOUND, EXCLUDE 127\.0\.0\.1)$/u;
 const unsupported = 'Target does not implement the background acceptance launch contract. Rebuild from current DFSC source or run on isolated CI.';
 
 export function requireVisibleDesktop(reason, controller = process.env) {

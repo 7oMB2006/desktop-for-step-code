@@ -27,8 +27,9 @@ timing-sensitive packaged cold submission, and intentionally invalid resident
 startup probes require a visible-capable route.
 Run them only with the necessary authorization and applicable disposable
 environment. Source overrides that inject an alternate Electron entry are not
-approved by the background contract. On Windows the cold-submission fixture's
-hidden renderer sampled frames about once per second, allowing its held MCP
+approved by the background contract. The injected `verify-task-workspaces`
+fixture only runs on isolated GitHub-hosted CI. On Windows the cold-submission
+fixture's hidden renderer sampled frames about once per second, allowing its held MCP
 gate to time out; it must not run with altered assertions in background mode.
 
 ## Coverage

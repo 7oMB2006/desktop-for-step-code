@@ -41,6 +41,22 @@ test('foreground and isolated CI require explicit, distinct gates', () => {
   assert.equal(requireVisibleDesktop('Native window', { ...ci, RUNNER_ENVIRONMENT: 'github-hosted' }), 'isolated-ci');
 });
 
+test('only hosted CI can launch the native fixture with validated flags restored to its filtered environment', async () => {
+  const profile = await mkdtemp(join(tmpdir(), 'dfsc-contract-ci-'));
+  const options = { args: ['instrumented-fixture-entry.cjs'], env: { DESKTOP_TEST_USER_DATA: profile } };
+  const ci = { DESKTOP_ACCEPTANCE_MODE: 'isolated-ci', GITHUB_ACTIONS: 'true' };
+  const controller = { ...ci, RUNNER_ENVIRONMENT: 'github-hosted' };
+  const visibleReason = 'Instrumented native fixture';
+  const calls: unknown[] = [];
+  const electron = { launch(options: unknown) { calls.push(options); return {}; } };
+  await assert.rejects(launchDesktopAcceptance(electron, options, { visibleReason, controller: {} }), /approved foreground/);
+  await assert.rejects(launchDesktopAcceptance(electron, options,
+    { visibleReason, controller: { ...ci, RUNNER_ENVIRONMENT: 'self-hosted' } }), /GitHub-hosted/);
+  assert.deepEqual(calls, []);
+  await launchDesktopAcceptance(electron, options, { visibleReason, controller, onLaunch: () => calls.push('start-clock') });
+  assert.deepEqual(calls, ['start-clock', { ...options, env: { ...options.env, ...controller } }]);
+});
+
 test('source launch intent is proved offline and only accepts owned fixture profiles', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dfsc-contract-unit-'));
   const profile = join(root, 'profile'), entry = join(root, 'dist', 'main.cjs');
@@ -55,6 +71,11 @@ test('source launch intent is proved offline and only accepts owned fixture prof
   assert.equal(result.options.env.ELECTRON_RUN_AS_NODE, undefined);
   assert.deepEqual(result.options.args, [root, '--noerrdialogs']);
   await prepareDesktopAcceptance({ args: [entry], env }, { controller: {} });
+  const resolver = '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1';
+  const blockedNetwork = await prepareDesktopAcceptance({ args: [root, resolver], env }, { controller: {} });
+  assert.deepEqual(blockedNetwork.options.args, [root, resolver, '--noerrdialogs']);
+  await assert.rejects(prepareDesktopAcceptance({ args: [root, resolver + ', EXCLUDE example.com'], env },
+    { controller: {} }), /launch contract/);
   await assert.rejects(prepareDesktopAcceptance({ args: [root], env: { DESKTOP_TEST_USER_DATA: tmpdir() } },
     { controller: {} }), /not owned/);
   await assert.rejects(prepareDesktopAcceptance({ args: [root, '--unknown'], env }, { controller: {} }), /launch contract/);

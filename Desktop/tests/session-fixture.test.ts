@@ -258,8 +258,10 @@ test('settings acceptance waits for the title switch save before asserting the s
   assert.doesNotMatch(text, /waitForFunction\(\s*async\b/);
   const toggle = text.indexOf('for (const enabled of [false, true])');
   const settled = text.indexOf("return input?.checked === expected && !input.hasAttribute('aria-disabled');", toggle);
-  const snapshot = text.indexOf('assert.equal(saved, enabled);', settled);
-  const disk = text.indexOf("assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, enabled);", snapshot);
+  const snapshot = text.indexOf('assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles), enabled);', settled);
+  const disk = text.indexOf('assert.equal(await readTitlePreference(), enabled);', snapshot);
+  assert.match(text, /const preferencesFile = join\(profile, 'preferences\.json'\);/);
+  assert.match(text, /const readTitlePreference = async \(path = preferencesFile\) => JSON\.parse\(await readFile\(path, 'utf8'\)\)\.autoGenerateSessionTitles;/);
   assert.ok(toggle >= 0 && toggle < settled && settled < snapshot && snapshot < disk);
 });
 

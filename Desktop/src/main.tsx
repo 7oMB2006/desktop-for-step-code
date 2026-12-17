@@ -433,7 +433,8 @@ function App() {
   const [loading, setLoading] = useState(true);
   useEffect(() => { window.dispatchEvent(new Event('desktop-shell-ready')); }, []);
   const [navigationTarget, setNavigationTarget] = useState<{
-    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean; selection?: SessionSelectionPreview; local?: boolean;
+    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean; attachmentIssue?: string;
+    selection?: SessionSelectionPreview; local?: boolean;
   } | null>(null);
   const [navigationSummary, setNavigationSummary] = useState(false);
   const previewSummary = useRef(false);
@@ -1559,7 +1560,8 @@ function App() {
       }
       if (value.sessionId !== session.id) return;
       if ('unavailable' in value) {
-        setNavigationTarget(current => current?.session.id === session.id ? { ...current, readingUnavailable: true } : current);
+        setNavigationTarget(current => current?.session.id === session.id ? { ...current, readingUnavailable: true,
+          attachmentIssue: value.unavailable.startsWith('attachment-') ? value.unavailable : undefined } : current);
         return;
       }
       const trees = await prepare(value.messages);
@@ -2569,7 +2571,9 @@ function App() {
       if (pendingSend) await pendingSend;
       if (!runtimeId || runtimeId !== viewId.current || hasUnresolvedPaste() || view.current.draft.trim()
         || view.current.attachments.length || view.current.quotes.length) return;
-      await bridge!.command('queue_steer_first', undefined, runtimeId);
+      const result = await bridge!.command('queue_steer_first', undefined, runtimeId);
+      if (runtimeId === viewId.current && result?.requiresManualResend)
+        setError(t('重发需在队列中选定具体消息。', 'Select the specific queued message to resend it.'));
     } catch (error) { if (runtimeId === viewId.current) setError(String(error instanceof Error ? error.message : error)); }
   };
   const branchMessage = async (message: Message) => {
@@ -3512,7 +3516,13 @@ function App() {
             }
           }}>
           {navigationTarget && !savedReading ? navigationTarget.readingUnavailable
-            ? <div className="session-reading-unavailable">{t('未能读取历史', 'Could not read history')}</div>
+            ? <div className="session-reading-unavailable">{navigationTarget.attachmentIssue === 'attachment-missing'
+              ? t('历史图片缺失', 'A saved image is missing')
+              : navigationTarget.attachmentIssue === 'attachment-corrupt' || navigationTarget.attachmentIssue === 'attachment-invalid'
+                ? t('历史图片校验失败', 'A saved image failed verification')
+                : navigationTarget.attachmentIssue
+                  ? t('无法读取历史图片', 'Could not read a saved image')
+                  : t('未能读取历史', 'Could not read history')}</div>
             : <div className="session-reading-placeholder" aria-hidden="true"><span/><span/><span/></div>
           : !savedReading && !data.messages.length && !hasPendingReceipt ? <NewSession language={data.preferences.language}
             emblem={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))

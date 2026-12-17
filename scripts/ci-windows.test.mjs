@@ -80,7 +80,7 @@ test('context virtualization runs in interface CI while comparative timing stays
 });
 
 test('macOS package verification is registered in native CI without entering Windows groups', () => {
-  assert.deepEqual(platformOnly, { macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'] });
+  assert.deepEqual(platformOnly.macos, ['verify-macos-package.mjs', 'verify-macos-updater.mjs']);
   const workflow = readFileSync(new URL('../.github/workflows/macos-integration.yml', import.meta.url), 'utf8');
   const acceptance = readFileSync(new URL('../.github/workflows/macos-acceptance.yml', import.meta.url), 'utf8');
   for (const script of platformOnly.macos) {
@@ -90,6 +90,19 @@ test('macOS package verification is registered in native CI without entering Win
   assert.throws(() => validateInventory(files, acceptanceGroups, localOnly, {}), /Unassigned/);
   assert.throws(() => validateInventory(files, acceptanceGroups, localOnly,
     { macos: [...platformOnly.macos, acceptanceGroups.runtime[0]] }), /Duplicate/);
+});
+
+test('Darwin resident refusal requires the ARM64 public candidate package, not a production runtime', () => {
+  const script = 'verify-darwin-resident-admission.mjs';
+  assert.deepEqual(platformOnly.darwinCandidate, [script]);
+  assert.ok(!windowsGroups.flatMap(groupScripts).includes(script));
+  assert.ok(!macosGroupScripts('all').includes(script));
+  const workflow = readFileSync(new URL('../.github/workflows/public-step-code-candidate.yml', import.meta.url), 'utf8');
+  const step = workflow.split(/\n {6}- name: /).find(step => step.includes(`node scripts/${script}`));
+  assert.ok(step);
+  assert.match(step, /if: matrix\.target == 'darwin-arm64'/);
+  assert.match(step, /package\/mac-arm64\/DFSC Public Image Evaluation\.app/);
+  assert.match(step, /package-integrity\.json/);
 });
 
 test('inventory rejects duplicate, missing, new unassigned and unknown-group entries', () => {

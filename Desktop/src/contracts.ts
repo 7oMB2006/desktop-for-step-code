@@ -50,7 +50,8 @@ export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'adm
 export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus; reason?: ColdSubmissionFailure }
 export interface SessionReadingUnavailable {
   sessionId: string;
-  unavailable: 'source-limit' | 'response-limit' | 'node-limit' | 'future-format' | 'changed' | 'queue-timeout' | 'timeout' | 'unavailable';
+  unavailable: 'source-limit' | 'response-limit' | 'node-limit' | 'future-format' | 'changed' | 'queue-timeout' | 'timeout' | 'unavailable'
+    | 'attachment-format' | 'attachment-scope' | 'attachment-invalid' | 'attachment-missing' | 'attachment-corrupt' | 'attachment-limit';
 }
 export type SessionReadingResult = SessionReading | SessionReadingUnavailable | null;
 export interface Model { id: string; provider: string; name: string; providerName?: string; reasoning?: boolean; thinkingLevels?: string[]; thinkingLevelMap?: Record<string, string | null>; thinkingServiceDefault?: boolean; catalogFallback?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number; declaredInput?: string[]; declaredOutput?: string[]; metadataSource?: 'upstream' | 'manual' }
@@ -66,7 +67,7 @@ export interface Content { type: string; text?: string; thinking?: string; id?: 
 export type ComposerFileAttachment = { kind: 'file'; id: string; name: string; size: number; source?: 'paste' };
 export type PastedTextAttachment = ComposerFileAttachment & { source: 'paste' };
 export type ComposerAttachment = { kind: 'image'; name: string; content: Content } | ComposerFileAttachment;
-export interface PendingMessage { id: string; message: string; attachmentCount: number; version: number; sending?: boolean; steered?: boolean }
+export interface PendingMessage { id: string; message: string; attachmentCount: number; version: number; sending?: boolean; steered?: boolean; retry?: 'unknown' | 'rejected' }
 export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number; totalTokens?: number; cost?: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } }
 export interface SessionStats { toolCalls: number; assistantMessages: number; userMessages?: number; toolResults?: number; totalMessages?: number; cost?: number; tokens: Usage & { total: number }; contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null } }
 export type PermissionPreset = 'ask' | 'approve-for-me' | 'full-access';

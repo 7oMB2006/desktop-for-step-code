@@ -1,15 +1,14 @@
 import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { _electron as electron } from 'playwright';
 import { createServer } from 'node:http';
-import { cp, mkdir, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, realpath, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { promisify } from 'node:util';
 import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { closeFixtureInputHelper } from './close-fixture-input-helper.mjs';
 import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 
@@ -35,24 +34,6 @@ const targetProvider = 'desktop-custom-11111111-1111-4111-8111-111111111111';
 const unnamedProvider = 'desktop-custom-22222222-2222-4222-8222-222222222222';
 const otherProvider = 'desktop-custom-33333333-3333-4333-8333-333333333333';
 let app, phase = 'setup', failure, finalState;
-async function closeOwnedInputHelper(parents) {
-  const logs = await readdir(join(scratch, 'AppData/LocalLow/SogouPY/LOG/APP')).catch(error => {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  });
-  const pids = logs.map(file => Number(/^SGTool_(\d+)\.log$/i.exec(file)?.[1])).filter(pid => Number.isSafeInteger(pid) && pid > 0);
-  if (!pids.length) return;
-  assert.ok(parents.length && parents.every(pid => Number.isSafeInteger(pid) && pid > 0));
-  // Only a helper with a log in this synthetic HOME and an owned browser parent may be stopped.
-  await promisify(execFile)(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', `
-$ErrorActionPreference = 'Stop'
-$parents = @(${parents.join(',')})
-foreach ($pidValue in @(${pids.join(',')})) {
-  $item = Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue"
-  if ($item.Name -eq 'SGTool.exe' -and $parents -contains $item.ParentProcessId) { Stop-Process -Id $item.ProcessId }
-}`], { windowsHide: true, timeout: 12000 });
-}
 const server = createServer(async (req, res) => {
   try {
     const responses = req.url === '/v1/responses';
@@ -736,7 +717,7 @@ finally {
     try {
       const parents = await app.evaluate(({ app }) => [process.pid, ...app.getAppMetrics().map(item => item.pid)]);
       await closeDesktopFixtureAndWait(app);
-      await closeOwnedInputHelper(parents);
+      await closeFixtureInputHelper(scratch, parents);
       await removeTestProfile(scratch);
     }
     catch (error) { retainTestProfile(scratch); failure = `${failure ?? ''}\nShutdown: ${error.message}`; }

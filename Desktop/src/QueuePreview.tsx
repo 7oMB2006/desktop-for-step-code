@@ -100,9 +100,12 @@ export function QueuePreview({ messages, language, disabled, connected, onAction
     try { await onAction(action, item, text); if (action === 'queue_edit') switchView(item); }
     finally { setActing(false); }
   };
+  const retryLabel = (item: PendingMessage) => item.retry === 'unknown'
+    ? t('结果未知，重发可能重复执行', 'Outcome unknown; resending may duplicate execution')
+    : t('已拒绝，仅手动重发', 'Rejected; manual resend only');
   const actions = (item: PendingMessage) => <div className="queue-actions">
     <button type="button" aria-label={t(`编辑第 ${displayed.indexOf(item) + 1} 条`, 'Edit queued message')} data-tooltip={t('编辑', 'Edit')} disabled={acting || disabled || item.sending} onClick={() => switchView(item, true)}><Pencil size={15}/></button>
-    <button type="button" aria-label={t(`插队第 ${displayed.indexOf(item) + 1} 条`, 'Steer queued message')} data-tooltip={t('立即插队', 'Steer now')} disabled={acting || disabled || !connected || item.sending} onClick={() => void act('queue_steer', item).catch(() => {})}><ArrowUpToLine size={15}/></button>
+    <button type="button" aria-label={item.retry ? retryLabel(item) : t(`插队第 ${displayed.indexOf(item) + 1} 条`, 'Steer queued message')} data-tooltip={item.retry ? retryLabel(item) : t('立即插队', 'Steer now')} disabled={acting || disabled || !connected || item.sending} onClick={() => void act('queue_steer', item).catch(() => {})}><ArrowUpToLine size={15}/></button>
     <button type="button" aria-label={t(`撤回第 ${displayed.indexOf(item) + 1} 条`, 'Withdraw queued message')} data-tooltip={t('撤回', 'Withdraw')} disabled={acting || disabled || item.sending} onClick={() => void act('queue_remove', item).catch(() => {})}><X size={15}/></button>
   </div>;
   if (!present && !visible) return null;
@@ -127,8 +130,9 @@ export function QueuePreview({ messages, language, disabled, connected, onAction
             onClick={() => void act('queue_edit', editing.item, parsed ? quotePrompt(editing.text, parsed.quotes, language) : editing.text).catch(() => {})}><Check size={15}/></button>
           <button type="button" aria-label={t('取消队列编辑', 'Cancel queued edit')} onClick={() => switchView(selected)}><X size={15}/></button>
         </div> : actions(selected)}
-      </> : <><span>{t('待发送', 'Queued')}</span><small>{t('输入框为空时，Enter 插队最早一条', 'Empty composer: Enter steers the oldest message')}</small><span className="queue-total">{displayed.length} {t('条', 'messages')}</span></>}</header>
+      </> : <><span>{t('待发送', 'Queued')}</span>{!displayed.some(item => item.retry) && <small>{t('输入框为空时，Enter 插队最早一条', 'Empty composer: Enter steers the oldest message')}</small>}<span className="queue-total">{displayed.length} {t('条', 'messages')}</span></>}</header>
       <div className="queue-view" ref={body}>{selected ? <div className="queue-full">
+        {!selected.sending && selected.retry && <small>{retryLabel(selected)}</small>}
         {editing ? <textarea aria-label={t('编辑待发送消息', 'Edit queued message')} autoFocus value={editing.text} onChange={event => setEditing({ ...editing, text: event.target.value })} maxLength={100000}/>
           : <div className="queue-full-text" tabIndex={0}>{parsed?.draft || (parsed ? parsed.quotes.map(quote => quote.text).join('\n\n') : selected.message)}</div>}
         {parsed && <div className="queue-full-quotes">{parsed.quotes.map((quote, index) => <blockquote key={index}>{quote.text}
@@ -140,7 +144,7 @@ export function QueuePreview({ messages, language, disabled, connected, onAction
           <span className="queue-order">{index + 1}.</span>
           <button type="button" className="queue-message" aria-label={t(`查看第 ${index + 1} 条全文`, `View message ${index + 1}`)} onClick={() => switchView(item)}>
             <span className="queue-message-preview">{presentation?.draft || (presentation ? presentation.quotes[0]?.text : item.message) || t('附件', 'Attachment')}</span>
-            {(presentation || item.attachmentCount > 0 || item.sending) && <small>{[presentation && t(`${presentation.quotes.length} 条引用`, `${presentation.quotes.length} quotes`), item.attachmentCount > 0 && t(`${item.attachmentCount} 个附件`, `${item.attachmentCount} attachments`), item.sending && t('正在投递', 'Sending')].filter(Boolean).join(' · ')}</small>}
+            {(presentation || item.attachmentCount > 0 || item.sending || item.retry) && <small>{[presentation && t(`${presentation.quotes.length} 条引用`, `${presentation.quotes.length} quotes`), item.attachmentCount > 0 && t(`${item.attachmentCount} 个附件`, `${item.attachmentCount} attachments`), item.sending ? t('正在投递', 'Sending') : item.retry && retryLabel(item)].filter(Boolean).join(' · ')}</small>}
           </button>{actions(item)}
         </div>;
       })}</div>}</div>

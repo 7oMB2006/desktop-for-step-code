@@ -10,6 +10,7 @@ import { _electron as electron } from 'playwright';
 import { hookFixtureWasm } from '../tests/fixtures/hook-runner-wasm.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 import { mkdtemp, removeTestProfile } from './test-profile.mjs';
 
 const desktop = resolve(fileURLToPath(new URL('../', import.meta.url)));
@@ -346,11 +347,20 @@ async function turn(fixture, name, send = submit) {
 }
 async function trustCurrent(cwd) {
   const get = async () => (await globalSettings()).projects.find(row => row.label === basename(cwd));
-  assert.equal((await get()).trusted, false);
+  const before = await get();
+  assert.equal(before.trusted, false);
   await submit('/trust');
-  await page.getByRole('dialog', { name: 'Trust this project?', exact: true })
-    .getByRole('button', { name: 'Trust project and save', exact: true }).click();
-  return until(get, row => row?.trusted, 'the real project trust');
+  const canonical = await realpath(cwd);
+  const drawer = page.getByRole('dialog', { name: 'Trust this project?', exact: true })
+    .filter({ has: page.locator('.permission-approval-target code').getByText(canonical, { exact: true }) });
+  // The drawer resizes after mount; click the settled confirmation for this exact project.
+  await drawer.waitFor();
+  await settleLayout(drawer);
+  await drawer.getByRole('button', { name: 'Trust project and save', exact: true }).click();
+  await drawer.waitFor({ state: 'hidden' });
+  const trusted = await until(get, row => row?.trusted, `real project trust for ${basename(cwd)}`);
+  assert.equal(trusted.ref, before.ref);
+  return trusted;
 }
 async function trust(fixture) {
   await navigate(fixture);

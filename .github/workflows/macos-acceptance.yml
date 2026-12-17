@@ -63,13 +63,19 @@ jobs:
         run: |
           node scripts/ci-macos-policy.mjs inputs
           node scripts/ci-macos.mjs --list
-      - uses: actions/download-artifact@v4
+      - name: Download this run's candidate
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ inputs.artifact-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: candidate
       - name: Verify and extract this run's candidate
+        env:
+          CANDIDATE_DOWNLOAD_PATH: ${{ steps.download.outputs.download-path }}
         run: |
+          : "${CANDIDATE_DOWNLOAD_PATH:?Candidate download did not complete}"
           node scripts/ci-macos-policy.mjs candidate candidate
           mkdir -p Desktop/release/mac-arm64
           ditto -x -k candidate/Desktop.for.Step.Code.macos-arm64.preview.zip Desktop/release/mac-arm64

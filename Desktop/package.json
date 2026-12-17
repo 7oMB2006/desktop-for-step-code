@@ -1,6 +1,11 @@
 {
   "name": "desktop-for-step-code",
-  "version": "1.0.5",
+  "version": "1.1.0-preview.1",
+  "dfscResidentCandidate": {
+    "manifestSha256": "0d2ff17321d22701b2c9d85bb9f2a129a4f12cd03eb4f4537d7214e00bb319ca",
+    "entrySha256": "938334ee70c54fe113e85dfa7b1a576da8fab3a46a82e5d12e09f1b159a6f3a3",
+    "windowsRuntimeJobSha256": "a99b2987ec62905bdcc7096fca3321c08343724f3d8273f885b8d6fbbf896213"
+  },
   "private": true,
   "description": "Community desktop client for Step Code",
   "author": "Desktop for Step Code contributors",

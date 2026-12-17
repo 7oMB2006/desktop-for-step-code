@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { queueFixture } from './queue-demo-fixture.mjs';
 import { readRuntimeBaseline } from './runtime-baseline.mjs';
 import { settleLayout } from './settle-layout.mjs';
@@ -65,9 +66,8 @@ const grant = JSON.stringify({ version: 1, revision: 'old-grant', key: JSON.stri
 await writeFile(grantFile, grant);
 
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
-delete env.ELECTRON_RUN_AS_NODE;
 const errors = [];
-const launch = () => electron.launch({
+const launch = () => launchDesktopAcceptance(electron, {
   ...(executablePath ? { executablePath, cwd: profile } : { args: [appPath], cwd: dirname(runtime) }),
   env, timeout: 60000,
 });
@@ -146,11 +146,11 @@ try {
   assert.equal(await readFile(grantFile, 'utf8'), grant);
   await page.getByRole('button', { name: '返回任务列表', exact: true }).click();
 
-  const createTask = async (mode, prompt, configure) => {
+  const createTask = async (hostName, mode, prompt, configure) => {
     await page.getByRole('button', { name: '创建任务', exact: true }).click();
     await page.getByRole('heading', { name: '创建定时任务', exact: true }).waitFor();
     await page.getByRole('button', { name: '调度宿主', exact: true }).click();
-    await page.getByRole('menuitemradio').filter({ hasText: '队列交互示例（本地模拟）' }).click();
+    await page.getByRole('menuitemradio').filter({ hasText: hostName }).click();
     await page.getByRole('button', { name: '调度方式', exact: true }).click();
     await page.getByRole('menuitemradio', { name: mode, exact: true }).click();
     await configure();
@@ -158,13 +158,15 @@ try {
     await page.getByRole('button', { name: '创建任务', exact: true }).click();
     await taskButton(prompt).waitFor();
   };
+  const ownerAName = '队列交互示例（本地模拟）';
+  const setRunAt = timestamp => page.locator('[name="runAt"]').fill(
+    new Date(timestamp - new Date(timestamp).getTimezoneOffset() * 60000).toISOString().slice(0, 16));
   const intervalPrompt = 'New fixed-interval task in owner A';
-  await createTask('固定间隔', intervalPrompt, () => page.getByLabel('间隔（小时）', { exact: true }).fill('5'));
+  await createTask(ownerAName, '固定间隔', intervalPrompt, () => page.getByLabel('间隔（小时）', { exact: true }).fill('5'));
   await taskButton(intervalPrompt).getByText('每 5 小时', { exact: true }).waitFor();
   const runAt = Math.ceil((now + 3 * 3600000) / 60000) * 60000;
-  const localValue = new Date(runAt - new Date(runAt).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   const oncePrompt = 'New exact one-shot in owner A';
-  await createTask('指定时间一次', oncePrompt, () => page.locator('[name="runAt"]').fill(localValue));
+  await createTask(ownerAName, '指定时间一次', oncePrompt, () => setRunAt(runAt));
   const persisted = (await readFile(taskFile, 'utf8')).trim().split(/\r?\n/u);
   assert.deepEqual(persisted.filter(line => originalRows.includes(line)), originalRows);
   const interval = persisted.map(JSON.parse).find(row => row.prompt === intervalPrompt);
@@ -188,12 +190,19 @@ try {
     await page.getByRole('button', { name: '返回任务列表', exact: true }).click();
   };
   await authorize(intervalPrompt);
-  const wakeAt = Date.now() + 35_000;
   const wakePrompt = 'Wake and execute only in conversation B';
-  await page.evaluate(input => window.desktop.cronCreate(input), { runtimeId: recovered.runtimeId, cron: '* * * * *',
-    prompt: wakePrompt, recurring: false, durable: true, runAt: wakeAt });
-  const wakeId = (await list()).tasks.find(task => task.prompt === wakePrompt)?.id;
-  assert.ok(wakeId);
+  let wakeAt;
+  // Use the manager's read/write coordination and its minute-precision input.
+  await createTask(ownerBName, '指定时间一次', wakePrompt, () => {
+    wakeAt = Math.ceil((Date.now() + 35_000) / 60_000) * 60_000;
+    return setRunAt(wakeAt);
+  });
+  const wakeTask = (await list()).tasks.find(task => task.prompt === wakePrompt);
+  assert.ok(wakeTask?.id);
+  assert.equal(wakeTask.runtimeId, recovered.runtimeId);
+  assert.equal(wakeTask.association?.sessionId, ownerB);
+  assert.equal(wakeTask.nextFireAt, wakeAt);
+  const wakeId = wakeTask.id;
   await authorize(wakePrompt);
   assert.equal(fixture.requests.length, 0, 'Authorization itself must not call a model');
   await closeDesktopFixtureAndWait(app);

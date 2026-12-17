@@ -7,7 +7,7 @@ import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.m
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
-import { assertHistoryUnchanged, readHistorySource, readSessionHistory } from './session-history.mjs';
+import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
 import { createCompactionConfiguration } from './compaction-configuration.mjs';
@@ -232,6 +232,7 @@ async function dispatch(message) {
       manager.appendSessionInfo(name);
       return { name: manager.getSessionName() };
     }
+    case 'copy_selected_session': return prepareSelectedSessionCopy(upstream, sessions, message);
     case 'copy_session': {
       // Copy before starting an agent: restoring a cold original can append runtime metadata.
       const copy = upstream.SessionManager.forkFrom(message.sessionPath, message.cwd, sessions);

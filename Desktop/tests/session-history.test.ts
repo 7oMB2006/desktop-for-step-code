@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import type { Message } from '../src/contracts';
 import { sessionTranscript } from '../electron/session-transcript';
 // @ts-expect-error Node ESM adapter is staged verbatim beside admin.mjs.
-import { readSessionHistory, readHistorySource, assertHistoryUnchanged, MAX_HISTORY_PREVIEW_BYTES } from '../electron/session-history.mjs';
+import { readSessionHistory, readHistorySource, assertHistoryUnchanged, prepareSelectedSessionCopy, MAX_HISTORY_PREVIEW_BYTES } from '../electron/session-history.mjs';
 
 const bundle = resolve('runtime/step/dist/bundle/index.js');
 const native = existsSync(bundle) ? await import(pathToFileURL(bundle).href) : undefined;
@@ -123,6 +123,36 @@ test('appends and non-UTF-8 bytes cannot publish a mixed or corrupted version', 
   await assert.rejects(assertHistoryUnchanged(sessions, file, history.source), /changed/);
   await writeFile(file, Buffer.from([0xff, 0xfe, 0x00]));
   await assert.rejects(readHistorySource(upstream, sessions, file, 'history'));
+});
+test('selected copy uses only the saved active path and preserves the clone metadata leaf', async t => {
+  const reply = (id: string, parentId: string) => ({
+    ...message(id, parentId, id), message: { role: 'assistant', content: id },
+  });
+  const { sessions, file } = await fixture(t, [
+    header, message('a', null, 'first'), reply('old', 'a'), message('b', 'old', 'selected'),
+    message('off-path', 'a', 'abandoned'), reply('latest', 'b'),
+    { type: 'custom', id: 'leaf', parentId: 'latest', customType: 'fixture', data: {} },
+  ]);
+  const before = await readFile(file), targets: (string | null)[] = [];
+  const branchRuntime = { ...upstream, SessionManager: {
+    branchFromSnapshot(source: string, _cwd: string, output: string, records: unknown[], leaf: string | null) {
+      assert.equal(source, file);
+      assert.equal(output, sessions);
+      assert.deepEqual(records[0], header);
+      targets.push(leaf);
+      return { getSessionFile: () => join(sessions, 'branch.jsonl'), getSessionId: () => 'new-copy' };
+    },
+  } };
+  const request = { sessionPath: file, sessionId: header.id, cwd: header.cwd, leafId: 'leaf' };
+  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'clone', entryId: 'old' }), /latest/);
+  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'fork', entryId: 'off-path' }), /branch point/);
+  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'clone', entryId: 'latest', leafId: 'latest' }), /changed/);
+  assert.deepEqual(targets, []);
+  assert.equal((await prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'clone', entryId: 'latest' })).id, 'new-copy');
+  await prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'fork', entryId: 'b' });
+  await prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'fork', entryId: 'a' });
+  assert.deepEqual(targets, ['leaf', 'old', null]);
+  assert.deepEqual(await readFile(file), before);
 });
 test('native preview follows the active branch including custom and compacted context', { skip: !native }, async t => {
   const entries = [

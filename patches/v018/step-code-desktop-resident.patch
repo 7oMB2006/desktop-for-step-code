@@ -1161,7 +1161,7 @@ index 8b6968fa6338501e0b90ba78c568f02118c77139..6564e9f8860e49d00c102da797dce969
  	}
  	return resolveTemplate(reference.parts, env);
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 28b7328ac5de71fefa178cefb586e57a5de6dbba..97eba0ff4e215854746fd59fe35fb85114015f19 100644
+index 28b7328ac5de71fefa178cefb586e57a5de6dbba..9b2ed0d8924ca37f2243dfad99fb47c5e4709e56 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
 @@ -1,3 +1,4 @@
@@ -1213,6 +1213,33 @@ index 28b7328ac5de71fefa178cefb586e57a5de6dbba..97eba0ff4e215854746fd59fe35fb851
  				this._rewriteFile();
  			}
  
+@@ -1724,6 +1730,26 @@ export class SessionManager {
+ 	static inMemory(cwd: string = process.cwd(), options?: NewSessionOptions): SessionManager {
+ 		return new SessionManager(cwd, "", undefined, false, options);
+ 	}
+ 
++	/** Persist a branch from an already verified, migrated and hydrated snapshot, without opening the source for writes. */
++	static branchFromSnapshot(sourceFile: string, cwd: string, sessionDir: string, entries: FileEntry[], leafId: string | null): SessionManager {
++		const header = entries[0];
++		if (header?.type !== "session" || header.version !== CURRENT_SESSION_VERSION) {
++			throw new Error("Invalid branch source snapshot");
++		}
++		const branch = new SessionManager(cwd, sessionDir, undefined, true);
++		branch.fileEntries = entries;
++		branch.sessionId = header.id;
++		branch.sessionFile = sourceFile;
++		branch._buildIndex();
++		if (leafId === null) {
++			branch.newSession({ parentSession: sourceFile });
++		} else {
++			branch.createBranchedSession(leafId);
++		}
++		branch.persistNewSessionHeader();
++		return branch;
++	}
++
+ 	/**
+ 	 * Fork a session from another project directory into the current project.
 diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
 index 7d4216d85563ed9ed543314dbd52b568439d1256..5221c8f0a4618daa03ae5e491618eabde25c0e7f 100644
 --- a/packages/coding-agent/src/core/tools/bash.ts

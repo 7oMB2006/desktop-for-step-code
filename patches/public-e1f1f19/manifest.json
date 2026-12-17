@@ -4,7 +4,7 @@
   "upstreamCommit": "e1f1f19b2c7196061e989a02bac79f3bef026e60",
   "upstreamTree": "b86317547a69aecf12815f726401e2acb6a92c07",
   "patchFile": "desktop-resident.patch",
-  "patchSha256": "1ec29d0928d31361811818ce4ec6366fc0a7ae3b12e764cf388620ecdf128608",
-  "patchedTree": "0d19244ce60dbc3564ec224840faeb2906f2ca7a",
+  "patchSha256": "fd30c72d8bbf5579ba184a63bab25197f60ea798caf6a608aca62fddbe9d9e3d",
+  "patchedTree": "59f4d75e03ec44093aeefe95030977050f7ddffe",
   "lockfileSha256": "039cc1293ce6c34ea045b631d27ef4ce2b6b6edc1547fd70b7fb99b456c06979"
 }

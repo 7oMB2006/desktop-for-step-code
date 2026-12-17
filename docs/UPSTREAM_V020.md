@@ -550,7 +550,7 @@ samples; incomplete or skipped comparisons are not successful measurements.
 | --- | --- | --- |
 | Desktop, MiniChat, remote new or resume, LAN takeover | Electron `SessionRuntimes` in `main.ts` and `session-runtimes.ts`, conditionally backed by `ResidentRuntime`. Legacy has its own `RpcProcess`. Remote events have a separate broker/channel. | Main owns one writer per canonical session/workspace, and the request stays bound to the initiating principal, permission generation and exact lane. Cold read/preview or a channel handoff does not create another writer. |
 | Cron wake, management and recovery | `CronManagement`, `CronRecovery`, `CronSessionWake`, `CronWakeLaunches`; scoped Cron and recovery explicitly decline resident open. | Preserve schedule ownership, isolated environment, approval and touched session, including archived recovery. Acknowledgment loss is not evidence that a scheduled operation did not run. |
-| Fork, clone and open-copy | A list-level branch is saved by `copy_session` before `SessionRuntimes` opens the new file by path and exact copy ID. An eligible resident transport can admit it directly; a selected-entry fork/clone still uses the dedicated read-only source route. Offline `session-import.ts` is separate. | Reserve one writer before opening a new branch, validate the source leaf/project, keep source history immutable and retain explicit branch permissions. Offline import may inspect data, but must not execute prompts. |
+| Fork, clone and open-copy | `copy_session` prepares a list-level copy. For a selected-entry fork/clone from a resident lane, `copy_selected_session` checks a read-only snapshot and prepares a new saved identity before `SessionRuntimes` opens it by path and exact copy ID. The nonresident and oversized-history route remains dedicated. Offline `session-import.ts` is separate. | Reserve one writer before opening the new branch, validate the source leaf/project, keep source history immutable and retain explicit branch permissions. Offline import may inspect data, but must not execute prompts. |
 | Plugin, MCP, browser and SDK | `capability-service.ts`, upstream native MCP, managed host broker, plugin WebUI and Playwright helpers. Current fallback includes unsupported plugin/legacy BVR and incompatible engine environments. | Scope reuse to identical trust, verified installation/configuration/credential identity and revocation epoch. Do not give plugin processes, reader workers or renderer access to arbitrary execution IPC. WebUI server, browser and transport helpers are not automatically agent executors. |
 | Background lanes and subagents | Upstream v018 background and subagent features, process containment and exact-turn RPC are integrated through patches; Desktop presents progress and approvals. | Propagate owner and invocation boundaries, independently stop one child, maintain exact turn/action provenance and disallow replay after an unknown result. Do not infer equivalent parent/child accounting from a title or PID. |
 | Admin, history/search, import, Hook workers | Separate `admin`/capability RPC, session history readers and offline import; Hook workers have their own lifecycle. | Enumerate each permitted write. Keep parsers, scanners and configuration readers separate from model execution and prevent them from becoming alternate session writers. |
@@ -634,8 +634,8 @@ cleanup, and local CI-policy tests passed 69 with 1 platform skip.
 
 ## Architecture work still gated
 
-Mode migration is incomplete. The old configuration switch, BVR and Cron
-exclusions, selected-entry fork/clone bypass, one-engine routing and Windows
+Mode migration is incomplete. The old configuration switch, legacy BVR and gated Cron
+exclusions, oversized-history branch fallback, one-engine routing and Windows
 Job verifier are still in force. The cross-platform design must prove native descendant
 containment and retirement on both OSes, and separately fence session revision,
 workspace, permission and principal. Generation numbers alone are not proof of
@@ -658,6 +658,60 @@ Neither run launches the packaged Electron executable or qualifies
 selected-entry branching, matched performance, or full profile rollback.
 The same case runs in the existing Windows packaged evaluation and resident
 verification, without changing either pin.
+
+### Selected-message copies and remaining entry gates
+
+Selected-message fork cuts immediately before the active-path user entry;
+clone requires the latest assistant reply but copies through the saved leaf,
+including trailing metadata. The management reader does not open or migrate
+the original on disk. Both overlays use the upstream branch writer for
+labels, lineage and date context; the public overlay writes newly scoped image
+references before it publishes the copied transcript. The exact copy ID and
+path are fenced while resident retirement is unknown. An explicit pre-copy
+size decline retains the old route; an attachment validation or writer
+admission failure is not a reason to reopen the original.
+
+The background Windows Electron verifier exercises the reply's Branch button
+and the existing fork IPC (including before the first message), with an
+unchanged host, no dedicated chat worker, original bytes unchanged, legacy
+PNG bytes intact and the copied non-elevated permission. The public package
+also checks that forking a reference-backed clone writes a new reference scope.
+Unknown admission and exact-generation retirement remain separate protocol
+controls; native host-crash evidence does not by itself validate the branch UI.
+Local replays of both patch stacks built successfully. The v018 source
+Electron run passed the new entry assertions. The local public Windows
+evaluation package passed 200 background switches and the selected-copy
+checks, including reference re-scoping. Its receipt
+`selected-branch-public-win-evidence/result.json` has SHA-256
+`89f4e8337e212b337ae52dce310098402c634d48c077dba7cdc9c19ab5957e0f`.
+That package precedes the final defensive receipt-alias and bounded-reader
+fallback checks in Desktop; the commit-matched public application is a CI
+qualification. The same rebuilt public runtime passed the separate native
+crash scenario: two retired Jobs, four exact descendants exited, stale
+approval rejected, no unknown completion replayed, and explicit recovery
+succeeded.
+
+Cron recovery currently passes `DESKTOP_CRON_RECOVERY` and a forced `ask`
+preset, while legacy scoped management uses `DESKTOP_CRON_SCOPE_DIR`. These
+are dedicated routes. Add a per-lane startup gate and a job/session/path
+ownership receipt before moving either route; prove archive recovery,
+revocation and no replay from the same package. The public evaluation
+manifest does not yet attest Cron ownership. Verified generic BVR installs
+already allow a resident open; the routing fixture now proves a gated Cron
+launch cannot replace that peer, and leaves Follow DFSC opt-in untouched.
+The v018 source Electron upgrade verifier separately passed the original
+owner's single scheduled turn after a full application restart with the
+resident overlay selected; the wake stayed on the guarded dedicated route.
+This does not qualify a live BVR consumer or account. Keep the legacy BVR
+PID route until the installed consumer proves its broker identity and the
+permission/account revocation round trip through the exact packaged entry.
+
+Retire dedicated execution and the switch only after entry parity and native
+ownership on both platforms, then rehearse data export/import and return to
+the old pin from a disposable snapshot (including images, Cron, and imported
+history). Recheck #319 on the resulting package; compare matched platform
+controls for ACK latency, working set and multi-lane load before the dual
+24-hour soak. None of those gates is replaced by the short Windows branch run.
 
 ### Darwin resident ownership qualification
 

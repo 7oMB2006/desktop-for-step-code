@@ -4879,25 +4879,41 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (source.id !== selectedRuntime(surface) || source.mutating || source.operations) throw new Error('Session operation in progress');
       const entryId = text(args[1], 80);
       transition = true; source.mutating = true;
+      let copyPath: string | undefined;
+      let copyOpened = false;
       try {
         await runtimes.assertIdle(source);
         await runtimes.read(source);
         const selected = source.messages.find(message => message.entryId === entryId);
         if (!selected || selected.role !== (kind === 'fork' ? 'user' : 'assistant')) throw new Error('This message is no longer a branch point');
         if (kind === 'clone' && source.messages.at(-1)?.entryId !== entryId) throw new Error('Only the latest reply can be branched');
-        const sessionPath = source.state?.sessionFile;
-        if (!sessionPath || !existsSync(sessionPath) || !source.leafId) throw new Error('Wait for this session to be saved before branching');
+        const sessionPath = source.state?.sessionFile, sessionId = source.state?.sessionId, leafId = source.leafId;
+        if (!sessionPath || !sessionId || !existsSync(sessionPath) || !leafId) throw new Error('Wait for this session to be saved before branching');
         const stem = `${(source.state?.sessionName || firstUserText(source.messages) || (preferences.language === 'zh' ? '新会话' : 'New session')).slice(0, 180)} · ${preferences.language === 'zh' ? '分支' : 'branch'}`;
         const names = new Set(cachedSessions().map(session => session.name));
         let name = stem;
         for (let number = 2; names.has(name); number++) name = `${stem} ${number}`;
         await capabilityService.recover();
+        const branch = { kind, entryId, leafId, permissionPreset: source.permissionPreset, name } as const;
+        const sourceRpc = source.rpc;
+        const sessionRoot = join(dataRoot, 'sessions');
+        const copySource = sourceRpc.isResident ? await managedSessionFile(sessionRoot, sessionPath) : undefined;
+        const copy = copySource ? await admin.request('copy_selected_session', {
+          sessionPath: copySource, sessionId, cwd: source.cwd, kind, entryId, leafId,
+        }) : null;
+        if (copy) {
+          if (!copy.id || copy.id === sessionId) throw new Error('Runtime did not create a new session');
+          const written = await managedSessionFile(sessionRoot, copy.path);
+          if (pathKey(written) === pathKey(copySource!)) throw new Error('Runtime did not create a new session file');
+          copyPath = written;
+        }
+        if (source.rpc !== sourceRpc || source.status !== 'connected') throw new Error('Source runtime stopped during branching');
         const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, authEnvironment(),
-          sessionPath, { kind, entryId, leafId: source.leafId, permissionPreset: source.permissionPreset,
-            name });
-        await modelSelections.copyHistory(source.state!.sessionId!, worker.state!.sessionId!);
+          copyPath ?? sessionPath, copy ? { kind: 'open-copy', sessionId: copy.id, permissionPreset: branch.permissionPreset, name } : branch);
+        copyOpened = true;
+        await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);
         const copiedHistory = await worker.rpc.request('get_messages');
-        await workflowBindings.copyHistory(source.state!.sessionId!, worker.state!.sessionId!, copiedHistory.messages);
+        await workflowBindings.copyHistory(sessionId, worker.state!.sessionId!, copiedHistory.messages);
         await runtimes.read(worker);
         const project = workerProject(source);
         assignSessionProject(worker.state?.sessionId, project ?? null, worker.cwd);
@@ -4905,6 +4921,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await savePreferences();
         selectRuntime(surface, worker);
         return await viewSnapshot(worker);
+      } catch (error) {
+        if (copyPath && !copyOpened && !runtimes.hasSessionRetirement(undefined, copyPath))
+          await deleteManagedSessionFile(join(dataRoot, 'sessions'), copyPath);
+        throw error;
       } finally { source.mutating = false; transition = false; }
     }
     case 'retryMessage': {

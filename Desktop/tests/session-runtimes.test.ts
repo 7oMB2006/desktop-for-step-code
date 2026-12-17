@@ -2699,6 +2699,15 @@ test('prepared copies reject a mismatched saved identity without replacing the a
   await pool.stopAll();
 });
 
+test('a prepared branch does not send an inherited Full Access grant to the new lane', async () => {
+  const { pool, transports, open } = fixture();
+  await open();
+  await pool.open('node', 'step', 'cwd', {}, 'copy.jsonl',
+    { kind: 'open-copy', sessionId: 'session-1', permissionPreset: 'full-access' });
+  assert.equal(transports[1].calls.includes('prompt'), false);
+  await pool.stopAll();
+});
+
 for (const outcome of ['opened', 'declined', 'substituted', 'unknown'] as const) {
   test(`a prepared copy preserves resident admission and fallback rules: ${outcome}`, async () => {
     const sourcePath = resolve('source.jsonl'), copyPath = resolve('copy.jsonl');

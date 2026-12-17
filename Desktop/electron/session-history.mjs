@@ -71,7 +71,7 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
       id = byId.get(id).parentId;
     }
     const result = {
-      sessionId, cwd: header.cwd, entries, leafId, source,
+      sessionId, cwd: header.cwd, header, entries, leafId, source,
       version: createHash('sha256').update(bytes).digest('hex'),
       ...(includeContext ? { messages: upstream.buildSessionContext(entries, leafId, byId).messages } : {}),
     };
@@ -87,11 +87,41 @@ export function hasRawSessionImages(entries) {
   });
 }
 
+export async function prepareSelectedSessionCopy(upstream, root, { sessionPath, sessionId, cwd, kind, entryId, leafId }) {
+  if (kind !== 'fork' && kind !== 'clone') throw new Error('Unsupported branch operation');
+  let history;
+  try {
+    history = await readHistorySource(upstream, root, sessionPath, sessionId, undefined, false, cwd);
+  } catch (error) {
+    // Only a decline before any copy was made can use the old source route.
+    if ((error instanceof HistoryReadError && error.reason === 'source-limit')
+      || error?.reason === 'attachment-limit') return null;
+    throw error;
+  }
+  if (history.leafId !== leafId) throw new Error('Session history changed; reopen it and try again');
+  const entries = new Map(history.entries.map(entry => [entry.id, entry]));
+  let selected, lastMessage;
+  for (let id = leafId; id;) {
+    const entry = entries.get(id);
+    if (entry.type === 'message') {
+      lastMessage ??= entry;
+      if (id === entryId) selected = entry;
+    }
+    id = entry.parentId;
+  }
+  if (selected?.message?.role !== (kind === 'fork' ? 'user' : 'assistant')) throw new Error('Invalid branch point');
+  if (kind === 'clone' && lastMessage !== selected) throw new Error('Only the latest reply can be branched');
+  await assertHistoryUnchanged(root, sessionPath, history.source);
+  const copy = upstream.SessionManager.branchFromSnapshot(history.source.canonical, cwd, history.source.directory,
+    [history.header, ...history.entries], kind === 'fork' ? selected.parentId : leafId);
+  return { path: copy.getSessionFile(), id: copy.getSessionId() };
+}
+
 // Preserve the existing small-history management/search API. Larger projections
 // must use the isolated reader, never expand the shared management frame.
 export async function readSessionHistory(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_PREVIEW_BYTES, cwd) {
   try {
-    const { source, ...result } = await readHistorySource(upstream, root, file, sessionId,
+    const { source, header: _header, ...result } = await readHistorySource(upstream, root, file, sessionId,
       Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES), true, cwd);
     await assertHistoryUnchanged(root, file, source);
     return Buffer.byteLength(JSON.stringify(result), 'utf8') <= MAX_HISTORY_RESPONSE_BYTES ? result : null;

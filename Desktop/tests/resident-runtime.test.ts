@@ -232,3 +232,21 @@ test('a verified generic BVR with its only service disabled does not activate th
   assert.equal(await attempt('disabled').bound, true);
   assert.equal(await bvrFollowsSessionAccount(profile), true);
 });
+
+test('Cron recovery cannot borrow an open BVR-compatible resident lane or change its permission', async t => {
+  const { profile, config, attempt, prepare } = await fixture(t);
+  await writeFile(config, legacyFollow);
+  await (await installFixture(profile)).record();
+  const peer = attempt('bvr-peer');
+  assert.equal(await peer.bound, true);
+  const host = await peer.rpc.request('pid');
+  for (const [key, value] of [
+    ['DESKTOP_CRON_RECOVERY', '1'], ['DESKTOP_CRON_SCOPE_DIR', join(profile, 'cron-bindings')], ['STEP_PERMISSION_PRESET', 'ask'],
+  ]) {
+    const cron = prepare(`cron-${key}`);
+    assert.equal(await cron.bind({ [key]: value }), false);
+    assert.equal(cron.rpc.isResident, false);
+    assert.equal(await peer.rpc.request('pid'), host, 'the gated launch must not replace the live peer');
+  }
+  assert.equal(await readFile(config, 'utf8'), legacyFollow);
+});

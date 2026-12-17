@@ -248,6 +248,55 @@ try {
   assert.deepEqual(await readFile(sourceFile), beforeBranch, 'Branch creation changed the source history');
   assert.equal((await select('b')).runtimeId, source.runtimeId);
   proveResident();
+
+  phase = 'clone the selected reply through the transcript button';
+  await page.getByRole('button', { name: 'Branch from here', exact: true }).last().click();
+  const selectedClone = await waitForSessionFixtureSnapshot(page, value => value.state?.sessionId
+    && !['isolation-a', 'isolation-b', readyCopy.state.sessionId].includes(value.state.sessionId), 'the selected reply clone');
+  const readyClone = await waitForSessionFixtureTools(page, selectedClone.runtimeId);
+  assert.equal(readyClone.permissionPreset, 'approve-for-me');
+  assert.deepEqual(readyClone.messages.map(content), source.messages.map(content));
+  const readEntries = async file => (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal((await readEntries(readyClone.state.sessionFile))[0].parentSession, await realpath(sourceFile));
+  proveResident();
+
+  phase = 'fork before the selected user entry through Desktop IPC';
+  const cloneBytes = await readFile(readyClone.state.sessionFile);
+  const userMessages = readyClone.messages.filter(message => message.role === 'user');
+  assert.equal(userMessages.length, 2);
+  const forkEntry = userMessages[1].entryId;
+  await assert.rejects(page.evaluate(({ runtimeId }) => window.desktop.branchSession('fork', 'forged', runtimeId),
+    { runtimeId: readyClone.runtimeId }), /branch point/);
+  await page.evaluate(({ runtimeId, forkEntry }) => window.desktop.branchSession('fork', forkEntry, runtimeId),
+    { runtimeId: readyClone.runtimeId, forkEntry });
+  const fork = await waitForSessionFixtureSnapshot(page, value => value.state?.sessionId
+    && !['isolation-a', 'isolation-b', readyCopy.state.sessionId, readyClone.state.sessionId].includes(value.state.sessionId),
+  'the selected user fork');
+  const readyFork = await waitForSessionFixtureTools(page, fork.runtimeId);
+  assert.equal(readyFork.permissionPreset, 'approve-for-me');
+  assert.deepEqual(readyFork.messages.map(content), [content(userMessages[0])]);
+  const forkHistory = await readEntries(readyFork.state.sessionFile);
+  const cloneHistory = await readEntries(readyClone.state.sessionFile);
+  assert.equal(forkHistory[0].parentSession, await realpath(readyClone.state.sessionFile));
+  if (publicCandidate) {
+    const ref = entries => entries.find(entry => entry.id === 'seed-b').message.content.find(block => block.type === 'dfsc_image_ref');
+    assert.equal(ref(forkHistory)?.sha256, imageHash);
+    assert.equal(ref(cloneHistory)?.sha256, imageHash);
+    assert.notEqual(ref(forkHistory).scope, ref(cloneHistory).scope, 'The new transcript must own its image reference');
+  }
+  assert.deepEqual(await readFile(readyClone.state.sessionFile), cloneBytes);
+  assert.deepEqual(await readFile(sourceFile), beforeBranch);
+  assert.equal((await select('b')).runtimeId, source.runtimeId);
+  proveResident();
+
+  phase = 'fork before the first message without borrowing the source identity';
+  const emptyFork = await page.evaluate(runtimeId => window.desktop.branchSession('fork', 'seed-b', runtimeId), source.runtimeId);
+  assert.notEqual(emptyFork.state.sessionId, source.state.sessionId);
+  assert.equal(emptyFork.permissionPreset, 'approve-for-me');
+  assert.deepEqual(emptyFork.messages, []);
+  assert.equal((await readEntries(emptyFork.state.sessionFile))[0].parentSession, await realpath(sourceFile));
+  assert.deepEqual(await readFile(sourceFile), beforeBranch);
+  proveResident();
   assert.equal(requests.length, 3, 'Creating a branch must not execute a model turn');
   await assertBackground();
   assert.deepEqual(pageErrors, []);
@@ -256,7 +305,10 @@ try {
     backgroundWindow: true, switches, requests, wrongLaneApprovalRejected: true,
     onlyAWasInterrupted: true, peerCompleted: true, dedicatedWorkers: 0,
     residentBranch: { sourceId: source.state.sessionId, copyId: readyCopy.state.sessionId,
-      sourceBytesUnchanged: true, permissionPreset: readyCopy.permissionPreset, legacyImageSha256: imageHash } };
+      sourceBytesUnchanged: true, permissionPreset: readyCopy.permissionPreset, legacyImageSha256: imageHash },
+    residentSelectedBranch: { cloneId: readyClone.state.sessionId, forkId: readyFork.state.sessionId,
+      emptyForkId: emptyFork.state.sessionId, forkEntry, sourceBytesUnchanged: true, permissionPreset: readyFork.permissionPreset,
+      durableImageRefRescoped: publicCandidate, legacyImageSha256: imageHash } };
 } catch (error) {
   console.error(`Resident isolation failed during ${phase}:`, error);
   await page?.screenshot({ path: join(evidence, 'failure.png'), timeout: 5000 }).catch(() => {});

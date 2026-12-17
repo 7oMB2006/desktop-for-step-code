@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { constants, zstdDecompressSync } from 'node:zlib';
 import yauzl from 'yauzl';
+import { hasRawSessionImages } from './session-history.mjs';
 
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_SESSIONS = 500;
@@ -93,6 +94,7 @@ function jsonl(bytes) {
 
 export function parseNativeSession(source, bytes) {
   const [header, ...records] = jsonl(bytes);
+  if (hasRawSessionImages(records)) throw new Error('Reference-backed history requires a verified inline export before import');
   if (header?.type !== 'session' || header.version !== 3 || typeof header.timestamp !== 'string'
     || typeof header.cwd !== 'string' || header.parentSession || header.origin === 'subagent')
     throw new Error('Not a native v3 conversation');

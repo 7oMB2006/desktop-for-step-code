@@ -208,9 +208,20 @@ import { isUserMessage } from '../src/user-message';
 import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
+const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
+const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
+const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
+const refuseResidentPackage = (message: string): never => {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+};
+// An explicit resident request must not fall back to a dedicated writer.
+if (process.platform === 'darwin' && (packagedResidentPreview || process.env.DFSC_RESIDENT_EXECUTOR === '1'))
+  refuseResidentPackage('Darwin resident execution refused: native writer retirement is unconfirmed');
+
 const acceptanceMode = (() => {
   try { return desktopAcceptanceMode(process.env, hostname()); }
-  catch (error) { process.stderr.write(`${(error as Error).message}\n`); return process.exit(1); }
+  catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 const backgroundAcceptance = acceptanceMode === 'background';
 const legacyNoFocus = (acceptanceMode === 'isolated-ci' || acceptanceMode === 'foreground')
@@ -229,9 +240,6 @@ if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplat
     { type: 'separator' }, { role: 'togglefullscreen' }] },
   { role: 'windowMenu' },
 ]));
-const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
-const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
-const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
 const runtimeSetup = (() => {
   try {
     const bytes = readFileSync(join(runtimeRoot, 'manifest.json'));
@@ -242,10 +250,6 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
-const refuseResidentPackage = (message: string): never => {
-  process.stderr.write(`${message}\n`);
-  process.exit(1);
-};
 const residentJobVerifier = join(runtimeRoot, 'windows-runtime-job.ps1');
 const residentDaily = (() => {
   try {
@@ -2384,8 +2388,8 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
     throw new Error('The reviewed Cron schedule is no longer available');
   if (settingsMutation) throw new Error('capability:busy');
   // Recovery is explicitly confirmed and starts gated, without changing the viewed chat.
-  const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
-    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, plan.sessionPath);
+  const worker = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
+    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
   const rpc = worker.rpc;
   let activated = false;
   try {
@@ -2925,8 +2929,11 @@ async function prepareRemoteWorker(sessionId: string | undefined, workspace: str
     // Preparing never activates the worker or consumes the local composer draft.
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
-    const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd,
-      { ...authEnvironment(), ...movedSessionEnvironment() }, sessionPath, undefined, false, undefined, mobileProposal);
+    const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
+    const environment = { ...authEnvironment(), ...movedSessionEnvironment() };
+    const worker = sessionId && sessionPath
+      ? await runtimes.prepareSaved(nodePath, entry, cwd, environment, { id: sessionId, path: sessionPath }, false, mobileProposal)
+      : await runtimes.prepare(nodePath, entry, cwd, environment, undefined, undefined, false, undefined, mobileProposal);
     if ((sessionId && worker.state?.sessionId !== sessionId) || worker.permissionPreset !== 'ask') {
       await runtimes.remove(worker);
       throw new Error('Could not verify the Remote session identity and Ask policy');
@@ -3128,9 +3135,10 @@ async function sessionReading(id: string, owner: string, revision?: number): Pro
     }, JSON.stringify([file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs]));
     return historyReadingOwners.get(owner) === token ? value : null;
   }
-  const history = await admin.request('session_history', { sessionId: id, sessionPath: target.path });
+  const history = await admin.request('session_history', { sessionId: id, sessionPath: target.path, cwd: target.cwd });
   if (historyReadingOwners.get(owner) !== token) return null;
   if (!history || history.sessionId !== id) return null;
+  if (history.unavailable) return { sessionId: id, unavailable: history.unavailable };
   const messages = sessionTranscript(history.entries, history.leafId);
   const [decorated, record] = await Promise.all([
     decorateSessionMessages(id, target.cwd, messages), modelSelections.load(id),
@@ -3229,8 +3237,9 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     }
     if (!opening) {
       opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
-        : runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true))
+        : runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
+          { id, path: target.path }, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
@@ -4693,8 +4702,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         // Validate a new cwd-bound transport before changing the durable association.
         // Permissions and project trust from the source are not carried into it.
         await capabilityService.recover();
-        prepared = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, path);
+        prepared = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
         prepared.mutating = true;
         if (prepared.state?.sessionId !== id || prepared.permissionPreset !== 'ask')
           throw new Error('Could not verify the destination conversation and approval policy');
@@ -4871,25 +4880,41 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (source.id !== selectedRuntime(surface) || source.mutating || source.operations) throw new Error('Session operation in progress');
       const entryId = text(args[1], 80);
       transition = true; source.mutating = true;
+      let copyPath: string | undefined;
+      let copyOpened = false;
       try {
         await runtimes.assertIdle(source);
         await runtimes.read(source);
         const selected = source.messages.find(message => message.entryId === entryId);
         if (!selected || selected.role !== (kind === 'fork' ? 'user' : 'assistant')) throw new Error('This message is no longer a branch point');
         if (kind === 'clone' && source.messages.at(-1)?.entryId !== entryId) throw new Error('Only the latest reply can be branched');
-        const sessionPath = source.state?.sessionFile;
-        if (!sessionPath || !existsSync(sessionPath) || !source.leafId) throw new Error('Wait for this session to be saved before branching');
+        const sessionPath = source.state?.sessionFile, sessionId = source.state?.sessionId, leafId = source.leafId;
+        if (!sessionPath || !sessionId || !existsSync(sessionPath) || !leafId) throw new Error('Wait for this session to be saved before branching');
         const stem = `${(source.state?.sessionName || firstUserText(source.messages) || (preferences.language === 'zh' ? '新会话' : 'New session')).slice(0, 180)} · ${preferences.language === 'zh' ? '分支' : 'branch'}`;
         const names = new Set(cachedSessions().map(session => session.name));
         let name = stem;
         for (let number = 2; names.has(name); number++) name = `${stem} ${number}`;
         await capabilityService.recover();
+        const branch = { kind, entryId, leafId, permissionPreset: source.permissionPreset, name } as const;
+        const sourceRpc = source.rpc;
+        const sessionRoot = join(dataRoot, 'sessions');
+        const copySource = sourceRpc.isResident ? await managedSessionFile(sessionRoot, sessionPath) : undefined;
+        const copy = copySource ? await admin.request('copy_selected_session', {
+          sessionPath: copySource, sessionId, cwd: source.cwd, kind, entryId, leafId,
+        }) : null;
+        if (copy) {
+          if (!copy.id || copy.id === sessionId) throw new Error('Runtime did not create a new session');
+          const written = await managedSessionFile(sessionRoot, copy.path);
+          if (pathKey(written) === pathKey(copySource!)) throw new Error('Runtime did not create a new session file');
+          copyPath = written;
+        }
+        if (source.rpc !== sourceRpc || source.status !== 'connected') throw new Error('Source runtime stopped during branching');
         const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, authEnvironment(),
-          sessionPath, { kind, entryId, leafId: source.leafId, permissionPreset: source.permissionPreset,
-            name });
-        await modelSelections.copyHistory(source.state!.sessionId!, worker.state!.sessionId!);
+          copyPath ?? sessionPath, copy ? { kind: 'open-copy', sessionId: copy.id, permissionPreset: branch.permissionPreset, name } : branch);
+        copyOpened = true;
+        await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);
         const copiedHistory = await worker.rpc.request('get_messages');
-        await workflowBindings.copyHistory(source.state!.sessionId!, worker.state!.sessionId!, copiedHistory.messages);
+        await workflowBindings.copyHistory(sessionId, worker.state!.sessionId!, copiedHistory.messages);
         await runtimes.read(worker);
         const project = workerProject(source);
         assignSessionProject(worker.state?.sessionId, project ?? null, worker.cwd);
@@ -4897,6 +4922,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await savePreferences();
         selectRuntime(surface, worker);
         return await viewSnapshot(worker);
+      } catch (error) {
+        if (copyPath && !copyOpened && !runtimes.hasSessionRetirement(undefined, copyPath))
+          await deleteManagedSessionFile(join(dataRoot, 'sessions'), copyPath);
+        throw error;
       } finally { source.mutating = false; transition = false; }
     }
     case 'retryMessage': {
@@ -4907,11 +4936,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const entryId = text(args[0], 80);
       const message = text(args[1]);
       if (/^\s*\/_desktop_(?:retry|goal_input|init)\b/.test(message)) throw new Error('Reserved Desktop command');
+      const rpc = worker.rpc, sessionId = worker.state?.sessionId;
       worker.mutating = true;
       try { await runtimes.retryLatest(worker, entryId, message); }
       finally {
         worker.mutating = false;
-        void pluginHosts.attach(worker).catch(() => {});
+        if (runtimes.workers.get(worker.id) === worker && worker.rpc === rpc && worker.state?.sessionId === sessionId
+          && worker.status === 'connected') void pluginHosts.attach(worker).catch(() => {});
       }
       return null;
     }
@@ -5160,7 +5191,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           return { freshSession: await openFresh() };
         } finally { worker.mutating = false; }
       }
-      const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover'].includes(type);
+      const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover', 'clear_queue'].includes(type);
       if (mutating) worker.mutating = true;
       let submitted = false;
       let restoreReview: (() => void) | undefined;
@@ -5222,20 +5253,21 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           externalTasks.event(worker, { type: 'desktop_ui_expired', runtimeId: worker.id });
           return null;
         }
-        const allowed = ['prompt', 'abort', 'clear_queue', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
-        if (type === 'queue_recover') {
+        const allowed = ['prompt', 'abort', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
+        const registered = () => runtimes.workers.get(worker.id) === worker;
+        if (type === 'queue_recover' || type === 'clear_queue') {
           if (worker.busy || worker.submissions || worker.stopping || worker.state?.isCompacting || worker.pendingUI.size)
             throw new Error('Wait for this session to stop');
-          await rpc.request('clear_queue');
-          pendingMessages.recover(worker);
+          await pendingMessages.recoverConnected(worker, registered);
           return;
         }
         if (type === 'queue_steer_first') {
-          const first = pendingMessages.list(worker).find(item => !item.sending);
+          const first = pendingMessages.firstSendable(worker);
           if (first) {
             if (worker.state?.sessionId) composers.assertNoPasteRecovery({ sessionId: worker.state.sessionId });
             await pendingMessages.steer(worker, first.id, first.version);
-          }
+          } else if (pendingMessages.list(worker).some(item => !item.sending && item.retry))
+            return { requiresManualResend: true };
           return;
         }
         if (['queue_edit', 'queue_remove', 'queue_steer'].includes(type)) {
@@ -5322,7 +5354,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         if (type === 'compact') await runtimes.assertIdle(worker);
         if (type === 'abort') {
-          worker.stopping = true; worker.interrupted = true; pendingMessages.pause(worker);
+          worker.stopping = true; worker.interrupted = true; worker.stopRevision = (worker.stopRevision ?? 0) + 1;
+          pendingMessages.pause(worker);
           desktopHookBridge.interrupt(worker);
           localPreviewRuns.delete(worker);
           browser?.stopPlaywright(worker.id);
@@ -5355,16 +5388,12 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
-            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
+            // Confirm both commands on the same session and transport before releasing drafts.
+            const submission = type === 'abort' ? pendingMessages.recoverConnected(worker, registered, true, () => externalTasks.locallyStopped(worker))
+              : type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;
             if (type === 'prompt') { restoreReview = undefined; runtimes.publishLaunch(worker); }
-          }
-          if (type === 'abort') {
-            // Abort waits for idle; clear accepted steers before making them editable.
-            await rpc.request('clear_queue');
-            pendingMessages.recover(worker);
-            externalTasks.locallyStopped(worker);
           }
           if (type === 'prompt' && Array.isArray(data.files)) for (const id of data.files) attachedFiles.delete(id);
           if (type === 'prompt') sessionTitles.accepted(worker, data.message);

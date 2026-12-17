@@ -96,6 +96,7 @@ export const acceptanceGroups = {
     'verify-task-workspaces.mjs',
     'verify-session-navigation.mjs',
     'verify-cold-submission-electron.mjs',
+    'verify-resident-session-isolation.mjs',
     'verify-feedback-electron.mjs',
     'verify-session-reading.mjs',
     'verify-session-startup.mjs',
@@ -336,7 +337,10 @@ export const localOnly = [
 ];
 
 // Platform-specific checks are covered by their native workflow, not Windows.
-export const platformOnly = { macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'] };
+export const platformOnly = {
+  macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'],
+  darwinCandidate: ['verify-darwin-resident-admission.mjs'],
+};
 
 // Every script is bounded, including assertion cleanup that never finishes.
 export const defaultAcceptanceTimeout = 300_000;
@@ -377,6 +381,7 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
   'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
+  'verify-resident-session-isolation.mjs': 'Requires the Windows x64 v018 resident-runtime package and process/Job checks.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
   'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',

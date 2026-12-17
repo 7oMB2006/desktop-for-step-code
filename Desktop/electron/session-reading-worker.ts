@@ -22,7 +22,7 @@ lines.once('line', async line => {
     if (![root, profile, file, sessionId, cwd].every(value => typeof value === 'string' && value.length > 0))
       throw new Error('Invalid reading request');
     const upstream = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'step/dist/bundle/index.js')).href);
-    const history = await readHistorySource(upstream, root, file, sessionId, MAX_HISTORY_SOURCE_BYTES, false);
+    const history = await readHistorySource(upstream, root, file, sessionId, MAX_HISTORY_SOURCE_BYTES, false, cwd);
     // Desktop project redirects leave the original header cwd intact. Managed
     // file/session identity is verified above; decoration uses the current cwd.
     const messages = sessionTranscript(history.entries, history.leafId);
@@ -36,7 +36,9 @@ lines.once('line', async line => {
     await assertHistoryUnchanged(root, file, history.source);
   } catch (error) {
     const reason = (error as { reason?: string }).reason;
-    result = { unavailable: ['changed', 'source-limit', 'future-format', 'response-limit', 'node-limit'].includes(reason!)
+    result = { unavailable: ['changed', 'source-limit', 'future-format', 'response-limit', 'node-limit',
+      'attachment-format', 'attachment-scope', 'attachment-invalid', 'attachment-missing',
+      'attachment-corrupt', 'attachment-limit'].includes(reason!)
       ? reason : 'unavailable' };
   }
   // Only the final display projection crosses stdout; entries stay in this heap.

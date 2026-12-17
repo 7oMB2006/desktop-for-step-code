@@ -7,10 +7,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { parseHTML } from 'linkedom';
 
 const assets = new URL('../src/assets/providers/', import.meta.url).href;
+const openCodeMark = new URL('../src/assets/migration/opencode-light.svg', import.meta.url).href;
 const { draggedEffortIndex, effortColorForIndex, effortLabel, ModelEffortPicker, wheeledEffortIndex } = await (async () => {
   const hook = registerHooks({ load(url, context, next) {
-    if (!url.startsWith(assets) || !url.endsWith('.svg')) return next(url, context);
-    const asset = `data:image/svg+xml;base64,${readFileSync(new URL(url)).toString('base64')}`;
+    if (!url.startsWith(assets) && url !== openCodeMark) return next(url, context);
+    const mime = url.endsWith('.svg') ? 'image/svg+xml' : url.endsWith('.png') ? 'image/png' : undefined;
+    if (!mime) return next(url, context);
+    const asset = `data:${mime};base64,${readFileSync(new URL(url)).toString('base64')}`;
     return { format: 'module', shortCircuit: true, source: `export default ${JSON.stringify(asset)}` };
   } });
   try { return await import('../src/ModelEffortPicker'); }

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -66,8 +67,11 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
 // Packaged launches bypass Playwright's loader, including its hidden-window screenshot switch.
-const app = await electron.launch({
-  ...(executablePath ? { executablePath, args: ['--enable-features=CDPScreenshotNewSurface'] } : { args: [resolve('.')] }),
+const app = await launchDesktopAcceptance(electron, {
+  executablePath,
+  args: [...(executablePath ? [] : [resolve('.')]),
+    ...(executablePath && process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci' ? ['--enable-features=CDPScreenshotNewSurface'] : []),
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'],
   env, timeout: 60000,
 });
 const errors = [];
@@ -79,10 +83,27 @@ try {
   const input = page.locator('.composer > .composer-input');
   const send = async text => { await input.fill(text); await submitSessionFixture(page, () => input.press('Enter')); };
   const waitForIdle = () => waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.isStreaming === false,
-    'the active cross-session fixture to settle');
+    'the active cross-session turn to settle');
   const waitForPeer = status => waitForSessionFixtureSnapshot(page,
-    snapshot => snapshot.runtimes.find(runtime => runtime.sessionId === targetId)?.status === status,
+    snapshot => snapshot.runtimes.some(runtime => runtime.runtimeId === target.runtimeId
+      && runtime.sessionId === targetId && runtime.status === status),
     `the peer runtime to become ${status}`);
+  const waitForQueuedPeerReply = source => {
+    let replyObserved = false;
+    return waitForSessionFixtureSnapshot(page, async snapshot => {
+      if (!replyObserved) {
+        replyObserved = await page.evaluate(async id => {
+          const reading = await window.desktop.sessionReading(id);
+          return reading?.sessionId === id && Boolean(reading.messages?.some(message => message.role === 'assistant'
+            && message.content.some(block => block.type === 'text' && block.text === 'Peer receipt 2')));
+        }, targetId);
+        // An unread snapshot taken before the queued reply could belong to the previous turn.
+        return false;
+      }
+      return snapshot.runtimeId === source.runtimeId && snapshot.state?.sessionId === source.state.sessionId
+        && snapshot.runtimes.every(runtime => runtime.status !== 'running') && snapshot.unreadSessionIds.includes(targetId);
+    }, 'the queued peer reply and its subsequent unread completion');
+  };
   const changeLanguage = async (from, to) => {
     await page.locator('.sidebar-settings').click();
     const settings = page.getByRole('dialog', { name: from === 'zh' ? '设置' : 'Settings', exact: true });
@@ -93,8 +114,7 @@ try {
   };
   await send('TARGET-SEED');
   await page.getByText('Target seed response.', { exact: true }).waitFor();
-  await waitForIdle();
-  const target = await page.evaluate(() => window.desktop.snapshot());
+  const target = await waitForIdle();
   targetId = target.state.sessionId;
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input').disabled);
@@ -198,14 +218,7 @@ try {
   while (peerDeliveries !== 2 && Date.now() < deliveryDeadline) await page.waitForTimeout(50);
   assert.equal(peerDeliveries, 2);
   assert.deepEqual(peerModels, ['fixture', 'fixture-next'], 'busy peer follow-up applies the pending model before its first request');
-  await waitForSessionFixtureSnapshot(page, async snapshot => {
-    if (snapshot.runtimeId !== source.runtimeId || !snapshot.unreadSessionIds.includes(targetId)
-      || snapshot.runtimes.some(runtime => runtime.status === 'running')) return false;
-    // The previous turn can be unread before Electron sees the queued turn start.
-    return page.evaluate(id => window.desktop.sessionReading(id).then(reading =>
-      Boolean(reading?.messages?.some(message => message.role === 'assistant' && message.content.some(block =>
-        block.type === 'text' && block.text === 'Peer receipt 2')))), targetId);
-  }, 'the queued peer reply to persist with the peer unread');
+  await waitForQueuedPeerReply(source);
   assert.equal(peerDeliveries, 2);
   const unreadBefore = (await page.evaluate(() => window.desktop.snapshot())).unreadSessionIds;
   assert.ok(unreadBefore.includes(targetId));

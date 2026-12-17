@@ -12,6 +12,7 @@ const brandHeadings: Partial<Record<ProviderBrandId, { name?: readonly [string, 
   kimi: { name: ['Kimi', 'Kimi'], summary: ['开放平台 / Kimi Code', 'Open Platform / Kimi Code'] },
   bailian: { summary: ['按量 API / Token Plan', 'Pay as you go / Token Plan'] },
   minimax: { summary: ['按量 API / M Plan', 'Pay as you go / M Plan'] },
+  'command-code': { name: ['Command Code', 'Command Code'], summary: ['GOAT 及以上 / 按量余额', 'GOAT and up / Prepaid credits'] },
 };
 
 export function ProviderPresetPicker({ language, returnBrand, onBack, onSelect, onCustom }: {
@@ -60,7 +61,7 @@ export function ProviderPresetPicker({ language, returnBrand, onBack, onSelect, 
             {expandable && <div id={regionId} className="provider-preset-variants" role="group" aria-labelledby={`${regionId}-name`} inert={!open} aria-hidden={!open}>
               <div className="provider-preset-variants-clip"><div className="provider-preset-variants-list">
                 {presets.map(preset => {
-                  const Icon = preset.billing === 'usage' ? KeyRound : Terminal;
+                  const Icon = preset.billing === 'subscription' ? Terminal : KeyRound;
                   return <button type="button" key={preset.id} className="provider-preset-variant" onClick={() => onSelect(providerPresetDraft(preset, language))}>
                     <Icon size={15} aria-hidden="true"/>
                     <span className="provider-preset-label"><strong>{preset.name[labels]}</strong><small>{preset.label[labels]}</small></span>

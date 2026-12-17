@@ -101,7 +101,7 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     return definitions.filter(Boolean);
   }
 
-  function mutate(input, remove) {
+  function mutate(input, remove, models) {
     const pending = writes.then(async () => {
       await ownerDirectory();
       if (!input || typeof input.slug !== 'string' || !slugPattern.test(input.slug) ||
@@ -116,6 +116,8 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
       }
       // Clients predating display names must not erase one when saving another field.
       const draft = validate({ ...input, displayName: input.displayName === undefined ? previous?.displayName ?? input.slug : input.displayName });
+      if (draft.model !== null && draft.model !== previous?.model && models !== undefined &&
+          (!Array.isArray(models) || !models.includes(draft.model))) throw roleError('model-unavailable');
       const scalars = { name: idFor(draft.slug), description: draft.description, tools: profiles[draft.profile],
         'display-name': draft.displayName, 'dfsc-managed': true, 'dfsc-tool-profile': draft.profile,
         ...(draft.model ? { model: draft.model } : {}) };
@@ -134,5 +136,5 @@ export function createSubagentDefinitions(upstream, storageRoot, agentDir) {
     return pending;
   }
 
-  return { list: () => writes.then(catalog), save: input => mutate(input, false), remove: input => mutate(input, true) };
+  return { list: () => writes.then(catalog), save: (input, models) => mutate(input, false, models), remove: input => mutate(input, true) };
 }

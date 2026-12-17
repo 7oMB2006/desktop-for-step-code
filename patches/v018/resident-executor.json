@@ -25,7 +25,7 @@
     "packages/coding-agent/src/features/subagent/execute.ts": "96da330dc9db9c3999b5d237b91cbca1238c6050",
     "packages/coding-agent/src/features/subagent/helpers.ts": "3e12b83543942e8a2b254173f25cae1fbd9ff585",
     "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "def0d718d11ece51c1a9b3904abfafbfa0eff019",
-    "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "dce184bf4fdc75e1bc7d8dfa2e23f135dd198def",
+    "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "afb9c7ff7457ac19636802240cc76bb72c701ca5",
     "packages/coding-agent/src/features/workflow/runtime.ts": "1bcf797c37175c391835da7cf3227db98ddefdf7",
     "packages/coding-agent/src/index.ts": "1f97df11a52076e9769b073c447e2612b78799f0",
     "packages/coding-agent/src/main.ts": "e1b35b5a31552b256297af5ee8116d99ecbe24bd",

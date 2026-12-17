@@ -54,7 +54,7 @@ export interface SessionReadingUnavailable {
     | 'attachment-format' | 'attachment-scope' | 'attachment-invalid' | 'attachment-missing' | 'attachment-corrupt' | 'attachment-limit';
 }
 export type SessionReadingResult = SessionReading | SessionReadingUnavailable | null;
-export interface Model { id: string; provider: string; name: string; providerName?: string; reasoning?: boolean; thinkingLevels?: string[]; thinkingServiceDefault?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number; declaredInput?: string[]; declaredOutput?: string[]; metadataSource?: 'upstream' | 'manual' }
+export interface Model { id: string; provider: string; name: string; providerName?: string; reasoning?: boolean; thinkingLevels?: string[]; thinkingLevelMap?: Record<string, string | null>; thinkingServiceDefault?: boolean; catalogFallback?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number; declaredInput?: string[]; declaredOutput?: string[]; metadataSource?: 'upstream' | 'manual' }
 export interface Preferences { preferredModel?: Pick<Model, 'provider' | 'id' | 'name'> }
 export interface Preferences { favoriteModels?: import('./model-favorites').ModelIdentity[] }
 export interface Preferences { autoGenerateSessionTitles?: boolean; sessionTitleModel?: import('./model-favorites').ModelIdentity | null }

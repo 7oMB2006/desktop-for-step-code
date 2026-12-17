@@ -95,6 +95,20 @@ test('old role files fall back to their slug and unsafe display names are reject
   assert.equal((await readdir(directory)).length, 1);
 });
 
+test('personal roles accept available models without effort and preserve an unchanged unavailable choice', async t => {
+  const { store, directory } = await fixture(t);
+  const models = ['step/fixture', 'custom/fixture'];
+  await assert.rejects(store.save({ ...draft, model: 'missing/fixture' }, models), /subagent:model-unavailable/);
+  const created = await store.save({ ...draft, model: 'step/fixture' }, models);
+  const frontmatter = parseFrontmatter(await readFile(join(directory, 'dfsc-personal-reviewer.md'), 'utf8')).frontmatter;
+  assert.equal(frontmatter.model, 'step/fixture');
+  assert.equal(Object.hasOwn(frontmatter, 'effort'), false);
+  await assert.rejects(store.save({ ...created, model: 'custom/fixture' }, []), /subagent:model-unavailable/);
+  const kept = await store.save({ ...created, description: 'Still inspect changes' }, []);
+  assert.equal((await store.list())[0].model, kept.model);
+  assert.equal((await store.save({ ...kept, model: null }, [])).model, null);
+});
+
 test('installed plugin roles appear as read-only definitions with stable IDs and bounded display names', async t => {
   const source = {
     name: 'plugin:agent-team:review', source: 'plugin', pluginId: 'agent-team', displayName: '代码审查员',

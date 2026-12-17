@@ -14,7 +14,8 @@
     "step-code-desktop-usage-ledger.patch": "0a8f2f79a3836f525b31d49bbff81e29cb2b4725",
     "step-code-desktop-hooks.patch": "b9ae03f1d654502c95b95545d609ed79280fe02a",
     "step-code-desktop-subagent-display-names.patch": "fd091c0bfc56ac17809865e05c78e2d11999be3a",
-    "step-code-desktop-web-takeover.patch": "b5ec30fb8d70f73921b2b38d6076edc186291507"
+    "step-code-desktop-web-takeover.patch": "b5ec30fb8d70f73921b2b38d6076edc186291507",
+    "step-code-desktop-subagent-model-only.patch": "7fb0a343862fe2fa2bce950ff69af7085c3ca6ce"
   },
   "patchIds": [
     "windows-build",
@@ -57,7 +58,8 @@
     "desktop-hooks-bridge",
     "desktop-subagent-display-names",
     "desktop-plugin-subagent-authority",
-    "desktop-web-takeover"
+    "desktop-web-takeover",
+    "desktop-subagent-model-only"
   ],
   "sources": {
     "apps/cli/src/ui/view/dialogs/settings-selector.ts": "a573544e1ca59cb4963e8e902e7fc4e53f23fc3d",
@@ -178,7 +180,7 @@
     "packages/coding-agent/src/features/step-subagent-agents.ts": "9958fd847caed8bd553146ed5d109d88503c5d9e",
     "packages/coding-agent/src/features/step-subagent.ts": "c3c2500a7e01da6e8d054e351e4b12ee6fd3f0f3",
     "packages/coding-agent/src/features/step.ts": "82e7d4b7a8cbd5c4ad40578c704429e0f950c321",
-    "packages/coding-agent/src/features/subagent/desktop-role-models.ts": "ae2e4e676b26c27d15f6a2b80b6fd97efe76f8ed",
+    "packages/coding-agent/src/features/subagent/desktop-role-models.ts": "f3c2930d63bf3615283048ac634f89e302b95780",
     "packages/coding-agent/src/features/subagent/desktop-role-names.ts": "23030b19ee8d5fe0555a675bcf9a085847e7e93a",
     "packages/coding-agent/src/features/subagent/display-text.ts": "93444f6aac6244c727f944dee9cbf7cc4db3a893",
     "packages/coding-agent/src/features/subagent/execute.ts": "7edd5c236d5c00a4daafff241a637313cbbc9a6c",
@@ -190,7 +192,7 @@
     "packages/coding-agent/src/features/subagent/plugin-role-transport.ts": "d2c8ed6086f34e2f4aa66e89bc84ce8bbe5978be",
     "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "3cade838668012da38443b92bc93e54384a3aaa5",
     "packages/coding-agent/src/features/subagent/projection.ts": "0e0b6b71f2344bb858c09264beb80d148d94bcc0",
-    "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "832727476a9a42a63c70075cfd38e73dfd9a3adb",
+    "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "8f30d56430671c238a09fd64da5aa829f97174f7",
     "packages/coding-agent/src/features/subagent/tool-description.ts": "ff8b074fbc61a2e70d7852df26cb2ee397152171",
     "packages/coding-agent/src/features/workflow/acl-extension.ts": "a4fe90af10fb6779fd3c19b2a8f065e0c2fb7739",
     "packages/coding-agent/src/features/workflow/agent-runner.ts": "796628849602eac8b7f6caa346b1b59ebfbda0c9",

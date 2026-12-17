@@ -109,8 +109,25 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [frontendFailure, setFrontendFailure] = useState<{ ref: string; message: string }>();
   const [webuiSettingsFor, setWebuiSettingsFor] = useState<string>();
   const [webuiGuideFor, setWebuiGuideFor] = useState<string>();
-  const [error, setError] = useState('');
-  const [warnings, setWarnings] = useState<string[]>([]);
+  const [error, setCurrentError] = useState('');
+  const [messageError, setMessageError] = useState('');
+  const [warnings, setMessageWarnings] = useState<string[]>([]);
+  const [messageRevision, setMessageRevision] = useState(0);
+  const lastError = useRef('');
+  const lastWarnings = useRef(new Set<string>());
+  const newIssue = () => setMessageRevision(value => value + 1);
+  const setError = (message: string, explicit = true) => {
+    setCurrentError(message);
+    if (!message) return;
+    if (explicit || message !== lastError.current) newIssue();
+    lastError.current = message;
+    setMessageError(message);
+  };
+  const setWarnings = (messages: string[], live = true) => {
+    if (live && messages.some(message => !lastWarnings.current.has(message))) newIssue();
+    lastWarnings.current = new Set(messages);
+    setMessageWarnings(messages);
+  };
   const [tab, setTab] = useState<PluginTab>('installed');
   const [query, setQuery] = useState('');
   const [source, setSource] = useState('');
@@ -267,12 +284,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       if (result.installation === 'committed') setSelected(undefined);
     };
     try {
-      try { accept(await bridge.pluginRemovalApply({ token: preflight.token, release: preflight.readiness === 'needs-release' })); }
+      try { accept(await bridge.pluginRemovalApply({ token: preflight.token, release: preflight.readiness === 'needs-release',
+        ...(preflight.frontendRunning && { closeFrontend: true }) })); }
       catch (error) {
         let result: PluginUpdateOperation | null | undefined;
         try { result = await bridge.pluginRemovalOperation?.({ pluginId: panel.pluginId }); } catch {}
         if (result?.id === preflight.token) accept(result);
-        else if (/capability:(?:stale|operation-denied|busy|removal-already-waiting)(?![a-z-])/u.test(String(error))) {
+        else if (/capability:(?:stale|operation-denied|busy|removal-already-waiting|removal-review-required)(?![a-z-])/u.test(String(error))) {
           if (alive.current) setRemovalPanel({ ...panel, preflight: undefined, running: false,
             error: capabilityErrorText(error, language === 'zh') });
         } else if (alive.current) {
@@ -288,7 +306,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       if (alive.current) acceptCatalog(next);
       await onChanged();
     } catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
-    finally { operation.current = false; if (alive.current) setPending(false); }
+    finally { operation.current = false; if (alive.current) { setPending(false); setObservationRevision(value => value + 1); } }
   };
   const waitForRemoval = async () => {
     const panel = removalPanel, preflight = panel?.preflight;
@@ -519,7 +537,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         if (refreshRepositories) { repositoryQueries.current.clear(); setRepositoryRevision(value => value + 1); }
       }
     }
-    catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
+    catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh'), refreshRepositories); }
     finally { operation.current = false; if (alive.current) setLoading(false); }
   };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, [bridge]);
@@ -549,7 +567,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           phase: result.installation === 'committed' ? 'updated' : 'assistance', version: result.version,
           detailsAvailable: true, summary: result.error ? pluginUpdateErrorText(result.error, language === 'zh') : undefined,
         } }));
-        setWarnings(result.warnings);
+        setWarnings(result.warnings, false);
         if (running) setUpdateBusy(true);
         if (running || result.installation !== 'committed') setUpdatePanelId(plugin.id);
       }).catch(() => {});
@@ -663,7 +681,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   });
   const perform = async (input: CapabilityMutation) => {
     if (operation.current || mutationLocked(input)) return;
-    operation.current = true; setPending(true); setError(''); setWarnings([]);
+    operation.current = true; setPending(true); setError('');
     setObservationRevision(value => value + 1);
     try {
       const result = await bridge.capabilityMutate(input);
@@ -899,6 +917,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       : (current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
     event.preventDefault(); buttons[next]?.click(); buttons[next]?.focus();
   };
+  const messages = active && <PluginCatalogMessages language={language} error={messageError} warnings={warnings}
+    catalogWarnings={catalog?.warnings} revision={messageRevision}/>;
   return <section className="plugin-center pc-center workbench-surface" aria-label={t('插件中心', 'Plugin center')} data-level={entry ? 'detail' : 'catalog'} hidden={!active}>
     {!entry && <header className="pc-page-header workbench-heading workbench-column" data-list="true">
       <div className="workbench-title"><IconButton title={t('返回会话', 'Back to conversation')} onClick={onBack}><ArrowLeft size={17}/></IconButton>
@@ -910,7 +930,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           {tabs.map(([value, label]) => <button type="button" key={value} role="tab" id={`${id}-${value}`} aria-selected={tab === value}
             tabIndex={tab === value ? 0 : -1} aria-controls={`${id}-catalog`} onClick={() => setTab(value)}>{label}</button>)}
         </div>
-        {active && <PluginCatalogMessages language={language} error={error} warnings={warnings} catalogWarnings={catalog?.warnings}/>}
+        {messages}
       </div>
       <div className="workbench-actions">
         <WorkbenchSearch label={t('搜索插件', 'Search plugins')} clearLabel={t('清空搜索', 'Clear search')} value={query} onChange={setQuery}/>
@@ -1061,6 +1081,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         label={t('插件目录滚动', 'Plugin catalog scroll')} className="workbench-scroll-thumb" contentSelector=".pc-catalog-content" messageCount={shown.length}/>
     </div> : <section className="pc-detail">
       <div className="pc-detail-navigation"><button onClick={back} disabled={pending || bvrState.pending}><ArrowLeft size={15}/>{t('全部插件', 'All plugins')}</button><span>/</span><span>{entry.name}</span>
+        {messages}
         <button className="icon-button" aria-label={t('返回会话', 'Back to conversation')} onClick={onBack}><X size={16}/></button></div>
       <div className="pc-detail-workspace"><div ref={scroll} id={`${id}-scroll`} className="pc-detail-scroll"><div className="pc-detail-document">
         <header className="pc-plugin-header"><div className="pc-plugin-identity"><CapabilityPluginIconView icon={entry.icon}/><div className="pc-plugin-title">
@@ -1218,7 +1239,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     </section>}
     {active && pluginNotice && <div className="pc-reload-notice"><NoticeToast notice={pluginNotice}
       language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setPluginNotice(null)} onDetails={() => {}}/></div>}
-    <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language}
+    <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language} busy={pending}
       onClose={() => setRemovalOpen(false)} onApply={() => void applyRemoval()}
       onWait={canWaitForRemoval ? () => void waitForRemoval() : undefined}
       onCancelWait={canWaitForRemoval ? () => void cancelRemovalWait() : undefined}

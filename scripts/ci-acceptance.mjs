@@ -138,6 +138,7 @@ export const acceptanceGroups = {
     'verify-performance-runtime.mjs',
     'verify-subagent-status.mjs',
     'verify-subagent-role-models.mjs',
+    'verify-subagent-model-picker.mjs',
     'verify-subagent-team-fixture.mjs',
     'verify-workflow.mjs',
     'verify-chain-runtime.mjs',
@@ -202,6 +203,8 @@ export const localOnly = [
   'verify-plugin-starter.mjs',
   'verify-plugin-center-package.mjs',
   'verify-plugin-center-manual.mjs',
+  // Hidden source Electron with explicit build/evidence paths and targeted lifecycle faults.
+  'verify-plugin-removal-electron.mjs',
   // Large-package timing matrices require a controlled local filesystem baseline.
   // Functional catalog isolation and target verification run in protocol tests.
   'verify-plugin-target-reads.mjs',

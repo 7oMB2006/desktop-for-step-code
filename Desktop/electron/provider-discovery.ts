@@ -60,6 +60,16 @@ export function isStepFunChatModel(entry: Record<string, unknown>): boolean {
   return typeof type !== 'string' || !type.trim() || type === '大语言模型' || type === '路由模型';
 }
 
+const commandCodeModelEndpoints: Record<ProviderApi, string> = {
+  'openai-completions': '/chat/completions',
+  'openai-responses': '/responses',
+  'anthropic-messages': '/messages',
+};
+
+export function isCommandCodeModel(entry: Record<string, unknown>, api: ProviderApi): boolean {
+  return Array.isArray(entry.supported_endpoints) && entry.supported_endpoints.includes(commandCodeModelEndpoints[api]);
+}
+
 export function parseModelListing(body: unknown, include?: (entry: Record<string, unknown>) => boolean): DiscoveredProviderModel[] {
   const payload = object(body);
   const rows: { key?: string; value: unknown }[] = Array.isArray(body) ? body.map(value => ({ value }))

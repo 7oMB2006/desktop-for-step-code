@@ -71,7 +71,7 @@ const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name
 async function dispatch(message) {
   switch (message.type) {
     case 'subagent_definitions': return subagentDefinitions.list();
-    case 'save_subagent_definition': return subagentDefinitions.save(message.input);
+    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
@@ -203,11 +203,17 @@ async function dispatch(message) {
       // Custom-provider availability must not suppress the official offline fallback.
       const catalog = available.some(model => model.provider === upstream.STEP_PROVIDER_ID) ? available
         : [...available, ...registry.getAll().filter(model => model.provider === upstream.STEP_PROVIDER_ID)];
-      const models = catalog.map(({ id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens }) => ({
-        id, provider, name, reasoning, input, contextWindow, maxTokens,
-        thinkingLevels: reasoning ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(level =>
-          thinkingLevelMap?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || thinkingLevelMap?.[level] !== undefined)) : ['off'],
-      }));
+      const models = catalog.map(model => {
+        const { id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens } = model;
+        return {
+          id, provider, name, reasoning, input, contextWindow, maxTokens,
+          // Keep the raw declaration separate from the composer defaults below.
+          thinkingLevelMap: thinkingLevelMap ?? {},
+          ...(!available.includes(model) ? { catalogFallback: true } : {}),
+          thinkingLevels: reasoning ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(level =>
+            thinkingLevelMap?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || thinkingLevelMap?.[level] !== undefined)) : ['off'],
+        };
+      });
       const provider = settings.getDefaultProvider() ?? upstream.STEP_DEFAULT_PROVIDER;
       const id = settings.getDefaultModel() ?? upstream.STEP_DEFAULT_MODEL;
       const model = models.find(model => model.provider === provider && model.id === id) ?? models[0] ?? { id, provider, name: id };
@@ -307,7 +313,7 @@ createInterface({ input: process.stdin }).on('close', () => { void sessionSearch
   let request;
   try { request = JSON.parse(line); const data = await dispatch(request); send({ id: request.id, type: 'response', success: true, data }); }
   catch (error) {
-    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable))$/u.test(error.message)
+    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable|model-unavailable))$/u.test(error.message)
       ? error.message : `Management operation failed: ${request?.type ?? 'invalid request'}`;
     send({ id: request?.id, type: 'response', success: false, error: code });
   }

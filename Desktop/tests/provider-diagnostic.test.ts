@@ -89,3 +89,48 @@ test('isolated diagnostics validate actual protocol replies, use literal keys an
     assert.equal((await testProvider({}, p, 'test-model', expectedKey, cancelled.signal)).outcome, 'cancelled');
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
 });
+
+test('OpenCode Go diagnostics use a fresh session on official Go routes only', async () => {
+  const ids = new Set<string>();
+  for (const [baseUrl, api, route, reply] of [
+    ['https://opencode.ai/inference/go/openai/v1', 'openai-completions', 'chat/completions',
+      { choices: [{ message: { role: 'assistant', content: 'OK' } }] }],
+    ['https://opencode.ai/zen/go/v1/', 'openai-completions', 'chat/completions',
+      { choices: [{ message: { role: 'assistant', content: 'OK' } }] }],
+    ['https://opencode.ai/inference/go/openai/v1', 'openai-responses', 'responses',
+      { object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }] }],
+    ['https://opencode.ai/inference/go/anthropic/v1', 'anthropic-messages', 'messages',
+      { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'OK' }] }],
+  ] as const) {
+    const result = await testProvider({}, { ...provider(baseUrl), api }, 'test-model', 'fixture-key', undefined, async (url, init) => {
+      assert.equal(url, `${baseUrl.replace(/\/$/, '')}/${route}`);
+      const headers = new Headers(init.headers);
+      const id = headers.get('x-opencode-session');
+      if (!id) return Response.json({ error: { type: 'MissingSessionID' } }, { status: 400 });
+      assert.ok(!ids.has(id));
+      ids.add(id);
+      assert.equal(headers.get('user-agent'), 'Desktop-for-Step-Code');
+      assert.equal(headers.get('authorization'), api === 'anthropic-messages' ? null : 'Bearer fixture-key');
+      assert.equal(headers.get('x-api-key'), api === 'anthropic-messages' ? 'fixture-key' : null);
+      return Response.json(reply);
+    });
+    assert.equal(result.outcome, 'reply');
+    for (const id of ids) assert.ok(!JSON.stringify(result).includes(id));
+  }
+
+  for (const baseUrl of [
+    'https://opencode.ai/inference/openai/v1',
+    'https://opencode.ai/inference/go-extra/openai/v1',
+    'https://opencode.ai.example.test/inference/go/openai/v1',
+    'https://relay.example.test/zen/go/v1',
+    'http://opencode.ai/zen/go/v1',
+  ]) {
+    const result = await testProvider({}, provider(baseUrl), 'test-model', 'fixture-key', undefined, async (_url, init) => {
+      const headers = new Headers(init.headers);
+      assert.equal(headers.has('x-opencode-session'), false);
+      assert.equal(headers.has('user-agent'), false);
+      return Response.json({ choices: [{ message: { role: 'assistant', content: 'OK' } }] });
+    });
+    assert.equal(result.outcome, 'reply');
+  }
+});

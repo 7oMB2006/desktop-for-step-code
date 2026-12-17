@@ -32,7 +32,7 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
     assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), expected, file);
     return text;
   };
-  assert.equal(Object.keys(manifest.patches).at(-1), name);
+  assert.ok(Object.hasOwn(manifest.patches, name));
   assert.ok(manifest.patchIds.includes('desktop-web-takeover'));
   assert.equal(overlay.commit, manifest.commit);
   const sharedPatch = await readPatch(name, manifest.patches[name]);
@@ -52,7 +52,27 @@ test('v0.1.8 exact-turn stop is pinned after the shared patches and before the r
   if (process.platform === 'win32' && process.arch === 'x64') {
     const { manifest: resident } = await (await import('../scripts/runtime-baseline.mjs')).readRuntimeBaseline('v018-resident');
     assert.ok(resident.patchIds?.includes('desktop-web-takeover'));
+    assert.ok(Object.keys(resident.patches).indexOf(name) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
     for (const file of files) assert.equal(resident.patchedSources[file], overlay.patchedSources[file]);
+  }
+});
+
+test('v0.1.8 pins model-only subagent settings in both execution modes', async () => {
+  const root = resolve('../patches/v018');
+  const manifest = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8'));
+  const overlay = JSON.parse(await readFile(join(root, 'resident-executor.json'), 'utf8'));
+  const name = 'step-code-desktop-subagent-model-only.patch';
+  const adapter = 'packages/coding-agent/src/features/subagent/rpc-adapter.ts';
+  const bytes = Buffer.from((await readFile(join(root, name), 'utf8')).replace(/\r\n/g, '\n'));
+  assert.equal(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'), manifest.patches[name]);
+  assert.ok(manifest.patchIds.includes('desktop-subagent-model-only'));
+  assert.match(manifest.patchedSources[adapter], /^[a-f0-9]{40}$/);
+  assert.notEqual(manifest.patchedSources[adapter], overlay.patchedSources[adapter]);
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    const { manifest: resident } = await (await import('../scripts/runtime-baseline.mjs')).readRuntimeBaseline('v018-resident');
+    assert.ok(resident.patchIds?.includes('desktop-subagent-model-only'));
+    assert.ok(Object.keys(resident.patches).indexOf(name) < Object.keys(resident.patches).indexOf('step-code-desktop-resident.patch'));
+    assert.equal(resident.patchedSources[adapter], overlay.patchedSources[adapter]);
   }
 });
 

@@ -22,6 +22,7 @@
 .provider-preset-mark[data-brand="gemini"] { background:#edf3ff; }
 .provider-preset-mark[data-brand="siliconflow"] { background:#f1eaff; }
 .provider-preset-mark[data-brand="ark"] { background:#e6f6fc; }
+.provider-preset-mark[data-brand="opencode"] { background:#ededed; object-fit:contain; }
 .provider-preset-picker { min-width:0; overflow:auto; padding:4px 8px 4px 22px; scroll-padding:4px; container-type:inline-size; animation:provider-picker-enter .16s cubic-bezier(.215,.61,.355,1); }
 .provider-preset-heading { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:0 0 14px; }
 .provider-preset-heading h4 { margin:0 auto 0 0; font-size:14px; }

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import type { Model } from '../src/contracts';
-import { isSubagentRole, parseSubagentRoleModel, subagentModelLevels, type SubagentRoleModels } from '../src/subagent-role-models';
+import { isSubagentRole, parseSubagentRoleModel, subagentModelCatalog, validSubagentModel, type SubagentRoleModels } from '../src/subagent-role-models';
 
 export class SubagentRoleStore {
   private writes: Promise<unknown> = Promise.resolve();
@@ -23,15 +23,15 @@ export class SubagentRoleStore {
     return result;
   }
 
-  save(role: unknown, value: unknown, catalog: readonly Model[]): Promise<SubagentRoleModels> {
+  save(role: unknown, value: unknown, models: readonly Model[], modelOnly = true): Promise<SubagentRoleModels> {
     const operation = this.writes.then(async () => {
       if (!isSubagentRole(role)) throw new Error('Unknown subagent role');
       const roles = await this.read();
       if (value === null) delete roles[role];
       else {
         const entry = parseSubagentRoleModel(value);
-        const model = catalog.find(item => item.provider === entry.provider && item.id === entry.id);
-        if (!model || !subagentModelLevels(model).includes(entry.effort)) throw new Error('Unavailable subagent model or thinking level');
+        if (!modelOnly && entry.effort === undefined) throw new Error('Unsupported model-only subagent setting');
+        if (!validSubagentModel(subagentModelCatalog(models), entry)) throw new Error('Unavailable subagent model or thinking level');
         roles[role] = entry;
       }
       const tmp = `${this.file}.${randomUUID()}.tmp`;

@@ -604,6 +604,45 @@ test('fixture polling preserves IPC failures', async () => {
     () => true, 'a connected session'), error => error === failure);
 });
 
+test('cross-session acceptance waits for the actual peer reply and then a new unread, settled snapshot', async () => {
+  const script = await readFile(new URL('../scripts/verify-cross-session.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(script, /\.waitForFunction\(\s*async\b/u);
+  const file = ts.createSourceFile('verify-cross-session.mjs', script, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const declaration = file.statements.find(ts.isTryStatement)?.tryBlock.statements.filter(ts.isVariableStatement)
+    .flatMap(statement => [...statement.declarationList.declarations]).find(node => node.name.getText(file) === 'waitForQueuedPeerReply');
+  assert.ok(declaration?.initializer);
+  const targetId = 'peer';
+  const source = { runtimeId: 'source-worker', state: { sessionId: 'source' } };
+  const ready = { ...source, runtimes: [{ status: 'completed' }], unreadSessionIds: [targetId] };
+  const snapshots = [
+    ready, // Unread from the preceding turn; the expected assistant reply is absent.
+    ready, // The awaited read begins here but the snapshot itself is already old.
+    { ...ready, unreadSessionIds: [] },
+    { ...ready, runtimes: [{ status: 'running' }] },
+    { ...ready, state: { sessionId: 'another-session' } },
+    ready,
+  ];
+  let reads = 0;
+  const page = {
+    evaluate: (callback: (id: string) => unknown, id: string) => runInNewContext(`(${callback})(id)`, {
+      id, window: { desktop: { sessionReading: async (peer: string) => {
+        assert.equal(peer, targetId);
+        return { sessionId: peer, messages: [{ role: 'assistant',
+          content: [{ type: 'text', text: `Peer receipt ${++reads}` }] }] };
+      } } },
+    }),
+  };
+  const wait = runInNewContext(`(${declaration.initializer.getText(file)})`, {
+    page, targetId,
+    waitForSessionFixtureSnapshot: async (_: unknown, predicate: (snapshot: typeof ready) => Promise<unknown>) => {
+      for (const [index, snapshot] of snapshots.entries())
+        assert.equal(await predicate(snapshot), index === snapshots.length - 1);
+    },
+  });
+  await wait(source);
+  assert.equal(reads, 2);
+});
+
 const startupRefusal = 'Message not sent. Retry when tools are ready, or reconnect this conversation if the connection failed.';
 const coldDraft = { draftId: 'draft', messages: [] };
 const coldReady = { runtimeId: 'worker', state: { sessionId: 'session', desktopStartup: {

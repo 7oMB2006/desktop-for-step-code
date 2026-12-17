@@ -27,13 +27,15 @@ import { parsePluginConfirmations, validPluginConfirmationBinding } from './plug
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 import type { HookInstallation } from '../src/hooks-contract';
 import { PluginWebuiServices } from './plugin-webui-service';
+import { backgroundPermission, type BackgroundSource } from './plugin-background';
 import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings, stepAudioConnectionChanged,
   stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
 import { catalystSettingsProtocol, catalystWebuiInput, projectCatalystSettings, supportsCatalystSettings } from './catalyst-webui-settings';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 
 type WebuiLaunch = { pluginId: string; instance: string; fingerprint: string; port: number; ticket: string;
-  url: string; title: string; host?: import('../src/plugin-frontend-capabilities.mjs').FrontendCapabilities };
+  url: string; title: string; backgroundSource?: BackgroundSource;
+  host?: import('../src/plugin-frontend-capabilities.mjs').FrontendCapabilities };
 type TargetAction<T> = (context: { catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
   descriptor: ConfigurationDescriptor; scope: PackageReadScope }) => Promise<T>;
 
@@ -66,7 +68,7 @@ export class CapabilityService {
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
     beforeFrontendReplacement?(id: string): void;
-    onWebuiExit?(instance: string, port: number): void;
+    onWebuiExit?(instance: string, port: number, background?: BackgroundSource): void;
     beforeHookPluginChange?(pluginId?: string): void;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
@@ -447,6 +449,7 @@ export class CapabilityService {
           : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
         const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          background: webui.host?.permissions.includes(backgroundPermission),
           settings: identity && protocol ? { protocol,
             request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
         if (input) {
@@ -463,7 +466,7 @@ export class CapabilityService {
         }
         if (!launched) throw new Error('capability:webui-offline');
         return { pluginId: id, instance, fingerprint, port: launched.port, ticket: launched.ticket, title: plugin.name,
-          host: webui.host,
+          host: webui.host, backgroundSource: launched.backgroundSource,
           url: `http://127.0.0.1:${launched.port}${webui.path}` };
       });
     } catch (error) {

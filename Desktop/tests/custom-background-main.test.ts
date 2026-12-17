@@ -3,6 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { CapabilityGate } from '../electron/capability-gate';
+import { PluginBackground } from '../electron/plugin-background';
 import { DEFAULT_BACKGROUND_OPTIONS, validateBackgroundPatch, type CustomBackgroundState, type StoredBackgroundState } from '../src/custom-background';
 
 const file = ts.createSourceFile('main.ts', readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8'),
@@ -87,8 +88,10 @@ function fixture(flags: Flags = {}, enabled = false) {
   };
   const initial: CustomBackgroundState = { ...background.state(), available: true };
   const runtimeAction = (name: string): never => { calls.push(`runtime:${name}`); throw new Error(`Unexpected runtime action: ${name}`); };
-  const create = new Function('capabilityGate', 'capabilityService', 'customBackground', 'dialog', 'emit', 'initial', 'flags', 'runtimeAction', javascript(`
+  const create = new Function('capabilityGate', 'capabilityService', 'customBackground', 'dialog', 'emit', 'initial', 'flags', 'runtimeAction',
+    'PluginBackground', 'validateBackgroundPatch', javascript(`
     const window = {}, preferences = { language: 'en' };
+    const pluginBackground = new PluginBackground(() => publishCustomBackground());
     let backgroundState = structuredClone(initial);
     let settingsMutation = flags.settingsMutation ?? false, undoBusy = flags.undoBusy ?? false;
     let transition = flags.transition ?? false, updateInstalling = flags.updateInstalling ?? false;
@@ -97,7 +100,7 @@ function fixture(flags: Flags = {}, enabled = false) {
     const runtimes = { restart: () => runtimeAction('restart'), stopAll: () => runtimeAction('stop') };
     const admin = { request: () => runtimeAction('admin') };
     ${helpers}
-    return { state: () => structuredClone(backgroundState), sync: syncCustomBackground, setFlag: (flag, value) => {
+    return { state: () => structuredClone(backgroundState), pluginBackground, sync: syncCustomBackground, setFlag: (flag, value) => {
       if (flag === 'updateInstalling') updateInstalling = value;
       else if (flag === 'quitting') quitting = value;
       else if (flag === 'quitPending') quitPending = value;
@@ -116,13 +119,28 @@ function fixture(flags: Flags = {}, enabled = false) {
   }, (event: { type: string; state: CustomBackgroundState }) => {
     assert.equal(event.type, 'desktop_custom_background');
     publications.push(structuredClone(event.state)); calls.push('publish');
-  }, initial, flags, runtimeAction) as {
+  }, initial, flags, runtimeAction, PluginBackground, validateBackgroundPatch) as {
     state(): CustomBackgroundState; sync(): Promise<CustomBackgroundState>;
+    pluginBackground: PluginBackground;
     setFlag(flag: 'updateInstalling' | 'quitting' | 'quitPending', value: boolean): void;
     invoke(method: string, ...args: unknown[]): Promise<any>;
   };
   return { ...api, gate, calls, publications, dialogs, controls, stored: () => structuredClone(stored) };
 }
+
+test('actual main applies plugin Appearance edits in memory without changing the saved background', async () => {
+  const f = fixture({}, true);
+  const before = f.stored();
+  const revision = f.pluginBackground.set({ pluginId: 'fixture', current: () => true, claim: () => { throw new Error('unexpected'); } },
+    'Plugin background', { size: 1, dispose: async () => {} }, DEFAULT_BACKGROUND_OPTIONS);
+  const changed = await f.invoke('customBackgroundSave', { pluginRevision: revision, patch: { zoom: 125 } });
+  assert.equal(changed.plugin.options.zoom, 125);
+  assert.deepEqual(f.stored(), before);
+  const restored = await f.invoke('customBackgroundSave', { pluginRevision: revision, patch: { enabled: false } });
+  assert.equal(restored.plugin, undefined);
+  assert.deepEqual(f.stored(), before);
+  await f.pluginBackground.drain();
+});
 
 test('actual main exposes built-in state without plugins or runtime leases; image reads require the active revision', async () => {
   const f = fixture({}, true);

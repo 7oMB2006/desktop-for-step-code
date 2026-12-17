@@ -234,8 +234,12 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   customBackgroundState(): Promise<import('./custom-background').CustomBackgroundState>;
   customBackgroundImage(revision: string): Promise<import('./theme-packs').ThemeImage>;
   customBackgroundImport(): Promise<import('./custom-background').CustomBackgroundState | null>;
-  customBackgroundSave(input: { patch: Partial<import('./custom-background').BackgroundOptions> }): Promise<import('./custom-background').CustomBackgroundState>;
+  customBackgroundSave(input: { patch: Partial<import('./custom-background').BackgroundOptions>; pluginRevision?: string }): Promise<import('./custom-background').CustomBackgroundState>;
   customBackgroundRemove(): Promise<import('./custom-background').CustomBackgroundState>;
+  pluginBackgroundImage?(revision: string): Promise<import('./theme-packs').ThemeImage>;
+  pluginBackgroundFailed?(revision: string): Promise<boolean>;
+  pluginBackgroundRestore?(revision: string): Promise<import('./custom-background').CustomBackgroundState>;
+  pluginBackgroundVisible?(): Promise<boolean>;
   capabilityMutate(input: import('./capabilities').CapabilityMutation): Promise<import('./capabilities').CapabilityResult>;
   capabilityImportSkill(): Promise<import('./capabilities').CapabilityResult | null>;
   bvrConfiguration(): Promise<import('./bvr-settings').BvrConfiguration>;

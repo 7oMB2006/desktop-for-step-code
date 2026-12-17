@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { BackgroundSource } from './plugin-background';
 import {
   FRONTEND_API_VERSION, frontendPermission,
   type FrontendCapabilities, type FrontendError, type FrontendEvent,
@@ -17,6 +18,7 @@ export type FrontendBinding = {
   readonly entry: string;
   readonly label: string;
   readonly declaration: FrontendCapabilities;
+  readonly backgroundSource?: BackgroundSource;
   readonly readScope?: FrontendReadScope;
   readonly current: () => boolean;
   readonly emit: (event: FrontendEvent) => void;
@@ -38,6 +40,8 @@ function readGrantKey(binding: FrontendBinding) {
 export type FrontendOperation = {
   invoke: (signal: AbortSignal, publish: (event: FrontendEvent) => void) => Promise<unknown>;
   description: string;
+  prepareDescription?: (signal: AbortSignal) => Promise<string>;
+  dispose?: () => void;
 };
 type View = {
   binding: FrontendBinding;
@@ -130,6 +134,7 @@ export class PluginFrontendBroker {
     if (scope && readPermission(permission) && this.reads.get(scope)?.permissions.has(permission)) return true;
   }
   private allow(view: View, permission: FrontendPermission, allowed: boolean) {
+    if (permission === 'appearance.background.apply') return; // Denial is for this offered asset only.
     if (!readPermission(permission) && allowed) return; // Confirm the exact write or billable operation each time.
     view.grants.set(permission, allowed);
     const scope = readGrantKey(view.binding);
@@ -237,13 +242,18 @@ export class PluginFrontendBroker {
       clearTimeout(timer);
       timer = setTimeout(() => controller.abort(new FrontendFailure('TIMEOUT')), ms);
     };
+    let operation: FrontendOperation | undefined;
     try {
-      const operation = this.prepare(view.binding, request);
+      operation = this.prepare(view.binding, request);
+      const prepared = operation;
       const waiter = request.permission === 'model.tts' ? view.response : undefined;
       if (!this.permission(view, request.permission)) {
         deadline(60_000);
         emit(view, { id: request.id, status: 'confirming' });
-        const allowed = await withAbort(() => this.confirm(view.binding, request.permission, operation.description, signal), signal);
+        const description = prepared.prepareDescription
+          ? await withAbort(() => prepared.prepareDescription!(signal), signal) : prepared.description;
+        assertCurrent();
+        const allowed = await withAbort(() => this.confirm(view.binding, request.permission, description, signal), signal);
         assertCurrent();
         this.allow(view, request.permission, allowed);
         if (!allowed) throw new FrontendFailure('DENIED');
@@ -253,7 +263,7 @@ export class PluginFrontendBroker {
       emit(view, { id: request.id, status: 'running' });
       const result = await withAbort(() => {
         assertCurrent();
-        return operation.invoke(signal, event => {
+        return prepared.invoke(signal, event => {
           if (!signal.aborted && this.lookup(id) === view) emit(view, event);
         });
       }, signal);
@@ -278,6 +288,7 @@ export class PluginFrontendBroker {
       });
       return reject(code);
     } finally {
+      operation?.dispose?.();
       clearTimeout(timer);
       view.requests.delete(request.id);
       this.active--;

@@ -71,6 +71,23 @@ export class PluginWebuiServices {
     if ([...this.owned].some(service => service.target.id === id)) throw fail('webui-in-use');
   }
 
+  hasRemovalService(target: { id: string; instance?: string; fingerprint: string }) {
+    const matches = [...this.owned].filter(service => service.target.id === target.id);
+    if (matches.some(({ target: owner }) => owner.instance !== target.instance || owner.fingerprint !== target.fingerprint))
+      throw fail('webui-in-use');
+    return matches.length > 0;
+  }
+
+  async stopForRemoval(target: { id: string; instance?: string; fingerprint: string }) {
+    if (!this.hasRemovalService(target)) return;
+    try {
+      await this.closeInstance(target.instance!);
+      this.assertUnused(target.id);
+    } catch {
+      throw fail('webui-stop-failed');
+    }
+  }
+
   private async spawn(target: Target, port: number) {
     await plainFile(target.root, target.entry, 16 * 1024 * 1024);
     const profile = join(this.root, this.directory(target.instance), 'profile');

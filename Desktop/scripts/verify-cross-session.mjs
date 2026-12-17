@@ -2,7 +2,8 @@ import { _electron as electron } from 'playwright';
 import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
-import { submitSessionFixture } from './session-fixture.mjs';
+import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -66,8 +67,11 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
 // Packaged launches bypass Playwright's loader, including its hidden-window screenshot switch.
-const app = await electron.launch({
-  ...(executablePath ? { executablePath, args: ['--enable-features=CDPScreenshotNewSurface'] } : { args: [resolve('.')] }),
+const app = await launchDesktopAcceptance(electron, {
+  executablePath,
+  args: [...(executablePath ? [] : [resolve('.')]),
+    ...(executablePath && process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci' ? ['--enable-features=CDPScreenshotNewSurface'] : []),
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'],
   env, timeout: 60000,
 });
 const errors = [];
@@ -78,6 +82,28 @@ try {
   await page.evaluate(() => { HTMLMediaElement.prototype.play = () => Promise.resolve(); });
   const input = page.locator('.composer > .composer-input');
   const send = async text => { await input.fill(text); await submitSessionFixture(page, () => input.press('Enter')); };
+  const waitForIdle = () => waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.isStreaming === false,
+    'the active cross-session turn to settle');
+  const waitForPeer = status => waitForSessionFixtureSnapshot(page,
+    snapshot => snapshot.runtimes.some(runtime => runtime.runtimeId === target.runtimeId
+      && runtime.sessionId === targetId && runtime.status === status),
+    `the peer runtime to become ${status}`);
+  const waitForQueuedPeerReply = source => {
+    let replyObserved = false;
+    return waitForSessionFixtureSnapshot(page, async snapshot => {
+      if (!replyObserved) {
+        replyObserved = await page.evaluate(async id => {
+          const reading = await window.desktop.sessionReading(id);
+          return reading?.sessionId === id && Boolean(reading.messages?.some(message => message.role === 'assistant'
+            && message.content.some(block => block.type === 'text' && block.text === 'Peer receipt 2')));
+        }, targetId);
+        // An unread snapshot taken before the queued reply could belong to the previous turn.
+        return false;
+      }
+      return snapshot.runtimeId === source.runtimeId && snapshot.state?.sessionId === source.state.sessionId
+        && snapshot.runtimes.every(runtime => runtime.status !== 'running') && snapshot.unreadSessionIds.includes(targetId);
+    }, 'the queued peer reply and its subsequent unread completion');
+  };
   const changeLanguage = async (from, to) => {
     await page.locator('.sidebar-settings').click();
     const settings = page.getByRole('dialog', { name: from === 'zh' ? '设置' : 'Settings', exact: true });
@@ -88,8 +114,7 @@ try {
   };
   await send('TARGET-SEED');
   await page.getByText('Target seed response.', { exact: true }).waitFor();
-  await page.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
-  const target = await page.evaluate(() => window.desktop.snapshot());
+  const target = await waitForIdle();
   targetId = target.state.sessionId;
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer > .composer-input').disabled);
@@ -175,14 +200,11 @@ try {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1320, 880));
   await page.getByText('PROBE-SEND-IDLE COMPLETE', { exact: true }).waitFor();
   assert.ok(replies.find(reply => reply.label === 'PROBE-SEND-IDLE').text.includes('"delivered":true'));
-  await page.waitForFunction(async id => {
-    const snapshot = await window.desktop.snapshot();
-    return snapshot.runtimes.find(runtime => runtime.sessionId === id)?.status === 'completed';
-  }, targetId);
+  await waitForPeer('completed');
   assert.equal(peerDeliveries, 1);
 
   await page.evaluate(async ({ runtimeId }) => window.desktop.command('prompt', { message: 'KEEP-BUSY' }, runtimeId), { runtimeId: target.runtimeId });
-  await page.waitForFunction(async id => (await window.desktop.snapshot()).runtimes.find(runtime => runtime.sessionId === id)?.status === 'running', targetId);
+  await waitForPeer('running');
   await page.evaluate(runtimeId => window.desktop.command('set_model', { provider: 'fixture', modelId: 'fixture-next' }, runtimeId), target.runtimeId);
   await send('PROBE-SEND-QUEUED');
   await approval.waitFor();
@@ -196,14 +218,7 @@ try {
   while (peerDeliveries !== 2 && Date.now() < deliveryDeadline) await page.waitForTimeout(50);
   assert.equal(peerDeliveries, 2);
   assert.deepEqual(peerModels, ['fixture', 'fixture-next'], 'busy peer follow-up applies the pending model before its first request');
-  await page.waitForFunction(async id => {
-    // The previous turn can be unread before Electron sees the queued turn start.
-    const reading = await window.desktop.sessionReading(id);
-    if (!reading?.messages?.some(message => message.role === 'assistant' && message.content.some(block =>
-      block.type === 'text' && block.text === 'Peer receipt 2'))) return false;
-    const snapshot = await window.desktop.snapshot();
-    return snapshot.runtimes.every(runtime => runtime.status !== 'running') && snapshot.unreadSessionIds.includes(id);
-  }, targetId);
+  await waitForQueuedPeerReply(source);
   assert.equal(peerDeliveries, 2);
   const unreadBefore = (await page.evaluate(() => window.desktop.snapshot())).unreadSessionIds;
   assert.ok(unreadBefore.includes(targetId));
@@ -212,7 +227,7 @@ try {
   assert.ok((await page.evaluate(() => window.desktop.snapshot())).unreadSessionIds.includes(targetId));
   assert.ok(replies.at(-1).text.includes('Peer receipt 2'));
 
-  await page.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  await waitForIdle();
   await page.evaluate(id => window.desktop.command('set_permission_preset', { preset: 'approve-for-me' }, id), source.runtimeId);
   await send('PROBE-SEND-READONLY');
   const automaticApproval = page.getByRole('dialog', { name: '向另一会话发送消息？' });
@@ -222,7 +237,7 @@ try {
   assert.ok(replies.at(-1).text.includes('declined'));
   assert.equal(peerDeliveries, 2);
   assert.equal(await page.getByRole('dialog').count(), 0);
-  await page.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  await waitForIdle();
   await page.evaluate(id => window.desktop.command('set_permission_preset', { preset: 'ask' }, id), source.runtimeId);
   await changeLanguage('zh', 'en');
   await page.locator('.session-row').filter({ hasText: 'TARGET-SEED' }).click({ button: 'right' });
@@ -240,7 +255,8 @@ try {
   await send('PROBE-SEND-ABORT');
   await approval.waitFor();
   await page.evaluate(id => window.desktop.command('abort', {}, id), source.runtimeId);
-  await page.waitForFunction(async () => (await window.desktop.snapshot()).requests.length === 0);
+  await waitForSessionFixtureSnapshot(page, snapshot => snapshot.requests.length === 0,
+    'the source approval to clear after abort');
   assert.equal(peerDeliveries, 2);
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).state.sessionId, source.state.sessionId);
   assert.deepEqual(errors, []);

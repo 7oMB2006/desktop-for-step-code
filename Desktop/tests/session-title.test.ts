@@ -153,6 +153,21 @@ const titleProvider = (api: ProviderApi, enabled = true, keyless = false) => ({
   models: [{ id: manual.id, name: 'Title model', contextWindow: 4096, maxTokens: 128, reasoning: false, vision: false }],
 });
 
+test('Command Code Anthropic titles append the SDK versioned Messages path', async () => {
+  const { worker, state, titles, requests, names } = fixture(async () =>
+    Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Command Code title' }] }));
+  state.auth = saveProviderAuth({}, {
+    ...titleProvider('anthropic-messages'), baseUrl: 'https://api.commandcode.ai/provider', presetId: 'command-code-messages',
+  }, 'title-fixture-key');
+  state.selected = manual;
+  titles.register(worker);
+  titles.accepted(worker, 'Title this command');
+  await setImmediate();
+  assert.deepEqual(names, ['Command Code title']);
+  assert.equal(requests[0].url, 'https://api.commandcode.ai/provider/v1/messages');
+  assert.equal(new Headers(requests[0].init.headers).get('x-api-key'), 'title-fixture-key');
+});
+
 test('manual titles use the exact provider, model, credential and API without a Step login', async () => {
   const cases = [
     ['openai-completions', 'chat/completions', 'authorization', 'Bearer title-key', 'max_tokens', reply()],

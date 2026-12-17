@@ -90,6 +90,7 @@ import type { CustomBackgroundState } from '../src/custom-background';
 import { themeBrightnessPatch } from '../src/theme-packs';
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections, modelThinkingLevels } from './model-selection';
+import { subagentModelCatalog } from '../src/subagent-role-models';
 import { modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { AuthVault } from './auth-vault';
@@ -1423,7 +1424,7 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
   root: dataRoot, pool: runtimes, gate: capabilityGate,
   recordName: 'removal-operation.json', mutationFailureUncertain: true,
   check: input => capabilityService.preflightRemoval(input),
-  mutate: (input, guard, checked) => capabilityService.remove(input, guard, checked),
+  mutate: (input, guard, checked, frontendProgress) => capabilityService.remove(input, guard, checked, frontendProgress),
   assertAvailable: () => {
     if (settingsMutation || speechSaving || undoBusy || transition || updateInstalling || quitting || quitPending
       || providerSettingsPending || providerApplyFailed || miniNavigation.busy) throw new Error('capability:busy');
@@ -5440,7 +5441,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'compactionSettings': return admin.request('compaction_settings');
     case 'subagentRoleSettings': {
       const available = runtimeManifest.patches?.includes('desktop-subagent-role-models') === true;
-      return { available, values: available ? await subagentRoleStore.read() : {} };
+      const modelOnly = runtimeManifest.patches?.includes('desktop-subagent-model-only') === true;
+      return { available, ...(modelOnly ? { modelOnly } : {}), values: available ? await subagentRoleStore.read() : {} };
     }
     case 'subagentDefinitions': {
       const available = runtimeManifest.patches?.includes('desktop-custom-subagents') === true;
@@ -5448,10 +5450,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const pluginAuthorityAvailable = available && runtimeManifest.patches?.includes('desktop-plugin-subagent-authority') === true;
       return { available, nameMappingAvailable, pluginAuthorityAvailable, roles: available ? await admin.request('subagent_definitions') : [] };
     }
-    case 'saveSubagentDefinition':
+    case 'saveSubagentDefinition': {
+      if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
+      const current = await viewSnapshot(undefined, false);
+      return admin.request('save_subagent_definition', { input: args[0], models: [...subagentModelCatalog(current.models).keys()] });
+    }
     case 'removeSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
-      return admin.request(method === 'saveSubagentDefinition' ? 'save_subagent_definition' : 'remove_subagent_definition', { input: args[0] });
+      return admin.request('remove_subagent_definition', { input: args[0] });
     }
     case 'revokePluginSubagentRole': {
       if (!runtimeManifest.patches?.includes('desktop-plugin-subagent-authority')) throw new Error('Unsupported plugin role authority');
@@ -5474,7 +5480,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'saveSubagentRole': {
       if (!runtimeManifest.patches?.includes('desktop-subagent-role-models')) throw new Error('Unsupported subagent role settings');
       const current = await viewSnapshot(undefined, false);
-      return subagentRoleStore.save(args[0], args[1], current.models.map(model => ({ ...model, thinkingLevels: modelThinkingLevels(model) })));
+      return subagentRoleStore.save(args[0], args[1], current.models, runtimeManifest.patches?.includes('desktop-subagent-model-only'));
     }
     case 'saveCompactionSettings': return admin.request('save_compaction_settings', { update: args[0] });
     case 'webSearchSettings': return webSearchSettings(authData);

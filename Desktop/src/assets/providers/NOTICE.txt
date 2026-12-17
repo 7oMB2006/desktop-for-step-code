@@ -3,6 +3,8 @@ StepFun, Tavily, Exa, Brave, Bocha and SearXNG search service marks
 Source: lobehub/lobe-icons, @lobehub/icons-static-svg@1.105.0
 These marks identify their respective services and do not imply affiliation.
 
+Command Code provider mark adapted from the Command Code documentation favicon (commandcode.ai/docs/favicon.ico).
+
 MIT License
 
 Copyright (c) 2023 LobeHub

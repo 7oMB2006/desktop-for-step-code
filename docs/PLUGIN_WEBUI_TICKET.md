@@ -43,8 +43,9 @@ Desktop verifies the HTTP listener before showing it. The page uses the existing
 conversation-owned plugin inspector, with no browser tabs or address bar. A
 user can pin it to the right rail; pinning alone never starts the service.
 Stop affects only the owned process and closes its managed panels, not other
-plugin pages or MCP connections. Hiding a panel retains it. Desktop exit stops it;
-updates and uninstall require stopping it first. A different-port restart
+plugin pages or MCP connections. Hiding a panel retains it. Desktop exit stops it.
+Updating requires stopping it first; uninstall can stop the target service in
+the same confirmation and only proceeds once exit is verified. A different-port restart
 verifies the new listener before stopping the old service. A same-port restart
 must stop the old listener first. Desktop never terminates a port occupant
 it did not start.

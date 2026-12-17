@@ -55,8 +55,8 @@ try {
     return Number(style.fontWeight) >= 600 && style.backgroundColor !== 'rgba(0, 0, 0, 0)';
   }), true);
   assert.equal(await cards.locator('.pc-compact-description').count(), 6);
-  const messages = page.getByRole('button', { name: '插件消息' });
-  const messagePanel = page.getByRole('dialog', { name: '插件消息' });
+  const messages = page.getByRole('button', { name: '插件消息', exact: true });
+  const messagePanel = page.getByRole('dialog', { name: '插件消息', exact: true });
   const marketplaces = page.getByRole('tab', { name: '市场来源' });
   assert.equal(await messages.getAttribute('data-level'), 'notice');
   assert.equal(await messagePanel.isVisible(), false);

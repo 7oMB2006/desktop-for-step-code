@@ -99,6 +99,8 @@ test('draft keeps the official catalog when only a custom provider is available'
       const options = await rpc.request('session_options', { cwd: root }, 20000);
       assert.ok(options.models.some((model: any) => model.provider === 'fixture-custom'), 'custom models remain selectable');
       assert.ok(options.models.some((model: any) => model.provider === 'step'), 'official fallback must not depend on the whole list being empty');
+    assert.equal(options.models.find((model: any) => model.provider === 'step').catalogFallback, true,
+      'the composer fallback is not a selectable subagent model without a usable Step account');
       assert.equal(options.model.provider, 'fixture-custom', 'catalog fallback must not change the selected provider');
       assert.equal(options.model.id, 'custom-chat');
       assert.equal(options.officialModel, false);

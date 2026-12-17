@@ -97,6 +97,7 @@ type BodyProps = Pick<Props, 'openImage' | 'language' | 'onError' | 'onLayoutCha
   & { disclosureReset?: string; pastedTextSessionId?: string };
 type EditState = { entryId: string; text: string; submitting: boolean };
 const MessageTimeFormat = createContext<Intl.DateTimeFormat | undefined>(undefined);
+const ReplyCalendar = createContext<ReturnType<typeof useReplyCalendar> | undefined>(undefined);
 const MarkdownPreparation = createContext<PreparedMarkdown | undefined>(undefined);
 export const BrowserConversation = createContext(false);
 export const RemoteMarkdownImage = createContext<((reference?: string, alt?: string) => ReactNode) | undefined>(undefined);
@@ -107,6 +108,40 @@ function useMessageTimeFormat(language: Props['language']) {
   const timeZone = shared ? undefined : new Intl.DateTimeFormat().resolvedOptions().timeZone;
   return useMemo(() => shared ?? new Intl.DateTimeFormat(language === 'zh' ? 'zh-CN' : 'en-GB',
     { hour: '2-digit', minute: '2-digit', hour12: false, timeZone }), [shared, language, timeZone]);
+}
+
+function useReplyCalendar(timeFormat: Intl.DateTimeFormat) {
+  const { locale, timeZone } = timeFormat.resolvedOptions();
+  const [day, setDay] = useState(() => new Date().setHours(0, 0, 0, 0));
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const update = () => {
+      clearTimeout(timer);
+      const now = new Date();
+      const [year, month, date] = [now.getFullYear(), now.getMonth(), now.getDate()];
+      setDay(+new Date(year, month, date));
+      timer = setTimeout(update, +new Date(year, month, date + 1) - +now);
+    };
+    update();
+    window.addEventListener('focus', update);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('focus', update);
+      document.removeEventListener('visibilitychange', update);
+    };
+  }, [timeZone]);
+  const formats = useMemo(() => {
+    const options = { month: locale.startsWith('zh') ? 'long' : 'short', day: 'numeric', timeZone } as const;
+    return { monthDay: new Intl.DateTimeFormat(locale, options),
+      yearMonthDay: new Intl.DateTimeFormat(locale, { ...options, year: 'numeric' }) };
+  }, [locale, timeZone]);
+  return useMemo(() => {
+    const today = new Date(day);
+    const year = today.getFullYear(), month = today.getMonth(), date = today.getDate();
+    return { ...formats, year, today: +new Date(year, month, date),
+      yesterday: +new Date(year, month, date - 1), tomorrow: +new Date(year, month, date + 1) };
+  }, [day, formats]);
 }
 
 function CopyButton({ text, getText, language, onError, label }: { text: string; getText?: () => string; label?: string } & Pick<Props, 'language' | 'onError'>) {
@@ -345,12 +380,20 @@ export function PendingUserMessages({ messages, connected, busy, onRecover, ...p
     </article>)}
   </div>;
 }
-function Timestamp({ value, language }: { value?: number; language: 'zh' | 'en' }) {
+function Timestamp({ value, language, calendar }: {
+  value?: number; language: 'zh' | 'en'; calendar?: ReturnType<typeof useReplyCalendar>;
+}) {
   const formatter = useMessageTimeFormat(language);
   const date = new Date(value ?? NaN);
   if (!value || !Number.isFinite(value) || Number.isNaN(date.getTime())) return null;
+  let prefix = '';
+  if (calendar && (value < calendar.today || value >= calendar.tomorrow)) {
+    prefix = value >= calendar.yesterday && value < calendar.today
+      ? (language === 'zh' ? '昨天 ' : 'Yesterday ')
+      : `${(date.getFullYear() === calendar.year ? calendar.monthDay : calendar.yearMonthDay).format(date)} `;
+  }
   return <time className="message-time" dateTime={date.toISOString()}>
-    {formatter.format(date)}
+    {prefix + formatter.format(date)}
   </time>;
 }
 
@@ -432,15 +475,17 @@ function ToolDetails({ className, stateKey, label, defaultExpanded = false, chil
   </details>;
 }
 
-export function MessageActions({ text, language, onError, timing, timestamp, copyLabel, children }: {
+export function MessageActions({ text, language, onError, timing, timestamp, calendarDate, copyLabel, children }: {
   text: string; language: 'zh' | 'en'; onError: Props['onError'];
-  timing?: ComponentProps<typeof ElapsedLabel>['timing']; timestamp?: number; copyLabel?: string; children?: ReactNode;
+  timing?: ComponentProps<typeof ElapsedLabel>['timing']; timestamp?: number; calendarDate?: boolean;
+  copyLabel?: string; children?: ReactNode;
 }) {
   return <footer className="message-actions assistant-actions">
     <CopyButton text={text} language={language} onError={onError} label={copyLabel}/>
     {children}
     <ElapsedLabel timing={timing} total language={language}/>
-    <Timestamp value={timestamp} language={language}/>
+    {calendarDate ? <ReplyCalendar.Consumer>{calendar => <Timestamp value={timestamp} language={language} calendar={calendar}/>}</ReplyCalendar.Consumer>
+      : <Timestamp value={timestamp} language={language}/>}
   </footer>;
 }
 
@@ -665,7 +710,7 @@ function HistoricalAgents({ count, stateKey, language, children, onLayoutChange 
           if (event.target === event.currentTarget && event.propertyName === 'grid-template-rows') props.onLayoutChange?.();
         } };
     };
-    const actions = !active && content.length > 0 && <MessageActions text={text} language={props.language} onError={props.onError}
+    const actions = !active && content.length > 0 && <MessageActions text={text} language={props.language} onError={props.onError} calendarDate
       timing={round ? undefined : [...items].reverse().find(item => item.message.desktopTiming)?.message.desktopTiming?.run} timestamp={stamp}>
       <button type="button" className="icon-button branch-action" aria-label={zh ? '从这里分支' : 'Branch from here'}
         data-tooltip={zh ? '从这里分支' : 'Branch from here'}
@@ -808,6 +853,7 @@ const UserMessage = memo(function UserMessage({ message, editState, setEditState
 });
 export function ConversationMessages(props: Props) {
   const timeFormat = useMessageTimeFormat(props.language);
+  const replyCalendar = useReplyCalendar(timeFormat);
   const { runtimeId, mediaSessionId } = props;
   const imageScope = useMemo(() => runtimeId && mediaSessionId ? { runtimeId, sessionId: mediaSessionId } : undefined, [runtimeId, mediaSessionId]);
   const interfaceSettings = useMemo(() => normalizeInterfaceSettings(props.interfaceSettings), [props.interfaceSettings]);
@@ -846,7 +892,7 @@ export function ConversationMessages(props: Props) {
   let userTimestamp: number | undefined;
   return <ConversationDiagramQuote.Provider value={props.onQuoteDiagram ? callbacks.onQuoteDiagram : undefined}>
     <ConversationImageScope.Provider value={imageScope}><MarkdownPreparation.Provider value={props.preparedMarkdown}><MessageTimeFormat.Provider value={timeFormat}>
-    <ConversationDisclosureFallback.Provider value={disclosureFallback}><ProcessPageMemory.Provider value={processPages}>{entries.map((entry, index) => {
+    <ReplyCalendar.Provider value={replyCalendar}><ConversationDisclosureFallback.Provider value={disclosureFallback}><ProcessPageMemory.Provider value={processPages}>{entries.map((entry, index) => {
     const shell = { ordinal: index, estimatedHeight: slots?.[index].height, focusEdge: visible.focusEdge(index),
       enterFrom: visible.enterFrom(index), language: props.language };
     if (entry.type === 'user') {
@@ -880,6 +926,6 @@ export function ConversationMessages(props: Props) {
       settledStatus={completedStatus ? <>{completedStatus}{settledStatus}</> : settledStatus}/>}
     </TranscriptArticle>;
   })}{props.settledStatus && !hasSettledFooter && <div className="working working-idle">{props.settledStatus}</div>}
-    </ProcessPageMemory.Provider></ConversationDisclosureFallback.Provider></MessageTimeFormat.Provider></MarkdownPreparation.Provider></ConversationImageScope.Provider>
+    </ProcessPageMemory.Provider></ConversationDisclosureFallback.Provider></ReplyCalendar.Provider></MessageTimeFormat.Provider></MarkdownPreparation.Provider></ConversationImageScope.Provider>
   </ConversationDiagramQuote.Provider>;
 }

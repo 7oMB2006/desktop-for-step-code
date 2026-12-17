@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, open, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, open, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -128,29 +128,32 @@ test('selected copy uses only the saved active path and preserves the clone meta
   const reply = (id: string, parentId: string) => ({
     ...message(id, parentId, id), message: { role: 'assistant', content: id },
   });
-  const { sessions, file } = await fixture(t, [
+  const { root, sessions, file } = await fixture(t, [
     header, message('a', null, 'first'), reply('old', 'a'), message('b', 'old', 'selected'),
     message('off-path', 'a', 'abandoned'), reply('latest', 'b'),
     { type: 'custom', id: 'leaf', parentId: 'latest', customType: 'fixture', data: {} },
   ]);
+  const alias = join(root, 'sessions-alias');
+  await symlink(sessions, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const [canonicalFile, canonicalSessions] = await Promise.all([realpath(file), realpath(sessions)]);
   const before = await readFile(file), targets: (string | null)[] = [];
   const branchRuntime = { ...upstream, SessionManager: {
     branchFromSnapshot(source: string, _cwd: string, output: string, records: unknown[], leaf: string | null) {
-      assert.equal(source, file);
-      assert.equal(output, sessions);
+      assert.equal(source, canonicalFile);
+      assert.equal(output, canonicalSessions);
       assert.deepEqual(records[0], header);
       targets.push(leaf);
       return { getSessionFile: () => join(sessions, 'branch.jsonl'), getSessionId: () => 'new-copy' };
     },
   } };
-  const request = { sessionPath: file, sessionId: header.id, cwd: header.cwd, leafId: 'leaf' };
-  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'clone', entryId: 'old' }), /latest/);
-  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'fork', entryId: 'off-path' }), /branch point/);
-  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'clone', entryId: 'latest', leafId: 'latest' }), /changed/);
+  const request = { sessionPath: join(alias, 'history.jsonl'), sessionId: header.id, cwd: header.cwd, leafId: 'leaf' };
+  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, alias, { ...request, kind: 'clone', entryId: 'old' }), /latest/);
+  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, alias, { ...request, kind: 'fork', entryId: 'off-path' }), /branch point/);
+  await assert.rejects(prepareSelectedSessionCopy(branchRuntime, alias, { ...request, kind: 'clone', entryId: 'latest', leafId: 'latest' }), /changed/);
   assert.deepEqual(targets, []);
-  assert.equal((await prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'clone', entryId: 'latest' })).id, 'new-copy');
-  await prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'fork', entryId: 'b' });
-  await prepareSelectedSessionCopy(branchRuntime, sessions, { ...request, kind: 'fork', entryId: 'a' });
+  assert.equal((await prepareSelectedSessionCopy(branchRuntime, alias, { ...request, kind: 'clone', entryId: 'latest' })).id, 'new-copy');
+  await prepareSelectedSessionCopy(branchRuntime, alias, { ...request, kind: 'fork', entryId: 'b' });
+  await prepareSelectedSessionCopy(branchRuntime, alias, { ...request, kind: 'fork', entryId: 'a' });
   assert.deepEqual(targets, ['leaf', 'old', null]);
   assert.deepEqual(await readFile(file), before);
 });

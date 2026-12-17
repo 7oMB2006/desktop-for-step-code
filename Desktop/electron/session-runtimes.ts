@@ -735,7 +735,9 @@ export class SessionRuntimes {
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
     activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true,
     savedSessionId?: string) {
-    const targetSessionId = savedSessionId ?? task?.sessionId ?? existing?.state?.sessionId ?? (branch?.kind === 'open-copy' ? branch.sessionId : undefined);
+    const copy = branch?.kind === 'open-copy' ? branch : undefined;
+    const expectedSavedId = savedSessionId ?? copy?.sessionId;
+    const targetSessionId = expectedSavedId ?? task?.sessionId ?? existing?.state?.sessionId;
     const assertTargetReleased = () => this.assertSessionReleased(targetSessionId, sessionPath);
     assertTargetReleased();
     const worker: SessionRuntime = existing ?? {
@@ -1058,9 +1060,11 @@ export class SessionRuntimes {
       };
       const systemPolicy = desktopSystemPolicy(cwd);
       assertTargetReleased();
-      const bound = !branch && transport.openBound && await transport.openBound({
+      // A prepared copy has its own saved identity. A branch operation on the
+      // source must not open a second resident writer for that source.
+      const bound = (!branch || copy) && transport.openBound && await transport.openBound({
         node, entry, cwd, env: startupEnv, runtimeId: worker.id, sessionFile: sessionPath,
-        sessionId: savedSessionId ?? existing?.state?.sessionId, systemPolicy,
+        sessionId: expectedSavedId ?? existing?.state?.sessionId, systemPolicy,
         remote: launch?.args.some(value => /[\\/]desktop-remote\.mjs$/.test(value)) ?? false,
       });
       this.assertStartupOwner(worker, transport);
@@ -1081,14 +1085,13 @@ export class SessionRuntimes {
       // A path is not proof of the history's identity. Do not bind tools or run
       // the opened hook on behalf of a substituted history.
       const assertSavedSession = (state?: RuntimeState) => {
-        if (savedSessionId !== undefined && state?.sessionId !== savedSessionId) throw new Error('Session history identity changed');
+        if (expectedSavedId !== undefined && state?.sessionId !== expectedSavedId)
+          throw new Error(copy ? 'Copied session identity changed' : 'Session history identity changed');
       };
-      if (savedSessionId !== undefined) assertSavedSession(bound ? core : await request('get_state'));
+      if (expectedSavedId !== undefined) assertSavedSession(bound ? core : await request('get_state'));
       if (branch) {
-        const sourceState = await request('get_state');
-        if (branch.kind === 'open-copy') {
-          if (sourceState.sessionId !== branch.sessionId) throw new Error('Copied session identity changed');
-        } else {
+        if (branch.kind !== 'open-copy') {
+          const sourceState = await request('get_state');
           const history = await request('get_entries');
           if (history.leafId !== branch.leafId) throw new Error('Session history changed; reopen it and try again');
           const selected = activeHistory(history.entries, history.leafId).find(item => item.id === branch.entryId);
@@ -1112,14 +1115,14 @@ export class SessionRuntimes {
       this.assertStartupOwner(worker, transport);
       const sessionRestoredAt = performance.now();
       progress('snapshot');
-      if (savedSessionId === undefined) worker.status = 'connected';
+      if (expectedSavedId === undefined) worker.status = 'connected';
       const state = await request('get_state');
       assertSavedSession(state);
       worker.status = 'connected';
       worker.state = state;
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
-      if (savedSessionId !== undefined) assertSavedSession(worker.state);
+      assertSavedSession(worker.state);
       if (verifiedTask) {
         const sessionId = worker.state?.sessionId;
         if (!sessionId || !task?.candidate && sessionId !== expectedTaskSession)

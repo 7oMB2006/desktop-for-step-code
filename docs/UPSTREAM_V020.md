@@ -550,7 +550,7 @@ samples; incomplete or skipped comparisons are not successful measurements.
 | --- | --- | --- |
 | Desktop, MiniChat, remote new or resume, LAN takeover | Electron `SessionRuntimes` in `main.ts` and `session-runtimes.ts`, conditionally backed by `ResidentRuntime`. Legacy has its own `RpcProcess`. Remote events have a separate broker/channel. | Main owns one writer per canonical session/workspace, and the request stays bound to the initiating principal, permission generation and exact lane. Cold read/preview or a channel handoff does not create another writer. |
 | Cron wake, management and recovery | `CronManagement`, `CronRecovery`, `CronSessionWake`, `CronWakeLaunches`; scoped Cron and recovery explicitly decline resident open. | Preserve schedule ownership, isolated environment, approval and touched session, including archived recovery. Acknowledgment loss is not evidence that a scheduled operation did not run. |
-| Fork, clone and open-copy | `SessionRuntimes` currently bypasses `openBound` when branching; offline `session-import.ts` is separate. | Reserve one writer before opening a new branch, validate the source leaf/project, keep source history immutable and retain explicit branch permissions. Offline import may inspect data, but must not execute prompts. |
+| Fork, clone and open-copy | A list-level branch is saved by `copy_session` before `SessionRuntimes` opens the new file by path and exact copy ID. An eligible resident transport can admit it directly; a selected-entry fork/clone still uses the dedicated read-only source route. Offline `session-import.ts` is separate. | Reserve one writer before opening a new branch, validate the source leaf/project, keep source history immutable and retain explicit branch permissions. Offline import may inspect data, but must not execute prompts. |
 | Plugin, MCP, browser and SDK | `capability-service.ts`, upstream native MCP, managed host broker, plugin WebUI and Playwright helpers. Current fallback includes unsupported plugin/legacy BVR and incompatible engine environments. | Scope reuse to identical trust, verified installation/configuration/credential identity and revocation epoch. Do not give plugin processes, reader workers or renderer access to arbitrary execution IPC. WebUI server, browser and transport helpers are not automatically agent executors. |
 | Background lanes and subagents | Upstream v018 background and subagent features, process containment and exact-turn RPC are integrated through patches; Desktop presents progress and approvals. | Propagate owner and invocation boundaries, independently stop one child, maintain exact turn/action provenance and disallow replay after an unknown result. Do not infer equivalent parent/child accounting from a title or PID. |
 | Admin, history/search, import, Hook workers | Separate `admin`/capability RPC, session history readers and offline import; Hook workers have their own lifecycle. | Enumerate each permitted write. Keep parsers, scanners and configuration readers separate from model execution and prevent them from becoming alternate session writers. |
@@ -634,12 +634,30 @@ cleanup, and local CI-policy tests passed 69 with 1 platform skip.
 
 ## Architecture work still gated
 
-Mode migration is not yet implemented. The old configuration switch, BVR and
-Cron exclusions, branch bypass, one-engine routing and Windows Job verifier
-are still in force. The cross-platform design must prove native descendant
+Mode migration is incomplete. The old configuration switch, BVR and Cron
+exclusions, selected-entry fork/clone bypass, one-engine routing and Windows
+Job verifier are still in force. The cross-platform design must prove native descendant
 containment and retirement on both OSes, and separately fence session revision,
 workspace, permission and principal. Generation numbers alone are not proof of
 these boundaries.
+
+The list-level branch now admits the independently created copy through the
+same saved-history path as other resident opens. A lost open reply fences
+the copied ID and file until verified retirement, not the source. Only an
+explicit resident decline allows the dedicated fallback. The existing Windows
+resident acceptance now right-clicks the session list and selects Branch:
+one unchanged resident host, no dedicated chat worker, exact legacy PNG and
+inherited permission, unchanged source file and no extra model request. Local
+evidence from the current source Electron build with staged v018 resident:
+`resident-prepared-image-branch-v018-source/result.json` (SHA-256
+`78a12b29fc55ba891cbd5eb59be9043f5d32bc8b228ab959deb3edb5b000ed65`).
+The same build with the public candidate runtime taken from unpacked Windows
+resources also passed (`resident-prepared-image-branch-public-runtime-source/result.json`,
+SHA-256 `ea40378fa484f296f942c6fbe19dcde5b9c75d544441e4c0f7a2248dac2d4c00`).
+Neither run launches the packaged Electron executable or qualifies
+selected-entry branching, matched performance, or full profile rollback.
+The same case runs in the existing Windows packaged evaluation and resident
+verification, without changing either pin.
 
 ### Darwin resident ownership qualification
 
@@ -719,6 +737,45 @@ descendant termination, not merely the disappearance of a host process.
 Then test real Darwin tool, filesystem, plugin, browser and credential parity
 before positive package admission. This is a qualification plan, not a
 decision to replace native Darwin tools with Linux guest tools.
+
+On head `824bd1995d2dfa7c2930d3d4488189aa83ff50bf`, ARM64 candidate run
+`49968154117`, job `154019628278`, artifact `17077332296`, still recorded
+`VZVirtualMachine.isSupported == false`, the detached descendant's response,
+and all three packaged refusal cases. Production macOS `49968154079` passed
+all three groups and promotion on v018. Neither result changes the gate.
+
+For a Virtualization.framework qualification, use a separate lifecycle owner
+that owns the `VZVirtualMachine` instance and outlives the Desktop controller.
+`requestStop()` asks the guest to stop; it is not a retirement result.
+Use `stop(completionHandler:)` only when `canStop` permits it, and observe
+the final VM state from the retained owner. Separately, the authoritative
+host-store writer must fence the
+exact session and generation at commit, drain old admitted operations, and
+deny new ownership while the previous outcome or VM retirement is unknown.
+Do not give the guest, plugin or bridge an alternate write path to the store.
+An owner crash is a separate case: a lost client or owner channel, an
+elapsed timeout, or an unavailable VM state query is not a stopped-state
+receipt. Acceptance must kill the controller, then the lifecycle owner in a
+separate run, keep a descendant active until teardown, issue old and new
+writes during revocation, and prove no old write can succeed after the
+replacement is admitted. Also demonstrate independent stop with a peer
+still active: stopping one VM does not establish independent stop for several
+unrestricted lanes sharing that VM. Measure the isolation design against
+the existing concurrency and resource budget before selecting it.
+If the backend cannot supply independent retirement evidence
+after owner loss, leave that owner quarantined and do not admit a positive
+Darwin package.
+
+The short qualification needs an approved non-daily Apple-silicon host with
+a supported macOS version, a real `isSupported == true` result, a disposable
+Darwin guest, signing for the virtualization-entitled controller, and
+isolated storage and loopback fixtures (no personal account or shared writable
+store). The subsequent continuous gate needs a Windows x64 and a Darwin
+ARM64 native test host, each reserved for setup, an uninterrupted 24-hour
+run and teardown, with no sleep/reboot and with telemetry and exact
+package identities retained. The Darwin host must support the selected
+backend for this gate. Hosted runner capability probes and chained shorter
+jobs cannot provide that evidence.
 
 Until that boundary is available, macOS packaged resident approval,
 independent stop, crash and normal-exit reclamation and no-replay

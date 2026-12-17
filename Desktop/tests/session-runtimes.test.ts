@@ -2699,6 +2699,72 @@ test('prepared copies reject a mismatched saved identity without replacing the a
   await pool.stopAll();
 });
 
+for (const outcome of ['opened', 'declined', 'substituted', 'unknown'] as const) {
+  test(`a prepared copy preserves resident admission and fallback rules: ${outcome}`, async () => {
+    const sourcePath = resolve('source.jsonl'), copyPath = resolve('copy.jsonl');
+    const transports: Transport[] = [], writes: string[] = [], opened: string[] = [];
+    let retire!: () => void;
+    const residentRetired = new Promise<void>(resolve => { retire = resolve; });
+    const pool = new SessionRuntimes(() => {}, receive => {
+      const transport = new Transport(receive, transports.length ? 'copy' : 'source');
+      transports.push(transport);
+      if (transports.length !== 2) return transport;
+      const request = transport.request.bind(transport);
+      return Object.assign(transport, {
+        residentRetired,
+        openBound: async (input: { sessionFile?: string; sessionId?: string }) => {
+          assert.equal(input.sessionFile, copyPath);
+          assert.equal(input.sessionId, 'copy');
+          if (outcome === 'unknown') throw new Error('Copy open reply lost');
+          return outcome !== 'declined';
+        },
+        request: async (type: string, args?: Record<string, unknown>) => {
+          if (type === 'get_state' && outcome === 'substituted') return { sessionId: 'source', sessionFile: sourcePath };
+          if (type === 'get_commands') return { commands: [{ name: 'permissions', source: 'extension' }] };
+          if (type === 'prompt') writes.push(String(args?.message));
+          if (type === 'set_session_name') writes.push(String(args?.name));
+          return request(type, args);
+        },
+        stop: async () => {
+          if (outcome === 'unknown') throw new Error('Copy release unconfirmed');
+          transport.stopped = true;
+        },
+      });
+    }, { desktopHookOpened: worker => { opened.push(worker.state!.sessionId!); } });
+    try {
+      const source = await pool.open('node', 'step', 'workspace', {}, sourcePath);
+      const admission = pool.open('node', 'step', 'workspace', {}, copyPath,
+        { kind: 'open-copy', sessionId: 'copy', name: 'Copied name', permissionPreset: 'approve-for-me' });
+      if (outcome === 'opened' || outcome === 'declined') {
+        const copy = await admission;
+        assert.equal(pool.active, copy);
+        assert.equal(copy.state?.sessionId, 'copy');
+        assert.deepEqual(writes, ['/permissions approve-for-me', 'Copied name']);
+        assert.deepEqual(opened, ['source', 'copy']);
+      } else {
+        await assert.rejects(admission, outcome === 'unknown' ? /release unconfirmed/ : /identity changed/);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(opened, ['source']);
+        assert.equal(pool.active, source);
+        if (outcome === 'unknown') {
+          assert.equal(pool.hasSessionRetirement(undefined, copyPath), true);
+          assert.equal(pool.hasSessionRetirement('copy'), true);
+          assert.equal(pool.hasSessionRetirement('source', sourcePath), false);
+          await assert.rejects(pool.prepareSaved('node', 'step', 'workspace', {}, { id: 'copy', path: copyPath }),
+            /runtime-cleanup-unconfirmed/);
+          assert.equal(transports.length, 2);
+          retire();
+          await residentRetired;
+          assert.equal(pool.hasSessionRetirement('copy', copyPath), false);
+        } else assert.equal(transports[1].stopped, true);
+      }
+      assert.equal(transports[1].startArgs.length > 0, outcome === 'declined');
+      assert.equal(transports[1].calls.includes('switch_session'), outcome === 'declined');
+      assert.equal(transports[0].stopped, false);
+    } finally { await pool.stopAll(); }
+  });
+}
+
 test('fork prepares a new empty route without the selected question or answer', async () => {
   const { pool, transports } = branchFixture();
   const source = await pool.open('node', 'step', 'cwd', {});

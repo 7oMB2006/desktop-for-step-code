@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -46,6 +47,9 @@ const root = join(profile, 'step-runtime');
 const sessions = join(root, 'sessions');
 const projects = { a: join(profile, 'project-a'), b: join(profile, 'project-b') };
 const requests = [], streams = new Map(), disconnected = new Set(), pageErrors = [];
+const image = { type: 'image', mimeType: 'image/png',
+  data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' };
+const imageHash = createHash('sha256').update(Buffer.from(image.data, 'base64')).digest('hex');
 let providerError;
 const chunk = (delta, finishReason = null) => `data: ${JSON.stringify({
   id: 'resident-isolation', object: 'chat.completion.chunk', created: 1, model: 'fixture',
@@ -97,7 +101,8 @@ try {
     await writeFile(join(sessions, `isolation-${lane}.jsonl`), [
       { type: 'session', version: 3, id: `isolation-${lane}`, cwd, timestamp },
       { type: 'message', id: `seed-${lane}`, parentId: null, timestamp,
-        message: { role: 'user', content: `Seed for project ${lane}`, timestamp: Date.now() } },
+        message: { role: 'user', content: lane === 'b' ? [{ type: 'text', text: `Seed for project ${lane}` }, image]
+          : `Seed for project ${lane}`, timestamp: Date.now() } },
     ].map(value => JSON.stringify(value)).join('\n') + '\n');
   }
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
@@ -109,7 +114,7 @@ try {
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
-    apiKey: 'local-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 2048 }],
+    apiKey: 'local-only', models: [{ id: 'fixture', name: 'Fixture', contextWindow: 32768, maxTokens: 2048, input: ['text', 'image'] }],
   } } }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(path|pathext|windir|systemroot|systemdrive|comspec|programfiles(?:\(x86\))?|programw6432|processor_architecture)$/i.test(key)));
@@ -222,12 +227,36 @@ try {
     proveResident();
     assert.equal(requests.length, 3, 'History switches do not execute new turns');
   }
+  phase = 'branch a saved session through the session list';
+  const source = await select('b');
+  const sourceFile = join(sessions, 'isolation-b.jsonl');
+  const beforeBranch = await readFile(sourceFile);
+  const sourceRow = page.locator('[data-reorder-kind="session"][data-reorder-id="isolation-b"]');
+  await sourceRow.locator('button').first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Branch', exact: true }).click();
+  const copy = await waitForSessionFixtureSnapshot(page, value => value.state?.sessionId
+    && !['isolation-a', 'isolation-b'].includes(value.state.sessionId), 'the new saved branch');
+  const readyCopy = await waitForSessionFixtureTools(page, copy.runtimeId);
+  assert.notEqual(readyCopy.runtimeId, source.runtimeId);
+  assert.equal(readyCopy.permissionPreset, 'approve-for-me');
+  assert.match(readyCopy.state.sessionName, /branch$/);
+  assert.notEqual(await realpath(readyCopy.state.sessionFile), await realpath(sourceFile));
+  assert.deepEqual(readyCopy.messages.map(content), source.messages.map(content));
+  const copiedImages = readyCopy.messages.flatMap(message => Array.isArray(message.content)
+    ? message.content.filter(block => block.type === 'image') : []);
+  assert.deepEqual(copiedImages, [image], 'The branch must preserve the legacy image bytes and MIME type');
+  assert.deepEqual(await readFile(sourceFile), beforeBranch, 'Branch creation changed the source history');
+  assert.equal((await select('b')).runtimeId, source.runtimeId);
+  proveResident();
+  assert.equal(requests.length, 3, 'Creating a branch must not execute a model turn');
   await assertBackground();
   assert.deepEqual(pageErrors, []);
   assert.equal(providerError, undefined);
   receipt = { mode: owner.packaged ? 'packaged' : 'source', packageSource, hostPid, projects: Object.keys(projects),
     backgroundWindow: true, switches, requests, wrongLaneApprovalRejected: true,
-    onlyAWasInterrupted: true, peerCompleted: true, dedicatedWorkers: 0 };
+    onlyAWasInterrupted: true, peerCompleted: true, dedicatedWorkers: 0,
+    residentBranch: { sourceId: source.state.sessionId, copyId: readyCopy.state.sessionId,
+      sourceBytesUnchanged: true, permissionPreset: readyCopy.permissionPreset, legacyImageSha256: imageHash } };
 } catch (error) {
   console.error(`Resident isolation failed during ${phase}:`, error);
   await page?.screenshot({ path: join(evidence, 'failure.png'), timeout: 5000 }).catch(() => {});

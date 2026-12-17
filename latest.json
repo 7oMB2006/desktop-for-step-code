@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "7oMB2006/desktop-for-step-code",
-  "generatedAt": "2026-12-01T08:05:48.773Z",
+  "generatedAt": "2026-12-17T11:55:58.857Z",
   "channels": {
     "stable": {
       "version": "1.0.5",
@@ -19,17 +19,17 @@
       }
     },
     "preview": {
-      "version": "1.0.5",
-      "tag": "v1.0.5",
-      "name": "v1.0.5 (Windows x64)",
-      "prerelease": false,
-      "notes": "# Desktop for Step Code 1.0.5\r\n\r\n相对上一稳定版 `1.0.4` 的更新：\r\n\r\n- **会话标签**：在侧栏右键菜单快速添加或取消标签，常用和最近使用的标签可直接点选。「更多」提供完整预设和自定义 Emoji；红、黄、绿也可作为手动状态。标签显示在原状态图标列，不挤占标题；可在会话搜索中按标签筛选，默认列表顺序不变。\r\n- **迁移中心**：按来源选择 Step Code、Codex、Claude Code、OpenCode、DSH 或 ZCode，再勾选要扫描的会话、Skills 或两者。也可从旧 Desktop for Step Code 资料导入会话。迁移创建 Desktop 副本，不改动来源；Windows 可以手动选择已经可访问的 WSL 位置。\r\n- **批量迁移 Skills**：预览文档及附属文件，遇到同名可改名或跳过；导入后默认停用。「预览下一项」复用审批按钮的流动高亮，并遵循减少动态效果设置。MCP、全局指令和子代理不在迁移范围。\r\n- **Remote 与飞书**：空闲的 Remote 会话可在本地运行时维护时让行；改进飞书转发期间的账号切换保护。浏览器预览工具优先使用内置浏览器。\r\n\r\n## 安装与平台\n\n- **Windows x64**：下载 `Desktop.for.Step.Code.Setup.1.0.5.exe`。已从公开版 `1.0.4` 验证覆盖安装，无需先卸载。安装器未签名，Windows 可能显示 SmartScreen 提示。校验值见 `SHA256SUMS.txt`。\n- **macOS Apple Silicon**：本版不提供 macOS 安装包，继续使用 `v1.0.4`。\n\n发布源码对应 `a6d6a6577f5abdde2aa396b330cb02ff2eda1efe`。Windows 安装器实际构建自 `53165075ca127a6ec88f203f11a4eff0e7f046c5`；两者只差三个验收脚本与 `TODO.md`。本次发布沿用覆盖验收的原安装器。\r\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.0.5",
-      "publishedAt": "2026-12-01T08:04:56Z",
+      "version": "1.1.0-preview.1",
+      "tag": "v1.1.0-preview.1",
+      "name": "v1.1.0-preview.1 (Windows x64)",
+      "prerelease": true,
+      "notes": "**1.1.0 首个预览版，面向 Windows x64。** 相比 v1.0.5，你可以用独立 Git 工作区并行尝试不同方案，边聊边对照文档，也可以在同一局域网内用手机浏览器继续会话。\r\n\r\n## 新功能\r\n\r\n- **Step Code 0.2.0**：内置运行时升级。Step 模型服务繁忙并要求等待时，支持请求排队。单条消息开头可以连续使用多条 Skill 指令。\r\n- **局域网远程访问**：用手机浏览器查看会话、发送消息、回答 Agent 提问和处理权限审批。任务仍在电脑上运行，请保持桌面端在线。局域网访问默认关闭，在「远程访问 → 局域网访问 → 高级：浏览器与自备证书」导入手机浏览器信任的 HTTPS 证书及对应私钥后即可配对。电脑端批准后，设备可访问整个工作台，包括独立会话和后续新增的项目；你可以随时撤销授权。\r\n- **OpenCode Go**：新增订阅接入预设，可使用 Go 订阅 API Key 测试连接并选择模型。\r\n- **Command Code**：新增 Chat Completions、OpenAI Responses 和 Anthropic Messages 三种接入预设，可按服务端提供的模型列表导入模型。\r\n- **Step 5**：国内 Step Plan 账户的模型列表包含正式版 Step 5 时，可直接选择使用。用量工作台新增 Credit 和费用估算，实际扣费以账单为准。\r\n- **独立 Git 工作区**：在受信任的 Git 项目中，可为任务单独创建分支和工作目录。新工作区从当前提交开始，不带入未提交的改动。重新打开会话时仍回到原工作区。\r\n- **多目录项目**：一个项目可设置主目录和多个附加目录，方便在同一会话中引用分开存放的前端、后端和文档。调整目录配置不会迁移旧会话的工作目录。\r\n- **StepPage 站点工作台**：支持搜索站点、查看历史版本、切换桌面和手机布局预览。新建或修改站点时会创建独立会话草稿，确认后再发送。\r\n- **文件预览**：支持将文件拖入右侧栏，在多个标签页间切换并保留各自的阅读位置。新增 DOCX 离线只读预览，Windows 下可用 `Ctrl + 鼠标滚轮` 缩放文本。\r\n- **内置浏览器交互**：普通权限下，共享网页仅供 Agent 查看。在「完全访问」模式下，Agent 可以在你明确分享给当前会话的标签页和站点内点击、填写表单。提交表单仍需你的授权。\r\n- **子代理**：个人子代理支持中文显示名，可按名称调用，遇到重名时由你选择。内置和自定义子代理共用模型选择列表，可分别指定模型。\r\n- **超长粘贴**：粘贴日志或代码时，如果会超出正文上限，本次粘贴的内容会自动转为本地 TXT 附件，保留已有草稿和引用。支持预览、移除和排队发送，自动转换上限为 1 MiB。\r\n- **自定义右侧栏**：可以隐藏不常用的入口，用拖拽或键盘调整顺序，重启后保留布局。\r\n\r\n## 性能优化\r\n\r\n- **Windows 常驻运行时**：多个会话可以复用同一个 Step Code 进程，减少重复启动。常驻模式下也可以从指定消息创建分支，保留原会话和历史图片。\r\n- **会话切换**：重新打开尚未加载的会话时，先显示历史正文、模型和权限状态，减少等待时的空白。目标会话无需等待其他会话完成插件连接。\r\n- **长会话渲染**：按可视范围分段渲染历史消息，减少打开上下文侧栏时的渲染开销。迁入的工具记录单独收纳，展开较长的执行过程后可直接在底部收起。\r\n- **上下文压缩**：长对话压缩时保留更多用户原话和工具执行记录，帮助 Agent 记住已有要求和完成的步骤，减少重复工作。\r\n\r\n## 插件开发\r\n\r\n- **Desktop Hooks v1**：支持监听任务事件、运行自动化脚本和同步干预执行过程。运行时操作需要单独授权。\r\n- **自定义前端**：支持随包提供离线 HTML、CSS 和 JavaScript，界面可在会话专属右侧栏、独立窗口或 Windows 透明浮窗中打开。\r\n- **右侧栏入口**：开发者可声明自定义入口，用户可自行固定和排序。右侧栏页面不占用内置浏览器，页面状态按会话隔离。\r\n- **托管 WebUI**：支持从详情页打开由桌面端托管的 Web 界面，由宿主管理服务的启动与关闭。\r\n- **宿主账户与 Agent 交互**：前端经授权后可以调用宿主开放的账户能力，并与 Agent 双向传递消息。\r\n\r\n## 问题修复\r\n\r\n- 修复插件更新或卸载后部分会话无法恢复，以及会话已重新连接但更新详情仍显示「未恢复」的问题。\r\n- 修复较大的 ZCode 会话库无法迁移的问题。\r\n- 修正部分供应商的连接测试和模型识别。子代理指定的模型不可用时会明确报错，不会自动切换到其他模型。\r\n- 修正部分本地用量统计偏差。回复时间按本地日期显示，便于区分今天、昨天和更早的消息。\r\n- 修复聊天输入框焦点和快捷键交互问题，切换会话期间也会保留「完全访问」的黄色提示。\r\n- 完善插件卸载流程：可预约在会话空闲后卸载；前端服务仍在运行时，可在同一确认框内关闭服务并卸载。\r\n\r\n---\r\n\r\n**安装与反馈**：下载下方的 `Desktop.for.Step.Code.Setup.1.1.0-preview.1.exe` 即可试用。稳定版仍为 v1.0.5，本次不附 macOS 安装包或 Android APK。\r\n\r\n这是社区构建，内置运行时基于 Step Code 公开源码 `e1f1f19` 和 DFSC 补丁构建。Windows 安装器未签名，系统可能显示 SmartScreen 提示。可用附件 `SHA256SUMS.txt` 核对下载文件。\r\n\r\n欢迎在 Issues 反馈问题。请附上复现步骤和「设置 → 关于」中的版本信息，注意隐去密钥和私人对话。\r\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.1.0-preview.1",
+      "publishedAt": "2026-12-17T11:55:41Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.0.5.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.0.5/Desktop.for.Step.Code.Setup.1.0.5.exe",
-        "size": 166045995,
+        "name": "Desktop.for.Step.Code.Setup.1.1.0-preview.1.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.1.0-preview.1/Desktop.for.Step.Code.Setup.1.1.0-preview.1.exe",
+        "size": 160748968,
         "inApp": true
       }
     }

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Check, ImageOff, ImagePlus, LoaderCircle, RotateCcw, Trash2 } from 'lucide-react';
+import { Check, Film, ImageOff, ImagePlus, LoaderCircle, RotateCcw, Trash2 } from 'lucide-react';
 import type { DesktopBridge } from './contracts';
 import { DEFAULT_BACKGROUND_OPTIONS, type BackgroundOptions, type CustomBackgroundState } from './custom-background';
 import { hasStellarUi, resolveThemeBackground, type ThemeImage, type ThemePack } from './theme-packs';
@@ -9,8 +9,10 @@ export interface CustomBackgroundBridge {
   customBackgroundState(): Promise<CustomBackgroundState>;
   customBackgroundImage(revision: string): Promise<ThemeImage>;
   customBackgroundImport(): Promise<CustomBackgroundState | null>;
-  customBackgroundSave(input: { patch: Partial<BackgroundOptions> }): Promise<CustomBackgroundState>;
+  customBackgroundSave(input: { patch: Partial<BackgroundOptions>; pluginRevision?: string }): Promise<CustomBackgroundState>;
   customBackgroundRemove(): Promise<CustomBackgroundState>;
+  pluginBackgroundImage?: DesktopBridge['pluginBackgroundImage'];
+  pluginBackgroundRestore?: DesktopBridge['pluginBackgroundRestore'];
   onEvent?: DesktopBridge['onEvent'];
 }
 
@@ -40,7 +42,7 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
   const removeDialog = useRef<HTMLDialogElement>(null), removeTrigger = useRef<HTMLButtonElement>(null);
   callbacks.current = { onChanged, onPending };
   const install = (value: CustomBackgroundState) => {
-    current.current = value; draft.current = { ...value.options };
+    current.current = value; draft.current = { ...(value.plugin?.options ?? value.options) };
     setState(value); setOptions(draft.current);
     callbacks.current.onChanged?.(value);
   };
@@ -101,15 +103,17 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
       install(event.state as CustomBackgroundState); setSaved(false);
     }
   }), [bridge]);
-  const revision = state?.image?.revision;
+  const plugin = state?.plugin;
+  const revision = plugin?.kind === 'image' ? plugin.revision : plugin ? undefined : state?.image?.revision;
   useEffect(() => {
     let valid = true;
     setImage(undefined); setImageFailed(false);
-    if (revision) void bridge.customBackgroundImage(revision).then(value => {
+    const load = plugin ? bridge.pluginBackgroundImage : bridge.customBackgroundImage;
+    if (revision && load) void load(revision).then(value => {
       if (valid) setImage(value);
     }).catch(() => { if (valid) setImageFailed(true); });
     return () => { valid = false; };
-  }, [bridge, revision]);
+  }, [bridge, revision, Boolean(plugin)]);
   useEffect(() => {
     if (confirmRemove && visible) removeDialog.current?.showModal();
     else if (removeDialog.current?.open) {
@@ -124,12 +128,14 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
     const value = current.current;
     if (!value?.available || operation.current || busy) return;
     if (patch) stage(patch);
-    const changed = difference(draft.current, value.options);
-    if (Object.keys(changed).length) void perform('save', () => bridge.customBackgroundSave({ patch: changed }));
+    const changed = difference(draft.current, value.plugin?.options ?? value.options);
+    if (Object.keys(changed).length) void perform('save', () => bridge.customBackgroundSave({
+      patch: changed, ...(value.plugin && { pluginRevision: value.plugin.revision }),
+    }));
   };
   const locked = busy || pending || !state?.available;
-  const blocked = Boolean(options.enabled && state?.image && themePack && resolveThemeBackground(themePack, 'image-v1').blocked);
-  const hasImage = Boolean(state?.image);
+  const blocked = Boolean(!plugin && options.enabled && state?.image && themePack && resolveThemeBackground(themePack, 'image-v1').blocked);
+  const hasImage = Boolean(plugin || state?.image);
   const slider = (key: Exclude<keyof BackgroundOptions, 'enabled' | 'fit'>, label: string, min: number, max: number, unit: string) =>
     <label className="custom-background-slider" key={key} htmlFor={`${id}-${key}`}>
       <span><span>{label}</span><output>{options[key]}{unit}</output></span>
@@ -144,29 +150,33 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
       {error && <button type="button" disabled={pending || busy} onClick={() => void read()}>{t('重新读取', 'Reload')}</button>}
     </div> : <>
       <div className="custom-background-heading">
-        <h3>{t('本机图片', 'Local image')}</h3>
+        <h3>{plugin ? t('插件背景', 'Plugin background') : t('本机图片', 'Local image')}</h3>
+        {!plugin &&
         <label className="custom-background-enabled"><span>{t('启用背景', 'Enable background')}</span>
           <input type="checkbox" checked={options.enabled} disabled={locked || !hasImage}
-            onChange={event => commit({ enabled: event.target.checked })}/></label>
+            onChange={event => commit({ enabled: event.target.checked })}/></label>}
       </div>
       <div className="custom-background-preview" aria-label={t('背景预览', 'Background preview')}>
         {image && !imageFailed ? <img src={image.dataUrl} alt="" draggable={false} onError={() => setImageFailed(true)}
           style={{ objectFit: options.fit, objectPosition: `${options.positionX}% ${options.positionY}%`, transform: `scale(${options.zoom / 100})`,
             transformOrigin: `${options.positionX}% ${options.positionY}%`,
             filter: `brightness(${options.brightness / 100}) blur(${options.blur}px)` }}/>
-          : <div className="custom-background-empty"><ImageOff size={24}/><span>{imageFailed ? t('图片暂不可用', 'Image unavailable')
-            : hasImage ? t('正在读取图片…', 'Loading image…') : t('尚未选择图片', 'No image selected')}</span></div>}
+          : plugin?.kind === 'video' ? <div className="custom-background-empty"><Film size={24}/><span>MP4</span></div>
+            : <div className="custom-background-empty"><ImageOff size={24}/><span>{imageFailed ? t('图片暂不可用', 'Image unavailable')
+              : hasImage ? t('正在读取图片…', 'Loading image…') : t('尚未选择图片', 'No image selected')}</span></div>}
       </div>
       <div className="custom-background-image-row">
-        <span className="custom-background-dimensions">{state.image ? `${state.image.width} × ${state.image.height}` : 'PNG / JPEG'}</span>
-        <div><button type="button" className="icon-button" disabled={locked} aria-label={t('导入背景图片', 'Import background image')}
+        <span className="custom-background-dimensions" style={plugin ? { overflowWrap: 'anywhere' } : undefined}>{plugin?.title
+          ?? (state.image ? `${state.image.width} × ${state.image.height}` : 'PNG / JPEG')}</span>
+        {!plugin && <div><button type="button" className="icon-button" disabled={locked} aria-label={t('导入背景图片', 'Import background image')}
           data-tooltip={t('导入背景图片', 'Import background image')}
           onClick={() => void perform('import', () => bridge.customBackgroundImport())}><ImagePlus size={17}/></button>
           <button ref={removeTrigger} type="button" className="icon-button" disabled={locked || !hasImage} aria-label={t('删除背景图片', 'Delete background image')}
-            data-tooltip={t('删除背景图片', 'Delete background image')} onClick={() => setConfirmRemove(true)}><Trash2 size={16}/></button></div>
+            data-tooltip={t('删除背景图片', 'Delete background image')} onClick={() => setConfirmRemove(true)}><Trash2 size={16}/></button></div>}
       </div>
       <div className="custom-background-status" role="status">
         {!state.available ? t('背景设置暂不可用。', 'Background settings are unavailable.')
+          : plugin ? <><Check size={13}/>{t('正在使用插件背景', 'Plugin background active')}</>
           : blocked ? t('当前主题不接受替换，图片和调节已保留。', 'This theme does not accept a replacement. Your image and adjustments are kept.')
             : state.issue === 'storage' ? t('本机背景存储暂不可用。', 'Local background storage is unavailable.')
               : state.issue || imageFailed ? t('图片不可用，请重新导入。', 'The image is unavailable. Import it again.')
@@ -201,7 +211,12 @@ export function CustomBackgroundSettings({ bridge, language, visible, busy = fal
           </div>
         </fieldset>
         <div className="custom-background-actions">
-          <button type="button" onClick={() => commit({ enabled: false })} disabled={!options.enabled}><RotateCcw size={14}/>{t('跟随主题', 'Follow theme')}</button>
+          {plugin
+            ? <button type="button" onClick={() => void perform('save', () => bridge.pluginBackgroundRestore
+              ? bridge.pluginBackgroundRestore(plugin.revision) : bridge.customBackgroundSave({
+                patch: { enabled: false }, pluginRevision: plugin.revision,
+              }))}><RotateCcw size={14}/>{t('恢复原背景', 'Restore background')}</button>
+            : <button type="button" onClick={() => commit({ enabled: false })} disabled={!options.enabled}><RotateCcw size={14}/>{t('跟随主题', 'Follow theme')}</button>}
           <button type="button" className="icon-button" aria-label={t('重置背景调节', 'Reset background adjustments')}
             data-tooltip={t('重置背景调节', 'Reset background adjustments')}
             onClick={() => commit({ ...DEFAULT_BACKGROUND_OPTIONS, enabled: options.enabled })}><RotateCcw size={15}/></button>

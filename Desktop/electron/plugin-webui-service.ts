@@ -1,16 +1,18 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rmdir } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 import { optionalFile, plainFile, writePrivateData } from './plugin-files.mjs';
 import { issuePluginWebuiTicket } from './plugin-webui-launch';
 import { capabilityFailureCode } from './capability-failure.mjs';
+import type { BackgroundSource } from './plugin-background';
 
 type Target = { id: string; instance: string; fingerprint: string; root: string; port: number; entry: string;
+  background?: boolean;
   settings?: { protocol: string; request: (body: unknown, alive: () => boolean) => Promise<unknown> } };
-type Service = { target: Target; port: number; key: Buffer; child: ChildProcess; exited: Promise<void> };
+type Service = { target: Target; port: number; key: Buffer; child: ChildProcess; exited: Promise<void>; background?: BackgroundSource };
 const fail = (code: string) => new Error(`capability:${code}`);
 const validPort = (port: unknown): port is number => typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
 const validInstance = (value: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(value);
@@ -38,7 +40,7 @@ export class PluginWebuiServices {
   private readonly active = new Map<string, Service>();
   private readonly owned = new Set<Service>();
   constructor(private readonly root: string, private readonly node: string,
-    private readonly onExit?: (instance: string, port: number) => void) {}
+    private readonly onExit?: (instance: string, port: number, background?: BackgroundSource) => void) {}
 
   private directory(instance: string) {
     if (!validInstance(instance)) throw fail('stale');
@@ -64,7 +66,8 @@ export class PluginWebuiServices {
   async ticket(instance: string, fingerprint: string) {
     const service = this.current(instance, fingerprint);
     if (!service) return;
-    return { port: service.port, ticket: await issuePluginWebuiTicket(instance, service.port, service.key) };
+    return { port: service.port, ticket: await issuePluginWebuiTicket(instance, service.port, service.key),
+      backgroundSource: service.background };
   }
 
   assertUnused(id: string) {
@@ -97,6 +100,8 @@ export class PluginWebuiServices {
     const allowed = /^(?:systemroot|windir|path|tmp|temp|tmpdir|lang|lc_all|lc_ctype)$/iu;
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name)));
     const key = randomBytes(32);
+    const directory = target.background ? await mkdtemp(join(profile, 'background-offers-')) : undefined;
+    const identity = directory ? await lstat(directory) : undefined;
     const child = spawn(this.node, [join(target.root, target.entry), '--dfsc-managed', '--port', String(port), '--profile', profile], {
       cwd: target.root, windowsHide: true, env: { ...env, HOME: this.root, USERPROFILE: this.root },
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
@@ -105,7 +110,18 @@ export class PluginWebuiServices {
       child.once('exit', () => resolve());
       child.on('error', () => { if (child.pid === undefined) resolve(); });
     });
-    const service = { child, target, port, key, exited };
+    const service: Service = { child, target, port, key, exited };
+    if (directory && identity) {
+      const seen = new Set<string>();
+      const current = () => this.active.get(target.instance) === service
+        && child.connected && child.exitCode === null && child.signalCode === null;
+      service.background = { pluginId: target.id, current, claim: offer => {
+        if (!current() || seen.has(offer)) throw fail('stale');
+        if (seen.size >= 512) throw fail('busy');
+        seen.add(offer);
+        return { directory, identity };
+      } };
+    }
     this.owned.add(service);
     child.on('error', () => {});
     if (target.settings) {
@@ -127,9 +143,10 @@ export class PluginWebuiServices {
     }
     void exited.then(() => {
       this.owned.delete(service);
+      if (directory) void rmdir(directory).catch(() => {});
       if (this.active.get(target.instance) === service) {
         this.active.delete(target.instance);
-        this.onExit?.(target.instance, port);
+        this.onExit?.(target.instance, port, service.background);
       }
     });
     try {
@@ -150,7 +167,8 @@ export class PluginWebuiServices {
         child.on('message', reply);
         void exited.then(startupError);
         child.send({ type: 'dfsc-webui-init', instance: target.instance, fingerprint: target.fingerprint,
-          key: key.toString('base64url'), ...(target.settings ? { settings: target.settings.protocol } : {}) },
+          key: key.toString('base64url'), ...(target.settings ? { settings: target.settings.protocol } : {}),
+          ...(directory && { backgroundOffers: directory }) },
         error => { if (error) startupError(); });
       });
       // Verify the actual HTTP listener, not just a claim on the child channel.

@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; font: 14px/1.45 system-ui, sans-serif; }
+body { margin: 0; padding: 16px; background: Canvas; color: CanvasText; }
+header, .actions { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+h1, h2 { margin: 0; overflow-wrap: anywhere; }
+h1 { font-size: 18px; }
+h2 { font-size: 15px; }
+label { margin-block: 12px; display: grid; gap: 5px; }
+input, button { font: inherit; padding: 6px 9px; border: 1px solid color-mix(in srgb, CanvasText 24%, Canvas); border-radius: 5px; }
+button:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+[hidden] { display: none !important; }
+#preview { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: color-mix(in srgb, CanvasText 8%, Canvas); }
+#selection { display: grid; gap: 8px; border-block: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); padding-block: 12px; }
+#items { padding: 0; margin: 0; list-style: none; }
+#items button { display: block; width: 100%; border-width: 0 0 1px; border-radius: 0; text-align: start; background: Canvas; overflow-wrap: anywhere; }
+#items button[aria-pressed="true"] { background: color-mix(in srgb, Highlight 18%, Canvas); }
+#apply { background: Highlight; color: HighlightText; }

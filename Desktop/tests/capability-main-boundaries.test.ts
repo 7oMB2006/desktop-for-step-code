@@ -6,12 +6,14 @@ import { CapabilityGate } from '../electron/capability-gate';
 import type { CapabilityPolicy } from '../electron/capability-policy';
 import { capabilityFailureCode, capabilityFailureDetails } from '../electron/capability-failure.mjs';
 import { CapabilityService } from '../electron/capability-service';
+import { PluginBackground } from '../electron/plugin-background';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
 import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, registeredWorkspace, removeWorkspace, sessionProject,
   workspaceKey } from '../electron/workspace-management';
 import { projectSourceFolders } from '../src/project-source-folders';
+import { DEFAULT_BACKGROUND_OPTIONS } from '../src/custom-background';
 import { resolveTheme } from '../src/theme';
 import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
@@ -570,7 +572,8 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     && node.expression.text === 'pluginFrontend') as ts.CaseClause;
   const replacement = find(node => ts.isPropertyAssignment(node)
     && node.name.getText(file) === 'beforeFrontendReplacement') as ts.PropertyAssignment;
-  const create = new Function('capabilityService', 'capabilityFailureCode', 'pluginFrontends', 'window', 'pluginSidebar', 'state', javascript(`
+  const create = new Function('capabilityService', 'capabilityFailureCode', 'pluginFrontends', 'window', 'pluginSidebar', 'state',
+    'pluginBackground', javascript(`
     const quitting = false, quitPending = false, settingsMutation = false, updateInstalling = false;
     const rendererGenerations = { get: () => state.generation };
     const capabilityGate = { get active() { return state.busy; } };
@@ -586,6 +589,9 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     const state = { generation: 1, context: 7, busy: false, retired: [] as string[] };
     const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified',
       plugin: 'Sample', entry: { id: request.entry, title: 'Workbench' } };
+    const pluginBackground = new PluginBackground(() => {});
+    pluginBackground.set({ pluginId: target.pluginId, current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, async dispose() {} }, DEFAULT_BACKGROUND_OPTIONS);
     let release!: (value: typeof target) => void;
     const verified = new Promise<typeof target>(resolve => { release = resolve; });
     const window = { webContents: { id: 1 }, isDestroyed: () => false }, sidebar = {};
@@ -614,7 +620,7 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     } }, capabilityFailureCode, runtime, window, {
       assertContext(context: number) { if (context !== state.context) throw new Error('capability:frontend-context'); },
       sidebar: () => sidebar,
-    }, state);
+    }, state, pluginBackground);
     const opening = f.invoke('main', [request]);
     assert.equal(reads, 1, change);
     if (change === 'replacement') f.replace(target.pluginId);
@@ -633,6 +639,9 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
       await assert.rejects(opening, change === 'navigation' ? /capability:frontend-context/ : /capability:stale/);
       assert.equal(launches, 0, change);
     }
+    assert.equal(Boolean(pluginBackground.state()), change !== 'none' && change !== 'replacement');
+    pluginBackground.clear();
+    await pluginBackground.drain();
   }
 });
 
@@ -1084,7 +1093,7 @@ for (const exitConfirmed of [true, false]) {
     await assert.rejects(service.initialize(), /management-committed/);
     let settle!: () => void;
     const settled = new Promise<void>(resolve => { settle = resolve; });
-    const create = new Function('capabilityService', 'settle', javascript(`
+    const create = new Function('capabilityService', 'settle', 'pluginBackground', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = false;
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
@@ -1098,6 +1107,7 @@ for (const exitConfirmed of [true, false]) {
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
+      const frontendBroker = { invalidate() {} };
       const capabilityGate = { async whenIdle() {} };
       const runtimeExecution = undefined;
       const btwUsageLedger = stop;
@@ -1116,7 +1126,7 @@ for (const exitConfirmed of [true, false]) {
         quitting: () => quitting, pending: () => quitPending,
       };
     `));
-    const f = create(service, settle);
+    const f = create(service, settle, new PluginBackground(() => {}));
     f.start();
     await settled;
     assert.equal(f.state.prevented, 1);
@@ -1141,13 +1151,23 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
   test(`actual before-quit ${duringStartup ? 'during startup' : 'in workspace'} waits for the capability writer before ${failExternalShutdown ? 'reporting external shutdown failure' : 'stopping services'}`, { timeout: 10000 }, async () => {
     const gate = new CapabilityGate(), events: string[] = [];
     let release!: () => void, finished!: () => void, disposeStarted!: () => void, finishDisposal!: () => void;
-    let startFlush!: () => void, finishFlush!: () => void;
+    let startFlush!: () => void, finishFlush!: () => void, finishBackground!: () => void, startBackground!: () => void;
     const writing = new Promise<void>(resolve => { release = resolve; });
     const settled = new Promise<void>(resolve => { finished = resolve; });
     const disposing = new Promise<void>(resolve => { disposeStarted = resolve; });
     const disposal = new Promise<void>(resolve => { finishDisposal = resolve; });
     const flushStarted = new Promise<void>(resolve => { startFlush = resolve; });
     const flushFinished = new Promise<void>(resolve => { finishFlush = resolve; });
+    const backgroundCleanupStarted = new Promise<void>(resolve => { startBackground = resolve; });
+    const backgroundCleanup = new Promise<void>(resolve => { finishBackground = resolve; });
+    const pluginBackground = new PluginBackground(() => {});
+    pluginBackground.set({ pluginId: 'sample', current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, async dispose() {
+        events.push('background-cleanup-started');
+        startBackground();
+        await backgroundCleanup;
+        events.push('background-cleanup-finished');
+      } }, DEFAULT_BACKGROUND_OPTIONS);
     const runtimeExecution = { async flush() {
       events.push('runtime-execution-flushing');
       startFlush();
@@ -1156,7 +1176,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     } };
     const operation = gate.run(async () => { await writing; events.push('write-finished'); });
     const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
-      'disposeStarted', 'disposal', 'runtimeExecution', javascript(`
+      'disposeStarted', 'disposal', 'runtimeExecution', 'pluginBackground', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
@@ -1168,6 +1188,7 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { events.push('frontends-closed'); } }, pluginSidebar = undefined;
+      const frontendBroker = { invalidate() { events.push('frontend-requests-invalidated'); } };
       const btwUsageLedger = { async flush() { events.push('btw-usage-flushed'); } };
       const capabilityService = { async stop() { events.push('service-stopped'); } };
       const externalConnectors = { async shutdown() {
@@ -1192,13 +1213,19 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       return { detached, start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
-    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution);
+    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution, pluginBackground);
     f.start();
     assert.equal(f.pending(), true);
     assert.deepEqual(f.detached, ['main', 'mini'], 'Close cold navigation on both surfaces before draining the writer');
     await Promise.resolve();
     assert.equal(events.length, 0, 'No service may stop while a capability write is pending');
     release();
+    try {
+      await Promise.race([backgroundCleanupStarted, settled]);
+      assert.equal(pluginBackground.state(), undefined);
+      assert.deepEqual(events, ['write-finished', 'background-cleanup-started', 'frontend-requests-invalidated'],
+        'Window and service shutdown must wait for the revoked background to finish cleaning up');
+    } finally { finishBackground(); }
     if (!failExternalShutdown) {
       try {
         await Promise.race([flushStarted, disposing, settled]);
@@ -1211,10 +1238,11 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       finishDisposal();
     }
     await Promise.all([operation, settled]);
+    const backgroundEvents = ['write-finished', 'background-cleanup-started', 'frontend-requests-invalidated', 'background-cleanup-finished'];
     assert.deepEqual(events, failExternalShutdown
-      ? ['write-finished', 'frontends-closed', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
+      ? [...backgroundEvents, 'frontends-closed', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
         'quit-failure:external-connectors', 'error']
-      : ['write-finished', 'frontends-closed', 'external-stopped', 'service-stopped', 'network-stopped', 'runtime-execution-flushing',
+      : [...backgroundEvents, 'frontends-closed', 'external-stopped', 'service-stopped', 'network-stopped', 'runtime-execution-flushing',
         'runtime-execution-flushed', 'external-flushed', 'btw-usage-flushed',
         'hook-runtime-disposing', 'hooks-disposed', 'hook-runtime-disposed', 'quit']);
     assert.equal(f.pending(), !failExternalShutdown);

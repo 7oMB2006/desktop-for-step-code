@@ -216,6 +216,9 @@ export const localOnly = [
   'verify-managed-stepaudio-webui.mjs',
   // Actual pinned marketplace payloads; verified separately from the broker/unit fixtures.
   'verify-plugin-frontend-capabilities.mjs',
+  // Requires a real local Steam Workshop library and an explicit source build.
+  // CI protocol tests cover offer validation, Range and owned snapshot recovery.
+  'verify-plugin-background.mjs',
   // Independent candidate packages and native menus require isolated CI or approved foreground.
   'verify-plugin-broker-workflows.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.

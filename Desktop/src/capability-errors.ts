@@ -1,6 +1,7 @@
 import type { StepHostUnavailable } from './step-host-catalog';
 
 export const stepHostUnavailableLabels: Record<StepHostUnavailable, [string, string]> = {
+  'plan-preview-retired': ['Step Plan 已下线 Step 5 Preview，请重新选择模型', 'Step 5 Preview has retired from Step Plan. Select another model.'],
   'channel-unconfirmed': ['当前渠道未确认支持此模型', 'This model is not confirmed for this channel'],
   'region-unconfirmed': ['当前地区未确认支持此模型', 'This model is not confirmed for this region'],
   'model-not-adapted': ['DFSC 尚未为此能力适配该模型', 'DFSC has not integrated this model for this capability'],

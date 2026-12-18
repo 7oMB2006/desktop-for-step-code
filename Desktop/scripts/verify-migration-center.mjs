@@ -254,7 +254,7 @@ try {
     await skillPane.getByRole('checkbox', { name: new RegExp(`^选择 ${name} `) }).check();
   }
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await page.waitForFunction(() => document.querySelector('.review-flow-action')?.getAnimations()
+  await page.waitForFunction(() => document.querySelector('.skill-migration .attention-highlight')?.getAnimations()
     .some(animation => animation.animationName === 'permission-review-flow' && animation.playState === 'running'));
   const flowing = await reviewNext.evaluate(button => {
     const background = getComputedStyle(button);

@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, 
 import { DisclosureChevron } from './DisclosureChevron';
 import { AppMenu, type AppMenuItem } from './AppMenu';
 import { IconButton } from './IconButton';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { WorkbenchSearch } from './WorkbenchSearch';
 import type { CronAssociation, CronAutomaticRecovery, CronHistoryEntry, CronHost, CronRecoveryPreview, CronTask, Session } from './contracts';
@@ -379,16 +380,11 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
     }
   }}>
     <div key={creating ? 'create' : task ? `task-${task.id}` : 'list'} className={`scheduled-page${leaving ? ' is-leaving' : ''}`} inert={leaving || saving}>
-    <header className="scheduled-heading workbench-heading workbench-column" data-list={list && !remote}>
-      <div className="workbench-title">
-        {!list ? <IconButton title={t('返回任务列表', 'Back to schedules')} onClick={back}><ArrowLeft size={17}/></IconButton>
-          : (remote ? onExit : onReturnToConversation) && <IconButton title={t('返回会话', 'Back to chat')}
-            onClick={remote ? onExit : onReturnToConversation}><ArrowLeft size={17}/></IconButton>}
-        {!remote && list && <CalendarClock size={20} aria-hidden="true"/>}
-        {!remote && task && <span className="workbench-breadcrumb">定时任务</span>}
-        <h1 ref={heading} tabIndex={-1}>{title}</h1>
-        {list && <span className="workbench-count" role="status">{refreshing ? t('刷新中…', 'Refreshing…') : t(`${shown.length} 项任务`, `${shown.length} tasks`)}</span>}
-      </div>
+    <WorkbenchHeading className="scheduled-heading" list={list && !remote} title={title} headingRef={heading}
+      icon={!remote && list ? CalendarClock : undefined} breadcrumb={!remote && task ? t('定时任务', 'Schedules') : undefined}
+      backLabel={!list ? t('返回任务列表', 'Back to schedules') : t('返回会话', 'Back to chat')}
+      onBack={!list ? back : remote ? onExit : onReturnToConversation}
+      badge={list && <span className="workbench-count" role="status">{refreshing ? t('刷新中…', 'Refreshing…') : t(`${shown.length} 项任务`, `${shown.length} tasks`)}</span>}>
       {list && !remote &&
         <div className="scheduled-filters workbench-filters">
           {search}
@@ -401,7 +397,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
             onClick={remote ? () => { setFailure(''); onRefresh(); } : onRefresh}><RotateCw size={15}/></IconButton>}
           {list && onCreate && <button type="button" className="primary" disabled={!canCreate} onClick={create}><Plus size={16}/>{createLabel}</button>}
         </div>}
-    </header>
+    </WorkbenchHeading>
     {(issue || failure) && <div className="workbench-column scheduled-feedback">
       {issue && <div className="scheduled-boundary" role="status"><Info size={15}/><span>{issue}</span></div>}
       {failure && <div className="scheduled-failure" role="alert">{failure}</div>}

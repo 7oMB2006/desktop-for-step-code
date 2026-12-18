@@ -5,6 +5,7 @@ import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl } from './RightPanelWidthControl';
 import { MatrixPulse } from './WorkingIndicator';
 import { SiteIcon } from './SiteIcon';
+import { observeNativeViewport } from './native-viewport';
 import { TaskProgressFill } from './TaskProgressFill';
 import { bindPriorityDrag, capturePriorityRows, settlePriorityRows } from './priority-order-motion';
 import './right-webcontent.css';
@@ -127,21 +128,8 @@ export function BrowserPanel({ owner, open, replaced, overlay, expanded, blocked
     if (!bridge || context === undefined) return;
     // Native web content cannot follow the shell's CSS opacity on exit.
     if (!open || replaced || blocked) { void bridge.browserLayout(null, context).catch(() => {}); return; }
-    let frame = 0;
-    let previous = '';
-    const measure = () => {
-      const rect = host.current?.getBoundingClientRect();
-      const bounds = rect && rect.width >= 1 && rect.height >= 1
-        ? { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) } : null;
-      const key = JSON.stringify(bounds);
-      if (key !== previous) {
-        previous = key;
-        void bridge.browserLayout(bounds, context).catch(() => {});
-      }
-      frame = requestAnimationFrame(measure);
-    };
-    measure();
-    return () => { cancelAnimationFrame(frame); void bridge.browserLayout(null, context).catch(() => {}); };
+    if (host.current) return observeNativeViewport(host.current,
+      bounds => void bridge.browserLayout(bounds, context).catch(() => {}));
   }, [open, replaced, blocked, context]);
   useEffect(() => {
     if (open || !present) return;

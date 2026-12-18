@@ -62,6 +62,7 @@ import { WorkingIndicator } from './WorkingIndicator';
 import { ModelEffortPicker, type ModelEffortPreview } from './ModelEffortPicker';
 import { unconfirmedModelName } from './model-display-name';
 import { PermissionPicker } from './PermissionPicker';
+import { AttentionHighlight } from './AttentionHighlight';
 import { LaunchStatus } from './LaunchStatus';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
 import { goalCompletionResponse } from './launch-state';
@@ -227,7 +228,8 @@ function ExtensionSelectOptions({ options, labels, requestId, language, onSelect
       label={language === 'zh' ? '滚动选项' : 'Scroll options'} className="extension-select-scroll-track" compact/>
   </div>;
 }
-function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel }: {
+function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel, panel }: {
+  panel: string | null;
   message: string; path?: string; error?: string; actions: React.ReactNode; onDismiss: () => void; dismissLabel: string;
 }) {
   const banner = useRef<HTMLDivElement>(null);
@@ -235,14 +237,21 @@ function ConversationErrorBanner({ message, path, error, actions, onDismiss, dis
     const element = banner.current;
     const app = element?.closest<HTMLElement>('.app');
     if (!element || !app) return;
-    // The inspector surfaces sit outside the conversation's normal layout.
-    const reserveSpace = () => app.style.setProperty('--conversation-alert-space',
-      element.offsetHeight ? `${element.offsetTop + element.offsetHeight + 4}px` : '0px');
+    const surface = app.querySelector<HTMLElement>('.right-inspector-surface:not([aria-hidden="true"]):not(.is-closing)');
+    const reserveSpace = () => {
+      const overlaps = !surface || element.getBoundingClientRect().right > surface.getBoundingClientRect().left;
+      const space = overlaps && element.offsetHeight ? `${element.offsetTop + element.offsetHeight + 4}px` : '0px';
+      if (app.style.getPropertyValue('--conversation-alert-space') !== space)
+        app.style.setProperty('--conversation-alert-space', space);
+    };
     const observer = new ResizeObserver(reserveSpace);
     reserveSpace();
     observer.observe(element);
+    if (surface) observer.observe(surface);
+    if (element.parentElement) observer.observe(element.parentElement);
+    observer.observe(app);
     return () => { observer.disconnect(); app.style.removeProperty('--conversation-alert-space'); };
-  }, []);
+  }, [panel]);
   return <div ref={banner} className="app-error-banner" data-kind={path ? 'workspace' : 'error'} role="alert">
     {path ? <TriangleAlert size={16} aria-hidden="true"/> : <AlertCircle size={16} aria-hidden="true"/>}
     <div className="app-error-content">
@@ -3072,10 +3081,10 @@ function App() {
       onAction={(action, value) => rawCommand('goal_action', { action, value })}
       onDisableStanding={() => rawCommand('disable_standing_ultracode')}/>
     {currentTurnWorkflow && <WorkflowTrigger flow={currentTurnWorkflow} language={data.preferences.language} onOpen={openWorkflow} settled={!busy}/>}
-    {reviewQuestion && <TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger permission-review"
+    {reviewQuestion && <AttentionHighlight variant="content"><TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger"
       icon={<CircleHelp size={14}/>} label={t('回答问题', 'Answer questions')} detail={<small className="question-beta">Beta</small>}
       aria-label={t('回答问题', 'Answer questions')} aria-haspopup="dialog" aria-expanded={approvalOpen}
-      onClick={() => setApprovalOpen(v => !v)}/>}
+      onClick={() => setApprovalOpen(v => !v)}/></AttentionHighlight>}
   </>;
   const lastConversationEntry = conversationEntries(data.messages).at(-1);
   const activePlanExecution = busy && lastConversationEntry?.type === 'response'
@@ -3415,6 +3424,7 @@ function App() {
         <button onClick={() => void run(() => composer.client.resolveConflict(false))}>{t('采用另一窗口', 'Use other window')}</button>
       </div>}
       {(error || unavailableWorkspace) && !settingsOpen && !removeProject && !mcpEdit && !requests.length && <ConversationErrorBanner
+        panel={details ? null : visibleRightPanel}
         message={unavailableWorkspace ? t('项目目录不可用', 'Project directory unavailable') : reviewErrorText(error, zh)}
         path={unavailableWorkspace} error={unavailableWorkspace && error ? reviewErrorText(error, zh) : undefined}
         actions={(unavailableProject || navigationTarget?.failed) ? <>
@@ -3718,8 +3728,12 @@ function App() {
                 review: Boolean(data.draftId) || data.state?.desktopCompletionReview === 1,
               }} onLaunch={(mode, enabled) => command('set_launch_mode', { mode, enabled })}
               onReview={!navigationTarget && requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
-            {!navigationTarget && (reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
-            {!navigationTarget && !requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
+            {!navigationTarget && (reviewPlan || planFeedback) && <AttentionHighlight variant="content">
+              <button className="permission-trigger plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>
+            </AttentionHighlight>}
+            {!navigationTarget && !requests.length && canResubmitPlan && <AttentionHighlight variant="content">
+              <button className="permission-trigger plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>
+            </AttentionHighlight>}
             {!navigationTarget && <LaunchStatus key={data.runtimeId ?? data.draftId}
               state={{ plan: Boolean(data.launch?.planArmed), ultracode: Boolean(data.launch?.ultracodeArmed), goalArmed: Boolean(data.launch?.goalArmed),
                 reviewArmed: data.launch?.reviewArmed }}

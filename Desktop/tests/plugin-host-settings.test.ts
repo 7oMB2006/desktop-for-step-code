@@ -65,10 +65,23 @@ test('settings discover and save exact step-5 only on a verified account route',
     url === 'https://api.stepfun.com/step_plan/v1/models' && init?.method === 'GET'));
 });
 
-test('settings do not use account catalog to widen Step 5 channels or audio capabilities', async t => {
+test('settings allow listed Step 5 on all four routes and retain Preview only on API', async t => {
+  for (const profile of ['step_plan', 'step_plan_oversea', 'platform_cn', 'platform_oversea']) {
+    const f = await fixture(t, false, true, { profile, capabilities: ['model.image', 'model.video'],
+      request: async () => Response.json({ data: [{ id: 'step-5' }, { id: 'step-5-preview' }] }) });
+    const first = await f.service.hostSettings({ ref: f.ref });
+    assert.equal(first.account?.step5Catalog, 'listed');
+    const selection = { revision: first.revision, mode: 'account' as const };
+    const preview = { 'model.image': 'step-5-preview' };
+    if (profile.startsWith('step_plan')) await assert.rejects(f.save({ ...selection, models: preview }), /invalid-configuration/);
+    else selection.revision = (await f.save({ ...selection, models: preview })).revision;
+    const models = { 'model.image': 'step-5', 'model.video': 'step-5' };
+    assert.deepEqual((await f.save({ ...selection, models })).models, models);
+  }
+});
+
+test('settings do not use account catalog to widen Step 5 audio capabilities', async t => {
   for (const [profile, capability, reason] of [
-    ['step_plan_oversea', 'model.video', 'region-unconfirmed'],
-    ['platform_cn', 'model.image', 'channel-unconfirmed'],
     ['step_plan', 'model.asr', 'model-not-adapted'],
     ['step_plan', 'model.tts', 'model-not-adapted'],
   ] as const) {
@@ -149,7 +162,7 @@ test('a stale account choice cannot bind a different account on the same billing
 });
 test('pausing never accepts a renderer binding, retains saved models and cannot launch', async t => {
   const f = await fixture(t);
-  const saved = await f.save({ revision: 'unconfigured', mode: 'account', models: { 'model.text': 'step-5-preview' } });
+  const saved = await f.save({ revision: 'unconfigured', mode: 'account', models: { 'model.text': 'step-3.7-flash' } });
   const oldTicket = f.provider.choice()!.ticket;
   await assert.rejects(f.save({ revision: saved.revision, mode: 'paused', accountTicket: oldTicket }), /invalid-configuration/);
   assert.equal(f.invalidations(), 1, 'An invalid pause must not revoke a valid binding');
@@ -201,7 +214,7 @@ test('routed settings reject unsupported, overlapping and stale routes before an
     const first = await f.service.hostSettings({ ref: f.ref });
     assert.deepEqual(first.supportedIndependentCapabilities, optIn ? ['model.asr'] : undefined);
     const input = { revision: first.revision, mode: 'routed' as const,
-      models: { 'model.text': 'step-5-preview' }, accountTicket: first.account!.ticket,
+      models: { 'model.text': 'step-3.7-flash' }, accountTicket: first.account!.ticket,
       independentCapabilities: ['model.asr'] as ['model.asr'],
       configuration: { ref: f.ref, revision: first.independent!.revision, values: {},
         secrets: { key: { action: 'replace' as const, value: 'private-direct-key' } } } };

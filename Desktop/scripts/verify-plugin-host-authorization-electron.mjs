@@ -39,7 +39,7 @@ receipt.state = 'installed';
 await writeReceipts(root, { version: 1, installations: [receipt] });
 await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
 await writeFile(join(root, 'config.toml'),
-  'defaultProvider = "step"\ndefaultModel = "step-5-preview"\n[telemetry]\nenabled = false\n');
+  'defaultProvider = "step"\ndefaultModel = "step-3.7-flash"\n[telemetry]\nenabled = false\n');
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
 
 const keys = { cn: 'isolated-host-account-cn', oversea: 'isolated-host-account-global' };
@@ -60,9 +60,9 @@ const server = createServer(async (request, response) => {
     assert.equal(request.headers.authorization, `Bearer ${keys[region]}`);
     response.setHeader('content-type', 'application/json');
     if (url.pathname.endsWith('/models')) {
-      response.end(JSON.stringify({ data: [{ id: 'step-5-preview', name: 'Isolated Step model', context_window: 256000 }] }));
+      response.end(JSON.stringify({ data: [{ id: 'step-3.7-flash', name: 'Isolated Step model', context_window: 256000 }] }));
     } else if (url.pathname.includes('/models/')) {
-      response.end(JSON.stringify({ id: 'step-5-preview', enable_reason: false, reasoning_effort_support_list: ['off'] }));
+      response.end(JSON.stringify({ id: 'step-3.7-flash', enable_reason: false, reasoning_effort_support_list: ['off'] }));
     } else if (url.pathname.endsWith('/accounts')) {
       response.end(JSON.stringify({ object: 'account', type: 'prepaid', balance: 12 }));
     } else {
@@ -73,7 +73,7 @@ const server = createServer(async (request, response) => {
       let raw = '';
       for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 128 * 1024); }
       const body = JSON.parse(raw);
-      assert.equal(body.model, 'step-5-preview');
+      assert.equal(body.model, 'step-3.7-flash');
       if (body.stream === true) {
         check = 'ordinary chat phase';
         assert.equal(phase, 'ordinary chat after failed plugin startup');
@@ -221,7 +221,7 @@ try {
   const initial = await settings();
   await page.evaluate(input => window.desktop.pluginSaveHostSettings(input),
     { ref, revision: initial.revision, mode: 'account', accountTicket: initial.account.ticket,
-      models: { 'model.text': 'step-5-preview' } });
+      models: { 'model.text': 'step-3.7-flash' } });
   await page.evaluate(() => window.desktop.newIndependentSession());
   await reloadSession();
   await until(async () => (await settings()).runtime.status === 'connected', 'Actual SDK consumer did not connect');
@@ -335,7 +335,7 @@ try {
   assert.equal(calls.length, 3);
   mark('ordinary chat after failed plugin startup');
   const failedRuntime = await snapshot();
-  const chatModel = failedRuntime.models.find(model => model.provider === 'step' && model.id === 'step-5-preview');
+  const chatModel = failedRuntime.models.find(model => model.provider === 'step' && model.id === 'step-3.7-flash');
   assert.ok(chatModel);
   if (failedRuntime.state.model.provider !== chatModel.provider || failedRuntime.state.model.id !== chatModel.id)
     await page.evaluate(model => window.desktop.command('set_model', { provider: model.provider, modelId: model.id }), chatModel);

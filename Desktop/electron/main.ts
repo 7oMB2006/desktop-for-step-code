@@ -93,8 +93,9 @@ import { backgroundIntent, backgroundPermission, backgroundScheme, PluginBackgro
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections, modelThinkingLevels } from './model-selection';
 import { subagentModelCatalog } from '../src/subagent-role-models';
-import { modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
+import { defaultModelPreference, modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
+import { isStepPreview } from '../src/step-host-catalog';
 import { AuthVault } from './auth-vault';
 import { RemoteStore } from './remote-store';
 import { AccountAllowanceService } from './account-allowance';
@@ -162,7 +163,7 @@ import { SiteService, siteId, withSiteMcp } from './site-service';
 import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
 import { browserProfile, profileSite } from './browser-profiles';
-import { browserAutomationTarget } from './browser-policy';
+import { autoApproveLocalPreview, autoApprovePublicSite, browserAutomationTarget } from './browser-policy';
 import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
 import { artifactFile } from './artifact-files';
@@ -309,7 +310,7 @@ let pluginFrontends: PluginFrontends | undefined;
 let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
-  startedAt: number; playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
+  playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
 };
 const localPreviewRuns = new WeakMap<SessionRuntime, LocalPreviewRun>();
@@ -805,6 +806,9 @@ const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_
 const vault = new AuthVault(dataRoot);
 let authData: Record<string, unknown> = {};
 let appliedAuthData: Record<string, unknown> = {};
+const stepPlan = () => statusAccount(appliedAuthData).mode === 'plan'
+  || (appliedAuthData.step as { profile?: string } | undefined)?.profile === 'step';
+const activeDefaultModel = () => defaultModelPreference(preferences.preferredModel, stepPlan());
 let officialAccountChanging = false;
 const usageEstimates = new UsageEstimates(join(app.getPath('userData'), 'usage-estimates'), () => appliedAuthData,
   error => { void crashLog.record('usage-estimates', error); });
@@ -1208,9 +1212,13 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // This is a retention budget, never permission to speculatively start agents.
   idleLimit: () => process.platform === 'win32' && freemem() >= 3 * 1024 ** 3 ? 4 : 2,
   snapshotSettled: recycleSessionRuntimes,
+  stepPlan,
   initializeModel: async (worker, restoring) => {
     const history = restoring ? await worker.rpc.request('get_entries') : undefined;
-    const expected = history ? savedSessionModel(history.entries ?? [], history.leafId ?? null) : preferences.preferredModel;
+    let expected = history ? savedSessionModel(history.entries ?? [], history.leafId ?? null) : activeDefaultModel();
+    const current = worker.state?.model;
+    if (!expected && current && stepPlan() && isStepPreview(current))
+      expected = history ? current : defaultModelPreference(current, true);
     await restoreSelectedModel(worker, expected, preferences.language);
   },
   launch: worker => {
@@ -1895,7 +1903,8 @@ async function submitMobileTurn(worker: SessionRuntime, id: string, cwd: string,
         const { models } = await rpc.request('get_available_models', {}, 5000);
         await recheck(); validate(options.expectedPlan);
         if (providerApplyFailed) return 'model-unavailable';
-        const choice = mobileModelSelection(providerModelNames(models, appliedAuthData), options.model);
+        const available = providerModelNames(models, appliedAuthData);
+        const choice = mobileModelSelection(stepPlan() ? available.filter(model => !isStepPreview(model)) : available, options.model);
         if (!choice) return 'model-unavailable';
         if (worker.state?.model?.provider !== choice.model.provider || worker.state.model.id !== choice.model.id)
           bvrBridge.detach(worker);
@@ -2036,7 +2045,7 @@ const webRemote = new WebRemoteServer({
     const options = await admin.request('session_options', { cwd: cwd ?? app.getPath('documents') }, 9500);
     if (auth !== appliedAuthData || providerApplyFailed) throw new Error('Provider configuration changed');
     const models = providerModelNames(options.models, auth);
-    const defaultModel = id ? undefined : preferredModel(models, preferences.preferredModel, options.model);
+    const defaultModel = id ? undefined : preferredModel(models, activeDefaultModel(), options.model);
     const model = models.find(item => item.provider === defaultModel?.provider && item.id === defaultModel.id);
     const current = mobileModelChoice(model, model?.thinkingServiceDefault ? undefined : options.thinkingLevel);
     return resident() ?? { models, current };
@@ -2661,20 +2670,16 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       await tabs.profilesReady;
       scope.signedIn = tabs.profiles.usesAgentProfile(scope.site);
     }
-    const owned = scope.kind === 'local' && run && !run.stoppedByUser && worker.permissionPreset === 'full-access'
-      && await worker.rpc.ownsPreviewListener?.(Number(new URL(target.url).port || 80), run.startedAt, signal,
-        process.platform === 'darwin' ? join(app.isPackaged ? process.resourcesPath : __dirname, 'macos-runtime/preview-listener') : undefined);
     requireLocalRun();
     const zh = preferences.language === 'zh';
-    if (scope.kind === 'local' && (!owned || run?.stoppedByUser || worker.permissionPreset !== 'full-access')) {
+    if (scope.kind === 'local' && !autoApproveLocalPreview(worker.permissionPreset, run)) {
       const { origin } = scope;
       const approved = await runtimes.confirm(worker, zh ? '允许 Playwright 验收本地预览？' : 'Allow Playwright to test this local preview?',
         zh ? `本轮仅可操作当前会话中 ${origin} 的隔离测试预览，包括填写和提交测试表单。不会读取其他标签的登录状态，也不会切到前台。你可以随时停止。`
           : `This turn may control only an isolated ${origin} test preview in this conversation, including filling and submitting test forms. Other tabs and their sign-ins are not accessible. It will not take foreground focus. You can stop it at any time.`, signal);
       if (!approved) throw new Error('Playwright preview was not approved');
     }
-    if (scope.kind === 'public' && (run?.stoppedByUser || (run?.publicSite !== scope.site
-      && (run?.publicSite || worker.permissionPreset !== 'full-access')))) {
+    if (scope.kind === 'public' && !autoApprovePublicSite(worker.permissionPreset, run, scope)) {
       const approved = await runtimes.confirm(worker, zh ? '允许 Agent 浏览此网站？' : 'Allow the agent to browse this site?',
         scope.signedIn
           ? (zh ? `本轮按站点预设使用 Agent 专用资料查看 ${scope.site}。不会使用「我的浏览器」，也不会代你填写或提交。`
@@ -2699,7 +2704,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
-  localSessionSources, openFrontendForAgent);
+  localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker));
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -3428,7 +3433,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
     if (directory && preferences.workspaceSourceFolders?.[pathKey(selected!)] && pathKey(cwd) !== pathKey(directory))
       throw new WorkspaceDirectoryError(directory, preferences.language);
     const options = await admin.request('session_options', { cwd });
-    options.model = preferredModel(options.models, preferences.preferredModel, options.model);
+    options.model = preferredModel(options.models, activeDefaultModel(), options.model);
     if (!options.model?.thinkingLevels?.includes(options.thinkingLevel))
       options.thinkingLevel = options.model?.thinkingLevels?.[0];
     const next: NonNullable<typeof sessionDraft> = { id: previous?.id ?? randomUUID(), workspace: selected, ...options,
@@ -3439,7 +3444,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
       next.taskCandidate = previous.taskCandidate;
     }
     const selectedModel = previous?.modelChanged
-      ? preferredModel(options.models, modelPreference(previous.model)) : undefined;
+      ? preferredModel(options.models, defaultModelPreference(modelPreference(previous.model), stepPlan())) : undefined;
     if (selectedModel) {
       Object.assign(next, { model: selectedModel, modelChanged: true });
       if (!selectedModel.thinkingLevels?.includes(next.thinkingLevel!))
@@ -5467,7 +5472,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             }
             if (type === 'prompt' && surface === 'main' && !projectRules
               && !(payload.message as string).trimStart().startsWith('/'))
-              localPreviewRuns.set(worker, { startedAt: Date.now(), playwrightRevealed: false,
+              localPreviewRuns.set(worker, { playwrightRevealed: false,
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);

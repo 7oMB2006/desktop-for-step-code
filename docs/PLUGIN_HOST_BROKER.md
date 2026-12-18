@@ -122,12 +122,18 @@ TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允�
 设置页使用通用模型菜单保存到原 `models['model.tts']` 修订，不继承聊天模型或新增付费授权。
 模型菜单和宿主调用共用 `Desktop/src/step-host-catalog.ts`。新渠道或模型须按官方
 文档及具体路由更新目录与回归；允许调用不代表已验证该用户的权益或额度。
-正式 `step-5` 仅适配中国大陆 Step Plan，通过 `/chat/completions` 提供文本、图片与
+正式 `step-5` 适配中国大陆和海外各自的 Step Plan、开放平台按量 API，通过 `/chat/completions` 提供文本、图片与
 视频理解（本适配器仅接受 MP4 视频），输出均为文本；不适配图片生成、TTS 或 ASR。
 依据[官方 Step Plan 推理接入](https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api.md)
 及 [Step 5 模型规格](https://platform.stepfun.com/docs/zh/guides/models/step-5.md)。
-`step-5-preview` 和 `step-3.7-flash` 保留原有独立模型及路由；海外开放平台未确认的
-`step-3.7-flash` 不开放。未选择模型的能力
+海外依据 [Step Plan 推理接入](https://platform.stepfun.ai/docs/en/step-plan/integrations/reasoning-api.md)
+及[开放平台概览](https://platform.stepfun.ai/docs/en/quickstart/overview.md)，`step-3.7-flash` 也适配海外按量 API。
+按[中文公告](https://platform.stepfun.com/docs/zh/announcements/step-5-preview-retirement.md)
+和[英文公告](https://platform.stepfun.ai/docs/en/announcements/step-5-preview-retirement.md)，
+2026 年 12 月 18 日北京时间 12:00 起仅 Step Plan 下线 `step-5-preview`。按量 API 仍可使用。
+旧 Plan 插件绑定不可调用，须重新选择并保存；不转移授权，不跨渠道回退。
+聊天的 Plan 默认值映射到正式版，历史会话需明确重选，收藏保留原 ID 并按当前目录显示。
+不改写按量 API、自定义供应商或历史用量记录。未选择模型的能力
 不调用，也不取聊天模型补齐。旧 `follow` 快照只保留为待确认草稿；新选择不向旧版降级为跟随。
 
 正式版在设置、Broker 上下文及提交前均要求同一已绑定账户、同一渠道的认证

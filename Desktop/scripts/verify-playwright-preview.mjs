@@ -15,7 +15,10 @@ import { outsideSite, publicBrowserFixture, publicHome } from './public-browser-
 
 const tool = 'desktop_playwright';
 const handoffHost = 'handoff.dfsc-fixture.test';
+const browserPermissions = process.argv.includes('--browser-permissions-only');
+const permissionsOnly = browserPermissions || process.argv.includes('--local-permissions-only');
 const handoffOnly = process.argv.includes('--handoff-only');
+assert.ok(!permissionsOnly || !handoffOnly);
 const html = `<!doctype html><title>Playwright preview fixture</title><body style="margin:0">
     <canvas width="160" height="160"></canvas>
     <form><label>Name <input required></label><label>Private code <input autocomplete="one-time-code"></label>
@@ -105,7 +108,7 @@ const ref = (text, label) => {
 };
 // Vite's file access checks must see the real path, not a Windows TEMP short-name alias.
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-playwright-preview-')));
-try {
+verification: try {
   const frontendRoot = join(profile, 'frontend');
   const marker = join(frontendRoot, 'marker.js');
   let outsideHits = 0;
@@ -172,7 +175,10 @@ try {
   const ownedOperations = [['command'], ['start', () => ({ url: ownedOrigin })], ['snapshot'], ['start', () => ({ url: ownedOrigin })]];
   const unrelatedOperations = [['start', () => ({ url: origin })]];
   const publicDeniedOperations = [['start', () => ({ url: publicHome })]];
-  const publicOperations = [['start', () => ({ url: publicHome })], ['snapshot'],
+  const publicOperations = browserPermissions ? [
+    ['start', () => ({ url: publicHome })], ['navigate', () => ({ url: outsideSite })],
+    ['stop'], ['start', () => ({ url: outsideSite })], ['snapshot'],
+  ] : [['start', () => ({ url: publicHome })], ['snapshot'],
     ['type', () => ({ ref: ref(resultByOperation.get('public:snapshot:2'), 'textbox "Search"'), text: 'browser fixture' })],
     ['press', () => ({ key: 'Enter' })], ['snapshot'], ['navigate', () => ({ url: outsideSite })],
     ['click', () => ({ ref: ref(resultByOperation.get('public:snapshot:5'), 'Open profile') })],
@@ -338,7 +344,7 @@ try {
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DESKTOP_EXPERIMENTAL_PLAYWRIGHT_PREVIEW;
   const launch = () => launchDesktopAcceptance(_electron, { ...(executablePath ? { executablePath } : {}),
-    args: [...(executablePath ? [] : [desktop]), `--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`],
+    args: [...(executablePath ? [] : [desktop]), ...(permissionsOnly ? [] : [`--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`])],
     cwd: profile, env, timeout: 60_000 });
   app = await launch();
   if (executablePath) assert.equal(await app.evaluate(({ app }) => app.isPackaged), true);
@@ -400,6 +406,12 @@ try {
   const rail = page.locator('button[aria-controls="browser-panel"]');
   const activity = panel.locator('.browser-tab-activity');
   if (!handoffOnly) {
+  const reveals = () => page.evaluate(() => window.previewFixture.reveals);
+  const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
+  const publicConfirmations = () => page.evaluate(() => window.previewFixture.publicConfirmations.length);
+  if (permissionsOnly) {
+    await verifyDenial();
+  } else {
   await input.fill('Verify the local frontend with Playwright.');
   await submitSessionFixture(page, () => input.press('Enter'));
   await Promise.race([
@@ -411,7 +423,6 @@ try {
     .filter({ has: page.getByRole('tab', { name: 'Playwright preview fixture', exact: true }) }).locator('.matrix-pulse');
   const flow = activity.locator('.task-progress-current');
   const playingPixel = pulse.locator('.matrix-executing .matrix-pixel').first();
-  const reveals = () => page.evaluate(() => window.previewFixture.reveals);
   assert.equal(await panel.count(), 0, 'approval alone must not reveal the browser');
   assert.deepEqual(await reveals(), []);
   await approval.getByRole('button', { name: 'Confirm', exact: true }).click();
@@ -571,12 +582,7 @@ try {
   await panel.waitFor();
   await settleLayout(panel);
   assert.deepEqual(await nativeTab(), [retained]);
-  await input.fill('Verify denied approval in a later local turn.');
-  await submitSessionFixture(page, () => input.press('Enter'));
-  await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await page.getByText('Fixture denied verification finished.', { exact: true }).waitFor();
-  assert.match(resultByOperation.get('denied:start'), /not approved/);
-  assert.match(resultByOperation.get('invalid:start'), /loopback|localhost|local HTTP/i);
+  await verifyDenial();
   assert.equal(await page.evaluate(() => window.previewFixture.confirmations.length), 4);
   assert.equal((await reveals()).length, 2, 'denial must not reveal another panel');
   await settleLayout(panel);
@@ -600,8 +606,6 @@ try {
   afterBackgroundConnect();
   await page.getByText('Fixture background verification finished.', { exact: true }).waitFor();
   await stop.waitFor({ state: 'hidden' });
-  const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
-  const publicConfirmations = () => page.evaluate(() => window.previewFixture.publicConfirmations.length);
   const beforePublicDenial = await page.evaluate(() => window.desktop.browserList());
   await input.fill('Verify that I can decline anonymous browsing.');
   await submitSessionFixture(page, () => input.press('Enter'));
@@ -610,6 +614,15 @@ try {
   assert.match(resultByOperation.get('publicDenied:start'), /not approved/);
   assert.equal(await publicConfirmations(), 1);
   assert.deepEqual((await page.evaluate(() => window.desktop.browserList())).tabs, beforePublicDenial.tabs);
+  }
+  async function verifyDenial() {
+    await input.fill('Verify denied approval in a later local turn.');
+    await submitSessionFixture(page, () => input.press('Enter'));
+    await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.getByText('Fixture denied verification finished.', { exact: true }).waitFor();
+    assert.match(resultByOperation.get('denied:start'), /not approved/);
+    assert.match(resultByOperation.get('invalid:start'), /loopback|localhost|local HTTP/i);
+  }
   const totalConfirmations = () => page.evaluate(() => window.previewFixture.confirmations.length);
   const beforeFullAccess = await totalConfirmations();
   await fullAccess();
@@ -630,10 +643,13 @@ try {
   assert.equal(await totalConfirmations(), beforeFullAccess + 1);
   await input.fill('Try the unrelated local service in Full Access.');
   await submitSessionFixture(page, () => input.press('Enter'));
-  await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
   await page.getByText('Fixture unrelated verification finished.', { exact: true }).waitFor();
-  assert.match(resultByOperation.get('unrelated:start'), /not approved/);
-  assert.equal(await totalConfirmations(), beforeFullAccess + 2);
+  assert.match(resultByOperation.get('unrelated:start'), /original preview tab/);
+  assert.equal(await totalConfirmations(), beforeFullAccess + 1);
+  if (permissionsOnly && !browserPermissions) {
+    console.log('Local Playwright verification passed, including Full Access, existing services and user stop.');
+    break verification;
+  }
   await panel.getByRole('button', { name: 'Close browser panel' }).click();
   publicFixture = await publicBrowserFixture(profile);
   const profiles = () => page.evaluate(() => window.desktop.browserProfiles());
@@ -651,7 +667,19 @@ try {
   await waitFor(() => afterPublicConnect, 'Full Access public browsing');
   assert.match(resultByOperation.get('public:start:1'), /isolated built-in tab/);
   assert.equal(await panel.count(), 0, 'public browsing must not open the panel');
-  assert.equal(await publicConfirmations(), 1, 'Full Access must not prompt for the first public site');
+  assert.equal(await publicConfirmations(), browserPermissions ? 0 : 1, 'Full Access must not prompt for the first public site');
+  if (browserPermissions) {
+    afterPublicConnect();
+    await page.getByText('Fixture public verification finished.', { exact: true }).waitFor();
+    assert.match(resultByOperation.get('public:navigate:2'), /outside the attached browser site/);
+    assert.match(resultByOperation.get('public:start:4'), /isolated built-in tab/);
+    assert.match(resultByOperation.get('public:snapshot:5'), /Guest access/);
+    assert.equal(await publicConfirmations(), 0);
+    assert.ok(publicFixture.requests.some(request => request.host === new URL(outsideSite).hostname));
+    assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie && request.path !== '/private'));
+    console.log('Local and anonymous cross-site browser permissions passed.');
+    break verification;
+  }
   await rail.click();
   await activity.waitFor();
   assert.equal(await activity.locator('xpath=..').getByRole('tab').getAttribute('aria-selected'), 'false',
@@ -659,20 +687,19 @@ try {
   assert.equal(await panel.locator('.browser-tab.is-active .browser-tab-activity').count(), 0);
   await panel.getByRole('button', { name: 'Close browser panel' }).click();
   afterPublicConnect();
-  await publicApproval.getByRole('button', { name: 'Cancel', exact: true }).click();
   await page.getByText('Fixture public verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('public:snapshot:2'), /Public CDN loaded/);
   assert.match(resultByOperation.get('public:snapshot:5'), /Anonymous search result/);
   assert.match(resultByOperation.get('public:navigate:6'), /outside the attached browser site/);
   assert.match(resultByOperation.get('public:snapshot:8'), /Public profile opened/);
-  assert.match(resultByOperation.get('public:start:10'), /not approved/);
+  assert.match(resultByOperation.get('public:start:10'), /isolated built-in tab/);
   assert.equal(await panel.count(), 0);
-  assert.equal(await publicConfirmations(), 2);
-  assert.deepEqual(await reveals(), Array(4).fill('session:playwright-a'));
+  assert.equal(await publicConfirmations(), 1);
+  assert.deepEqual(await reveals(), Array(5).fill('session:playwright-a'));
   assert.ok(publicFixture.requests.some(request => request.path === '/asset.js'));
   assert.ok(publicFixture.requests.some(request => request.path === '/profile'));
-  assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie
-    && request.path !== '/private' && request.host !== new URL(outsideSite).hostname));
+  assert.ok(publicFixture.requests.some(request => request.host === new URL(outsideSite).hostname));
+  assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie && request.path !== '/private'));
   const guest = await page.evaluate(async () =>
     (await window.desktop.browserList()).tabs.find(tab => tab.title === 'Public profile'));
   assert.ok(guest, 'the public guest remains available after the turn');

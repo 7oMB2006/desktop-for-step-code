@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ButtonHTMLAttributes, MouseEvent } from 'react';
 import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
 import type { Preferences, Session } from './contracts';
@@ -120,6 +120,9 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
   </div>;
 });
 
+const initialRows = 5;
+const pageSize = 10;
+
 const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const { sessions, preferences, platform, activities, disclosure, query, labelFilter = '', highlightQuery, selected, slow,
     available, loading, navigating, drag, actions } = props;
@@ -143,6 +146,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     return { groups, visible, independent };
   }, [sessions, preferences, query, platform, labelFilter]);
   const { groups, visible, independent } = model;
+  const [limits, setLimits] = useState(() => new Map<string, number>());
   const pinned = useMemo(() => new Set(preferences.pinnedWorkspaces ?? []), [preferences.pinnedWorkspaces]);
   const closed = useMemo(() => {
     const result = new Set(preferences.collapsedWorkspaces ?? []);
@@ -154,15 +158,52 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     query, labelFilter, labelFilter && visible.map(session => session.id), sessions.map(session => [session.id, session.cwd, session.modified])]),
   [preferences.workspaces, preferences.pinnedWorkspaces, preferences.sessionOrder, preferences.sessionSort,
     preferences.archivedSessionIds, query, labelFilter, visible, sessions]);
-  const tree = useSidebarMotion(motionKey);
-  const rows = (items: Session[], group: string) => items.map((session, index) => <SessionRow key={session.id}
-    session={session} group={group} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
-    selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
-    drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
-    searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}
-    labels={labels} labelIds={sessionLabelIds(preferences.sessionLabels, session.id)}
-    previous={items[index - 1]?.id} next={items[index + 1]?.id}
-    disabled={!available || loading && !navigating} loading={loading} actions={actions}/>);
+  const tree = useSidebarMotion(motionKey, limits);
+  const rows = (all: Session[], group: string) => {
+    const limit = limits.get(group) ?? initialRows;
+    let hidden = 0, nextLimit = limit, canCollapse = false;
+    let firstHidden: string | undefined;
+    const items = searching ? all : all.filter(({ id }, index) => {
+      if (index < initialRows) return true;
+      const activity = activities.get(id);
+      if (id === selected || activity === 'running' || activity === 'waiting') return true;
+      if (index < limit) {
+        canCollapse = true;
+        return true;
+      }
+      // Already visible exceptions must not consume slots in the next batch.
+      firstHidden ??= id;
+      if (++hidden <= pageSize) nextLimit = index + 1;
+      return false;
+    });
+    const changePage = (event: MouseEvent<HTMLButtonElement>) => {
+      const button = event.currentTarget;
+      const focusId = !event.detail && firstHidden;
+      setLimits(current => {
+        const next = new Map(current);
+        if (hidden) next.set(group, nextLimit);
+        else next.delete(group);
+        return next;
+      });
+      if (focusId) requestAnimationFrame(() => {
+        if (document.activeElement !== button) return;
+        button.parentElement?.querySelector<HTMLButtonElement>(`[data-reorder-id="${CSS.escape(focusId)}"] > button`)?.focus({ preventScroll: true });
+      });
+    };
+    return <>
+      {items.map((session, index) => <SessionRow key={session.id}
+        session={session} group={group} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
+        selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
+        drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
+        searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}
+        labels={labels} labelIds={sessionLabelIds(preferences.sessionLabels, session.id)}
+        previous={items[index - 1]?.id} next={items[index + 1]?.id}
+        disabled={!available || loading && !navigating} loading={loading} actions={actions}/>)}
+      {(hidden > 0 || canCollapse) && <button type="button" className="session-page" data-more={hidden > 0}
+        aria-description={hidden ? t(`再显示 ${Math.min(hidden, pageSize)} 条会话`, `Show ${Math.min(hidden, pageSize)} more sessions`) : undefined}
+        onClick={changePage}>{hidden ? t('展开显示', 'Show more') : t('收起显示', 'Show less')}</button>}
+    </>;
+  };
   const renderWorkspace = ([id, group]: [string, { path: string; sessions: Session[] }]) => {
     if (searching && !group.sessions.length) return null;
     const expanded = searching || !closed.has(id);

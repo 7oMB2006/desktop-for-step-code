@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Activity, ArrowLeft, ArrowUpRight, BarChart3, CalendarDays, Check, CircleHelp, Database, HardDrive, LineChart, RefreshCw, RotateCw } from 'lucide-react';
+import { Activity, ArrowUpRight, BarChart3, CalendarDays, Check, CircleHelp, Database, HardDrive, LineChart, RefreshCw, RotateCw } from 'lucide-react';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { AppTooltip } from './AppTooltip';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { IconButton } from './IconButton';
@@ -11,7 +12,6 @@ import { formatUsageTotal, type UsageUnit } from './usage-unit';
 import { UsageUnitButton } from './UsageUnitButton';
 import { btwUsageTotals, type UsageDay, type UsageOverview } from './usage-overview';
 import './text-tabs.css';
-import './workbench.css';
 import './usage-overview.css';
 
 type Source = 'all' | 'official' | 'custom';
@@ -225,20 +225,15 @@ export function UsageOverviewView({ embedded = false, project = false, overview,
   </div></div>;
 
   if (embedded) return <div className="usage-preview-surface is-embedded workbench-surface">
-    <header className="workbench-heading workbench-column" data-list="true">
-      <div className="workbench-title">
-        {onBack && <IconButton title={t('返回会话', 'Back to conversation')} onClick={onBack}><ArrowLeft size={17}/></IconButton>}
-        <BarChart3 size={20} aria-hidden="true"/>
-        <h1>{t('用量', 'Usage')}</h1>
-        <span className="workbench-count">{t('仅本机', 'Local only')}</span>
-      </div>
+    <WorkbenchHeading title={t('用量', 'Usage')} icon={BarChart3} onBack={onBack}
+      backLabel={t('返回会话', 'Back to conversation')} badge={<span className="workbench-count">{t('仅本机', 'Local only')}</span>}>
       {sourceFilters}
       <div className="workbench-actions">
         <span className="scan-state" role="status">{pending ? t('刷新中…', 'Refreshing...') : scanStatus}</span>
         <IconButton title={t('刷新统计', 'Refresh usage')} disabled={pending} onClick={onRefresh}><RotateCw size={15}/></IconButton>
         {controls}
       </div>
-    </header>
+    </WorkbenchHeading>
     <div className="workbench-scroll-frame">
       <div className="workbench-scroll usage-scroll" ref={scroll} id={scrollId}>
         <main className="usage-page workbench-column">{report}</main>

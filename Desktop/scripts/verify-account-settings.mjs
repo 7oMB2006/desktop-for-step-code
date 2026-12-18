@@ -101,7 +101,7 @@ try {
   // Discovery becomes available after authentication; the existing proposal must refresh.
   await writeFile(join(profile, 'step-runtime/models.json'), JSON.stringify({ providers: {
     step: { apiKey: 'isolated-model-fixture-only', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
-      models: [{ id: 'step-5-preview', name: 'Step thinking fixture', reasoning: true,
+      models: [{ id: 'step-5', name: 'Step thinking fixture', reasoning: true,
         thinkingLevelMap: { off: null, minimal: null, low: 'low', medium: 'medium', high: 'high', xhigh: null, max: null },
         contextWindow: 32768, maxTokens: 2048 }] },
     'thinking-fixture': { apiKey: 'isolated-model-fixture-only', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
@@ -167,7 +167,7 @@ try {
   assert.equal(requests[0].reasoning_effort, refreshed.state.thinkingLevel, 'First provider request matches the displayed effort');
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).estimate.groups.length, 0,
     'non-official providers never enter the official estimate ledger');
-  await page.evaluate(runtimeId => window.desktop.command('set_model', { provider: 'step', modelId: 'step-5-preview' }, runtimeId), created.runtimeId);
+  await page.evaluate(runtimeId => window.desktop.command('set_model', { provider: 'step', modelId: 'step-5' }, runtimeId), created.runtimeId);
   await waitForSessionFixtureTools(page, created.runtimeId);
   await page.evaluate(runtimeId => window.desktop.command('prompt', { message: 'Verify the official profile usage estimate' }, runtimeId), created.runtimeId);
   let estimated;

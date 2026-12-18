@@ -885,7 +885,10 @@ verification: try {
     && tab.handoffPersistent), 'independent preview must preserve the original shared tab');
   assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id)?.getURL(), samePage),
     `${handoffOrigin}/?same-final`);
-  await page.evaluate(({ activeId, context }) => window.desktop.browserSelect(activeId, context), prefilled);
+  await page.evaluate(async id => {
+    const { context } = await window.desktop.browserList();
+    return window.desktop.browserSelect(id, context);
+  }, prefilled.activeId);
   await panel.getByText('Kept shared · Can interact', { exact: true }).waitFor();
   await runScenario('stale', false);
   await waitFor(() => resumeSharedFixture, 'submitted turn waiting before attach');

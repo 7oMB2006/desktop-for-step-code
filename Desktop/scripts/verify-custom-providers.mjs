@@ -168,6 +168,22 @@ const waitFor = async predicate => {
   }
   throw new Error('Provider snapshot wait timed out');
 };
+const saveProviderWhenIdle = async (provider, key) => {
+  const until = Date.now() + 15000;
+  while (Date.now() < until) {
+    const state = await snapshot();
+    if (!state.state?.isStreaming && !state.providerSettingsPending
+      && !state.runtimes?.some(runtime => ['running', 'waiting'].includes(runtime.status))) {
+      try {
+        return await page.evaluate(({ provider, key }) => window.desktop.saveProvider(provider, key), { provider, key });
+      } catch (error) {
+        if (!String(error).includes('provider:requires-idle')) throw error;
+      }
+    }
+    await page.waitForTimeout(100);
+  }
+  throw new Error('Provider save did not reach idle');
+};
 try {
   await launch();
   const errors = [];
@@ -645,12 +661,11 @@ try {
     assert.equal(applied.runtimeId, background.runtimeId);
     assert.equal(applied.models.find(m => m.provider === provider.id)?.providerName, name);
     expectedKey = 'rotated-fixture-key';
-    await page.evaluate(({ provider, key }) => window.desktop.saveProvider(provider, key), { provider: backgroundProvider, key: expectedKey });
+    await saveProviderWhenIdle(backgroundProvider, expectedKey);
     assert.equal((await snapshot()).providerSettingsPending, false, 'credential rotation applies once idle');
-    await page.evaluate(({ provider, key }) => window.desktop.saveProvider({ ...provider, baseUrl: provider.baseUrl.replace('127.0.0.1', 'localhost') }, key),
-      { provider: backgroundProvider, key: expectedKey });
+    await saveProviderWhenIdle({ ...backgroundProvider, baseUrl: backgroundProvider.baseUrl.replace('127.0.0.1', 'localhost') }, expectedKey);
     assert.equal((await snapshot()).providerSettingsPending, false, 'route change applies once idle');
-    await page.evaluate(({ provider, key }) => window.desktop.saveProvider(provider, key), { provider: backgroundProvider, key: expectedKey });
+    await saveProviderWhenIdle(backgroundProvider, expectedKey);
   }
   await settings();
   const beforeDisable = await snapshot();
@@ -763,7 +778,7 @@ try {
   };
   for (const api of ['openai-completions', 'openai-responses', 'anthropic-messages']) {
     const unknown = { ...configured, api, models: [{ ...configured.models[0], reasoning: true, thinkingLevels: undefined, thinkingControl: undefined, declaredThinkingLevels: undefined }] };
-    await page.evaluate(p => window.desktop.saveProvider(p), unknown);
+    await saveProviderWhenIdle(unknown);
     state = await snapshot();
     assert.equal(state.state.model.thinkingServiceDefault, true);
     assert.deepEqual(state.models.find(m => m.id === 'fixture-custom').thinkingLevels, []);

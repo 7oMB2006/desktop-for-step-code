@@ -421,6 +421,9 @@ try {
   await next();
   await page.getByRole('heading', { name: '开始阶跃。', exact: true }).waitFor();
   assert.equal((await snapshot()).permissionPreset, 'full-access');
+  const reviewModel = (await snapshot()).state.model;
+  assert.equal(reviewModel.provider, 'step');
+  assert.equal(reviewModel.id, 'step-3.5-flash', 'review uses a listed model when the Plan default is unavailable');
   assert.equal((await snapshot()).runtimeId, undefined);
   assert.equal(officialRequests.length, 0, 'authorization, no-plan account and setup never send a model request');
   await page.emulateMedia({ reducedMotion: 'reduce' });

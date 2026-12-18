@@ -151,13 +151,20 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
         if (!applied.account.loggedIn || applied.account.profile !== profile || applied.account.validity === 'invalid')
           throw new Error('Account not applied');
         value = await refresh();
-        const official = value.models.find(model => model.provider === 'step');
-        if (!official) throw new Error('Official model unavailable');
-        if (value.state?.model?.provider !== 'step') await selectModel(official, value);
+        if (!value.models.some(model => model.provider === 'step')) throw new Error('Official model unavailable');
       }
       setStage(1);
     } else if (stage === 1) {
-      onSnapshot(await bridge.beginSession(scope === 'project' ? workspace : undefined));
+      const draft = await bridge.beginSession(scope === 'project' ? workspace : undefined);
+      onSnapshot(draft);
+      if (kind !== 'custom') {
+        // The workspace can restore a Plan default absent from this account's catalog.
+        const current = draft.state?.model;
+        const official = draft.models.filter(model => model.provider === 'step');
+        if (!official.length) throw new Error('Official model unavailable');
+        if (current?.provider !== 'step' || !official.some(model => model.id === current.id))
+          await selectModel(official[0], draft);
+      }
       setStage(2);
     } else onSnapshot(await bridge.finishFirstRun('completed'));
   });

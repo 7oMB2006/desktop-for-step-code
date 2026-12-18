@@ -24,7 +24,7 @@ for (const profile of ['step_plan', 'step_plan_oversea', 'platform_cn', 'platfor
     models: [preview.id, 'step-5'].map(id => ({ id, name: id, contextWindow: 32768, maxTokens: 2048 })),
   } } }));
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: data, DESKTOP_TEST_NO_FOCUS: '1',
-    STEP_PROVIDER_API_URL: 'http://127.0.0.1:1/v1' };
+    DESKTOP_TEST_OFFLINE_STEP_CATALOG: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
   const app = await launchDesktopAcceptance(electron, {

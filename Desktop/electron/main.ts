@@ -809,6 +809,8 @@ const terminals = new TerminalSessions(nodePath,
   event => { if (window && !window.isDestroyed()) window.webContents.send('terminal-event', event); });
 crashLog.setPhase('runtime staged');
 const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_CACHE: join(dataRoot, 'compile-cache'),
+  ...(testUserData && process.env.DESKTOP_TEST_OFFLINE_STEP_CATALOG === '1'
+    ? { STEP_PROVIDER_API_URL: 'http://127.0.0.1:1/v1' } : {}),
   ...(runtimeManifest.patches?.includes('desktop-usage-ledger') ? {
     STEPCODE_DESKTOP_USAGE_ROOT: join(app.getPath('userData'), 'usage-ledger'),
     STEPCODE_DESKTOP_USAGE_MODULE: join(runtimeRoot, 'usage-ledger.cjs'),
@@ -2669,8 +2671,9 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
   new SessionAttachmentExports(join(app.getPath('userData'), 'cache', 'session-attachment-exports')),
   (worker, url) => {
     if (quitting || !browser) throw new Error('Desktop browser is unavailable');
-    if (sharedTabOnly(localPreviewRuns.get(worker))) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
-    return browser.openPreview(browserOwner(undefined, worker), url);
+    const run = localPreviewRuns.get(worker);
+    if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
+    return browser.openPreview(browserOwner(undefined, worker), url, run ? () => { run.stoppedByUser = true; } : undefined);
   }, async (worker, raw, signal) => {
     const owner = browserOwner(undefined, worker);
     const run = localPreviewRuns.get(worker);

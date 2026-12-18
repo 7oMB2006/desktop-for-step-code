@@ -36,9 +36,10 @@ function startupLaunches() {
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
     'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
     'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
-    'acceptanceContract',
+    'acceptanceContract', 'existsSync', 'mkdirSync',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  return ({ preview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
+  return ({ preview = false, taskPreview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
+    taskPreview?: boolean;
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
     resident?: string; invalidAsset?: string; platform?: 'win32' | 'darwin';
   }) => {
@@ -61,7 +62,7 @@ function startupLaunches() {
       exit: (code: number) => { throw new Error(`exit ${code}`); },
     }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
       if (path.endsWith('package.json'))
-        return JSON.stringify({ dfscResidentPreview: preview, dfscResidentCandidate: candidate });
+        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscResidentCandidate: candidate });
       setup.push('read manifest');
       if (staged === undefined) throw new Error('manifest missing');
       return Buffer.from(staged);
@@ -75,7 +76,8 @@ function startupLaunches() {
     () => setup.push('register plugin scheme'), {
       buildFromTemplate: (template: unknown) => template,
       setApplicationMenu: () => setup.push('set menu'),
-    }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract);
+    }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract,
+    () => false, (path: string) => events.push(`mkdir:${path}`));
     return { events, result, setup };
   };
 }
@@ -97,6 +99,22 @@ test('startup protects preview profiles even with a missing overlay and keeps no
   const stock = launch({});
   assert.throws(stock.result, /manifest missing/);
   assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
+});
+
+test('only a marked task preview with its verified overlay can provision a separate interactive profile', () => {
+  const launch = startupLaunches();
+  const staged = JSON.stringify({ evaluationOnly: true, patches: ['desktop-resident-executor-v1', 'desktop-cli-task-jobs-v1'] });
+  const options = { preview: true, taskPreview: true, staged };
+  const interactive = launch(options);
+  interactive.result();
+  assert.deepEqual(interactive.events, ['mkdir:daily/DFSC Runtime Tasks Preview Data',
+    'profile:daily/DFSC Runtime Tasks Preview Data', 'shell:community.stepcode.desktop.runtime-tasks-preview', 'install crash log']);
+  const automated = launch({ ...options, requested: 'test' });
+  automated.result();
+  assert.equal(automated.events[0], 'profile:test');
+  assert.ok(automated.setup.includes('install background guards'));
+  for (const change of [{ preview: false }, { staged: stagedResident }, { requested: 'daily' }, { requested: '' }])
+    assert.throws(launch({ ...options, ...change }).result, /exit 1/);
 });
 
 test('daily candidate validates its overlay and launch mode before setting up any profile', () => {

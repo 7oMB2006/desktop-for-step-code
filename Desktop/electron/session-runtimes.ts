@@ -176,6 +176,8 @@ export interface SessionRuntime {
   models: Model[];
   pendingModel?: ModelSelection;
   modelUnavailable?: import('../src/contracts').ModelAvailabilityIssue;
+  clmOverride?: { sessionId: string; enabled: boolean };
+  providerRecoveryPending?: boolean;
   stats?: SessionStats;
   pendingUI: Map<string, UIRequest>;
   uiTimers: Map<string, NodeJS.Timeout>;
@@ -208,6 +210,7 @@ function workspaceKey(cwd: string) {
   return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 interface RuntimeIdleOptions {
+  verifyConnectedState?: boolean;
   stopHost?: boolean;
   stateTimeout?: number;
   allowStoppingBackgroundCommands?: boolean;
@@ -222,7 +225,9 @@ type TaskWorkspaceStart = ({ candidate: TaskWorkspace; sessionId?: never; worksp
   | { sessionId: string; workspace: TaskWorkspace; candidate?: never })
   & { signal?: AbortSignal };
 export class RuntimeIdleError extends Error {}
-export class BackgroundCommandStateError extends RuntimeIdleError {}
+export class BackgroundCommandStateError extends RuntimeIdleError {
+  owner?: { runtimeId: string; sessionId?: string };
+}
 export class BackgroundCommandsRunningError extends BackgroundCommandStateError {
   constructor(readonly count: number) { super('Stop background commands in this session before changing its runtime'); }
 }
@@ -231,7 +236,7 @@ const backgroundCommandsUnverified = () => new BackgroundCommandStateError(
 const sessionFileKey = (path?: string) => path ? normalizedWorkspaceKey(resolve(path), process.platform) : undefined;
 type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string;
   startup?: { file: string; sessionId?: string }; pending?: Promise<void> };
-function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
+export function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
   if (!sessionId || !state || typeof state !== 'object' || !('sessionId' in state) || state.sessionId !== sessionId
     || !('desktopBackgroundCommands' in state)) return;
   const snapshot = state.desktopBackgroundCommands;
@@ -360,6 +365,7 @@ export class SessionRuntimes {
     await this.hooks.beforePrompt?.(worker, message);
   }
   private assertModelAvailable(worker: SessionRuntime) {
+    if (worker.providerRecoveryPending) throw new Error('provider:failed');
     if (worker.modelUnavailable) throw new Error('STARTUP_NOT_READY: select an available model first');
   }
   private observeStartup(worker: SessionRuntime, state: RuntimeStartup) {
@@ -683,6 +689,7 @@ export class SessionRuntimes {
   }
   require(id = this.activeId) {
     const worker = id && this.workers.get(id);
+    if (worker && worker.providerRecoveryPending) throw new Error('provider:failed');
     if (!worker || worker.status !== 'connected' || worker.cronGated || worker.mobileProposal) throw new Error('This session runtime is not connected');
     this.assertSessionReleased(worker.state?.sessionId, worker.state?.sessionFile);
     return worker;
@@ -1243,6 +1250,21 @@ export class SessionRuntimes {
       throw new Error('Desktop startup model restoration failed');
     this.observeStartup(worker, state);
   }
+  private async restoreClm(worker: SessionRuntime, rpc: WorkerTransport, clm: SessionRuntime['clmOverride']) {
+    if (!clm || clm.sessionId !== worker.state?.sessionId) return;
+    const assertCurrent = () => {
+      this.assertStartupOwner(worker, rpc);
+      if (worker.state?.sessionId !== clm.sessionId) throw new Error('Session changed during working context restoration');
+    };
+    assertCurrent();
+    await rpc.request('prompt', { message: clm.enabled ? '/clm on' : '/clm off' });
+    assertCurrent();
+    const restored = await rpc.request('get_desktop_clm');
+    assertCurrent();
+    if (restored?.sessionId !== clm.sessionId || restored.enabled !== clm.enabled)
+      throw new Error('Could not restore working context mode');
+    worker.clmOverride = clm;
+  }
   async recoverModel(worker: SessionRuntime, model: import('./model-preference').ModelPreference) {
     if (!worker.modelUnavailable || worker.mutating || worker.stopping || this.isBusy(worker))
       throw new Error('Session model cannot be changed right now');
@@ -1255,13 +1277,19 @@ export class SessionRuntimes {
       await restoreSelectedModel(worker, model, 'en', true);
       this.assertStartupOwner(worker, rpc);
       await this.modelReady(worker);
+      const issue = worker.modelUnavailable;
       worker.pendingModel = undefined;
       worker.modelUnavailable = undefined;
+      try { await this.restoreClm(worker, rpc, worker.clmOverride); }
+      catch (error) {
+        if (worker.rpc === rpc) worker.modelUnavailable = issue;
+        throw error;
+      }
     } finally { worker.mutating = false; this.publish(); }
     void this.hooks.pluginsReady?.(worker).catch(() => {});
   }
-  hasNonSnapshotOperations(worker: SessionRuntime): boolean {
-    return worker.operations > (this.reads.get(worker)?.size ?? 0);
+  hasNonSnapshotOperations(worker: SessionRuntime, ownedOperations = 0): boolean {
+    return worker.operations > ownedOperations + (this.reads.get(worker)?.size ?? 0);
   }
   read(worker: SessionRuntime): Promise<void> {
     if (worker.status !== 'connected' || this.workers.get(worker.id) !== worker) return Promise.resolve();
@@ -1585,10 +1613,16 @@ export class SessionRuntimes {
   async assertAllIdle(options: RuntimeIdleOptions = {}) {
     const workers = [...this.workers.values()];
     const owners = workers.map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId,
-      requireConnected: options.allowRemote && worker.remoteAttached }));
+      requireConnected: options.verifyConnectedState && worker.status === 'connected' || options.allowRemote && worker.remoteAttached }));
     for (const worker of workers) {
       if (worker.mutating) throw new Error('Session operation in progress');
-      await this.assertIdle(worker, { ...options, stopHost: options.stopHost !== false });
+      try { await this.assertIdle(worker, { ...options, stopHost: options.stopHost !== false,
+        verifyState: options.verifyState || options.verifyConnectedState && worker.status === 'connected' }); }
+      catch (error) {
+        if (error instanceof BackgroundCommandStateError)
+          error.owner = { runtimeId: worker.id, sessionId: worker.state?.sessionId };
+        throw error;
+      }
     }
     if (workers.length !== this.workers.size || owners.some(({ worker, rpc, sessionId, requireConnected }) => this.workers.get(worker.id) !== worker
       || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
@@ -1603,6 +1637,17 @@ export class SessionRuntimes {
   async refresh(worker: SessionRuntime, node: string, entry: string, env: NodeJS.ProcessEnv,
     options: { allowUnavailableModel?: boolean; manualRestart?: { approval?: RuntimeRestartApproval; validate(): void } } = {}) {
     const restart = options.manualRestart;
+    let clm = worker.clmOverride;
+    const recovering = worker.providerRecoveryPending;
+    if (clm && clm.sessionId === worker.state?.sessionId && worker.status === 'connected' && !recovering && !worker.modelUnavailable) {
+      const rpc = worker.rpc, revision = worker.revision;
+      const mode = await rpc.request('get_desktop_clm', {}, 3000);
+      if (this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.revision !== revision
+        || worker.state?.sessionId !== clm.sessionId || worker.status !== 'connected'
+        || mode?.sessionId !== clm.sessionId || typeof mode.enabled !== 'boolean')
+        throw new Error('Session changed before restoring working context mode');
+      worker.clmOverride = clm = { sessionId: clm.sessionId, enabled: mode.enabled };
+    }
     if (restart?.approval) {
       if (restart.approval.worker !== worker) throw new Error('capability:restart-state-changed');
       await this.assertConfirmedRestartIdle(restart.approval);
@@ -1626,6 +1671,8 @@ export class SessionRuntimes {
       await stop;
       await this.openWorker(node, entry, worker.cwd, env, sessionFile, undefined, false, worker);
       if (worker.state?.sessionId !== sessionId) throw new Error('Runtime changed session identity');
+      // Only the replacement transport may issue local setup prompts during recovery.
+      worker.providerRecoveryPending = false;
       try { await restoreSelectedModel(worker, model); }
       catch (error) {
         if (!options.allowUnavailableModel || !(error instanceof UnavailableModelError)) throw error;
@@ -1646,7 +1693,9 @@ export class SessionRuntimes {
       if (permissionPreset && permissionPreset !== 'full-access') await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
       await this.read(worker);
       await this.modelReady(worker);
+      await this.restoreClm(worker, worker.rpc, clm);
     } catch (error) {
+      worker.providerRecoveryPending = recovering;
       worker.state = previousState;
       await this.suspend([worker]);
       if (error instanceof UnavailableModelError) {

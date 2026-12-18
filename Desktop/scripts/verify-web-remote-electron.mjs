@@ -5,7 +5,7 @@ import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import { createServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { checkServerIdentity, connect } from 'node:tls';
-import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,8 @@ import { planContext } from './plan-context.mjs';
 import { defaultRuntimeBaseline, readRuntimeBaseline, residentRuntimeBaseline } from './runtime-baseline.mjs';
 import { waitForSessionFixtureTools } from './session-fixture.mjs';
 import { assertStagingNodeVersion } from './staging-node-version.mjs';
+import { sha256Tree } from './verification-artifacts.mjs';
+import { acceptanceContract } from '../electron/acceptance-mode.mjs';
 
 function assertWebCatalog(catalog, forbidden) {
   assert.deepEqual(Object.keys(catalog).sort(), ['projects', 'sessions', 'truncated']);
@@ -109,16 +111,47 @@ assert.ok(!executablePath || basename(executablePath).toLowerCase() === 'electro
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
 const useResident = baseline === residentRuntimeBaseline;
 assert.ok(useResident || baseline === defaultRuntimeBaseline, 'Choose v018 or v018-resident for LAN acceptance');
+const taskCandidate = process.env.DESKTOP_WEB_REMOTE_TASK_CANDIDATE === '1';
+if (taskCandidate) assert.equal(host, await realpath(join(desktop, 'test-results/acceptance-cli-task-jobs')));
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ||
   (useResident ? 'test-results/web-remote-electron-resident' : 'test-results/web-remote-electron'));
 const manifest = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
 const platformPin = pin.platforms?.win32;
 const sha256 = async file => createHash('sha256').update(await readFile(file)).digest('hex');
-assert.equal(manifest.commit, pin.commit);
 assert.equal(manifest.platform, 'win32');
 assert.equal(manifest.arch, 'x64');
-assert.deepEqual(manifest.patches, [...pin.patchIds, ...(platformPin?.patchIds ?? [])]);
-assert.deepEqual(manifest.patchedSourceHashes, { ...pin.patchedSources, ...platformPin?.patchedSources });
+if (taskCandidate) {
+  const patches = join(desktop, '../patches/public-e1f1f19');
+  const read = async name => JSON.parse(await readFile(join(patches, name), 'utf8'));
+  const base = await read('manifest.json');
+  const overlays = await Promise.all(['desktop-tasks.json', 'desktop-task-resources.json', 'desktop-cli-task-jobs.json'].map(read));
+  assert.equal(manifest.commit, base.upstreamCommit);
+  assert.equal(manifest.patchSha256, base.patchSha256);
+  assert.equal(await sha256(join(patches, base.patchFile)), base.patchSha256);
+  let tree = base.patchedTree;
+  for (const overlay of overlays) {
+    assert.equal(overlay.baseTree, tree);
+    assert.equal(await sha256(join(patches, overlay.patchFile)), overlay.patchSha256);
+    tree = overlay.patchedTree;
+  }
+  assert.equal(tree, 'd627c7b30f7d282891e01b831fd2134092c760fa');
+  assert.equal(manifest.patchedTree, tree);
+  assert.equal(manifest.taskOverlayTree, overlays[0].patchedTree);
+  assert.equal(manifest.taskOverlaySha256, overlays[0].patchSha256);
+  assert.equal(manifest.taskResourceOverlaySha256, overlays[1].patchSha256);
+  assert.equal(manifest.cliTaskJobsOverlaySha256, overlays[2].patchSha256);
+  assert.deepEqual(manifest.patches.slice(-3), overlays.map(overlay => overlay.feature));
+  assert.equal(manifest.evaluationOnly, true);
+  assert.equal(await sha256Tree(join(runtime, 'step/dist/bundle')),
+    'f88df1eda0daf7a2f306dca1a9e6ae90c17d5d281278eacfde9e63821f379344');
+  assert.equal(manifest.nodeSha256, 'b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3');
+  assert.equal(await sha256(join(runtime, 'windows-resident-job.exe')), manifest.windowsResidentJobSha256);
+  assert.equal(await sha256(join(runtime, 'windows-task-resources.exe')), manifest.taskResourceHelperSha256);
+} else {
+  assert.equal(manifest.commit, pin.commit);
+  assert.deepEqual(manifest.patches, [...pin.patchIds, ...(platformPin?.patchIds ?? [])]);
+  assert.deepEqual(manifest.patchedSourceHashes, { ...pin.patchedSources, ...platformPin?.patchedSources });
+}
 assertStagingNodeVersion(manifest.node, manifest.platform);
 assert.equal(manifest.entry, 'step/dist/bundle/step.js');
 const nodePath = join(runtime, 'node/node.exe'), step = join(runtime, manifest.entry);
@@ -175,8 +208,13 @@ const model = createServer(async (request, response) => {
     const body = [];
     for await (const item of request) body.push(item);
     const payload = JSON.parse(Buffer.concat(body).toString());
-    if (replyPhoneScenario(payload, response, allowed)) return;
-    const { messages } = payload;
+    const messages = taskCandidate ? payload.messages.filter(message => {
+      const content = typeof message.content === 'string' ? message.content : Array.isArray(message.content)
+        ? message.content.filter(block => block.type === 'text').map(block => block.text).join('\n') : '';
+      return !(message.role === 'user' && content.startsWith(
+        '<system-reminder>\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.'));
+    }) : payload.messages;
+    if (replyPhoneScenario({ ...payload, messages }, response, allowed)) return;
     const text = latestPhoneInput(messages);
     if (text.includes(mobile.first) || [mobile.plan, mobile.ordinary].includes(text))
       modelSwitchRequests.push({ message: text.includes(mobile.first) ? mobile.first : text,
@@ -223,7 +261,9 @@ const model = createServer(async (request, response) => {
         function: { name: 'update_goal', arguments: '{"status":"complete"}' } });
     }
     assert.ok([first, followup, onDesktop].includes(text),
-      `Unexpected inference in the isolated runtime (${messages.map(item => item.role).slice(-10).join(', ')})`);
+      `Unexpected inference in the isolated runtime (${messages.map(item => item.role).slice(-10).join(', ')}); ` +
+      `fixture prompt present: ${messages.some(item => JSON.stringify(item.content)?.includes(first))}, ` +
+      `last input starts with metadata: ${text.startsWith('Current task state')}, length: ${text.length}`);
     modelRequests.push(text);
     assert.equal(modelRequests.filter(prompt => prompt === text).length, 1, 'No inference replay or duplicate send');
     assert.equal(stream, undefined, 'Only one fixture turn is allowed at a time');
@@ -284,13 +324,19 @@ try {
   }
   const certPath = join(profile, 'server.crt'), keyPath = join(profile, 'server.key');
   const automaticPath = join(profile, 'android-lan-certificate.v1.enc');
-  const entry = join(profile, 'entry.cjs');
-  await writeFile(entry, `
+  const entry = join(profile, 'dist/main.cjs');
+  const realMain = await readFile(join(build, 'main.cjs'));
+  assert.ok(realMain.includes(Buffer.from(JSON.stringify(acceptanceContract))),
+    'The real Desktop build must implement the background acceptance contract');
+  await cp(build, join(profile, 'dist'), { recursive: true });
+  await writeFile(join(profile, 'package.json'), JSON.stringify({ name: 'desktop-for-step-code', main: 'dist/main.cjs' }));
+  const shim = `
+(function() {
 const cp = require('node:child_process'), util = require('node:util'), https = require('node:https');
 const electron = require('electron');
 const fixture = globalThis.webNativeFixture = { queries: 0, listens: 0, pickers: 0,
   cancelPicker: true, allowPublic: false, confirmations: [], firstSendRoutes: [], existingSendRoutes: [],
-  networkProfile: 'isolated-native-public' };
+  dialogCalls: [], networkProfile: 'isolated-native-public' };
 const originalSpawn = cp.spawn;
 let adminInput;
 cp.spawn = function(command, args) {
@@ -342,33 +388,41 @@ https.Server.prototype.listen = function(options, ready) {
   });
   return originalListen.call(this, { ...options, host: '127.0.0.1' }, ready);
 };
-electron.dialog.showOpenDialog = async () => {
-  if (fixture.cancelPicker) { fixture.cancelPicker = false; return { canceled: true, filePaths: [] }; }
-  const path = fixture.pickers++ % 2 === 0 ? ${JSON.stringify(certPath)} : ${JSON.stringify(keyPath)};
-  return { canceled: false, filePaths: [path] };
-};
-const originalMessageBox = electron.dialog.showMessageBox;
-electron.dialog.showMessageBox = async (owner, options) => {
-  if (options.title !== '确认公用网络访问') return originalMessageBox.call(electron.dialog, owner, options);
-  fixture.confirmations.push(options);
-  return { response: fixture.allowPublic ? 1 : 0 };
-};
-require(${JSON.stringify(join(build, 'main.cjs'))});
-`);
+})();
+`;
+  await writeFile(entry, Buffer.concat([Buffer.from(shim), realMain]));
   const launch = async () => {
     const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
       DESKTOP_STEPPAGE_BUNDLE: join(profile, 'no-personal-steppage.mjs') };
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.DESKTOP_DEV_URL;
     delete env.STEP_API_KEY;
+    delete env.DESKTOP_TEST_WEB_REMOTE_HOSTNAME;
     if (useResident) env.DFSC_RESIDENT_EXECUTOR = '1';
     else delete env.DFSC_RESIDENT_EXECUTOR;
     app = await launchDesktopAcceptance(electron, { executablePath, args: [entry], cwd: host, env, timeout: 60000 });
+    assert.equal(await app.evaluate(() => process.env.DESKTOP_TEST_WEB_REMOTE_HOSTNAME), undefined);
+    await app.evaluate(({ dialog }, paths) => {
+      const fixture = globalThis.webNativeFixture;
+      dialog.showMessageBox = async (_owner, options) => {
+        fixture.dialogCalls.push(options?.title ?? null);
+        if (options?.title !== '确认公用网络访问') throw new Error('Unexpected fixture dialog');
+        fixture.confirmations.push(options);
+        return { response: fixture.allowPublic ? 1 : 0 };
+      };
+      dialog.showOpenDialog = async (_owner, options) => {
+        if (!['选择 HTTPS 证书 (PEM)', '选择对应私钥 (PEM)'].includes(options?.title))
+          throw new Error('Unexpected fixture picker');
+        if (fixture.cancelPicker) { fixture.cancelPicker = false; return { canceled: true, filePaths: [] }; }
+        const path = fixture.pickers++ % 2 === 0 ? paths.cert : paths.key;
+        return { canceled: false, filePaths: [path] };
+      };
+    }, { cert: certPath, key: keyPath });
     const page = await app.firstWindow();
     page.on('pageerror', error => errors.push(error.message));
     await app.evaluate(({ BrowserWindow }) => {
       for (const window of BrowserWindow.getAllWindows()) {
-        window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+        window.setOpacity(0); window.setIgnoreMouseEvents(true);
       }
     });
     await page.getByRole('button', { name: '远程访问', exact: true }).waitFor({ timeout: 60000 });
@@ -378,6 +432,32 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
     return page;
   };
   let page = await launch();
+  const capture = async (path, locator) => {
+    const box = locator && await locator.boundingBox();
+    if (locator && !box) throw new Error('Screenshot target is not visible');
+    const rect = box && { x: Math.floor(box.x), y: Math.floor(box.y),
+      width: Math.ceil(box.x + box.width) - Math.floor(box.x), height: Math.ceil(box.y + box.height) - Math.floor(box.y) };
+    const window = await app.browserWindow(page);
+    try {
+      const png = await window.evaluate(async (win, bounds) => {
+        if (win.isVisible() || win.isFocused()) throw new Error('Capture requires a hidden window');
+        let timer;
+        try {
+          const image = await Promise.race([win.webContents.capturePage(bounds, { stayHidden: true }),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Hidden capture timed out')), 10000); })]);
+          if (image.isEmpty() || win.isVisible() || win.isFocused()) throw new Error('Hidden capture failed');
+          return image.toPNG().toString('base64');
+        } finally { clearTimeout(timer); }
+      }, rect);
+      await writeFile(path, Buffer.from(png, 'base64'));
+    } finally { await window.dispose(); }
+  };
+  const configurationProvider = {
+    id: 'desktop-custom-11111111-1111-4111-8111-111111111111', name: 'Web fixture original',
+    baseUrl: `http://127.0.0.1:${model.address().port}/v1`, api: 'openai-completions', enabled: true, keyless: false,
+    models: [{ id: 'configuration-fixture', name: 'Configuration fixture', reasoning: false, vision: false,
+      contextWindow: 100000, maxTokens: 1024 }],
+  };
   const state = () => page.evaluate(() => window.desktop.webRemoteState());
   const action = value => page.evaluate(value => window.desktop.webRemoteAction(value), value);
   const waitState = async predicate => {
@@ -464,8 +544,22 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   await page.setViewportSize({ width: 900, height: 760 });
   assert.equal(await enableAndroidButton.isEnabled(), true);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-  await page.screenshot({ path: join(output, 'android-lan-first-enable.png'), animations: 'disabled' });
+  await capture(join(output, 'android-lan-first-enable.png'));
   await enableAndroidButton.click();
+  const confirmationDeadline = Date.now() + 10000;
+  while (!await app.evaluate(() => globalThis.webNativeFixture.confirmations.length)) {
+    if (Date.now() >= confirmationDeadline) {
+      const network = (await state()).networks[0];
+      let cause = 'no error';
+      try { await action({ type: 'start', networkId: network.id, networkSignature: network.signature, client: 'android' }); }
+      catch (error) { cause = String(error); }
+      const hostEnvironment = await app.evaluate(({ app }) => ({ packaged: app.isPackaged,
+        hostname: process.env.DESKTOP_TEST_WEB_REMOTE_HOSTNAME ?? null, queries: globalThis.webNativeFixture.queries,
+        dialogs: globalThis.webNativeFixture.dialogCalls }));
+      throw new Error(`Expected the Public network confirmation; retry: ${cause}; host: ${JSON.stringify(hostEnvironment)}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
   await waitState(current => current.status === 'off');
   assert.equal(await app.evaluate(() => globalThis.webNativeFixture.listens), 0, 'Canceling on Public creates no listener');
   await assert.rejects(readFile(automaticPath), { code: 'ENOENT' });
@@ -478,7 +572,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   await page.locator('html[data-theme="dark"]').waitFor();
   const automatic = await enableAndroid();
   await assertAndroidPairingInView();
-  await page.screenshot({ path: join(output, 'android-lan-qr-narrow-dark.png'), animations: 'disabled' });
+  await capture(join(output, 'android-lan-qr-narrow-dark.png'));
   await page.setViewportSize({ width: 1320, height: 880 });
   await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
   assert.equal(await app.evaluate(() => globalThis.webNativeFixture.pickers), 0);
@@ -599,12 +693,12 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
       assert.equal(focus.extent, 4, 'Keep the complete shared focus ring');
       assert.deepEqual(focus.clipped, [], `${theme}/${width} must not clip any side of the focus ring`);
       assert.equal(focus.overflow, false);
-      await page.screenshot({ path: join(output, `native-public-${theme}-${width}.png`), animations: 'disabled' });
+      await capture(join(output, `native-public-${theme}-${width}.png`));
     }
   }
   await page.setViewportSize({ width: 1320, height: 880 });
   await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
-  await page.screenshot({ path: join(output, 'native-public-network.png'), animations: 'disabled' });
+  await capture(join(output, 'native-public-network.png'));
   await enable.click();
   await waitState(current => current.status === 'off');
   assert.equal(await app.evaluate(() => globalThis.webNativeFixture.listens), listenCount,
@@ -630,7 +724,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   const firstOrigin = origin;
   const firstMatrix = await accessMatrix(origin);
   assert.ok(firstMatrix);
-  await accessQr.screenshot({ path: join(output, 'native-access-qr.png') });
+  await capture(join(output, 'native-access-qr.png'), accessQr);
   const request = (path, options) => requestTo(origin, ca, path, options);
   const authorize = async ({ browserWorkspace = false, android = false, localAddress = android ? '127.0.0.2' : '127.0.0.1' } = {}) => {
     const workspaceAccess = browserWorkspace || android;
@@ -658,7 +752,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
       await candidate.getByText(/此设备可访问整个工作台/).waitFor();
       if (browserWorkspace) await candidate.getByText(/独立会话和之后新增的项目/).waitFor();
       assert.equal(await approve.isEnabled(), true);
-      await candidate.screenshot({ path: join(output, android ? 'android-workspace-pairing.png' : 'browser-workspace-pairing.png') });
+      await capture(join(output, android ? 'android-workspace-pairing.png' : 'browser-workspace-pairing.png'));
     } else {
       assert.equal(await approve.isDisabled(), true);
       await panel.locator('.remote-scope label').filter({ hasText: 'Allowed project' }).getByRole('checkbox').check();
@@ -708,7 +802,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.ok(!transcript.text.includes(allowed));
   for (const path of ['/api/history', '/api/send', '/api/rpc', '/api/files'])
     assert.equal((await request(path, auth)).status, 404);
-  await page.screenshot({ path: join(output, 'native-authorized.png') });
+  await capture(join(output, 'native-authorized.png'));
   phase = 'revoke, stop and epoch invalidation';
   await panel.getByRole('button', { name: '撤销', exact: true }).click();
   await waitState(current => !current.devices.length);
@@ -736,6 +830,11 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.equal(modelError, undefined);
   phase = 'one-click browser workspace pairing and independent catalog';
   const writer = await authorize({ browserWorkspace: true });
+  if (taskCandidate) {
+    await page.evaluate(provider => window.desktop.saveProvider(provider, 'isolated-configuration-key'), configurationProvider);
+    await page.waitForFunction(async () => !(await window.desktop.snapshot()).providerSettingsPending);
+    assert.equal((await request('/api/catalog', writer)).status, 200);
+  }
   const writerCatalog = (await request('/api/catalog', writer)).value;
   assert.deepEqual(writerCatalog.projects.map(item => item.independent ? 'Independent chats' : item.name),
     ['Independent chats', 'Allowed project', 'Hidden project']);
@@ -776,6 +875,32 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   const initial = await waitNative(`${target}/live`, value => value?.messages.some(item => item.text.includes(partial)));
   assert.ok(initial.messages.some(item => item.role === 'user' && item.text === first));
   assert.equal(initial.sendReady, false);
+  if (taskCandidate) {
+    phase = 'paired Web device survives display update and streaming credential rejection';
+    const devicesBeforeSettings = (await state()).devices.map(device => device.id).sort();
+    assert.ok(devicesBeforeSettings.includes(writer.deviceId));
+    const renamed = await page.evaluate(provider => window.desktop.saveProvider({ ...provider, name: 'Web fixture renamed' }),
+      configurationProvider);
+    assert.equal(renamed.providerSettingsPending, false);
+    assert.equal(renamed.providerUpdate.impact, 'display');
+    assert.equal((await page.evaluate(() => window.desktop.settings())).providers.find(
+      provider => provider.id === configurationProvider.id)?.name, 'Web fixture renamed');
+    await assert.rejects(page.evaluate(provider => window.desktop.saveProvider(
+      { ...provider, name: 'Web fixture renamed' }, 'replacement-isolated-key'), configurationProvider), /provider:requires-idle/);
+    assert.deepEqual((await state()).devices.map(device => device.id).sort(), devicesBeforeSettings);
+    assert.equal((await request('/api/catalog', writer)).status, 200);
+    assert.equal((await request(`${target}/live`, writer)).value.sendReady, false);
+    await writeFile(join(output, 'provider-joint-result.json'), JSON.stringify({
+      passedAt: new Date().toISOString(), mode: 'source', runtimeCommit: manifest.commit,
+      patchedTree: manifest.patchedTree,
+      bundleSha256: 'f88df1eda0daf7a2f306dca1a9e6ae90c17d5d281278eacfde9e63821f379344',
+      scope: 'Simulated paired browser on verified loopback TLS, isolated local HTTP model and temporary Desktop profile.',
+      passed: ['display-only provider update while a remote turn streams',
+        'credential replacement rejected while the remote turn streams',
+        'paired device and authenticated catalog remain available after both changes'],
+      limitations: 'Not a real device, LAN, external provider, system trust or packaged application.',
+    }, null, 2) + '\n');
+  }
   // Remote-created workers deliberately start with a dedicated Ask/Cron scope.
   const firstSendTransport = 'process';
   assert.deepEqual(await app.evaluate(() => globalThis.webNativeFixture.firstSendRoutes), [firstSendTransport],
@@ -1215,7 +1340,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   await app.evaluate(() => { globalThis.webNativeFixture.allowPublic = true; });
   const reused = await enableAndroid();
   await assertAndroidPairingInView();
-  await page.screenshot({ path: join(output, 'android-lan-qr-minimum-light.png'), animations: 'disabled' });
+  await capture(join(output, 'android-lan-qr-minimum-light.png'));
   assert.equal(reused.certificate.fingerprint, automatic.certificate.fingerprint);
   assert.deepEqual(await readFile(automaticPath), protectedRecord, 'Relaunch must not rewrite a reusable identity');
   assert.equal(await app.evaluate(() => globalThis.webNativeFixture.pickers), 0);
@@ -1227,8 +1352,8 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
   assert.equal(modelError, undefined);
   assert.deepEqual(errors, []);
   await writeFile(join(output, 'results.json'), JSON.stringify({
-    mode: 'source', runtimeBaseline: baseline, firstSendTransport, existingSendTransport,
-    runtimePin: manifest.commit, patchedSources: Object.keys(manifest.patchedSourceHashes).length,
+    mode: 'source', runtimeBaseline: taskCandidate ? 'cli-task-jobs-candidate' : baseline, firstSendTransport, existingSendTransport,
+    runtimePin: manifest.commit, patchedSources: Object.keys(manifest.patchedSourceHashes ?? {}).length,
     scope: 'Real Electron/main/preload, native admin/session metadata and verified loopback TLS; simulated network enumeration/socket source. Not phone, LAN, system trust or package acceptance.',
     passed: ['fresh profile automatic Android TLS, same-leaf reload, no remembered grants or auto-start',
       'automatic Android pairing still requires local consent, permits no browser pairing and does not serve the Web client',
@@ -1242,6 +1367,7 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
       'one-click browser workspace grant, independent history, native send and takeover without Android-only privileges',
       'first-send worker creation in approved project with no takeover of Desktop selection',
       'live partial and finished reply, task and change projections, idempotent first-send receipt, exact stop',
+      ...(taskCandidate ? ['paired browser device retained across display-only provider update; credential change rejected while remote turn streams'] : []),
       'browser send and exact stop in an existing Desktop-opened session, preserving its configured executor',
       'native in-progress task, explicit file approval, applied edit receipt and archived task',
       'question permission and structured answers, Plan feedback, revised approval and rejection of stale actions',
@@ -1258,11 +1384,10 @@ require(${JSON.stringify(join(build, 'main.cjs'))});
       publicConfirmations: fixtures.confirmations.length },
     modelRequests: modelRequests.length, mobileModelRequests: mobileRequests.length, modelSwitchRequests, rendererErrors: errors.length,
   }, null, 2) + '\n');
-  console.log(`Web Remote native source acceptance passed (${baseline}; remote new: ${firstSendTransport}, Desktop existing: ${existingSendTransport}): verified loopback TLS, read-only pairing, new/existing sends with offline fixture model, live transcript, exact stop, revocation and relaunch.`);
+  console.log(`Web Remote native source acceptance passed (${taskCandidate ? 'cli-task-jobs-candidate' : baseline}; remote new: ${firstSendTransport}, Desktop existing: ${existingSendTransport}): verified loopback TLS, read-only pairing, new/existing sends with offline fixture model, live transcript, exact stop, revocation and relaunch.`);
 } catch (error) {
   failure = error;
   console.error(`Web Remote native acceptance failed at ${phase}:`, error);
-  if (app) await (await app.firstWindow().catch(() => undefined))?.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
 } finally {
   try { await closeNativeResources(app, model, profile); }
   catch (error) {

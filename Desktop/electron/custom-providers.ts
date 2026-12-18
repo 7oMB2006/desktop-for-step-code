@@ -239,6 +239,19 @@ export function providerModelNames(models: Model[], auth: AuthData): Model[] {
       officialDocumentation: configured.officialDocumentation, metadataSource: configured.metadataSource ?? 'manual' } : {}) };
   });
 }
+export function projectedProvider(p: CustomProvider) {
+  const brand = providerBrandFor(p);
+  const chatCompat = p.api === 'openai-completions' && (brand === 'bailian' || brand === 'minimax')
+    ? { maxTokensField: 'max_tokens', supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: false }
+    : undefined;
+  return {
+    baseUrl: p.baseUrl, api: p.api,
+    models: p.models.map(m => ({ id: m.id, name: m.name, reasoning: Boolean(m.thinkingLevels?.length && (p.api !== 'anthropic-messages' || m.thinkingControl?.adaptive === true)), input: m.vision ? ['text', 'image'] : ['text'],
+      thinkingLevelMap: Object.fromEntries(THINKING_LEVELS.map(level => [level, m.thinkingLevels?.includes(level) ? m.thinkingControl?.mapping?.[level] ?? level : null])),
+      ...(chatCompat ? { compat: chatCompat } : p.api === 'anthropic-messages' && m.thinkingControl?.adaptive === true ? { compat: { forceAdaptiveThinking: true } } : {}),
+      contextWindow: m.contextWindow, maxTokens: m.maxTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
+  };
+}
 export async function projectProviders(root: string, auth: AuthData) {
   const providers = providerList(auth);
   const path = join(root, 'models.json');
@@ -251,17 +264,7 @@ export async function projectProviders(root: string, auth: AuthData) {
   if (!providers.length && !managed) return;
   const entries = Object.fromEntries(Object.entries(config.providers ?? {}).filter(([id]) => !id.startsWith(PREFIX)));
   for (const p of providers.filter(p => p.enabled)) {
-    const brand = providerBrandFor(p);
-    const chatCompat = p.api === 'openai-completions' && (brand === 'bailian' || brand === 'minimax')
-      ? { maxTokensField: 'max_tokens', supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: false }
-      : undefined;
-    entries[p.id] = {
-      baseUrl: p.baseUrl, api: p.api,
-      models: p.models.map(m => ({ id: m.id, name: m.name, reasoning: Boolean(m.thinkingLevels?.length && (p.api !== 'anthropic-messages' || m.thinkingControl?.adaptive === true)), input: m.vision ? ['text', 'image'] : ['text'],
-        thinkingLevelMap: Object.fromEntries(THINKING_LEVELS.map(level => [level, m.thinkingLevels?.includes(level) ? m.thinkingControl?.mapping?.[level] ?? level : null])),
-        ...(chatCompat ? { compat: chatCompat } : p.api === 'anthropic-messages' && m.thinkingControl?.adaptive === true ? { compat: { forceAdaptiveThinking: true } } : {}),
-        contextWindow: m.contextWindow, maxTokens: m.maxTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
-    };
+    entries[p.id] = projectedProvider(p);
   }
   const temp = `${path}.${randomUUID()}.tmp`;
   try {

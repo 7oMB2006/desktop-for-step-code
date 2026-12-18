@@ -2,11 +2,19 @@
 
 ## Project Boundary
 
+- Windows is the primary development platform. macOS follows Windows and does not lead feature development. The dedicated Mac agent owns macOS adaptation, native verification, PRs, and release work.
+- Preserve cross-platform compatibility in shared code. Hand off outstanding macOS checks to the Mac agent; lack of local Mac hardware or native macOS results must not block local Windows development or handoff. Required CI and native verification for joint releases still apply.
 - This repository contains the desktop client in `Desktop/`. Windows x64 and macOS Apple Silicon share the Desktop source and runtime pin for joint releases. Build and verify each platform natively; see `docs/MACOS.md` and `docs/RELEASE.md`.
 - `Step-Code/` is a separate upstream checkout and is intentionally excluded from this repository.
 - Preserve platform behavior and renderer isolation. Do not import work from the separately maintained Linux branch or change the runtime pin as an incidental edit. WSL is not a dependency.
 - The macOS 0.6.0 port's PR #163 freeze and the separate Workflow [III] authorization were specific to those historical scopes; see `docs/PLATFORM_HANDOFF.md`. They do not freeze current `main`.
 - Preserve changes already present in the Step Code checkout. Do not edit it unless an integration need requires a narrowly scoped change.
+
+## Delivery Intent
+
+- “Release 级别 PR”, “合入后发版” and “这版要发” mean the change is intended to ship after merge. Keep the product change in the title and include its version bump, user-facing notes, target platforms and verification gaps in the same PR. Do not default to a separate release PR or bump every feature PR.
+- Check both the target branch and the last published tag for release-only changes. Follow `docs/VERSIONING.md` and `docs/RELEASE.md`: scale verification to risk, reuse applicable evidence, and keep required CI and actual artifact checks. Historical release procedures are not standing requirements.
+- Merge, tagging and public distribution require their own authorization. Windows normally ships first; involve the Mac agent for shared release risks, not every Windows iteration.
 
 ## Runtime Boundary
 

@@ -94,7 +94,7 @@ export interface RuntimeSummary { runtimeId: string; sessionId: string; cwd: str
 export interface Preferences { themeMotion?: boolean; themeBrightness?: number; stellarTaskMap?: boolean }
 export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
-export interface Snapshot { providerApplyFailed?: boolean }
+export interface Snapshot { providerApplyFailed?: boolean; providerUpdate?: import('./runtime-tasks').ProviderUpdate }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
 export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
 export interface Preferences {
@@ -278,6 +278,10 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   workflows(runtimeId: string, sessionId: string): Promise<import('./workflow-catalog').WorkflowCatalog>;
   clm(runtimeId: string, entryId?: string): Promise<import('./clm').ClmSnapshot>;
   clmAction(runtimeId: string, sessionId: string, action: import('./clm').ClmAction, guidance?: string): Promise<void>;
+  runtimeTasks(): Promise<import('./runtime-tasks').RuntimeTaskReport>;
+  managedTaskAction(taskId: string, action: 'stop' | 'restart'): Promise<void>;
+  runtimeTaskAction(target: import('./runtime-tasks').RuntimeTaskTarget, action: import('./runtime-tasks').RuntimeTaskAction): Promise<{ logs?: string }>;
+  retryProviderSettings(): Promise<Snapshot>;
   rightPanelWidthMenu(selected: 'standard' | 'wide' | 'fullscreen', position: { x: number; y: number }): Promise<'standard' | 'wide' | 'fullscreen' | undefined>;
   browserList(): Promise<BrowserSnapshot>;
   browserCreate(address?: string, context?: number): Promise<BrowserSnapshot>;

@@ -1831,6 +1831,8 @@ test('saved chats with a missing model require a confirmed explicit replacement 
     transport.request = async (type, args) => {
       await request(type, args);
       if (type === 'get_state') return { sessionId: 'saved', isStreaming: false, model: replacement };
+      if (type === 'get_desktop_clm') return { sessionId: 'saved', enabled: true };
+      if (type === 'prompt' && !transport.calls.includes('get_desktop_clm')) assert.equal(args?.message, '/clm on');
       if (type === 'get_available_models') return { models: [replacement] };
       if (type === 'set_model') {
         if (fail) throw new Error('Credential rejected');
@@ -1859,12 +1861,14 @@ test('saved chats with a missing model require a confirmed explicit replacement 
     assert.equal(transports[1].calls.includes('prompt'), false);
     assert.equal(saved, missing);
     fail = false;
+    worker.clmOverride = { sessionId: 'saved', enabled: true };
     await pool.recoverModel(worker, replacement);
+    assert.equal(transports[1].calls.filter(type => type === 'get_desktop_clm').length, 1);
     assert.equal(worker.modelUnavailable, undefined);
     assert.equal(attaches, 1);
     assert.equal(saved, replacement);
     await pool.submitPrompt(worker, { message: 'ready' });
-    assert.equal(transports[1].calls.filter(type => type === 'prompt').length, 1);
+    assert.equal(transports[1].calls.filter(type => type === 'prompt').length, 2);
     await pool.remove(worker);
     const reopened = await pool.prepare('node', 'step', 'workspace', {}, 'saved.jsonl', undefined, true);
     assert.equal(reopened.modelUnavailable, undefined);

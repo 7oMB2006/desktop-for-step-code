@@ -5,6 +5,9 @@
 /Desktop/.env.local
 /Desktop/*.log
 /Desktop/runtime/
+/Desktop/acceptance-cli-task-jobs/runtime/
+/Desktop/acceptance-cli-task-jobs-verified/runtime/
+/Desktop/acceptance-task-resources/runtime/
 /Desktop/terminal-runtime/
 /Desktop/release/
 /Desktop/release-fixed/

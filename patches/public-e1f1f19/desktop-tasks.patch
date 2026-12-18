@@ -1,0 +1,271 @@
+diff --git a/packages/coding-agent/src/core/process-registry.ts b/packages/coding-agent/src/core/process-registry.ts
+index 25bbc0b..fe8ed37 100644
+--- a/packages/coding-agent/src/core/process-registry.ts
++++ b/packages/coding-agent/src/core/process-registry.ts
+@@ -45,6 +45,8 @@ export interface ProcessRegistration {
+ 	startedAt: number;
+ 	/** True once a reclamation has been requested for this tree. */
+ 	releasing?: boolean;
++	/** The creating child observer has received its exit event. */
++	exitObserved?: boolean;
+ }
+ 
+ /** Owner id for trees a host starts outside a session. */
+@@ -102,13 +104,14 @@ export function registerProcess(
+ 	input: Omit<ProcessRegistration, "startedAt"> & { startedAt?: number },
+ 	stopWindows?: () => Promise<void>,
+ 	stopImmediately?: () => void,
+-): void {
+-	if (!Number.isSafeInteger(input.pid) || input.pid <= 0) return;
++): ProcessRegistration | undefined {
++	if (!Number.isSafeInteger(input.pid) || input.pid <= 0) return undefined;
+ 	const entry = { ...input, startedAt: input.startedAt ?? Date.now() };
+ 	if (stopWindows) windowsStops.set(entry, stopWindows);
+ 	if (stopImmediately) immediateStops.set(entry, stopImmediately);
+ 	registrations.set(input.pid, entry);
+ 	notify();
++	return entry;
+ }
+ 
+ function stopProcessImmediately(entry: ProcessRegistration): void {
+diff --git a/packages/coding-agent/src/modes/rpc/desktop-tasks.ts b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+new file mode 100644
+index 0000000..35900e1
+--- /dev/null
++++ b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+@@ -0,0 +1,95 @@
++import { randomUUID } from "node:crypto";
++import {
++	listProcesses,
++	releaseOwnerGracefully,
++	subscribeToProcessRegistry,
++	type ProcessRegistration,
++} from "../../core/process-registry.ts";
++
++type Task = {
++	taskId: string;
++	entry: ProcessRegistration;
++	status: "running" | "stopped" | "exited";
++	stopping: boolean;
++	events: string[];
++};
++
++/** One endpoint generation owns its task identities and bounded status history. */
++export class DesktopTasks {
++	readonly hostId = randomUUID();
++	private readonly tasks = new Map<ProcessRegistration, Task>();
++	private readonly unsubscribe: () => void;
++
++	constructor() {
++		this.unsubscribe = subscribeToProcessRegistry((entries) => this.observe(entries));
++		this.observe(listProcesses());
++	}
++
++	private observe(entries: readonly ProcessRegistration[]): void {
++		const active = new Set(entries);
++		for (const entry of entries) {
++			if (entry.kind !== "bash" || this.tasks.has(entry)) continue;
++			this.tasks.set(entry, {
++				taskId: randomUUID(),
++				entry,
++				status: "running",
++				stopping: false,
++				events: [`${new Date(entry.startedAt).toISOString()} started`],
++			});
++		}
++		for (const [entry, task] of this.tasks) {
++			if (task.status !== "running" || active.has(task.entry)) continue;
++			if (!entry.exitObserved) {
++				this.tasks.delete(entry);
++				continue;
++			}
++			task.status = task.stopping ? "stopped" : "exited";
++			task.events.push(`${new Date().toISOString()} ${task.status}`);
++		}
++		for (const [entry, task] of this.tasks) {
++			if (this.tasks.size <= 256) break;
++			if (task.status !== "running") this.tasks.delete(entry);
++		}
++	}
++
++	list(sessionId: string) {
++		return {
++			version: 1 as const,
++			hostId: this.hostId,
++			tasks: [...this.tasks.values()].filter((task) => task.entry.ownerId === sessionId).map((task) => ({
++				taskId: task.taskId,
++				// Command text and output can contain arbitrary secrets.
++				label: "Background command",
++				startedAt: task.entry.startedAt,
++				status: task.status,
++				actions: task.status === "running" && !task.stopping && process.platform === "win32" ? ["logs", "stop"] : ["logs"],
++			})),
++		};
++	}
++
++	async action(sessionId: string, hostId: string, taskId: string, action: string): Promise<object> {
++		if (hostId !== this.hostId) throw new Error("Runtime generation changed");
++		const task = [...this.tasks.values()].find((item) => item.taskId === taskId && item.entry.ownerId === sessionId);
++		if (!task) throw new Error("Task not found");
++		if (action === "logs") return { logs: task.events.join("\n") };
++		if (action !== "stop") throw new Error("Task action is not supported");
++		if (process.platform !== "win32") throw new Error("Task stop cannot verify exit on this platform");
++		if (task.status !== "running" || task.stopping || !listProcesses(sessionId).includes(task.entry)) {
++			throw new Error("Task is no longer running");
++		}
++		task.stopping = true;
++		task.events.push(`${new Date().toISOString()} stop requested`);
++		try {
++			const stopped = await releaseOwnerGracefully(sessionId, undefined, new Set([task.entry.pid]));
++			if (stopped !== 1) throw new Error("Task stop was not accepted");
++			return {};
++		} catch (error) {
++			if (task.status === "running") task.stopping = false;
++			throw error;
++		}
++	}
++
++	dispose(): void {
++		this.unsubscribe();
++	}
++}
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index 69bf9d8..a2e31da 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -67,6 +67,7 @@ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+ import { toJsonEvent } from "../json-event.ts";
+ import { DesktopBtw } from "./desktop-btw.ts";
+ import { DesktopCompletionReview } from "./desktop-completion-review.ts";
++import { DesktopTasks } from "./desktop-tasks.ts";
+ import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+ import type {
+ 	RpcCommand,
+@@ -133,6 +134,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 	let unsubscribeStartup: (() => void) | undefined;
+ 	let unbindDesktopHooks: (() => void) | undefined;
+ 	let closing = false;
++	const desktopTasks = new DesktopTasks();
+ 
+ 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
+ 		if (!closing) options.output(obj);
+@@ -560,6 +562,14 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 			return error(id, command.type, "Finish or cancel completion review before changing this task.");
+ 
+ 		switch (command.type) {
++			case "get_desktop_tasks": {
++				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
++				return success(id, command.type, desktopTasks.list(command.sessionId));
++			}
++			case "desktop_task_action": {
++				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
++				return success(id, command.type, await desktopTasks.action(command.sessionId, command.hostId, command.taskId, command.action));
++			}
+ 			case "desktop_restore_retry": {
+ 				if (!options.immutableSessionBinding || command.sessionId !== session.sessionId ||
+ 					typeof command.leafId !== "string" ||
+@@ -1436,6 +1446,7 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		},
+ 		dispose(settle = false) {
+ 			if (disposePromise) return disposePromise;
++			desktopTasks.dispose();
+ 			quiesce();
+ 			btw.reset();
+ 			review.skip("cancelled");
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-types.ts b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+index c977bdd..75936bd 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-types.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-types.ts
+@@ -20,6 +20,8 @@ import type { DesktopStartupState } from "../../step/desktop-startup.ts";
+ // ============================================================================
+ 
+ export type RpcCommand =
++	| { id?: string; type: "get_desktop_tasks"; sessionId: string }
++	| { id?: string; type: "desktop_task_action"; sessionId: string; hostId: string; taskId: string; action: string }
+ 	| {
+ 			id?: string;
+ 			type: "desktop_startup";
+diff --git a/packages/coding-agent/src/step/tool-profile.ts b/packages/coding-agent/src/step/tool-profile.ts
+index 6834023..36c9682 100644
+--- a/packages/coding-agent/src/step/tool-profile.ts
++++ b/packages/coding-agent/src/step/tool-profile.ts
+@@ -1607,7 +1607,7 @@ async function startBackgroundCommand(
+ 	const pid = child.pid;
+ 	let guard: ParentDeathGuard | undefined;
+ 	if (pid !== undefined && child.exitCode === null && child.signalCode === null) {
+-		registerProcess(
++		const registration = registerProcess(
+ 			{
+ 				pid,
+ 				kind: "bash",
+@@ -1621,7 +1621,8 @@ async function startBackgroundCommand(
+ 		);
+ 		child.once("exit", () => {
+ 			void guard?.disarm();
+-			forgetProcessIf(pid, (entry) => entry.kind === "bash" && entry.ownerId === options.ownerId);
++			if (registration) registration.exitObserved = true;
++			forgetProcessIf(pid, (entry) => entry === registration);
+ 		});
+ 		// The guard is what reclaims this tree if the host dies without running its own shutdown,
+ 		// including SIGKILL. It is best-effort: an unavailable supervisor leaves the other layers.
+diff --git a/packages/coding-agent/test/desktop-tasks.test.ts b/packages/coding-agent/test/desktop-tasks.test.ts
+new file mode 100644
+index 0000000..b74f2ef
+--- /dev/null
++++ b/packages/coding-agent/test/desktop-tasks.test.ts
+@@ -0,0 +1,55 @@
++import { afterEach, describe, expect, it } from "vitest";
++import { forgetProcess, forgetProcessIf, registerProcess } from "../src/core/process-registry.ts";
++import { DesktopTasks } from "../src/modes/rpc/desktop-tasks.ts";
++
++const pid = 2147483000;
++afterEach(() => forgetProcess(pid));
++
++describe("desktop task endpoint", () => {
++	it("scopes identities to the session and host and only exposes safe status events", async () => {
++		const endpoint = new DesktopTasks();
++		try {
++			const entry = registerProcess({ pid, kind: "bash", ownerId: "session-a", label: "SECRET", logPath: "SECRET", startedAt: 1 });
++			const snapshot = endpoint.list("session-a");
++			expect(snapshot.tasks).toHaveLength(1);
++			expect(JSON.stringify(snapshot)).not.toContain("SECRET");
++			expect(endpoint.list("session-b").tasks).toHaveLength(0);
++			const id = snapshot.tasks[0].taskId;
++			await expect(endpoint.action("session-a", "old-host", id, "stop")).rejects.toThrow();
++			await expect(endpoint.action("session-b", endpoint.hostId, id, "stop")).rejects.toThrow();
++			await expect(endpoint.action("session-a", endpoint.hostId, id, "restart")).rejects.toThrow();
++			expect(await endpoint.action("session-a", endpoint.hostId, id, "logs")).toEqual({
++				logs: "1970-01-01T00:00:00.001Z started",
++			});
++			entry!.exitObserved = true;
++			forgetProcess(pid);
++			expect(endpoint.list("session-a").tasks[0].status).toBe("exited");
++		} finally {
++			endpoint.dispose();
++		}
++	});
++
++	it("does not invent an exit when a registry entry is removed without an exit observation", () => {
++		const endpoint = new DesktopTasks();
++		try {
++			registerProcess({ pid, kind: "bash", ownerId: "a", label: "test" });
++			forgetProcess(pid);
++			expect(endpoint.list("a").tasks).toEqual([]);
++		} finally {
++			endpoint.dispose();
++		}
++	});
++
++	it("does not let a late exit remove a replacement with the same pid", () => {
++		const old = registerProcess({ pid, kind: "bash", ownerId: "a", label: "old" });
++		const current = registerProcess({ pid, kind: "bash", ownerId: "a", label: "new" });
++		forgetProcessIf(pid, (entry) => entry === old);
++		const endpoint = new DesktopTasks();
++		try {
++			expect(endpoint.list("a").tasks).toHaveLength(1);
++			expect(current).not.toBe(old);
++		} finally {
++			endpoint.dispose();
++		}
++	});
++});

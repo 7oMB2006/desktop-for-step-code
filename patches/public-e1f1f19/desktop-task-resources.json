@@ -1,0 +1,7 @@
+{
+  "feature": "desktop-task-resources-v1",
+  "baseTree": "f6f50b3c2fb923cd86ee8b13dad3f30967fd2edb",
+  "patchFile": "desktop-task-resources.patch",
+  "patchSha256": "dcedd463a9776b6eb02dcd5c456c0592256444fac9e16c08a34011edc4f7fe6e",
+  "patchedTree": "9284253d5cc04dc2fb4c53383afcb5fc83de1a9c"
+}

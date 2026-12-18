@@ -45,7 +45,15 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
     const manifest = JSON.parse(await readFile(resolve('runtime/manifest.json'), 'utf8'));
     const { manifest: baseline } = await readRuntimeBaseline();
     const { manifest: v018 } = await readRuntimeBaseline('v018');
-    assert.equal(manifest.commit, baseline.commit);
+    const taskEvaluation = process.env.DFSC_TEST_TASK_OVERLAY === '1';
+    if (taskEvaluation) {
+      const overlay = JSON.parse(await readFile(resolve('../patches/public-e1f1f19/desktop-tasks.json'), 'utf8'));
+      assert.equal(manifest.evaluationOnly, true);
+      assert.equal(manifest.commit, 'e1f1f19b2c7196061e989a02bac79f3bef026e60');
+      assert.equal(manifest.patchedTree, overlay.patchedTree);
+      assert.equal(manifest.taskOverlaySha256, overlay.patchSha256);
+      assert.ok(manifest.patches.includes(overlay.feature));
+    } else assert.equal(manifest.commit, baseline.commit);
     assert.equal(commands.some((command: { name: string }) => command.name === 'usage'), true,
       'Native Usage registration matches the staged baseline; Desktop provides its own Usage mapping');
     for (const name of ['todos', 'workflows', 'cron', 'feedback', 'plugin', 'plan', 'goal', 'ultracode', 'init']) {
@@ -59,7 +67,7 @@ test('pinned slash handlers support read-only commands, cancellable dialogs and 
     const notifications = (events: any[]) => events.filter(event => event.method === 'notify').map(event => event.message).join('\n');
     assert.match(notifications(await prompt('/todos')), /No tasks tracked/);
     assert.match(notifications(await prompt('/workflows')), /Saved workflows: none/);
-    assert.match(notifications(await prompt('/clm')), baseline.commit === v018.commit ? /CLM is off/ : /CLM revision/);
+    assert.match(notifications(await prompt('/clm')), taskEvaluation || baseline.commit === v018.commit ? /CLM is off/ : /CLM revision/);
     assert.match(notifications(await prompt('/cron list')), /No cron jobs/);
     assert.match(notifications(await prompt('/goal status')), /No goal is currently set/);
     assert.match(notifications(await prompt('/ultracode status')), /Ultracode|Ultraloop|Ultra/);

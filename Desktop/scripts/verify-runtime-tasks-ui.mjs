@@ -123,8 +123,12 @@ try {
   console.log('Background command observed; testing UI.');
 
   const entry = page.locator('.runtime-tasks-entry');
+  const shortcuts = page.locator('.sidebar-utility-row button');
+  assert.deepEqual(await shortcuts.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))),
+    ['站点', '用量统计', '定时任务', '后台任务', '搜索']);
+  await assertVisibleBounds(entry, 'Background tasks sidebar entry');
   await entry.click();
-  await page.locator('.runtime-tasks h1').getByText('后台任务').waitFor();
+  await page.locator('.runtime-tasks').getByRole('heading', { name: '后台任务', exact: true, level: 1 }).waitFor();
   await page.locator('.runtime-tasks-content').getByText(`新会话使用版本: ${projectedVersion}`, { exact: false }).waitFor();
   await page.locator('.runtime-task-session').filter({ hasText: '后台命令: 1' })
     .getByText(`此已打开会话使用版本: ${existing.providerVersion}`, { exact: true }).waitFor();

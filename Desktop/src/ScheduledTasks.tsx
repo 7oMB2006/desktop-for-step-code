@@ -136,16 +136,16 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
           data-tooltip={usageSelected ? zh ? '返回会话' : 'Back to conversation' : zh ? '用量统计' : 'Usage overview'} onClick={onUsage}>
           <BarChart3 size={15} aria-hidden="true"/>
         </button>}
+        <button type="button" disabled={disabled} aria-current={selected ? 'page' : undefined} aria-pressed={selected}
+          aria-label={zh ? '定时任务' : 'Schedules'} data-tooltip={selected ? zh ? '返回会话' : 'Back to conversation' : zh ? '定时任务' : 'Schedules'} onClick={onScheduledTasks}>
+          <Clock3 size={15} aria-hidden="true"/>
+        </button>
         {onRuntimeTasks && <button type="button" className="runtime-tasks-entry" disabled={disabled}
           aria-current={runtimeTasksSelected ? 'page' : undefined} aria-pressed={runtimeTasksSelected}
           aria-label={zh ? '后台任务' : 'Background tasks'}
           data-tooltip={runtimeTasksSelected ? zh ? '返回会话' : 'Back to conversation' : zh ? '后台任务' : 'Background tasks'} onClick={onRuntimeTasks}>
           <Activity size={15} aria-hidden="true"/>
         </button>}
-        <button type="button" disabled={disabled} aria-current={selected ? 'page' : undefined} aria-pressed={selected}
-          aria-label={zh ? '定时任务' : 'Schedules'} data-tooltip={selected ? zh ? '返回会话' : 'Back to conversation' : zh ? '定时任务' : 'Schedules'} onClick={onScheduledTasks}>
-          <Clock3 size={15} aria-hidden="true"/>
-        </button>
       </div>
       {onPlugins && <>
         <div id={searchId} className="sidebar-search-field" inert={!searchOpen} aria-hidden={!searchOpen}>

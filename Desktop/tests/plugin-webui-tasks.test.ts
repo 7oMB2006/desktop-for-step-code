@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import test from 'node:test';
 import { PluginWebuiServices } from '../electron/plugin-webui-service';
 
 test('managed tasks are owned, generation-bound and preserve the configured port', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dfsc-webui-tasks-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-webui-tasks-')));
   const plugin = join(root, 'plugin');
   await mkdir(plugin);
   await writeFile(join(plugin, 'server.mjs'), `

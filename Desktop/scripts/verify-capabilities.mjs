@@ -217,14 +217,14 @@ try {
     const buttons = utilityButtons.map(button => button.getBoundingClientRect());
     return { equalPrimary: primaryButtons.length === 2 && Math.abs(primaryButtons[0].width - primaryButtons[1].width) < 1,
       utilityOrder: utilityButtons.map(button => button.getAttribute('aria-label')),
-      compactIcons: buttons.length === 4 && Math.abs(buttons[1].left - buttons[0].right) < 1
-        && Math.abs(buttons[2].left - buttons[1].right) < 1 && Math.abs(buttons[3].left - buttons[2].right - 2) < 1
-        && Math.abs(buttons[3].right - row.right) < 1,
+      compactIcons: buttons.length === 5 && buttons.every((button, index) => index === 0
+        || Math.abs(button.left - buttons[index - 1].right - (index === buttons.length - 1 ? 2 : 0)) < 1)
+        && Math.abs(buttons.at(-1).right - row.right) < 1,
       sameRow: buttons.every(button => Math.abs(button.top - buttons[0].top) < 1),
       contained: element.scrollWidth <= element.clientWidth,
       compactGap: Math.abs(row.top - primary.bottom - 6) < 1 };
   });
-  assert.deepEqual(geometry, { equalPrimary: true, utilityOrder: ['站点', '用量统计', '定时任务', '搜索'],
+  assert.deepEqual(geometry, { equalPrimary: true, utilityOrder: ['站点', '用量统计', '定时任务', '后台任务', '搜索'],
     compactIcons: true, sameRow: true, contained: true, compactGap: true });
   const actionsBox = await page.locator('.sidebar-task-actions').boundingBox();
   const sessionsBox = await page.locator('.workspace-tree').boundingBox();

@@ -12,6 +12,7 @@ import type { RuntimeEvent } from '../src/contracts';
 import { BackgroundAgents } from '../electron/background-agents';
 import { backgroundSubagentStates, projectBackgroundSubagentStates } from '../src/conversation-presentation';
 import { mkdtemp } from '../scripts/test-profile.mjs';
+import { runtimeContextReminder } from './runtime-fixture-input';
 
 type BackgroundSlotStatus = {
   slot: number;
@@ -161,7 +162,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       modelRequests++;
-      let task = text(body.messages.findLast((message: any) => message.role === 'user'));
+      let task = text(body.messages.findLast((message: any) => message.role === 'user' && !runtimeContextReminder(message)));
       if (outcome === 'plan') {
         // Native mode announcements can follow the fixture's own user input.
         const input = body.messages.findLast((message: any) => message.role === 'user'
@@ -600,7 +601,7 @@ test('legal agent_send reply resumes a lane: real tool array, derived running, c
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       modelRequests++;
-      const task = text(body.messages.findLast((message: any) => message.role === 'user'));
+      const task = text(body.messages.findLast((message: any) => message.role === 'user' && !runtimeContextReminder(message)));
       const toolReturned = body.messages.some((message: any) => message.role === 'tool');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
@@ -715,7 +716,7 @@ test('suspended background lane stays gone on reopen: native lanes empty, known-
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       modelRequests++;
-      const task = text(body.messages.findLast((message: any) => message.role === 'user'));
+      const task = text(body.messages.findLast((message: any) => message.role === 'user' && !runtimeContextReminder(message)));
       const toolReturned = body.messages.some((message: any) => message.role === 'tool');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({

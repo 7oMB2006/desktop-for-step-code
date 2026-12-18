@@ -14,6 +14,9 @@ import { catalogProviders, type CatalogSelection } from './provider-catalog';
 import { ProviderPresetPicker } from './ProviderPresetPicker';
 import { ProviderPresetMark } from './ProviderBrand';
 import { providerBillingLabels, providerBrandFor, providerCredentialIssue, providerPresetFor, providerRequiresOfficialKey, sameProviderCredentialScope, type ProviderBrandId } from './provider-presets';
+import type { ProviderUpdate } from './runtime-tasks';
+import { runtimeBlockerLabel } from './runtime-task-labels';
+import { RuntimeTasksView } from './RuntimeTasksView';
 
 const formats: { id: ProviderApi; label: string }[] = [
   { id: 'openai-completions', label: 'Chat Completions · /chat/completions' },
@@ -33,8 +36,12 @@ function capabilitySource(model: ProviderModel, field: 'contextWindow' | 'maxTok
         : source === 'default' ? zh ? '未知 · 临时值' : 'Unknown · Fallback'
           : zh ? '旧配置 · 来源未确认' : 'Legacy · Unconfirmed source';
 }
-export function ProviderSettings({ providers, language, pending, applyFailed, onSave, onDelete, onDiscover, onTest, onCancelTest, onCopyDiagnostic, activeModel, onBusyChange }: {
+export function ProviderSettings({ providers, language, pending, applyFailed, providerUpdate, onRetryApply, currentRuntimeId, onRestartSession, onSave, onDelete, onDiscover, onTest, onCancelTest, onCopyDiagnostic, activeModel, onBusyChange }: {
   providers: ProviderInfo[]; language: string; pending?: boolean; applyFailed?: boolean;
+  providerUpdate?: ProviderUpdate;
+  onRetryApply?: () => Promise<void>;
+  currentRuntimeId?: string;
+  onRestartSession?: () => Promise<void>;
   onSave: (provider: CustomProvider, key?: string) => Promise<ProviderInfo[]>;
   onDelete: (id: string) => Promise<ProviderInfo[]>;
   onDiscover: (provider: CustomProvider, key?: string) => Promise<DiscoveredProviderModel[]>;
@@ -50,7 +57,15 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
   const [showKey, setShowKey] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState(false);
+  useEffect(() => { setRetryError(false); }, [providerUpdate?.status, providerUpdate?.savedVersion, providerUpdate?.appliedVersion]);
   const [error, setError] = useState('');
+  const [requiresIdle, setRequiresIdle] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const tasksAnchor = useRef<HTMLElement | null>(null);
+  const openTasks = () => { tasksAnchor.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setTasksOpen(true); };
+  const closeTasks = () => { setTasksOpen(false); requestAnimationFrame(() => tasksAnchor.current?.focus()); };
   const [saved, setSaved] = useState(false);
   const [confirmation, setConfirmation] = useState<'delete' | 'picker' | ProviderInfo>();
   const [reviewAttempt, setReviewAttempt] = useState(0);
@@ -150,7 +165,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
   };
   const select = (p?: ProviderInfo) => {
     setPicker(false); setMenu(false); setCatalogMenu(false); setRecommendationMenu(false);
-    setDraft(p); setKey(''); setShowKey(false); setDirty(false); setError(''); setSaved(false); setConfirmation(undefined); setDiscovered(undefined); setSelected([]); setFilter('');
+    setDraft(p); setKey(''); setShowKey(false); setDirty(false); setError(''); setRequiresIdle(false); setSaved(false); setConfirmation(undefined); setDiscovered(undefined); setSelected([]); setFilter('');
     setDiagnosticOpen(false); setDiagnostic(undefined); setTestModel(''); setTestMenu(false); setCopied(false); setCopyFailed(false);
   };
   const openPicker = () => {
@@ -219,7 +234,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
       const next = { ...p, ...patch, models: patch.models ?? models };
       if (next.presetId && !providerPresetFor(next)) next.presetId = undefined;
       return next;
-    }); setDirty(true); setSaved(false); setError('');
+    }); setDirty(true); setSaved(false); setError(''); setRequiresIdle(false);
     setDiagnosticOpen(false); setDiagnostic(undefined); setCopied(false);
     setDiscovered(undefined); setSelected([]);
   };
@@ -260,25 +275,49 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
   };
   const save = async () => {
     if (!draft || blocked || keyError) return;
-    setSaving(true); setError('');
+    setSaving(true); setError(''); setRequiresIdle(false);
     try {
       const next = await onSave(draft, key.trim() ? key : undefined);
       select(next.find(p => p.id === draft.id) ?? next.at(-1)!);
       setSaved(true);
-    } catch {
-      setError(t('未能保存。请检查地址、密钥、模型 ID 和容量后重试。', 'Could not save. Check the address, key, model IDs and limits, then try again.'));
+    } catch (error) {
+      const idle = String(error).includes('provider:requires-idle');
+      setRequiresIdle(idle);
+      setError(idle ? t('地址或密钥变更需要运行时安全空闲后才能保存。请检查后台任务后重试，未保存的修改仍在。', 'Address or key changes can only be saved when the runtime is safely idle. Check background tasks and retry; your edits are retained.')
+        : t('未能保存。请检查地址、密钥、模型 ID 和容量后重试。', 'Could not save. Check the address, key, model IDs and limits, then try again.'));
     } finally { setSaving(false); }
   };
   const remove = async () => {
     if (!draft?.id || blocked) return;
-    setSaving(true); setError('');
+    setSaving(true); setError(''); setRequiresIdle(false);
     try { const next = await onDelete(draft.id); select(next[0] ?? blank()); }
-    catch { setError(t('未能移除供应商，请重试。', 'Could not remove the provider. Try again.')); }
+    catch (error) {
+      const idle = String(error).includes('provider:requires-idle');
+      setRequiresIdle(idle);
+      setError(idle ? t('移除供应商需要运行时安全空闲后才能进行。', 'Removing a provider requires the runtime to be safely idle.')
+        : t('未能移除供应商，请重试。', 'Could not remove the provider. Try again.'));
+    }
     finally { setSaving(false); }
   };
   return <section className="provider-settings">
+    <div className="provider-settings-form" hidden={tasksOpen}>
     <div className="provider-heading"><h3>{t('自定义供应商', 'Custom providers')}</h3>
       <button type="button" ref={addAnchor} disabled={blocked || picker} onClick={choosePicker}><Plus size={15}/>{t('添加供应商', 'Add provider')}</button></div>
+    {providerUpdate && (providerUpdate.status !== 'applied' || providerUpdate.projectedVersion !== undefined) && <div className="provider-update-status" role="status">
+      <strong>{providerUpdate.status === 'waiting' ? t('已保存，等待应用', 'Saved, waiting to apply')
+        : providerUpdate.status === 'applying' ? t('正在应用供应商配置', 'Applying provider settings')
+          : providerUpdate.status === 'failed' ? t('已保存，应用失败', 'Saved, but application failed')
+            : t('供应商配置分批生效', 'Provider settings applying in stages')}</strong>
+      <span>{t('已保存版本', 'Saved version')}: {providerUpdate.savedVersion} · {t('已应用版本', 'Applied version')}: {providerUpdate.appliedVersion}</span>
+      {providerUpdate.projectedVersion !== undefined && <span>{t('新会话使用版本', 'New sessions use version')}: {providerUpdate.projectedVersion} · {t('已打开会话的版本可能不同，请查看后台任务。', 'Open sessions may use different versions; see Background tasks.')}</span>}
+      {providerUpdate.blockers.map((blocker, index) => <span key={`${blocker.reason}:${index}`}>{runtimeBlockerLabel(blocker, language)}</span>)}
+      {retryError && <span role="alert">{t('重试未完成，请再次尝试。', 'Retry did not complete. Try again.')}</span>}
+      <div><button type="button" onClick={openTasks}>{t('查看后台任务', 'View background tasks')}</button>
+        {onRetryApply && providerUpdate.status === 'failed' && <button type="button" disabled={retrying} onClick={() => {
+          setRetrying(true); setRetryError(false);
+          void onRetryApply().catch(() => setRetryError(true)).finally(() => setRetrying(false));
+        }}>{retrying ? t('重试中…', 'Retrying…') : t('重试应用', 'Retry application')}</button>}</div>
+    </div>}
     <div className="provider-workbench">
       <nav className="provider-list" aria-label={t('供应商列表', 'Provider list')}>
         {providers.map(p => {
@@ -386,6 +425,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
             </details>
           </div>)}
           {error && <p className="provider-error" role="alert">{error}</p>}
+          {requiresIdle && <button type="button" onClick={openTasks}>{t('查看后台任务', 'View background tasks')}</button>}
         </fieldset>
           <div className={`provider-test-reveal${diagnosticOpen ? ' open' : ''}`} inert={!diagnosticOpen} aria-hidden={!diagnosticOpen}>
             <section className="provider-test-result" aria-label={t('连接诊断', 'Connection diagnostic')}>
@@ -425,7 +465,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
               <button type="button" ref={cancelReview} disabled={blocked} onClick={() => setConfirmation(undefined)}>{t('取消', 'Cancel')}</button>
               <button type="button" className="provider-danger" disabled={blocked} onClick={() => confirmation === 'delete' ? void remove() : confirmation === 'picker' ? openPicker() : select(confirmation)}>{confirmation === 'delete' ? t('移除', 'Remove') : t('放弃', 'Discard')}</button>
             </div>
-          </div> : <span role="status">{dirty ? t('未保存', 'Unsaved') : applyFailed
+          </div> : <span role="status">{dirty ? t('未保存', 'Unsaved') : providerUpdate && providerUpdate.status !== 'applied' ? '' : applyFailed
             ? t('已保存，应用失败。请重启后重试。', 'Saved, but not applied. Restart the app to retry.')
             : pending ? t('已保存，待任务空闲后应用', 'Saved; applies when tasks are idle') : saved ? <><Check size={14}/>{t('已保存', 'Saved')}</> : ''}</span>}
           <div className="provider-save-actions">
@@ -433,6 +473,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, on
             <button type="submit" className="primary" disabled={blocked || !dirty || !draft.models.length || needsKey || Boolean(keyError)}><Save size={14}/>{saving ? t('保存中…', 'Saving…') : t('保存', 'Save')}</button></div>
           </div>
       </form>}
-    </div>
+    </div></div>
+    {tasksOpen && <div className="provider-runtime-tasks"><RuntimeTasksView embedded language={language} onBack={closeTasks} currentRuntimeId={currentRuntimeId} onRestartSession={onRestartSession}/></div>}
   </section>;
 }

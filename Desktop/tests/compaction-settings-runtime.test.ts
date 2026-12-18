@@ -41,12 +41,14 @@ test('pinned admin saves isolated TOML consumed by native settings, without rese
     const stale = await other.request('compaction_settings');
     const { manifest: selected } = await readRuntimeBaseline();
     const { manifest: v018 } = await readRuntimeBaseline('v018');
-    const expected = Number(process.env.DESKTOP_COMPACTION_EXPECTED_DEFAULT ?? (selected.commit === v018.commit ? .85 : .9));
+    const staged = JSON.parse(await readFile(join(runtime, 'manifest.json'), 'utf8'));
+    const evaluation = staged.evaluationOnly && staged.commit === 'e1f1f19b2c7196061e989a02bac79f3bef026e60';
+    const expected = Number(process.env.DESKTOP_COMPACTION_EXPECTED_DEFAULT ?? (!evaluation && selected.commit === v018.commit ? .85 : .9));
     const defaultNative = await nativeSettings();
     assert.equal(initial.defaultTriggerRatio, expected);
     assert.equal(initial.triggerRatio, expected);
     assert.equal(defaultNative.trigger.triggerRatio, expected);
-    assert.equal(defaultNative.defaults.contextProjection, expected === .85 ? 'off' : 'clm-v1');
+    assert.equal(defaultNative.defaults.contextProjection, evaluation || expected === .85 ? 'off' : 'clm-v1');
     assert.equal(JSON.stringify(initial).includes('fixture-private-value'), false);
     const saved = await admin.request('save_compaction_settings', { update: { revision: initial.revision,
       configuration: { triggerRatio: .8, tokenLimit: 50000, modelTriggerRatios: { 'step/shared-id': .7, 'custom/shared-id': .6 } } } });
@@ -56,7 +58,8 @@ test('pinned admin saves isolated TOML consumed by native settings, without rese
     assert.deepEqual(native.trigger.modelTriggerRatios, { 'step/shared-id': .7, 'custom/shared-id': .6 });
     assert.equal(native.compaction.contextProjection, 'clm-v1'); assert.equal(native.compaction.keepRecentTokens, 4000);
     const stored = await readFile(config, 'utf8');
-    assert.match(stored, /^# Keep the header/); assert.match(stored, /fixture-private-value/);
+    assert.match(stored, evaluation ? /^#:schema \.\/config\.schema\.json\r?\n# Keep the header/ : /^# Keep the header/);
+    assert.match(stored, /fixture-private-value/);
     await assert.rejects(other.request('save_compaction_settings', { update: {
       revision: stale.revision, configuration: defaultCompactionConfiguration(),
     } }), /compaction:conflict/);

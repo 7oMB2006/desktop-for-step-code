@@ -3,6 +3,7 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
+import { RuntimeTasksView } from './RuntimeTasksView';
 import { runtimeExecutionSetting, searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
 import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-view';
@@ -502,6 +503,7 @@ function App() {
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [settingsClosing, setSettingsClosing] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [runtimeTasksOpen, setRuntimeTasksOpen] = useState(false);
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
@@ -2074,8 +2076,13 @@ function App() {
     finishSettingsClose();
     setPluginsOpen(false);
     setScheduledOpen(false);
-    setUsageOpen(true);
+    setRuntimeTasksOpen(false); setUsageOpen(true);
     setCompactSidebarOpen(false);
+  };
+  const openRuntimeTasks = () => {
+    if (!bridge || isMini) return;
+    openUsage();
+    setRuntimeTasksOpen(true);
   };
   const openSites = () => {
     if (!bridge || isMini || navigationPending.current || switching.current) return;
@@ -3303,9 +3310,10 @@ function App() {
         sessionLabels={availableLabels} labelFilter={sessionLabelFilter} onLabelFilterChange={setSessionLabelFilter}
         fulltextOpen={fulltextOpen}
         onFulltextSearch={openSearch}
-        usageSelected={usageOpen}
+        usageSelected={usageOpen && !runtimeTasksOpen} runtimeTasksSelected={usageOpen && runtimeTasksOpen}
         sitesSelected={sitesOpen} onSites={() => { if (sitesOpen) { setSitesOpen(false); setCompactSidebarOpen(false); } else openSites(); }}
-        onUsage={() => { if (usageOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
+        onUsage={() => { if (usageOpen && !runtimeTasksOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
+        onRuntimeTasks={() => { if (usageOpen && runtimeTasksOpen) setUsageOpen(false); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
@@ -3447,7 +3455,8 @@ function App() {
           rememberView(); setFulltextReturnRequest(value => value + 1);
           setFulltextOpen(true); setCompactSidebarOpen(false);
         }} onDismiss={() => setSearchLocation(undefined)}/>
-      {usageOpen && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUsageOpen(false)}/>}
+      {usageOpen && (runtimeTasksOpen ? <RuntimeTasksView language={data.preferences.language} onBack={() => setUsageOpen(false)} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/> : <UsageOverviewPanel language={data.preferences.language} onBack={() => setUsageOpen(false)}/>)}
       <div className="main-content" style={usageOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || usageOpen}>
       <WorkflowCatalogPanel key={`${data.runtimeId ?? data.draftId}:${data.state?.sessionId}`}
         open={workflowCatalogOpen}
@@ -4157,7 +4166,10 @@ function App() {
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
       : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
-        applyFailed={data.providerApplyFailed} onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}
+        applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}
+        onRetryApply={async () => { const next = await bridge!.retryProviderSettings(); installSnapshot(next); }}
+        onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}
         onTest={(provider, modelId, key) => bridge!.testProvider(provider, modelId, key)}
         onCancelTest={() => bridge!.cancelProviderTest()}
         onCopyDiagnostic={text => bridge!.copyText(text)}

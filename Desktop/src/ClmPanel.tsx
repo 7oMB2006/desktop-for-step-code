@@ -121,7 +121,14 @@ export function ClmPanel({ snapshot, busy, revision, visible = true }: { snapsho
     try {
       await window.desktop.clmAction(runtimeId, sessionId, next, next === 'compact' ? guidance : undefined);
     } catch (error) {
-      if (ownerRef.current === owner) setFailure(String(error));
+      if (ownerRef.current === owner) {
+        const message = String(error);
+        setFailure(message.includes('provider:pending')
+          ? t('供应商配置尚未应用，整理上下文需要等待配置更新。CLM 开关不受此限制。', 'Provider settings have not yet been applied. Organizing context must wait for the update; the CLM switch is unaffected.')
+          : message.includes('provider:failed')
+            ? t('供应商配置应用失败，请在供应商设置中重试后再整理上下文。', 'Provider settings could not be applied. Retry in Provider settings before organizing context.')
+            : message);
+      }
     } finally {
       lock.current = false;
       if (ownerRef.current === owner) { setAction(undefined); setRefresh(value => value + 1); }

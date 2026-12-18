@@ -57,8 +57,8 @@ export function AboutSettings(props: ComponentProps<typeof AppUpdates>) {
       </dd></div>
       <div><dt>{t('内置 Step Code', 'Bundled Step Code')}</dt><dd>
         <span className="about-baseline">
-          {build?.runtime?.baseline ? <><code className="about-version">{build.runtime.baseline}</code>{t('基线', 'baseline')}</>
-            : <span>{build === undefined ? unavailable : t('基线未知', 'Unknown baseline')}</span>}
+          {build?.runtime?.baseline ? <code className="about-version">{build.runtime.baseline}</code>
+            : <span>{commit ? t('源码构建', 'Source build') : unavailable}</span>}
         </span>
         {commit && <button type="button" className="about-commit" onClick={() => void copyCommit()} title={copyLabel} aria-label={copyLabel}>
           <code>{commit.slice(0, 7)}</code><CopyIcon size={13}/>

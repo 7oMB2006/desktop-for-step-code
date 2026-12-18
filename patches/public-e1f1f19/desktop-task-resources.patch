@@ -1,0 +1,333 @@
+diff --git a/packages/coding-agent/src/core/process-registry.ts b/packages/coding-agent/src/core/process-registry.ts
+index fe8ed37..3c372b8 100644
+--- a/packages/coding-agent/src/core/process-registry.ts
++++ b/packages/coding-agent/src/core/process-registry.ts
+@@ -47,6 +47,8 @@ export interface ProcessRegistration {
+ 	releasing?: boolean;
+ 	/** The creating child observer has received its exit event. */
+ 	exitObserved?: boolean;
++	/** Available only when the owned invocation has a verified resource sampler. */
++	sampleResources?: () => Promise<{ memoryBytes: number; cpuPercent: number; ports: number[] }>;
+ }
+ 
+ /** Owner id for trees a host starts outside a session. */
+diff --git a/packages/coding-agent/src/modes/rpc/desktop-tasks.ts b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+index 35900e1..2a76926 100644
+--- a/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
++++ b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+@@ -52,16 +52,28 @@ export class DesktopTasks {
+ 		}
+ 	}
+ 
+-	list(sessionId: string) {
++	async list(sessionId: string) {
++		const relevant = [...this.tasks.values()].filter((task) => task.entry.ownerId === sessionId);
++		const selected = relevant.filter(task => task.status === "running" && !task.stopping && task.entry.sampleResources).slice(0, 4);
++		const samples = new Map<Task, { memoryBytes: number; cpuPercent: number; ports: number[] }>();
++		await Promise.all(selected.map(async task => {
++			try {
++				const sample = await task.entry.sampleResources!();
++				if (task.status === "running" && !task.stopping && listProcesses(sessionId).includes(task.entry)) samples.set(task, sample);
++			} catch {
++				// An unstable or inaccessible Job is unknown, never zero.
++			}
++		}));
+ 		return {
+ 			version: 1 as const,
+ 			hostId: this.hostId,
+-			tasks: [...this.tasks.values()].filter((task) => task.entry.ownerId === sessionId).map((task) => ({
++			tasks: relevant.filter(task => this.tasks.has(task.entry)).map((task) => ({
+ 				taskId: task.taskId,
+ 				// Command text and output can contain arbitrary secrets.
+ 				label: "Background command",
+ 				startedAt: task.entry.startedAt,
+ 				status: task.status,
++				...samples.get(task),
+ 				actions: task.status === "running" && !task.stopping && process.platform === "win32" ? ["logs", "stop"] : ["logs"],
+ 			})),
+ 		};
+diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+index a2e31da..6369f80 100644
+--- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
++++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
+@@ -564,7 +564,10 @@ export function createRpcEndpoint(runtimeHost: AgentSessionRuntimeHost, options:
+ 		switch (command.type) {
+ 			case "get_desktop_tasks": {
+ 				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
+-				return success(id, command.type, desktopTasks.list(command.sessionId));
++				const owner = session;
++				const snapshot = await desktopTasks.list(command.sessionId);
++				if (session !== owner || session.sessionId !== command.sessionId) throw new Error("Session changed");
++				return success(id, command.type, snapshot);
+ 			}
+ 			case "desktop_task_action": {
+ 				if (command.sessionId !== session.sessionId) throw new Error("Session changed");
+diff --git a/packages/coding-agent/src/step/tool-profile.ts b/packages/coding-agent/src/step/tool-profile.ts
+index 36c9682..9ed3288 100644
+--- a/packages/coding-agent/src/step/tool-profile.ts
++++ b/packages/coding-agent/src/step/tool-profile.ts
+@@ -64,7 +64,7 @@ import type { WriteToolOptions } from "../core/tools/write.ts";
+ import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
+ import { armParentDeathGuard, type ParentDeathGuard } from "../utils/parent-death-guard.ts";
+ import { resolvePath } from "../utils/paths.ts";
+-import { isOwnedProcess, stopOwnedProcess, waitForOwnedSpawn } from "../utils/resident-processes.ts";
++import { isOwnedProcess, ownedProcessSampler, stopOwnedProcess, waitForOwnedSpawn } from "../utils/resident-processes.ts";
+ import {
+ 	getShellConfig,
+ 	getShellEnv,
+@@ -1615,6 +1615,7 @@ async function startBackgroundCommand(
+ 				label: commandLabel(command),
+ 				cwd: commandCwd,
+ 				logPath,
++				sampleResources: owned ? await ownedProcessSampler(child) : undefined,
+ 			},
+ 			pipeLog ? () => stopWindowsShellChild(child, shellConfig, true) : undefined,
+ 			owned ? () => child.kill() : undefined,
+diff --git a/packages/coding-agent/src/utils/desktop-task-resources.ts b/packages/coding-agent/src/utils/desktop-task-resources.ts
+new file mode 100644
+index 0000000..eb80e71
+--- /dev/null
++++ b/packages/coding-agent/src/utils/desktop-task-resources.ts
+@@ -0,0 +1,58 @@
++import { execFile } from "node:child_process";
++import { createHash } from "node:crypto";
++import { lstatSync, readFileSync, realpathSync } from "node:fs";
++import { dirname, join, resolve } from "node:path";
++
++export interface DesktopTaskResources {
++	memoryBytes: number;
++	cpuPercent: number;
++	ports: number[];
++}
++
++/** The sampler is fixed relative to the bundled Node, never supplied over RPC. */
++export function desktopTaskSampler(): string | undefined {
++	if (process.platform !== "win32" || !process.argv[1]) return undefined;
++	try {
++		const node = realpathSync.native(process.execPath);
++		const root = dirname(dirname(node));
++		const same = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase();
++		if (!same(node, join(root, "node", "node.exe")) ||
++			!same(realpathSync.native(process.argv[1]), join(root, "step", "dist", "bundle", "step.js"))) return undefined;
++		const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
++		const expected = manifest.taskResourceHelperSha256;
++		if (!Array.isArray(manifest.patches) || !manifest.patches.includes("desktop-task-resources-v1") ||
++			typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) return undefined;
++		const helper = join(root, "windows-task-resources.exe");
++		if (!lstatSync(helper).isFile() || !same(realpathSync.native(helper), helper)) return undefined;
++		if (createHash("sha256").update(readFileSync(helper)).digest("hex") !== expected) return undefined;
++		return helper;
++	} catch {
++		return undefined;
++	}
++}
++
++export function sampleDesktopTask(helper: string, invocation: string, pid: number, created: string): Promise<DesktopTaskResources> {
++	return new Promise((resolveSample, reject) => {
++		// Recheck the fixed path and bytes immediately before spawning.
++		if (desktopTaskSampler() !== helper) return reject(new Error("Resource sampler unavailable"));
++		execFile(helper, [invocation, String(pid), created], {
++			windowsHide: true, timeout: 2000, maxBuffer: 16384,
++			env: { SystemRoot: process.env.SystemRoot ?? "C:\\Windows" },
++		}, (error, stdout) => {
++			try {
++				if (error) throw error;
++				const value: unknown = JSON.parse(stdout);
++				if (!value || typeof value !== "object") throw new Error("Invalid resource sample");
++				const sample = value as Record<string, unknown>;
++				if (!Number.isSafeInteger(sample.memoryBytes) || (sample.memoryBytes as number) < 0 ||
++					typeof sample.cpuPercent !== "number" || !Number.isFinite(sample.cpuPercent) || sample.cpuPercent < 0 ||
++					!Array.isArray(sample.ports) || sample.ports.length > 64 ||
++					!sample.ports.every((port: unknown) => Number.isInteger(port) && (port as number) > 0 && (port as number) <= 65535))
++					throw new Error("Invalid resource sample");
++				resolveSample({ memoryBytes: sample.memoryBytes as number, cpuPercent: sample.cpuPercent, ports: sample.ports });
++			} catch {
++				reject(new Error("Resource sample unavailable"));
++			}
++		});
++	});
++}
+diff --git a/packages/coding-agent/src/utils/resident-processes.ts b/packages/coding-agent/src/utils/resident-processes.ts
+index f0e62f5..50dfa2f 100644
+--- a/packages/coding-agent/src/utils/resident-processes.ts
++++ b/packages/coding-agent/src/utils/resident-processes.ts
+@@ -19,6 +19,7 @@ import type { Readable } from "node:stream";
+ import { setTimeout as delay } from "node:timers/promises";
+ import { childEnvironment, isElectronNodeHost, nodeModeEnvironment } from "@step-harness/agent-core";
+ import { requireLegacyRuntime } from "../core/resident-admission.ts";
++import { desktopTaskSampler, sampleDesktopTask, type DesktopTaskResources } from "./desktop-task-resources.ts";
+ 
+ const START_TIMEOUT_MS = 10_000;
+ // The native keeper can wait for a launch gate and drain the Job for up to five seconds each.
+@@ -29,7 +30,7 @@ const JOB_NAME = /^Local\\DFSC-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-
+ const processOwner = new AsyncLocalStorage<ResidentProcessOwner>();
+ const ownedLaunches = new WeakMap<
+ 	ChildProcess,
+-	{ owner: ResidentProcessOwner; invocation: string; started: Promise<number> }
++	{ owner: ResidentProcessOwner; invocation: string; started: Promise<{ pid: number; created?: string }>; sampler?: string }
+ >();
+ 
+ function deferred<T>() {
+@@ -368,6 +369,7 @@ export class ResidentProcessOwner {
+ 		args: readonly string[],
+ 		options: T,
+ 		reportName?: string,
++		reportIdentity = false,
+ 	): OwnedSpawnPlan<T> & { invocation: string } {
+ 		if (this.releaseRequested || this.keeper.killed || !isPresent(this.keeper)) {
+ 			throw new Error("Resident process owner is not live");
+@@ -411,6 +413,7 @@ export class ResidentProcessOwner {
+ 				"--invocation",
+ 				invocation,
+ 				...(reportName === undefined ? [] : ["--status", reportName]),
++				...(reportIdentity ? ["--identity", "1"] : []),
+ 				"--",
+ 				executable,
+ 				...args,
+@@ -470,8 +473,9 @@ export function spawnOwnedProcess(
+ 	const spawnPlan = (plan: OwnedSpawnPlan<SpawnOptions>) => spawn(plan.command, plan.args, { ...plan.options, env });
+ 	if (!owner) return spawnPlan({ command, args, options });
+ 	const reportName = `dfsc-resident-launch-${randomUUID()}`;
+-	const plan = owner.plan(command, args, { ...options, env }, reportName);
+-	const report = deferred<number>();
++	const sampler = desktopTaskSampler();
++	const plan = owner.plan(command, args, { ...options, env }, reportName, Boolean(sampler));
++	const report = deferred<{ pid: number; created?: string }>();
+ 	let child: ChildProcess | undefined;
+ 	let socket: Socket | undefined;
+ 	let settled = false;
+@@ -490,7 +494,10 @@ export function spawnOwnedProcess(
+ 			try {
+ 				if (!text.endsWith("\n")) throw new Error("Truncated resident launch report");
+ 				const frame = readFrame(text);
+-				finish(frame.type === "started" && isPid(frame.pid) ? frame.pid : undefined);
++				const created = typeof frame.created === "string" && /^[1-9][0-9]{0,18}$/.test(frame.created)
++					? frame.created : undefined;
++				finish(frame.type === "started" && isPid(frame.pid) && (!sampler || created)
++					? { pid: frame.pid, created } : undefined);
+ 			} catch {
+ 				finish(undefined);
+ 			}
+@@ -501,14 +508,14 @@ export function spawnOwnedProcess(
+ 	const server = createServer(accept);
+ 	server.maxConnections = 1;
+ 	const timer = setTimeout(() => finish(undefined), START_TIMEOUT_MS);
+-	const finish = (pid: number | undefined) => {
++	const finish = (receipt: { pid: number; created?: string } | undefined) => {
+ 		if (settled) return;
+ 		settled = true;
+ 		clearTimeout(timer);
+ 		server.close();
+ 		socket?.destroy();
+-		if (pid !== undefined) {
+-			report.resolve(pid);
++		if (receipt !== undefined) {
++			report.resolve(receipt);
+ 		} else {
+ 			if (child && !child.killed && isPresent(child)) child.kill();
+ 			report.reject(new Error("Resident Windows command did not start"));
+@@ -521,7 +528,7 @@ export function spawnOwnedProcess(
+ 	try {
+ 		server.listen(`\\\\.\\pipe\\${reportName}`);
+ 		child = spawnPlan(plan);
+-		ownedLaunches.set(child, { owner, invocation: plan.invocation, started: report.promise });
++		ownedLaunches.set(child, { owner, invocation: plan.invocation, started: report.promise, sampler });
+ 		child.once("error", () => finish(undefined));
+ 		child.once("exit", () => {
+ 			if (child?.killed) finish(undefined);
+@@ -539,7 +546,16 @@ export function isOwnedProcess(child: ChildProcess): boolean {
+ 
+ /** Undefined for legacy children; a resident receipt identifies the admitted payload, not the wrapper. */
+ export function waitForOwnedSpawn(child: ChildProcess): Promise<number | undefined> {
+-	return ownedLaunches.get(child)?.started ?? Promise.resolve(undefined);
++	return ownedLaunches.get(child)?.started.then(receipt => receipt.pid) ?? Promise.resolve(undefined);
++}
++
++export async function ownedProcessSampler(child: ChildProcess): Promise<(() => Promise<DesktopTaskResources>) | undefined> {
++	const launch = ownedLaunches.get(child);
++	if (!launch?.sampler) return undefined;
++	const receipt = await launch.started;
++	if (!receipt.created) return undefined;
++	const { invocation, sampler } = launch;
++	return () => sampleDesktopTask(sampler, invocation, receipt.pid, receipt.created!);
+ }
+ 
+ export async function stopOwnedProcess(child: ChildProcess): Promise<void> {
+diff --git a/packages/coding-agent/test/desktop-tasks.test.ts b/packages/coding-agent/test/desktop-tasks.test.ts
+index b74f2ef..ce7258a 100644
+--- a/packages/coding-agent/test/desktop-tasks.test.ts
++++ b/packages/coding-agent/test/desktop-tasks.test.ts
+@@ -10,10 +10,10 @@ describe("desktop task endpoint", () => {
+ 		const endpoint = new DesktopTasks();
+ 		try {
+ 			const entry = registerProcess({ pid, kind: "bash", ownerId: "session-a", label: "SECRET", logPath: "SECRET", startedAt: 1 });
+-			const snapshot = endpoint.list("session-a");
++			const snapshot = await endpoint.list("session-a");
+ 			expect(snapshot.tasks).toHaveLength(1);
+ 			expect(JSON.stringify(snapshot)).not.toContain("SECRET");
+-			expect(endpoint.list("session-b").tasks).toHaveLength(0);
++			expect((await endpoint.list("session-b")).tasks).toHaveLength(0);
+ 			const id = snapshot.tasks[0].taskId;
+ 			await expect(endpoint.action("session-a", "old-host", id, "stop")).rejects.toThrow();
+ 			await expect(endpoint.action("session-b", endpoint.hostId, id, "stop")).rejects.toThrow();
+@@ -23,33 +23,55 @@ describe("desktop task endpoint", () => {
+ 			});
+ 			entry!.exitObserved = true;
+ 			forgetProcess(pid);
+-			expect(endpoint.list("session-a").tasks[0].status).toBe("exited");
++			expect((await endpoint.list("session-a")).tasks[0].status).toBe("exited");
+ 		} finally {
+ 			endpoint.dispose();
+ 		}
+ 	});
+ 
+-	it("does not invent an exit when a registry entry is removed without an exit observation", () => {
++	it("does not invent an exit when a registry entry is removed without an exit observation", async () => {
+ 		const endpoint = new DesktopTasks();
+ 		try {
+ 			registerProcess({ pid, kind: "bash", ownerId: "a", label: "test" });
+ 			forgetProcess(pid);
+-			expect(endpoint.list("a").tasks).toEqual([]);
++			expect((await endpoint.list("a")).tasks).toEqual([]);
+ 		} finally {
+ 			endpoint.dispose();
+ 		}
+ 	});
+ 
+-	it("does not let a late exit remove a replacement with the same pid", () => {
++	it("does not let a late exit remove a replacement with the same pid", async () => {
+ 		const old = registerProcess({ pid, kind: "bash", ownerId: "a", label: "old" });
+ 		const current = registerProcess({ pid, kind: "bash", ownerId: "a", label: "new" });
+ 		forgetProcessIf(pid, (entry) => entry === old);
+ 		const endpoint = new DesktopTasks();
+ 		try {
+-			expect(endpoint.list("a").tasks).toHaveLength(1);
++			expect((await endpoint.list("a")).tasks).toHaveLength(1);
+ 			expect(current).not.toBe(old);
+ 		} finally {
+ 			endpoint.dispose();
+ 		}
+ 	});
++
++	it("returns only live samples and omits failed or stale measurements", async () => {
++		const endpoint = new DesktopTasks();
++		let finish!: (value: { memoryBytes: number; cpuPercent: number; ports: number[] }) => void;
++		try {
++			registerProcess({
++				pid, kind: "bash", ownerId: "a", label: "test",
++				sampleResources: () => new Promise(resolve => { finish = resolve; }),
++			});
++			const pending = endpoint.list("a");
++			forgetProcess(pid);
++			finish({ memoryBytes: 100, cpuPercent: 1, ports: [1234] });
++			expect((await pending).tasks).toEqual([]);
++			registerProcess({
++				pid, kind: "bash", ownerId: "a", label: "test",
++				sampleResources: async () => { throw new Error("unknown"); },
++			});
++			expect((await endpoint.list("a")).tasks[0]).not.toHaveProperty("memoryBytes");
++		} finally {
++			endpoint.dispose();
++		}
++	});
+ });

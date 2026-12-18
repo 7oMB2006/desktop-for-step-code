@@ -1,0 +1,122 @@
+diff --git a/packages/coding-agent/src/core/process-registry.ts b/packages/coding-agent/src/core/process-registry.ts
+index 3c372b8..bf6c969 100644
+--- a/packages/coding-agent/src/core/process-registry.ts
++++ b/packages/coding-agent/src/core/process-registry.ts
+@@ -49,6 +49,8 @@ export interface ProcessRegistration {
+ 	exitObserved?: boolean;
+ 	/** Available only when the owned invocation has a verified resource sampler. */
+ 	sampleResources?: () => Promise<{ memoryBytes: number; cpuPercent: number; ports: number[] }>;
++	/** The stop callback owns a verified invocation Job. */
++	trustedTaskStop?: boolean;
+ }
+ 
+ /** Owner id for trees a host starts outside a session. */
+diff --git a/packages/coding-agent/src/modes/rpc/desktop-tasks.ts b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+index 2a76926..bfa6402 100644
+--- a/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
++++ b/packages/coding-agent/src/modes/rpc/desktop-tasks.ts
+@@ -74,7 +74,7 @@ export class DesktopTasks {
+ 				startedAt: task.entry.startedAt,
+ 				status: task.status,
+ 				...samples.get(task),
+-				actions: task.status === "running" && !task.stopping && process.platform === "win32" ? ["logs", "stop"] : ["logs"],
++				actions: task.status === "running" && !task.stopping && task.entry.trustedTaskStop ? ["logs", "stop"] : ["logs"],
+ 			})),
+ 		};
+ 	}
+@@ -85,6 +85,7 @@ export class DesktopTasks {
+ 		if (!task) throw new Error("Task not found");
+ 		if (action === "logs") return { logs: task.events.join("\n") };
+ 		if (action !== "stop") throw new Error("Task action is not supported");
++		if (!task.entry.trustedTaskStop) throw new Error("Task stop has no verified Job");
+ 		if (process.platform !== "win32") throw new Error("Task stop cannot verify exit on this platform");
+ 		if (task.status !== "running" || task.stopping || !listProcesses(sessionId).includes(task.entry)) {
+ 			throw new Error("Task is no longer running");
+diff --git a/packages/coding-agent/src/step/tool-profile.ts b/packages/coding-agent/src/step/tool-profile.ts
+index 9ed3288..e7eadbd 100644
+--- a/packages/coding-agent/src/step/tool-profile.ts
++++ b/packages/coding-agent/src/step/tool-profile.ts
+@@ -64,7 +64,8 @@ import type { WriteToolOptions } from "../core/tools/write.ts";
+ import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
+ import { armParentDeathGuard, type ParentDeathGuard } from "../utils/parent-death-guard.ts";
+ import { resolvePath } from "../utils/paths.ts";
+-import { isOwnedProcess, ownedProcessSampler, stopOwnedProcess, waitForOwnedSpawn } from "../utils/resident-processes.ts";
++import { findNativeWindowsExecutable, getResidentProcessOwner, isOwnedProcess, ownedProcessSampler, ResidentProcessOwner, stopOwnedProcess, waitForOwnedSpawn } from "../utils/resident-processes.ts";
++import { desktopCliJobHelper } from "../utils/desktop-task-resources.ts";
+ import {
+ 	getShellConfig,
+ 	getShellEnv,
+@@ -1561,16 +1562,34 @@ async function startBackgroundCommand(
+ 	validateResidentShell(shellConfig);
+ 	const logPath = path.join(os.tmpdir(), `step-run-bg-${process.pid}-${randomUUID().slice(0, 8)}.log`);
+ 	const logFd = openSync(logPath, "a", 0o600);
++	let cliOwner: ResidentProcessOwner | undefined;
++	const helper = !getResidentProcessOwner() && shellConfig.commandTransport !== "stdin" && desktopCliJobHelper();
++	if (helper && findNativeWindowsExecutable(shellConfig.shell, commandCwd)) {
++		try {
++			cliOwner = await ResidentProcessOwner.create(helper, commandCwd);
++			cliOwner.run(() => validateResidentShell(shellConfig));
++		} catch {
++			// No payload was started: the existing CLI path remains available.
++			if (cliOwner) void cliOwner.release().catch(() => {});
++			cliOwner = undefined;
++		}
++	}
+ 	let child: ChildProcess;
+ 	const pipeLog = process.platform === "win32";
+ 	try {
+-		child = spawnShellChild(shellConfig, command, {
++		const launch = () => spawnShellChild(shellConfig, command, {
+ 			cwd: commandCwd,
+ 			env: getShellEnv(options.agentDir),
+ 			stdout: pipeLog ? "pipe" : logFd,
+ 			stderr: pipeLog ? "pipe" : logFd,
+ 		});
++		child = cliOwner ? cliOwner.run(launch) : launch();
++		if (cliOwner) {
++			const owner = cliOwner;
++			child.once("close", () => { void owner.release().catch(() => {}); });
++		}
+ 	} catch (error) {
++		if (cliOwner) void cliOwner.release().catch(() => {});
+ 		closeSync(logFd);
+ 		throw error;
+ 	}
+@@ -1616,6 +1635,7 @@ async function startBackgroundCommand(
+ 				cwd: commandCwd,
+ 				logPath,
+ 				sampleResources: owned ? await ownedProcessSampler(child) : undefined,
++				trustedTaskStop: owned,
+ 			},
+ 			pipeLog ? () => stopWindowsShellChild(child, shellConfig, true) : undefined,
+ 			owned ? () => child.kill() : undefined,
+diff --git a/packages/coding-agent/src/utils/desktop-task-resources.ts b/packages/coding-agent/src/utils/desktop-task-resources.ts
+index eb80e71..6620dd8 100644
+--- a/packages/coding-agent/src/utils/desktop-task-resources.ts
++++ b/packages/coding-agent/src/utils/desktop-task-resources.ts
+@@ -31,6 +31,25 @@ export function desktopTaskSampler(): string | undefined {
+ 	}
+ }
+ 
++/** CLI Job ownership is enabled only by the separate trusted runtime overlay. */
++export function desktopCliJobHelper(): string | undefined {
++	const sampler = desktopTaskSampler();
++	if (!sampler) return undefined;
++	try {
++		const root = dirname(sampler);
++		const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
++		const expected = manifest.windowsResidentJobSha256;
++		if (!manifest.patches.includes("desktop-cli-task-jobs-v1") ||
++			typeof expected !== "string" || !/^[0-9a-f]{64}$/.test(expected)) return undefined;
++		const helper = join(root, "windows-resident-job.exe");
++		if (!lstatSync(helper).isFile() || resolve(realpathSync.native(helper)).toLowerCase() !== resolve(helper).toLowerCase() ||
++			createHash("sha256").update(readFileSync(helper)).digest("hex") !== expected) return undefined;
++		return helper;
++	} catch {
++		return undefined;
++	}
++}
++
+ export function sampleDesktopTask(helper: string, invocation: string, pid: number, created: string): Promise<DesktopTaskResources> {
+ 	return new Promise((resolveSample, reject) => {
+ 		// Recheck the fixed path and bytes immediately before spawning.

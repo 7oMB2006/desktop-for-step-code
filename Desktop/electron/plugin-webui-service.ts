@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, realpath, rmdir } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { join } from 'node:path';
@@ -12,7 +12,8 @@ import type { BackgroundSource } from './plugin-background';
 type Target = { id: string; instance: string; fingerprint: string; root: string; port: number; entry: string;
   background?: boolean;
   settings?: { protocol: string; request: (body: unknown, alive: () => boolean) => Promise<unknown> } };
-type Service = { target: Target; port: number; key: Buffer; child: ChildProcess; exited: Promise<void>; background?: BackgroundSource };
+type Service = { target: Target; port: number; key: Buffer; child: ChildProcess; exited: Promise<void>;
+  taskId: string; startedAt: number; background?: BackgroundSource };
 const fail = (code: string) => new Error(`capability:${code}`);
 const validPort = (port: unknown): port is number => typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535;
 const validInstance = (value: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(value);
@@ -63,6 +64,27 @@ export class PluginWebuiServices {
     if (service && service.child.exitCode === null && service.child.signalCode === null) return service;
   }
 
+  managedTasks() {
+    return [...this.active.values()].filter(service =>
+      service.child.exitCode === null && service.child.signalCode === null)
+      .map(({ taskId, target, startedAt, port }) => ({ taskId, pluginId: target.id, startedAt, port }));
+  }
+
+  taskIdentity(taskId: string) {
+    const service = [...this.active.values()].find(candidate => candidate.taskId === taskId
+      && candidate.child.exitCode === null && candidate.child.signalCode === null);
+    if (!service) throw fail('stale');
+    return { id: service.target.id, instance: service.target.instance, fingerprint: service.target.fingerprint,
+      root: service.target.root };
+  }
+
+  assertTask(taskId: string, target: { id: string; instance: string; fingerprint: string; root: string }) {
+    const identity = this.taskIdentity(taskId);
+    if (identity.id !== target.id || identity.instance !== target.instance || identity.fingerprint !== target.fingerprint
+      || identity.root !== target.root)
+      throw fail('stale');
+  }
+
   async ticket(instance: string, fingerprint: string) {
     const service = this.current(instance, fingerprint);
     if (!service) return;
@@ -110,7 +132,7 @@ export class PluginWebuiServices {
       child.once('exit', () => resolve());
       child.on('error', () => { if (child.pid === undefined) resolve(); });
     });
-    const service: Service = { child, target, port, key, exited };
+    const service: Service = { child, target, port, key, exited, taskId: randomUUID(), startedAt: Date.now() };
     if (directory && identity) {
       const seen = new Set<string>();
       const current = () => this.active.get(target.instance) === service
@@ -189,14 +211,17 @@ export class PluginWebuiServices {
     return Promise.all([...this.owned].filter(service => service.target.instance === instance).map(service => this.stop(service)));
   }
 
-  async control(target: Target, input: PluginWebuiServiceAction): Promise<PluginWebuiServiceState> {
+  async control(target: Target, input: PluginWebuiServiceAction, taskId?: string, current = () => true): Promise<PluginWebuiServiceState> {
     const { instance, fingerprint } = target;
+    if (!current()) throw fail('stale');
+    if (taskId) this.assertTask(taskId, target);
     let running = this.current(instance, fingerprint);
     if (input.action === 'stop' && running) {
       await this.stop(running);
       running = undefined;
     }
     const saved = await this.saved(target);
+    if (taskId && input.action !== 'stop') this.assertTask(taskId, target);
     const persist = (port: number | null) => writePrivateData(this.root, saved.path, { version: 1, port });
     let customPort = saved.port;
     if ('port' in input) {
@@ -209,6 +234,8 @@ export class PluginWebuiServices {
         if (input.action === 'start' && running) throw fail('busy');
         if (input.action === 'restart' && !running) throw fail('webui-offline');
         if (!saved.exists) await persist(saved.port);
+        if (!current()) throw fail('stale');
+        if (taskId) this.assertTask(taskId, target);
         if (running?.port === port) {
           await this.stop(running);
           running = undefined;

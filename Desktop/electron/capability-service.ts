@@ -431,9 +431,31 @@ export class CapabilityService {
     return this.enqueue(() => this.controlWebui(input.ref, input));
   }
   webuiOpen(ref: string) { return this.enqueue(() => this.controlWebui(ref)); }
+  managedTasks() { return this.webuiServices.managedTasks(); }
+  async managedTaskAction(taskId: string, action: 'stop' | 'restart', current = () => true): Promise<void> {
+    if (typeof taskId !== 'string' || !/^[0-9a-f-]{36}$/u.test(taskId) || (action !== 'stop' && action !== 'restart'))
+      throw new Error('capability:invalid-input');
+    return this.enqueue(async () => {
+      const identity = this.webuiServices.taskIdentity(taskId);
+      const catalog = await this.readCatalog();
+      const matches = catalog.plugins.filter(plugin => {
+        if (!plugin.package) return false;
+        const descriptor = this.library.referenceSnapshot(plugin.package.ref).descriptor;
+        return descriptor.kind === 'installed' && descriptor.provenance === 'recorded'
+          && descriptor.id === identity.id && descriptor.instance === identity.instance
+          && descriptor.fingerprint === identity.fingerprint && descriptor.root === identity.root;
+      });
+      if (matches.length !== 1 || !matches[0].package) throw new Error('capability:stale');
+      const ref = matches[0].package.ref;
+      let port: number | null = null;
+      if (action === 'restart') port = (await this.controlWebui(ref, { ref, action: 'status' })).customPort;
+      this.webuiServices.assertTask(taskId, identity);
+      await this.controlWebui(ref, action === 'stop' ? { ref, action } : { ref, action, port }, taskId, current);
+    });
+  }
   private controlWebui(ref: string): Promise<WebuiLaunch>;
-  private controlWebui(ref: string, input: PluginWebuiServiceAction): Promise<PluginWebuiServiceState>;
-  private async controlWebui(ref: string, input?: PluginWebuiServiceAction): Promise<WebuiLaunch | PluginWebuiServiceState> {
+  private controlWebui(ref: string, input: PluginWebuiServiceAction, taskId?: string, current?: () => boolean): Promise<PluginWebuiServiceState>;
+  private async controlWebui(ref: string, input?: PluginWebuiServiceAction, taskId?: string, current?: () => boolean): Promise<WebuiLaunch | PluginWebuiServiceState> {
     let started: string | undefined;
     try {
       return await this.withTarget(ref, false, async ({ plugin, descriptor }) => {
@@ -453,7 +475,8 @@ export class CapabilityService {
           settings: identity && protocol ? { protocol,
             request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
         if (input) {
-          const state = await this.webuiServices.control(target, input);
+          if (taskId) this.webuiServices.assertTask(taskId, target);
+          const state = await this.webuiServices.control(target, input, taskId, current);
           if (mayStart) started = instance;
           return state;
         }

@@ -89,8 +89,10 @@ import { normalizeInterfaceSettings, validateInterfaceSettings } from '../src/in
 import { normalizeAccent, normalizeTheme, resolveTheme, themePreferencePatch, registerPluginThemes } from '../src/theme';
 import { ThemePacks } from './theme-packs';
 import { CustomBackgroundStore } from './custom-background';
-import type { CustomBackgroundState } from '../src/custom-background';
-import { themeBrightnessPatch } from '../src/theme-packs';
+import { validateBackgroundPatch, type CustomBackgroundState } from '../src/custom-background';
+import { resolveThemeBackground, themeBrightnessPatch } from '../src/theme-packs';
+import { backgroundIntent, backgroundPermission, backgroundScheme, PluginBackground, recoverBackgroundSnapshots, snapshotBackground,
+  type BackgroundSource } from './plugin-background';
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections, modelThinkingLevels } from './model-selection';
 import { subagentModelCatalog } from '../src/subagent-role-models';
@@ -237,7 +239,7 @@ if (backgroundAcceptance) {
 }
 
 app.setName('Desktop for Step Code');
-registerPluginFrontendScheme();
+registerPluginFrontendScheme({ scheme: backgroundScheme, privileges: { standard: true, secure: true, stream: true } });
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
   { role: 'appMenu' }, { role: 'editMenu' },
   { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
@@ -675,7 +677,14 @@ const decodeThemeImage = (bytes: Buffer) => {
 };
 const themePacks = new ThemePacks(join(dataRoot, 'plugins'), decodeThemeImage);
 const customBackground = new CustomBackgroundStore(app.getPath('userData'), decodeThemeImage);
+const pluginBackground = new PluginBackground(() => publishCustomBackground());
 let backgroundState: CustomBackgroundState = { ...customBackground.state(), available: false };
+function permitsPluginBackground(kind: 'image' | 'video') {
+  const selected = preferences.theme;
+  const pack = themePacks.packs.find(pack => pack.id === selected);
+  if (kind === 'video') return !pack && !selected?.startsWith('plugin:');
+  return (!selected?.startsWith('plugin:') || Boolean(pack)) && resolveThemeBackground(pack, 'image-v1').overridden;
+}
 async function refreshThemePacks() {
   await themePacks.refresh();
   registerPluginThemes(themePacks.packs);
@@ -684,13 +693,18 @@ async function refreshThemePacks() {
     preferences.accentColor = null;
     await savePreferences();
   }
+  pluginBackground.clear(state => !permitsPluginBackground(state.kind));
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
   beforeFrontendReplacement: id => {
+    pluginBackground.clear((_state, owner) => owner.pluginId === id);
     pluginFrontendIpc?.replacement(id);
     pluginFrontends?.invalidate(id);
   },
-  onWebuiExit: (instance, port) => pluginSidebar?.closeWebui(instance, port),
+  onWebuiExit: (instance, port, source) => {
+    if (source) pluginBackground.clear((_state, owner) => owner === source);
+    pluginSidebar?.closeWebui(instance, port);
+  },
   beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
   afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
@@ -722,7 +736,9 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
   } });
 function publishCustomBackground(issue?: 'storage') {
   const stored = customBackground.state();
+  const plugin = pluginBackground.state();
   const next: CustomBackgroundState = { ...stored, available: true,
+    ...(plugin && { plugin }),
     ...(issue ? { options: { ...stored.options, enabled: false }, issue } : {}) };
   if (JSON.stringify(next) !== JSON.stringify(backgroundState)) {
     backgroundState = next;
@@ -988,7 +1004,7 @@ const miniMethods = new Set([
   'chooseAttachments', 'importFile', 'importClipboardImage', 'importPastedText', 'discardPastedText', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
   'fileOpen', 'fileOpenOptions', 'browserOpenLink', 'artifactFiles', 'conversationImage', 'artifactAction', 'backgroundAgents',
   'updateState', 'summary', 'workflows', 'themeScene', 'themePoster', 'themeImage',
-  'customBackgroundState', 'customBackgroundImage',
+  'customBackgroundState', 'customBackgroundImage', 'pluginBackgroundImage', 'pluginBackgroundFailed', 'pluginBackgroundVisible',
 ]);
 const hookMethods = new Set(['hookSettings', 'hookSaveUser', 'hookPreviewProject', 'hookImportProject', 'hookSetEnabled',
   'hookPluginSettings', 'hookSetPluginEnabled', 'hookProgress', 'hookRuntimeSettings', 'hookRuntimePluginSettings', 'hookRuntimePanel',
@@ -1475,8 +1491,14 @@ const frontendAllowance = new AccountAllowanceService(() => appliedAuthData,
 const frontendAgent = new PluginFrontendAgent(runtimes);
 const frontendArtifacts = new PluginFrontendArtifacts(join(app.getPath('userData'), 'plugin-frontend-artifacts'));
 let frontendConsentPending = false;
+let backgroundOfferPending = false;
+const backgroundPresentation = (viewId: string) =>
+  !quitting && !quitPending && !settingsMutation && !updateInstalling && !capabilityGate.active
+    && window && !window.isDestroyed() && window.isVisible() && !window.isMinimized()
+    ? pluginSidebar?.visiblePresentation(viewId) : undefined;
 const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (binding, permission, description, signal) => {
   if (!binding.current() || window.isDestroyed() || !window.isVisible()) return false;
+  if (permission === backgroundPermission && !backgroundPresentation(binding.viewId)) throw new FrontendFailure('STALE_CONTEXT');
   if (frontendConsentPending) throw new FrontendFailure('BUSY');
   const zh = preferences.language === 'zh';
   const usage = permission.startsWith('model.')
@@ -1496,6 +1518,66 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
     return result.response === 1;
   } finally { frontendConsentPending = false; }
 }, (binding, request) => {
+  if (request.permission === backgroundPermission) {
+    const source = binding.backgroundSource;
+    if (!source || !source.current()) throw new FrontendFailure('UNAVAILABLE');
+    const input = backgroundIntent(request.input);
+    const presentation = backgroundPresentation(binding.viewId);
+    const current = () => presentation && binding.current() && source.current()
+      && backgroundPresentation(binding.viewId) === presentation;
+    if (!current()) throw new FrontendFailure('STALE_CONTEXT');
+    const zh = preferences.language === 'zh';
+    if (input.operation === 'restore') {
+      if (!pluginBackground.owned(input.revision, source)) throw new FrontendFailure('STALE_CONTEXT');
+      return {
+        description: '',
+        prepareDescription: async () => {
+          if (!current() || !pluginBackground.owned(input.revision, source)) throw new FrontendFailure('STALE_CONTEXT');
+          return zh ? '停止此插件背景，恢复个人或主题背景。' : 'Stop this plugin background and restore your personal or theme background.';
+        },
+        invoke: async signal => {
+          signal.throwIfAborted();
+          if (!current() || !pluginBackground.owned(input.revision, source)) throw new FrontendFailure('STALE_CONTEXT');
+          pluginBackground.clear(state => state.revision === input.revision);
+          return { restored: true };
+        },
+      };
+    }
+    const kind = input.format === 'mp4' ? 'video' : 'image';
+    if (!permitsPluginBackground(kind)) throw new FrontendFailure('UNAVAILABLE');
+    if (backgroundOfferPending) throw new FrontendFailure('BUSY');
+    const previous = backgroundState, theme = preferences.theme;
+    const unchanged = () => current() && backgroundState === previous && preferences.theme === theme && permitsPluginBackground(kind);
+    let candidate: Awaited<ReturnType<typeof snapshotBackground>> | undefined;
+    let disposed = false;
+    backgroundOfferPending = true;
+    return {
+      description: '',
+      prepareDescription: signal => pluginBackground.track((async () => {
+        const captured = await snapshotBackground(source.claim(input.offer), input, app.getPath('userData'), decodeThemeImage, signal);
+        if (disposed || signal.aborted || !unchanged()) {
+          await captured.dispose();
+          throw new FrontendFailure('STALE_CONTEXT');
+        }
+        candidate = captured;
+        const details = `${input.title}\n${input.format.toUpperCase()} · ${(captured.size / 1048576).toFixed(2)} MiB`;
+        return zh ? `将以下插件素材暂时设为工作区和 MiniChat 背景？\n${details}\n原有个人背景不会修改。`
+          : `Use this plugin asset as the temporary workspace and MiniChat background?\n${details}\nYour personal background will not be changed.`;
+      })()),
+      invoke: async signal => {
+        signal.throwIfAborted();
+        if (!candidate || !unchanged()) throw new FrontendFailure('STALE_CONTEXT');
+        const accepted = candidate;
+        candidate = undefined;
+        return { revision: pluginBackground.set(source, input.title, accepted, previous.options) };
+      },
+      dispose: () => {
+        disposed = true;
+        backgroundOfferPending = false;
+        if (candidate) pluginBackground.track(candidate.dispose());
+      },
+    };
+  }
   if (request.permission === 'agent.frontend') {
     const result = frontendResult(request.input);
     const respond = frontendBroker.response(binding.viewId, result.job, result.artifact);
@@ -1528,7 +1610,7 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
     pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId);
 });
 
-function frontendAttachment(target: { pluginId: string; instance: string; fingerprint: string },
+function frontendAttachment(target: { pluginId: string; instance: string; fingerprint: string; backgroundSource?: BackgroundSource },
   entry: string, label: string, declaration: FrontendCapabilities | undefined): FrontendAttachment | undefined {
   const bridge = pluginFrontendIpc;
   if (!bridge || !declaration) return;
@@ -1545,7 +1627,8 @@ function frontendAttachment(target: { pluginId: string; instance: string; finger
     && credential === appliedAuthData.step && (!account || !!pluginHostAccount(appliedAuthData));
   return (id, contents, address) => {
     if (!current()) throw new Error('capability:stale');
-    const binding: FrontendBinding = { ...target, viewId: id, entry, label, declaration, current, emit: () => {},
+    const binding: FrontendBinding = { pluginId: target.pluginId, instance: target.instance, fingerprint: target.fingerprint,
+      backgroundSource: target.backgroundSource, viewId: id, entry, label, declaration, current, emit: () => {},
       ...(account && { readScope: { accountId: account.binding.id,
         channel: account.binding.channel, region: account.binding.region, workspace: cwd ? pathKey(cwd) : '' } }) };
     bridge.attach(id, contents, address, binding);
@@ -6159,6 +6242,22 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'themePoster': return themePacks.poster(args[0]);
     case 'themeImage': return themePacks.image(args[0]);
     case 'customBackgroundState': return backgroundState;
+    case 'pluginBackgroundVisible': {
+      const view = surface === 'mini' ? miniChat?.window : window;
+      return !!view && !view.isDestroyed() && view.isVisible() && !view.isMinimized();
+    }
+    case 'pluginBackgroundImage': {
+      const image = pluginBackground.image(args[0]);
+      if (!image) throw new Error('custom-background:stale-image');
+      return image;
+    }
+    case 'pluginBackgroundFailed':
+      return surface === 'main' && pluginBackground.clear(state => state.revision === args[0]);
+    case 'pluginBackgroundRestore': {
+      if (surface !== 'main') throw new Error('custom-background:invalid-input');
+      pluginBackground.clear(state => state.revision === args[0]);
+      return backgroundState;
+    }
     case 'customBackgroundImage': {
       try { return await customBackground.image(args[0]); }
       catch (error) {
@@ -6179,7 +6278,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'customBackgroundSave': {
       const input = args[0];
       if (!input || typeof input !== 'object' || Array.isArray(input)
-        || Object.keys(input).some(key => key !== 'patch')) throw new Error('Invalid background settings');
+        || Object.keys(input).some(key => key !== 'patch' && key !== 'pluginRevision')) throw new Error('Invalid background settings');
+      if (input.pluginRevision !== undefined) {
+        assertCustomBackgroundWritable();
+        const patch = validateBackgroundPatch(input.patch);
+        if (patch.enabled === false) pluginBackground.clear(state => state.revision === input.pluginRevision);
+        else pluginBackground.update(input.pluginRevision, patch);
+        return backgroundState;
+      }
       return changeCustomBackground(() => customBackground.save(input.patch));
     }
     case 'customBackgroundRemove': return changeCustomBackground(() => customBackground.remove());
@@ -6341,6 +6447,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       }
       notifications.sync();
       taskbarBadge?.sync();
+      pluginBackground.clear(state => !permitsPluginBackground(state.kind));
       window.setBackgroundColor(resolveTheme(preferences.theme, nativeTheme.shouldUseDarkColors, preferences.accentColor).tokens['--bg']);
       miniChat?.window?.setBackgroundColor(resolveTheme(preferences.theme, nativeTheme.shouldUseDarkColors, preferences.accentColor).tokens['--bg']);
       pluginWindows?.setBackground(resolveTheme(preferences.theme, nativeTheme.shouldUseDarkColors, preferences.accentColor).tokens['--bg']);
@@ -6532,6 +6639,9 @@ app.on('before-quit', event => {
       quitStage = 'terminals';
       await terminals.stopAll();
       quitStage = 'windows';
+      pluginBackground.clear();
+      frontendBroker.invalidate();
+      await pluginBackground.drain();
       await miniChat?.dispose();
       pluginWindows?.dispose();
       pluginFrontends?.invalidate();
@@ -6606,6 +6716,7 @@ else app.whenReady().then(async () => {
   startupCheckpoint('capabilities');
   await capabilityService.initialize();
   startupCheckpoint('custom-background');
+  await recoverBackgroundSnapshots(app.getPath('userData'));
   await syncCustomBackground();
   startupCheckpoint('collaboration');
   await collaboration.start();
@@ -6725,11 +6836,29 @@ else app.whenReady().then(async () => {
     if (!runtimeExecution || !current()) throw new Error('Runtime execution setting unavailable');
     return runtimeExecution.save(mode, current);
   });
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'"] } }));
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' ${backgroundScheme}:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'`] } }));
+  session.defaultSession.protocol.handle(backgroundScheme, request => pluginBackground.response(request));
+  session.defaultSession.webRequest.onBeforeRequest({ urls: [`${backgroundScheme}://*/*`] }, (details, reply) => {
+    const trusted = [window, miniChat?.window].some(view => view && !view.isDestroyed()
+      && view.webContents.id === details.webContentsId);
+    reply({ cancel: !trusted || details.resourceType !== 'media' });
+  });
   window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !noAcceptanceFocus,
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
+  const watchBackgroundVisibility = (view: BrowserWindow) => {
+    const publish = () => {
+      if (!view.isDestroyed() && !view.webContents.isDestroyed()) view.webContents.send('runtime-event', {
+        type: 'desktop_background_visibility', visible: view.isVisible() && !view.isMinimized(),
+      });
+    };
+    view.on('show', publish);
+    view.on('hide', publish);
+    view.on('minimize', publish);
+    view.on('restore', publish);
+  };
+  watchBackgroundVisibility(window);
   miniChat = new MiniChatWindow({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
     devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
@@ -6739,6 +6868,7 @@ else app.whenReady().then(async () => {
     error: error => { void crashLog.record('mini-chat-window', error); },
     created: view => {
       watchComposerWindow(view);
+      watchBackgroundVisibility(view);
       view.on('focus', () => { notifications.sync(); taskbarBadge?.sync(); });
     },
   });
@@ -7112,6 +7242,7 @@ else app.whenReady().then(async () => {
         'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
         'pluginChoosePath', 'themeScene', 'themePoster', 'themeImage', 'customBackgroundState', 'customBackgroundImage',
         'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove',
+        'pluginBackgroundImage', 'pluginBackgroundFailed', 'pluginBackgroundVisible', 'pluginBackgroundRestore',
         'bvrConfiguration', 'bvrCheckEnvironment', 'bvrChoosePath'].includes(method);
       // CapabilityService selects its trusted scope after freezing the package.
       // Discovery network work and data-only themes must not block Remote I/O.

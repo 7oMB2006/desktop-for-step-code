@@ -10,9 +10,9 @@ import type { FrontendAttachment } from './plugin-frontend-ipc';
 const scheme = 'dfsc-frontend';
 const maxInstances = 8;
 const nativeInterval = 34;
-export const registerPluginFrontendScheme = () => protocol.registerSchemesAsPrivileged([{
+export const registerPluginFrontendScheme = (...additional: Parameters<typeof protocol.registerSchemesAsPrivileged>[0]) => protocol.registerSchemesAsPrivileged([{
   scheme, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
-}]);
+}, ...additional]);
 
 export type FrontendOwner = { pluginId: string; instance: string; fingerprint: string };
 export type FrontendTarget = FrontendOwner & {

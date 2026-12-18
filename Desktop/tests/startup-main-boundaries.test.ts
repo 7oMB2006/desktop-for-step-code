@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import { acceptanceContract, desktopAcceptanceMode } from '../electron/acceptance-mode.mjs';
+import { backgroundScheme } from '../electron/plugin-background';
 import { residentCandidateProof } from '../electron/resident-daily-runtime';
 import { MessageRevision } from '../src/message-revision';
 
@@ -36,7 +37,7 @@ function startupLaunches() {
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
     'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
     'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
-    'acceptanceContract', 'existsSync', 'mkdirSync',
+    'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
   return ({ preview = false, taskPreview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
     taskPreview?: boolean;
@@ -73,10 +74,13 @@ function startupLaunches() {
       events.push('install crash log');
       return { setPhase: (phase: string) => events.push(phase) };
     }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash,
-    () => setup.push('register plugin scheme'), {
+    (extra: unknown) => {
+      assert.deepEqual(extra, { scheme: backgroundScheme, privileges: { standard: true, secure: true, stream: true } });
+      setup.push('register plugin scheme');
+    }, {
       buildFromTemplate: (template: unknown) => template,
       setApplicationMenu: () => setup.push('set menu'),
-    }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract,
+    }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract, backgroundScheme,
     () => false, (path: string) => events.push(`mkdir:${path}`));
     return { events, result, setup };
   };

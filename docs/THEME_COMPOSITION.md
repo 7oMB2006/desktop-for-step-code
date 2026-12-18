@@ -175,3 +175,7 @@ When adapting an existing theme, explicitly verify both its original appearance
 and supported replacement compositions. Treat image import, parameter editing,
 video playback and HTML execution as separate scope decisions; none is implied
 by accepting the version 2 manifest.
+
+The [temporary plugin background contract](PLUGIN_WORKSPACE_BACKGROUND.md)
+allows MP4 on built-in themes only. It does not change the meaning of existing
+packages' `image-v1` opt-in.

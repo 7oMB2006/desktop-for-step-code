@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "7oMB2006/desktop-for-step-code",
-  "generatedAt": "2026-12-17T11:56:21.118Z",
+  "generatedAt": "2026-12-18T09:01:05.290Z",
   "channels": {
     "stable": {
       "version": "1.0.5",
@@ -19,17 +19,17 @@
       }
     },
     "preview": {
-      "version": "1.1.0-preview.1",
-      "tag": "v1.1.0-preview.1",
-      "name": "v1.1.0-preview.1 (Windows x64)",
+      "version": "1.1.0-preview.2",
+      "tag": "v1.1.0-preview.2",
+      "name": "v1.1.0-preview.2 (Windows x64)",
       "prerelease": true,
-      "notes": "**1.1.0 首个预览版，面向 Windows x64。** 相比 v1.0.5，你可以用独立 Git 工作区并行尝试不同方案，边聊边对照文档，也可以在同一局域网内用手机浏览器继续会话。\r\n\r\n## 新功能\r\n\r\n- **Step Code 0.2.0**：内置运行时升级。Step 模型服务繁忙并要求等待时，支持请求排队。单条消息开头可以连续使用多条 Skill 指令。\r\n- **局域网远程访问**：用手机浏览器查看会话、发送消息、回答 Agent 提问和处理权限审批。任务仍在电脑上运行，请保持桌面端在线。局域网访问默认关闭，在「远程访问 → 局域网访问 → 高级：浏览器与自备证书」导入手机浏览器信任的 HTTPS 证书及对应私钥后即可配对。电脑端批准后，设备可访问整个工作台，包括独立会话和后续新增的项目；你可以随时撤销授权。\r\n- **OpenCode Go**：新增订阅接入预设，可使用 Go 订阅 API Key 测试连接并选择模型。\r\n- **Command Code**：新增 Chat Completions、OpenAI Responses 和 Anthropic Messages 三种接入预设，可按服务端提供的模型列表导入模型。\r\n- **Step 5**：国内 Step Plan 账户的模型列表包含正式版 Step 5 时，可直接选择使用。用量工作台新增 Credit 和费用估算，实际扣费以账单为准。\r\n- **独立 Git 工作区**：在受信任的 Git 项目中，可为任务单独创建分支和工作目录。新工作区从当前提交开始，不带入未提交的改动。重新打开会话时仍回到原工作区。\r\n- **多目录项目**：一个项目可设置主目录和多个附加目录，方便在同一会话中引用分开存放的前端、后端和文档。调整目录配置不会迁移旧会话的工作目录。\r\n- **StepPage 站点工作台**：支持搜索站点、查看历史版本、切换桌面和手机布局预览。新建或修改站点时会创建独立会话草稿，确认后再发送。\r\n- **文件预览**：支持将文件拖入右侧栏，在多个标签页间切换并保留各自的阅读位置。新增 DOCX 离线只读预览，Windows 下可用 `Ctrl + 鼠标滚轮` 缩放文本。\r\n- **内置浏览器交互**：普通权限下，共享网页仅供 Agent 查看。在「完全访问」模式下，Agent 可以在你明确分享给当前会话的标签页和站点内点击、填写表单。提交表单仍需你的授权。\r\n- **子代理**：个人子代理支持中文显示名，可按名称调用，遇到重名时由你选择。内置和自定义子代理共用模型选择列表，可分别指定模型。\r\n- **超长粘贴**：粘贴日志或代码时，如果会超出正文上限，本次粘贴的内容会自动转为本地 TXT 附件，保留已有草稿和引用。支持预览、移除和排队发送，自动转换上限为 1 MiB。\r\n- **自定义右侧栏**：可以隐藏不常用的入口，用拖拽或键盘调整顺序，重启后保留布局。\r\n\r\n## 性能优化\r\n\r\n- **Windows 常驻运行时**：多个会话可以复用同一个 Step Code 进程，减少重复启动。常驻模式下也可以从指定消息创建分支，保留原会话和历史图片。\r\n- **会话切换**：重新打开尚未加载的会话时，先显示历史正文、模型和权限状态，减少等待时的空白。目标会话无需等待其他会话完成插件连接。\r\n- **长会话渲染**：按可视范围分段渲染历史消息，减少打开上下文侧栏时的渲染开销。迁入的工具记录单独收纳，展开较长的执行过程后可直接在底部收起。\r\n- **上下文压缩**：长对话压缩时保留更多用户原话和工具执行记录，帮助 Agent 记住已有要求和完成的步骤，减少重复工作。\r\n\r\n## 插件开发\r\n\r\n- **Desktop Hooks v1**：支持监听任务事件、运行自动化脚本和同步干预执行过程。运行时操作需要单独授权。\r\n- **自定义前端**：支持随包提供离线 HTML、CSS 和 JavaScript，界面可在会话专属右侧栏、独立窗口或 Windows 透明浮窗中打开。\r\n- **右侧栏入口**：开发者可声明自定义入口，用户可自行固定和排序。右侧栏页面不占用内置浏览器，页面状态按会话隔离。\r\n- **托管 WebUI**：支持从详情页打开由桌面端托管的 Web 界面，由宿主管理服务的启动与关闭。\r\n- **宿主账户与 Agent 交互**：前端经授权后可以调用宿主开放的账户能力，并与 Agent 双向传递消息。\r\n\r\n## 问题修复\r\n\r\n- 修复插件更新或卸载后部分会话无法恢复，以及会话已重新连接但更新详情仍显示「未恢复」的问题。\r\n- 修复较大的 ZCode 会话库无法迁移的问题。\r\n- 修正部分供应商的连接测试和模型识别。子代理指定的模型不可用时会明确报错，不会自动切换到其他模型。\r\n- 修正部分本地用量统计偏差。回复时间按本地日期显示，便于区分今天、昨天和更早的消息。\r\n- 修复聊天输入框焦点和快捷键交互问题，切换会话期间也会保留「完全访问」的黄色提示。\r\n- 完善插件卸载流程：可预约在会话空闲后卸载；前端服务仍在运行时，可在同一确认框内关闭服务并卸载。\r\n\r\n---\r\n\r\n**安装与反馈**：下载下方的 `Desktop.for.Step.Code.Setup.1.1.0-preview.1.exe` 即可试用。稳定版仍为 v1.0.5，本次不附 macOS 安装包或 Android APK。\r\n\r\n这是社区构建，内置运行时基于 Step Code 公开源码 `e1f1f19` 和 DFSC 补丁构建。Windows 安装器未签名，系统可能显示 SmartScreen 提示。可用附件 `SHA256SUMS.txt` 核对下载文件。\r\n\r\n欢迎在 Issues 反馈问题。请附上复现步骤和「设置 → 关于」中的版本信息，注意隐去密钥和私人对话。\r\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.1.0-preview.1",
-      "publishedAt": "2026-12-17T11:55:41Z",
+      "notes": "**Windows x64 · 1.1.0 第二个预览版**\r\n\r\n现在可以让一个会话的预览服务继续运行，切到另一个空闲会话开关 CLM，不必为了切换开关先关掉预览。想知道回答结束后还有什么在跑，也可以直接在侧栏查看。\r\n\r\n## 后台任务\r\n\r\n- 在「后台任务」里搜索会话命令和托管插件服务，查看端口、运行时长、资源占用和启停记录。\r\n- 确认后可以单独停止选中的任务，不影响其他会话。托管插件服务还可以重启，普通命令不会被自动重放。\r\n\r\n## 模型与供应商设置\r\n\r\n- 只改显示名称时，界面可以立即更新。给已有供应商添加模型时，可以先让不受影响的会话使用新配置。\r\n- 需要等待的变更会显示原因，应用失败后可以重试。修改服务地址、密钥或执行需要调用模型的 CLM 整理时，仍会检查是否能安全执行。\r\n\r\n## 插件背景\r\n\r\n支持此功能的托管插件可以在面板可见时，请你确认临时更换工作区背景。主窗口和 MiniChat 共用背景，恢复后保留原来的个人设置。支持 PNG、JPEG，内置主题还支持符合限制的 MP4。\r\n\r\n更新客户端即可获得后台任务管理和配置改进。背景功能还需要适配 `appearance.background.apply` 的插件，每次应用都需确认。此次没有同步上架 Wallpaper Engine 示例插件，也没有向插件开放任意进程控制权限。\r\n\r\n---\r\n\r\n**安装与反馈**：手动下载 `Desktop.for.Step.Code.Setup.1.1.0-preview.2.exe`。稳定版仍为 v1.0.5，本次不含 macOS 安装包或 Android APK。\r\n\r\n这是基于 Step Code 公开源码 `e1f1f19` 和 DFSC 补丁的社区构建。Windows 安装器未签名，系统可能显示 SmartScreen 提示。可用 `SHA256SUMS.txt` 核对下载文件。本次已核对安装器解包内容，未验证从稳定版覆盖升级。\r\n\r\n欢迎在 [Issues](https://github.com/7oMB2006/desktop-for-step-code/issues) 反馈问题。请附复现步骤和「设置 → 关于」中的版本信息，隐去密钥和私人对话。\r\n\r\n[查看相对 Preview.1 的全部改动](https://github.com/7oMB2006/desktop-for-step-code/compare/v1.1.0-preview.1...v1.1.0-preview.2)\r\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.1.0-preview.2",
+      "publishedAt": "2026-12-18T09:00:37Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.1.0-preview.1.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.1.0-preview.1/Desktop.for.Step.Code.Setup.1.1.0-preview.1.exe",
-        "size": 160748968,
+        "name": "Desktop.for.Step.Code.Setup.1.1.0-preview.2.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.1.0-preview.2/Desktop.for.Step.Code.Setup.1.1.0-preview.2.exe",
+        "size": 160786072,
         "inApp": true
       }
     }

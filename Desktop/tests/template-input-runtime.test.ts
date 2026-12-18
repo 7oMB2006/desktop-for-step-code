@@ -9,6 +9,7 @@ import type { Message } from '../src/contracts';
 import { messageText } from '../src/conversation-presentation';
 import { submittedInputContent } from '../src/template-input';
 import { PendingMessages } from '../electron/pending-messages';
+import { runtimeContextReminder } from './runtime-fixture-input';
 import type { SessionRuntime } from '../electron/session-runtimes';
 
 test('native template inputs keep source, model expansion and queued receipts through reopen', { timeout: 90000 }, async () => {
@@ -25,7 +26,7 @@ test('native template inputs keep source, model expansion and queued receipts th
     for await (const part of request) data += part;
     const payload = JSON.parse(data);
     assert.equal(data.includes('"desktopInput"'), false, 'Presentation metadata is not sent to the provider');
-    const content = payload.messages.filter((item: any) => item.role === 'user').at(-1)?.content;
+    const content = payload.messages.filter((item: any) => item.role === 'user' && !runtimeContextReminder(item)).at(-1)?.content;
     requests.push(typeof content === 'string' ? content : content?.filter((part: any) => part.type === 'text').map((part: any) => part.text).join('\n'));
     const chunk = (delta: unknown, finish_reason: string | null = null) =>
       `data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', model: 'fixture', choices: [{ index: 0, delta, finish_reason }] })}\n\n`;

@@ -1,5 +1,6 @@
 .settings-content:has(.provider-settings) { display:flex; overflow:hidden; }
 .provider-settings { display:flex; flex-direction:column; width:100%; min-height:0; }
+.provider-settings-form:not([hidden]) { display:flex; flex:1; flex-direction:column; min-height:0; }
 .provider-heading { display:flex; align-items:center; gap:12px; justify-content:space-between; margin-bottom:18px; flex-wrap:wrap; flex-shrink:0; }
 .provider-heading h3 { margin:0; }
 .model-provider-name { display:block; color:var(--muted); font-size:11px; margin-top:3px; }
@@ -184,3 +185,8 @@
 .provider-official { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 10px 0; }
 .provider-official a, .provider-source { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .provider-source { display: block; margin-top: 4px; font-weight: 400; }
+.provider-update-status { display: flex; flex-direction: column; gap: 6px; margin: 0 0 14px; font-size: 12px; }
+.provider-update-status > div { display: flex; gap: 8px; flex-wrap: wrap; }
+.provider-runtime-tasks { height: min(540px, 65vh); display: flex; min-width: 0; }
+.provider-runtime-tasks .runtime-tasks > header { padding: 8px 4px 16px; }
+.provider-runtime-tasks .runtime-tasks-content { padding-inline: 4px 12px; }

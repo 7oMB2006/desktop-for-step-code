@@ -9,6 +9,7 @@ import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { submitSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 
 const profile = await mkdtemp(join(tmpdir(), 'desktop-custom-providers-'));
 const releaseCommand = join(profile, 'release-provider-background-command');
@@ -92,7 +93,7 @@ const server = createServer(async (req, res) => {
       && !body.messages.some(message => message.tool_call_id === 'provider-background-command')) {
       assert.ok(body.tools.some(tool => tool.function?.name === 'run_command'));
       const marker = Buffer.from(releaseCommand).toString('base64');
-      const child = `const fs=require("node:fs"),path=Buffer.from("${marker}","base64").toString();let t=setInterval(()=>{if(fs.existsSync(path))process.exit(0)},50);setTimeout(()=>clearInterval(t),20000);`;
+      const child = `const fs=require("node:fs"),path=Buffer.from("${marker}","base64").toString();let t=setInterval(()=>{if(fs.existsSync(path))process.exit(0)},50);setTimeout(()=>clearInterval(t),90000);`;
       const node = JSON.stringify(process.execPath.replaceAll('\\', '/'));
       send({ tool_calls: [{ index: 0, id: 'provider-background-command', type: 'function', function: { name: 'run_command',
         arguments: JSON.stringify({ command: `${node} -e '${child}'`, run_in_background: true }),
@@ -111,13 +112,21 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 let app;
 let page;
+const hosted = process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci';
 const launch = async () => {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE, args: [] } : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow();
-  await app.evaluate(({ BrowserWindow }) => {
-    const w = BrowserWindow.getAllWindows()[0];
-    w.setOpacity(0); w.setIgnoreMouseEvents(true); w.showInactive(); w.setSize(1360, 900);
-  });
+  page.setDefaultTimeout(30000);
+  // The acceptance launcher verifies isolated-ci is a GitHub-hosted runner.
+  await app.evaluate(({ BrowserWindow }, interactive) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (interactive) {
+      win.setOpacity(0);
+      win.setIgnoreMouseEvents(true);
+      win.showInactive();
+    }
+    win.setSize(1360, 900);
+  }, hosted);
   await page.waitForFunction(() => document.querySelector('.composer .composer-input') && !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer .composer-input').disabled);
 };
 const settings = async () => {
@@ -126,6 +135,30 @@ const settings = async () => {
   await page.getByRole('heading', { name: '自定义供应商', exact: true }).waitFor();
 };
 const snapshot = () => page.evaluate(() => window.desktop.snapshot());
+const capture = async (path, locator) => {
+  console.log('Provider UI checkpoint:', path);
+  if (hosted) return (locator ?? page).screenshot({ path });
+  const box = locator && await locator.boundingBox();
+  if (locator && !box) throw new Error('Screenshot target is not visible in the page');
+  const rect = box && { x: Math.floor(box.x), y: Math.floor(box.y),
+    width: Math.ceil(box.x + box.width) - Math.floor(box.x), height: Math.ceil(box.y + box.height) - Math.floor(box.y) };
+  const window = await app.browserWindow(page);
+  try {
+    const png = await window.evaluate(async (win, bounds) => {
+      if (win.isVisible() || win.isFocused()) throw new Error('Capture requires a hidden window');
+      let timer;
+      try {
+        const image = await Promise.race([
+          win.webContents.capturePage(bounds, { stayHidden: true }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Hidden capture timed out')), 10000); }),
+        ]);
+        if (image.isEmpty() || win.isVisible() || win.isFocused()) throw new Error('Hidden capture failed');
+        return image.toPNG().toString('base64');
+      } finally { clearTimeout(timer); }
+    }, rect);
+    await writeFile(path, Buffer.from(png, 'base64'));
+  } finally { await window.dispose(); }
+};
 const waitFor = async predicate => {
   const until = Date.now() + 60000;
   while (Date.now() < until) {
@@ -184,7 +217,7 @@ try {
   const variantsBounds = await variants.boundingBox();
   assert.equal(variantsBounds.x, gridBounds.x, 'Kimi choices start at the first tile column');
   assert.equal(variantsBounds.width, gridBounds.width, 'Kimi choices span both tile columns');
-  await page.screenshot({ path: join(evidence, 'picker-dark.png') });
+  await capture(join(evidence, 'picker-dark.png'));
   await page.keyboard.press('Escape');
   assert.equal(await kimi.getAttribute('aria-expanded'), 'false');
   assert.equal(await kimi.evaluate(el => document.activeElement === el), true);
@@ -226,7 +259,7 @@ try {
     }
     if (brand === 'opencode') {
       await settleLayout(dialog);
-      await dialog.screenshot({ path: join(evidence, 'opencode-go-form.png') });
+      await capture(join(evidence, 'opencode-go-form.png'), dialog);
     }
     if (brand === 'ark') {
       await page.getByRole('button', { name: '添加模型', exact: true }).click();
@@ -245,7 +278,7 @@ try {
   const commandVariants = presets.locator('.provider-preset-variants[aria-labelledby$="-command-code-name"]');
   await assertFocusVisible(page, commandVariants.getByRole('button').last(), 'Command Code Messages option');
   await settleLayout(commandVariants);
-  await dialog.screenshot({ path: join(evidence, 'command-code-variants.png') });
+  await capture(join(evidence, 'command-code-variants.png'), dialog);
   for (const [shortName, protocol, version] of [
     ['Chat', /^Chat Completions/, '/v1'],
     ['Responses', /^Responses/, '/v1'],
@@ -262,7 +295,7 @@ try {
     assert.equal(await page.getByRole('button', { name: '从上游获取', exact: true }).isDisabled(), true);
     if (shortName === 'Messages') {
       await settleLayout(dialog);
-      await dialog.screenshot({ path: join(evidence, 'command-code-form.png') });
+      await capture(join(evidence, 'command-code-form.png'), dialog);
     }
     await page.getByRole('button', { name: '返回供应商预设' }).press('Enter');
     await assertFocusVisible(page, commandCode, 'return to Command Code tile', { focus: false });
@@ -308,7 +341,7 @@ try {
   await page.locator('.app-menu').filter({ has: page.getByText('k3.1-pro', { exact: true }) }).waitFor({ state: 'hidden' });
   assert.equal(await input('模型 ID 1').inputValue(), 'kimi-for-coding');
   assert.equal(await page.getByRole('button', { name: '测试连接', exact: true }).isDisabled(), true);
-  await page.screenshot({ path: join(evidence, 'subscription-form.png') });
+  await capture(join(evidence, 'subscription-form.png'));
   await page.getByRole('button', { name: '返回供应商预设' }).click();
   await page.getByRole('button', { name: '放弃', exact: true }).click();
   assert.equal(await kimi.getAttribute('aria-expanded'), 'true');
@@ -324,7 +357,7 @@ try {
   await assertFocusVisible(page, subscriptionChoice, 'Kimi Code variant in narrow light settings');
   assert.equal(await presets.evaluate(el => el.scrollWidth > el.clientWidth), false);
   assert.equal(await presets.locator('.provider-preset-grid').evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 1);
-  await page.screenshot({ path: join(evidence, 'picker-narrow-light.png') });
+  await capture(join(evidence, 'picker-narrow-light.png'));
   await assertFocusVisible(page, presets.locator('[data-preset-brand="ark"]'), 'Volcengine Ark tile in narrow light settings');
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   await page.evaluate(() => window.desktop.preferences({ theme: 'dark' }));
@@ -339,7 +372,7 @@ try {
   await page.getByRole('button', { name: '从上游获取', exact: true }).click();
   await page.locator('.provider-discovery').waitFor();
   await mkdir(resolve('test-results'), { recursive: true });
-  await page.screenshot({ path: 'test-results/custom-providers-discovery.png' });
+  await capture('test-results/custom-providers-discovery.png');
   await page.locator('.provider-discovery label').filter({ hasText: 'fixture-custom' }).getByRole('checkbox').check();
   await page.locator('.provider-discovery').getByRole('button', { name: '加入 1', exact: true }).click();
   assert.equal(await page.getByLabel('模型 ID 1', { exact: true }).evaluate(element => element.value), 'fixture-custom');
@@ -360,18 +393,18 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.settings())).providers.length, 0, 'testing an unsaved provider never saves it');
   await page.getByText('诊断详情', { exact: true }).click();
   await page.waitForTimeout(300);
-  await page.screenshot({ path: 'test-results/provider-diagnostic-dark.png' });
+  await capture('test-results/provider-diagnostic-dark.png');
   assert.equal((await page.locator('.provider-test-result').textContent()).includes(expectedKey), false);
   assert.equal(await page.getByRole('button', { name: '复制诊断', exact: true }).count(), 1);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 760));
-  await page.screenshot({ path: 'test-results/provider-diagnostic-narrow.png' });
+  await capture('test-results/provider-diagnostic-narrow.png');
   assert.equal(await page.locator('.provider-editor').evaluate(e => e.scrollWidth > e.clientWidth), false);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1360, 900));
   diagnosticMode = 'auth';
   await page.getByRole('button', { name: '测试连接', exact: true }).click();
   await page.getByText('认证失败，请检查密钥或权限', { exact: true }).waitFor();
   await page.waitForFunction(() => document.querySelector('.provider-test-result .subagent-status-icon')?.getAttribute('data-state') === 'failed' && document.querySelector('.provider-test-result .subagent-status-icon')?.getAttribute('data-settling') === 'false');
-  await page.screenshot({ path: 'test-results/provider-diagnostic-failed.png' });
+  await capture('test-results/provider-diagnostic-failed.png');
   assert.match(await page.locator('.provider-test-meta').textContent(), /HTTP 401/);
   assert.equal((await page.locator('.provider-test-result').textContent()).includes(expectedKey), false);
   diagnosticMode = 'hold';
@@ -402,20 +435,20 @@ try {
   const verifyFocusGutter = async (label, file) => {
     const input = page.getByLabel(label, { exact: true });
     await assertFocusVisible(page, input, label);
-    await page.screenshot({ path: `test-results/${file}.png` });
+    await capture(`test-results/${file}.png`);
   };
   await verifyFocusGutter('Base URL', 'provider-focus-url');
   await verifyFocusGutter('模型 ID 1', 'provider-focus-model');
   await page.locator('.provider-model-advanced summary').first().click();
-  await page.waitForTimeout(280);
+  await settleLayout(page.locator('.provider-model-advanced').first());
   await verifyFocusGutter('上下文容量 1', 'provider-focus-capacity');
-  await page.screenshot({ path: 'test-results/provider-thinking-declared.png' });
+  await capture('test-results/provider-thinking-declared.png');
   await page.locator('.provider-model-advanced summary').first().click();
   await page.locator('.provider-editor fieldset').evaluate(e => { e.scrollTop = 0; });
-  await page.screenshot({ path: 'test-results/custom-providers-dark.png' });
+  await capture('test-results/custom-providers-dark.png');
   await page.getByRole('button', { name: /API 格式/ }).click();
   await page.getByRole('menuitemradio', { name: 'Responses · /responses', exact: true }).waitFor();
-  await page.screenshot({ path: 'test-results/custom-providers-protocol-menu.png' });
+  await capture('test-results/custom-providers-protocol-menu.png');
   await page.keyboard.press('Escape');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 760));
   for (const theme of ['light', 'dark']) {
@@ -427,12 +460,12 @@ try {
       await verifyFocusGutter(label, `provider-focus-${theme}-${label === '名称' ? 'name' : label === 'Base URL' ? 'url' : label === 'API Key' ? 'key' : 'model'}-narrow`);
     }
     await page.locator('.provider-model-advanced summary').first().click();
-    await page.waitForTimeout(280);
+    await settleLayout(page.locator('.provider-model-advanced').first());
     await verifyFocusGutter('上下文容量 1', `provider-focus-${theme}-capacity-narrow`);
     await verifyFocusGutter('最大输出 1', `provider-focus-${theme}-output-narrow`);
     await page.locator('.provider-model-advanced summary').first().click();
   }
-  await page.screenshot({ path: 'test-results/custom-providers-narrow.png' });
+  await capture('test-results/custom-providers-narrow.png');
   assert.equal(await page.locator('.settings-content').evaluate(e => e.scrollWidth > e.clientWidth), false);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1360, 900));
   await page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u }).click();
@@ -441,7 +474,7 @@ try {
   await page.getByRole('button', { name: '模型参数', exact: true }).click();
   await page.waitForTimeout(350);
   assert.match(await page.locator('.model-parameters-modalities').textContent(), /音频未启用/);
-  await page.screenshot({ path: 'test-results/custom-model-parameters.png' });
+  await capture('test-results/custom-model-parameters.png');
   await page.keyboard.press('Escape');
   state = await snapshot();
   await page.getByRole('button', { name: '模型与思考强度' }).click();
@@ -484,6 +517,7 @@ try {
   assert.equal(requests.at(-1).body.reasoning_effort, 'ultra');
   assert.ok(state.messages.some(m => m.role === 'toolResult' && m.toolCallId === 'provider-task-list' && !m.isError), 'real tool call completes through the custom provider');
   const sessionId = state.state.sessionId;
+  console.log('Provider fixture: initial multimodal request and tool call complete');
   await page.locator('.right-tool-rail').getByRole('button', { name: '上下文', exact: true }).click();
   const context = page.getByRole('complementary', { name: '上下文', exact: true });
   await context.waitFor();
@@ -543,9 +577,9 @@ try {
   await page.getByLabel('名称', { exact: true }).fill('运行中保存的供应商');
   assert.equal(await page.getByRole('button', { name: '保存', exact: true }).isEnabled(), true);
   await page.getByRole('button', { name: '保存', exact: true }).click();
-  await page.getByText('已保存，待任务空闲后应用', { exact: true }).waitFor();
+  await page.getByText('已保存', { exact: true }).waitFor();
   const pending = await snapshot();
-  assert.equal(pending.providerSettingsPending, true);
+  assert.equal(pending.providerSettingsPending, false, 'display-only change applies during generation');
   assert.equal(pending.pendingMessages.length, 1);
   assert.equal(pending.runtimeId, oldRuntime.runtimeId);
   assert.equal(pending.state.sessionId, oldRuntime.state.sessionId);
@@ -554,9 +588,13 @@ try {
     'in-flight parent and child model projection remains untouched');
   assert.equal((await page.evaluate(() => window.desktop.settings())).providers[0].name,
     '运行中保存的供应商');
-  const updated = await page.evaluate(({ provider, name }) =>
-    window.desktop.saveProvider({ ...provider, name }), { provider: restored, name: latestName });
+  const updatedProvider = { ...restored, name: latestName,
+    models: restored.models.map((model, index) => index ? model : { ...model, name: 'Updated fixture model' }) };
+  const updated = await page.evaluate(provider => window.desktop.saveProvider(provider), updatedProvider);
   assert.equal(updated.providerSettingsPending, true);
+  await assert.rejects(page.evaluate(p => window.desktop.saveProvider(p, 'rotated-fixture-key'), updatedProvider), /provider:requires-idle/);
+  await assert.rejects(page.evaluate(p => window.desktop.saveProvider({ ...p, baseUrl: p.baseUrl.replace('127.0.0.1', 'localhost') }, 'rotated-fixture-key'), updatedProvider), /provider:requires-idle/);
+  await assert.rejects(page.evaluate(id => window.desktop.deleteProvider(id), provider.id), /provider:requires-idle/);
   const addedId = await page.evaluate(async p => {
     await window.desktop.saveProvider({ ...p, id: '', name: '运行中新增供应商' }, 'isolated-extra-fixture');
     return (await window.desktop.settings()).providers.find(provider => provider.name === '运行中新增供应商').id;
@@ -568,6 +606,7 @@ try {
   assert.equal(removed.runtimeId, oldRuntime.runtimeId);
   assert.equal(await readFile(join(profile, 'step-runtime/models.json'), 'utf8'), beforeProjection);
   hold = false; release();
+  console.log('Provider fixture: released streaming turn with queued input');
   const applied = await waitFor(s => !s.state?.isStreaming && !s.providerSettingsPending);
   assert.equal(applied.pendingMessages.length, 0);
   assert.ok(requests.some(({ body, keyMatches }) => keyMatches && body.messages?.some(message =>
@@ -583,22 +622,39 @@ try {
   const runtimeRoot = await app.evaluate(({ app }) => app.isPackaged ? process.resourcesPath : process.cwd());
   const manifest = JSON.parse(await readFile(join(runtimeRoot, 'runtime', 'manifest.json'), 'utf8'));
   if (manifest.patches?.includes('desktop-background-command-state')) {
+    console.log('Provider fixture: checking an idle session with a live command');
     await prompt.fill(backgroundPrompt);
     await submitSessionFixture(page, () => prompt.press('Enter'));
     const background = await waitFor(s => !s.state?.isStreaming && s.state?.desktopBackgroundCommands?.count === 1);
     const before = await readFile(join(profile, 'step-runtime/models.json'), 'utf8');
     const name = '保存后等待后台命令结束';
-    const pending = await page.evaluate(({ provider, name }) => window.desktop.saveProvider({ ...provider, name }), { provider: restored, name });
+    const display = await page.evaluate(({ provider, name }) => window.desktop.saveProvider({ ...provider, name }),
+      { provider: updatedProvider, name });
+    assert.equal(display.providerSettingsPending, false);
+    const backgroundProvider = { ...updatedProvider, name,
+      models: updatedProvider.models.map((model, index) => index ? model : { ...model, name: 'Background fixture model' }) };
+    const pending = await page.evaluate(provider => window.desktop.saveProvider(provider), backgroundProvider);
     assert.equal(pending.providerSettingsPending, true);
     assert.equal(pending.state.desktopBackgroundCommands.count, 1);
     assert.equal(await readFile(join(profile, 'step-runtime/models.json'), 'utf8'), before);
+    await assert.rejects(page.evaluate(p => window.desktop.saveProvider(p, 'rotated-fixture-key'), backgroundProvider), /provider:requires-idle/);
+    await assert.rejects(page.evaluate(id => window.desktop.deleteProvider(id), provider.id), /provider:requires-idle/);
+    assert.equal((await page.evaluate(() => window.desktop.settings())).providers[0].name, name);
     await writeFile(releaseCommand, '');
     const applied = await waitFor(s => !s.providerSettingsPending);
     assert.equal(applied.runtimeId, background.runtimeId);
     assert.equal(applied.models.find(m => m.provider === provider.id)?.providerName, name);
+    expectedKey = 'rotated-fixture-key';
+    await page.evaluate(({ provider, key }) => window.desktop.saveProvider(provider, key), { provider: backgroundProvider, key: expectedKey });
+    assert.equal((await snapshot()).providerSettingsPending, false, 'credential rotation applies once idle');
+    await page.evaluate(({ provider, key }) => window.desktop.saveProvider({ ...provider, baseUrl: provider.baseUrl.replace('127.0.0.1', 'localhost') }, key),
+      { provider: backgroundProvider, key: expectedKey });
+    assert.equal((await snapshot()).providerSettingsPending, false, 'route change applies once idle');
+    await page.evaluate(({ provider, key }) => window.desktop.saveProvider(provider, key), { provider: backgroundProvider, key: expectedKey });
   }
   await settings();
   const beforeDisable = await snapshot();
+  console.log('Provider fixture: checking disable and recovery');
   const requestsBeforeDisable = requests.length;
   await page.getByRole('switch', { name: '启用供应商' }).click();
   await page.getByRole('button', { name: '保存', exact: true }).click();
@@ -738,14 +794,14 @@ try {
   if (await page.locator('.provider-model-advanced').first().getAttribute('open') === null)
     await page.locator('.provider-model-advanced > summary').first().click();
   await page.getByText('未提供可用的思考控制信息。不附加思考参数，使用服务默认。', { exact: true }).waitFor();
-  await page.screenshot({ path: 'test-results/provider-thinking-unknown.png' });
+  await capture('test-results/provider-thinking-unknown.png');
   await page.locator('.provider-thinking-override > summary').first().click();
   await page.getByRole('button', { name: '添加档位 1 high', exact: true }).click();
   await page.getByLabel('发送值 1 high', { exact: true }).fill('medium');
   await page.getByRole('button', { name: '添加档位 1 ultra', exact: true }).click();
   assert.equal(await page.getByLabel('发送值 1 ultra', { exact: true }).inputValue(), 'ultra');
   await page.getByRole('checkbox', { name: '接口支持 adaptive 思考与 effort 参数', exact: true }).check();
-  await page.screenshot({ path: 'test-results/provider-thinking-manual.png' });
+  await capture('test-results/provider-thinking-manual.png');
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await page.getByText('已保存', { exact: true }).waitFor();
   const manualControl = (await page.evaluate(async () => (await window.desktop.settings()).providers[0])).models[0].thinkingControl;
@@ -773,7 +829,7 @@ try {
   await page.getByRole('button', { name: '亮', exact: true }).click();
   await page.getByRole('button', { name: '供应商', exact: true }).click();
   await page.locator('.provider-editor fieldset').evaluate(e => { e.scrollTop = 0; });
-  await page.screenshot({ path: 'test-results/custom-providers-light.png' });
+  await capture('test-results/custom-providers-light.png');
   await page.getByRole('button', { name: '添加模型', exact: true }).click();
   await page.getByLabel('模型 ID 2', { exact: true }).fill('fixture-custom');
   await page.getByRole('button', { name: '保存', exact: true }).click();
@@ -825,9 +881,12 @@ try {
   await picker.getByRole('button', { name: '供应商设置', exact: true }).waitFor();
   await picker.locator('.model-picker-availability').getByText(recovery.state.modelAvailabilityIssue.model.id, { exact: true }).waitFor();
   await settleLayout(picker);
-  await page.screenshot({ path: 'test-results/model-unavailable-recovery.png' });
+  await capture('test-results/model-unavailable-recovery.png');
   const replacement = recovery.models.find(model => model.providerName === 'Recovery fixture' && model.id === 'fixture-custom');
-  await picker.getByRole('button', { name: /^Fixture Custom.*Recovery fixture/ }).click();
+  assert.ok(replacement, 'the replacement model belongs to the recovery provider');
+  const replacementGroup = picker.locator('.model-picker-provider-group').filter({ hasText: 'Recovery fixture' });
+  assert.equal(await replacementGroup.getAttribute('data-model-provider'), replacement.provider);
+  await replacementGroup.getByRole('button').filter({ hasText: replacement.name }).click();
   await waitFor(s => s.state?.model?.provider === replacement.provider && !s.state.modelAvailabilityIssue);
   await send.waitFor();
   await page.waitForFunction(() => !document.querySelector('.composer-action-button')?.disabled);
@@ -845,7 +904,7 @@ try {
   console.log('Custom providers and recovery after removing a saved model passed. Local HTTP fixtures only.');
 } catch (error) {
   if (page && !page.isClosed()) {
-    await page.screenshot({ path: 'test-results/custom-providers-failure.png' }).catch(() => {});
+    await capture('test-results/custom-providers-failure.png').catch(() => {});
   }
   throw error;
 } finally {

@@ -7,7 +7,7 @@ import { bundledStepCode } from './app-build-info';
 import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification, safeStorage } from 'electron';
 import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { appendFile, mkdir, readFile, writeFile, rename, realpath, rmdir, stat } from 'node:fs/promises';
 import { freemem, homedir, hostname } from 'node:os';
 import { acceptanceContract, desktopAcceptanceMode } from './acceptance-mode.mjs';
@@ -27,6 +27,9 @@ import { GlobalInstructionsStore } from './global-instructions';
 import { inspectProjectInstructions, projectInstructionsMessage } from './project-instructions';
 import { isProjectInstructionsCommand, projectInstructionsInput } from '../src/project-instructions';
 import { hasBackgroundWork } from './background-work';
+import { RuntimeTasks, runtimeBlockers } from './runtime-tasks';
+import { analyzeProviderImpact, isAdditiveModelCatalog, needIdleBeforeProviderSave } from './provider-impact';
+import type { ProviderUpdate, RuntimeBlocker } from '../src/runtime-tasks';
 import { BtwRequests } from './btw';
 import { BtwUsageLedger } from './btw-usage';
 import { questionnaire, serializeAnswers } from '../src/questionnaire';
@@ -213,6 +216,7 @@ import { SessionAttachmentExports } from './session-attachment-exports';
 const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
 const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
 const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
+const taskPreview = packageMetadata.dfscTaskPreview === true;
 const refuseResidentPackage = (message: string): never => {
   process.stderr.write(`${message}\n`);
   process.exit(1);
@@ -252,6 +256,9 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || !residentPatch
+    || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
+  refuseResidentPackage('The task preview requires its isolated Windows runtime');
 const residentJobVerifier = join(runtimeRoot, 'windows-runtime-job.ps1');
 const residentDaily = (() => {
   try {
@@ -275,14 +282,18 @@ const testUserData = (() => {
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
-    return residentPreviewProfile(requestedProfile, [
+    const automatic = taskPreview && requestedProfile === undefined;
+    const profile = automatic ? join(app.getPath('appData'), 'DFSC Runtime Tasks Preview Data') : requestedProfile;
+    if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
+    return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
     ]);
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
 const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
-app.setAppUserModelId(isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
+app.setAppUserModelId(taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
+  : isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 if (testUserData) Object.defineProperty(app, Symbol.for(acceptanceContract), { value: acceptanceMode });
 const crashLog = installCrashLog();
 if (!runtimeSetup.manifest || packagedResidentPreview && !residentPatch) {
@@ -840,15 +851,25 @@ const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
   });
 let providerSettingsPending = false;
 let providerApplyFailed = false;
+let savedProviderVersion = 0, appliedProviderVersion = 0;
+let projectedVersion: number | undefined;
+let additiveRecoveryVersion: number | undefined;
+let providerProjectionUnsafe = false;
+const previousCatalogVersions = new WeakMap<SessionRuntime['rpc'], number>();
+let providerImpact: ProviderUpdate['impact'] = 'none';
+let providerWait: RuntimeBlocker[] = [];
 let providerApplication: Promise<void> | undefined;
-const authEnvironment = () => ({
-  ...network.environment(env),
-  DESKTOP_CRON_STATE: '1',
-  DESKTOP_CRON_SCOPE_DIR: undefined,
-  STEPCODE_DESKTOP_AUTH_PATH: env.STEPCODE_AUTH_PATH,
-  STEPCODE_DESKTOP_AUTH_DATA: JSON.stringify(runtimeAuth(appliedAuthData)),
-  ...keylessEnvironment(appliedAuthData, app.isPackaged ? join(process.resourcesPath, 'runtime-adapters/keyless-fetch.cjs') : join(__dirname, 'keyless-fetch.cjs')),
-});
+const authEnvironment = () => {
+  if (providerProjectionUnsafe) throw new Error('provider:failed');
+  return {
+    ...network.environment(env),
+    DESKTOP_CRON_STATE: '1',
+    DESKTOP_CRON_SCOPE_DIR: undefined,
+    STEPCODE_DESKTOP_AUTH_PATH: env.STEPCODE_AUTH_PATH,
+    STEPCODE_DESKTOP_AUTH_DATA: JSON.stringify(runtimeAuth(appliedAuthData)),
+    ...keylessEnvironment(appliedAuthData, app.isPackaged ? join(process.resourcesPath, 'runtime-adapters/keyless-fetch.cjs') : join(__dirname, 'keyless-fetch.cjs')),
+  };
+};
 const searchWeb = createWebSearch(providerFetch, nativeStepSearch(nodePath, join(runtimeRoot, 'native-step-search.mjs'),
   join(runtimeRoot, 'step/dist/bundle/index.js'), dataRoot, () => ({ ...network.environment(env), DFSC_WEB_SEARCH_ROUTING: undefined })));
 const webSearchRuntimeReady = () => runtimeManifest.patches?.includes('desktop-web-search') === true;
@@ -2328,6 +2349,25 @@ const externalConnectors = new ExternalConnectorGateway(externalRoot, {
 function externallyOwned(worker: SessionRuntime) {
   return externalPreparing.has(worker) || externalTasks.retains(worker);
 }
+const runtimeTasks = new RuntimeTasks(runtimes, externallyOwned,
+  () => runtimeManifest.patches?.includes('desktop-background-task-rpc-v1') === true,
+  () => transition || settingsMutation || undoBusy || quitting || quitPending || updateInstalling || capabilityGate.active,
+  () => process.platform === 'win32' && runtimeManifest.patches?.includes('desktop-cli-task-jobs-v1') === true);
+function providerUpdate(): ProviderUpdate {
+  const status = providerApplyFailed ? 'failed' : !providerSettingsPending ? 'applied'
+    : providerApplication ? 'applying' : 'waiting';
+  const blockers: RuntimeBlocker[] = status === 'failed' ? [{ reason: 'failed' }] : [];
+  if (status === 'waiting') {
+    for (const worker of runtimes.workers.values())
+      blockers.push(...runtimeBlockers(runtimes, worker, externallyOwned(worker)));
+    for (const blocker of providerWait) {
+      const worker = blocker.runtimeId && runtimes.workers.get(blocker.runtimeId);
+      if (!blocker.runtimeId || (worker && worker.state?.sessionId === blocker.sessionId)) blockers.push(blocker);
+    }
+    if (!blockers.length) blockers.push({ reason: 'operation' });
+  }
+  return { status, savedVersion: savedProviderVersion, appliedVersion: appliedProviderVersion, projectedVersion, impact: providerImpact, blockers };
+}
 const sessionOwnedCron = runtimeManifest.patches?.includes('desktop-cron-session-ownership-v1') === true;
 const backgroundAgents = new BackgroundAgents(runtimes.workers,
   () => transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending,
@@ -3041,7 +3081,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
   }
   if (draft) worker = undefined;
   if (refresh && worker?.status === 'connected' && !worker.mutating) await runtimes.read(worker);
-  const sessions = refresh ? await listSessions() : cachedSessions();
+  const sessions = refresh && !providerProjectionUnsafe ? await listSessions() : cachedSessions();
   const runtimeSummaries = runtimes.summaries();
   const task = worker?.state?.sessionId ? await taskWorkspaces.find(worker.state.sessionId, worker.cwd).catch(() => undefined) : undefined;
   const projectPath = draft ? draft.workspace : worker
@@ -3061,7 +3101,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     preferences: { ...preferences, workspace: draft ? draft.workspace : worker?.cwd ?? preferences.workspace }, projectPath, themePacks: themePacks.packs,
     draftTaskWorkspace: surface === 'main' && draft?.workspace ? Boolean(draft.isolatedTask) : undefined,
     taskWorkspace: surface === 'main' && task ? { project: task.project, path: task.path, branch: task.branch } : undefined,
-    customBackground: backgroundState, providerSettingsPending, providerApplyFailed,
+    customBackground: backgroundState, providerSettingsPending, providerApplyFailed, providerUpdate: providerUpdate(),
     status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
     state: draft ? { isStreaming: false, ...draftModelState(draft) }
       : worker?.state ? { ...worker.state, desktopStartup: worker.startup, modelAvailabilityIssue: worker.modelUnavailable,
@@ -3080,7 +3120,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     independent: !projectPath,
   };
 }
-async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean; previewRemotePause?: boolean } = {}) {
+async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean; verifyConnectedState?: boolean; previewRemotePause?: boolean } = {}) {
   if (transition) throw new Error('Workspace operation in progress');
   if ([...runtimes.workers.values()].some(externallyOwned)) throw new Error('Stop external tasks before changing shared settings');
   if (options.verifyState) return runtimes.assertUpdateIdle([]);
@@ -3088,59 +3128,123 @@ async function guardIdle(options: { stopHost?: boolean; resources?: boolean; all
   await runtimes.assertAllIdle({ ...options,
     ...(options.stopHost === false ? { allowRemote: true, resources: true } : {}) });
 }
-function canApplyProviders() {
+function canApplyProviders(retry = false) {
   return !quitting && !quitPending && !updateInstalling && !miniNavigation.busy && !deletingArchived
-    && !speechSaving && capabilityService.available && !capabilityGate.active && !providerApplyFailed && !transition && !undoBusy && !runtimes.running && !admin.hasPendingRequests
+    && !speechSaving && capabilityService.available && !capabilityGate.active && (!providerApplyFailed || retry) && !transition && !undoBusy && !runtimes.running && !admin.hasPendingRequests
+    && !providerTestController && !discoveringProviders && !runtimes.hasUnreleasedTransports
     && [...runtimes.workers.values()].every(worker => worker.status !== 'connecting'
       && !worker.operations && !worker.mutating && !worker.stopping && !worker.remoteAttached && !externallyOwned(worker));
 }
-function applyProviderSettings(): Promise<void> {
+function applyProviderSettings(commitSensitive?: () => Promise<void>, retry = false): Promise<void> {
   if (providerApplication) return providerApplication;
-  if (!providerSettingsPending || !canApplyProviders()) return Promise.resolve();
+  if ((!providerSettingsPending && !commitSensitive) || !canApplyProviders(retry)) return Promise.resolve();
   const alreadyMutating = settingsMutation;
   settingsMutation = true;
-  providerApplication = performProviderSettings().catch(error => {
+  let committed = !commitSensitive;
+  providerApplication = performProviderSettings(commitSensitive && (async () => {
+    await commitSensitive();
+    committed = true;
+  }), retry).catch(error => {
+    if (!committed) throw error;
     providerApplyFailed = true;
     void crashLog.record('provider-settings-apply', error);
     emit({ type: 'desktop_sessions_changed' });
     emit({ type: 'desktop_error', message: preferences.language === 'en'
-      ? 'Provider settings were saved, but could not be applied. Restart the app to retry.'
-      : '供应商配置已保存，但应用失败，请重启软件后重试。' });
+      ? 'Provider settings were saved, but could not be applied. Retry in Background Tasks.'
+      : '供应商配置已保存，但应用失败，请在后台任务中重试。' });
   }).finally(async () => {
     settingsMutation = alreadyMutating || !capabilityService.runtimeAvailable; providerApplication = undefined;
     await pluginHosts.resumeDeferred();
   });
   return providerApplication;
 }
-async function performProviderSettings() {
-  if (!providerSettingsPending || !canApplyProviders()) return;
+async function performProviderSettings(commitSensitive?: () => Promise<void>, retry = false) {
+  if ((!providerSettingsPending && !commitSensitive) || !canApplyProviders(retry)) return;
+  const continuing = !commitSensitive && projectedVersion === savedProviderVersion;
+  const additive = continuing || (!commitSensitive && (additiveRecoveryVersion === savedProviderVersion
+    || isAdditiveModelCatalog(appliedAuthData, authData)));
+  const deferred = new Map<SessionRuntime, RuntimeBlocker>();
+  const hosts = [...runtimes.workers.values()].map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId }));
+  const current = () => hosts.length === runtimes.workers.size && hosts.every(({ worker, rpc, sessionId }) =>
+    runtimes.workers.get(worker.id) === worker && worker.rpc === rpc && worker.state?.sessionId === sessionId);
   // Native state can still report background commands even when Desktop
   // observes an idle turn. A failed preflight leaves the saved change pending.
-  try { await guardIdle({ stateTimeout: 2000 }); }
-  catch { return; }
-  if (!canApplyProviders()) return;
+  try {
+    if (hosts.some(({ worker }) => worker.status === 'connected')
+      && !runtimeManifest.patches?.includes('desktop-background-command-state'))
+      throw new BackgroundCommandStateError('Background command state unavailable');
+    await guardIdle({ stateTimeout: 2000, stopHost: !additive, verifyConnectedState: true });
+    if (additive) {
+      for (const worker of runtimes.workers.values()) {
+        if (continuing && !previousCatalogVersions.has(worker.rpc) && !worker.providerRecoveryPending) continue;
+        try { await runtimes.assertIdle(worker, { stopHost: true, stateTimeout: 2000, verifyState: worker.status === 'connected' }); }
+        catch (error) {
+          if (!(error instanceof BackgroundCommandsRunningError)) throw error;
+          deferred.set(worker, { runtimeId: worker.id, sessionId: worker.state?.sessionId, reason: 'command', count: error.count });
+        }
+      }
+    }
+  }
+  catch (error) {
+    if (commitSensitive) throw new Error('provider:requires-idle');
+    const blocker: RuntimeBlocker = error instanceof BackgroundCommandsRunningError
+      ? { ...error.owner, reason: 'command', count: error.count }
+      : { ...(error instanceof BackgroundCommandStateError ? error.owner : {}), reason: 'unknown' };
+    const changed = JSON.stringify(providerWait) !== JSON.stringify([blocker]);
+    providerWait = [blocker];
+    if (changed) emit({ type: 'desktop_sessions_changed' });
+    return;
+  }
+  if (!current() || !canApplyProviders(retry)) return;
+  const workers = [...runtimes.workers.values()].filter(worker =>
+    !deferred.has(worker) && (!continuing || previousCatalogVersions.has(worker.rpc) || worker.providerRecoveryPending)
+    && (worker.status === 'connected' || worker.modelUnavailable || worker.providerRecoveryPending));
+  if (continuing && !workers.length && deferred.size) {
+    const waiting = [...deferred.values()];
+    if (JSON.stringify(providerWait) !== JSON.stringify(waiting)) {
+      providerWait = waiting;
+      emit({ type: 'desktop_sessions_changed' });
+    }
+    return;
+  }
   await capabilityService.recover();
-  const workers = [...runtimes.workers.values()];
   for (const worker of workers) {
-    if (worker.status !== 'connected' && !worker.modelUnavailable) continue;
     const validation = validateRuntimeWorkspace(worker.cwd, worker.state?.sessionFile, worker.state?.sessionId);
     if (validation) await validation;
   }
-  if (!canApplyProviders()) return;
+  if (!current() || !canApplyProviders(retry)) return;
   const drafts = new Map<string, { surface: Surface; draft: NonNullable<typeof sessionDraft> }>();
-  for (const surface of ['main', 'mini'] as const) {
+  for (const surface of continuing ? [] : ['main', 'mini'] as const) {
     const draft = selectedDraft(surface);
     if (draft && !drafts.has(draft.id)) drafts.set(draft.id, { surface, draft });
   }
+  // Revocations cannot join the deferred queue: commit only after every
+  // preflight, under the same exclusion as projection and host replacement.
+  if (commitSensitive) {
+    try { await guardIdle({ stateTimeout: 2000, verifyConnectedState: true }); }
+    catch { throw new Error('provider:requires-idle'); }
+    if (!current() || !canApplyProviders(retry)) throw new Error('provider:requires-idle');
+    await commitSensitive();
+    providerProjectionUnsafe = true;
+  }
   try {
-  await projectProviders(dataRoot, authData);
-  appliedAuthData = authData;
-  await admin.stop();
-  admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+  if (!continuing) {
+    if (additive) additiveRecoveryVersion = savedProviderVersion;
+    await projectProviders(dataRoot, authData);
+    appliedAuthData = authData;
+    providerProjectionUnsafe = false;
+    await admin.stop();
+    admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+    for (const worker of deferred.keys()) {
+      if (!previousCatalogVersions.has(worker.rpc))
+        previousCatalogVersions.set(worker.rpc, projectedVersion ?? appliedProviderVersion);
+    }
+  }
   for (const worker of workers) {
-    if (worker.status !== 'connected' && !worker.modelUnavailable) continue;
+    const oldTransport = worker.rpc;
     await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment(),
       { allowUnavailableModel: true });
+    previousCatalogVersions.delete(oldTransport);
     if (worker.pendingModel && !worker.models.some(m => m.provider === worker.pendingModel?.model.provider && m.id === worker.pendingModel?.model.id))
       worker.pendingModel = undefined;
   }
@@ -3159,15 +3263,28 @@ async function performProviderSettings() {
       selectDraft(surface, refreshed);
     }
   }
-  providerSettingsPending = false;
+  for (const worker of workers) worker.providerRecoveryPending = false;
+  additiveRecoveryVersion = undefined;
+  providerApplyFailed = false;
+  providerSettingsPending = deferred.size > 0;
+  providerWait = [...deferred.values()];
+  projectedVersion = deferred.size ? savedProviderVersion : undefined;
+  if (!deferred.size) appliedProviderVersion = savedProviderVersion;
   emit({ type: 'desktop_sessions_changed' });
   } catch (error) {
     // A partial refresh must never leave old and new configurations runnable together.
-    sessionDraft = undefined;
-    miniView.draft = undefined;
-    await runtimes.suspend(workers);
+    for (const { surface, draft } of drafts.values()) selectDraft(surface, draft);
+    for (const worker of workers) {
+      if (runtimes.workers.get(worker.id) !== worker) continue;
+      worker.providerRecoveryPending = true;
+      if (worker.status !== 'connected' || worker.operations || worker.mutating || externallyOwned(worker)) continue;
+      // A late command or an unverifiable host must survive even a failed rollout.
+      try { await runtimes.assertIdle(worker, { stopHost: true, verifyState: true, stateTimeout: 2000 }); }
+      catch { continue; }
+      if (!worker.operations && !worker.mutating && !externallyOwned(worker)) await runtimes.suspend([worker]);
+    }
     await admin.stop();
-    admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+    if (!providerProjectionUnsafe) admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
     emit({ type: 'desktop_sessions_changed' });
     throw error;
   }
@@ -3487,7 +3604,8 @@ function sitePreviewKey(value: unknown) {
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
-  { hookAdminCurrent = () => true, configuringTask, cold }: {
+  { hookAdminCurrent = () => true, taskCurrent = () => false, configuringTask, cold }: {
+    taskCurrent?: () => boolean;
     hookAdminCurrent?: () => boolean; configuringTask?: SessionRuntime;
     cold?: { valid: () => boolean; dispatched: () => void };
   } = {}) {
@@ -4355,32 +4473,89 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error('Session changed');
       return result;
     }
+    case 'runtimeTasks': {
+      if (surface !== 'main') throw new Error('task:unavailable');
+      const sessions = await runtimeTasks.sessions();
+      for (const session of sessions) {
+        const worker = runtimes.workers.get(session.runtimeId);
+        if (worker?.status === 'connected' && worker.state?.sessionId === session.sessionId && !providerApplyFailed)
+          session.providerVersion = previousCatalogVersions.get(worker.rpc) ?? projectedVersion ?? appliedProviderVersion;
+      }
+      return { sessions, provider: providerUpdate(), services: capabilityService.managedTasks() };
+    }
+    case 'managedTaskAction': {
+      if (surface !== 'main' || quitting || quitPending || settingsMutation || updateInstalling || capabilityGate.active
+        || args.length !== 2 || typeof args[0] !== 'string' || !/^[0-9a-f-]{36}$/.test(args[0])
+        || !['stop', 'restart'].includes(args[1])) throw new Error('task:unavailable');
+      try { await capabilityService.managedTaskAction(args[0], args[1], taskCurrent); }
+      catch { throw new Error('task:unavailable'); }
+      return;
+    }
+    case 'runtimeTaskAction': {
+      if (surface !== 'main') throw new Error('task:unavailable');
+      return runtimeTasks.act(args[0], args[1], taskCurrent);
+    }
+    case 'retryProviderSettings': {
+      if (surface !== 'main' || settingsMutation || transition || quitting || quitPending || undoBusy || capabilityGate.active)
+        throw new Error('provider:pending');
+      if (providerSettingsPending) {
+        await applyProviderSettings(undefined, true);
+      }
+      return snapshot();
+    }
     case 'clm': {
       const worker = runtimes.require(text(args[0], 80));
+      const rpc = worker.rpc;
       const sessionId = worker.state?.sessionId;
       if (!sessionId || transition || worker.mutating) throw new Error('Session is not ready');
-      const result = await worker.rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      const result = await rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
+      if (runtimes.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.status !== 'connected'
+        || worker.stopping || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
       return clmSnapshot(result, sessionId);
     }
     case 'clmAction': {
-      if (transition || sessionNavigation.busy || settingsMutation || providerSettingsPending || undoBusy || quitting || quitPending)
+      if (providerApplyFailed) throw new Error('provider:failed');
+      if (providerSettingsPending && args[2] === 'compact') throw new Error('provider:pending');
+      if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending)
         throw new Error('Wait for account and workspace changes to finish');
       const worker = runtimes.require(text(args[0], 80));
       if (externallyOwned(worker)) throw new Error('Stop the external task before changing context');
       const sessionId = text(args[1], 200), action = text(args[2], 20);
       if (!['on', 'off', 'compact'].includes(action) || worker.state?.sessionId !== sessionId) throw new Error('Invalid CLM action or session changed');
-      if (runtimes.isBusy(worker) || hasBackgroundWork(worker) || worker.mutating || worker.queued || worker.launch?.goal?.status === 'active')
-        throw new Error('Wait for this session to become idle');
+      const rpc = worker.rpc;
+      const assertOwner = () => {
+        if (runtimes.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.status !== 'connected'
+          || worker.state?.sessionId !== sessionId || worker.remoteAttached || externallyOwned(worker)
+          || worker.stopping || worker.providerRecoveryPending) throw new Error('Session changed');
+      };
+      const assertReady = (owned: number) => {
+        assertOwner();
+        if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending || providerApplyFailed
+          || runtimes.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive || worker.queued
+          || worker.launch?.goal?.status === 'active' || runtimes.hasNonSnapshotOperations(worker, owned)
+          || (action === 'compact' && (providerSettingsPending || worker.pendingModel)))
+          throw new Error('Wait for this session to become idle');
+      };
+      if (worker.mutating) throw new Error('Wait for this session to become idle');
       if (action === 'compact' && worker.pendingModel) throw new Error('Apply the pending model change before organizing context');
+      assertReady(0);
       const guidance = args[3] === undefined ? '' : text(args[3], 4000).trim();
       worker.mutating = true;
       worker.operations++;
       try {
-        const state = await worker.rpc.request('get_state');
-        if (state.sessionId !== sessionId || state.isStreaming || state.isCompacting || state.pendingMessageCount || hasBackgroundWork(worker))
+        const state = await rpc.request('get_state');
+        assertReady(1);
+        if (state?.sessionId !== sessionId || state.isStreaming !== false || state.isCompacting !== false || state.pendingMessageCount !== 0)
           throw new Error('Session changed or is running');
-        await worker.rpc.request('prompt', { message: action === 'compact' ? `/clm-compact${guidance ? ` ${guidance}` : ''}` : `/clm ${action}` }, 600000);
+        await rpc.request('prompt', { message: action === 'compact' ? `/clm-compact${guidance ? ` ${guidance}` : ''}` : `/clm ${action}` }, 600000);
+        assertOwner();
+        if (action !== 'compact') {
+          const result = await rpc.request('get_desktop_clm');
+          assertOwner();
+          if (result?.sessionId !== sessionId || result.enabled !== (action === 'on'))
+            throw new Error('Working context mode did not change');
+          worker.clmOverride = { sessionId, enabled: result.enabled };
+        }
         await runtimes.read(worker);
       } finally { worker.mutating = false; worker.operations--; runtimes.publish(); }
       return;
@@ -5682,11 +5857,35 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'deleteProvider': {
       const previous = authData;
       const next = method === 'saveProvider' ? saveProviderAuth(previous, args[0], args[1]) : deleteProviderAuth(previous, args[0]);
-      // Keep live credentials and models unchanged until every task and queue drains.
-      await vault.save(next);
-      authData = next;
-      providerSettingsPending = true;
-      providerApplyFailed = false;
+      if (providerApplyFailed) throw new Error('provider:failed');
+      const changes = analyzeProviderImpact(appliedAuthData, next);
+      const sensitive = needIdleBeforeProviderSave(appliedAuthData, next);
+      const impact = sensitive ? 'routing' : changes.some(change => change.kinds.some(kind => kind !== 'display'))
+        ? 'catalog' : changes.length ? 'display' : 'none';
+      const commit = async () => {
+        await vault.save(next);
+        authData = next;
+        savedProviderVersion++;
+        providerImpact = impact;
+        if (impact === 'catalog' || sensitive || projectedVersion === undefined) providerWait = [];
+        providerSettingsPending = true;
+      };
+      if (sensitive) {
+        await applyProviderSettings(commit);
+        if (authData !== next) throw new Error('provider:requires-idle');
+        return snapshot();
+      }
+      await commit();
+      if (impact === 'display' || impact === 'none') {
+        appliedAuthData = next;
+        if (projectedVersion !== undefined) projectedVersion = savedProviderVersion;
+        else {
+          appliedProviderVersion = savedProviderVersion;
+          providerSettingsPending = false;
+        }
+        emit({ type: 'desktop_sessions_changed' });
+        return snapshot();
+      }
       await applyProviderSettings();
       return snapshot();
     }
@@ -7062,7 +7261,8 @@ else app.whenReady().then(async () => {
       if (settingsMutation && ['moveSessionToProject', 'prepareStepPage', 'removeWorkspace', 'relocateWorkspace', 'beginSession', 'chooseSessionProject', 'createDraftSession', 'command', 'branchSession', 'cloneSession', 'retryMessage', 'restart', 'workspace', 'chooseWorkspace', 'switchSession', 'navigateSession', 'newIndependentSession', 'deleteSession', 'deleteArchivedSessions', 'login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'discoverProviderModels', 'testProvider', 'testNetwork', 'finishFirstRun'].includes(method)) throw new Error('Shared settings operation in progress');
       const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech'].includes(method);
       if (method === 'beginSiteDraft' && (settingsMutation || undoBusy || providerApplication)) throw new Error('Shared settings operation in progress');
-      if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
+      if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage',
+        'runtimeTasks', 'runtimeTaskAction', 'managedTaskAction', 'retryProviderSettings', 'clm', 'clmAction', 'saveProvider', 'deleteProvider'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
         await applyProviderSettings();
       }
       if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
@@ -7070,8 +7270,13 @@ else app.whenReady().then(async () => {
         'navigateSession', 'switchSession', 'newIndependentSession', 'workspace', 'chooseWorkspace', 'restart',
         'miniChatOpen', 'miniChatReturn'].includes(method))) speech.cancel();
       if (shared && miniNavigation.busy) throw new Error('MiniChat conversation is opening');
+      if (shared && (settingsMutation || capabilityGate.active || speechSaving || undoBusy || !capabilityService.available))
+        throw new Error('Shared settings operation in progress');
       if (shared) settingsMutation = true;
-      try { return await handle(method, args, surface, markCapabilityPhase); }
+      try { return await handle(method, args, surface, markCapabilityPhase, {
+        taskCurrent: () => !event.sender.isDestroyed() && event.sender === window.webContents
+          && rendererGenerations.get(senderId) === generation && !quitting && !quitPending && !updateInstalling,
+      }); }
       catch (error) {
         const failure = new Error(error instanceof Error ? error.message : 'Desktop operation failed');
         if (method === 'capabilityMutate') Object.assign(failure, { details: capabilityFailureDetails(error) });

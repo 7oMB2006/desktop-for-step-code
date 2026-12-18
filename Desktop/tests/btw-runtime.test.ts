@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
 
+import { runtimeContextReminder } from './runtime-fixture-input';
+
 test('native side questions stream on the applied route, remain transient, and cancel independently of the main task', { timeout: 60000 }, async () => {
   const requests: { body: any; authorization?: string; url?: string }[] = [];
   let held: ServerResponse | undefined;
@@ -20,7 +22,7 @@ test('native side questions stream on the applied route, remain transient, and c
     let body = ''; for await (const part of request) body += part;
     const parsed = JSON.parse(body);
     requests.push({ body: parsed, authorization: request.headers.authorization, url: request.url });
-    const last = parsed.messages.at(-1)?.content;
+    const last = parsed.messages.findLast((message: unknown) => !runtimeContextReminder(message))?.content;
     const question = typeof last === 'string' ? last : JSON.stringify(last);
     if (question.includes('FAIL-SIDE')) {
       response.writeHead(400, { 'content-type': 'application/json' });

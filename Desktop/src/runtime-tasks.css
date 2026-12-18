@@ -1,0 +1,37 @@
+.runtime-tasks-content { padding-block: 4px 24px; overflow-wrap: anywhere; }
+.runtime-tasks .workbench-title h1 { outline: none; }
+.runtime-session-title, .runtime-metrics { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; }
+.runtime-session-title span { color: var(--muted); font-size: 12px; }
+.runtime-metrics b { font-weight: 500; color: var(--ink); }
+.runtime-task-session { padding-block: 16px; border-block-start: 1px solid var(--border); }
+.runtime-task-session h2, .runtime-provider-notice h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.runtime-task-session p, .runtime-provider-notice p { margin: 4px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }
+.runtime-workspace { display: flex; gap: 6px; align-items: center; }
+.runtime-workspace svg { flex: none; }
+.runtime-task-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px 4px 4px; font-variant-numeric: tabular-nums; }
+.runtime-task-row strong { font-size: 13px; font-weight: 550; }
+.runtime-task-row code { margin-inline-start: 4px; color: var(--muted); font-size: 11px; }
+.runtime-live { display: inline-flex; gap: 6px; align-items: center; }
+.runtime-duration { display: inline-block; }
+.runtime-live::before { content: ''; border-radius: 50%; background: var(--green, #318763); width: 6px; height: 6px; }
+.runtime-task-actions { display: flex; align-items: center; gap: 4px; }
+.runtime-task-confirm, .runtime-task-logs, .runtime-provider-notice {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px;
+  padding: 12px; border-radius: 6px; background: var(--side);
+}
+.runtime-provider-notice { margin-block-end: 16px; }
+.runtime-provider-notice > svg { color: var(--primary); align-self: flex-start; margin-top: 2px; }
+.runtime-provider-notice > div { flex: 1 1 180px; min-width: 0; }
+.runtime-task-confirm, .runtime-task-logs { margin-block-start: 8px; }
+.runtime-task-confirm p, .runtime-task-logs p, .runtime-task-logs ul { flex-basis: 100%; margin: 0; }
+.runtime-task-confirm p:first-child { color: var(--ink); font-weight: 550; }
+.runtime-task-confirm button:last-child { color: var(--danger); }
+.runtime-task-logs h2 { flex: 1; }
+.runtime-task-logs ul { padding-inline-start: 18px; font-size: 12px; line-height: 1.9; }
+.runtime-task-session > button { margin-top: 10px; font-size: 12px; }
+.runtime-tasks-error { color: var(--danger); }
+@container workbench (max-width: 440px) {
+  .runtime-task-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+  .runtime-task-row .workbench-item-mark { display: none; }
+  .runtime-tasks .workbench-title { flex-wrap: wrap; }
+}

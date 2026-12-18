@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Compass, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Compass, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { AppMenu, type AppMenuItem } from './AppMenu';
 import { IconButton } from './IconButton';
@@ -79,16 +79,18 @@ export type ScheduledHistoryEntry = Pick<CronHistoryEntry, 'id' | 'state' | 'upd
   & { sessionId?: string; chat?: { name: string; open: () => void } };
 type ScheduleHost = CronHost & { writable?: boolean };
 
-export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
+export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, runtimeTasksSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onRuntimeTasks, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
   selected: boolean;
   pluginsSelected?: boolean;
   pluginsAttention?: boolean;
   usageSelected?: boolean;
+  runtimeTasksSelected?: boolean;
   sitesSelected?: boolean;
   onNewSession: () => void;
   onScheduledTasks: () => void;
   onPlugins?: () => void;
   onUsage?: () => void;
+  onRuntimeTasks?: () => void;
   onSites?: () => void;
   onSearchChange?: (query: string) => void;
   onFulltextSearch?: (query: string, trigger: HTMLButtonElement) => void;
@@ -138,6 +140,12 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
           aria-label={zh ? '定时任务' : 'Schedules'} data-tooltip={selected ? zh ? '返回会话' : 'Back to conversation' : zh ? '定时任务' : 'Schedules'} onClick={onScheduledTasks}>
           <Clock3 size={15} aria-hidden="true"/>
         </button>
+        {onRuntimeTasks && <button type="button" className="runtime-tasks-entry" disabled={disabled}
+          aria-current={runtimeTasksSelected ? 'page' : undefined} aria-pressed={runtimeTasksSelected}
+          aria-label={zh ? '后台任务' : 'Background tasks'}
+          data-tooltip={runtimeTasksSelected ? zh ? '返回会话' : 'Back to conversation' : zh ? '后台任务' : 'Background tasks'} onClick={onRuntimeTasks}>
+          <Activity size={15} aria-hidden="true"/>
+        </button>}
       </div>
       {onPlugins && <>
         <div id={searchId} className="sidebar-search-field" inert={!searchOpen} aria-hidden={!searchOpen}>

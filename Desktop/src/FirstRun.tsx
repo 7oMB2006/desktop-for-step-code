@@ -204,6 +204,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
             </div> : settings ? <fieldset className="first-run-provider" disabled={pending}>
               <legend className="first-run-sr">{t('其他供应商', 'Other provider')}</legend>
               <ProviderSettings language={language} providers={settings.providers ?? []} pending={snapshot.providerSettingsPending} applyFailed={snapshot.providerApplyFailed}
+                providerUpdate={snapshot.providerUpdate} onRetryApply={async () => { onSnapshot(await bridge.retryProviderSettings()); }}
                 activeModel={model} onBusyChange={setProviderBusy} onDiscover={(provider, key) => bridge.discoverProviderModels(provider, key)}
                 onTest={(provider, modelId, key) => bridge.testProvider(provider, modelId, key)} onCancelTest={() => bridge.cancelProviderTest()}
                 onCopyDiagnostic={value => bridge.copyText(value)}

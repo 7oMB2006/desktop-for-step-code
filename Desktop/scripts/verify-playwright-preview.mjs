@@ -878,10 +878,14 @@ verification: try {
   assert.equal((await handoffState()).activeId, prefilled.activeId);
   assert.equal(await countApprovals(), shareApprovals);
   console.log('Original shared WebContents filled, selected, clicked submit, scrolled, and navigated via same-origin redirect without approvals.');
-  await runScenario('sharedIndependent', false);
-  await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await page.getByText('Fixture sharedIndependent verification finished.', { exact: true }).waitFor();
-  assert.match(resultByOperation.get('sharedIndependent:start'), /not approved/);
+  await runScenario('sharedIndependent');
+  assert.match(resultByOperation.get('sharedIndependent:start'), /original preview tab/);
+  assert.equal(await countApprovals(), shareApprovals);
+  assert.ok((await handoffState()).tabs.some(tab => tab.id === prefilled.activeId && tab.handoff === 'control'
+    && tab.handoffPersistent), 'independent preview must preserve the original shared tab');
+  assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id)?.getURL(), samePage),
+    `${handoffOrigin}/?same-final`);
+  await page.evaluate(({ activeId, context }) => window.desktop.browserSelect(activeId, context), prefilled);
   await panel.getByText('Kept shared · Can interact', { exact: true }).waitFor();
   await runScenario('stale', false);
   await waitFor(() => resumeSharedFixture, 'submitted turn waiting before attach');

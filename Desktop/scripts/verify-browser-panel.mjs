@@ -114,10 +114,11 @@ try {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
+  await app.evaluate(({ BrowserWindow }, isolatedCI) => {
     const window = BrowserWindow.getAllWindows()[0];
+    if (isolatedCI) { window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); }
     window.setSize(1706, 1066);
-  });
+  }, process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci');
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ state: 'attached', timeout: 60000 });
   const rail = page.locator('.right-tool-rail').getByRole('button', { name: '浏览器', exact: true });
   const panel = page.locator('#browser-panel');

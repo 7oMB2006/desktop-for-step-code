@@ -93,6 +93,12 @@ Windows x64 的三层证据：
 - 仅标记为独立任务预览且有对应 Windows 运行时的包可在交互启动时创建 `%APPDATA%\DFSC Runtime Tasks Preview Data`，不复制日用会话和凭据。自动化使用独立临时目录，交互启动路径仅做启动逻辑测试。未修改日用快捷方式，未运行安装程序。
 - 设置 `DESKTOP_VERIFY_EXE` 为此 EXE 绝对路径，从工作树 `Desktop/` 分别执行 `node scripts/verify-profile-lifecycle.mjs`、`node scripts/verify-provider-lifecycle.mjs`、`node scripts/verify-runtime-tasks-ui.mjs` 和 `node scripts/verify-managed-runtime-tasks-ui.mjs`。后台验收使用本地合成凭据、回环端点和测试插件，不是外部模型、真实用户数据、安装升级或远程设备验证。
 
+### Windows 日用候选 1.1.0-preview.2
+
+在干净提交的 `Desktop/` 运行 `corepack pnpm build`，再运行 `node scripts/package-windows-task-candidate.mjs <已验收的完整运行时目录> <新的输出目录>`，两个路径均为绝对路径。输入是上方 `test-results/acceptance-cli-task-jobs/runtime` 对应的冻结整树，不是独立预览的应用壳。脚本仅接受该摘要，重建目录包并记录 `receipt.json`；其他运行时须先单独复核，不能直接替换摘要。
+
+沿用 Preview.1 的应用身份和内置 Step Code 标识，在打包阶段写入 Windows 专属校验值，不写入跨平台源码包元数据。日用候选读取正常用户目录，自动化必须通过后台验收入口指定独立资料。默认 `pnpm package` 的 v018 路径不代表该候选；此目录包不证明安装升级，不能直接作为公开安装器。
+
 ### Mac 端 Agent 交接参考（非 Windows 阻塞项）
 
 仅在已授权的独立 macOS arm64 环境执行，固定版本只重放前两层，安装冻结依赖，先在 `Desktop/` 完成类型检查和源码构建，再依次运行：

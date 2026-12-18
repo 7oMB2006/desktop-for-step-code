@@ -112,10 +112,21 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 let app;
 let page;
+const hosted = process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci';
 const launch = async () => {
   app = await launchDesktopAcceptance(electron, { ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE, args: [] } : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow();
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1360, 900));
+  page.setDefaultTimeout(30000);
+  // The acceptance launcher verifies isolated-ci is a GitHub-hosted runner.
+  await app.evaluate(({ BrowserWindow }, interactive) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (interactive) {
+      win.setOpacity(0);
+      win.setIgnoreMouseEvents(true);
+      win.showInactive();
+    }
+    win.setSize(1360, 900);
+  }, hosted);
   await page.waitForFunction(() => document.querySelector('.composer .composer-input') && !document.querySelector('.composer-wrap[aria-busy="true"]') && !document.querySelector('.composer .composer-input').disabled);
 };
 const settings = async () => {
@@ -125,6 +136,8 @@ const settings = async () => {
 };
 const snapshot = () => page.evaluate(() => window.desktop.snapshot());
 const capture = async (path, locator) => {
+  console.log('Provider UI checkpoint:', path);
+  if (hosted) return (locator ?? page).screenshot({ path });
   const box = locator && await locator.boundingBox();
   if (locator && !box) throw new Error('Screenshot target is not visible in the page');
   const rect = box && { x: Math.floor(box.x), y: Math.floor(box.y),
@@ -504,6 +517,7 @@ try {
   assert.equal(requests.at(-1).body.reasoning_effort, 'ultra');
   assert.ok(state.messages.some(m => m.role === 'toolResult' && m.toolCallId === 'provider-task-list' && !m.isError), 'real tool call completes through the custom provider');
   const sessionId = state.state.sessionId;
+  console.log('Provider fixture: initial multimodal request and tool call complete');
   await page.locator('.right-tool-rail').getByRole('button', { name: '上下文', exact: true }).click();
   const context = page.getByRole('complementary', { name: '上下文', exact: true });
   await context.waitFor();
@@ -592,6 +606,7 @@ try {
   assert.equal(removed.runtimeId, oldRuntime.runtimeId);
   assert.equal(await readFile(join(profile, 'step-runtime/models.json'), 'utf8'), beforeProjection);
   hold = false; release();
+  console.log('Provider fixture: released streaming turn with queued input');
   const applied = await waitFor(s => !s.state?.isStreaming && !s.providerSettingsPending);
   assert.equal(applied.pendingMessages.length, 0);
   assert.ok(requests.some(({ body, keyMatches }) => keyMatches && body.messages?.some(message =>
@@ -607,6 +622,7 @@ try {
   const runtimeRoot = await app.evaluate(({ app }) => app.isPackaged ? process.resourcesPath : process.cwd());
   const manifest = JSON.parse(await readFile(join(runtimeRoot, 'runtime', 'manifest.json'), 'utf8'));
   if (manifest.patches?.includes('desktop-background-command-state')) {
+    console.log('Provider fixture: checking an idle session with a live command');
     await prompt.fill(backgroundPrompt);
     await submitSessionFixture(page, () => prompt.press('Enter'));
     const background = await waitFor(s => !s.state?.isStreaming && s.state?.desktopBackgroundCommands?.count === 1);
@@ -638,6 +654,7 @@ try {
   }
   await settings();
   const beforeDisable = await snapshot();
+  console.log('Provider fixture: checking disable and recovery');
   const requestsBeforeDisable = requests.length;
   await page.getByRole('switch', { name: '启用供应商' }).click();
   await page.getByRole('button', { name: '保存', exact: true }).click();

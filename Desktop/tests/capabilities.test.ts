@@ -455,8 +455,15 @@ test('a dispatched developer refresh expires when the same source is disabled an
   };
   try {
     await toggle(true);
-    await writeFile(join(source, 'README.md'), 'edit');
-    const current = await queued;
+    let current: (() => boolean) | undefined;
+    for (let probe = 0; probe < 8 && !current; probe++) {
+      await writeFile(join(source, `watch-probe-${probe}.txt`), `edit ${probe}`);
+      current = await new Promise<(() => boolean) | undefined>(resolve => {
+        const timer = setTimeout(() => resolve(undefined), 1500);
+        void queued.then(value => { clearTimeout(timer); resolve(value); });
+      });
+    }
+    assert.ok(current, 'The real watcher did not dispatch after bounded probe writes');
     assert.equal(current(), true);
     await toggle(false);
     assert.equal(current(), false);

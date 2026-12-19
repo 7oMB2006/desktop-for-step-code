@@ -783,6 +783,8 @@ try {
   await page.locator('.speech-progress').getByRole('button', { name: 'Cancel dictation', exact: true }).click();
   await page.locator('.speech-progress').waitFor({ state: 'detached' });
   await emit([{ type: 'desktop_queue', pendingMessages: [] }, { type: 'agent_end' }, { type: 'desktop_history', messages: [] }]);
+  await page.locator('.live-turn-context').waitFor({ state: 'detached' });
+  await page.locator('.queue-trigger').waitFor({ state: 'detached' });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.getByRole('button', { name: 'Voice dictation', exact: true }).click();
   await page.getByRole('button', { name: 'Finish dictation', exact: true }).waitFor();

@@ -44,7 +44,9 @@ export function searchSettings(query: string, categories: readonly SettingsCateg
   if (!normalized) return [];
   const terms = normalized.split(/\s+/);
   return categories.flatMap(([category, categoryLabel, otherCategoryLabel]) =>
-    [{ category, categoryLabel, anchor: '', label: categoryLabel, text: otherCategoryLabel },
+    [{ category, categoryLabel, anchor: '', label: categoryLabel, text: category === 'device-storage'
+      ? `${otherCategoryLabel} 本机数据 磁盘 缓存 清理 缓存清理 清理缓存 存储位置 本地插件目录 local data disk cache cleanup storage locations local plugins`
+      : otherCategoryLabel },
       ...entries.filter(([id, anchor]) => id === category && (anchor !== runtimeExecutionSetting.anchor || runtimeExecution))
         .map(([, anchor, zh, en, aliases]) => ({
           category, categoryLabel, anchor, label: language === 'zh' ? zh : en, text: `${zh} ${en} ${aliases}`,
@@ -53,7 +55,7 @@ export function searchSettings(query: string, categories: readonly SettingsCateg
       const ownText = `${label} ${result.text}`.normalize('NFKC').toLowerCase();
       const text = `${ownText} ${categoryLabel} ${otherCategoryLabel}`.normalize('NFKC').toLowerCase();
       return terms.every(term => text.includes(term)) && terms.some(term => ownText.includes(term))
-        ? [{ ...result, rank: label === normalized ? 0 : label.includes(normalized) ? 1 : 2 }]
+        ? [{ ...result, rank: label === normalized ? 0 : label.includes(normalized) || category === 'device-storage' ? 1 : 2 }]
         : [];
     })).sort((a, b) => a.rank - b.rank);
 }

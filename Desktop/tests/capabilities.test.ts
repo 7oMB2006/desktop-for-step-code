@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { link, mkdtemp, mkdir, readFile, realpath, rm, writeFile, symlink } from 'node:fs/promises';
+import { link, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { CapabilityService } from '../electron/capability-service';
+import { LocalPluginWatch } from '../electron/local-plugin-watch';
 import { isolatedEnvironment } from '../electron/runtime';
 import { removeLinkEntry } from './fixtures/artifact-cleanup';
 import type { CapabilityMutation } from '../src/capabilities';
@@ -438,6 +439,60 @@ test('skill supporting files are anchored to one package and changed using their
   }
   assert.deepEqual((await service.skillDetail(id)).files, []);
   assert.match(await readFile(outside, 'utf8'), /name: two/);
+});
+
+test('a dispatched developer refresh expires when the same source is disabled and re-enabled', { timeout: 15000 }, async t => {
+  const { folder, root } = await fixture(t);
+  const source = await marketplace(folder);
+  const registry = join(root, 'desktop-plugins', 'sources.json');
+  await mkdir(join(root, 'desktop-plugins'));
+  let dispatch!: (current: () => boolean) => void;
+  const queued = new Promise<() => boolean>(resolve => { dispatch = resolve; });
+  const watcher = new LocalPluginWatch(root, (_, failed, current) => dispatch(failed ? () => false : current));
+  const toggle = async (watch: boolean) => {
+    await writeFile(registry, JSON.stringify({ sources: [{ name: 'local', local: { path: source, watch } }] }));
+    await watcher.reconcile();
+  };
+  try {
+    await toggle(true);
+    await writeFile(join(source, 'README.md'), 'edit');
+    const current = await queued;
+    assert.equal(current(), true);
+    await toggle(false);
+    assert.equal(current(), false);
+    await toggle(true);
+    assert.equal(current(), false);
+  } finally { await toggle(false); }
+});
+
+test('local source recovery preserves the installation across interrupted publication and rejects a changed ID', async t => {
+  const { folder, root, service } = await fixture(t);
+  const source = await marketplace(folder);
+  await service.mutate({ action: 'marketplace-add', source });
+  await service.mutate({ action: 'plugin-install', name: 'example', marketplace: 'fixture-community' });
+  const directory = join(root, 'desktop-plugins');
+  const key = 'fixture-market', target = join(root, 'marketplaces', key);
+  const { sources: [record] } = JSON.parse(await readFile(join(directory, 'sources.json'), 'utf8'));
+  const transaction = 'source-a12345';
+  await mkdir(join(directory, transaction));
+  await writeFile(join(directory, 'source-transaction.json'), JSON.stringify({
+    key, transaction, before: record.stamp, after: 'a'.repeat(64),
+  }));
+  await rename(target, join(directory, transaction, '.previous'));
+  await service.mutate({ action: 'marketplace-update', name: key });
+  const catalog = await service.catalog();
+  assert.equal(catalog.plugins[0].update?.status, 'current');
+  assert.equal(catalog.marketplaces.find(item => item.name === key)?.localType, 'market');
+  assert.ok(!JSON.stringify(catalog).includes(JSON.stringify(folder).slice(1, -1)));
+  const manifest = join(source, 'example/step.plugin.json');
+  const previous = JSON.parse(await readFile(manifest, 'utf8'));
+  await writeFile(manifest, JSON.stringify({ ...previous, id: 'other' }));
+  await assert.rejects(service.mutate({ action: 'marketplace-update', name: key }), /plugin-conflict/);
+  assert.equal((await service.catalog()).plugins[0].update?.status, 'current');
+  await writeFile(manifest, JSON.stringify({ ...previous, version: '1.2.0' }));
+  await service.mutate({ action: 'plugin-check-updates' });
+  assert.equal((await service.catalog()).plugins[0].update?.version, '1.2.0');
+  await assert.rejects(service.mutate({ action: 'marketplace-add', source: target }), /invalid-path/);
 });
 
 test('remove marketplace leaves installed plugins intact and builtin sources are read-only', async t => {

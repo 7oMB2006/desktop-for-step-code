@@ -316,7 +316,7 @@ try {
   await writeFile(join(profile, 'step-runtime', 'plugins', 'example', 'logo.png'), iconPng);
   await page.getByRole('button', { name: '检查插件更新', exact: true }).click();
   await examplePanel.locator('.cap-plugin-icon img').waitFor();
-  const source = join(profile, 'step-runtime/marketplaces/fixture-market/example');
+  const source = join(market, 'example');
   const candidateManifest = JSON.parse(await readFile(join(source, 'step.plugin.json'), 'utf8'));
   const updatedIcon = await readFile('tests/fixtures/plugin-center-assets/bvr-update.png');
   const switchesBefore = await readFile(join(profile, 'step-runtime/config.toml'));
@@ -326,6 +326,7 @@ try {
   await page.getByRole('button', { name: '检查插件更新', exact: true }).click();
   const runtimeBeforeUpdate = (await page.evaluate(() => window.desktop.snapshot())).runtimeId;
   await examplePanel.getByRole('button', { name: '更新 Example plugin 至 v1.1.0', exact: true }).click();
+  await page.getByRole('dialog', { name: '插件更新' }).getByRole('button', { name: '安装更新', exact: true }).click();
   await page.waitForFunction(() => [...document.querySelectorAll('.pc-plugin-row')]
     .some(row => row.textContent.includes('Example plugin') && /^v1.1.0/.test(row.querySelector('.pc-card-version')?.textContent)));
   assert.equal(await examplePanel.getByRole('button', { name: '重启会话以应用 Example plugin 更新', exact: true }).count(), 0,
@@ -338,6 +339,7 @@ try {
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).runtimeId, runtimeBeforeUpdate,
     'A ready update does not replace an unaffected worker');
   assert.match(await examplePanel.locator('.pc-card-version').innerText(), /^v1.1.0/);
+  await page.getByRole('dialog', { name: '插件更新' }).getByRole('button', { name: '关闭更新详情', exact: true }).click();
   assert.equal(await examplePanel.locator('img').getAttribute('src'), `data:image/png;base64,${updatedIcon.toString('base64')}`);
   assert.ok((await readFile(join(profile, 'step-runtime/config.toml'))).equals(switchesBefore));
   const installedAfter = JSON.parse(await readFile(join(profile, 'step-runtime/desktop-plugins/installations.json'), 'utf8')).installations.find(item => item.id === 'example');
@@ -552,6 +554,7 @@ try {
   await page.getByRole('button', { name: '刷新 Skills', exact: true }).and(page.locator('button:enabled')).waitFor();
   await skillRow('local-review').waitFor({ state: 'detached' });
   await writeFile(join(source, 'step.plugin.json'), JSON.stringify({ ...candidateManifest, version: '1.2.0' }));
+  await page.evaluate(() => window.desktop.capabilityMutate({ action: 'marketplace-update', name: 'fixture-market' }));
   const blockedUpdate = await page.evaluate(async () => {
     const plugin = (await window.desktop.capabilityCatalog()).plugins.find(item => item.id === 'example');
     try {

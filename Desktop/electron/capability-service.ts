@@ -325,7 +325,10 @@ export class CapabilityService {
       if (!semver.valid(plugin.version) || !semver.valid(candidate.version)) {
         plugin.update = { status: 'unavailable', reason: 'version' }; continue;
       }
-      plugin.update = semver.gt(candidate.version!, plugin.version!)
+      const localChange = candidate.localSnapshot && candidate.version === plugin.version
+        && catalog.marketplaces.some(source => source.kind === 'local' && source.localType && source.name === candidate.localSource)
+        && this.library.referenceSnapshot(candidate.package!.ref).descriptor.fingerprint !== installed.fingerprint;
+      plugin.update = localChange || semver.gt(candidate.version!, plugin.version!)
         ? { status: 'available', version: candidate.version, ref: candidate.package!.ref } : { status: 'current' };
     }
     return { ...catalog, pluginUpdates: true };
@@ -898,6 +901,7 @@ export class CapabilityService {
       }
       if (input.action === 'plugin-update') {
         const update = await this.updateExpected(input);
+        if (!checked && update.expected.expectedOldVersion === update.version) throw new Error('capability:operation-denied');
         const { installed, candidate } = update;
         if (checked && digest(JSON.stringify(update.expected)) !== checked.identity) throw new Error('capability:stale');
         expected = { ...update.expected, ...(checked ? { expectedConfiguration: checked.stamp } : {}) };
@@ -945,7 +949,7 @@ export class CapabilityService {
           await recheck?.();
         }
         if (input.action.startsWith('marketplace-') || ['plugin-install', 'plugin-remove', 'plugin-update', 'plugin-check-updates'].includes(input.action)) {
-          this.library.invalidate();
+          if (input.action !== 'marketplace-local' || input.mode !== 'reload') this.library.invalidate();
           this.desktopRevision++;
           desktopInvalidated = true;
         }

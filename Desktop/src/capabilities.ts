@@ -143,12 +143,15 @@ export interface CapabilityPlugin {
     reason?: 'source' | 'version' | 'conflict' };
 }
 export interface MarketplacePlugin {
+  localSource?: string;
+  localSnapshot?: boolean;
   name: string; marketplace: string; description?: string; installed: boolean; icon?: CapabilityPluginIcon;
   id?: string; displayName?: string; version?: string; repository?: string; installedId?: string;
   blocked?: boolean; runtimePreinstalled?: true; package?: PluginPackage;
 }
 export interface CapabilityMarketplace {
   name: string; kind: 'builtin' | 'git' | 'local'; origin: string | null;
+  localType?: 'market' | 'folder' | 'default'; watching?: boolean;
 }
 export interface CapabilityMcp {
   name: string; source: 'user' | 'plugin'; pluginId?: string; pluginName?: string;
@@ -180,6 +183,7 @@ export type CapabilityMutation =
   | { action: 'plugin-remove'; id: string }
   | { action: 'plugin-toggle'; id: string; enabled: boolean }
   | { action: 'marketplace-add'; source: string }
+  | { action: 'marketplace-local'; mode: 'folder' | 'bind' | 'open' | 'scan' | 'watch' | 'reload' | 'choose-directory' | 'reset-directory'; name?: string; enabled?: boolean }
   | { action: 'marketplace-update' | 'marketplace-remove'; name: string }
   | { action: 'mcp-toggle'; name: string; enabled: boolean }
   | { action: 'skill-create'; name: string; description: string; instructions: string }

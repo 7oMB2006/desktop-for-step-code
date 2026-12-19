@@ -4,6 +4,7 @@ import type { BrowserBounds, PluginSidebarSnapshot } from './contracts';
 import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { MatrixPulse } from './WorkingIndicator';
+import { observeNativeViewport } from './native-viewport';
 import './right-webcontent.css';
 
 export function PluginSidebarPanel({ snapshot, open, replaced, overlay, expanded, blocked, width, language,
@@ -34,45 +35,7 @@ export function PluginSidebarPanel({ snapshot, open, replaced, overlay, expanded
     if (!open || replaced || blocked || !selected || selected.error) { layout(null); return; }
     const element = host.current;
     if (!element) return;
-    const shell = element.parentElement;
-    let last = '';
-    let frame = 0;
-    const measure = () => {
-      const rect = element.getBoundingClientRect();
-      const bounds = rect.width >= 1 && rect.height >= 1
-        ? { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) }
-        : null;
-      const key = JSON.stringify(bounds);
-      if (key !== last) { last = key; layout(bounds); }
-    };
-    // The opening translation changes position without resizing the viewport.
-    const followMotion = () => { measure(); frame = requestAnimationFrame(followMotion); };
-    const startMotion = (event: TransitionEvent) => {
-      if (event.target === shell && event.propertyName === 'transform' && !frame)
-        frame = requestAnimationFrame(followMotion);
-    };
-    const stopMotion = (event: TransitionEvent) => {
-      if (event.target !== shell || event.propertyName !== 'transform') return;
-      cancelAnimationFrame(frame);
-      frame = 0;
-      measure();
-    };
-    const observer = new ResizeObserver(measure);
-    measure();
-    observer.observe(element);
-    shell?.addEventListener('transitionrun', startMotion);
-    shell?.addEventListener('transitionend', stopMotion);
-    shell?.addEventListener('transitioncancel', stopMotion);
-    window.addEventListener('resize', measure);
-    return () => {
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-      shell?.removeEventListener('transitionrun', startMotion);
-      shell?.removeEventListener('transitionend', stopMotion);
-      shell?.removeEventListener('transitioncancel', stopMotion);
-      window.removeEventListener('resize', measure);
-      layout(null);
-    };
+    return observeNativeViewport(element, layout);
   }, [context, selected?.id, selected?.error, open, replaced, blocked]);
 
   return <div className={`right-webcontent-track plugin-sidebar-track${open ? ' is-open' : ''}${!open && present ? ' is-closing' : ''}${width === 'wide' ? ' is-wide' : ''}${overlay ? ' is-overlay' : ''}${replaced ? ' is-replaced' : ''}`}>

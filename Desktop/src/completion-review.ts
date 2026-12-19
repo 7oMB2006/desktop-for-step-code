@@ -40,6 +40,8 @@ export function reviewReason(reason: string | undefined, zh: boolean) {
   return reason && labels[reason] ? labels[reason][zh ? 0 : 1] : '';
 }
 export function reviewErrorText(text: string, zh: boolean) {
+  if (text.endsWith('Shared settings operation in progress'))
+    return zh ? '共享设置正在更新，请稍后重试。' : 'Shared settings are being updated. Please try again shortly.';
   if (!zh) return text;
   const labels: [string, string][] = [
     ['This runtime does not support completion review', '当前运行时不支持完成后自查'],

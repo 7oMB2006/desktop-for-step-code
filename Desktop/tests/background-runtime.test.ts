@@ -260,7 +260,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   await writeFile(join(profile, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: origin, apiKey: 'isolated-background-fixture',
     models: [{ id: 'fixture', name: 'Background fixture', contextWindow: 100000, maxTokens: 2048 }],
@@ -638,7 +638,7 @@ test('legal agent_send reply resumes a lane: real tool array, derived running, c
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   await writeFile(join(profile, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: origin, apiKey: 'isolated-background-fixture',
     models: [{ id: 'fixture', name: 'Background fixture', contextWindow: 100000, maxTokens: 2048 }],
@@ -744,7 +744,7 @@ test('suspended background lane stays gone on reopen: native lanes empty, known-
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   await writeFile(join(profile, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: origin, apiKey: 'isolated-background-fixture',
     models: [{ id: 'fixture', name: 'Background fixture', contextWindow: 100000, maxTokens: 2048 }],

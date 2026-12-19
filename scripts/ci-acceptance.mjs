@@ -36,6 +36,7 @@ export const acceptanceGroups = {
     'verify-plugin-surfaces-electron.mjs',
     'verify-plugin-frontends.mjs',
     'verify-external-connectors.mjs',
+    'verify-provider-review.mjs',
     // Both source and package rounds exercise their own built browser assets.
     'verify-web-remote.mjs',
     'verify-plugin-input-mcp.mjs',
@@ -68,6 +69,7 @@ export const acceptanceGroups = {
     'verify-archived-sessions.mjs',
     'verify-auth-vault.mjs',
     'verify-account-settings.mjs',
+    'verify-step-plan-retirement.mjs',
     'verify-usage-account.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',

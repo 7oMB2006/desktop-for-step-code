@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { browserAutomationTarget, browserBounds, browserHandoffOrigin, browserNavigation, browserPreviewUrl, browserUrl } from '../electron/browser-policy';
+import { autoApprovePublicSite, browserAutomationTarget, browserBounds, browserHandoffOrigin, browserNavigation, browserPreviewUrl, browserUrl } from '../electron/browser-policy';
+
+test('Full Access can start another anonymous site without extending a signed-in grant', () => {
+  const scope = { kind: 'public', site: 'example.org', signedIn: false } as const;
+  const run = { publicSite: 'example.com' };
+  assert.equal(autoApprovePublicSite('full-access', run, scope), true);
+  assert.equal(autoApprovePublicSite('full-access', run, { ...scope, signedIn: true }), false);
+  assert.equal(autoApprovePublicSite('full-access', {}, { ...scope, signedIn: true }), true);
+  assert.equal(autoApprovePublicSite('full-access', undefined, scope), false);
+  for (const preset of ['ask', 'approve-for-me', undefined] as const)
+    assert.equal(autoApprovePublicSite(preset, run, scope), false);
+  const same = { publicSite: scope.site };
+  assert.equal(autoApprovePublicSite('ask', same, scope), true);
+  for (const previous of [same, run])
+    assert.equal(autoApprovePublicSite('full-access', { ...previous, stoppedByUser: true }, scope), false);
+});
 
 test('browser addresses accept explicit web URLs and normalize local preview hosts', () => {
   assert.equal(browserUrl('localhost:4173/path'), 'http://localhost:4173/path');

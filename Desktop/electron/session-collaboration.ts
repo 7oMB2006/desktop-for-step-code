@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { Message } from '../src/contracts';
 import { firstUserText, type SessionRuntime, type SessionRuntimes } from './session-runtimes';
 import { sessionReference, sessionIdFromReference } from '../src/session-reference';
-import { browserPreviewUrl } from './browser-policy';
+import { autoApproveLocalPreview, browserPreviewUrl } from './browser-policy';
 import { hasScheduledCron } from './cron-state';
 import type { SessionAttachmentExports } from './session-attachment-exports';
 
@@ -34,7 +34,8 @@ export class SessionCollaboration {
     private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> },
     private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>,
     private frontend?: (worker: SessionRuntime, data: Record<string, unknown>, signal: AbortSignal | undefined,
-      authorized: () => boolean) => Promise<unknown>) {}
+      authorized: () => boolean) => Promise<unknown>,
+    private previewRun?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined) {}
 
   async start() {
     await this.attachments?.clearStale();
@@ -154,7 +155,8 @@ export class SessionCollaboration {
         throw new Error('Expected only a local preview URL');
       const url = browserPreviewUrl(data.url);
       const zh = this.language() === 'zh';
-      if (!await this.pool.confirm(source, zh ? '允许打开这个本地预览？' : 'Allow this local preview?',
+      if (!autoApproveLocalPreview(source.permissionPreset, this.previewRun?.(source))
+        && !await this.pool.confirm(source, zh ? '允许打开这个本地预览？' : 'Allow this local preview?',
         zh ? `将在隔离标签页访问以下地址：
 
 ${url}` : `Open this exact address in an isolated tab:

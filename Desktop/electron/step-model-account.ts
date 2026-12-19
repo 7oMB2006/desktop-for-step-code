@@ -1,5 +1,5 @@
 import type { SessionRuntime } from './session-runtimes';
-import { STEP_VISUAL_MODELS, type StepHostRoute } from '../src/step-host-catalog';
+import { isStepPreview, STEP_VISUAL_MODELS, type StepHostRoute } from '../src/step-host-catalog';
 
 export type StepAccount = {
   key: string; endpoint: string; expires: number;
@@ -19,8 +19,10 @@ export function stepModelAccount(auth: Record<string, unknown>, worker: SessionR
     throw new StepModelAccountError('DFSC account or session is not ready');
   if (model.provider !== 'step')
     throw new StepModelAccountError('Follow DFSC currently supports official Step accounts only; choose independent mode for another provider');
+  const account = stepAccount(auth, changing, now);
+  if (account.channel === 'plan' && isStepPreview(model)) throw new StepModelAccountError('Step 5 Preview is retired on Step Plan; select an available model');
   return {
-    ...stepAccount(auth, changing, now), model: model.id, sessionId: worker.state.sessionId,
+    ...account, model: model.id, sessionId: worker.state.sessionId,
     video: STEP_VISUAL_MODELS.includes(model.id) || Boolean(model.input?.includes('video')),
   };
 }

@@ -11,6 +11,7 @@ import { PluginConfigurationForm } from './PluginConfigurationForm';
 import type { CustomBackgroundState } from './custom-background';
 import { PluginHostSettingsForm } from './PluginHostSettingsForm';
 import { ScrollThumb } from './ConversationScrollThumb';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { StepPageSettings } from './StepPageSettings';
 import { PluginDocumentation, PluginDocumentReader, PluginStars } from './PluginDocumentation';
 import { PluginAuthor, PluginCardRequirements, PluginExternalRequirementSummary, PluginRequirements, PluginVersionRequirement } from './PluginMarketplaceMetadata';
@@ -920,11 +921,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const messages = active && <PluginCatalogMessages language={language} error={messageError} warnings={warnings}
     catalogWarnings={catalog?.warnings} revision={messageRevision}/>;
   return <section className="plugin-center pc-center workbench-surface" aria-label={t('插件中心', 'Plugin center')} data-level={entry ? 'detail' : 'catalog'} hidden={!active}>
-    {!entry && <header className="pc-page-header workbench-heading workbench-column" data-list="true">
-      <div className="workbench-title"><IconButton title={t('返回会话', 'Back to conversation')} onClick={onBack}><ArrowLeft size={17}/></IconButton>
-        <Plug size={20} aria-hidden="true"/><h1>{t('插件', 'Plugins')}</h1>
-        {catalog && <span className="workbench-count">{installed.length}</span>}
-      </div>
+    {!entry && <WorkbenchHeading className="pc-page-header" icon={Plug} title={t('插件', 'Plugins')}
+      backLabel={t('返回会话', 'Back to conversation')} onBack={onBack}
+      badge={catalog && <span className="workbench-count">{installed.length}</span>}>
       <div className="workbench-filters pc-catalog-toolbar">
         <div className="workbench-segmented pc-catalog-tabs" role="tablist" aria-label={t('插件目录', 'Plugin catalog')} onKeyDown={tabKeyboard}>
           {tabs.map(([value, label]) => <button type="button" key={value} role="tab" id={`${id}-${value}`} aria-selected={tab === value}
@@ -943,7 +942,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           : <IconButton title={t('刷新插件目录', 'Refresh plugins')} disabled={pending || loading}
             onClick={() => void refresh(true)}><RefreshCw size={16} className={loading || pending ? 'pc-spin' : undefined}/></IconButton>}
       </div>
-    </header>}
+    </WorkbenchHeading>}
     {entry && <>
       {pending && <p className="cap-pending" role="status"><LoaderCircle size={14} className="pc-spin"/>{t('正在处理', 'Working')}</p>}
       {error && <div className="cap-error" role="alert">{error}</div>}

@@ -78,8 +78,8 @@ This does not cancel a provider request that was already accepted or prevent a
 same-OS-user native process from bypassing the integration deliberately.
 
 There is no Plan-to-API retry, alternate model selection or provider fallback.
-Video support is conservative: the BVR stable model `step-3.7-flash`, recorded
-compatibility model `step-5-preview`, or explicit video input capability.
+Video support includes `step-3.7-flash`, `step-5`, metered API `step-5-preview`,
+or explicit video input capability. Step Plan rejects Preview even with stale video metadata.
 Image capability alone is insufficient. Both Plan and API ASR use the dedicated
 `stepaudio-2.5-asr` model at the current region/account/channel's `/audio/asr/sse`
 endpoint, not the chat model. ASR failure is reported without switching to direct

@@ -33,7 +33,8 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   remote?: ConstructorParameters<typeof SessionCollaboration>[4], attachments?: SessionAttachmentExports,
   openPreview?: ConstructorParameters<typeof SessionCollaboration>[6],
   desktopHookBeforeSubmit?: NonNullable<ConstructorParameters<typeof SessionRuntimes>[2]>['desktopHookBeforeSubmit'],
-  projectSources?: ConstructorParameters<typeof SessionCollaboration>[9]) {
+  projectSources?: ConstructorParameters<typeof SessionCollaboration>[9],
+  previewRun?: ConstructorParameters<typeof SessionCollaboration>[11]) {
   const events: RuntimeEvent[] = [];
   const transports: Transport[] = [];
   const pool: SessionRuntimes = new SessionRuntimes(event => events.push(event), () => {
@@ -44,7 +45,7 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   const queue = new PendingMessages(() => {}, () => {}, undefined, (worker, message) => pool.preparePrompt(worker, message));
   const broker: SessionCollaboration = new SessionCollaboration(pool, 'extension.mjs', () => 'zh',
     (worker, message) => { queue.enqueue(worker, message, { message }); }, remote, attachments, openPreview,
-    undefined, undefined, projectSources);
+    undefined, undefined, projectSources, undefined, previewRun);
   await broker.start();
   const a = await pool.open('node', 'step', 'workspace-a', {});
   const b = await pool.open('node', 'step', 'workspace-b', {});
@@ -184,6 +185,34 @@ test('attachment IDs address saved inputs on the authenticated source branch onl
     try { assert.deepEqual(await readdir(cache), ['unrelated.png']); }
     finally { await rm(profile, { recursive: true, force: true }); }
   }
+});
+
+test('only an unstopped Full Access desktop turn can show an existing local service automatically', async () => {
+  let run: { stoppedByUser?: boolean } | undefined = {};
+  const opened: string[] = [];
+  const f = await fixture(undefined, undefined, undefined, (_, url) => opened.push(url), undefined, undefined, () => run);
+  try {
+    const env = f.transports[0].env;
+    const url = 'http://127.0.0.1:8879/?v=8';
+    const request = (address = url) => fetch(env.DESKTOP_SESSION_URL!, {
+      method: 'POST', headers: { authorization: `Bearer ${env.DESKTOP_SESSION_TOKEN}` },
+      body: JSON.stringify({ action: 'open-preview', url: address }), signal: AbortSignal.timeout(3000),
+    });
+    f.a.permissionPreset = 'full-access';
+    f.a.runActive = true;
+    assert.equal((await request('http://192.168.1.2/')).status, 400);
+    assert.equal((await request()).status, 200);
+    assert.equal(f.a.pendingUI.size, 0);
+    for (const state of [{ stoppedByUser: true }, undefined, {}]) {
+      run = state;
+      if (state && !state.stoppedByUser) f.a.permissionPreset = 'approve-for-me';
+      const pending = request();
+      for (let i = 0; !f.a.pendingUI.size && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 5));
+      f.approve(false);
+      assert.equal((await pending).status, 400);
+    }
+    assert.deepEqual(opened, [url]);
+  } finally { f.a.runActive = false; await f.close(); }
 });
 
 test('the local preview broker binds requests to their live caller, regardless of selection', async () => {

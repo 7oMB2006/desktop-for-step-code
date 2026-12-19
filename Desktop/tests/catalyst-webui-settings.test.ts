@@ -55,9 +55,9 @@ test('route saves require the current rendered account and the exact available m
 test('Catalyst only advertises exact Step 5 with positive catalog evidence on the supported route', () => {
   const models = (account: PluginHostSourceChoice = choice) => projectCatalystSettings(current, binding, account).routing.capabilities
     .find(row => row.id === 'model.text')!.models;
-  assert.deepEqual(models(), ['step-5-preview', 'step-3.7-flash']);
+  assert.deepEqual(models(), ['step-3.7-flash']);
   assert.deepEqual(models({ ...choice, step5Catalog: 'model-not-listed' }), models());
   assert.deepEqual(models({ ...choice, step5Catalog: 'listed' }), ['step-5', ...models()]);
-  assert.ok(!projectCatalystSettings(current, binding, { ...choice, channel: 'api', step5Catalog: 'listed' })
+  assert.ok(projectCatalystSettings(current, binding, { ...choice, channel: 'api', step5Catalog: 'listed' })
     .routing.capabilities.some(row => row.models.includes('step-5')));
 });

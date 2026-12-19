@@ -82,6 +82,26 @@ test('tree retains ordered, independent, archived and explicitly hidden session 
   assert.equal(document.querySelectorAll('[data-reorder-kind="workspace"]').length, 2);
   assert.equal(document.querySelector('.workspace-heading.current .workspace-toggle')?.getAttribute('aria-label'), 'Project');
 });
+test('sidebar limits each group separately and keeps active exceptions in order outside filters', () => {
+  const sessions = Array.from({ length: 12 }, (_, i) => session(String(i)));
+  const independent = sessions.map(item => session(`ind-${item.id}`, { independent: true }));
+  const prefs = { ...preferences, sessionOrder: sessions.map(item => item.id), pinnedWorkspaces: ['d:/project'] };
+  const document = render([...sessions, ...independent], { preferences: prefs, selected: '10',
+    activities: new Map([['7', 'waiting'], ['8', 'running']]) });
+  assert.deepEqual([...document.querySelectorAll('.pinned-projects .session-row')].map(row => row.getAttribute('data-reorder-id')),
+    ['0', '1', '2', '3', '4', '7', '8', '10']);
+  assert.equal(document.querySelectorAll('.independent-group .session-row').length, 5);
+  assert.equal(document.querySelectorAll('.session-page').length, 2);
+  assert.equal(render(sessions.slice(0, 5)).querySelector('.session-page'), null);
+  const search = render(sessions, { query: 'First' });
+  assert.equal(search.querySelectorAll('.session-row').length, 12);
+  assert.equal(search.querySelector('.session-page'), null);
+  const filtered = render(sessions, { labelFilter: 'resume', preferences: { ...prefs, sessionLabels: {
+    bySession: Object.fromEntries(sessions.map(item => [item.id, ['resume']])), custom: [], recent: [],
+  } } });
+  assert.equal(filtered.querySelectorAll('.session-row').length, 12);
+  assert.equal(filtered.querySelector('.session-page'), null);
+});
 test('only an unfiltered empty independent group offers to open a draft', () => {
   const project = session('a');
   const independent = session('b', { independent: true });

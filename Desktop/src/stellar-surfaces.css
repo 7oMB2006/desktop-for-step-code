@@ -67,8 +67,7 @@
 }
 :root[data-theme-material=stellar] .pc-requirements-popover > header { color: var(--stellar-record-ink); }
 
-:root[data-theme-material=stellar] :is(.remote-live > header, .remote-tabs,
-  .remote-setup-steps, .remote-setup-footer, .remote-command-list > div) {
+:root[data-theme-material=stellar] :is(.remote-setup-steps, .remote-setup-footer, .remote-command-list > div) {
   border-color: var(--stellar-rule);
 }
 :root[data-theme-material=stellar] .remote-page .remote-channel-option {

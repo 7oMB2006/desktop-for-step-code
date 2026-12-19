@@ -22,6 +22,7 @@ import { isFullAccessRisk } from '../src/full-access-risk';
 import { questionnaire } from '../src/questionnaire';
 import { cronState, hasScheduledCron, type CronState } from './cron-state';
 import { restoreSelectedModel, UnavailableModelError } from './model-preference';
+import { isStepPreview } from '../src/step-host-catalog';
 import { backgroundLaneStates, backgroundState, hasBackgroundWork, type BackgroundLaneState } from './background-work';
 import { taskOutcome } from './task-outcome';
 export { taskOutcome } from './task-outcome';
@@ -295,6 +296,7 @@ export class SessionRuntimes {
       event?: (worker: SessionRuntime, event: RuntimeEvent) => RuntimeEvent;
       messages?: (worker: SessionRuntime, messages: Message[]) => Promise<Message[]>;
       initializeModel?: (worker: SessionRuntime, restoring: boolean) => Promise<void>;
+      stepPlan?: () => boolean;
       hasRememberedFullAccess?: (cwd: string, projectTrusted: boolean) => Promise<boolean>;
       pluginsReady?: (worker: SessionRuntime) => Promise<void>;
       pluginsReset?: (worker: SessionRuntime) => void;
@@ -366,7 +368,8 @@ export class SessionRuntimes {
   }
   private assertModelAvailable(worker: SessionRuntime) {
     if (worker.providerRecoveryPending) throw new Error('provider:failed');
-    if (worker.modelUnavailable) throw new Error('STARTUP_NOT_READY: select an available model first');
+    if (worker.modelUnavailable || (this.hooks.stepPlan?.() && isStepPreview(worker.state?.model)))
+      throw new Error('STARTUP_NOT_READY: select an available model first');
   }
   private observeStartup(worker: SessionRuntime, state: RuntimeStartup) {
     const current = worker.startup;
@@ -1359,7 +1362,7 @@ export class SessionRuntimes {
       if (state.sessionId) this.feedbackHistories.set(worker, { leafId: worker.leafId, rpc, messages: decorated,
         history: feedbackHistory(history.entries ?? [], history.leafId ?? null, state.sessionId, decorated) });
     }
-    worker.models = models;
+    worker.models = this.hooks.stepPlan?.() ? models.filter((model: Model) => !isStepPreview(model)) : models;
     if (this.statsVersions.get(worker) === statsVersion) worker.stats = stats;
     worker.touched = Date.now();
     if (!worker.backgroundActive && !worker.backgroundLanes && !this.backgroundObservations.has(worker)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Box, Plus, Trash2, Eye, EyeOff, Save, Check, X, Download, LoaderCircle, Stethoscope, Copy } from 'lucide-react';
 import type { CustomProvider, ProviderInfo, ProviderModel, ProviderApi, DiscoveredProviderModel, ProviderDiagnostic, Model } from './contracts';
 import { AppMenu } from './AppMenu';
+import { AttentionHighlight } from './AttentionHighlight';
 import { DisclosureChevron } from './DisclosureChevron';
 import { SubagentStatusIcon } from './SubagentStatusIcon';
 import './provider-settings.css';
@@ -67,6 +68,11 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
   const closeTasks = () => { setTasksOpen(false); requestAnimationFrame(() => tasksAnchor.current?.focus()); };
   const [saved, setSaved] = useState(false);
   const [confirmation, setConfirmation] = useState<'delete' | 'picker' | ProviderInfo>();
+  const [reviewAttempt, setReviewAttempt] = useState(0);
+  const cancelReview = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirmation) cancelReview.current?.focus({ preventScroll: true });
+  }, [confirmation, reviewAttempt]);
   const [picker, setPicker] = useState(false);
   const [returnBrand, setReturnBrand] = useState<ProviderBrandId>();
   const addAnchor = useRef<HTMLButtonElement>(null);
@@ -162,17 +168,23 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
     setDraft(p); setKey(''); setShowKey(false); setDirty(false); setError(''); setRequiresIdle(false); setSaved(false); setConfirmation(undefined); setDiscovered(undefined); setSelected([]); setFilter('');
     setDiagnosticOpen(false); setDiagnostic(undefined); setTestModel(''); setTestMenu(false); setCopied(false); setCopyFailed(false);
   };
-  const choose = (p: ProviderInfo) => {
-    if (dirty) setConfirmation(p); else select(p);
-  };
   const openPicker = () => {
     setReturnBrand(draft?.id === '' ? preset?.brand : undefined);
     select((draft?.id && providers.find(p => p.id === draft.id)) || providers[0]);
     setPicker(true);
   };
-  const choosePicker = () => {
-    if (dirty) setConfirmation('picker'); else openPicker();
+  const choose = (target: ProviderInfo | 'picker' | 'delete') => {
+    if (blocked) return;
+    if (confirmation) {
+      setReviewAttempt(attempt => attempt + 1);
+      return;
+    }
+    if (typeof target === 'object' && !picker && target.id === draft?.id) return;
+    if (dirty || target === 'delete') setConfirmation(target);
+    else if (target === 'picker') openPicker();
+    else select(target);
   };
+  const choosePicker = () => choose('picker');
   const closePicker = () => {
     focusAfterPicker.current = 'add';
     setPicker(false);
@@ -327,7 +339,7 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
             {preset && <small className="provider-preset-kind">{billingLabel(preset.billing)}</small>}
             <button type="button" role="switch" aria-checked={draft.enabled} aria-label={t('启用供应商', 'Enable provider')}
               className={`provider-switch${draft.enabled ? ' on' : ''}`} onClick={() => update({ enabled: !draft.enabled })}><span/></button>
-            {draft.id && <button type="button" className="provider-icon" title={t('移除供应商', 'Remove provider')} aria-label={t('移除供应商', 'Remove provider')} disabled={blocked} onClick={() => setConfirmation('delete')}><Trash2 size={15}/></button>}
+            {draft.id && <button type="button" className="provider-icon" title={t('移除供应商', 'Remove provider')} aria-label={t('移除供应商', 'Remove provider')} disabled={blocked} onClick={() => choose('delete')}><Trash2 size={15}/></button>}
           </div>
           <label>Base URL<input required type="url" readOnly={fixedPlanRoute} maxLength={2048} value={draft.baseUrl} placeholder="https://api.example.com/v1" onChange={e => update({ baseUrl: e.target.value })}/></label>
           <div className="provider-format"><span id="provider-api-label">{t('API 格式', 'API format')}</span>
@@ -412,11 +424,6 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
             {m.catalogMetadata && <p className="provider-capability-note">models.dev · {m.catalogMetadata.provider}/{m.catalogMetadata.modelId} · {m.catalogMetadata.retrievedAt.slice(0, 10)} · {m.catalogMetadata.stale ? t('缓存资料 · 接口未验证', 'Cached metadata · Endpoint unverified') : t('目录资料 · 接口未验证', 'Catalog metadata · Endpoint unverified')}</p>}
             </details>
           </div>)}
-          {confirmation && <div className="provider-confirm" role="alert">
-            <span>{confirmation === 'delete' ? t('移除此供应商及其密钥？会话历史不会删除。', 'Remove this provider and its key? History is retained.') : t('放弃未保存的修改？', 'Discard unsaved changes?')}</span>
-            <button type="button" onClick={() => setConfirmation(undefined)}>{t('取消', 'Cancel')}</button>
-            <button type="button" className={confirmation === 'delete' ? 'provider-danger' : ''} disabled={blocked} onClick={() => confirmation === 'delete' ? void remove() : confirmation === 'picker' ? openPicker() : select(confirmation)}>{confirmation === 'delete' ? t('移除', 'Remove') : t('放弃', 'Discard')}</button>
-          </div>}
           {error && <p className="provider-error" role="alert">{error}</p>}
           {requiresIdle && <button type="button" onClick={openTasks}>{t('查看后台任务', 'View background tasks')}</button>}
         </fieldset>
@@ -446,11 +453,25 @@ export function ProviderSettings({ providers, language, pending, applyFailed, pr
               <small className="provider-test-cost">{t('发送短请求，可能产生少量费用；不进入会话历史', 'Sends a short request; charges may apply. Not added to chat history.')}</small>
             </section>
           </div>
-          <div className="provider-save"><span role="status">{dirty ? t('未保存', 'Unsaved') : providerUpdate && providerUpdate.status !== 'applied' ? '' : applyFailed
+          <div className="provider-save">
+          {confirmation ? <div className="provider-review">
+            <AttentionHighlight key={reviewAttempt}>
+              <div className="provider-review-message" role="alert">
+                {confirmation === 'delete' ? t('移除此供应商及其密钥？会话历史不会删除。', 'Remove this provider and its key? History is retained.') : t('放弃未保存的修改？', 'Discard unsaved changes?')}
+                {typeof confirmation === 'object' && <span title={confirmation.name}>{t('切换至 ', 'Switch to ')}{confirmation.name}</span>}
+              </div>
+            </AttentionHighlight>
+            <div className="provider-review-actions">
+              <button type="button" ref={cancelReview} disabled={blocked} onClick={() => setConfirmation(undefined)}>{t('取消', 'Cancel')}</button>
+              <button type="button" className="provider-danger" disabled={blocked} onClick={() => confirmation === 'delete' ? void remove() : confirmation === 'picker' ? openPicker() : select(confirmation)}>{confirmation === 'delete' ? t('移除', 'Remove') : t('放弃', 'Discard')}</button>
+            </div>
+          </div> : <span role="status">{dirty ? t('未保存', 'Unsaved') : providerUpdate && providerUpdate.status !== 'applied' ? '' : applyFailed
             ? t('已保存，应用失败。请重启后重试。', 'Saved, but not applied. Restart the app to retry.')
-            : pending ? t('已保存，待任务空闲后应用', 'Saved; applies when tasks are idle') : saved ? <><Check size={14}/>{t('已保存', 'Saved')}</> : ''}</span>
+            : pending ? t('已保存，待任务空闲后应用', 'Saved; applies when tasks are idle') : saved ? <><Check size={14}/>{t('已保存', 'Saved')}</> : ''}</span>}
+          <div className="provider-save-actions">
             <button type="button" className="provider-test-trigger" title={t('发送短请求，可能产生少量费用', 'Sends a short request; charges may apply')} disabled={blocked || !draft.baseUrl.trim() || !modelId.trim() || needsKey || Boolean(keyError)} onClick={() => void runTest()}><Stethoscope size={14}/>{testing ? t('测试中…', 'Testing…') : t('测试连接', 'Test connection')}</button>
             <button type="submit" className="primary" disabled={blocked || !dirty || !draft.models.length || needsKey || Boolean(keyError)}><Save size={14}/>{saving ? t('保存中…', 'Saving…') : t('保存', 'Save')}</button></div>
+          </div>
       </form>}
     </div></div>
     {tasksOpen && <div className="provider-runtime-tasks"><RuntimeTasksView embedded language={language} onBack={closeTasks} currentRuntimeId={currentRuntimeId} onRestartSession={onRestartSession}/></div>}

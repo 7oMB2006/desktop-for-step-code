@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowUpRight, Compass, Folder, FolderOpen, Globe, History, KeyRound, MessageSquare, Monitor, Pencil, Plus, RotateCw, Smartphone } from 'lucide-react';
+import { ArrowUpRight, Compass, Folder, FolderOpen, Globe, History, KeyRound, MessageSquare, Monitor, Pencil, Plus, RotateCw, Smartphone } from 'lucide-react';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { WorkbenchSearch } from './WorkbenchSearch';
 import { AppMenu, type AppMenuItem } from './AppMenu';
 import type { DesktopBridge, SiteIssue, SiteResult, StepSite, StepSiteDetail } from './contracts';
@@ -198,15 +199,13 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
       if (projectMenuOpen) closeProjectMenu();
       else if (draft) closeDraft(); else if (authorization) setAuthorization(false); else if (selected) closeDetail(); else onClose();
     }}>
-    <header className="workbench-heading workbench-column" data-list={Boolean(showListControls)}>
-      <div className="workbench-title">
-        <IconButton title={selected ? t('返回站点列表', 'Back to sites') : t('返回会话', 'Back to conversation')}
-          onClick={selected ? closeDetail : onClose}><ArrowLeft size={17}/></IconButton>
-        {selected ? <><span className="workbench-breadcrumb">{t('站点', 'Sites')}</span><h1 ref={detailHeading} tabIndex={-1}>{activeSite?.name ?? selected.name}</h1></>
-          : <><Compass size={20} aria-hidden="true"/><h1>{t('站点', 'Sites')}</h1></>}
-        {showListControls && <span className="workbench-count" role="status">{loading ? t('刷新中…', 'Refreshing...')
-          : t(`${filtered.length} 个站点`, `${filtered.length} ${filtered.length === 1 ? 'site' : 'sites'}`)}</span>}
-      </div>
+    <WorkbenchHeading list={Boolean(showListControls)} icon={selected ? undefined : Compass}
+      title={selected ? activeSite?.name ?? selected.name : t('站点', 'Sites')}
+      headingRef={selected ? detailHeading : undefined} breadcrumb={selected ? t('站点', 'Sites') : undefined}
+      backLabel={selected ? t('返回站点列表', 'Back to sites') : t('返回会话', 'Back to conversation')}
+      onBack={selected ? closeDetail : onClose}
+      badge={showListControls && <span className="workbench-count" role="status">{loading ? t('刷新中…', 'Refreshing...')
+        : t(`${filtered.length} 个站点`, `${filtered.length} ${filtered.length === 1 ? 'site' : 'sites'}`)}</span>}>
       {showListControls && <WorkbenchSearch label={t('搜索站点', 'Search sites')} clearLabel={t('清除搜索', 'Clear search')} value={query} onChange={setQuery}/>}
       {!selected && <div className="workbench-actions">
         {list?.ok && <IconButton title={t('更换 StepPage API Key', 'Replace StepPage API key')} onClick={() => {
@@ -221,7 +220,7 @@ export function SitesWorkbench({ bridge, language, busy, blocked, workspaces, on
         <button type="button" onClick={event => startDraft(event.currentTarget, activeSite ?? selected)} disabled={!activeSite || draftPending}>
           <Pencil size={15}/>{t('在会话中修改', 'Edit in conversation')}</button>
       </div>}
-    </header>
+    </WorkbenchHeading>
     {onReview && <div className="approval-notice"><span>{t('当前会话有待确认的操作', 'The current conversation is awaiting approval')}</span>
       <button onClick={onReview}>{t('查看', 'Review')}</button></div>}
     {actionIssue && <div className="sites-action-error" role="alert">{issueText(actionIssue, t)}</div>}

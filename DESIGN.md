@@ -155,6 +155,27 @@ width, strength or animation. Keep focus visible during autofocus, scrolling
 and sidebar search disclosure. Toggles, radios, sliders, ordinary action buttons
 and file-drop feedback retain their dedicated indicators.
 
+## Attention Highlight
+
+Use `AttentionHighlight` when progress requires a user decision or an attempted
+action is blocked by an unresolved choice. Highlight the review entry or the
+question, never the destructive answer. Do not use it for ordinary Save buttons,
+recommendations, promotions, errors, loading, or ongoing work.
+
+Wrap one element that forwards `className`. The default `surface` keeps text
+steady (Skills review and provider confirmations). Use `content` for compact
+approval, question and plan controls with an icon and label. Preserve the
+control's semantics, keyboard focus, hit area and position.
+
+Enter in 180 ms, sweep the theme accent every 4.8 s and breathe the background
+and inset border every 3.4 s. Reduced motion keeps a static accent. Disabled
+controls do not pulse. Clear the highlight when the decision is resolved or
+cancelled. Routine renders must not restart it. A repeated blocked attempt may
+replay the message only, without changing the pending target or remounting
+buttons. In provider settings, keep Cancel and Discard beside the highlighted
+message in the fixed footer, with Test connection and Save still available on
+the right. Wrap action groups only when space runs out.
+
 ## Page Loading
 
 The shared [PageLoadingState](Desktop/src/PageLoadingState.tsx) is opt-in, not
@@ -235,6 +256,27 @@ and Remove project only for remembered projects. A directory that blocks
 startup remains recoverable on the initial main view, but ordinary snapshots
 must not reopen the dismissed banner. An explicit retry can surface a new
 failure.
+
+## Desktop Workbenches
+
+Sites, Usage, Schedules, the plugin catalog and Remote access use
+`Desktop/src/WorkbenchHeading.tsx` and `workbench.css`. Use a single heading
+inside `workbench-surface`, not a separate return strip. Pass the actual back
+destination and localized label, a 20px feature icon or detail breadcrumb,
+one h1 and optional `workbench-count`. Detail headings can receive focus.
+Keep filters or a `workbench-segmented` tablist beside the title and put
+commands in `workbench-actions`. Preserve each view's keyboard and focus logic.
+
+Align the heading and body with `workbench-column` (1140px maximum, shared
+container gutters). Reflow filters below the title at 710px and stack actions
+at 380px based on available panel width, not window width. Scroll long content
+independently using `workbench-scroll-frame`, `workbench-scroll` and `ScrollThumb`.
+The shared shell owns the theme background (`--bg`), heading and gutters.
+Do not override it with page-specific wallpaper or transparency. Body layout
+is feature-specific: Remote access keeps channel cards, while dense lists
+can use `workbench-list` and `workbench-item-mark`. Keep status and platform
+restrictions next to the item they describe.
+Check wide and narrow layouts in both languages and themes.
 
 ## Existing Components
 
@@ -1047,6 +1089,13 @@ resumes following. The explicit action also follows output arriving during its
 smooth transition. Normal disclosure reflows retain automatic following when
 the reader has not paused it, and nested tool-output scrolling stays native.
 
+Sidebar session lists start with five rows per independent, pinned or ordinary
+group. Show more reveals up to ten additional hidden rows without scrolling to
+the end. Show less restores the initial limit. Keep selected, running and
+approval-waiting sessions visible in their sorted positions beyond the limit,
+without reopening explicitly closed groups. Search and label filters bypass
+these limits without changing them.
+
 ## Conversation Presentation
 
 User and assistant messages do not show role headings. User message copy/edit controls and the timestamp appear below the bubble on hover or keyboard focus, reserving their layout space. The latest editable user message opens its editor in place, with one focus outline around the shell, a quiet Cancel and the shared composer send arrow. Opening and cancelling leave history unchanged; sending retries the edited message with its original images in the same conversation. Existing drafts are not overwritten.
@@ -1234,7 +1283,9 @@ Each tab reserves a fixed icon slot for the website favicon, with a globe fallba
 
 The Desktop Agent tool `desktop_open_preview` opens an explicit loopback HTTP URL in the calling conversation, reusing the same URL when already open there. A background conversation remembers the opened panel without taking focus or replacing the visible conversation's panel. Newly opened preview pages cannot navigate the top-level tab or create popups outside the preview origin unless the user explicitly takes the tab elsewhere; web resource loading remains subject to the usual browser rules. The tool acknowledges a tab and its current load state, not successful rendering or verification. It adds no Playwright runtime dependency, MCP registration, remote debugging endpoint or page automation.
 
-`desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. In Full Access, Desktop skips the confirmation only when it can verify that the listener was started within the current turn by that conversation's runtime. Other permission tiers and unknown or pre-existing local services still require confirmation. A user stop or takeover prevents another automatic connection in that turn. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
+In a local interactive Desktop turn, Full Access permits both `desktop_open_preview` and `desktop_playwright` to open loopback HTTP services without confirmation, regardless of who started the listener or when. Other permission tiers still require confirmation. A user stop or takeover prevents another automatic opening or connection in that turn.
+
+`desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
 
 Browser and Terminal offer Standard, Wide and Fullscreen widths through native header menus. Standard retains the existing width; Wide uses approximately 60% of the available main view while leaving at least 480 pixels for the conversation when docked. Narrow overlays converge Standard and Wide rather than squeezing the conversation further. Fullscreen/restore retains the previous non-fullscreen width. Their selection survives panel and conversation switches within the renderer lifetime, but is not persisted across relaunch/reload. Width changes use the existing cubic animation, with the native page following the measured viewport. The compact trigger includes its layout icon, label and shared DisclosureChevron in one hit area. Chinese uses an 84-pixel trigger; English retains 126 pixels for its longer labels. An Electron native menu opens above the WebContentsView without hiding or reloading the page.
 

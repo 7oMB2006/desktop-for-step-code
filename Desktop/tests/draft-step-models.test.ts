@@ -12,26 +12,34 @@ test('draft management registers Step under its canonical credential/model ident
   const root = await mkdtemp(join(tmpdir(), 'draft-step-models-'));
   await mkdir(join(root, 'agent'));
   await writeFile(join(root, 'config.toml'), 'defaultProvider = "step"\ndefaultModel = "step-5-preview"\n');
+  await writeFile(join(root, 'auth.json'), JSON.stringify({ step: { type: 'oauth', profile: 'step_plan_oversea',
+    access: 'fixture-only', expires: Date.now() + 3600000 } }));
   await writeFile(join(root, 'models.json'), JSON.stringify({ providers: {
     step: { apiKey: 'isolated-fixture-only', baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions',
-      models: [{ id: 'step-5-preview', name: 'Step fixture', reasoning: true, contextWindow: 32768, maxTokens: 2048 }] },
+      models: ['step-5-preview', 'step-5'].map(id => ({ id, name: 'Step fixture', reasoning: true, contextWindow: 32768, maxTokens: 2048 })) },
     'fixture-custom': { apiKey: 'isolated-fixture-only', baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions',
       models: [{ id: 'step-5-preview', name: 'Custom fixture', reasoning: false, contextWindow: 32768, maxTokens: 2048 }] },
   } }));
   const rpc = new RpcProcess(() => {});
   try {
-    rpc.start(resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node'), resolve('runtime/admin.mjs'), root, isolatedEnvironment(root));
+    rpc.start(resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node'), resolve('runtime/admin.mjs'), root,
+      { ...isolatedEnvironment(root), STEP_PROVIDER_API_URL: 'http://127.0.0.1:1/v1' });
     const options = await rpc.request('session_options', { cwd: root }, 20000);
     assert.equal(options.model.provider, 'step');
-    assert.equal(options.model.id, 'step-5-preview');
+    assert.equal(options.model.id, 'step-5');
     assert.ok(options.models.some((model: any) => model.provider === 'step'));
-    assert.ok(options.models.some((model: any) => model.provider === 'fixture-custom'));
-    assert.deepEqual(options.models.filter((model: any) => model.provider === 'step').map((model: any) => model.id), ['step-5-preview'],
+    assert.ok(options.models.some((model: any) => model.provider === 'fixture-custom' && model.id === 'step-5-preview'));
+    assert.deepEqual(options.models.filter((model: any) => model.provider === 'step').map((model: any) => model.id), ['step-5'],
       'an available official catalog is not expanded with fallback models');
     assert.equal(options.officialModel, true);
     assert.ok(!options.models.some((model: any) => model.provider === 'Step'), 'display name is not a provider identifier');
     assert.ok(options.model.thinkingLevels.includes('medium'));
     assert.equal(options.thinkingLevel, 'medium');
+    await writeFile(join(root, 'auth.json'), JSON.stringify({ step: { type: 'oauth', profile: 'platform_oversea',
+      access: 'fixture-only', expires: Date.now() + 3600000 } }));
+    const api = await rpc.request('session_options', { cwd: root }, 20000);
+    assert.equal(api.model.id, 'step-5-preview');
+    assert.ok(api.models.some((model: any) => model.provider === 'step' && model.id === 'step-5-preview'));
   } finally {
     await rpc.stop();
     await rm(root, { recursive: true, force: true });

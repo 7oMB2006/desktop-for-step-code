@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<div class="settings-content" style="height:100vh" id="root"></div>
+<script type="module">
+  import { createElement } from 'react';
+  import { createRoot } from 'react-dom/client';
+  import { ProviderSettings } from '/src/ProviderSettings';
+  import '/src/style.css';
+  import '/src/layout.css';
+  import '/src/theme.css';
+  const params = new URLSearchParams(location.search);
+  document.documentElement.dataset.theme = params.get('theme');
+  const providers = ['Alpha', 'Beta', 'Gamma'].map(name => ({
+    name, id: name, api: 'openai-completions', baseUrl: 'https://example.invalid/v1',
+    enabled: true, keyless: true, hasKey: false,
+    models: Array.from({ length: 12 }, (_, i) => ({ id: `model-${i}`, name: '', contextWindow: 128000, maxTokens: 4096 })),
+  }));
+  createRoot(document.querySelector('#root')).render(createElement(ProviderSettings, {
+    providers, language: params.get('lang'),
+    onSave: async draft => {
+      providers[0] = draft;
+      return providers;
+    },
+    onDelete: async id => providers.filter(provider => provider.id !== id),
+  }));
+</script>

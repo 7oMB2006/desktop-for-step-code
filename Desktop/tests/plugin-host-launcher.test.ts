@@ -63,7 +63,7 @@ test('launcher issues only inside native receipt resolution and deduplicates con
   assert.equal(f.calls.length, 0);
   const client = f.client();
   t.after(() => client.close());
-  assert.equal((await client.context()).capabilities[0].model, 'step-5-preview');
+  assert.equal((await client.context()).capabilities[0].model, 'step-3.7-flash');
   assert.doesNotMatch(JSON.stringify(f.launchState.starts), /fixture-main-private-key/);
   f.launcher.invalidate(f.worker);
   await assert.rejects(client.context(), /STALE_CONTEXT/);
@@ -77,7 +77,7 @@ for (const official of [false, true]) test(`routed launch partitions direct and 
   });
   const selected = await f.store.select(f.descriptor, { revision: 'unconfigured', mode: 'routed',
     configurationRevision: configured.revision, independentCapabilities: ['model.asr'],
-    ...(official ? { account: f.account, models: { 'model.text': 'step-5-preview' } } : {}) });
+    ...(official ? { account: f.account, models: { 'model.text': 'step-3.7-flash' } } : {}) });
   await f.launcher.attach(f.worker);
   assert.equal(f.launchState.starts.length, 1);
   const launch = f.launchState.starts[0], client = f.client();

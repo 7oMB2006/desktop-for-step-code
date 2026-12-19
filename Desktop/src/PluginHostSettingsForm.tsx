@@ -82,7 +82,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
     const catalog = accountReady && account?.step5Catalog;
     if (catalog !== 'listed') return catalog || 'account-catalog-missing';
   };
-  const unavailableDraft = selectedRows.map(id => models[id] === STEP_5_MODEL ? modelUnavailable(id, STEP_5_MODEL) : undefined)
+  const unavailableDraft = selectedRows.map(id => models[id] ? modelUnavailable(id, models[id]) : undefined)
     .find(reason => reason !== undefined);
   const ready = Boolean(saved && supported && mode && (!accountEnabled || accountReady && !incomplete && !unavailableDraft)
     && (!directEnabled || configuration) && !missingRoutes);
@@ -276,7 +276,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
                 label: `${label} · ${t('模型', 'Model')}`, options: [
                   { value: 'independent', label: t('由插件配置', 'Set by plugin'), disabled: true },
                   { value: '', label: t('选择模型', 'Select a model'), disabled: true },
-                  ...stepHostModels(id).map(value => {
+                  ...stepHostModels(id).filter(value => value === models[id] || modelUnavailable(id, value) !== 'plan-preview-retired').map(value => {
                     const reason = modelUnavailable(id, value);
                     return { value, label: reason ? `${value} · ${unavailable(reason)}` : value, disabled: Boolean(reason) };
                   }),

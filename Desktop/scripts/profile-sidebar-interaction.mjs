@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build, preview } from 'vite';
 import { chromium } from 'playwright';
+import { expandSidebarFixture } from './expand-sidebar-fixture.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const label = process.env.DESKTOP_SIDEBAR_LABEL ?? 'current';
@@ -12,7 +13,7 @@ assert.match(label, /^[a-z0-9-]+$/i);
 const output = resolve(root, 'test-results/sidebar-interaction');
 const outDir = resolve(output, diagnostic ? 'diagnostic-site' : 'site');
 await mkdir(output, { recursive: true });
-await build({ root, configFile: false, base: './', logLevel: 'warn',
+await build({ root, base: './', logLevel: 'warn',
   plugins: diagnostic ? [{
     name: 'fixture-sidebar-render-counter',
     enforce: 'pre',
@@ -39,8 +40,7 @@ try {
   const url = `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/long-session-interaction.html`;
   for (const count of [180, 1000]) {
     await page.goto(`${url}?size=long&sessions=${count === 1000 ? 'large' : 'normal'}`);
-    await page.waitForFunction(count => document.querySelectorAll('.session-row').length === count &&
-      !document.querySelector('.new-chat')?.disabled, count);
+    await expandSidebarFixture(page, count);
     await page.waitForTimeout(500);
     const nodes = await page.locator('.session-row').count();
     await page.evaluate(() => {
@@ -87,7 +87,7 @@ try {
     reports.push(report); console.log(JSON.stringify(report));
   }
   await page.goto(`${url}?size=short&sessions=large`);
-  await page.waitForFunction(() => !document.querySelector('.new-chat')?.disabled && document.querySelectorAll('.session-row').length === 1000);
+  await expandSidebarFixture(page, 1000);
   await page.evaluate(() => window.interactionFixture.setNavigationDelays(35, 220));
   for (const [scenario, ids] of [['cold', ['session-1']], ['resident', ['session-0']], ['rapid', ['session-2', 'session-3', 'session-4']]]) {
     const result = await page.evaluate(async ({ ids, scenario }) => {

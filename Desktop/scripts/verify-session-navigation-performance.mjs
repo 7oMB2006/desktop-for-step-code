@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { expandSidebarFixture } from './expand-sidebar-fixture.mjs';
 import { mkdir, realpath, writeFile, readFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
@@ -103,8 +104,7 @@ try {
     };
     globalThis.restoreNavigationSpawn = () => { childProcess.spawn = spawn; };
   });
-  await page.waitForFunction(() => document.querySelectorAll('.session-row').length === 8
-    && !document.querySelector('.new-chat')?.disabled, undefined, { timeout: 60000 });
+  await expandSidebarFixture(page, 8);
   const measure = async (indices, phase) => {
     await app.evaluate((_, phase) => { globalThis.navigationPerformance.phase = phase; }, phase);
     const sample = await page.evaluate(async indices => {

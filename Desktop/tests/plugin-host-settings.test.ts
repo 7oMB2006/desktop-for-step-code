@@ -3,14 +3,17 @@ import test from 'node:test';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CapabilityService } from '../electron/capability-service';
+import { bindingProjection, bindingProposal } from '../electron/plugin-binding-projection';
 import { PluginHostBindingStore } from '../electron/plugin-host-contract.mjs';
 import { hostService } from './fixtures/plugin-host-service';
 import type { PluginHostSettingsInput } from '../src/capabilities';
 import { withPluginHostAccount } from '../electron/plugin-host-account';
+import { modelServicesSettings, saveModelServices } from '../electron/model-services';
+import { textChoices } from '../electron/plugin-text-resources';
 
 async function fixture(t: test.TestContext, settings = true, available = true,
   options: Pick<NonNullable<Parameters<typeof hostService>[1]>,
-    'capabilities' | 'independentCapabilities' | 'independentTools' | 'profile' | 'request'> = {}) {
+    'capabilities' | 'independentCapabilities' | 'independentTools' | 'profile' | 'request' | 'routing'> = {}) {
   const f = await hostService(t, { configured: false, settings, ...options });
   await f.broker.close();
   let invalidations = 0;
@@ -22,6 +25,7 @@ async function fixture(t: test.TestContext, settings = true, available = true,
     environment: () => ({}), hostAvailable: () => available, hostStatus: async (_descriptor, binding) =>
       ({ status: 'mode' in binding && binding.mode === 'paused' ? 'source-paused' : 'no-session' }),
     hostAccountChoice: () => f.provider.choice(), selectHostAccount: ticket => f.provider.select(ticket),
+    textChoices: () => textChoices(f.state.auth),
     ...(options.request && { hostStep5Status: (ticket: string) => f.provider.step5Status(ticket) }),
     beforePluginMutation: () => { invalidations++; } });
   // Stub only the native catalog subprocess; receipts, files, projections and
@@ -33,6 +37,61 @@ async function fixture(t: test.TestContext, settings = true, available = true,
     ...(input.mode === 'account' ? { accountTicket: f.provider.choice()?.ticket } : {}), ...input });
   return { ...f, service, raw, ref, save, internals, invalidations: () => invalidations };
 }
+test('SDK shared pool proposal saves without a Step ticket, reads back and rejects a stale pool revision', async t => {
+  const f = await fixture(t, false, true, { routing: { version: 1, groups: [
+    { id: 'text', required: ['model.text'], optional: [], sources: ['host'], sameAccount: true },
+  ] } });
+  const original = modelServicesSettings(f.state.auth);
+  const ref = original.resources[0].ref;
+  f.state.auth = saveModelServices(f.state.auth, { ...original, policy: { ...original.policy,
+    decisionPool: { members: [ref], default: ref } } });
+  const read = () => f.service.hostSettings({ ref: f.ref }, undefined, true);
+  const state = await read();
+  const projected = bindingProjection(state);
+  const option = projected.capabilities[0].textChoices?.find(c => c.pool === 'decision' && c.selection === 'member');
+  assert.ok(option);
+  assert.ok(!JSON.stringify(projected).includes(original.resources[0].destination));
+  const proposal = bindingProposal(state, { mode: 'account', revision: projected.revision,
+    models: { 'model.text': option.selector } });
+  assert.equal(proposal.accountTicket, undefined);
+  await f.service.hostSettings({ ref: f.ref }, proposal, true);
+  const saved = await read();
+  assert.equal(saved.models['model.text'], option.selector);
+  assert.equal(saved.accountMatches, true);
+  assert.equal(saved.source?.channel, 'service');
+  f.state.auth = saveModelServices(f.state.auth, { revision: 1, policy: original.policy });
+  await assert.rejects(f.service.hostSettings({ ref: f.ref }, { ...proposal, revision: saved.revision }), /stale-configuration/);
+  const after = await read();
+  assert.equal(after.accountMatches, false);
+  assert.equal(after.models['model.text'], option.selector);
+  assert.throws(() => bindingProposal(after, { mode: 'account', revision: bindingProjection(after).revision,
+    models: proposal.models }), /host-unavailable/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('SDK binding projections never query the catalog, reveal tickets or overwrite concurrent host edits', async t => {
+  const f = await fixture(t, true, true, { request: async () => assert.fail('Unexpected catalog access') });
+  const read = () => f.service.hostSettings({ ref: f.ref }, undefined, true);
+  const state = await read();
+  const projected = bindingProjection(state);
+  assert.ok(state.account?.ticket);
+  assert.ok(!JSON.stringify(projected).includes(state.account.ticket));
+  assert.ok(!JSON.stringify(projected).includes(f.ref));
+  const input = { mode: 'account', revision: projected.revision, models: { 'model.text': 'step-3.7-flash' } };
+  for (const extra of [{ ref: 'other' }, { accountTicket: 'fake' }, { configuration: {} }, { action: 'allow' }])
+    assert.throws(() => bindingProposal(state, { ...input, ...extra }));
+  const proposal = bindingProposal(state, input);
+  const save = () => f.service.hostSettings({ ref: f.ref }, proposal, true);
+  await assert.rejects(f.service.hostSettings({ ref: f.ref }, proposal, true, () => false), /stale-configuration/);
+  assert.equal(f.invalidations(), 0);
+  const results = await Promise.allSettled([save(), save()]);
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'rejected']);
+  const next = await read();
+  assert.throws(() => bindingProposal(next, input), /stale-configuration/);
+  assert.equal(bindingProjection(next).capabilities[0].effective, false);
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.invalidations(), 1);
+});
 test('settings discover and save exact step-5 only on a verified account route', async t => {
   let response = () => Response.json({ data: [{ id: 'step-5' }, { id: 'unadapted-model' }] });
   const f = await fixture(t, false, true, { request: async () => response() });

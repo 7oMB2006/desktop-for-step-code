@@ -2,7 +2,7 @@ export type CapabilityPage = 'plugins' | 'mcp' | 'skills';
 export type PluginTab = 'installed' | 'discover' | 'sources';
 export interface CapabilityTarget {
   page: CapabilityPage; tab?: PluginTab; query?: string; source?: string;
-  pluginId?: string; detail?: 'about' | 'config' | 'capabilities' | 'updates';
+  pluginId?: string; detail?: 'about' | 'config' | 'capabilities' | 'updates' | 'permissions';
 }
 
 // Management commands navigate to a reviewable UI, never mutate from a prompt.

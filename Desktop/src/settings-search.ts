@@ -7,6 +7,11 @@ export const runtimeExecutionSetting = {
 } as const;
 
 const entries = [
+  ['model-routing', 'routing-auxiliary', '辅助模型池', 'Auxiliary pool', '默认辅助模型 小模型 utility routing default auxiliary model'],
+  ['model-routing', 'routing-title', '会话标题用途', 'Session title routing', '自动生成标题'],
+  ['model-routing', 'routing-next', '回复后预测下一句', 'Suggest a follow-up', '下一条建议 prompt suggestions'],
+  ['model-routing', 'routing-completion', '输入时补全草稿', 'Complete drafts as I type', 'Tab 自动补全 隐私 历史输入 autocomplete prediction'],
+  ['model-routing', 'routing-decision', '建议筛选模型', 'Suggestion classifier', '决策模型池 decision pool Jev TypeSafe'],
   ['account', 'usage', '用量统计', 'Usage overview', 'token 用量 消耗'],
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
   ['browser', 'browser-profiles', '浏览器资料', 'Browser profiles', 'Cookie 登录 站点数据 sign-in storage'],

@@ -231,6 +231,9 @@ export const localOnly = [
   'verify-plugin-background.mjs',
   // Independent candidate packages and native menus require isolated CI or approved foreground.
   'verify-plugin-broker-workflows.mjs',
+  // Requires independent StepAudio and Catalyst distributions (docs/MODEL_SERVICES_VERIFICATION.md).
+  // Protocol CI covers model routing, predictions, broker permissions and budgets.
+  'verify-model-services.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',

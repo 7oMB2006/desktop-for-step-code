@@ -22,6 +22,25 @@
       "type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true,
       "items": { "enum": ["model.text", "model.video", "model.asr", "model.tts", "model.image"] }
     },
+    "routing": {
+      "type": "object", "additionalProperties": false, "required": ["version", "groups"],
+      "properties": {
+        "version": { "const": 1 },
+        "groups": {
+          "type": "array", "minItems": 1, "maxItems": 5,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "required", "optional", "sources"],
+            "properties": {
+              "id": { "$ref": "#/properties/consumer/properties/server" },
+              "required": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/properties/capabilities/items" } },
+              "optional": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/properties/capabilities/items" } },
+              "sources": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["host", "independent"] } },
+              "sameAccount": { "const": true }
+            }
+          }
+        }
+      }
+    },
     "independentTools": {
       "description": "The plugin can use independent configuration for its own tools even when no model capability is assigned to it.",
       "const": true

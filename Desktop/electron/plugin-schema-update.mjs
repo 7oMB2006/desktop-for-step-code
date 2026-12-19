@@ -94,10 +94,31 @@ function compareSchemas(previous, next, hosted) {
 
 export function compareHostedConfigurationSchemas(previous, next, oldHost, newHost) {
   const compatible = (value, consumer) => {
-    keys(value, ['$schema', 'schemaVersion', 'hostApiVersion', 'consumer', 'capabilities', 'independentCapabilities', 'independentTools']);
+    keys(value, ['$schema', 'schemaVersion', 'hostApiVersion', 'consumer', 'capabilities', 'independentCapabilities', 'independentTools', 'routing']);
     keys(value.consumer, ['kind', 'server']);
     const list = items => Array.isArray(items) && items.every(item => typeof item === 'string')
       && new Set(items).size === items.length;
+    // The standalone update worker does not ship the launch SDK. A grouped upgrade
+    // must still account for every capability exactly once before asking for reselection.
+    if (value.routing !== undefined) {
+      keys(value.routing, ['version', 'groups']);
+      const { version, groups } = value.routing;
+      if (version !== 1 || !Array.isArray(groups) || !groups.length || groups.length > 5
+        || !list(groups.map(g => g.id))) return false;
+      const all = [];
+      for (const group of groups) {
+        keys(group, ['id', 'required', 'optional', 'sources', 'sameAccount']);
+        if (!/^[a-z][a-z0-9_-]{0,47}$/u.test(group.id) || ['constructor', 'prototype'].includes(group.id)
+          || !list(group.required) || !list(group.optional) || !list(group.sources) || !group.sources.length
+          || group.sources.some(s => !['host', 'independent'].includes(s))
+          || group.sameAccount !== undefined && group.sameAccount !== true) return false;
+        const members = [...group.required, ...group.optional];
+        if (!members.length || group.sources.includes('independent')
+          && members.some(id => !value.independentCapabilities?.includes(id))) return false;
+        all.push(...members);
+      }
+      if (!list(all) || !equal(all.sort(), [...value.capabilities].sort())) return false;
+    }
     return value.schemaVersion === 1 && value.hostApiVersion === 1
       && (value.$schema === undefined || typeof value.$schema === 'string'
         && value.$schema.length > 0 && value.$schema.length <= 512 && !value.$schema.includes('\0'))

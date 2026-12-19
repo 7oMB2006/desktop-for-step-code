@@ -14,7 +14,8 @@ import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Zap } from 'lucide-react';
+import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
+import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -539,6 +540,7 @@ function App() {
   const settingsSearchInput = useRef<HTMLInputElement>(null);
   const settingsContent = useRef<HTMLDivElement>(null);
   const settingsReady = Boolean(settings);
+  const [routeReady, setRouteReady] = useState(false);
   useLayoutEffect(() => {
     if (!settingsOpen || settingsClosing || !settingsReady || settingsLocation?.category !== tab) return;
     const { anchor } = settingsLocation;
@@ -555,7 +557,7 @@ function App() {
     target.dataset.settingsLocated = '';
     const timer = window.setTimeout(() => { delete target.dataset.settingsLocated; }, 1900);
     return () => { window.clearTimeout(timer); delete target.dataset.settingsLocated; };
-  }, [settingsLocation, settingsOpen, settingsClosing, settingsReady, tab]);
+  }, [settingsLocation, settingsOpen, settingsClosing, settingsReady, tab, routeReady]);
   const globalInstructionsEditor = useGlobalInstructionsEditor(bridge, settingsOpen && tab === 'instructions');
   const [capabilityTarget, setCapabilityTarget] = useState<CapabilityTarget>();
   const [capabilityRevision, setCapabilityRevision] = useState(0);
@@ -1675,6 +1677,7 @@ function App() {
       }
       if (event.type === 'desktop_capture_presentation') { saveWindowPresentation(); return; }
       if (event.type === 'desktop_mini_chat') { setMiniState(event.state); return; }
+      if (event.type === 'desktop_suggestions') { setData(value => ({ ...value, suggestions: event.flags, suggestionRound: undefined })); return; }
       if (event.type === 'desktop_preferences') {
         setData(value => ({ ...value, preferences: { ...event.preferences, workspace: value.preferences.workspace } })); return;
       }
@@ -1807,7 +1810,10 @@ function App() {
         questionDrafts.current.delete(event.id);
         setRequests(previous => previous.filter(request => request.id !== event.id));
       }
-      if (event.type === 'agent_start') setBusy(true);
+      if (event.type === 'agent_start') {
+        setData(value => ({ ...value, suggestionRound: undefined }));
+        setBusy(true);
+      }
       if (['live_context', 'compaction_end', 'auto_compaction_end', 'auto_clm_end', 'agent_end', 'agent_settled', 'desktop_history'].includes(event.type)) setStatusRevision(value => value + 1);
       if (['compaction_start', 'compaction_end', 'auto_compaction_start', 'auto_clm_start', 'auto_compaction_end', 'auto_clm_end'].includes(event.type))
         setData(d => ({ ...d, state: d.state ? { ...d.state, isCompacting: event.type.endsWith('_start') } : d.state }));
@@ -2129,6 +2135,7 @@ function App() {
   };
   const settingsCategories = [
     ['account', StepPlatformIcon, '账户', 'Account'], ['providers', ProviderIcon, '供应商', 'Providers'],
+    ['model-routing', Route, '模型路由', 'Model routing'],
     ['web-search', WorldSearchIcon, '联网搜索', 'Web search'],
     ...(!isMini ? [['browser', Globe, '内置浏览器', 'Built-in browser'] as const] : []),
     ['plugins', Plug, '插件', 'Plugins'], ['mcp', McpIcon, 'MCP', 'MCP'], ['skills', BookOpen, 'Skills', 'Skills'],
@@ -3731,7 +3738,14 @@ function App() {
               }}><X size={14}/></IconButton>
             </div>}
           </div>}
-          <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!composerToolsBlocked && !navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
+          <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'}
+            suggestion={bridge && !composerToolsBlocked && !settingsOpen && !workflowCatalogOpen && !speechActive
+              && !attachments.length && !quotes.length && !requests.length && !referencesOpen && !pasteRecovery
+              && data.suggestions && (draft ? data.suggestions.draft : data.suggestions.next && !busy && !data.draftId
+                && !navigationTarget && !!data.suggestionRound && data.state?.sessionId === visibleSessionId)
+              ? { bridge, owner: data.draftId ?? visibleSessionId, revision: data.suggestions.revision, turn: data.suggestionRound ?? 0 }
+              : undefined}
+            label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!composerToolsBlocked && !navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
             // ProseMirror consumes Escape before the workflow panel's document listener.
             if (e.key === 'Escape' && workflowCatalogOpen && !e.defaultPrevented
               && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.repeat) {
@@ -4144,7 +4158,10 @@ function App() {
           </div>}
       <div key={tab} ref={settingsContent} hidden={searchingSettings} className={`settings-content${tab === 'skills' ? ' is-skills' : tab === 'subagents' ? ' is-subagents' : ''}`}
         onFocusCapture={revealFocusedTextField}>
-      {tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
+      {tab === 'model-routing' && bridge ? <ModelRoutingSettings bridge={bridge} language={data.preferences.language}
+        favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
+        location={settingsLocation} onReady={setRouteReady} onProviders={() => selectSettingsTab('providers')}/>
+        : tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
         : tab === 'hooks' && bridge && !isMini ? <HooksSettings bridge={bridge} language={data.preferences.language}/>
         : tab === 'subagents' && bridge ? <SubagentDefinitionsSettings bridge={bridge} language={data.preferences.language} models={data.models}
           currentSession={!navigationTarget && !loading && !data.draftId && data.status === 'connected' && data.runtimeId && data.state?.sessionId
@@ -4180,7 +4197,8 @@ function App() {
             <option value="updated">{t('最新在前', 'Recently updated first')}</option>
           </DisclosureSelect>
         </label>
-        <SessionTitleSetting preferences={data.preferences} providers={settings.providers ?? []} onChange={async patch => {
+        <SessionTitleSetting preferences={data.preferences} providers={settings.providers ?? []}
+          readRoutes={bridge?.modelServicesSettings} openRoutes={() => selectSettingsTab('model-routing', 'routing-title')} onChange={async patch => {
           const preferences = await bridge!.preferences(patch);
           setData(current => ({ ...current, preferences }));
         }}/>

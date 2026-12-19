@@ -127,6 +127,8 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
     updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
     providerSettingsPending: true, canApplyProviders: () => true, guardIdle: async () => {},
+    predictionScope: () => 'fixture-scope',
+    predictedTurns: { reset: (scope: string) => assert.equal(scope, 'fixture-scope') },
     savedProviderVersion: 1, appliedProviderVersion: 0, providerWait: undefined, providerApplyFailed: false,
     projectedVersion: undefined, previousCatalogVersions: new WeakMap(), isAdditiveModelCatalog: () => false,
     additiveRecoveryVersion: undefined, providerProjectionUnsafe: false, runtimeManifest: { patches: ['desktop-background-command-state'] },

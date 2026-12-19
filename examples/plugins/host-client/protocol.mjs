@@ -55,9 +55,36 @@ export function parseIndependentCapabilities(value, declared, allowEmpty = false
   if (value.some(item => !declared.includes(item))) fail();
   return [...value];
 }
+export function parseRouting(routing, declared, independent = []) {
+  keys(routing, ['version', 'groups']);
+  if (routing.version !== 1 || !Array.isArray(routing.groups) || !routing.groups.length
+    || routing.groups.length > declared.length) fail();
+  const names = new Set(), seen = new Set();
+  const groups = routing.groups.map(group => {
+    keys(group, ['id', 'required', 'optional', 'sources', 'sameAccount'], ['id', 'required', 'optional', 'sources']);
+    if (!id(group.id) || names.has(group.id) || group.sameAccount !== undefined && group.sameAccount !== true) fail();
+    names.add(group.id);
+    capabilities(group.required, true);
+    capabilities(group.optional, true);
+    const members = [...group.required, ...group.optional];
+    if (!members.length || !Array.isArray(group.sources) || !group.sources.length || group.sources.length > 2
+      || new Set(group.sources).size !== group.sources.length
+      || group.sources.some(s => s !== 'host' && s !== 'independent')) fail();
+    for (const member of members) {
+      if (seen.has(member) || !declared.includes(member)
+        || group.sources.includes('independent') && !independent.includes(member)) fail();
+      seen.add(member);
+    }
+    return Object.freeze({ id: group.id, required: Object.freeze([...group.required]),
+      optional: Object.freeze([...group.optional]), sources: Object.freeze([...group.sources]),
+      ...(group.sameAccount ? { sameAccount: true } : {}) });
+  });
+  if (seen.size !== declared.length) fail();
+  return Object.freeze({ version: 1, groups: Object.freeze(groups) });
+}
 export function parseHostDeclaration(value, manifest) {
   boundedJson(value, LIMITS.manifest);
-  keys(value, ['$schema', 'schemaVersion', 'hostApiVersion', 'consumer', 'capabilities', 'independentCapabilities', 'independentTools'],
+  keys(value, ['$schema', 'schemaVersion', 'hostApiVersion', 'consumer', 'capabilities', 'independentCapabilities', 'independentTools', 'routing'],
     ['schemaVersion', 'hostApiVersion', 'consumer', 'capabilities']);
   if (value.schemaVersion !== 1 || value.hostApiVersion !== 1) fail('UNSUPPORTED_VERSION');
   if (value.$schema !== undefined && !text(value.$schema, 512)) fail();
@@ -80,6 +107,7 @@ export function parseHostDeclaration(value, manifest) {
   return Object.freeze({ schemaVersion: 1, hostApiVersion: 1,
     consumer: Object.freeze({ ...value.consumer }), capabilities: Object.freeze([...value.capabilities]),
     ...(independent ? { independentCapabilities: Object.freeze(independent) } : {}),
+    ...(value.routing === undefined ? {} : { routing: parseRouting(value.routing, value.capabilities, independent) }),
     ...(value.independentTools ? { independentTools: true } : {}) });
 }
 export function parseLaunch(value, expected, now = Date.now()) {
@@ -184,8 +212,8 @@ export function parseContext(value, declared) {
     seen.add(item.id);
     if (item.reason !== undefined && !ERROR_CODES.includes(item.reason)
       || !item.available && item.reason === undefined
-      || item.available && (!text(item.model, 160) || !['plan', 'api'].includes(item.channel)
-        || !['cn', 'oversea'].includes(item.region))) fail();
+      || item.available && (!text(item.model, 160) || !(item.id === 'model.text' && item.channel === 'service'
+        && item.region === 'provider' || ['plan', 'api'].includes(item.channel) && ['cn', 'oversea'].includes(item.region)))) fail();
     if (!item.available && (item.model !== undefined || item.channel !== undefined || item.region !== undefined)) fail();
   }
   return JSON.parse(boundedJson(value, LIMITS.launch));

@@ -1,4 +1,6 @@
 import { createHmac } from 'node:crypto';
+import { usageReservation } from './plugin-permissions';
+import { invokeText, textChoices, textOutputLimit } from './plugin-text-resources';
 import { HostClientError, parseInvoke, parseResult, type Invocation } from '../../examples/plugins/host-client/protocol.mjs';
 import { STEP_5_MODEL, stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
 import { FrontendFailure, type FrontendOperation } from './plugin-frontend-broker';
@@ -8,6 +10,7 @@ import type { StepPluginHostProvider } from './plugin-host-step';
 import type { pluginHostAccount } from './plugin-host-account';
 import type { AccountAllowanceService } from './account-allowance';
 import { stepHostRoute } from './step-model-account';
+import { sharedStepRoute } from './model-services';
 import { AccountCatalogError, readPluginAccountModels } from './plugin-host-models';
 
 const models = ['model.text', 'model.asr', 'model.tts', 'model.image'] as const;
@@ -57,10 +60,27 @@ async function json(response: Response, signal: AbortSignal) {
 export function frontendAccountOperation(request: FrontendRequest, selection: Account | undefined,
   worker: SessionRuntime | undefined, provider: StepPluginHostProvider,
   allowance: Pick<AccountAllowanceService, 'query'>, fetcher: (input: string, init: RequestInit) => Promise<Response>,
-  language = 'en', pluginId?: string): FrontendOperation {
+  language = 'en', pluginId?: string, auth?: () => Record<string, unknown>): FrontendOperation {
+  if (auth && request.permission === 'model.text' && record(request.input)) {
+    const input = request.input;
+    const choice = textChoices(auth()).find(c => c.selector === input.model);
+    if (choice) {
+      if (Object.keys(input).length !== 2 || !worker) throw invalid();
+      let invocation;
+      try { invocation = parseInvoke({ requestId: request.id, revision: '0'.repeat(64), capability: 'model.text', input: input.parameters }); }
+      catch { throw invalid(); }
+      if (invocation.capability !== 'model.text') throw invalid();
+      invocation.input.maxTokens = textOutputLimit(choice, invocation.input.maxTokens);
+      return { target: { model: choice.selector, reservation: usageReservation(invocation) },
+        description: `${choice.label}\n${modelSummary(invocation, language === 'zh')}`,
+        invoke: async signal => parseResult({ version: 1, requestId: request.id,
+          result: await invokeText(auth(), choice, invocation, fetcher, signal) }, invocation) };
+    }
+  }
   if (!selection) throw unavailable();
   const { account, binding } = selection;
   const route = stepHostRoute(account);
+  const restriction = auth ? sharedStepRoute(auth(), route) : route;
   const description = `${route.channel === 'plan' ? 'Step Plan' : 'Step API'} · ${route.region}`;
   const input = request.input;
   if (!record(input)) throw invalid();
@@ -76,10 +96,10 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
             : error.reason === 'account-catalog-missing' ? unavailable() : failed();
         }
         return {
-          ...route, accountModels, kind: 'authenticated-catalog',
+          ...route, accountModels: accountModels.filter(model => !restriction.allowedModels || restriction.allowedModels.includes(model)), kind: 'authenticated-catalog',
           capabilities: models.map(capability => ({
             capability, models: stepHostModels(capability)
-              .filter(model => !stepHostUnavailable(capability, route, model)
+              .filter(model => !stepHostUnavailable(capability, restriction, model)
                 && (model !== STEP_5_MODEL || accountModels.includes(model))),
           })),
         };
@@ -118,12 +138,13 @@ export function frontendAccountOperation(request: FrontendRequest, selection: Ac
   if (!models.includes(perm) || !worker) throw unavailable();
   if (Object.keys(input).length !== 2 || typeof input.model !== 'string' || !Object.hasOwn(input, 'parameters')) throw invalid();
   const model = input.model;
-  if (stepHostUnavailable(perm, route, model)) throw unavailable();
+  if (stepHostUnavailable(perm, restriction, model)) throw unavailable();
   let invocation;
   try { invocation = parseInvoke({ requestId: request.id, revision: '0'.repeat(64), capability: perm, input: input.parameters }); }
   catch { throw invalid(); }
   if (invocation.capability === 'model.asr' && invocation.input.audio.mimeType !== 'audio/wav') throw unavailable();
-  return { description: `${description} · ${model}\n${modelSummary(invocation, language === 'zh')}`, invoke: async signal => {
+  return { target: { model, reservation: usageReservation(invocation) },
+    description: `${description} · ${model}\n${modelSummary(invocation, language === 'zh')}`, invoke: async signal => {
     const snapshot = await provider.read(worker, { [perm]: model }, binding);
     signal.throwIfAborted();
     try {

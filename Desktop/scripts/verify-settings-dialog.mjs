@@ -123,7 +123,7 @@ try {
   {
     await navigation.getByRole('button', { name: '通用', exact: true }).click();
     const search = dialog.getByRole('searchbox', { name: '搜索设置' });
-    await search.fill('标题');
+    await search.fill('自动生成会话标题');
     await search.press('Enter');
     const titleSwitch = dialog.getByRole('switch', { name: '自动生成会话标题' });
     const help = dialog.getByRole('button', { name: '自动标题说明' });

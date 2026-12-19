@@ -95,10 +95,16 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "permissions"],
+      "anyOf": [{ "required": ["storage"] }, { "required": ["bindings"] }, { "properties": { "permissions": { "minItems": 1 } } }],
       "properties": {
         "version": { "const": 1 },
+        "bindings": { "const": true },
+        "storage": {
+          "type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true,
+          "items": { "enum": ["plugin", "workspace", "account"] }
+        },
         "permissions": {
-          "type": "array", "minItems": 1, "maxItems": 13, "uniqueItems": true,
+          "type": "array", "maxItems": 13, "uniqueItems": true,
           "items": { "enum": [
             "account.voices", "account.models", "account.usage",
             "model.text", "model.asr", "model.tts", "model.image",

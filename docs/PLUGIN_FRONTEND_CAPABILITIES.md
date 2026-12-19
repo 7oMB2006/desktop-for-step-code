@@ -19,11 +19,76 @@ host-created page instance and top-level origin, the current account revision,
 the conversation transport and its workspace. Declarations only give a page
 permission to ask. The trusted host owns approval and revocation. Closing or
 navigating the page, replacing the package or transport, and switching
-conversations destroys the old page authority. A new page can get read-only
-access without another prompt only for the same installed version, entry,
-account route and workspace. Revocation, account changes, replacement and
-Desktop restart clear those reusable grants. No paid or Agent write grant
-is reused by a new request.
+conversations destroys the old page authority. A live page is not proof of a
+user gesture. Agent writes always require separate confirmation.
+
+## Model Services candidate (not released)
+
+Minimum test host: the DFSC 1.0.5 **Model Services preview** with this extension;
+the version number alone is insufficient. No public minimum release is assigned.
+Users need a client update, plus an updated package for any new declaration or
+SDK call. Old clients may reject extended declarations. Keep a compatible package
+for old clients and check bridge methods before use.
+
+Both frontend kinds can add `storage: ["plugin", "workspace", "account"]`
+and/or `bindings: true` inside `host`. `permissions` remains required; it may
+be empty for a storage-only or bindings-only entry. Use `connectFrontendHost`
+from `examples/plugins/frontend-sdk/dfsc-frontend.mjs`:
+
+```js
+const host = await connectFrontendHost();
+const previous = await host.storage.read('workspace');
+await host.storage.write('workspace', previous.revision, { layout: 'compact' });
+const current = await host.bindings.read();
+// Only after the user asks to pause; the host confirms the change separately.
+await host.bindings.request({ revision: current.revision, mode: 'paused' });
+```
+
+Storage is installation-scoped. Each partition holds at most 128 flat scalar
+preferences (4,096 characters per string, 32 KiB per row, 128 rows and 512 KiB
+per installation). Four pending operations and 24 requests/second per installation
+are the limits. This is not a credential or authorization store. On `CONFLICT`
+read again and reconcile edits; never blindly retry. `QUOTA` means reduce data.
+Subscribe to `storage-changed`, `bindings-changed`, `permissions-changed` and
+`invalidated`. Re-read only the affected state. A binding proposal accepts
+`revision`, `mode`, `models` and `independentCapabilities` as applicable, never
+keys, tickets, paths or configuration fields. Independent settings must exist
+before proposing them. `INCOMPLETE` requires inspection in the host.
+
+`requestPermission(permission, model = '')` requests access without invoking
+a model. The host can rate-limit requests (`BUSY`); do not ask on startup.
+`context().permissions` reports read grants, not blanket paid access.
+For `model.text`, use a shared `textChoices[].selector` from the resolved
+context as `input.model`. In pool-aware clients (development, release minimum
+not yet established), select by `pool` (`auxiliary` or `decision`) and
+`selection` (`default` follows the pool default, `member` pins a member).
+`fixed` pins a shared resource independently of membership. On older clients
+without metadata, only `dfsc-auxiliary` is a known default. Never construct
+selectors, substitute a direct resource for a removed member or infer an
+entitlement from visibility. Jev is not a shared text model.
+
+```js
+const { textChoices = [] } = await host.context();
+const choice = textChoices.find(c => c.pool === 'decision' && c.selection === 'default');
+if (!choice) throw new Error('No shared decision text model');
+const reply = await host.begin('model.text', {
+  model: choice.selector, parameters: { messages: [{ role: 'user', content: promptText }] },
+}).result;
+```
+
+This returns text, not a validated decision. Re-read the catalog after a
+binding change. A removed member or changed default invalidates affected
+requests; a different destination needs its own authorization.
+
+The client may remember a read or model decision until quit or, only by
+explicit choice, across restarts. It checks installation, fingerprint, entry,
+workspace, caller, capability, actual account, endpoint, channel, region and
+model. A fresh installation or unverifiable update cannot reuse an old grant.
+Agent/MCP, background automation and frontend requests are distinct. Background
+work cannot prompt. Revocation cancels local work, not charges already incurred.
+User budgets are shared per installation and UTC day. Counts, reserved output
+tokens, measurable PCM WAV input seconds and synthesis characters are ceilings,
+not invoices. Unknown price information does not support a monetary allowance.
 
 Requests are bounded and replay checked before they can cross the host boundary.
 Abort and revocation stop local delivery and pending work; neither guarantees

@@ -53,6 +53,7 @@ try {
   const catalog = () => page.evaluate(() => window.desktop.capabilityCatalog());
   const installed = async () => (await catalog()).plugins.find(item => item.id === entry.name);
   const receipt = async () => (await json(join(root, 'desktop-plugins/installations.json'))).installations.find(item => item.id === entry.name);
+  const generation = async name => (await json(join(root, 'desktop-plugins/sources.json'))).sources.find(item => item.name === name)?.generation;
   const install = async name => {
     const item = (await catalog()).available.find(value => value.name === name);
     assert.ok(item?.package && !item.blocked);
@@ -83,6 +84,8 @@ try {
   assert.equal((await installed()).version, '0.2.0');
   await pick(next);
   await mutate({ action: 'marketplace-local', mode: 'bind', name: 'legacy' });
+  const legacyGeneration = await generation('legacy');
+  assert.match(legacyGeneration, /^[a-f0-9]{64}$/u);
   await mutate({ action: 'marketplace-update', name: 'legacy' });
   assert.equal((await installed()).version, '0.2.0');
   assert.equal((await installed()).update.version, '0.2.2');
@@ -132,6 +135,8 @@ try {
   const file = join(folder, 'step.plugin.json');
   await save(file, { id: 'sample-drop', name: 'Drop', version: '1.0.0' });
   await mutate({ action: 'marketplace-local', mode: 'scan' });
+  assert.match(await generation('local-plugins'), /^[a-f0-9-]{36}$/u);
+  assert.equal(await generation('legacy'), legacyGeneration);
   await install('sample-drop');
   await writeFile(file, '{');
   await assert.rejects(mutate({ action: 'marketplace-local', mode: 'scan' }));

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, FileText, X } from 'lucide-react';
+import { AttentionHighlight } from './AttentionHighlight';
 import type { SkillMigrationBridge, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from './skill-migration';
 
 export interface SkillReviewSelection { count: number; ready: SkillMigrationSelection[] | null }
@@ -57,8 +58,11 @@ export function SkillMigrationSettings({ bridge, language, scan, results, locked
         <span className="muted" role="status">{t(`已选 ${checked.length} / 50 · 已预览 ${checked.filter(item => reviews[item.id]).length}`, `${checked.length} / 50 selected · ${checked.filter(item => reviews[item.id]).length} reviewed`)}</span>
         {checked.length > 0 && <button type="button" className="icon-button import-clear" disabled={pending}
           aria-label={t('清空选择', 'Clear selection')} data-tooltip={t('清空选择', 'Clear selection')} onClick={() => setSelected(new Set())}><X size={14}/></button>}
-        {nextReview && <button type="button" className="review-flow-action" disabled={pending}
-          onClick={() => void act(() => review(nextReview.id))}><Eye size={15}/><span>{t('预览下一项', 'Review next')}</span></button>}
+        {nextReview && <AttentionHighlight>
+          <button type="button" disabled={pending} onClick={() => void act(() => review(nextReview.id))}>
+            <Eye size={15}/><span>{t('预览下一项', 'Review next')}</span>
+          </button>
+        </AttentionHighlight>}
       </div>
       <div className="import-candidates" aria-label={t('发现的 Skills', 'Discovered skills')}>
         {scan.candidates.map(item => <div className={`import-candidate${selected.has(item.id) ? ' is-selected' : ''}`} key={item.id}>

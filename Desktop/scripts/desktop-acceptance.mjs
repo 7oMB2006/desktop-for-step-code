@@ -23,12 +23,16 @@ async function verifyTarget(executablePath, args, cwd) {
     if (!(await stat(executable)).isFile()) throw new Error(unsupported);
     let main;
     if (executable !== electronBinary) {
-      if (basename(executable) !== appName || args.some(arg => !acceptedSwitch.test(arg))) throw new Error(unsupported);
+      const taskPreview = process.platform === 'win32' && basename(executable) === 'DFSC Runtime Tasks Preview.exe';
+      if ((!taskPreview && basename(executable) !== appName) || args.some(arg => !acceptedSwitch.test(arg))) throw new Error(unsupported);
       const archive = join(dirname(executable), process.platform === 'darwin' ? '../Resources/app.asar' : 'resources/app.asar');
       const { extractFile } = require('@electron/asar');
       const metadata = JSON.parse(extractFile(archive, 'package.json'));
-      if (metadata.name !== 'desktop-for-step-code' || metadata.main !== 'dist/main.cjs') throw new Error(unsupported);
+      if (metadata.name !== (taskPreview ? 'dfsc-runtime-tasks-preview' : 'desktop-for-step-code')
+          || metadata.main !== 'dist/main.cjs') throw new Error(unsupported);
       main = extractFile(archive, metadata.main);
+      if (taskPreview && (metadata.dfscTaskPreview !== true || metadata.dfscResidentPreview !== true
+          || !main.equals(await readFile(new URL('../dist/main.cjs', import.meta.url))))) throw new Error(unsupported);
     } else {
       const [entry, ...switches] = args;
       if (!entry || entry.startsWith('-') || switches.some(arg => !acceptedSwitch.test(arg))) throw new Error(unsupported);

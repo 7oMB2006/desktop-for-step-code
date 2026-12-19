@@ -28,13 +28,15 @@ import { parsePluginConfirmations, validPluginConfirmationBinding } from './plug
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 import type { HookInstallation } from '../src/hooks-contract';
 import { PluginWebuiServices } from './plugin-webui-service';
+import { backgroundPermission, type BackgroundSource } from './plugin-background';
 import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings, stepAudioConnectionChanged,
   stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
 import { catalystSettingsProtocol, catalystWebuiInput, projectCatalystSettings, supportsCatalystSettings } from './catalyst-webui-settings';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 
 type WebuiLaunch = { pluginId: string; instance: string; fingerprint: string; port: number; ticket: string;
-  url: string; title: string; host?: import('../src/plugin-frontend-capabilities.mjs').FrontendCapabilities };
+  url: string; title: string; backgroundSource?: BackgroundSource;
+  host?: import('../src/plugin-frontend-capabilities.mjs').FrontendCapabilities };
 type TargetAction<T> = (context: { catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
   descriptor: ConfigurationDescriptor; scope: PackageReadScope }) => Promise<T>;
 
@@ -67,8 +69,8 @@ export class CapabilityService {
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
     beforeFrontendReplacement?(id: string): void | Promise<void>;
-    onWebuiExit?(instance: string, port: number): void;
     onBindingsChanged?(instance: string, guest: boolean): void;
+    onWebuiExit?(instance: string, port: number, background?: BackgroundSource): void;
     beforeHookPluginChange?(pluginId?: string): void;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
@@ -442,9 +444,31 @@ export class CapabilityService {
     return this.enqueue(() => this.controlWebui(input.ref, input));
   }
   webuiOpen(ref: string) { return this.enqueue(() => this.controlWebui(ref)); }
+  managedTasks() { return this.webuiServices.managedTasks(); }
+  async managedTaskAction(taskId: string, action: 'stop' | 'restart', current = () => true): Promise<void> {
+    if (typeof taskId !== 'string' || !/^[0-9a-f-]{36}$/u.test(taskId) || (action !== 'stop' && action !== 'restart'))
+      throw new Error('capability:invalid-input');
+    return this.enqueue(async () => {
+      const identity = this.webuiServices.taskIdentity(taskId);
+      const catalog = await this.readCatalog();
+      const matches = catalog.plugins.filter(plugin => {
+        if (!plugin.package) return false;
+        const descriptor = this.library.referenceSnapshot(plugin.package.ref).descriptor;
+        return descriptor.kind === 'installed' && descriptor.provenance === 'recorded'
+          && descriptor.id === identity.id && descriptor.instance === identity.instance
+          && descriptor.fingerprint === identity.fingerprint && descriptor.root === identity.root;
+      });
+      if (matches.length !== 1 || !matches[0].package) throw new Error('capability:stale');
+      const ref = matches[0].package.ref;
+      let port: number | null = null;
+      if (action === 'restart') port = (await this.controlWebui(ref, { ref, action: 'status' })).customPort;
+      this.webuiServices.assertTask(taskId, identity);
+      await this.controlWebui(ref, action === 'stop' ? { ref, action } : { ref, action, port }, taskId, current);
+    });
+  }
   private controlWebui(ref: string): Promise<WebuiLaunch>;
-  private controlWebui(ref: string, input: PluginWebuiServiceAction): Promise<PluginWebuiServiceState>;
-  private async controlWebui(ref: string, input?: PluginWebuiServiceAction): Promise<WebuiLaunch | PluginWebuiServiceState> {
+  private controlWebui(ref: string, input: PluginWebuiServiceAction, taskId?: string, current?: () => boolean): Promise<PluginWebuiServiceState>;
+  private async controlWebui(ref: string, input?: PluginWebuiServiceAction, taskId?: string, current?: () => boolean): Promise<WebuiLaunch | PluginWebuiServiceState> {
     let started: string | undefined;
     try {
       return await this.withTarget(ref, false, async ({ plugin, descriptor }) => {
@@ -460,10 +484,12 @@ export class CapabilityService {
           : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
         const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          background: webui.host?.permissions.includes(backgroundPermission),
           settings: identity && protocol ? { protocol,
             request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
         if (input) {
-          const state = await this.webuiServices.control(target, input);
+          if (taskId) this.webuiServices.assertTask(taskId, target);
+          const state = await this.webuiServices.control(target, input, taskId, current);
           if (mayStart) started = instance;
           return state;
         }
@@ -476,7 +502,7 @@ export class CapabilityService {
         }
         if (!launched) throw new Error('capability:webui-offline');
         return { pluginId: id, instance, fingerprint, port: launched.port, ticket: launched.ticket, title: plugin.name,
-          host: webui.host,
+          host: webui.host, backgroundSource: launched.backgroundSource,
           url: `http://127.0.0.1:${launched.port}${webui.path}` };
       });
     } catch (error) {

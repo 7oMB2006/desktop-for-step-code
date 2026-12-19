@@ -104,11 +104,11 @@
           "items": { "enum": ["plugin", "workspace", "account"] }
         },
         "permissions": {
-          "type": "array", "maxItems": 12, "uniqueItems": true,
+          "type": "array", "maxItems": 13, "uniqueItems": true,
           "items": { "enum": [
             "account.voices", "account.models", "account.usage",
             "model.text", "model.asr", "model.tts", "model.image",
-            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend"
+            "agent.message", "agent.task", "agent.files", "agent.context", "agent.frontend", "appearance.background.apply"
           ] }
         }
       }
@@ -144,7 +144,12 @@
           "items": { "enum": ["sidebar", "window", "floating"] }
         },
         "floating": { "$ref": "#/definitions/floatingFrontend" },
-        "host": { "$ref": "#/definitions/frontendHost" }
+        "host": {
+          "allOf": [
+            { "$ref": "#/definitions/frontendHost" },
+            { "properties": { "permissions": { "not": { "contains": { "const": "appearance.background.apply" } } } } }
+          ]
+        }
       },
       "if": { "properties": { "surfaces": { "contains": { "const": "floating" } } } },
       "then": { "required": ["floating"], "not": { "required": ["host"] } },

@@ -1,7 +1,10 @@
 # Platform port coordination
 
-Windows x64 and macOS Apple Silicon ship together from the same Desktop commit
-and native runtime pin starting with v1.0.0. See the [release checklist](RELEASE.md)
+Windows x64 leads development and normally ships first. The Mac agent owns
+adaptation, native verification, PRs and delivery for macOS Apple Silicon.
+Mac may skip versions, but does not lead the version sequence. A shared version
+requires the same tag, Desktop commit and runtime pin, not simultaneous publication
+unless the change requires joint validation. See the [release checklist](RELEASE.md)
 and [macOS build guide](MACOS.md) for current work. Keep ownership boundaries in
 place: do not overwrite another platform's branch or import the separate Linux
 port implicitly.

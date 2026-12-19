@@ -1,0 +1,7 @@
+{
+  "feature": "desktop-background-task-rpc-v1",
+  "baseTree": "59f4d75e03ec44093aeefe95030977050f7ddffe",
+  "patchFile": "desktop-tasks.patch",
+  "patchSha256": "188f8024a28589f04deabab57b31ce53891669a614686afed48a85915488da44",
+  "patchedTree": "f6f50b3c2fb923cd86ee8b13dad3f30967fd2edb"
+}

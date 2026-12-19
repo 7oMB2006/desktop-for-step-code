@@ -22,7 +22,7 @@ await writeFile(join(profile, 'preferences.json'), JSON.stringify({
 }));
 // Dictation uses loopback ASR, not StepPage. An absent bundle path alone does
 // not disable the native macOS managed MCP declaration.
-await writeFile(join(root, 'config.toml'), 'defaultProvider = "step"\ndefaultModel = "step-5-preview"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+await writeFile(join(root, 'config.toml'), 'defaultProvider = "step"\ndefaultModel = "step-5"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
 // Loop a voiced PCM fixture so short recordings do not depend on the default
 // fake microphone's timing and actually exercise ASR rather than silent discard.
 const microphone = join(profile, 'microphone.wav');
@@ -57,10 +57,10 @@ const server = createServer(async (request, response) => {
       return;
     }
     if (url.pathname.endsWith('/models')) {
-      response.end(JSON.stringify({ data: [{ id: 'step-5-preview', name: 'Offline fixture' }] })); return;
+      response.end(JSON.stringify({ data: [{ id: 'step-5', name: 'Offline fixture' }] })); return;
     }
     if (url.pathname.includes('/models/')) {
-      response.end(JSON.stringify({ id: 'step-5-preview', enable_reason: false, reasoning_effort_support_list: ['off'] })); return;
+      response.end(JSON.stringify({ id: 'step-5', enable_reason: false, reasoning_effort_support_list: ['off'] })); return;
     }
     if (url.pathname.endsWith('/accounts')) {
       response.end(JSON.stringify({ object: 'account', type: 'prepaid', balance: 12 })); return;
@@ -103,7 +103,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 // The real login below installs the Plan endpoint only after transport isolation.
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { step: {
   baseUrl: `${base}/v1`, api: 'openai-completions',
-  models: [{ id: 'step-5-preview', name: 'Offline fixture', contextWindow: 32768, maxTokens: 1024 }],
+  models: [{ id: 'step-5', name: 'Offline fixture', contextWindow: 32768, maxTokens: 1024 }],
 } } }));
 const preload = join(profile, 'loopback.cjs'), entry = join(profile, 'entry.cjs');
 await writeFile(preload, `

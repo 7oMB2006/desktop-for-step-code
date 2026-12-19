@@ -1,0 +1,7 @@
+{
+  "feature": "desktop-cli-task-jobs-v1",
+  "baseTree": "9284253d5cc04dc2fb4c53383afcb5fc83de1a9c",
+  "patchedTree": "d627c7b30f7d282891e01b831fd2134092c760fa",
+  "patchFile": "desktop-cli-task-jobs.patch",
+  "patchSha256": "f06c1f5b417b460da5ae33ca2fde00919ec664ff0532059c326209f3475a46de"
+}

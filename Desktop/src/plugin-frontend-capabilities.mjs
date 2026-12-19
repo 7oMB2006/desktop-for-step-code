@@ -3,6 +3,7 @@ export const FRONTEND_PERMISSIONS = Object.freeze([
   'account.voices', 'account.models', 'account.usage',
   'model.text', 'model.asr', 'model.tts', 'model.image',
   'agent.message', 'agent.task', 'agent.files', 'agent.context', 'agent.frontend',
+  'appearance.background.apply',
 ]);
 
 export function frontendPermission(value) {

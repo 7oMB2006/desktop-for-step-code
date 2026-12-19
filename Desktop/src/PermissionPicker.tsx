@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Goal, Hand, ShieldAlert, ShieldCheck, Shield, Lightbulb, Network, ScanLine } from 'lucide-react';
 import type { PermissionPreset } from './contracts';
 import { emptyLaunch, type LaunchMode, type LaunchState } from './launch-state';
+import { AttentionHighlight } from './AttentionHighlight';
 
 const presets: { id: PermissionPreset; zh: string; en: string; descriptionZh: string; descriptionEn: string }[] = [
   { id: 'ask', zh: '请求批准', en: 'Ask', descriptionZh: '写入与命令执行先确认', descriptionEn: 'Confirm writes and commands' },
@@ -50,14 +51,16 @@ export function PermissionPicker({ preset, language, disabled, supported, prepar
   const active = presets.find(item => item.id === preset);
   const ActiveIcon = onReview ? Hand : preset ? icons[preset] : Shield;
   return <div className="permission-picker" ref={root}>
-    <button ref={trigger} type="button" className={`permission-trigger${onReview ? ' permission-review' : preset ? ` permission-${preset}` : ''}`}
-      aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open && !disabled && supported}
-      aria-label={onReview ? (zh ? '处理审批' : 'Review approval') : (zh ? '访问权限' : 'Access permissions')}
-      data-tooltip={!onReview && !supported ? preparing ? (zh ? '等待会话就绪' : 'Waiting for conversation')
-        : (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
-      disabled={disabled || (!onReview && (!supported || pending))} onClick={() => onReview ? onReview() : setOpen(value => !value)}>
-      <ActiveIcon size={16}/><span>{onReview ? (zh ? '处理审批' : 'Review approval') : active ? (zh ? active.zh : active.en) : (zh ? '访问权限' : 'Permissions')}</span>
-    </button>
+    <AttentionHighlight active={Boolean(onReview)} variant="content">
+      <button ref={trigger} type="button" className={`permission-trigger${!onReview && preset ? ` permission-${preset}` : ''}`}
+        aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open && !disabled && supported}
+        aria-label={onReview ? (zh ? '处理审批' : 'Review approval') : (zh ? '访问权限' : 'Access permissions')}
+        data-tooltip={!onReview && !supported ? preparing ? (zh ? '等待会话就绪' : 'Waiting for conversation')
+          : (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
+        disabled={disabled || (!onReview && (!supported || pending))} onClick={() => onReview ? onReview() : setOpen(value => !value)}>
+        <ActiveIcon size={16}/><span>{onReview ? (zh ? '处理审批' : 'Review approval') : active ? (zh ? active.zh : active.en) : (zh ? '访问权限' : 'Permissions')}</span>
+      </button>
+    </AttentionHighlight>
     {open && !disabled && supported && !onReview && <div className="permission-menu" role="menu" aria-label={zh ? '访问权限' : 'Access permissions'}
       onKeyDown={event => {
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];

@@ -203,7 +203,10 @@ async function dispatch(message) {
       // Custom-provider availability must not suppress the official offline fallback.
       const catalog = available.some(model => model.provider === upstream.STEP_PROVIDER_ID) ? available
         : [...available, ...registry.getAll().filter(model => model.provider === upstream.STEP_PROVIDER_ID)];
-      const models = catalog.map(model => {
+      const official = upstream.STEP_PROVIDER_ID;
+      const login = upstream.readStepLoginCredential(authPath);
+      const plan = login?.type === 'oauth' && ['step', 'step_plan', 'step_plan_oversea'].includes(login.profile ?? 'step_plan');
+      const models = catalog.filter(model => !plan || model.provider !== official || model.id !== 'step-5-preview').map(model => {
         const { id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens } = model;
         return {
           id, provider, name, reasoning, input, contextWindow, maxTokens,
@@ -215,8 +218,13 @@ async function dispatch(message) {
         };
       });
       const provider = settings.getDefaultProvider() ?? upstream.STEP_DEFAULT_PROVIDER;
-      const id = settings.getDefaultModel() ?? upstream.STEP_DEFAULT_MODEL;
-      const model = models.find(model => model.provider === provider && model.id === id) ?? models[0] ?? { id, provider, name: id };
+      const configured = settings.getDefaultModel();
+      // v018 still defaults to Preview. Never migrate an explicit selection to another billing provider.
+      const retired = provider === official && plan && (!configured || configured === 'step-5-preview');
+      const id = retired ? 'step-5' : configured ?? upstream.STEP_DEFAULT_MODEL;
+      const model = models.find(model => model.provider === provider && model.id === id)
+        ?? (retired ? undefined : models[0])
+        ?? { id, provider, name: id };
       const requested = settings.getDefaultThinkingLevel() ?? 'medium';
       return {
         models,
@@ -281,6 +289,7 @@ async function dispatch(message) {
       try {
         let apiKey = message.key;
         let uid;
+        let accountSession;
         if (profile.credentialSource === 'browser') {
           const credential = await upstream.loginStepOAuth({
             signal: login.signal,
@@ -288,11 +297,17 @@ async function dispatch(message) {
             onDeviceCode: () => {}, onPrompt: async () => '', onSelect: async () => undefined,
           }, { apiBaseUrl: profile.baseUrl, authBaseUrl: profile.authBaseUrl, env: process.env });
           apiKey = credential.access; uid = credential.uid;
+          if (desktopAuth && message.includeSession && credential.login && upstream.buildStepLoginState
+            && profile.authBaseUrl === upstream.resolveStepLoginProfiles({}).find(p => p.id === profile.id)?.authBaseUrl) {
+            accountSession = upstream.buildStepLoginState(credential.login, profile.id);
+          }
         }
         if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('API key is required');
         await upstream.writeStepLoginCredential({ authPath, profile: profile.id, apiKey, uid });
         stepModelCache = undefined;
-        return desktopAuth ? upstream.readDesktopAuthData() : null;
+        if (!desktopAuth) return null;
+        const credentials = upstream.readDesktopAuthData();
+        return message.includeSession ? { credentials, accountSession } : credentials;
       } finally { login = undefined; }
     }
     case 'refresh_allowance_credential': {

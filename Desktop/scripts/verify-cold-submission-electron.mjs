@@ -1,4 +1,5 @@
 import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
+import { expandSidebarFixture } from './expand-sidebar-fixture.mjs';
 import assert from 'node:assert/strict';
 import { _electron as electron } from 'playwright';
 import { createServer } from 'node:http';
@@ -114,7 +115,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false',
     '[mcp_servers.held_fixture]', `command = ${JSON.stringify(node)}`, `args = ${JSON.stringify([probe, scratch])}`, 'enabled = true',
   ].join('\n'));
-  for (const id of ['A', 'B', 'C', 'D', 'E', 'F', 'G']) {
+  const sessionIds = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+  for (const id of sessionIds) {
     const session = `cold-${id.toLowerCase()}`, timestamp = new Date().toISOString();
     const modelId = ['B', 'G'].includes(id) ? gpt : 'model-a', thinkingLevel = id === 'B' ? 'high' : 'low';
     const provider = id === 'B' ? targetProvider : id === 'G' ? unnamedProvider : 'fixture';
@@ -404,6 +406,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.ok(maxDelta <= 2, `Transcript moved ${maxDelta}px at handoff: ${JSON.stringify(frames.slice(-15))}`);
     handoffs.push({ id, mode: follow ? 'tail' : 'anchor', maxDelta, frames });
   }
+  await expandSidebarFixture(page, sessionIds.length);
   phase = 'cold enter, rapid repeat';
   await selectGate('A');
   await clickNav('A'); await trigger('enter', 'TOKEN-COLD-A');

@@ -42,7 +42,7 @@ const bvrEnv = join(bvrRuntime, '.env');
 const marketplace = 'resident-host-fixture';
 const key = 'isolated-resident-fixture-account';
 const plugins = [
-  { id: 'bilibili-video-research', consumer: 'bvr', capability: 'model.text', model: 'step-5-preview' },
+  { id: 'bilibili-video-research', consumer: 'bvr', capability: 'model.text', model: 'step-3.7-flash' },
   { id: 'dfsc-stepaudio', consumer: 'stepaudio', capability: 'model.tts', model: 'stepaudio-2.5-tts' },
 ];
 const [bvr, audio] = plugins;
@@ -284,7 +284,7 @@ try {
     network: { mode: 'direct', proxyUrl: '' },
   }));
   await writeFile(join(root, 'config.toml'), [
-    'defaultProvider = "step"', 'defaultModel = "step-5-preview"', '[telemetry]', 'enabled = false',
+    'defaultProvider = "step"', 'defaultModel = "step-3.7-flash"', '[telemetry]', 'enabled = false',
     '[mcp_servers.steppage__steppage]', 'enabled = false', '',
   ].join('\n'));
   await writeFile(join(root, 'plugins/.stepcode-preinstalled'), '["steppage"]');
@@ -331,9 +331,9 @@ try {
       assert.equal(request.headers.authorization, `Bearer ${key}`);
       response.setHeader('content-type', 'application/json');
       if (url.pathname.endsWith('/models')) {
-        response.end(JSON.stringify({ data: [{ id: 'step-5-preview', name: 'Offline fixture model', context_window: 256000 }] }));
+        response.end(JSON.stringify({ data: [{ id: 'step-3.7-flash', name: 'Offline fixture model', context_window: 256000 }] }));
       } else if (url.pathname.includes('/models/')) {
-        response.end(JSON.stringify({ id: 'step-5-preview', enable_reason: false, reasoning_effort_support_list: ['off'] }));
+        response.end(JSON.stringify({ id: 'step-3.7-flash', enable_reason: false, reasoning_effort_support_list: ['off'] }));
       } else if (url.pathname.endsWith('/accounts')) {
         response.end(JSON.stringify({ object: 'account', type: 'prepaid', balance: 12 }));
       } else {
@@ -341,7 +341,7 @@ try {
         let raw = '';
         for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 512 * 1024); }
         const body = JSON.parse(raw);
-        assert.equal(body.model, 'step-5-preview');
+        assert.equal(body.model, 'step-3.7-flash');
         if (body.stream === true) {
           const text = JSON.stringify(body.messages.at(-1).content);
           const session = sessions.find(item => text.includes(item.prompt));

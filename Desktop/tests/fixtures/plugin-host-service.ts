@@ -63,7 +63,7 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
     changing: false, transportAllowed: true, approved: true, confirmations: [] as string[],
     confirm: undefined as ((signal?: AbortSignal) => Promise<boolean>) | undefined };
   const worker = { id: randomUUID(), cwd: root, status: 'connected', state: { sessionId: randomUUID(),
-    model: { provider: 'step', id: options.model ?? 'step-5-preview', input: ['text', 'image'] } },
+    model: { provider: 'step', id: options.model ?? 'step-3.7-flash', input: ['text', 'image'] } },
     rpc: { request: async () => worker.state } } as unknown as SessionRuntime;
   const pool = { workers: new Map([[worker.id, worker]]), activeId: worker.id,
     confirm: async (_worker: SessionRuntime, _title: string, message: string, signal?: AbortSignal) => {
@@ -78,7 +78,7 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
   const store = new PluginHostBindingStore(root);
   const account = pluginHostAccount(state.auth)!.binding;
   const models: PluginHostModels = Object.fromEntries((options.capabilities ?? ['model.text']).map(id =>
-    [id, id === 'model.asr' ? STEP_ASR_MODEL : id === 'model.tts' ? STEP_TTS_MODEL : options.model ?? 'step-5-preview']));
+    [id, id === 'model.asr' ? STEP_ASR_MODEL : id === 'model.tts' ? STEP_TTS_MODEL : options.model ?? 'step-3.7-flash']));
   if (options.configured !== false) await store.select(descriptor, { revision: 'unconfigured', mode: 'follow', account, models });
   const policies = new PluginPermissions(root);
   if (options.policies) await policies.load();

@@ -36,6 +36,7 @@ export const acceptanceGroups = {
     'verify-plugin-surfaces-electron.mjs',
     'verify-plugin-frontends.mjs',
     'verify-external-connectors.mjs',
+    'verify-provider-review.mjs',
     // Both source and package rounds exercise their own built browser assets.
     'verify-web-remote.mjs',
     'verify-plugin-input-mcp.mjs',
@@ -68,6 +69,7 @@ export const acceptanceGroups = {
     'verify-archived-sessions.mjs',
     'verify-auth-vault.mjs',
     'verify-account-settings.mjs',
+    'verify-step-plan-retirement.mjs',
     'verify-usage-account.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',
@@ -182,6 +184,12 @@ export const localOnly = [
   'verify-cron-management.mjs',
   // Requires an unpacked Windows installer build, not the Windows source runner.
   'verify-v018-process-electron.mjs',
+  // Require the separately replayed task overlays, not the standard v018 payload.
+  // See docs/RUNTIME_TASK_SETTINGS.md for the Windows Job and native Mac inputs.
+  'verify-macos-task-candidate.mjs',
+  'verify-managed-runtime-tasks-ui.mjs',
+  'verify-provider-lifecycle.mjs',
+  'verify-runtime-tasks-ui.mjs',
   // The opt-in resident overlay and its Job helper are intentionally not in
   // the regular candidate. These runners take explicit preview/control paths
   // or the two recorded Windows packages for the daily opt-in and rollback.
@@ -216,6 +224,9 @@ export const localOnly = [
   'verify-managed-stepaudio-webui.mjs',
   // Actual pinned marketplace payloads; verified separately from the broker/unit fixtures.
   'verify-plugin-frontend-capabilities.mjs',
+  // Requires a real local Steam Workshop library and an explicit source build.
+  // CI protocol tests cover offer validation, Range and owned snapshot recovery.
+  'verify-plugin-background.mjs',
   // Independent candidate packages and native menus require isolated CI or approved foreground.
   'verify-plugin-broker-workflows.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.

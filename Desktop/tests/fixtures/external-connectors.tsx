@@ -32,6 +32,7 @@ window.externalFixture = {
   release: () => release?.(), copied: '',
 };
 const bridge = {
+  platform: params.get('platform') === 'mac' ? 'darwin' : 'win32',
   remoteState: async () => ({ revision: 1, status: 'idle', approvalReady: false, sessions: [], projects: [] }),
   onEvent: () => () => {},
   copyText: async (text: string) => { window.externalFixture.copied = text; },

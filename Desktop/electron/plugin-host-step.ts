@@ -49,6 +49,10 @@ export class StepPluginHostProvider implements HostProvider {
     private auth: () => Record<string, unknown>, private changing: () => boolean,
     private request: typeof fetch = fetch,
     private recordImageFailure?: (details: ImageFailureDiagnostic) => void | Promise<void>) {}
+  invalidateAccount() {
+    this.salt = randomBytes(32);
+    this.accounts = new WeakMap();
+  }
   private selection() {
     const selected = !this.changing() && pluginHostAccount(this.auth());
     if (selected && sharedStepAccount(this.auth(), { ...selected.binding, accountId: selected.binding.id })) return selected;
@@ -125,7 +129,7 @@ export class StepPluginHostProvider implements HostProvider {
     const selection = this.accounts.get(snapshot);
     if (!selection || !this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
     const reason = await checkStep5Catalog(selection.account, this.request, signal);
-    if (!this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
+    if (this.accounts.get(snapshot) !== selection || !this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
     return reason ? Object.fromEntries(candidates.map(item => [item.id, reason])) : {};
   }
   async invoke(snapshot: HostProviderSnapshot, invocation: Invocation, signal: AbortSignal,
@@ -135,7 +139,7 @@ export class StepPluginHostProvider implements HostProvider {
       return invokeText(this.auth(), snapshot.textChoice, invocation, this.request, signal);
     }
     const selection = this.accounts.get(snapshot);
-    if (!selection) return fail('STALE_CONTEXT');
+    if (!selection || !this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
     const { account } = selection;
     const supported = snapshot.capabilities.find(item => item.id === invocation.capability && item.available);
     if (!supported?.model) return fail('CAPABILITY_UNAVAILABLE');
@@ -148,8 +152,8 @@ export class StepPluginHostProvider implements HostProvider {
       if (reason) return fail(step5CatalogCode(reason));
       if (revalidate) {
         await revalidate();
-        if (!this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
       }
+      if (this.accounts.get(snapshot) !== selection || !this.select(this.ticket(selection))) return fail('STALE_CONTEXT');
     }
     if (invocation.capability === 'model.tts')
       return synthesizeStepSpeech(account, invocation.input, signal, this.request, supported.model);

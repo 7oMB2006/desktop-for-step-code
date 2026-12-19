@@ -47,7 +47,10 @@ try {
   };
   const bind = async (label, channel, id) => {
     await pick(source(label), channel);
-    await pick(model(label), id);
+    await model(label).click();
+    if (label === '文本')
+      assert.equal(await page.getByRole('menuitemradio', { name: 'step-5-preview', exact: true }).count(), channel === 'Step Plan' ? 0 : 1);
+    await page.getByRole('menuitemradio', { name: id, exact: true }).click();
   };
   assert.equal(await save.isDisabled(), true);
   assert.equal(await api.isDisabled(), true, 'A Plan account is not a metered account');
@@ -63,9 +66,9 @@ try {
   await tts.click();
   assert.equal(await page.getByRole('menuitemradio', { name: /stepaudio-3-tts.*当前渠道未确认支持/ }).isDisabled(), true);
   await page.getByRole('menuitemradio', { name: 'stepaudio-2.5-tts', exact: true }).click();
-  await bind('文本', 'Step Plan', 'step-5-preview');
-  await bind('视频理解', 'Step Plan', 'step-5-preview');
-  await bind('图片理解', 'Step Plan', 'step-5-preview');
+  await bind('文本', 'Step Plan', 'step-3.7-flash');
+  await bind('视频理解', 'Step Plan', 'step-3.7-flash');
+  await bind('图片理解', 'Step Plan', 'step-3.7-flash');
   await bind('语音识别', 'Step Plan', 'stepaudio-2.5-asr');
   assert.match(await tts.innerText(), /stepaudio-2\.5-tts/);
   await page.screenshot({ path: `${output}/follow-unsaved.png` });
@@ -137,9 +140,9 @@ try {
   assert.equal(await form.locator('.pc-host-approved').count(), 0);
   await api.click();
   assert.match(await source('语音合成').innerText(), /不使用/, 'Changing billing channel cannot reuse a route silently');
-  await bind('文本', '开放平台 API', 'step-5-preview');
-  await bind('视频理解', '开放平台 API', 'step-5-preview');
-  await bind('图片理解', '开放平台 API', 'step-5-preview');
+  await bind('文本', '开放平台 API', 'step-3.7-flash');
+  await bind('视频理解', '开放平台 API', 'step-3.7-flash');
+  await bind('图片理解', '开放平台 API', 'step-3.7-flash');
   await bind('语音识别', '开放平台 API', 'stepaudio-2.5-asr');
   await bind('语音合成', '开放平台 API', 'stepaudio-2.5-tts');
   await save.click();
@@ -296,7 +299,7 @@ try {
   assert.equal(await plan.getAttribute('aria-checked'), 'true');
   assert.equal(await independent.getAttribute('aria-checked'), 'true');
   assert.equal(await api.isDisabled(), true, 'The other official channel still requires a connected account');
-  await bind('文本', 'Step Plan', 'step-5-preview');
+  await bind('文本', 'Step Plan', 'step-3.7-flash');
   await source('视频理解').click();
   assert.equal(await page.getByRole('menuitemradio', { name: '独立配置', exact: true }).isDisabled(), true);
   await page.keyboard.press('Escape');
@@ -308,7 +311,7 @@ try {
   await form.getByRole('status').filter({ hasText: '待重启会话' }).waitFor();
   const routed = (await page.evaluate(() => window.pluginHostTest.snapshot())).value;
   assert.deepEqual(routed.independentCapabilities, ['model.asr']);
-  assert.deepEqual(routed.models, { 'model.text': 'step-5-preview' });
+  assert.deepEqual(routed.models, { 'model.text': 'step-3.7-flash' });
   assert.equal(routed.mode, 'routed');
   await page.getByRole('button', { name: '重启当前会话', exact: true }).click();
   await form.getByText('插件独立直连', { exact: true }).waitFor();
@@ -351,7 +354,7 @@ try {
   await form.getByRole('status').filter({ hasText: '当前会话已连接' }).waitFor();
   assert.equal(await form.getByText('首次调用需确认', { exact: true }).count(), 0);
   assert.equal(await form.locator('.pc-host-route-state').getByText('未启用', { exact: true }).count(), 5);
-  await bind('文本', 'Step Plan', 'step-5-preview');
+  await bind('文本', 'Step Plan', 'step-3.7-flash');
   await pick(source('语音识别'), '独立配置');
   await page.evaluate(() => window.pluginHostTest.channel('api'));
   await form.getByRole('button', { name: '刷新宿主状态', exact: true }).click();

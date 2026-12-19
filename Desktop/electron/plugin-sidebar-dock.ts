@@ -9,6 +9,7 @@ type DockTab = PluginSidebarSnapshot['tabs'][number] & {
   owner: string;
   view: WebContentsView;
   ready: boolean;
+  presentation?: object;
   managedTarget?: { fingerprint: string; port: number };
 };
 
@@ -75,6 +76,14 @@ export class PluginSidebarDock {
           ({ id, installationId, entry, title, loading, error, ...(managedTarget && { managed: true as const }),
             ...(hostPermissions && { hostPermissions }) })),
     };
+  }
+
+  visiblePresentation(id: string) {
+    this.sync();
+    const tab = this.tabs.get(id);
+    if (!this.disposed && this.bounds && this.selected.get(this.owner) === id && tab?.managedTarget
+      && tab.ready && !tab.loading && !tab.error && !tab.view.webContents.isDestroyed() && tab.view.getVisible())
+      return tab.presentation;
   }
 
   async openWebui(expected: number, target: { instance: string; fingerprint: string; port: number; url: string;
@@ -285,6 +294,7 @@ export class PluginSidebarDock {
           tab.view.setBounds(bounds);
       }
       if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
+      tab.presentation = visible && !tab.loading ? tab.presentation ?? {} : undefined;
     }
   }
 }

@@ -95,7 +95,7 @@ export interface RuntimeSummary { runtimeId: string; sessionId: string; cwd: str
 export interface Preferences { themeMotion?: boolean; themeBrightness?: number; stellarTaskMap?: boolean }
 export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
-export interface Snapshot { providerApplyFailed?: boolean }
+export interface Snapshot { providerApplyFailed?: boolean; providerUpdate?: import('./runtime-tasks').ProviderUpdate }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
 export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
 export interface Preferences {
@@ -106,7 +106,14 @@ export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWo
 export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
-export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
+export interface AccountIdentity {
+  userId: string; profile: 'step_plan' | 'step_plan_oversea';
+  nickname?: string; avatarDataUrl?: string;
+}
+export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string;
+  identity?: AccountIdentity;
+  savedChannel?: { profile: string; revision: string; userId?: string };
+  sessionStatus?: 'missing' | 'present' | 'needs-refresh' }
 export interface McpServer { command?: string; args?: string[]; url?: string; cwd?: string; enabled?: boolean; configuredSecrets?: string[] }
 export type SiteIssue = 'setup' | 'disabled' | 'configuration' | 'authorization' | 'unavailable' | 'invalid-response' | 'not-found' | 'preview';
 export type SiteResult<T> = { ok: true; value: T } | { ok: false; issue: SiteIssue };
@@ -242,8 +249,12 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   customBackgroundState(): Promise<import('./custom-background').CustomBackgroundState>;
   customBackgroundImage(revision: string): Promise<import('./theme-packs').ThemeImage>;
   customBackgroundImport(): Promise<import('./custom-background').CustomBackgroundState | null>;
-  customBackgroundSave(input: { patch: Partial<import('./custom-background').BackgroundOptions> }): Promise<import('./custom-background').CustomBackgroundState>;
+  customBackgroundSave(input: { patch: Partial<import('./custom-background').BackgroundOptions>; pluginRevision?: string }): Promise<import('./custom-background').CustomBackgroundState>;
   customBackgroundRemove(): Promise<import('./custom-background').CustomBackgroundState>;
+  pluginBackgroundImage?(revision: string): Promise<import('./theme-packs').ThemeImage>;
+  pluginBackgroundFailed?(revision: string): Promise<boolean>;
+  pluginBackgroundRestore?(revision: string): Promise<import('./custom-background').CustomBackgroundState>;
+  pluginBackgroundVisible?(): Promise<boolean>;
   capabilityMutate(input: import('./capabilities').CapabilityMutation): Promise<import('./capabilities').CapabilityResult>;
   capabilityImportSkill(): Promise<import('./capabilities').CapabilityResult | null>;
   bvrConfiguration(): Promise<import('./bvr-settings').BvrConfiguration>;
@@ -285,6 +296,10 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   workflows(runtimeId: string, sessionId: string): Promise<import('./workflow-catalog').WorkflowCatalog>;
   clm(runtimeId: string, entryId?: string): Promise<import('./clm').ClmSnapshot>;
   clmAction(runtimeId: string, sessionId: string, action: import('./clm').ClmAction, guidance?: string): Promise<void>;
+  runtimeTasks(): Promise<import('./runtime-tasks').RuntimeTaskReport>;
+  managedTaskAction(taskId: string, action: 'stop' | 'restart'): Promise<void>;
+  runtimeTaskAction(target: import('./runtime-tasks').RuntimeTaskTarget, action: import('./runtime-tasks').RuntimeTaskAction): Promise<{ logs?: string }>;
+  retryProviderSettings(): Promise<Snapshot>;
   rightPanelWidthMenu(selected: 'standard' | 'wide' | 'fullscreen', position: { x: number; y: number }): Promise<'standard' | 'wide' | 'fullscreen' | undefined>;
   browserList(): Promise<BrowserSnapshot>;
   browserCreate(address?: string, context?: number): Promise<BrowserSnapshot>;
@@ -371,8 +386,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   revokePluginSubagentRole(runtimeId: string, sessionId: string, roleId: string): Promise<void>;
   saveSubagentRole(role: import('./subagent-role-models').SubagentRole, model: import('./subagent-role-models').SubagentRoleModel | null): Promise<import('./subagent-role-models').SubagentRoleModels>;
   saveCompactionSettings(update: import('./compaction-settings').CompactionSettingsUpdate): Promise<import('./compaction-settings').CompactionSettings>;
-  accountAllowance(refresh?: boolean): Promise<import('./account-allowance').AccountAllowance>;
-  cancelAccountAllowance(): Promise<void>;
+  accountAllowance(refresh?: boolean, savedRevision?: string): Promise<import('./account-allowance').AccountAllowance>;
+  cancelAccountAllowance(savedRevision?: string): Promise<void>;
   estimateSettings(): Promise<import('./usage-estimates').EstimateSettings>;
   usageOverview(): Promise<import('./usage-overview').UsageOverview>;
   setEstimateRules(rules: import('./usage-estimates').EstimateRules, accountRef: string): Promise<import('./usage-estimates').EstimateSettings>;
@@ -382,6 +397,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   cancelProviderTest(): Promise<void>;
   deleteProvider(id: string): Promise<Snapshot>;
   login(profile: string, key?: string): Promise<import('./account-remote').AccountChangeResult>;
+  savedChannel(action: 'activate' | 'forget', revision: string): Promise<import('./account-remote').AccountChangeResult>;
   cancelLogin(): Promise<void>;
   logout(): Promise<import('./account-remote').AccountChangeResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;

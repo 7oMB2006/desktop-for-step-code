@@ -40,3 +40,9 @@ export function withPluginHostAccount(next: Record<string, unknown>, previous?: 
   };
   return result;
 }
+
+// Only restore a binding from the encrypted vault for the exact saved credential.
+export function savedHostIdentity(step: unknown, stored: unknown, normalized = step) {
+  const id = storedIdentity({ step, [PLUGIN_HOST_ACCOUNT_FIELD]: stored });
+  return { id: id ?? fingerprint(randomUUID()), credential: fingerprint(normalized) };
+}

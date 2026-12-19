@@ -3,6 +3,7 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
+import { RuntimeTasksView } from './RuntimeTasksView';
 import { runtimeExecutionSetting, searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
 import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-view';
@@ -63,6 +64,7 @@ import { WorkingIndicator } from './WorkingIndicator';
 import { ModelEffortPicker, type ModelEffortPreview } from './ModelEffortPicker';
 import { unconfirmedModelName } from './model-display-name';
 import { PermissionPicker } from './PermissionPicker';
+import { AttentionHighlight } from './AttentionHighlight';
 import { LaunchStatus } from './LaunchStatus';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
 import { goalCompletionResponse } from './launch-state';
@@ -228,7 +230,8 @@ function ExtensionSelectOptions({ options, labels, requestId, language, onSelect
       label={language === 'zh' ? '滚动选项' : 'Scroll options'} className="extension-select-scroll-track" compact/>
   </div>;
 }
-function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel }: {
+function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel, panel }: {
+  panel: string | null;
   message: string; path?: string; error?: string; actions: React.ReactNode; onDismiss: () => void; dismissLabel: string;
 }) {
   const banner = useRef<HTMLDivElement>(null);
@@ -236,14 +239,21 @@ function ConversationErrorBanner({ message, path, error, actions, onDismiss, dis
     const element = banner.current;
     const app = element?.closest<HTMLElement>('.app');
     if (!element || !app) return;
-    // The inspector surfaces sit outside the conversation's normal layout.
-    const reserveSpace = () => app.style.setProperty('--conversation-alert-space',
-      element.offsetHeight ? `${element.offsetTop + element.offsetHeight + 4}px` : '0px');
+    const surface = app.querySelector<HTMLElement>('.right-inspector-surface:not([aria-hidden="true"]):not(.is-closing)');
+    const reserveSpace = () => {
+      const overlaps = !surface || element.getBoundingClientRect().right > surface.getBoundingClientRect().left;
+      const space = overlaps && element.offsetHeight ? `${element.offsetTop + element.offsetHeight + 4}px` : '0px';
+      if (app.style.getPropertyValue('--conversation-alert-space') !== space)
+        app.style.setProperty('--conversation-alert-space', space);
+    };
     const observer = new ResizeObserver(reserveSpace);
     reserveSpace();
     observer.observe(element);
+    if (surface) observer.observe(surface);
+    if (element.parentElement) observer.observe(element.parentElement);
+    observer.observe(app);
     return () => { observer.disconnect(); app.style.removeProperty('--conversation-alert-space'); };
-  }, []);
+  }, [panel]);
   return <div ref={banner} className="app-error-banner" data-kind={path ? 'workspace' : 'error'} role="alert">
     {path ? <TriangleAlert size={16} aria-hidden="true"/> : <AlertCircle size={16} aria-hidden="true"/>}
     <div className="app-error-content">
@@ -494,6 +504,7 @@ function App() {
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [settingsClosing, setSettingsClosing] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
+  const [runtimeTasksOpen, setRuntimeTasksOpen] = useState(false);
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
@@ -1342,13 +1353,17 @@ function App() {
         && owner === composerKey(composerOwner(latestData.current))) showOperationError(error, path);
     }
   };
-  const changeOfficialAccount = (login: boolean) => void run(async () => {
-    const setChanging = login ? setLoggingIn : setLoggingOut;
+  const changeOfficialAccount = (action: 'login' | 'logout' | 'activate' | 'forget') => void run(async () => {
+    const saved = settings?.account.savedChannel;
+    const setChanging = action === 'login' ? setLoggingIn : setLoggingOut;
     setChanging(true);
     setAccountRemoteFeedback(undefined);
     try {
-      const result = login ? await bridge!.login(loginProfile, key) : await bridge!.logout();
-      if (login) setKey('');
+      const result = action === 'login' ? await bridge!.login(loginProfile, loginProfile.startsWith('platform_') ? key : undefined)
+        : action === 'logout' ? await bridge!.logout() : await bridge!.savedChannel(action, saved!.revision);
+      setKey('');
+      if (action === 'logout') chooseLoginProfile(loginProfile.endsWith('oversea') ? 'step_plan_oversea' : 'step_plan');
+      if (action === 'activate') chooseLoginProfile(saved!.profile);
       if (result?.remotePaused) setAccountRemoteFeedback({ reason: 'completed' });
       setSettings(await bridge!.settings());
       await applySnapshot(() => bridge!.snapshot());
@@ -2030,6 +2045,11 @@ function App() {
     loginProfileRevision.current++;
     setLoginProfile(profile);
   };
+  const editLoginKey = (value: string) => {
+    // A delayed settings response must not redirect a key to another region.
+    loginProfileRevision.current++;
+    setKey(value);
+  };
   const closeMcpEdit = useCallback(() => {
     mcpEditRequestRevision.current++;
     setMcpEdit(null);
@@ -2071,8 +2091,13 @@ function App() {
     finishSettingsClose();
     setPluginsOpen(false);
     setScheduledOpen(false);
-    setUsageOpen(true);
+    setRuntimeTasksOpen(false); setUsageOpen(true);
     setCompactSidebarOpen(false);
+  };
+  const openRuntimeTasks = () => {
+    if (!bridge || isMini) return;
+    openUsage();
+    setRuntimeTasksOpen(true);
   };
   const openSites = () => {
     if (!bridge || isMini || navigationPending.current || switching.current) return;
@@ -3079,10 +3104,10 @@ function App() {
       onAction={(action, value) => rawCommand('goal_action', { action, value })}
       onDisableStanding={() => rawCommand('disable_standing_ultracode')}/>
     {currentTurnWorkflow && <WorkflowTrigger flow={currentTurnWorkflow} language={data.preferences.language} onOpen={openWorkflow} settled={!busy}/>}
-    {reviewQuestion && <TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger permission-review"
+    {reviewQuestion && <AttentionHighlight variant="content"><TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger"
       icon={<CircleHelp size={14}/>} label={t('回答问题', 'Answer questions')} detail={<small className="question-beta">Beta</small>}
       aria-label={t('回答问题', 'Answer questions')} aria-haspopup="dialog" aria-expanded={approvalOpen}
-      onClick={() => setApprovalOpen(v => !v)}/>}
+      onClick={() => setApprovalOpen(v => !v)}/></AttentionHighlight>}
   </>;
   const lastConversationEntry = conversationEntries(data.messages).at(-1);
   const activePlanExecution = busy && lastConversationEntry?.type === 'response'
@@ -3301,9 +3326,10 @@ function App() {
         sessionLabels={availableLabels} labelFilter={sessionLabelFilter} onLabelFilterChange={setSessionLabelFilter}
         fulltextOpen={fulltextOpen}
         onFulltextSearch={openSearch}
-        usageSelected={usageOpen}
+        usageSelected={usageOpen && !runtimeTasksOpen} runtimeTasksSelected={usageOpen && runtimeTasksOpen}
         sitesSelected={sitesOpen} onSites={() => { if (sitesOpen) { setSitesOpen(false); setCompactSidebarOpen(false); } else openSites(); }}
-        onUsage={() => { if (usageOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
+        onUsage={() => { if (usageOpen && !runtimeTasksOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
+        onRuntimeTasks={() => { if (usageOpen && runtimeTasksOpen) setUsageOpen(false); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
@@ -3422,6 +3448,7 @@ function App() {
         <button onClick={() => void run(() => composer.client.resolveConflict(false))}>{t('采用另一窗口', 'Use other window')}</button>
       </div>}
       {(error || unavailableWorkspace) && !settingsOpen && !removeProject && !mcpEdit && !requests.length && <ConversationErrorBanner
+        panel={details ? null : visibleRightPanel}
         message={unavailableWorkspace ? t('项目目录不可用', 'Project directory unavailable') : reviewErrorText(error, zh)}
         path={unavailableWorkspace} error={unavailableWorkspace && error ? reviewErrorText(error, zh) : undefined}
         actions={(unavailableProject || navigationTarget?.failed) ? <>
@@ -3444,7 +3471,8 @@ function App() {
           rememberView(); setFulltextReturnRequest(value => value + 1);
           setFulltextOpen(true); setCompactSidebarOpen(false);
         }} onDismiss={() => setSearchLocation(undefined)}/>
-      {usageOpen && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUsageOpen(false)}/>}
+      {usageOpen && (runtimeTasksOpen ? <RuntimeTasksView language={data.preferences.language} onBack={() => setUsageOpen(false)} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/> : <UsageOverviewPanel language={data.preferences.language} onBack={() => setUsageOpen(false)}/>)}
       <div className="main-content" style={usageOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || usageOpen}>
       <WorkflowCatalogPanel key={`${data.runtimeId ?? data.draftId}:${data.state?.sessionId}`}
         open={workflowCatalogOpen}
@@ -3732,8 +3760,12 @@ function App() {
                 review: Boolean(data.draftId) || data.state?.desktopCompletionReview === 1,
               }} onLaunch={(mode, enabled) => command('set_launch_mode', { mode, enabled })}
               onReview={!navigationTarget && requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
-            {!navigationTarget && (reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
-            {!navigationTarget && !requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
+            {!navigationTarget && (reviewPlan || planFeedback) && <AttentionHighlight variant="content">
+              <button className="permission-trigger plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>
+            </AttentionHighlight>}
+            {!navigationTarget && !requests.length && canResubmitPlan && <AttentionHighlight variant="content">
+              <button className="permission-trigger plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>
+            </AttentionHighlight>}
             {!navigationTarget && <LaunchStatus key={data.runtimeId ?? data.draftId}
               state={{ plan: Boolean(data.launch?.planArmed), ultracode: Boolean(data.launch?.ultracodeArmed), goalArmed: Boolean(data.launch?.goalArmed),
                 reviewArmed: data.launch?.reviewArmed }}
@@ -4161,14 +4193,17 @@ function App() {
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
       : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
-        applyFailed={data.providerApplyFailed} onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}
+        applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}
+        onRetryApply={async () => { const next = await bridge!.retryProviderSettings(); installSnapshot(next); }}
+        onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}
         onTest={(provider, modelId, key) => bridge!.testProvider(provider, modelId, key)}
         onCancelTest={() => bridge!.cancelProviderTest()}
         onCopyDiagnostic={text => bridge!.copyText(text)}
         activeModel={data.state?.model}
         onSave={async (provider, key) => { installSnapshot(await bridge!.saveProvider(provider, key)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}
         onDelete={async id => { installSnapshot(await bridge!.deleteProvider(id)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}/>
-      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={setKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount(true)} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount(false)}
+      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={editLoginKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount('login')} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount('logout')} onSavedChannel={changeOfficialAccount}
         remoteFeedback={accountRemoteFeedback} onOpenRemote={() => openRemote()}
         allowance={<><AccountAllowancePanel bridge={bridge!} account={settings.account} language={data.preferences.language} active={!settingsClosing}/>
           <EstimateRules key={`${settings.account.profile}:${settings.account.userId ?? ''}`} bridge={bridge!} account={settings.account}

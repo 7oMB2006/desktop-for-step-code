@@ -99,7 +99,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
     const catalog = accountReady && account?.step5Catalog;
     if (catalog !== 'listed') return catalog || 'account-catalog-missing';
   };
-  const unavailableDraft = selectedRows.map(id => models[id] === STEP_5_MODEL ? modelUnavailable(id, STEP_5_MODEL) : undefined)
+  const unavailableDraft = selectedRows.map(id => models[id] ? modelUnavailable(id, models[id]) : undefined)
     .find(reason => reason !== undefined);
   const ready = Boolean(saved && supported && mode && (!accountEnabled || accountReady && !incomplete && !unavailableDraft)
     && (!directEnabled || configuration) && !missingRoutes && !groupIncomplete);
@@ -276,8 +276,8 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
             ? t('官方连接和独立配置可同时启用。模型调用使用各行所选来源；插件的其他工具由独立配置提供。',
               'Both connections can be enabled. Each model call uses the source selected below; independent settings support other plugin tools.')
             : canMix
-            ? t('官方连接使用当前登录的 Step 账户；独立配置可与其同时启用。每项能力只使用所选来源。',
-              'The signed-in Step account and independent configuration can be enabled together. Each capability uses only its selected source.')
+            ? t('官方连接只使用绑定的 Step 渠道，切走后暂停。独立配置可同时启用，各项能力不自动切换来源。',
+              'The official connection pauses when you switch away from its bound Step channel. Independent settings can stay enabled. Sources never switch automatically.')
             : t('此版本插件每次仅使用一种连接来源。', 'This plugin version uses one source per launch.')}</p>
           {!account && !directEnabled && !service && <p className="pc-hint">{t('官方账户未连接或未共享。', 'Official account disconnected or not shared.')}</p>}
           {saved.legacyFollow && mode === null && <p className="pc-hint">{t('旧版「跟随会话」已停用，请重新选择额度来源。',
@@ -350,7 +350,7 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
                   { value: 'independent', label: t('由插件配置', 'Set by plugin'), disabled: true },
                   { value: '', label: t('选择模型', 'Select a model'), disabled: true },
                   ...(service && selected ? [{ value: models[id]!, label: serviceChoice?.model ?? t('不可用', 'Unavailable'), disabled: true }] : []),
-                  ...stepHostModels(id).map(value => {
+                  ...stepHostModels(id).filter(value => value === models[id] || modelUnavailable(id, value) !== 'plan-preview-retired').map(value => {
                     const reason = modelUnavailable(id, value);
                     return { value, label: reason ? `${value} · ${unavailable(reason)}` : value, disabled: Boolean(reason) };
                   }),

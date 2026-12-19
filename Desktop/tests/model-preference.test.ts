@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modelPreference, preferredModel, savedSessionModel, restoreSelectedModel } from '../electron/model-preference';
+import { defaultModelPreference, modelPreference, preferredModel, savedSessionModel, restoreSelectedModel } from '../electron/model-preference';
 import type { SessionRuntime } from '../electron/session-runtimes';
 import type { Model } from '../src/contracts';
 
@@ -68,6 +68,22 @@ test('explicit model changes take precedence over an assistant-reported model al
     { id: 'a', parentId: 'm', type: 'message', message: { role: 'assistant', content: '', provider: 'step', model: 'server-alias' } },
   ];
   assert.equal(savedSessionModel(entries, 'a')?.id, 'step-5');
+});
+
+test('only the Plan default migrates; saved Preview history requires a new selection on Plan', async () => {
+  const preview = { provider: 'step', id: 'step-5-preview', name: 'Preview' };
+  assert.equal(defaultModelPreference(preview, true)?.id, 'step-5');
+  assert.equal(defaultModelPreference(preview, false)?.id, preview.id);
+  assert.equal(defaultModelPreference({ ...preview, provider: 'custom' }, true)?.id, preview.id);
+  const saved = savedSessionModel([{ id: 'old', parentId: null, type: 'model_change',
+    provider: preview.provider, modelId: preview.id } as any], 'old');
+  assert.equal(saved?.id, preview.id);
+  const { worker, calls } = fixture([step], step);
+  await assert.rejects(restoreSelectedModel(worker, saved), /step-5-preview.*unavailable/);
+  assert.deepEqual(calls, []);
+  worker.models.push(preview);
+  await restoreSelectedModel(worker, saved);
+  assert.equal(worker.state?.model?.id, preview.id);
 });
 
 function fixture(models: Model[], initial: Model | undefined = sol) {

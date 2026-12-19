@@ -826,7 +826,7 @@ try {
   await page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u }).click();
   await page.locator('.settings-backdrop').waitFor({ state: 'detached' });
   for (const api of ['openai-completions', 'openai-responses', 'anthropic-messages']) {
-    await page.evaluate(p => window.desktop.saveProvider(p), { ...configured, api, models: [{ ...configured.models[0], reasoning: true, thinkingLevels: ['high', 'ultra'], thinkingControl: { source: 'manual', levels: ['high', 'ultra'], ...(api === 'anthropic-messages' ? { adaptive: true } : {}), mapping: { high: 'medium', ultra: 'ultra' } } }] });
+    await saveProviderWhenIdle({ ...configured, api, models: [{ ...configured.models[0], reasoning: true, thinkingLevels: ['high', 'ultra'], thinkingControl: { source: 'manual', levels: ['high', 'ultra'], ...(api === 'anthropic-messages' ? { adaptive: true } : {}), mapping: { high: 'medium', ultra: 'ultra' } } }] });
     state = await snapshot();
     await page.evaluate(id => window.desktop.command('set_thinking_level', { level: 'high' }, id), state.runtimeId);
     const body = await generate('Mapped thinking fixture');
@@ -838,7 +838,7 @@ try {
     assert.equal(ultraBody.thinking?.type, api === 'anthropic-messages' ? 'adaptive' : undefined);
   }
   console.log('Ultra discovery, UI selection, relaunch persistence and three real runtime wire formats passed. Local fixtures only.');
-  await page.evaluate(p => window.desktop.saveProvider(p), configured);
+  await saveProviderWhenIdle(configured);
   await settings();
   await page.getByRole('button', { name: '外观', exact: true }).click();
   await page.getByRole('button', { name: '亮', exact: true }).click();

@@ -30,7 +30,6 @@ const installation = (): HookInstallation => {
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-hook-service-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
   const item = installation();
   const plugins: HookInstallation[] = [item];
   const projects = [
@@ -49,6 +48,11 @@ async function fixture(t: TestContext) {
     },
   });
   const hooks = create();
+  t.after(async () => {
+    // dispose flushes pending history to this directory.
+    await hooks.dispose();
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
   return { hooks, root, item, plugins, projects, notifications, create, trust };
 }
 
@@ -117,7 +121,6 @@ test('user and project rules share a store, require explicit approval and do not
 
 test('plugin views require exact scope and whitelist live fields, including for user-declared references', async t => {
   const { hooks, item, plugins } = await fixture(t);
-  t.after(() => hooks.dispose());
   const installed = await hooks.pluginSettings(item.ref);
   const declared = installed.rules.find(row => row.projectRef === primary)!;
   assert.equal(declared.enabled, false);
@@ -157,7 +160,6 @@ test('plugin views require exact scope and whitelist live fields, including for 
 
 test('revoke in-flight validation and require a new grant after the installed package changes', async t => {
   const { hooks, item, plugins, trust } = await fixture(t);
-  t.after(() => hooks.dispose());
   const pluginRow = (await hooks.pluginSettings(item.ref)).rules.find(row => row.projectRef === primary)!;
   const grant = { ref: item.ref, projectRef: primary, ruleId: pluginRow.rule.id, revision: pluginRow.revision, enabled: true };
   await hooks.setPluginEnabled(grant);

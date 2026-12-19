@@ -5,6 +5,7 @@ export const stepHostUnavailableLabels: Record<StepHostUnavailable, [string, str
   'region-unconfirmed': ['当前地区未确认支持此模型', 'This model is not confirmed for this region'],
   'model-not-adapted': ['DFSC 尚未为此能力适配该模型', 'DFSC has not integrated this model for this capability'],
   'model-not-selected': ['未选择插件模型', 'No plugin model selected'],
+  'model-not-shared': ['未向插件共享此模型', 'Model not shared with plugins'],
   'model-not-listed': ['当前账户目录未列出 step-5', 'step-5 is not listed for this account'],
   'account-catalog-denied': ['当前账户未获准读取模型目录', 'This account was not authorized to read the model catalog'],
   'account-catalog-missing': ['当前渠道未提供可核验的账户模型目录', 'No verifiable account model catalog on this route'],

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
 import { waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
@@ -62,7 +63,7 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => resp
 `);
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
-const app = await electron.launch({
+const app = await launchDesktopAcceptance(electron, {
   ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
   env, timeout: 60000,
 });
@@ -129,7 +130,7 @@ try {
   assert.equal(calls[0].usesPlanKey, true);
   assert.equal(calls[0].url, 'https://api.stepfun.ai/step_plan/v1/chat/completions');
   assert.equal(calls[0].body.model, 'step-3.5-flash-2603');
-  assert.equal(calls[0].body.max_tokens, 512);
+  assert.equal(calls[0].body.max_tokens, 1024);
   assert.deepEqual(calls[0].body.messages[1], { role: 'user', content: message });
   const after = await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state.sessionName === 'Explain automatic titles',
     'the automatic title');
@@ -160,6 +161,7 @@ try {
   await search.press('Enter');
   const titleModel = settings.getByRole('combobox', { name: '会话标题模型' });
   await titleModel.waitFor();
+  await page.waitForFunction(() => document.activeElement?.matches('[data-settings-anchor="session-title-model"] select'), undefined, { timeout: 5000 });
   assert.equal(await titleModel.evaluate(element => element === document.activeElement), true);
   assert.equal(await titleModel.inputValue(), '');
   const manualValue = JSON.stringify([manual.provider, manual.id]);
@@ -180,7 +182,12 @@ try {
   await titleModel.focus();
   await titleModel.evaluate(element => element.scrollIntoView({ block: 'center' }));
   await mkdir('test-results', { recursive: true });
-  await page.screenshot({ path: 'test-results/settings-session-title-model.png' });
+  const frame = await (await app.browserWindow(page)).evaluate(async win => {
+    const image = await win.webContents.capturePage(undefined, { stayHidden: true });
+    return image.toPNG().toString('base64');
+  });
+  assert.ok(frame.length > 1000);
+  await writeFile('test-results/settings-session-title-model.png', Buffer.from(frame, 'base64'));
   await settings.getByRole('button', { name: '关闭', exact: true }).click();
   await settings.waitFor({ state: 'hidden' });
   await page.locator('.new-chat').click();

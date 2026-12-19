@@ -24,6 +24,14 @@ function find(predicate: (node: ts.Node) => boolean): ts.Node {
   assert.ok(result);
   return result;
 }
+test('startup awaits the permission store before plugin recovery can revoke grants', () => {
+  const startup = find(node => ts.isCallExpression(node) && node.expression.getText(file) === 'app.whenReady().then');
+  const awaited = (name: string) => find(node => node.pos >= startup.pos && node.end <= startup.end
+    && ts.isAwaitExpression(node) && node.expression.getText(file).startsWith(name));
+  const load = awaited('pluginPolicies.load()');
+  const recover = awaited('capabilityService.recover()');
+  assert.ok(load.end < recover.pos);
+});
 const javascript = (source: string) => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -55,6 +63,7 @@ function mutationFixture(policy: CapabilityPolicy, unsafeFailure = false, mutati
       const cronWakeLaunches = { busy: false };
       const runtimes = { workers: new Map() }, preferences = {}, themePacks = { packs: [] };
       const window = { webContents: { send() {} } }, markCapabilityPhase = () => {};
+      const flushBindingNotifications = () => {};
       ${acquireMutation.getText(file)}
       return { locked: () => settingsMutation, invoke: async args => { ${mutationCase.statements.map(node => node.getText(file)).join('\n')} } };
     `));
@@ -150,6 +159,9 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
     const updateInstalling = false, quitting = false, quitPending = false;
     const capabilityGate = { active: false }, capabilityService = { available: true, runtimeAvailable: true };
     const pluginHosts = { async resumeDeferred() { state.resumes++; } };
+    const flushBindingNotifications = () => {
+      if (settingsMutation) throw new Error('Notifying before releasing settings');
+    };
     const miniChat = { owns: event => event.sender === miniContents && event.senderFrame === miniContents.mainFrame };
     const pluginWindows = undefined;
     const miniMethods = ${miniMethods.initializer!.getText(file)};
@@ -576,6 +588,7 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     const capabilityGate = { get active() { return state.busy; } };
     const frontendAttachment = () => undefined;
     const pluginFrontendIpc = { replacement: id => state.retired.push(id) };
+    const pluginPolicies = { revoke: async id => state.revoked.push(id) };
     return {
       invoke: async (surface, args) => { ${clause.statements.map(statement => statement.getText(file)).join('\n')} },
       replace: ${replacement.initializer.getText(file)},
@@ -583,7 +596,7 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
   `));
   const request = { action: 'open', ref: 'installed-plugin', entry: 'workbench', surface: 'sidebar', context: 7 };
   for (const change of ['none', 'replacement', 'navigation', 'renderer', 'mutation']) {
-    const state = { generation: 1, context: 7, busy: false, retired: [] as string[] };
+    const state = { generation: 1, context: 7, busy: false, retired: [] as string[], revoked: [] as string[] };
     const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified',
       plugin: 'Sample', entry: { id: request.entry, title: 'Workbench' } };
     let release!: (value: typeof target) => void;
@@ -617,7 +630,7 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     }, state);
     const opening = f.invoke('main', [request]);
     assert.equal(reads, 1, change);
-    if (change === 'replacement') f.replace(target.pluginId);
+    if (change === 'replacement') await f.replace(target.pluginId);
     if (change === 'navigation') state.context++;
     if (change === 'renderer') state.generation++;
     if (change === 'mutation') state.busy = true;
@@ -626,7 +639,8 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
       assert.equal(await opening, 'opened');
       assert.equal(launches, 1);
       assert.equal(recheck?.(), true);
-      f.replace(target.pluginId);
+      await f.replace(target.pluginId);
+      assert.deepEqual(state.revoked, [target.pluginId]);
       assert.deepEqual(state.retired, [target.pluginId], 'Broker retirement is part of the replacement boundary');
       assert.equal(recheck?.(), false, 'native launch must also be able to detect a late replacement');
     } else {

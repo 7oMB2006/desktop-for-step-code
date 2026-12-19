@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { withPluginHostAccount } from '../electron/plugin-host-account';
+import { modelServicesSettings, saveModelServices } from '../electron/model-services';
+import { serviceBinding, textBindingChanges } from '../electron/plugin-text-resources';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -32,6 +34,31 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { resolve, promise };
 }
+test('decision pool MCP binding cancels pending approval on removal and does not fall back to direct text', async t => {
+  const f = await hostService(t, { configured: false, policies: true });
+  const settings = modelServicesSettings(f.state.auth);
+  const ref = settings.resources[0].ref;
+  const selector = 'dfsc-decision';
+  f.state.auth = saveModelServices(f.state.auth, { ...settings, policy: { ...settings.policy,
+    decisionPool: { members: [ref], default: ref } } });
+  await f.store.select(f.descriptor, { revision: 'unconfigured', mode: 'follow',
+    account: serviceBinding(selector), models: { 'model.text': selector } });
+  const { client } = await clientFor(t, f);
+  const context = await client.context();
+  assert.equal(context.capabilities[0].model, settings.resources[0].model);
+  const confirming = deferred<void>(), release = deferred<boolean>();
+  f.state.confirm = () => { confirming.resolve(); return release.promise; };
+  const pending = client.invoke(input(context.revision));
+  await confirming.promise;
+  const before = f.state.auth;
+  f.state.auth = saveModelServices(before, { revision: 1, policy: settings.policy });
+  f.broker.invalidateTextBindings(textBindingChanges(before, f.state.auth).lost);
+  release.resolve(true);
+  await assert.rejects(pending, /STALE_CONTEXT|CANCELLED/);
+  await assert.rejects(client.context(), /STALE_CONTEXT/);
+  assert.equal(f.calls.length, 0);
+});
+
 test('Step 5 discovers and submits exact CN Step Plan text, image and video requests only after consent', async t => {
   const submitted: Array<{ path?: string; body: Record<string, unknown>; authorization?: string }> = [];
   const backend = createServer(async (request, response) => {
@@ -425,6 +452,25 @@ test('declined and background approvals do not call a provider; approval is scop
     input: { messages: [{ role: 'user', content: 'inspect' }], video: { mimeType: 'video/mp4', data: 'YWJjZA==' } } });
   assert.equal(fixture.state.confirmations.length, 3);
   assert.equal(fixture.calls.length, 3);
+});
+test('an agent lease cannot authorize background requests or bypass a shared installation budget', async t => {
+  let background = false;
+  const f = await hostService(t, { policies: true, background: () => background });
+  const { client } = await clientFor(t, f);
+  const { revision } = await client.context();
+  const target = { pluginId: f.descriptor.id, instance: f.descriptor.instance, fingerprint: f.descriptor.fingerprint,
+    workspace: f.root, entry: 'mcp:example', capability: 'model.text', model: f.models['model.text']!,
+    accountId: f.account.id, channel: f.account.channel, region: f.account.region, caller: 'background' as const };
+  await f.policies.setLimits(target, { requests: 2 });
+  await client.invoke(input(revision));
+  background = true;
+  await assert.rejects(client.invoke(input(revision)), /AUTHORIZATION_REQUIRED/);
+  await f.policies.change(target, 'allow');
+  await client.invoke(input(revision));
+  background = false;
+  await assert.rejects(client.invoke(input(revision)), /DENIED/);
+  assert.equal(f.state.confirmations.length, 1);
+  assert.equal(f.calls.length, 2);
 });
 test('unknown plugin models are explicitly unavailable without provider calls', async t => {
   const fixture = await hostService(t, { capabilities: ['model.video', 'model.asr', 'model.tts'] });

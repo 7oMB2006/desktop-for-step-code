@@ -403,6 +403,12 @@ try {
     await page.waitForFunction(() => window.pluginCenterTest.exampleConfiguration().values.model === 'fixture-image-model');
     assert.equal(await generic.getByLabel('API Key', { exact: true }).inputValue(), '', 'Saved independent secrets never return to the input');
   }
+  await page.setViewportSize({ width: 1360, height: 900 });
+  await page.goto(`${base}/tests/fixtures/plugin-center-live.html?host=1&service-only=1`);
+  await page.getByRole('button', { name: '配置 宿主模型示例', exact: true }).click();
+  await pick(form.getByRole('button', { name: '共享文本服务', exact: true }), '暂停模型连接');
+  await save.click();
+  await page.waitForFunction(() => window.pluginHostTest.snapshot().value.mode === 'paused');
   assert.deepEqual(errors, []);
   console.log('Host settings UI passed: legacy modes, mixed routes, independent secrets, separate approval states, revision conflicts, restart, responsive focus and reduced motion. Fixture calls are simulated.');
 } finally {

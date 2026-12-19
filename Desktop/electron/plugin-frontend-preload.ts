@@ -11,6 +11,10 @@ if (process.isMainFrame && process.argv.includes('--dfsc-frontend-host-v1')) {
   contextBridge.exposeInMainWorld('dfscHost', Object.freeze({
     version: 1,
     context: () => ipcRenderer.invoke('dfsc-frontend-host-v1', 'context'),
+    storage: (request: unknown) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'storage', request),
+    bindings: (request?: unknown) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'bindings', request),
+    requestPermission: (permission: FrontendPermission, model = '') =>
+      ipcRenderer.invoke('dfsc-frontend-host-v1', 'permission', { permission, model }),
     invoke: (id: string, permission: FrontendPermission, input: unknown) =>
       ipcRenderer.invoke('dfsc-frontend-host-v1', 'invoke', { version: 1, id, permission, input }),
     cancel: (id: string) => ipcRenderer.invoke('dfsc-frontend-host-v1', 'cancel', id),

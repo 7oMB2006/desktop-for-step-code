@@ -105,7 +105,14 @@ export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWo
 export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
-export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
+export interface AccountIdentity {
+  userId: string; profile: 'step_plan' | 'step_plan_oversea';
+  nickname?: string; avatarDataUrl?: string;
+}
+export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string;
+  identity?: AccountIdentity;
+  savedChannel?: { profile: string; revision: string; userId?: string };
+  sessionStatus?: 'missing' | 'present' | 'needs-refresh' }
 export interface McpServer { command?: string; args?: string[]; url?: string; cwd?: string; enabled?: boolean; configuredSecrets?: string[] }
 export type SiteIssue = 'setup' | 'disabled' | 'configuration' | 'authorization' | 'unavailable' | 'invalid-response' | 'not-found' | 'preview';
 export type SiteResult<T> = { ok: true; value: T } | { ok: false; issue: SiteIssue };
@@ -372,8 +379,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   revokePluginSubagentRole(runtimeId: string, sessionId: string, roleId: string): Promise<void>;
   saveSubagentRole(role: import('./subagent-role-models').SubagentRole, model: import('./subagent-role-models').SubagentRoleModel | null): Promise<import('./subagent-role-models').SubagentRoleModels>;
   saveCompactionSettings(update: import('./compaction-settings').CompactionSettingsUpdate): Promise<import('./compaction-settings').CompactionSettings>;
-  accountAllowance(refresh?: boolean): Promise<import('./account-allowance').AccountAllowance>;
-  cancelAccountAllowance(): Promise<void>;
+  accountAllowance(refresh?: boolean, savedRevision?: string): Promise<import('./account-allowance').AccountAllowance>;
+  cancelAccountAllowance(savedRevision?: string): Promise<void>;
   estimateSettings(): Promise<import('./usage-estimates').EstimateSettings>;
   usageOverview(): Promise<import('./usage-overview').UsageOverview>;
   setEstimateRules(rules: import('./usage-estimates').EstimateRules, accountRef: string): Promise<import('./usage-estimates').EstimateSettings>;
@@ -383,6 +390,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   cancelProviderTest(): Promise<void>;
   deleteProvider(id: string): Promise<Snapshot>;
   login(profile: string, key?: string): Promise<import('./account-remote').AccountChangeResult>;
+  savedChannel(action: 'activate' | 'forget', revision: string): Promise<import('./account-remote').AccountChangeResult>;
   cancelLogin(): Promise<void>;
   logout(): Promise<import('./account-remote').AccountChangeResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;

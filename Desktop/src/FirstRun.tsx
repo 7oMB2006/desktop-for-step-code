@@ -6,11 +6,11 @@ import { ModelEffortPicker } from './ModelEffortPicker';
 import { PermissionPicker } from './PermissionPicker';
 import { ProviderSettings } from './ProviderSettings';
 import { StepPlatformIcon } from './ProviderBrand';
+import { StepAccountRegion, stepProfiles, type StepRegion } from './StepAccountRegion';
 import type { DesktopBridge, DraftModelUpdate, Model, Settings, Snapshot } from './contracts';
 import './first-run.css';
 
 type Kind = 'plan' | 'api' | 'custom';
-type Region = 'cn' | 'global';
 
 function Menu({ label, value, items, disabled, onChange }: {
   label: string; value: string; items: AppMenuItem[]; disabled?: boolean; onChange: (value: string) => void;
@@ -33,7 +33,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
   const [settings, setSettings] = useState<Settings>();
   const [stage, setStage] = useState(0);
   const [kind, setKind] = useState<Kind>('plan');
-  const [region, setRegion] = useState<Region>('cn');
+  const [region, setRegion] = useState<StepRegion>('cn');
   const [key, setKey] = useState('');
   const [customId, setCustomId] = useState('');
   const [scope, setScope] = useState<'project' | 'independent'>('project');
@@ -113,8 +113,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
     onSnapshot(value);
     return value;
   };
-  const profile = kind === 'plan' ? region === 'cn' ? 'step_plan' : 'step_plan_oversea'
-    : region === 'cn' ? 'platform_cn' : 'platform_oversea';
+  const profile = stepProfiles[kind === 'api' ? 'api' : 'plan'][region];
   const accountReady = settings?.account.loggedIn && settings.account.profile === profile && settings.account.validity !== 'invalid';
   const providers = settings?.providers?.filter(provider => provider.enabled && provider.models.length && (provider.hasKey || provider.keyless)) ?? [];
   const provider = providers.find(value => value.id === customId) ?? providers[0];
@@ -171,7 +170,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
   const permission = <PermissionPicker language={language} preset={snapshot.permissionPreset} supported disabled={pending}
     onSelect={preset => act(async () => { await bridge.command('set_permission_preset', { preset }); await refresh(); })}/>;
   const options: { id: Kind; name: string; detail: string; icon: ReactNode }[] = [
-    { id: 'plan', name: 'Step Plan', detail: t('套餐额度', 'Plan allowance'), icon: <StepPlatformIcon size={23}/> },
+    { id: 'plan', name: t('阶跃账户', 'Step account'), detail: 'Step Plan', icon: <StepPlatformIcon size={23}/> },
     { id: 'api', name: t('阶跃 API', 'Step API'), detail: t('按量付费', 'Pay as you go'), icon: <KeyRound size={22}/> },
     { id: 'custom', name: t('其他供应商', 'Other provider'), detail: t('自定义端点', 'Custom endpoint'), icon: <Cloud size={23}/> },
   ];
@@ -199,10 +198,8 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
                 <span className="first-run-service-detail">{option.detail}</span><span className="first-run-radio" aria-hidden="true">{kind === option.id && <Check size={12}/>}</span>
               </label>)}</fieldset>
             {kind !== 'custom' ? <div className="first-run-credentials">
-              <div className="first-run-field-row"><span>{t('账户地区', 'Account region')}</span><div className="first-run-segmented" role="group" aria-label={t('账户地区', 'Account region')}>
-                {(['cn', 'global'] as const).map(value => <button type="button" key={value} aria-pressed={region === value} disabled={pending}
-                  onClick={() => { setRegion(value); setKey(''); setError(''); }}>{value === 'cn' ? t('中国大陆', 'Mainland China') : t('海外', 'International')}</button>)}
-              </div></div>
+              <StepAccountRegion region={region} language={language} disabled={pending}
+                onChange={value => { setRegion(value); setKey(''); setError(''); }}/>
               {kind === 'api' && !accountReady && <label>API Key<input type="password" autoComplete="off" value={key} disabled={pending} onChange={event => setKey(event.target.value)}/></label>}
               <div className="first-run-route"><ShieldCheck size={15}/><span>{kind === 'plan' ? t('Step Plan · 不自动转为 API 计费', 'Step Plan · No automatic API billing fallback')
                 : t('官方 API · 与 Plan 套餐分开计费', 'Official API · Billed separately from Plan')}</span></div>
@@ -279,7 +276,7 @@ export function FirstRun({ bridge, snapshot, onSnapshot }: {
             <button type="button" className="primary first-run-next" onClick={next}
               disabled={pending || providerBusy || stage === 0 && (kind === 'custom' ? !provider : kind === 'api' && !accountReady && !key.trim()) || stage === 1 && scope === 'project' && !workspace || stage === 2 && !model}>
               {pending ? <><LoaderCircle size={17} className="first-run-spinner"/>{authorizing ? t('等待授权…', 'Waiting for sign-in…') : t('正在应用…', 'Applying…')}</>
-                : stage === 0 && kind === 'plan' && !accountReady ? <><ExternalLink size={16}/>{t('浏览器授权', 'Authorize in browser')}</>
+                : stage === 0 && kind === 'plan' && !accountReady ? <><ExternalLink size={16}/>{t('登录阶跃账户', 'Sign in to Step')}</>
                 : <>{stage === 2 ? t('开始会话', 'Start a conversation') : t('继续', 'Continue')}<ArrowRight size={16}/></>}
             </button>
           </div>

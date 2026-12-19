@@ -24,7 +24,7 @@ jobs:
   acceptance:
     name: Build and acceptance
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.group == 'runtime' && 60 || 45 }}
     outputs:
       group: ${{ steps.acceptance.outputs.group }}
       complete: ${{ steps.acceptance.outputs.complete }}

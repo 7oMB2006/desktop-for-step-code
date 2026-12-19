@@ -168,7 +168,8 @@ It is excluded from macOS, where this Windows resident runtime is unavailable.
 
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
 stops on the first failure and prints named log groups. Every script has a
-five-minute deadline, within the 45-minute group job limit.
+five-minute deadline. The Windows job limit is 60 minutes for `runtime`, which
+also runs the shared checks, and 45 minutes each for `interface` and `sessions`.
 Timeouts/cancellation terminate only the
 owned test process tree. Logs and the job summary report per-script durations;
 `acceptance-timings-<group>-<attempt>` contains a JSON report including expected count,

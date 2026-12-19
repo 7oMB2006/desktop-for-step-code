@@ -455,7 +455,7 @@ try {
   await writeFile(join(legacy, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'dark', workspaces: [], favoriteModels: [{ provider: 'step', id: 'step-5-preview' }] }));
   await launch(legacy);
   await page.locator('.new-session').waitFor({ timeout: 60000 });
-  value = await snapshot();
+  const value = await snapshot();
   assert.equal(value.firstRun.required, false);
   assert.equal(value.preferences.language, 'en');
   assert.equal(value.preferences.theme, 'dark');

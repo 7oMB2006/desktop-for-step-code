@@ -179,9 +179,11 @@ try {
       startsGroup: button.classList.contains('settings-group-start') && !next?.classList.contains('settings-group-start'),
       scrollTop: rail.scrollTop,
       visible: box.top >= railBox.top && box.bottom <= railBox.bottom && box.left >= railBox.left && box.right <= railBox.right,
+      visibleAtTop: box.top + rail.scrollTop >= railBox.top && box.bottom + rail.scrollTop <= railBox.bottom
+        && box.left >= railBox.left && box.right <= railBox.right,
     };
   });
-  const expectStorageNavigation = async copy => {
+  const expectStorageNavigation = async (copy, { initial = true } = {}) => {
     const entry = settingsItem(copy.title);
     await entry.waitFor();
     assert.equal(await entry.isEnabled(), true);
@@ -190,7 +192,7 @@ try {
     const layout = await settingsNavigationLayout(entry);
     assert.equal(layout.next, copy.migration, 'Device storage immediately precedes Migration center');
     assert.equal(layout.startsGroup, true, 'Device storage starts the same settings navigation group as Migration center');
-    assert.ok(layout.scrollTop === 0 && layout.visible,
+    assert.ok((!initial || layout.scrollTop === 0) && layout.visible && layout.visibleAtTop,
       `The storage launcher must be fully visible in the default settings rail: ${JSON.stringify(layout)}`);
     return entry;
   };
@@ -504,7 +506,7 @@ try {
   await expectReturned(settingsGear);
   await openSettingsDialog();
   await settingsItem(zh.account).click();
-  await expectStorageNavigation(zh);
+  await expectStorageNavigation(zh, { initial: false });
   await captureSettings('device-storage-settings-nav-zh-light.png');
   await settings.getByRole('button', { name: zh.close, exact: true }).click();
   await settings.waitFor({ state: 'detached' });

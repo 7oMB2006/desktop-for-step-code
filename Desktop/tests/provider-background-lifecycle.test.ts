@@ -39,6 +39,8 @@ function fixture() {
     providerApplication: undefined, providerTestController: undefined, discoveringProviders: 0,
     crashLog: { record() {} }, preferences: {}, pluginHosts: { resumeDeferred() {} },
     savedProviderVersion: 2, appliedProviderVersion: 1,
+    predictionScope: () => 'fixture-scope',
+    predictedTurns: { reset: (scope: string) => assert.equal(scope, 'fixture-scope') },
     projectedVersion: undefined, previousCatalogVersions: new WeakMap(), isAdditiveModelCatalog: () => false, appliedAuthData: {},
     additiveRecoveryVersion: undefined, providerProjectionUnsafe: false, runtimeManifest: { patches: ['desktop-background-command-state'] },
     runtimes: Object.assign(runtimes, {

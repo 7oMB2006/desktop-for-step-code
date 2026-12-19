@@ -114,7 +114,7 @@ export function PluginAccess({ plugins, language, bridge, locked, open }: {
   useEffect(() => bridge.onEvent?.(event => {
     if (event.type === 'desktop_plugin_permissions_changed' || event.type === 'desktop_suggestions') refresh(n => n + 1);
   }), [bridge]);
-  const groups = pluginSources(settings?.resources ?? []);
+  const groups = pluginSources(settings?.pluginAccount ? [settings.pluginAccount, ...settings.resources] : settings?.resources ?? []);
   const labels = { requests: t('次', ' requests'), outputTokens: ' tokens', audioSeconds: t('秒', ' s'),
     characters: t('字符', ' chars'), costMicros: ' micros' };
   return <div className="pc-access">

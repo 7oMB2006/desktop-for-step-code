@@ -54,7 +54,8 @@ import { composerKey, type ComposerOwner, type WindowPresentation } from '../src
 import { sessionTranscript } from './session-transcript';
 import { SessionCollaboration } from './session-collaboration';
 import { saveWebSearch, webSearchSettings } from './web-search-config';
-import { modelServicesSettings, predictionScope, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags } from './model-services';
+import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
+  type DecisionOutcome } from './model-services';
 import { ReplyCache } from './reply-cache';
 import { textBindingChanges, textChoices } from './plugin-text-resources';
 import { promptSuggestion, ReplyPredictions, suggestionTurn, type PredictionOutcome, type PredictionUsage } from './prompt-suggestions';
@@ -420,7 +421,7 @@ let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Mode
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
 const suggestionRequests = new Map<Surface, { id: string; senderId: number; controller: AbortController }>();
-const replyPredictions: { outcome: PredictionOutcome; elapsedMs: number; usage?: PredictionUsage }[] = [];
+const replyPredictions: { outcome: PredictionOutcome; elapsedMs: number; usage?: PredictionUsage; decision?: DecisionOutcome }[] = [];
 const draftCompletions: typeof replyPredictions = [];
 const miniView: { draft?: typeof sessionDraft; runtimeId?: string; worker?: SessionRuntime } = {};
 const parkedDrafts = new Map<string, { surfaces: Set<Surface>; draft: NonNullable<typeof sessionDraft> }>();
@@ -7336,6 +7337,9 @@ else app.whenReady().then(async () => {
         && (!coldNav || coldNav.sessionId === owner) && !transition && selectedDraft(surface) === draft
         && (!worker || selectedRuntime(surface) === worker.id) && valid();
       if (!current()) return;
+      const models = draft?.models ?? worker?.models;
+      const catalog = models?.some(m => m.provider === 'step' && !m.catalogFallback) ? models : currentRoutingModels();
+      let decision: DecisionOutcome | undefined;
       const generate = async (cancelled: AbortSignal) => {
         const signal = AbortSignal.any([cancelled, AbortSignal.timeout(prefix ? 8000 : 15000)]);
         const started = performance.now();
@@ -7343,17 +7347,18 @@ else app.whenReady().then(async () => {
         let usage: PredictionUsage | undefined;
         try {
           return await promptSuggestion(auth, worker?.messages ?? [], prefix, providerFetch, signal, prefix ? current : valid,
-            value => { outcome = value; }, counts => { usage = counts; });
+            value => { outcome = value; }, counts => { usage = counts; }, result => { decision = result; }, catalog);
         } catch { outcome = 'transport-error'; return; }
         finally {
           if (signal.aborted) outcome = signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
           const records = prefix ? draftCompletions : replyPredictions;
-          records.push({ outcome, elapsedMs: Math.round(performance.now() - started), usage });
+          records.push({ outcome, elapsedMs: Math.round(performance.now() - started), usage, decision });
           if (records.length > 20) records.shift();
         }
       };
       if (worker && !prefix) {
-        const result = await predictedTurns.read(worker, round, generate);
+        if (!purposeRoute(auth, 'next', undefined, catalog)) return;
+        const result = await predictedTurns.read(worker, round, generate, () => decision === 'no');
         return current() ? result : undefined;
       }
       suggestionRequests.get(surface)?.controller.abort();

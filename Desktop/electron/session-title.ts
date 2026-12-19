@@ -62,7 +62,7 @@ async function requestTitle(route: TextRoute, input: string, fetch: TextFetch, s
 
 function titleRoute(auth: Auth, worker: SessionRuntime, selected?: ModelIdentity | null): TextRoute | undefined {
   if (!usesLegacyTitle(auth)) {
-    const route = purposeRoute(auth, 'title');
+    const route = purposeRoute(auth, 'title', undefined, worker.models);
     if (!route) return;
     if (route.billing === 'api' && (worker.state?.model?.provider !== 'step'
       || !worker.models.some(model => model.provider === 'step' && model.id === route.model))) return;

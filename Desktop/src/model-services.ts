@@ -58,6 +58,7 @@ export type LegacyModelPolicy = Omit<ModelPolicy, 'auxiliaryPool' | 'decisionPoo
   auxiliary: string | null;
 };
 export type ModelServicesSettings = {
+  pluginAccount?: TextResource;
   revision: number; policy: ModelPolicy; resources: TextResource[]; hasJevKey: boolean;
 };
 export type ModelServicesSave = Pick<ModelServicesSettings, 'revision' | 'policy'> & {

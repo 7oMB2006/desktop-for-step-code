@@ -459,6 +459,22 @@ test('declined and background approvals do not call a provider; approval is scop
   assert.equal(fixture.state.confirmations.length, 3);
   assert.equal(fixture.calls.length, 3);
 });
+test('resetting the agent grant while a cron runs requires fresh consent when returning', async t => {
+  let background = false;
+  const f = await hostService(t, { policies: true, background: () => background });
+  const { client } = await clientFor(t, f);
+  const { revision } = await client.context();
+  await client.invoke(input(revision));
+  background = true;
+  const target = { pluginId: f.descriptor.id, instance: f.descriptor.instance, fingerprint: f.descriptor.fingerprint,
+    workspace: f.root, entry: 'mcp:example', capability: 'model.text', model: f.models['model.text']!,
+    accountId: f.account.id, channel: f.account.channel, region: f.account.region, caller: 'agent' as const };
+  await f.policies.change(target, 'allow');
+  await f.policies.change(target, undefined);
+  background = false;
+  await client.invoke(input(revision));
+  assert.equal(f.state.confirmations.length, 2);
+});
 test('an agent lease cannot authorize background requests or bypass a shared installation budget', async t => {
   let background = false;
   const f = await hostService(t, { policies: true, background: () => background });

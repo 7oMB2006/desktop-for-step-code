@@ -500,7 +500,10 @@ try {
   const modelsFile = join(storage, 'models.json');
   const catalog = JSON.parse(await readFile(modelsFile, 'utf8'));
   catalog.providers.step = { api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1',
-    models: [{ id: 'step-routing-fixture', name: 'Routing fixture', input: ['text'], contextWindow: 32768, maxTokens: 2048 }] };
+    models: [
+      { id: 'step-3.5-flash-2603', name: 'Step 3.5 Flash', input: ['text'], contextWindow: 32768, maxTokens: 2048 },
+      { id: 'step-routing-fixture', name: 'Routing fixture', input: ['text'], contextWindow: 32768, maxTokens: 2048 },
+    ] };
   await writeJson(modelsFile, catalog);
   lane = await seedFixtureSession(join(storage, 'sessions'), workspace, 'Model services');
   other = await seedFixtureSession(join(storage, 'sessions'), workspace, 'Other chat');
@@ -665,11 +668,24 @@ async function catalystTest() {
   const before = await setup.evaluate(() => window.dfscHost.bindings());
   assert.equal(before.ok, true);
   await setup.waitForTimeout(200);
+  // A bindings-changed refresh can replace the save confirmation before the next animation frame.
+  const selected = await setup.evaluate(() => {
+    const result = document.querySelector('#binding-result');
+    const observer = new MutationObserver(() => {
+      if (!result.textContent.includes('已保存')) return;
+      observer.disconnect();
+      result.dataset.observedSave = 'yes';
+    });
+    observer.observe(result, { childList: true, characterData: true, subtree: true });
+    return Object.fromEntries([...document.querySelectorAll('#binding-models select')]
+      .map(select => [select.dataset.capability, select.value]));
+  });
   await setup.locator('#apply-binding').click();
-  await setup.waitForFunction(() => document.querySelector('#binding-result').textContent.includes('已保存'));
+  await setup.locator('#binding-result[data-observed-save="yes"]').waitFor({ state: 'attached' });
   const catRef = (await pkg('catalyst')).ref;
   const settings = await ipc('pluginHostSettings', { ref: catRef });
   assert.equal(Object.keys(settings.models).length, 4);
+  assert.deepEqual(settings.models, selected);
   assert.equal(settings.routing.groups[0].id, 'core');
   await setup.waitForTimeout(200);
   const stale = await setup.evaluate(async revision => {

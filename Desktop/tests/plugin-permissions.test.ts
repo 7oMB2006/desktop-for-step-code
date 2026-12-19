@@ -164,6 +164,35 @@ test('a single grant reset only aborts its own model and job cancellation aborts
   assert.equal((await third).ok, false);
 });
 
+test('blocking in a second prompt cancels the first transport and persists the denial', async t => {
+  const { policies, open } = await fixture(t);
+  const started = deferred<AbortSignal>();
+  let prompts = 0;
+  const broker = new PluginFrontendBroker(async () => ++prompts === 1 ? 'once' : 'deny', () => ({
+    description: 'TTS', target: { model: scope.model, reservation: { requests: 1 } },
+    invoke: async signal => { started.resolve(signal); return new Promise(() => {}); },
+  }), policies);
+  broker.bind('page', { ...scope, label: 'Audio', viewId: 'page', readScope: scope,
+    declaration: { version: 1, permissions: ['model.tts'] }, current: valid, emit() {} });
+  const invoke = () => broker.invoke('page', { version: 1, permission: 'model.tts', input: {}, id: randomUUID() });
+  const first = invoke(), signal = await started.promise;
+  assert.equal((await invoke()).ok, false);
+  assert.equal(signal.aborted, true);
+  assert.equal((await first).ok, false);
+  assert.equal((await open()).decision(scope), 'deny');
+});
+test('background offers keep their own per-offer consent and disposal with model policies active', async t => {
+  const { policies } = await fixture(t);
+  let disposed = 0, prompts = 0;
+  const broker = new PluginFrontendBroker(async (_, __, description) => description === 'offer' && ++prompts === 2,
+    () => ({ description: '', prepareDescription: async () => 'offer', invoke: async () => true, dispose: () => disposed++ }), policies);
+  broker.bind('page', { ...scope, label: 'Background', viewId: 'page', readScope: scope,
+    declaration: { version: 1, permissions: ['appearance.background.apply'] }, current: valid, emit() {} });
+  const invoke = () => broker.invoke('page', { version: 1, permission: 'appearance.background.apply', input: {}, id: randomUUID() });
+  assert.equal((await invoke()).ok, false);
+  assert.equal((await invoke()).ok, true);
+  assert.equal(disposed, 2);
+});
 test('new daily limits include earlier usage across callers even when limits were off', async t => {
   const { policies, open } = await fixture(t);
   assert.ok(await policies.reserve(scope, { requests: 1, characters: 5 }, valid));

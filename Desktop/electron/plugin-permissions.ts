@@ -127,14 +127,11 @@ export class PluginPermissions {
     return this.transient.has(id) ? 'session' : this.state.grants[id];
   }
   change(scope: PermissionScope, action: PluginDecision | undefined, valid = () => true) {
-    return this.update(scope, action, valid, false);
-  }
-  private update(scope: PermissionScope, action: PluginDecision | undefined, valid: () => boolean, fromPrompt: boolean) {
     if (!validScope(scope) || action !== undefined && !['allow', 'deny', 'ask', 'session'].includes(action))
       return Promise.reject(new Error('permission:invalid'));
     const id = permissionId(scope);
     const barrier = Symbol();
-    if (!fromPrompt && action !== 'allow' && action !== 'session') {
+    if (action !== 'allow' && action !== 'session') {
       this.revoking.set(id, barrier);
       for (const listener of this.listeners) listener(scope.pluginId, scope.instance, scope.capability, id);
     }
@@ -174,7 +171,8 @@ export class PluginPermissions {
         const choice = await ask();
         if (!current() || this.epochs.get(id) !== epoch || choice === 'cancel') return false;
         if (choice === 'once') return true;
-        await this.update(scope, choice, current, true);
+        // The confirmed denial cancels its own request, so its commit cannot depend on that signal.
+        await this.change(scope, choice, choice === 'deny' ? () => true : current);
         return current() && (choice === 'allow' || choice === 'session');
       });
       this.pending.set(id, prompt);

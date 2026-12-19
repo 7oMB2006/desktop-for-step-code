@@ -96,7 +96,8 @@ export class PluginHostBroker {
         if (lease.binding.pluginId !== id || instance && lease.binding.instance !== instance) continue;
         if (!capability) { this.revoke(lease); continue; }
         const key = capability as Capability;
-        const scope = this.scope(lease, key);
+        // Only interactive agent requests can acquire a launch grant, even if the worker is now in a cron run.
+        const scope = this.scope(lease, key, 'agent');
         if (!exact || scope && permissionId(scope) === exact) {
           lease.grants.delete(key);
           lease.confirmations.get(key)?.controller.abort();
@@ -317,12 +318,13 @@ export class PluginHostBroker {
       this.pump();
     });
   }
-  private scope(lease: Lease, capability: Capability): PermissionScope | undefined {
+  private scope(lease: Lease, capability: Capability,
+    caller: PermissionScope['caller'] = this.options.background?.(lease.worker) ? 'background' : 'agent'): PermissionScope | undefined {
     const { pluginId, instance, fingerprint, consumer, account, models } = lease.binding;
     const model = models[capability];
     if (!account || !model || !this.options.policies) return;
     return { pluginId, instance, fingerprint, entry: `mcp:${consumer}`, capability, model,
-      workspace: lease.worker.cwd, caller: this.options.background?.(lease.worker) ? 'background' : 'agent',
+      workspace: lease.worker.cwd, caller,
       accountId: account.id, channel: account.channel, region: account.region,
       ...(capability === 'model.text' && lease.snapshot.textChoice?.target) };
   }

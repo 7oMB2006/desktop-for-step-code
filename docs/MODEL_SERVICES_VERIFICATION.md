@@ -6,7 +6,21 @@
 宿主功能需要客户端更新；使用新声明和 SDK 的插件还需要作者更新包。
 接口边界见 [前端 SDK](PLUGIN_FRONTEND_CAPABILITIES.md) 与 [宿主契约](PLUGIN_HOST_CONTRACT.md)。
 
-## 最新源码复测（2026-12-18，未打包）
+## 账号 V2 整合复测（2026-12-19）
+
+本地 `169a1ef3` 加整合修复，Windows 目录包 `1.1.0-preview.2`，不是正式支持版本下限。
+包目录 `D:/Desktop For Step Code/Desktop/release/model-services-20261219-account-v2-01`。
+EXE SHA-256 `0e36b203019397a393d1b8bc565e00a3a94ddf55c52cba2a523ae21c62f42983`，
+app.asar SHA-256 `6eb1434c496ec5323227d17befb027451f874651ed1cc8fc600d0fa4844fd703`。
+
+类型检查、构建通过。Node 24.15.0 全量复测（并发 6）4,133 通过、55 跳过、0 失败、0 取消；
+日志 `D:/DFSC Builds/model-services-20261219-account-v2-01.tap`。本地 CI 策略与清单 72 通过、1 跳过。
+独立插件输入沿用下方两个分发包。后台真包报告 `D:/DFSC Builds/dfsc-model-services-cQch84/verification.json`
+共 45 条检查记录，包含非默认模型、首轮恢复、跨重启缓存与拒绝、独立 SDK 模型池选择、
+Catalyst 四项绑定、MCP 单独授权、预算与即时撤权。账号、推理、语音和弹窗选择为模拟，
+未验证真实决策端点、计费、安装升级或 macOS。决策状态分支另由协议测试覆盖。
+
+## 源码复测（2026-12-18，未打包）
 
 同一基线加本地改动，包含新增 Decisions 适配。TypeScript、源码构建和
 `git diff --check` 通过。Node 24.15.0 全量 4,064 通过、52 跳过、0 失败、0 取消，266.9 秒。

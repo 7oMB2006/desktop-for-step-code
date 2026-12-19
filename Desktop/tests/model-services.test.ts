@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modelServicesSettings, purposeRoute, saveModelServices, sharedStepAccount, suggestAfterReply } from '../electron/model-services';
+import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, suggestAfterReply } from '../electron/model-services';
 import { mergeRuntimeAuth, runtimeAuth, saveProviderAuth } from '../electron/custom-providers';
 import { pluginHostAccount, withPluginHostAccount } from '../electron/plugin-host-account';
 import { MODEL_SERVICES_FIELD, defaultModelPolicy, type LegacyModelPolicy } from '../src/model-services';
@@ -29,7 +29,12 @@ test('official routing uses the chat catalog, keeps exact selections across rest
     { provider: 'other', id: 'other', name: 'Other' },
   ];
   const settings = modelServicesSettings(auth, catalog);
-  assert.deepEqual(settings.resources.map(r => r.model), ['step-5', 'future-large', 'step-3.5-flash-2603']);
+  assert.deepEqual(settings.resources.map(r => r.model), ['step-5', 'future-large']);
+  assert.ok(settings.pluginAccount?.pluginModels?.includes('stepaudio-2.5-tts'));
+  assert.deepEqual(modelServicesSettings(auth, [
+    { provider: 'step', id: 'step-3.5-flash-2603', name: 'Audio', declaredOutput: ['audio'] },
+    { provider: 'step', id: 'step-5-preview', name: 'Retired' },
+  ]).resources, []);
   const [first, second] = settings.resources;
   const policy = { ...settings.policy, auxiliaryPool: { members: [first.ref, second.ref], default: second.ref },
     title: first.ref, next: 'inherit', completion: second.ref,
@@ -40,6 +45,9 @@ test('official routing uses the chat catalog, keeps exact selections across rest
   assert.equal(purposeRoute(saved, 'title', 192)?.model, 'step-5');
   assert.equal(purposeRoute(saved, 'next', 192)?.model, 'future-large');
   assert.equal(purposeRoute(saved, 'completion', 192)?.model, 'future-large');
+  assert.equal(purposeRoute(saved, 'completion', 192, catalog.slice(0, 1)), undefined);
+  assert.equal(purposeRoute(saved, 'next', 192, [{ ...catalog[1], declaredOutput: ['audio'] }]), undefined);
+  assert.equal(purposeRoute(saved, 'next', 192, [{ ...catalog[0], catalogFallback: true }])?.model, 'future-large');
   assert.equal(await suggestAfterReply(saved, exchange, async (_url, init) => {
     assert.equal(JSON.parse(String(init.body)).model, 'step-5');
     return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'no' } }] });
@@ -59,6 +67,22 @@ function fixture(decision: 'off' | 'jev' = 'off') {
   return saveModelServices(auth, { revision: 0, policy, jevKey: 'fixture-jev', confirmDraftTarget: official.ref });
 }
 
+test('a disabled custom model cannot replay old predictions', () => {
+  const auth = fixture();
+  assert.ok(predictionScope(auth));
+  assert.equal(predictionScope(saveProviderAuth(auth, { ...provider, enabled: false })), '');
+});
+test('decision diagnostics distinguish explicit decisions, invalid replies and transport failures', async () => {
+  const auth = fixture('jev');
+  const outcomes: string[] = [];
+  for (const choice of ['yes', 'no', 'other', 'failure']) {
+    assert.equal(await suggestAfterReply(auth, exchange, async () => {
+      if (choice === 'failure') throw new Error('not a diagnostic');
+      return Response.json({ answers: { suggest: { type: 'choice', choice } } });
+    }, signal, value => outcomes.push(value)), choice !== 'no');
+  }
+  assert.deepEqual(outcomes, ['yes', 'no', 'invalid', 'error']);
+});
 test('shared text re-resolves each request; fixed targets survive route edits, never key rotation', async () => {
   let auth = fixture();
   const [fixed, follow] = textChoices(auth);

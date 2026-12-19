@@ -363,6 +363,8 @@ export class PluginFrontendBroker {
         const allowed = await withAbort(() => policies.authorize(scope, async () => {
           emit(view, { id: request.id, status: 'confirming' });
           const choice = await this.confirm(view.binding, request.permission, prepared.description, signal, scope);
+          // Keep the denying prompt alive to report the committed decision; other requests are revoked.
+          if (choice === 'deny') view.permissions.delete(request.id);
           return choice === true ? 'once' : choice === false ? 'cancel' : choice;
         }, current), signal);
         if (before !== policies.decision(scope)) this.changed(view.binding.instance, 'permissions-changed');

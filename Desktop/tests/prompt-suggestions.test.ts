@@ -57,6 +57,12 @@ test('only the first selected conversation gets a cold miss; cached replies and 
   await second.dismiss(worker, restored);
   assert.equal(await second.read(worker, restored, offline), undefined);
   assert.equal((await boot()).snapshot({}, 'a', messages, true), undefined);
+  for (const declined of [false, true]) {
+    const current = await boot(), session = declined ? 'classified' : 'transient';
+    const id = current.snapshot(worker, session, messages, true)!;
+    await current.read(worker, id, async () => undefined, () => declined);
+    assert.equal(!!(await boot()).snapshot({}, session, messages, true), !declined);
+  }
   assert.ok((await boot()).snapshot({}, 'a', [...messages, { role: 'assistant', content: 'New answer' }], true));
   assert.equal((await boot('')).snapshot({}, 'a', messages, true), undefined);
 });

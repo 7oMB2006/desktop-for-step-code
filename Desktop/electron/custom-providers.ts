@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { SPEECH_FIELD } from './speech';
 import { PLUGIN_HOST_ACCOUNT_FIELD } from './plugin-host-account';
 import { WEB_SEARCH_FIELD } from './web-search-config';
+import { MODEL_SERVICES_FIELD } from '../src/model-services';
 import { enrichDiscoveredModel, officialModelCapabilities, officialResponsesRequired } from '../src/official-model-capabilities';
 import type { CustomProvider, ProviderInfo, Model, ProviderApi, DiscoveredProviderModel } from '../src/contracts';
 import { catalogProviders, resolveCatalogProvider } from '../src/provider-catalog';
@@ -154,6 +155,11 @@ export function providerList(auth: AuthData): CustomProvider[] {
 export function providerInfos(auth: AuthData): ProviderInfo[] {
   return providerList(auth).map(p => ({ ...p, hasKey: Boolean((auth[p.id] as { key?: string } | undefined)?.key) }));
 }
+function rotateResourceBinding(auth: AuthData, id: string) {
+  const config = auth[MODEL_SERVICES_FIELD] as { revision: number; bindings?: Record<string, string> } | undefined;
+  if (config) auth[MODEL_SERVICES_FIELD] = { ...config, revision: config.revision + 1,
+    bindings: { ...config.bindings, [id]: randomUUID() } };
+}
 export function saveProviderAuth(auth: AuthData, raw: unknown, key?: unknown): AuthData {
   const provider = validateProvider(raw);
   if (provider.models.some(model => officialResponsesRequired(provider.baseUrl, provider.api, model.id))) throw new Error('This model requires Responses API for tools');
@@ -169,6 +175,8 @@ export function saveProviderAuth(auth: AuthData, raw: unknown, key?: unknown): A
   }
   if (!provider.keyless && !(next[provider.id] as { key?: string } | undefined)?.key) throw new Error('API key is required');
   validateProviderCredential(provider, (next[provider.id] as { key?: string } | undefined)?.key);
+  if (!previous || !sameProviderCredentialScope(previous, provider) || next[provider.id] !== auth[provider.id])
+    rotateResourceBinding(next, provider.id);
   next[FIELD] = previous
     ? providers.map(p => p.id === provider.id ? provider : p) : [...providers, provider];
   return next;
@@ -178,6 +186,7 @@ export function deleteProviderAuth(auth: AuthData, id: unknown): AuthData {
   if (typeof id !== 'string' || !providers.some(p => p.id === id)) throw new Error('Unknown provider');
   const next: AuthData = { ...auth, [FIELD]: providers.filter(p => p.id !== id) };
   delete next[id];
+  rotateResourceBinding(next, id);
   return next;
 }
 const keylessToken = (id: string) => `desktop-no-auth-${id}`;
@@ -194,6 +203,7 @@ export function keylessEnvironment(auth: AuthData, bootstrap: string): NodeJS.Pr
 // Only credentials reach the runtime. Desktop metadata stays in the encrypted vault.
 export function runtimeAuth(auth: AuthData): AuthData {
   const next = { ...auth };
+  delete next[MODEL_SERVICES_FIELD];
   delete next[FIELD];
   delete next[SPEECH_FIELD];
   delete next[WEB_SEARCH_FIELD];
@@ -214,6 +224,8 @@ export function runtimeAuth(auth: AuthData): AuthData {
 }
 export function mergeRuntimeAuth(auth: AuthData, credentials: AuthData): AuthData {
   const next = { ...credentials };
+  delete next[MODEL_SERVICES_FIELD];
+  if (auth[MODEL_SERVICES_FIELD] !== undefined) next[MODEL_SERVICES_FIELD] = auth[MODEL_SERVICES_FIELD];
   delete next[SPEECH_FIELD];
   delete next[WEB_SEARCH_FIELD];
   delete next[PLUGIN_HOST_ACCOUNT_FIELD];

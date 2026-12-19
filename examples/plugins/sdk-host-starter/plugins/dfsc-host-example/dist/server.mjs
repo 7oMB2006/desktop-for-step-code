@@ -21644,7 +21644,7 @@ function parseContext(value, declared) {
     keys(item, ["id", "available", "reason", "model", "channel", "region"], ["id", "available"]);
     if (!declared.includes(item.id) || seen.has(item.id) || typeof item.available !== "boolean") fail();
     seen.add(item.id);
-    if (item.reason !== void 0 && !ERROR_CODES.includes(item.reason) || !item.available && item.reason === void 0 || item.available && (!text(item.model, 160) || !["plan", "api"].includes(item.channel) || !["cn", "oversea"].includes(item.region))) fail();
+    if (item.reason !== void 0 && !ERROR_CODES.includes(item.reason) || !item.available && item.reason === void 0 || item.available && (!text(item.model, 160) || !(item.id === "model.text" && item.channel === "service" && item.region === "provider" || ["plan", "api"].includes(item.channel) && ["cn", "oversea"].includes(item.region)))) fail();
     if (!item.available && (item.model !== void 0 || item.channel !== void 0 || item.region !== void 0)) fail();
   }
   return JSON.parse(boundedJson(value, LIMITS.launch));

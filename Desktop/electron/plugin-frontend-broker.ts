@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { publicTextOption } from './plugin-text-resources';
+import { stepHostModels } from '../src/step-host-catalog';
+import type { PluginHostCapability } from '../src/capabilities';
+import type { PluginDecision, PluginLimits } from '../src/plugin-permissions';
+import { permissionId, type PermissionScope, type PluginPermissions } from './plugin-permissions';
 import type { BackgroundSource } from './plugin-background';
 import {
   FRONTEND_API_VERSION, frontendPermission,
@@ -20,6 +25,9 @@ export type FrontendBinding = {
   readonly declaration: FrontendCapabilities;
   readonly backgroundSource?: BackgroundSource;
   readonly readScope?: FrontendReadScope;
+  readonly textChoices?: () => import('./plugin-text-resources').TextChoice[];
+  readonly workspace?: string;
+  readonly ref?: string;
   readonly current: () => boolean;
   readonly emit: (event: FrontendEvent) => void;
 };
@@ -40,12 +48,22 @@ function readGrantKey(binding: FrontendBinding) {
 export type FrontendOperation = {
   invoke: (signal: AbortSignal, publish: (event: FrontendEvent) => void) => Promise<unknown>;
   description: string;
+  target?: { model: string; reservation: PluginLimits };
   prepareDescription?: (signal: AbortSignal) => Promise<string>;
   dispose?: () => void;
 };
+export function frontendScope(binding: FrontendBinding, capability: FrontendPermission, model = '',
+  caller: PermissionScope['caller'] = 'frontend'): PermissionScope | undefined {
+  const { pluginId, instance, fingerprint, entry, readScope } = binding;
+  const choice = capability === 'model.text' && binding.textChoices?.().find(c => c.selector === model);
+  if (choice) return { ...choice.target, pluginId, instance, fingerprint, entry, caller, capability, workspace: binding.workspace ?? '' };
+  if (!readScope || !(capability.startsWith('account.') || capability.startsWith('model.') && model)) return;
+  return { ...readScope, pluginId, instance, fingerprint, entry, caller, capability, model };
+}
 type View = {
   binding: FrontendBinding;
   requests: Map<string, AbortController>;
+  permissions: Map<string, { capability: FrontendPermission; exact?: string }>;
   seen: Set<string>;
   grants: Map<FrontendPermission, boolean>;
   instruction?: FrontendInstruction;
@@ -57,7 +75,7 @@ type View = {
   lifetime: AbortController;
 };
 type Confirm = (binding: FrontendBinding, permission: FrontendPermission, description: string,
-  signal: AbortSignal) => Promise<boolean>;
+  signal: AbortSignal, scope?: PermissionScope, advance?: boolean) => Promise<boolean | PluginDecision | 'once' | 'cancel'>;
 type Prepare = (binding: FrontendBinding, request: FrontendRequest) => FrontendOperation;
 const reject = (error: FrontendError): FrontendReply<never> => ({ ok: false, error });
 const refusal = (error: unknown) => error instanceof FrontendFailure ? error.code : 'PROVIDER_FAILED';
@@ -95,13 +113,27 @@ function emit(view: View, event: FrontendEvent) {
 
 export class PluginFrontendBroker {
   private readonly views = new Map<string, View>();
+  private readonly textRequests = new Map<AbortController, string>();
+  private textRevision = 0;
   private readonly reads = new Map<string, { pluginId: string; instance: string; permissions: Set<FrontendPermission> }>();
   private active = 0;
-  constructor(private readonly confirm: Confirm, private readonly prepare: Prepare) {}
+  constructor(private readonly confirm: Confirm, private readonly prepare: Prepare,
+    readonly policies?: PluginPermissions, private readonly notifyHost?: () => void) {
+    policies?.onRevoke((pluginId, instance, capability, exact) => {
+      for (const view of this.views.values()) {
+        if (view.binding.pluginId !== pluginId || instance && view.binding.instance !== instance) continue;
+        for (const [id, controller] of view.requests) {
+          const target = view.permissions.get(id);
+          if (!capability || target?.capability === capability && (!exact || target.exact === exact))
+            controller.abort(new FrontendFailure('DENIED'));
+        }
+      }
+    });
+  }
 
   bind(id: string, binding: FrontendBinding) {
     if (this.views.has(id)) throw new FrontendFailure('STALE_CONTEXT');
-    this.views.set(id, { binding, requests: new Map(), seen: new Set(), grants: new Map(), lifetime: new AbortController() });
+    this.views.set(id, { binding, requests: new Map(), permissions: new Map(), seen: new Set(), grants: new Map(), lifetime: new AbortController() });
   }
   lookup(id: string) {
     const view = this.views.get(id);
@@ -109,11 +141,58 @@ export class PluginFrontendBroker {
     if (!this.current(view)) { this.revoke(id); return; }
     return view;
   }
+  changed(instance: string, status: 'bindings-changed' | 'permissions-changed') {
+    if (status === 'permissions-changed') this.notifyHost?.();
+    for (const [id, view] of this.views) {
+      if (view.binding.instance !== instance || !this.lookup(id)) continue;
+      if (status === 'bindings-changed' && !view.binding.declaration.bindings) continue;
+      emit(view, { id, status });
+    }
+  }
+  textBindingsChanged(lost: ReadonlySet<string>) {
+    this.textRevision++;
+    for (const [controller, selector] of this.textRequests)
+      if (lost.has(selector)) controller.abort(new FrontendFailure('STALE_CONTEXT'));
+    for (const [id, view] of this.views)
+      if (view.binding.declaration.bindings && this.lookup(id)) emit(view, { id, status: 'bindings-changed' });
+  }
+  async requestPermission(id: string, value: unknown): Promise<FrontendReply> {
+    const view = this.lookup(id);
+    if (!view || !this.policies) return reject('STALE_CONTEXT');
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).some(key => !['permission', 'model'].includes(key))) return reject('INVALID_REQUEST');
+    const { permission, model } = value as { permission?: unknown; model?: unknown };
+    if (!frontendPermission(permission) || !view.binding.declaration.permissions.includes(permission))
+      return reject('UNDECLARED');
+    if (typeof model !== 'string' || !/^[a-zA-Z0-9._-]{0,160}$/.test(model)) return reject('INVALID_REQUEST');
+    if (permission.startsWith('model.') && !stepHostModels(permission as PluginHostCapability).includes(model)
+      && !(permission === 'model.text' && view.binding.textChoices?.().some(c => c.selector === model)))
+      return reject('INVALID_REQUEST');
+    const instruction = view.instruction;
+    const scope = frontendScope(view.binding, permission, model, view.response ? 'agent' : 'frontend');
+    if (!scope) return reject('UNAVAILABLE');
+    const signal = AbortSignal.any([view.response?.signal ?? view.lifetime.signal, AbortSignal.timeout(60_000)]);
+    const revision = this.textRevision;
+    const current = () => !signal.aborted && this.lookup(id) === view && view.instruction === instruction
+      && (!model.startsWith('dfsc-') || revision === this.textRevision);
+    try {
+      const before = this.policies.decision(scope);
+      const allowed = await this.policies.authorize(scope, async () => {
+        const result = await this.confirm(view.binding, permission, `${scope.channel} · ${scope.region} · ${scope.model}`, signal, scope, true);
+        return result === 'allow' || result === 'session' || result === 'deny' ? result : 'cancel';
+      }, current);
+      const decision = this.policies.decision(scope);
+      if (before !== decision) this.changed(view.binding.instance, 'permissions-changed');
+      return allowed && current() && (decision === 'allow' || decision === 'session')
+        ? { ok: true, value: { granted: true } } : reject('DENIED');
+    } catch { return reject('UNAVAILABLE'); }
+  }
   private current(view: View) {
     try { return view.binding.current(); } catch { return false; }
   }
   context(id: string): FrontendReply<{
     version: typeof FRONTEND_API_VERSION;
+    textChoices?: ReturnType<typeof publicTextOption>[];
     instruction?: FrontendInstruction;
     permissions: { permission: FrontendPermission; state: 'granted' | 'denied' | 'ungranted' }[];
   }> {
@@ -121,6 +200,9 @@ export class PluginFrontendBroker {
     if (!view) return reject('STALE_CONTEXT');
     return { ok: true, value: {
       version: FRONTEND_API_VERSION,
+      ...(view.binding.declaration.permissions.includes('model.text') && view.binding.textChoices && {
+        textChoices: view.binding.textChoices().map(publicTextOption),
+      }),
       instruction: view.instruction,
       permissions: view.binding.declaration.permissions.map(permission => {
         const allowed = this.permission(view, permission);
@@ -129,6 +211,11 @@ export class PluginFrontendBroker {
     } };
   }
   private permission(view: View, permission: FrontendPermission) {
+    const target = frontendScope(view.binding, permission, '', view.response ? 'agent' : 'frontend');
+    if (target && this.policies) {
+      const decision = this.policies.decision(target);
+      return decision === 'deny' ? false : decision === 'allow' || decision === 'session' ? true : undefined;
+    }
     if (view.grants.has(permission)) return view.grants.get(permission);
     const scope = readGrantKey(view.binding);
     if (scope && readPermission(permission) && this.reads.get(scope)?.permissions.has(permission)) return true;
@@ -154,9 +241,17 @@ export class PluginFrontendBroker {
       if (!permission || !grant.permissions.size) this.reads.delete(scope);
     }
   }
-  revokePermission(id: string, permission: FrontendPermission) {
+  async revokePermission(id: string, permission: FrontendPermission) {
     const view = this.lookup(id);
     if (!view || !view.binding.declaration.permissions.includes(permission)) return;
+    const scope = frontendScope(view.binding, permission, '', view.response ? 'agent' : 'frontend');
+    if (scope && this.policies) {
+      const reset = this.policies.change(scope, undefined);
+      this.invalidate(binding => binding.instance === view.binding.instance && binding.entry === view.binding.entry);
+      await reset;
+      this.changed(view.binding.instance, 'permissions-changed');
+      return;
+    }
     this.forgetReads(view.binding.instance, permission);
     // A data-bearing page may have cached an earlier result; close all its peers as well.
     this.invalidate(binding => binding.instance === view.binding.instance);
@@ -174,7 +269,8 @@ export class PluginFrontendBroker {
     if (!view || !view.binding.declaration.permissions.includes('agent.frontend'))
       throw new FrontendFailure('UNAVAILABLE');
     if (view.response) throw new FrontendFailure('BUSY');
-    const lifetime = AbortSignal.any([signal, view.lifetime.signal]);
+    const finished = new AbortController();
+    const lifetime = AbortSignal.any([signal, view.lifetime.signal, finished.signal]);
     lifetime.throwIfAborted();
     view.instruction = instruction;
     if (instruction.status !== 'request') {
@@ -192,6 +288,7 @@ export class PluginFrontendBroker {
       view.response = undefined;
       if (view.instruction === instruction) view.instruction = undefined;
       if (lifetime.aborted && this.lookup(id) === view) emit(view, { id: instruction.id, status: 'cancelled' });
+      finished.abort(new FrontendFailure('STALE_CONTEXT'));
     }
   }
   response(id: string, job: string, artifact?: string) {
@@ -230,12 +327,15 @@ export class PluginFrontendBroker {
     if (view.requests.size >= 2 || this.active >= maxConcurrent || view.seen.size >= maxRequests) return reject('BUSY');
     view.seen.add(request.id);
     const controller = new AbortController();
-    const signal = controller.signal;
+    const signal = view.response && !request.permission.startsWith('agent.')
+      ? AbortSignal.any([controller.signal, view.response.signal]) : controller.signal;
     view.requests.set(request.id, controller);
+    const instruction = view.instruction;
     this.active++;
     const assertCurrent = () => {
       signal.throwIfAborted();
-      if (this.lookup(id) !== view) throw new FrontendFailure('STALE_CONTEXT');
+      if (this.lookup(id) !== view || instruction !== view.instruction && !request.permission.startsWith('agent.'))
+        throw new FrontendFailure('STALE_CONTEXT');
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = (ms: number) => {
@@ -246,14 +346,39 @@ export class PluginFrontendBroker {
     try {
       operation = this.prepare(view.binding, request);
       const prepared = operation;
+      if (request.permission === 'model.text' && operation.target?.model.startsWith('dfsc-'))
+        this.textRequests.set(controller, operation.target.model);
       const waiter = request.permission === 'model.tts' ? view.response : undefined;
-      if (!this.permission(view, request.permission)) {
+      const scope = frontendScope(view.binding, request.permission, operation.target?.model,
+        view.response ? 'agent' : 'frontend');
+      view.permissions.set(request.id, { capability: request.permission, exact: scope && permissionId(scope) });
+      const policies = this.policies;
+      if (policies && !scope && !request.permission.startsWith('agent.') && request.permission !== 'appearance.background.apply')
+        throw new FrontendFailure('DENIED');
+      if (scope && policies) {
+        const current = () => !signal.aborted && this.lookup(id) === view
+          && instruction === view.instruction && policies.decision(scope) !== 'deny';
+        deadline(60_000);
+        const before = policies.decision(scope);
+        const allowed = await withAbort(() => policies.authorize(scope, async () => {
+          emit(view, { id: request.id, status: 'confirming' });
+          const choice = await this.confirm(view.binding, request.permission, prepared.description, signal, scope);
+          // Keep the denying prompt alive to report the committed decision; other requests are revoked.
+          if (choice === 'deny') view.permissions.delete(request.id);
+          return choice === true ? 'once' : choice === false ? 'cancel' : choice;
+        }, current), signal);
+        if (before !== policies.decision(scope)) this.changed(view.binding.instance, 'permissions-changed');
+        if (!allowed || !current()) throw new FrontendFailure('DENIED');
+        if (operation.target && !await policies.reserve(scope, operation.target.reservation, current))
+          throw new FrontendFailure('DENIED');
+        if (!current()) throw new FrontendFailure('STALE_CONTEXT');
+      } else if (!this.permission(view, request.permission)) {
         deadline(60_000);
         emit(view, { id: request.id, status: 'confirming' });
         const description = prepared.prepareDescription
           ? await withAbort(() => prepared.prepareDescription!(signal), signal) : prepared.description;
         assertCurrent();
-        const allowed = await withAbort(() => this.confirm(view.binding, request.permission, description, signal), signal);
+        const allowed = await withAbort(() => this.confirm(view.binding, request.permission, description, signal), signal) === true;
         assertCurrent();
         this.allow(view, request.permission, allowed);
         if (!allowed) throw new FrontendFailure('DENIED');
@@ -291,6 +416,8 @@ export class PluginFrontendBroker {
       operation?.dispose?.();
       clearTimeout(timer);
       view.requests.delete(request.id);
+      this.textRequests.delete(controller);
+      view.permissions.delete(request.id);
       this.active--;
     }
   }

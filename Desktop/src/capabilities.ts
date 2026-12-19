@@ -95,8 +95,8 @@ export interface PluginConfigurationInput {
 }
 export type PluginHostCapability = import('../../examples/plugins/host-client/protocol.mjs').Capability;
 export type PluginHostModels = Partial<Record<PluginHostCapability, string>>;
-export type PluginHostSource = import('./step-host-catalog').StepHostRoute;
-export type PluginHostSourceChoice = PluginHostSource & { ticket: string;
+export type PluginHostSource = import('./step-host-catalog').StepHostRoute | { channel: 'service'; region: 'provider' };
+export type PluginHostSourceChoice = import('./step-host-catalog').StepHostRoute & { ticket: string;
   step5Catalog?: 'listed' | import('./step-host-catalog').Step5CatalogUnavailable };
 export interface PluginHostRuntime {
   status: 'unsupported' | 'no-session' | 'unconfigured' | 'disabled' | 'restart-required' | 'connected' | 'unavailable'
@@ -104,8 +104,8 @@ export interface PluginHostRuntime {
   source?: PluginHostSource;
   approvalRef?: string;
   independentCapabilities?: PluginHostCapability[];
-  capabilities?: { id: PluginHostCapability; available: boolean; model?: string; channel?: 'plan' | 'api';
-    region?: 'cn' | 'oversea'; unavailable?: import('./step-host-catalog').StepHostUnavailable;
+  capabilities?: { id: PluginHostCapability; available: boolean; model?: string; channel?: PluginHostSource['channel'];
+    region?: PluginHostSource['region']; unavailable?: import('./step-host-catalog').StepHostUnavailable;
     authorization: 'required' | 'approved' | 'unavailable' }[];
 }
 export interface PluginHostApprovalInput {
@@ -114,6 +114,10 @@ export interface PluginHostApprovalInput {
   capability: PluginHostCapability;
 }
 export interface PluginHostSettings {
+  textChoices?: (import('./model-services').PluginTextOption & { label: string })[];
+  routing?: import('../../examples/plugins/host-client/protocol.mjs').HostRouting;
+  previousSelection?: { mode: 'follow' | 'routed' | 'independent' | 'paused'; models: PluginHostModels;
+    independentCapabilities?: PluginHostCapability[] };
   ref: string; revision: string; mode: 'account' | 'independent' | 'paused' | 'routed' | null; consumer: string;
   capabilities: PluginHostCapability[]; models: PluginHostModels; configurationCurrent: boolean;
   account?: PluginHostSourceChoice; source?: PluginHostSource; legacyFollow?: boolean; accountMatches?: boolean;

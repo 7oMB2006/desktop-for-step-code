@@ -20,6 +20,7 @@ export interface Message { desktopImported?: boolean }
 export interface Message { desktopInput?: { version: 1; text: string } }
 export interface Content { historical?: boolean }
 export interface Snapshot { browserOwner?: string }
+export interface Snapshot { suggestionRound?: number; suggestions?: { revision: number; next: boolean; draft: boolean } }
 export interface Snapshot { startupWorkspaceIssue?: string }
 export interface Snapshot { firstRun?: { required: boolean } }
 export type RuntimeExecutionMode = 'legacy' | 'resident';
@@ -205,6 +206,11 @@ export interface PluginWindowSnapshot {
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
   RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+  modelServicesSettings(): Promise<import('./model-services').ModelServicesSettings>;
+  promptSuggestion(owner: string, prefix: string, requestId: string, round?: number): Promise<string | undefined>;
+  cancelPromptSuggestion(requestId: string): Promise<void>;
+  dismissReplyPrediction(owner: string, round: number): Promise<void>;
+  saveModelServices(input: import('./model-services').ModelServicesSave): Promise<import('./model-services').ModelServicesSettings>;
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
   pluginWebuiOpen?(input: { ref: string; context: number }): Promise<PluginSidebarSnapshot>;
@@ -233,6 +239,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   pluginConfiguration(input: { ref: string }): Promise<import('./capabilities').PluginConfiguration>;
   pluginSaveConfiguration(input: import('./capabilities').PluginConfigurationInput): Promise<import('./capabilities').PluginConfiguration>;
   pluginHostSettings(input: { ref: string }): Promise<import('./capabilities').PluginHostSettings>;
+  pluginPermissions(input: import('./plugin-permissions').PluginPermissionRequest): Promise<import('./plugin-permissions').PluginPermissionSnapshot>;
   pluginHostApprove(input: import('./capabilities').PluginHostApprovalInput): Promise<'approved' | 'declined'>;
   pluginSaveHostSettings(input: import('./capabilities').PluginHostSettingsInput): Promise<import('./capabilities').PluginHostSettings>;
   pluginChoosePath(input: { ref: string; field: string }): Promise<string | null>;

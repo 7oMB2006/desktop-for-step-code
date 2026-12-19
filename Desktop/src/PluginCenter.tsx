@@ -10,6 +10,8 @@ import { BvrConfigurationForm, type BvrSettingsBridge } from './BvrConfiguration
 import { PluginConfigurationForm } from './PluginConfigurationForm';
 import type { CustomBackgroundState } from './custom-background';
 import { PluginHostSettingsForm } from './PluginHostSettingsForm';
+import { PluginPermissionPanel } from './PluginPermissionPanel';
+import { hasPluginPermissions, PluginAccess } from './PluginAccess';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { WorkbenchHeading } from './WorkbenchHeading';
 import { StepPageSettings } from './StepPageSettings';
@@ -49,7 +51,7 @@ export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<imp
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
   | 'pluginHostSettings' | 'pluginSaveHostSettings'>
   & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge
-    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'platform'>>;
+    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'pluginPermissions' | 'platform' | 'modelServicesSettings' | 'saveModelServices' | 'onEvent'>>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function FrontendDisclosure({ title, expanded, onToggle, children }: {
@@ -129,7 +131,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     lastWarnings.current = new Set(messages);
     setMessageWarnings(messages);
   };
-  const [tab, setTab] = useState<PluginTab>('installed');
+  const [tab, setTab] = useState<PluginTab | 'access'>('installed');
   const [query, setQuery] = useState('');
   const [source, setSource] = useState('');
   const [adding, setAdding] = useState(false);
@@ -138,6 +140,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [changed, setChanged] = useState(false);
   const [pluginNotice, setPluginNotice] = useState<NoticeToastItem | null>(null);
   const [observationRevision, setObservationRevision] = useState(0);
+  useEffect(() => bridge.onPluginFrontendsChanged?.(() => setObservationRevision(value => value + 1)), [bridge]);
   const [configurationRevision, setConfigurationRevision] = useState(0);
   const [mcpRevision, setMcpRevision] = useState(0);
   const [repositoryPending, setRepositoryPending] = useState(false);
@@ -803,9 +806,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     });
   };
   const matches = (item: Entry) => `${item.name} ${item.description ?? ''} ${item.installed?.id ?? item.available?.name ?? ''} ${item.source ?? ''} ${pluginClassificationText(item.package)} ${pluginMarketplaceSearchText(item.package)}`.toLocaleLowerCase().includes(query.toLocaleLowerCase());
-  const shown = (tab === 'installed' ? installed : available).filter(matches);
+  const shown = (tab === 'installed' || tab === 'access' ? installed : available).filter(matches);
   const compact = installedCardLayout === 'compact' && tab === 'installed';
-  const repositoryEntries = entry ? [entry] : tab === 'sources' ? [] : shown;
+  const repositoryEntries = entry ? [entry] : tab === 'sources' || tab === 'access' ? [] : shown;
   const repositoryKey = JSON.stringify(repositoryEntries.filter(item => item.repository && item.package)
     .map(item => [item.repository, item.package!.ref]));
   useEffect(() => {
@@ -891,7 +894,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .catch(error => setError(capabilityErrorText(error, language === 'zh')))
       .finally(() => { updateOperation.current = false; if (alive.current) setUpdateBusy(false); });
   });
-  const tabs: [PluginTab, string][] = [['installed', t('已安装', 'Installed')], ['discover', t('发现', 'Discover')], ['sources', t('市场来源', 'Marketplaces')]];
+  const tabs: [PluginTab | 'access', string][] = [['installed', t('已安装', 'Installed')], ['discover', t('发现', 'Discover')], ['sources', t('市场来源', 'Marketplaces')]];
+  if (bridge.pluginPermissions && bridge.modelServicesSettings && bridge.saveModelServices)
+    tabs.push(['access', t('权限与额度', 'Permissions & usage')]);
   const communityMarketplace = catalog?.marketplaces.find(isCommunityMarketplace);
   const marketplaceRows = [{ market: communityMarketplace, community: true },
     ...(catalog?.marketplaces ?? [])
@@ -899,17 +904,20 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .map(market => ({ market, community: false }))];
   const hooksPackage = entry?.installed?.package;
   const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksRuntimeAvailable || hooksPackage?.hooksIssue);
+  const showPermissions = Boolean(bridge.pluginPermissions && hasPluginPermissions(configurationPackage));
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
     ...(showHooksTab ? [['hooks', 'Hooks']] : []),
     ...(frontendCount ? [['frontends', t('前端', 'Frontends')]] : []),
+    ...(showPermissions ? [['permissions', t('权限', 'Permissions')]] : []),
     ...(entry?.package?.documentation.changelog ? [['updates', t('更新记录', 'Changelog')]] : [])];
   useEffect(() => {
     if (detailTab === 'updates' && !entry?.package?.documentation.changelog) setDetailTab('about');
     if (detailTab === 'capabilities' && isCustomBackground) setDetailTab('config');
     if (detailTab === 'hooks' && !showHooksTab) setDetailTab('config');
     if (detailTab === 'frontends' && !frontendCount) setDetailTab('about');
-  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab, frontendCount]);
+    if (detailTab === 'permissions' && !showPermissions) setDetailTab('about');
+  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab, frontendCount, showPermissions]);
   const tabKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]'));
@@ -958,6 +966,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         reconnect={runtimeId ? () => { void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))); } : undefined}/>}
       <div className="pc-catalog-body" data-tab={tab} id={`${id}-catalog`} role="tabpanel" aria-labelledby={`${id}-${tab}`}>
         {!catalog ? <div className="pc-list-empty">{loading ? t('加载中', 'Loading') : <button onClick={() => void refresh()}>{t('重试', 'Retry')}</button>}</div>
+          : tab === 'access' ? active && <PluginAccess key={runtimeId} language={language} bridge={bridge} locked={operationLocked}
+            plugins={shown.flatMap(item => item.installed ? [item.installed] : [])}
+            open={(plugin, trigger) => choose(installed.find(item => item.installed === plugin)!, trigger, 'permissions')}/>
           : tab === 'sources' ? <div className="pc-sources">
             <div className="pc-section-title"><h3>{t('市场来源', 'Marketplaces')}</h3><button disabled={operationLocked} onClick={() => setAdding(!adding)}><Plus size={15}/>{t('添加市场', 'Add marketplace')}</button></div>
             {adding && <form className="pc-source-form" onSubmit={event => { event.preventDefault(); void perform({ action: 'marketplace-add', source }); }}>
@@ -1220,6 +1231,11 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               </section>}
             </PluginFrontendsPanel>
           </div>}
+          {showPermissions && configurationPackage && bridge.pluginPermissions && <div id={`${id}-permissions-panel`}
+            role="tabpanel" aria-labelledby={`${id}-detail-permissions`} hidden={detailTab !== 'permissions'}>
+            {active && detailTab === 'permissions' && <PluginPermissionPanel key={`${configurationPackage.ref}:${runtimeId}`}
+              pkgRef={configurationPackage.ref} language={language} request={bridge.pluginPermissions}/>}
+          </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>
             {active && !pending && !checkingUpdates && detailTab === 'updates' && <PluginDocumentReader key={`${entry.package.ref}-${entry.package.documentation.changelog}`} bridge={bridge} pkg={entry.package} kind="changelog" language={language}/>}
@@ -1227,7 +1243,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
       </div></div><ScrollThumb scrollRef={scroll} language={language === 'zh' ? 'zh' : 'en'} sessionId={`${entry.key}-${detailTab}`} messageCount={1}
         scrollId={`${id}-scroll`} label={t('插件详情滚动', 'Scroll plugin details')} className="pc-detail-scroll-track" contentSelector=".pc-detail-document" compact/></div>
-      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
+      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends', 'permissions'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
         : changed ? t('已保存，运行实例待应用', 'Saved; live instances await application') : t('Desktop 独立配置', 'Desktop profile')}</span>
         <div>{hasConfigurationForm && detailTab === 'config' && <button className="primary" type="submit" form={formId}
           disabled={!canEditBvr || !bvrState.dirty || configurationLocked}

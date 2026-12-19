@@ -7,7 +7,7 @@ import { withVerifiedPackage, type PackageReadScope } from './plugin-read-scope.
 import { PluginRepositoryInfo } from './plugin-repository.mjs';
 import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
-import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
+import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, validateHostGroups, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
 import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, packageFingerprint, PluginFileError,
   readReceipts, scanInstalled } from './plugin-files.mjs';
@@ -17,6 +17,7 @@ import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
 import type { PluginConfigurationInput, PluginHostRuntime, PluginHostSettings, PluginHostSettingsInput } from '../src/capabilities';
 import type { PluginHostSourceChoice } from '../src/capabilities';
+import { publicTextOption, serviceBinding, type TextChoice } from './plugin-text-resources';
 import { STEP_5_MODEL, stepHostUnavailable, type Step5CatalogUnavailable } from '../src/step-host-catalog';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, CapabilityResult,
   CapabilitySkillDetail, CapabilitySkillText } from '../src/capabilities';
@@ -67,15 +68,17 @@ export class CapabilityService {
     validateImage?(bytes: Buffer, maxDimension?: number): boolean;
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
-    beforeFrontendReplacement?(id: string): void;
+    beforeFrontendReplacement?(id: string): void | Promise<void>;
+    onBindingsChanged?(instance: string, guest: boolean): void;
     onWebuiExit?(instance: string, port: number, background?: BackgroundSource): void;
     beforeHookPluginChange?(pluginId?: string): void;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
     hostAccountChoice?(): PluginHostSourceChoice | undefined;
+    textChoices?(): TextChoice[];
     hostStep5Status?(ticket: string): Promise<Step5CatalogUnavailable | undefined>;
     selectHostAccount?(ticket: unknown): PluginHostAccountBinding | undefined;
-    hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding): Promise<PluginHostRuntime>;
+    hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding, localOnly?: boolean): Promise<PluginHostRuntime>;
     createWorker?(): RpcProcess;
     guardRecovery?: (id: string, recover: () => Promise<void>) => Promise<void>;
   }) {
@@ -200,7 +203,7 @@ export class CapabilityService {
       this.invalidateHookInstallations(pending.id);
       try {
         this.options.beforePluginMutation?.();
-        this.options.beforeFrontendReplacement?.(pending.id);
+        await this.options.beforeFrontendReplacement?.(pending.id);
         await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
       }
       catch (error) { this.runtimeQuarantined = true; throw error; }
@@ -406,6 +409,16 @@ export class CapabilityService {
       throw new Error('capability:stale');
     return { pluginId: descriptor.id, instance: descriptor.instance, fingerprint: descriptor.fingerprint };
   }
+  withPermissionTarget<T>(ref: string, write: boolean, run: (owner: ReturnType<CapabilityService['frontendOwner']>,
+    pkg: NonNullable<CapabilityPlugin['package']>, binding?: HostBinding) => Promise<T>) {
+    return this.enqueue(() => this.withTarget(ref, false, async ({ plugin, descriptor, scope }) => {
+      const owner = this.frontendOwner(ref);
+      if (!plugin.package || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536))
+        throw new Error('capability:stale');
+      const binding = plugin.package.hostSettingsAvailable ? await this.hostBindings.current(descriptor, scope) : undefined;
+      return run(owner, plugin.package, binding && 'mode' in binding ? binding : undefined);
+    }, write));
+  }
   frontendTarget(ref: string, id: string) { return this.enqueue(() => this.withTarget(ref, false, async ({ plugin, descriptor }) => {
     const owner = this.frontendOwner(ref);
     const projected = plugin.package?.frontends?.find(candidate => candidate.id === id);
@@ -533,6 +546,7 @@ export class CapabilityService {
           throw new Error('capability:update-recovery-required');
         if (catalyst) {
           const { configuration, routing } = catalystWebuiInput(current, binding, body, choice);
+          if (routing) validateHostGroups(binding.declaration, 'routed', routing.models, routing.independentCapabilities);
           const currentAccount = choice && this.options.selectHostAccount?.(choice.ticket);
           if (!alive() || routing?.needsAccount && !currentAccount) throw new Error('capability:stale-configuration');
           if (routing && !this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
@@ -555,6 +569,7 @@ export class CapabilityService {
             models: routing?.models ?? restore?.models,
             independentCapabilities: routing?.independentCapabilities ?? restore?.independentCapabilities,
           }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+          this.options.onBindingsChanged?.(descriptor.instance!, true);
           return project(saved, next, verifiedChoice);
         }
         const input = stepAudioWebuiInput(current, binding, body);
@@ -567,6 +582,7 @@ export class CapabilityService {
           ...(binding.mode === 'routed' ? { account: binding.account, models: binding.models,
             independentCapabilities: binding.independentCapabilities } : {}),
         }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+        this.options.onBindingsChanged?.(descriptor.instance!, true);
         return projectStepAudioSettings(saved, next);
       }, body !== undefined);
     });
@@ -657,7 +673,7 @@ export class CapabilityService {
       return { binding };
     }));
   }
-  hostSettings(input: { ref: string }, save?: PluginHostSettingsInput): Promise<PluginHostSettings> {
+  hostSettings(input: { ref: string }, save?: PluginHostSettingsInput, guest = false, current = () => true): Promise<PluginHostSettings> {
     return this.enqueue(async () => {
       const fields = ['ref', 'revision', 'mode', 'models', 'configuration', 'accountTicket', 'independentCapabilities'];
       if (!input || typeof input.ref !== 'string' || Object.keys(input).some(key =>
@@ -678,13 +694,19 @@ export class CapabilityService {
       if (servers.length !== 1 || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id
         || servers[0].transport !== 'stdio') throw new Error('capability:configuration-consumer-conflict');
       let step5CheckedTicket: string | undefined;
+      const choices = binding.declaration.routing?.groups.some(group => group.sources.includes('host')
+        && [...group.required, ...group.optional].includes('model.text') && group.required.every(id => id === 'model.text'))
+        ? this.options.textChoices?.() : undefined;
+      // Pin the reviewed selector destinations, not just the plugin's on-disk binding.
+      const revision = () => choices?.length ? digest(JSON.stringify([binding.revision,
+        choices.map(c => [c.selector, c.ref])])) : binding.revision;
       if (save) {
         this.assertHealthy();
         if (!this.runtimeAvailable
           || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
           throw new Error('capability:update-recovery-required');
         if (!this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
-        if (JSON.stringify(save).length > 150000 || save.revision !== binding.revision)
+        if (JSON.stringify(save).length > 150000 || save.revision !== revision())
           throw new Error('capability:stale-configuration');
         const routed = save.mode === 'routed', direct = routed || save.mode === 'independent';
         const canUseAccount = save.mode === 'account' || routed;
@@ -701,11 +723,20 @@ export class CapabilityService {
         const needsAccount = save.mode === 'account' || routed
           && (Object.keys(models!).length > 0 || independentTools && save.accountTicket !== undefined);
         if (!needsAccount && save.accountTicket !== undefined) throw new Error('capability:invalid-configuration');
-        const account = needsAccount ? this.options.selectHostAccount?.(save.accountTicket) : undefined;
+        const service = choices?.find(c => c.selector === models?.['model.text']);
+        if (!service && models?.['model.text']?.startsWith('dfsc-')) throw new Error('capability:stale-configuration');
+        const serviceCurrent = () => !service || this.options.textChoices?.()
+          .some(c => c.selector === service.selector && c.ref === service.ref);
+        if (service && (save.accountTicket !== undefined || Object.keys(models!).length !== 1))
+          throw new Error('capability:invalid-configuration');
+        const account = service ? serviceBinding(service.selector)
+          : needsAccount ? this.options.selectHostAccount?.(save.accountTicket) : undefined;
         if (needsAccount && !account) throw new Error('capability:stale-configuration');
-        if (account && models) {
+        if (account && account.channel !== 'service' && models) {
+          const choice = this.options.hostAccountChoice?.();
           for (const [capability, model] of Object.entries(models)) {
-            const reason = stepHostUnavailable(capability as keyof typeof models, account, model);
+            const reason = stepHostUnavailable(capability as keyof typeof models, choice ?? account, model);
+            if (reason === 'model-not-shared') throw new Error('capability:host-unavailable');
             if (reason) throw new Error(`capability:${model === STEP_5_MODEL ? reason : 'invalid-configuration'}`);
           }
           if (Object.values(models).includes(STEP_5_MODEL)) {
@@ -719,11 +750,13 @@ export class CapabilityService {
         }
         const independentCapabilities = routed
           ? parseHostIndependent(save.independentCapabilities, binding.declaration.independentCapabilities ?? [], models!, independentTools) : undefined;
+        validateHostGroups(binding.declaration, save.mode === 'account' ? 'follow' : save.mode, models ?? {}, independentCapabilities);
         const previous = direct ? await this.configurations.read(descriptor, scope) : undefined;
         if (previous && previous.schema.consumer.server !== binding.declaration.consumer.server)
           throw new Error('capability:configuration-consumer-conflict');
         const stepAudio = previous && await supportsStepAudioSettings(descriptor, plugin.package?.webui?.managedEntry);
         if (stepAudio) checkStepAudioConnection(previous!, save.configuration!);
+        if (!current() || !serviceCurrent()) throw new Error('capability:stale-configuration');
         if (stepAudio && keepsStepAudioSelection(binding, save, account?.id)
           && !stepAudioConnectionChanged(previous!, save.configuration!)) {
           const committed = await this.configurations.save(descriptor, save.configuration!, binding.revision);
@@ -732,7 +765,8 @@ export class CapabilityService {
           this.options.beforePluginMutation?.(descriptor.instance);
           const config = direct ? await this.configurations.save(descriptor, save.configuration!) : undefined;
           try {
-            binding = await this.hostBindings.select(descriptor, { revision: save.revision,
+            if (!current() || !serviceCurrent()) throw new Error('capability:stale-configuration');
+            binding = await this.hostBindings.select(descriptor, { revision: binding.revision,
               mode: save.mode === 'account' ? 'follow' : save.mode,
               ...(config ? { configurationRevision: config.revision } : {}),
               ...(canUseAccount ? { models, account } : {}),
@@ -744,6 +778,7 @@ export class CapabilityService {
           }
         }
       }
+      if (save) this.options.onBindingsChanged?.(descriptor.instance!, guest);
       const selected = 'mode' in binding ? binding : undefined;
       let independent, independentError;
       if (plugin.package?.configurationAvailable) {
@@ -760,21 +795,27 @@ export class CapabilityService {
       const runtime: PluginHostRuntime = !this.options.hostAvailable?.() ? { status: 'unsupported' }
         : !servers[0].enabled ? { status: 'disabled' }
           : save && save.mode !== 'paused' ? fallback
-            : await this.options.hostStatus?.(descriptor, binding).catch(() => fallback) ?? fallback;
+            : await this.options.hostStatus?.(descriptor, binding, guest).catch(() => fallback) ?? fallback;
       // Construct the public projection explicitly; never spread a binding, receipt or launch.
-      const source = selected?.account && { channel: selected.account.channel, region: selected.account.region };
+      const source = selected?.account && (selected.account.channel === 'service'
+        ? { channel: 'service' as const, region: 'provider' as const }
+        : { channel: selected.account.channel, region: selected.account.region });
       const legacyFollow = selected?.mode === 'follow' && !source;
       let account = this.options.hostAccountChoice?.();
-      if (account && this.options.hostAvailable?.() && binding.declaration.capabilities.some(id =>
+      if (!guest && account && this.options.hostAvailable?.() && binding.declaration.capabilities.some(id =>
         !stepHostUnavailable(id, account!, STEP_5_MODEL))) {
         const ticket = account.ticket;
         const step5Catalog = step5CheckedTicket === ticket ? 'listed'
           : this.options.hostStep5Status ? await this.options.hostStep5Status(ticket) ?? 'listed' : 'account-catalog-missing';
         account = this.options.selectHostAccount?.(ticket) ? { ...account, step5Catalog } : undefined;
       }
-      const accountMatches = Boolean(account && selected?.account
-        && this.options.selectHostAccount?.(account.ticket)?.id === selected.account.id);
-      return { ref: input.ref, revision: binding.revision, consumer: binding.declaration.consumer.server,
+      const accountMatches = selected?.account?.channel === 'service'
+        ? !!choices?.some(c => c.selector === selected.models['model.text'] && serviceBinding(c.selector).id === selected.account?.id)
+        : Boolean(account && selected?.account && this.options.selectHostAccount?.(account.ticket)?.id === selected.account.id);
+      return { ref: input.ref, revision: revision(), consumer: binding.declaration.consumer.server,
+        ...(choices && { textChoices: choices.map(c => ({ ...publicTextOption(c), label: c.label })) }),
+        ...(binding.declaration.routing && { routing: binding.declaration.routing }),
+        ...('previousSelection' in binding && { previousSelection: binding.previousSelection }),
         capabilities: [...binding.declaration.capabilities],
         mode: selected?.mode === 'independent' || selected?.mode === 'paused' || selected?.mode === 'routed'
           ? selected.mode : source ? 'account' : null,
@@ -954,7 +995,7 @@ export class CapabilityService {
           hookInstallationsChanged = true;
           if (input.action !== 'plugin-install') {
             this.invalidateHookInstallations(input.id);
-            this.options.beforeFrontendReplacement?.(input.id);
+            await this.options.beforeFrontendReplacement?.(input.id);
           }
         }
         checked?.frontendProgress?.('writing');

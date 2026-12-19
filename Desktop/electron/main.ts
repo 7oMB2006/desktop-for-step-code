@@ -100,6 +100,7 @@ import { defaultModelPreference, modelPreference, preferredModel, restoreSelecte
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { isStepPreview } from '../src/step-host-catalog';
 import { AuthVault } from './auth-vault';
+import { AccountVault, accountRefresh, type AccountWrite } from './account-session';
 import { RemoteStore } from './remote-store';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
@@ -816,7 +817,17 @@ const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_
     STEPCODE_DESKTOP_USAGE_MODULE: join(runtimeRoot, 'usage-ledger.cjs'),
   } : {}),
 };
-const vault = new AuthVault(dataRoot);
+const vault = new AccountVault(new AuthVault(dataRoot), accountRefresh(runtimeRoot,
+  (input, init) => net.fetch(input instanceof URL ? input.href : input, { ...init, credentials: 'omit' })));
+// One-shot, main-process-only acceptance probe. No renderer command or credential export.
+if (!app.isPackaged && testUserData && acceptanceMode === 'foreground'
+    && process.env.DESKTOP_TEST_ACCOUNT_RENEWAL === '1') {
+  const probe = Symbol.for('dfsc-account-renewal-check');
+  Object.defineProperty(app, probe, { configurable: true, value: async () => {
+    Reflect.deleteProperty(app, probe);
+    return !settingsMutation && !officialAccountChanging && await vault.renew(true);
+  } });
+}
 let authData: Record<string, unknown> = {};
 let appliedAuthData: Record<string, unknown> = {};
 const stepPlan = () => statusAccount(appliedAuthData).mode === 'plan'
@@ -830,8 +841,19 @@ const btwUsageLedger = new BtwUsageLedger(join(app.getPath('userData'), 'btw-usa
 let usageOverviewPending: Promise<import('../src/usage-overview').UsageOverview> | undefined;
 const prepareUsageHistory = () => env.STEPCODE_DESKTOP_USAGE_ROOT
   ? admin.request('prepare_usage', {}, 120000) : Promise.resolve();
-const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
-  (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
+const allowanceFetch: typeof fetch = (input, init) => net.fetch(input instanceof URL ? input.href : input, init);
+const savedAllowance = new AccountAllowanceService(() => {
+  const saved = vault.savedChannel();
+  return saved ? { step: vault.requireSaved(saved.revision) } : {};
+}, allowanceFetch, Date.now, () => performance.now(), 12000, async signal => {
+  const saved = vault.savedChannel();
+  if (!saved) throw new Error('No saved Plan');
+  const credential = vault.requireSaved(saved.revision);
+  const next = await admin.request('refresh_allowance_credential', { credential }, 11000);
+  if (settingsMutation || officialAccountChanging) throw new Error('Account changing');
+  await vault.refreshSavedPlan(saved.revision, next, signal);
+});
+const accountAllowance = new AccountAllowanceService(() => appliedAuthData, allowanceFetch,
   Date.now, () => performance.now(), 12000, async signal => {
     const credential = appliedAuthData.step;
     const next = await admin.request('refresh_allowance_credential', { credential }, 11000);
@@ -887,17 +909,18 @@ const movedSessionEnvironment = () => ({
   STEP_PERMISSION_PRESET: 'ask',
   DESKTOP_CRON_SCOPE_DIR: join(app.getPath('userData'), 'cron-bindings'),
 });
-async function persistAuth(next: Record<string, unknown>) {
+async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) {
   speech.cancel();
   bvrBridge.invalidate();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
+    pluginHostProvider.invalidateAccount();
     pluginHosts.invalidateAccount();
     frontendAllowance.cancel();
     frontendBroker.forgetReads();
     frontendBroker.invalidate();
     pluginFrontendIpc?.closeInvalid();
   }
-  try { await vault.save(next); }
+  try { await vault.save(next, login); }
   catch (error) {
     await admin.stop();
     admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
@@ -5693,9 +5716,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'btwCancel': return btw.cancel(args[0]);
     case 'btwClear': return btw.clear(args[0]);
-    case 'accountAllowance':
+    case 'accountAllowance': {
       if (args[0] !== undefined && typeof args[0] !== 'boolean') throw new Error('Invalid allowance refresh');
+      if (args[1] !== undefined) {
+        if (surface !== 'main' || officialAccountChanging) throw new Error('Saved channel unavailable');
+        const revision = text(args[1], 64);
+        vault.requireSaved(revision);
+        const result = await savedAllowance.query(args[0] === true);
+        vault.requireSaved(revision);
+        return result;
+      }
+      if (!settingsMutation && !officialAccountChanging) void vault.renew();
       return accountAllowance.query(args[0] === true);
+    }
     case 'estimateSettings': return usageEstimates.settings();
     case 'usageOverview': {
       // Coalesce scans across windows. The admin worker is local-only and bounded.
@@ -5724,7 +5757,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (settingsMutation) throw new Error('Account change in progress');
       return usageEstimates.setRules(args[0], args[1]);
     }
-    case 'cancelAccountAllowance': accountAllowance.cancel(); return null;
+    case 'cancelAccountAllowance':
+      if (args[0] === undefined) accountAllowance.cancel();
+      else if (surface === 'main' && args[0] === vault.savedChannel()?.revision) savedAllowance.cancel();
+      return null;
     case 'stepPageState': {
       return stepPage.snapshot();
     }
@@ -5828,7 +5864,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'settings': {
       const cwd = sessionDraft ? sessionDraft.workspace && primaryWorkspace(sessionDraft.workspace)
         : runtimes.active?.cwd ?? (preferences.workspace && primaryWorkspace(preferences.workspace));
-      return { ...await admin.request('settings', { cwd: cwd ?? app.getPath('documents') }), providers: providerInfos(authData) };
+      const settings = await admin.request('settings', { cwd: cwd ?? app.getPath('documents') });
+      return { ...settings, account: { ...settings.account, sessionStatus: vault.status(), savedChannel: vault.savedChannel() }, providers: providerInfos(authData) };
     }
     case 'networkSettings': return network.settings();
     case 'testNetwork': return network.probe(args[0]);
@@ -5898,10 +5935,23 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return snapshot();
     }
     case 'cancelLogin': return admin.request('cancel_login');
+    case 'savedChannel':
     case 'login':
     case 'logout': {
-      const login = method === 'login';
-      const credentials = login ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
+      const login = method !== 'logout';
+      const revision = method === 'savedChannel' ? text(args[1], 64) : undefined;
+      if (revision !== undefined) {
+        if (surface !== 'main') throw new Error('Account settings require the main window');
+        vault.requireSaved(revision);
+        if (args[0] === 'forget') {
+          savedAllowance.cancel();
+          await vault.forget(revision);
+          savedAllowance.cached();
+          return { remotePaused: false };
+        }
+        if (args[0] !== 'activate') throw new Error('Invalid channel action');
+      }
+      const credentials = method === 'login' ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
       const targets = [...runtimes.workers.values()].filter(worker => worker.remoteAttached).map(worker => ({
         worker, name: worker.state?.sessionName || basename(worker.cwd),
       }));
@@ -5911,6 +5961,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try {
         remotePaused = await maintenance.requireReselection();
         accountAllowance.cancel();
+        savedAllowance.cancel();
         // Applying pending provider settings can already replace workers and routes.
         enteredAccountChange = providerSettingsPending;
         await applyProviderSettings();
@@ -5918,8 +5969,16 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         enteredAccountChange = true;
         officialAccountChanging = true;
         try {
-          const next = login ? await admin.request('login', credentials, 300000) : await admin.request('logout');
-          await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
+          if (revision !== undefined) {
+            await persistAuth(vault.activation(revision), { activate: revision });
+          } else {
+            const next = login ? await admin.request('login', { ...credentials, includeSession: true }, 300000)
+              : { credentials: await admin.request('logout') };
+            // Older staged helpers return the provider map directly.
+            const providers = next.credentials ?? next;
+            await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, providers)),
+              { session: login && next.credentials ? next.accountSession : undefined, retainOther: login });
+          }
           appliedAuthData = authData;
         } finally { officialAccountChanging = false; }
         await admin.stop();
@@ -7255,7 +7314,7 @@ else app.whenReady().then(async () => {
       // CapabilityService selects its trusted scope after freezing the package.
       // Discovery network work and data-only themes must not block Remote I/O.
       const shared = capabilityMutation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply'].includes(method)
-        || ['login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'prepareStepPage', 'finishFirstRun'].includes(method);
+        || ['login', 'logout', 'savedChannel', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'prepareStepPage', 'finishFirstRun'].includes(method);
       if ((shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') && speechSaving) throw new Error('Speech settings operation in progress');
       if ((shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') && capabilityGate.active)
         throw new Error('Shared settings operation in progress');

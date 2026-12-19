@@ -1351,13 +1351,17 @@ function App() {
         && owner === composerKey(composerOwner(latestData.current))) showOperationError(error, path);
     }
   };
-  const changeOfficialAccount = (login: boolean) => void run(async () => {
-    const setChanging = login ? setLoggingIn : setLoggingOut;
+  const changeOfficialAccount = (action: 'login' | 'logout' | 'activate' | 'forget') => void run(async () => {
+    const saved = settings?.account.savedChannel;
+    const setChanging = action === 'login' ? setLoggingIn : setLoggingOut;
     setChanging(true);
     setAccountRemoteFeedback(undefined);
     try {
-      const result = login ? await bridge!.login(loginProfile, key) : await bridge!.logout();
-      if (login) setKey('');
+      const result = action === 'login' ? await bridge!.login(loginProfile, loginProfile.startsWith('platform_') ? key : undefined)
+        : action === 'logout' ? await bridge!.logout() : await bridge!.savedChannel(action, saved!.revision);
+      setKey('');
+      if (action === 'logout') chooseLoginProfile(loginProfile.endsWith('oversea') ? 'step_plan_oversea' : 'step_plan');
+      if (action === 'activate') chooseLoginProfile(saved!.profile);
       if (result?.remotePaused) setAccountRemoteFeedback({ reason: 'completed' });
       setSettings(await bridge!.settings());
       await applySnapshot(() => bridge!.snapshot());
@@ -2034,6 +2038,11 @@ function App() {
   const chooseLoginProfile = (profile: string) => {
     loginProfileRevision.current++;
     setLoginProfile(profile);
+  };
+  const editLoginKey = (value: string) => {
+    // A delayed settings response must not redirect a key to another region.
+    loginProfileRevision.current++;
+    setKey(value);
   };
   const closeMcpEdit = useCallback(() => {
     mcpEditRequestRevision.current++;
@@ -4176,7 +4185,7 @@ function App() {
         activeModel={data.state?.model}
         onSave={async (provider, key) => { installSnapshot(await bridge!.saveProvider(provider, key)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}
         onDelete={async id => { installSnapshot(await bridge!.deleteProvider(id)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}/>
-      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={setKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount(true)} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount(false)}
+      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={editLoginKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount('login')} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount('logout')} onSavedChannel={changeOfficialAccount}
         remoteFeedback={accountRemoteFeedback} onOpenRemote={() => openRemote()}
         allowance={<><AccountAllowancePanel bridge={bridge!} account={settings.account} language={data.preferences.language} active={!settingsClosing}/>
           <EstimateRules key={`${settings.account.profile}:${settings.account.userId ?? ''}`} bridge={bridge!} account={settings.account}

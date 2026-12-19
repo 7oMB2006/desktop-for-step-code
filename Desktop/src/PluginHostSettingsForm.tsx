@@ -234,8 +234,8 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
             ? t('官方连接和独立配置可同时启用。模型调用使用各行所选来源；插件的其他工具由独立配置提供。',
               'Both connections can be enabled. Each model call uses the source selected below; independent settings support other plugin tools.')
             : canMix
-            ? t('官方连接使用当前登录的 Step 账户；独立配置可与其同时启用。每项能力只使用所选来源。',
-              'The signed-in Step account and independent configuration can be enabled together. Each capability uses only its selected source.')
+            ? t('官方连接只使用绑定的 Step 渠道，切走后暂停。独立配置可同时启用，各项能力不自动切换来源。',
+              'The official connection pauses when you switch away from its bound Step channel. Independent settings can stay enabled. Sources never switch automatically.')
             : t('此版本插件每次仅使用一种连接来源。', 'This plugin version uses one source per launch.')}</p>
           {!account && !directEnabled && <p className="pc-hint">{t('请先在账户设置中连接官方 Step 账户。', 'Connect an official Step account in account settings first.')}</p>}
           {saved.legacyFollow && mode === null && <p className="pc-hint">{t('旧版「跟随会话」已停用，请重新选择额度来源。',

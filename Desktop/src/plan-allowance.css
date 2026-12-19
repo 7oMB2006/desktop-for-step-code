@@ -1,4 +1,9 @@
 .plan-allowance { padding: 19px 0 17px; border-bottom: 1px solid var(--border); }
+.account-allowances { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr)); gap: 0 32px; }
+.account-allowance-slot { min-width: 0; padding-top: 16px; border-bottom: 1px solid var(--border); }
+.account-allowance-route { color: var(--muted); font-size: 11px; }
+.account-allowance-route[data-current=true] { color: var(--primary); font-weight: 550; }
+.account-allowance-slot .plan-allowance { padding-top: 4px; border-bottom: 0; }
 .plan-allowance-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .account-settings .plan-allowance h4 { margin: 0; }
 .plan-refresh { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; background: transparent; color: var(--muted); }

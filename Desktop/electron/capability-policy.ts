@@ -9,6 +9,7 @@ export type CapabilityGuard = (policy: Readonly<CapabilityPolicy>, recheck?: () 
 
 const policies = {
   'marketplace-add': 'discovery',
+  'marketplace-local': 'discovery',
   'marketplace-update': 'discovery',
   'marketplace-remove': 'discovery',
   'plugin-check-updates': 'discovery',

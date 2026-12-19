@@ -83,13 +83,13 @@ function fixture(flags: Flags = {}, enabled = false) {
   };
   const capabilityService = {
     get available() { return controls.available; },
-    async catalog() { calls.push('catalog'); return { plugins: [] }; },
+    async catalog() { calls.push('catalog'); return { plugins: [], marketplaces: [] }; },
     customBackgroundContext() { throw new Error('Built-in backgrounds must not request plugin proofs'); },
   };
   const initial: CustomBackgroundState = { ...background.state(), available: true };
   const runtimeAction = (name: string): never => { calls.push(`runtime:${name}`); throw new Error(`Unexpected runtime action: ${name}`); };
   const create = new Function('capabilityGate', 'capabilityService', 'customBackground', 'dialog', 'emit', 'initial', 'flags', 'runtimeAction',
-    'PluginBackground', 'validateBackgroundPatch', javascript(`
+    'PluginBackground', 'validateBackgroundPatch', 'localPluginWatch', javascript(`
     const window = {}, preferences = { language: 'en' };
     const pluginBackground = new PluginBackground(() => publishCustomBackground());
     let backgroundState = structuredClone(initial);
@@ -119,7 +119,9 @@ function fixture(flags: Flags = {}, enabled = false) {
   }, (event: { type: string; state: CustomBackgroundState }) => {
     assert.equal(event.type, 'desktop_custom_background');
     publications.push(structuredClone(event.state)); calls.push('publish');
-  }, initial, flags, runtimeAction, PluginBackground, validateBackgroundPatch) as {
+  }, initial, flags, runtimeAction, PluginBackground, validateBackgroundPatch, {
+    async reconcile(markets: unknown) { assert.deepEqual(markets, []); calls.push('reconcile'); },
+  }) as {
     state(): CustomBackgroundState; sync(): Promise<CustomBackgroundState>;
     pluginBackground: PluginBackground;
     setFlag(flag: 'updateInstalling' | 'quitting' | 'quitPending', value: boolean): void;
@@ -163,8 +165,8 @@ test('actual main passive state and catalog reads never reserve the gate or muta
   await f.gate.run(async () => {
     const states = await Promise.all(Array.from({ length: 64 }, () => f.invoke('customBackgroundState')));
     states.forEach(state => assert.deepEqual(state, f.state()));
-    assert.deepEqual(await f.invoke('capabilityCatalog'), { plugins: [] });
-    assert.deepEqual(f.calls, ['catalog']);
+    assert.deepEqual(await f.invoke('capabilityCatalog'), { plugins: [], marketplaces: [] });
+    assert.deepEqual(f.calls, ['catalog', 'reconcile']);
   });
   assert.equal(f.publications.length, 0);
 });

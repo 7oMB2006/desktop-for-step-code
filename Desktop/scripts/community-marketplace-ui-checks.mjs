@@ -59,6 +59,26 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
     await sources.click();
     await add.waitFor();
     assert.equal(await added.count(), 0, 'A matching market name must not identify the community repository');
+    await page.goto(preview('local'));
+    await sources.click();
+    const local = page.locator('.pc-source-row').filter({ hasText: 'wallpaper-pilot-local' });
+    await local.getByRole('button', { name: '关联目录' }).click();
+    await local.getByRole('checkbox').check();
+    await page.waitForFunction(() => document.querySelector('.pc-local-watch input:checked:not(:disabled)'));
+    for (const language of ['zh', 'en']) {
+      await page.evaluate(detail => dispatchEvent(new CustomEvent('plugin-center-language', { detail })), language);
+      await page.getByRole('button', { name: language === 'zh' ? '从文件夹添加' : 'Add from folder' }).waitFor();
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => window.pluginCenterTest.theme(value), theme);
+        for (const width of [390, 760, 1440]) {
+          await page.setViewportSize({ width, height: 820 });
+          assert.equal(await local.getByRole('checkbox').isChecked(), true);
+          const overflow = await page.locator('.pc-local-actions,.pc-source-row,.pc-local-watch,.pc-local-actions button')
+            .evaluateAll(items => items.filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.className));
+          assert.deepEqual(overflow, [], `${language}/${theme}/${width}: local source controls fit`);
+        }
+      }
+    }
     assert.deepEqual(errors, []);
     console.log('Community marketplace UI: preset add and retry, tab retention, discover, removal, and source recognition passed.');
   } finally {

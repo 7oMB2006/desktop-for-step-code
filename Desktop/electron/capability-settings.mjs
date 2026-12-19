@@ -226,6 +226,7 @@ export function createCapabilitySettings(upstream, options) {
   async function initialize() {
     await assertNoPendingUpdate();
     await plainPath(marketplacesDir);
+    await recoverLocalSource();
     const builtin = await upstream.ensureBuiltinMarketplace({ marketplacesDir });
     return { warnings: warnings(builtin.warnings) };
   }
@@ -376,12 +377,14 @@ export function createCapabilitySettings(upstream, options) {
     return Promise.all(entries.map(async source => {
       const stamp = await sourceStamp(source);
       const record = records.sources.find(item => item.name === source.name && item.stamp === stamp);
-      return { ...source, desktopIdentity: record?.generation ?? stamp };
+      return { ...source, desktopIdentity: record?.generation ?? stamp,
+        local: source.kind === 'local' ? record?.local : undefined };
     }));
   }
-  async function sourceStamp(source) {
+  async function sourceStamp(source, location = source.path) {
     await plainPath(source.path, marketplacesDir);
-    const info = await lstat(source.path);
+    const info = await lstat(await plainPath(location));
+    if (!info.isDirectory()) throw new CapabilityError('invalid-path');
     return hash(JSON.stringify([source.kind, source.origin ?? null, resolve(source.path), info.dev, info.ino, info.birthtimeMs]));
   }
   async function sourceRecords() {
@@ -390,16 +393,153 @@ export function createCapabilitySettings(upstream, options) {
     const value = JSON.parse(bytes.toString('utf8'));
     if (!object(value) || value.version !== 1 || !Array.isArray(value.sources) || value.sources.length > 128
       || value.sources.some(item => !object(item) || !NAME.test(item.name) || !/^[a-f0-9]{64}$/u.test(item.stamp)
-        || !/^[a-f0-9-]{36}$/u.test(item.generation))
+        || !/^(?:[a-f0-9-]{36}|[a-f0-9]{64})$/u.test(item.generation)
+        || item.local !== undefined && (!object(item.local) || !['market', 'folder', 'default'].includes(item.local.type)
+          || typeof item.local.path !== 'string' || !isAbsolute(item.local.path) || typeof item.local.watch !== 'boolean'))
       || new Set(value.sources.map(item => item.name)).size !== value.sources.length) throw new CapabilityError('storage');
     return value;
   }
-  async function rememberSource(source) {
+  async function rememberSource(source, local, generation = randomUUID()) {
     const records = await sourceRecords();
     records.sources = records.sources.filter(item => item.name !== source.name);
     if (records.sources.length >= 128) throw new CapabilityError('too-large');
-    records.sources.push({ name: source.name, stamp: await sourceStamp(source), generation: randomUUID() });
+    records.sources.push({ name: source.name, stamp: await sourceStamp(source), generation, local });
+    if (Buffer.byteLength(JSON.stringify(records)) > 256 * 1024) throw new CapabilityError('too-large');
     await writePrivateJson(root, 'sources.json', records);
+  }
+  const localDirectory = join(dirname(root), 'local-plugins');
+  // sources.json is the commit point. Only move directories whose original
+  // inode and destination-bound stamp match the interrupted transaction.
+  const journal = 'desktop-plugins/source-transaction.json';
+  async function recoverLocalSource() {
+    const bytes = await optionalFile(root, journal, 4096);
+    if (!bytes) return;
+    const { key, transaction, before, after } = JSON.parse(bytes.toString('utf8'));
+    if (!NAME.test(key) || key === 'builtin' || WINDOWS_DEVICE.test(key) || key.endsWith('.')
+      || !/^source-[a-z0-9]{6}$/iu.test(transaction) || !/^[a-f0-9]{64}$/u.test(after)
+      || before !== null && !/^[a-f0-9]{64}$/u.test(before)) throw new CapabilityError('storage');
+    const stage = await plainPath(join(root, 'desktop-plugins', transaction));
+    const target = join(marketplacesDir, key), backup = join(stage, '.previous');
+    const source = { name: key, path: target, kind: 'local', origin: null };
+    const inspect = async path => sourceStamp(source, path).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    let current = await inspect(target);
+    const committed = (await sourceRecords()).sources.some(item => item.name === key && item.stamp === after);
+    if (committed) {
+      if (current !== after) throw new CapabilityError('storage');
+    } else {
+      if (current === after) {
+        if (await inspect(join(stage, key)) !== null) throw new CapabilityError('storage');
+        await rename(target, join(stage, key));
+        current = null;
+      }
+      if (current === null && before && await inspect(backup) === before) await rename(backup, target);
+      if (await inspect(target) !== before) throw new CapabilityError('storage');
+    }
+    await unlinkIfPresent(join(root, journal));
+  }
+  async function localSnapshot(previous, local, signal) {
+    const path = resolve(local.path);
+    if (path === root || inside(root, path) || inside(path, root) || path === dirname(path)
+      || /^[/\\]{2}/u.test(path)) throw new CapabilityError('invalid-path');
+    if (local.type === 'default') {
+      if (path !== localDirectory && inside(dirname(root), path)) throw new CapabilityError('invalid-path');
+      if (path === localDirectory && !local.identity) await mkdir(path, { recursive: true });
+    }
+    await plainPath(path, dirname(path));
+    const info = await lstat(path);
+    if (relative(await realpath(path), path) || !info.isDirectory()) throw new CapabilityError('invalid-path');
+    const identity = hash(JSON.stringify([path, info.dev, info.ino, info.birthtimeMs]));
+    if (local.identity && local.identity !== identity) throw new CapabilityError('local-missing');
+    local = { ...local, identity };
+    await rejectLinks(path, { files: 0, bytes: 0, noHardlinks: true });
+    const privateDir = await plainPath(join(root, 'desktop-plugins'));
+    await plainPath(marketplacesDir);
+    await mkdir(privateDir, { recursive: true });
+    await mkdir(marketplacesDir, { recursive: true });
+    const stage = await mkdtemp(join(privateDir, 'source-'));
+    const backup = join(stage, '.previous');
+    let keep = false;
+    try {
+      const folders = local.type === 'folder' ? [path] : local.type === 'default'
+        ? (await readdir(path, { withFileTypes: true })).filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+          .map(entry => join(path, entry.name)) : [];
+      const plugins = [];
+      for (const folder of folders) {
+        const { manifest, errors } = await upstream.readStepPluginManifest(folder);
+        if (!manifest || errors.length || !NAME.test(manifest.id) || WINDOWS_DEVICE.test(manifest.id)
+          || manifest.id.endsWith('.')) throw new CapabilityError('local-invalid');
+        if (plugins.some(item => item.name.toLowerCase() === manifest.id.toLowerCase())) throw new CapabilityError('plugin-conflict');
+        plugins.push({ name: manifest.id, source: `./${manifest.id}`, description: manifest.description ?? '' });
+      }
+      const key = previous?.name ?? name(local.type === 'default' ? 'local-plugins'
+        : local.type === 'folder' ? `local-${plugins[0].name}` : basename(path));
+      if (key === 'builtin' || WINDOWS_DEVICE.test(key) || key.endsWith('.')) throw new CapabilityError('invalid-input');
+      const target = join(marketplacesDir, key);
+      const candidate = join(stage, key);
+      if (local.type === 'market') {
+        await cp(path, candidate, { recursive: true, filter: file => basename(file) !== '.git' });
+      } else {
+        await mkdir(join(candidate, '.step-plugin'), { recursive: true });
+        await writeFile(join(candidate, '.step-plugin/marketplace.json'), JSON.stringify({ name: key, plugins }));
+        for (const [index, folder] of folders.entries())
+          await cp(folder, join(candidate, plugins[index].name), { recursive: true, filter: file => basename(file) !== '.git' });
+      }
+      await rejectLinks(candidate, { files: 0, bytes: 0, noHardlinks: true });
+      const result = await upstream.listMarketplacePlugins([candidate]);
+      const raw = await rawMarketNames({ path: candidate });
+      if (local.type !== 'market' && (result.warnings.length || result.entries.length !== raw.length)
+        || !result.entries.length && !await optionalFile(candidate, '.step-plugin/marketplace.json', 512 * 1024)
+          && !await optionalFile(candidate, '.claude-plugin/marketplace.json', 512 * 1024)) throw new CapabilityError('local-invalid');
+      const old = previous ? (await upstream.listMarketplacePlugins([target])).entries : [];
+      const revisions = [];
+      for (const entry of result.entries) {
+        const { manifest, errors } = await upstream.readStepPluginManifest(entry.sourcePath);
+        if ((!manifest || errors.length) && (local.type !== 'market'
+          || await optionalFile(entry.sourcePath, 'step.plugin.json', 512 * 1024))) throw new CapabilityError('local-invalid');
+        const match = old.find(item => item.name === entry.name);
+        if (match && (match.marketplace !== entry.marketplace
+          || (await upstream.readStepPluginManifest(match.sourcePath)).manifest?.id !== manifest?.id))
+          throw new CapabilityError('plugin-conflict');
+        if (local.type !== 'market' && manifest.id !== entry.name) throw new CapabilityError('stale');
+        if (manifest && !errors.length) revisions.push(await packageFingerprint(entry.sourcePath));
+      }
+      local.revisions = revisions;
+      if (previous && local.type !== 'default' && old.length && !old.some(item => result.entries.some(next => next.name === item.name
+        && next.marketplace === item.marketplace))) throw new CapabilityError('plugin-conflict');
+      const after = await lstat(path);
+      if (relative(await realpath(path), path) || after.dev !== info.dev || after.ino !== info.ino || after.birthtimeMs !== info.birthtimeMs)
+        throw new CapabilityError('stale');
+      const source = { name: key, path: target, kind: 'local', origin: null };
+      signal?.throwIfAborted();
+      if (previous) {
+        if (previous.kind !== 'local' || previous.path !== target) throw new CapabilityError('invalid-path');
+        const current = (await sources()).find(item => item.name === key);
+        if (!current || sourceIdentity(current) !== sourceIdentity(previous)) throw new CapabilityError('stale');
+      } else {
+        try { await lstat(target); throw new CapabilityError('already-exists'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      await writePrivateJson(root, 'source-transaction.json', { key, transaction: basename(stage),
+        before: previous ? await sourceStamp(previous) : null, after: await sourceStamp(source, candidate) });
+      keep = true;
+      try {
+        if (previous) await rename(target, backup);
+        await rename(candidate, target);
+        await rememberSource(source, local, previous ? sourceIdentity(previous) : undefined);
+        await unlinkIfPresent(join(root, journal));
+      } catch (error) {
+        await recoverLocalSource();
+        keep = false;
+        throw error;
+      }
+      keep = false;
+      return { source, warnings: result.warnings };
+    } finally {
+      if (!keep) await rm(stage, { recursive: true, force: true, maxRetries: 3 });
+    }
   }
   async function rawMarketNames(source) {
     const manifests = ['.step-plugin/marketplace.json', '.claude-plugin/marketplace.json'];
@@ -746,6 +886,7 @@ export function createCapabilitySettings(upstream, options) {
       const blocked = available.conflicts.has(entry.name) || duplicateIds.has(presentation.id)
         || raw.some(item => item.id === presentation.id || item.folder === entry.name) && !receipt;
       const projected = { name: entry.name, marketplace: entry.marketplace,
+        ...(entry.desktopSource.local ? { localSource: entry.desktopSource.name } : {}),
         description: capabilityText(entry.description, 2048), installed: Boolean(receipt), blocked,
         id: presentation.id, displayName: presentation.displayName, version: presentation.version,
         installedId: receipt?.id,
@@ -754,6 +895,8 @@ export function createCapabilitySettings(upstream, options) {
           provenance: blocked ? 'conflict' : 'recorded' }),
         repository: presentation.repository ?? (builtinEntry && entry.name === 'playwright' ? 'https://github.com/microsoft/playwright-mcp' : undefined),
         icon: presentation.icon ?? (builtinEntry ? { kind: 'step' } : undefined) };
+      if (projected.localSource && Array.isArray(entry.desktopSource.local.revisions)
+        && entry.desktopSource.local.revisions.includes(projected.packageDescriptor?.fingerprint)) projected.localSnapshot = true;
       availablePlugins.push(projected);
       if (entry.desktopSource.kind === 'builtin' && entry.name === 'steppage' && presentation.id === 'steppage')
         builtinStepPage = projected;
@@ -806,6 +949,7 @@ export function createCapabilitySettings(upstream, options) {
       ...(recovery ? { recovery } : {}),
       plugins, available: availablePlugins,
       marketplaces: markets.map(source => ({ name: source.name, kind: source.kind,
+        ...(source.local ? { localType: source.local.type, watching: source.local.watch } : {}),
         origin: source.origin ? capabilityText(source.origin) : null })),
       mcp: await mcpEntries(list.plugins),
       skills: [...skills.map(({ resource, settings, owned, ...skill }) => skill),
@@ -913,6 +1057,14 @@ export function createCapabilitySettings(upstream, options) {
   }
   async function refreshSource(source, signal) {
     await plainPath(source.path, marketplacesDir);
+    if (source.kind === 'local') {
+      if (!source.local) throw new CapabilityError('local-unbound');
+      try { return await localSnapshot(source, source.local, signal); }
+      catch (error) {
+        if (error.code === 'ENOENT') throw new CapabilityError('local-missing');
+        throw error;
+      }
+    }
     if (source.kind === 'git' && options.refreshMarketplace) {
       await options.refreshMarketplace(source.path, signal);
       return { source, warnings: [] };
@@ -924,11 +1076,37 @@ export function createCapabilitySettings(upstream, options) {
   async function mutate(input, signal, preflight = false) {
     if (!record(input)) throw new CapabilityError('invalid-input');
     await assertNoPendingUpdate();
+    if (!preflight) await recoverLocalSource();
     switch (input.action) {
+      case 'marketplace-local': {
+        const previous = input.name && (await sources()).find(item => item.name === input.name);
+        if (input.name && previous?.kind !== 'local') throw new CapabilityError('stale');
+        if (input.mode === 'reload' && previous?.local?.watch)
+          return sourceOutcome(await refreshSource(previous, signal));
+        if (input.mode === 'watch' && previous?.local && typeof input.enabled === 'boolean') {
+          await rememberSource(previous, { ...previous.local, watch: input.enabled }, sourceIdentity(previous));
+          return { warnings: [] };
+        }
+        if (['scan', 'choose-directory', 'reset-directory'].includes(input.mode)) {
+          const existing = (await sources()).find(item => item.name === 'local-plugins');
+          if (existing && existing.local?.type !== 'default') throw new CapabilityError('plugin-conflict');
+          const path = input.mode === 'choose-directory' ? text(input.path, 4096)
+            : input.mode === 'reset-directory' ? localDirectory : existing?.local?.path ?? localDirectory;
+          if (!isAbsolute(path) || resolve(path) !== path) throw new CapabilityError('invalid-path');
+          const watch = input.mode === 'scan' && Boolean(existing?.local?.watch);
+          return sourceOutcome(await localSnapshot(existing, { path, type: 'default', watch }, signal));
+        }
+        if (!['bind', 'folder'].includes(input.mode) || input.mode === 'bind' && !previous
+          || previous?.local?.type === 'default' || input.mode === 'folder' && previous) throw new CapabilityError('invalid-input');
+        const path = text(input.path, 4096);
+        if (!isAbsolute(path)) throw new CapabilityError('invalid-path');
+        return sourceOutcome(await localSnapshot(previous, { type: previous?.local?.type ?? (previous ? 'market' : 'folder'),
+          path, watch: false }, signal));
+      }
       case 'plugin-check-updates': {
         const notes = [], failures = [];
         for (const source of await sources()) {
-          if (source.kind !== 'git') continue;
+          if (source.kind !== 'git' && !source.local) continue;
           signal?.throwIfAborted();
           try {
             const result = await refreshSource(source, signal);
@@ -1200,6 +1378,8 @@ export function createCapabilitySettings(upstream, options) {
           // classified before anything under it is read.
           await plainPath(path, dirname(path));
           await rejectLinks(path);
+          if (!await lstat(join(path, '.git')).catch(error => { if (error.code !== 'ENOENT') throw error; }))
+            return sourceOutcome(await localSnapshot(undefined, { type: 'market', path, watch: false }, signal));
         }
         const result = await upstream.addMarketplaceSource({ source, marketplacesDir, signal });
         if (result.source) {

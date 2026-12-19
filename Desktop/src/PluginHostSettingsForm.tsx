@@ -93,7 +93,8 @@ export function PluginHostSettingsForm({ bridge, pkg, language, busy, visible, f
   const regionName = (value: 'cn' | 'oversea') => value === 'cn' ? t('中国大陆', 'China') : t('海外', 'Overseas');
   const unavailable = (reason: StepHostUnavailable) => stepHostUnavailableLabels[reason][zh ? 0 : 1];
   const modelUnavailable = (id: PluginHostCapability, model: string): StepHostUnavailable | undefined => {
-    if (source?.channel === 'service') return 'model-not-adapted';
+    if (source?.channel === 'service')
+      return id === 'model.text' && serviceChoice?.selector === model ? undefined : 'model-not-adapted';
     const reason = source && stepHostUnavailable(id, source, model);
     if (reason || model !== STEP_5_MODEL) return reason;
     const catalog = accountReady && account?.step5Catalog;

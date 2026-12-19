@@ -320,7 +320,8 @@ if (new URLSearchParams(location.search).has('service-only')) {
     configurationCurrent: true, capabilities: ['model.text'], models: { 'model.text': 'dfsc-first' },
     source: { channel: 'service', region: 'provider' }, accountMatches: true,
     routing: { version: 1, groups: [{ id: 'text', required: ['model.text'], optional: [], sources: ['host'] }] },
-    textChoices: [{ selector: 'dfsc-first', model: 'first', label: 'First', selection: 'fixed' }] };
+    textChoices: [{ selector: 'dfsc-first', model: 'first', label: 'First', selection: 'fixed' },
+      { selector: 'dfsc-auxiliary', model: 'second', label: 'Second', pool: 'auxiliary', selection: 'default' }] };
 }
 const hostConnected = () => {
   const source = hostConfiguration.source ?? { channel: hostChannel, region: 'cn' as const };
@@ -489,11 +490,13 @@ const bridge: PluginCenterBridge = {
       hostConfiguration.independent = { ...hostConfiguration.independent, revision: `config-${hostSaves}`, configured: true,
         values: { ...config.values }, hasSecret: { key: config.secrets.key?.action === 'replace' || hostConfiguration.independent.hasSecret.key === true } };
     }
-    const official = input.mode === 'account' || input.mode === 'routed' && Boolean(input.accountTicket);
+    const shared = hostConfiguration.textChoices?.some(choice => choice.selector === input.models?.['model.text']);
+    const official = !shared && (input.mode === 'account' || input.mode === 'routed' && Boolean(input.accountTicket));
     hostConfiguration = { ...hostConfiguration, mode: input.mode, independentCapabilities: input.independentCapabilities,
       models: input.mode === 'account' || input.mode === 'routed' ? input.models ?? {} : hostConfiguration.models,
-      source: official ? { channel: hostChannel, region: 'cn' } : input.mode === 'routed' ? undefined : hostConfiguration.source,
-      accountMatches: official || input.mode !== 'routed' && hostConfiguration.source?.channel === hostChannel,
+      source: shared ? { channel: 'service', region: 'provider' }
+        : official ? { channel: hostChannel, region: 'cn' } : input.mode === 'routed' ? undefined : hostConfiguration.source,
+      accountMatches: shared || official || input.mode !== 'routed' && hostConfiguration.source?.channel === hostChannel,
       revision: `host-${hostSaves}`, configurationCurrent: input.mode !== 'paused',
       runtime: { status: input.mode === 'paused' ? 'source-paused' : 'restart-required' } };
     if (hostAfterCommitFailure) { hostAfterCommitFailure = false; throw new Error('capability:host-selection-incomplete'); }

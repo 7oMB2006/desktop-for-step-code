@@ -409,6 +409,10 @@ try {
   await page.setViewportSize({ width: 1360, height: 900 });
   await page.goto(`${base}/tests/fixtures/plugin-center-live.html?host=1&service-only=1`);
   await page.getByRole('button', { name: '配置 宿主模型示例', exact: true }).click();
+  await pick(form.getByRole('button', { name: '共享文本服务', exact: true }), '辅助池 · 跟随默认 · Second');
+  await save.click();
+  await page.waitForFunction(() => window.pluginHostTest.snapshot().value.models['model.text'] === 'dfsc-auxiliary');
+  assert.equal(await page.evaluate(() => window.pluginHostTest.snapshot().value.source.channel), 'service');
   await pick(form.getByRole('button', { name: '共享文本服务', exact: true }), '暂停模型连接');
   await save.click();
   await page.waitForFunction(() => window.pluginHostTest.snapshot().value.mode === 'paused');

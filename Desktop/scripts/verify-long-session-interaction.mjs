@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { build, preview } from 'vite';
 import { chromium } from 'playwright';
-import { markdownWorker } from '../vite.config.mjs';
+import { mkdtemp } from './test-profile.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const label = process.env.DESKTOP_INTERACTION_LABEL ?? 'current';
@@ -15,10 +15,10 @@ const scrollDiagnostics = process.env.DESKTOP_INTERACTION_SCROLL_DIAGNOSTICS ===
 const openingOnly = process.env.DESKTOP_INTERACTION_OPENING_ONLY === '1';
 if (!/^[a-z0-9-]+$/i.test(label)) throw new Error('Invalid report label');
 const output = resolve(root, 'test-results/long-session-interaction');
-const outDir = resolve(output, 'site');
 await mkdir(output, { recursive: true });
-await build({ root, configFile: false, base: './', logLevel: 'warn', worker: markdownWorker,
-  build: { outDir, emptyOutDir: true, rolldownOptions: { input: resolve(root, 'tests/fixtures/long-session-interaction.html') } } });
+const outDir = await mkdtemp(resolve(output, 'site-'));
+await build({ root, base: './', logLevel: 'warn',
+  build: { outDir, rolldownOptions: { input: resolve(root, 'tests/fixtures/long-session-interaction.html') } } });
 const server = await preview({ root, configFile: false, build: { outDir }, preview: { host: '127.0.0.1', port: 0 } });
 let browser;
 let page;
@@ -266,6 +266,16 @@ try {
     await quotePreview.waitFor();
     assert.match(await quotePreview.innerText(), /completed reply remains selectable/);
     await page.keyboard.press('Escape');
+    await page.evaluate(() => getSelection()?.removeAllRanges());
+    await page.getByRole('button', { name: 'Scroll to bottom', exact: true }).click();
+    await historical.locator('.response-text').waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'View quotes', exact: true }).click();
+    await quotePreview.getByRole('button', { name: 'Show source of quote 1', exact: true }).click();
+    await page.waitForFunction(() => {
+      const source = document.querySelector('#conversation-scroll .response-text[data-message-index="81"]');
+      const rect = source?.getBoundingClientRect(), viewport = source?.closest('#conversation-scroll')?.getBoundingClientRect();
+      return rect && viewport && rect.top < viewport.bottom && rect.bottom > viewport.top;
+    });
 
     // Stream through the same application event path while resizing.
     await page.evaluate(() => { getSelection()?.removeAllRanges(); window.interactionFixture.startStream(); });
@@ -387,7 +397,8 @@ try {
     await page.getByRole('button', { name: 'Dismiss search location', exact: true }).click();
     await page.locator('.right-tool-rail [aria-controls="conversation-navigation-panel"]').click();
     await settled();
-    const duringTransition = await page.locator('#conversation-navigation-panel nav button').nth(100).evaluate(async button => {
+    const duringTransition = await page.locator('#conversation-navigation-panel nav button')
+      .filter({ hasText: 'Question 101:' }).evaluate(async button => {
       document.querySelector('.window-sidebar-toggle').click();
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const active = document.querySelector('.app').getAnimations({ subtree: true })
@@ -405,6 +416,7 @@ try {
     if (!layoutBaseline) assert.equal(navigationLocated, true, 'Navigation during a width transition must locate the requested turn');
     await settled();
     assert.ok(await checkWidths(), 'Navigation must use the released final geometry');
+    await page.locator('#conversation-scroll article[data-message-index="200"]').getByText(/^Question 101:/).waitFor();
 
     // Identical user previews in another session must reacquire that session's nodes.
     if (await page.locator('.app.sidebar-hidden').count()) await page.locator('.window-sidebar-toggle').click();
@@ -418,7 +430,7 @@ try {
     assert.ok(switched.turnQueries >= 180, 'A new session must reacquire current turn nodes even with identical previews');
     await page.locator('.right-tool-rail [aria-controls="conversation-navigation-panel"]').click();
     await settled();
-    await page.locator('#conversation-navigation-panel nav button').nth(40).click();
+    await page.locator('#conversation-navigation-panel nav button').filter({ hasText: 'Question 41:' }).click();
     await page.waitForFunction(() => {
       const target = document.querySelector('#conversation-scroll article[data-message-index="80"]');
       const rect = target?.getBoundingClientRect(), viewport = target?.closest('#conversation-scroll').getBoundingClientRect();
@@ -426,6 +438,20 @@ try {
     });
     await page.locator('#conversation-navigation-panel [aria-label="Close panel"]').click();
     await settled();
+    const nextSlot = await page.locator('#conversation-scroll article[data-history-placeholder][tabindex="0"]').last()
+      .evaluate(element => {
+        const stops = [...element.previousElementSibling.querySelectorAll('a[href], button, summary, [tabindex]')]
+          .filter(control => control.tabIndex >= 0 && !control.matches(':disabled') && !control.closest('[inert]')
+            && control.getClientRects().length > 0);
+        stops.at(-1)?.focus({ preventScroll: true });
+        return { index: element.dataset.messageIndex, focused: stops.at(-1) === document.activeElement };
+      });
+    assert.ok(nextSlot.focused, 'The window edge must follow a focusable transcript control');
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(index => {
+      const active = document.activeElement, article = active?.closest('article[data-message-index]');
+      return article?.dataset.messageIndex === index && active !== article && !article.hasAttribute('data-history-placeholder');
+    }, nextSlot.index);
 
     // Memoized providers must still deliver changed usage and current questions.
     await page.evaluate(() => {
@@ -570,29 +596,40 @@ try {
         return legacy.apply(this, args);
       };
     });
+    const readMessageTimes = ({ language, timeZone }) => {
+      const zh = language === 'zh';
+      const locale = zh ? 'zh-CN' : 'en-GB';
+      const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit', hour12: false, timeZone });
+      const now = new Date();
+      const yesterday = new Date(now);
+      yesterday.setDate(now.getDate() - 1);
+      const options = { month: zh ? 'long' : 'short', day: 'numeric', timeZone };
+      const monthDay = new Intl.DateTimeFormat(locale, options);
+      const yearMonthDay = new Intl.DateTimeFormat(locale, { ...options, year: 'numeric' });
+      const times = [...document.querySelectorAll('.message-time')];
+      return times.length && times.every(time => {
+        const date = new Date(time.dateTime);
+        const value = clock.format(date);
+        if (!time.closest('.assistant-actions') || date.toDateString() === now.toDateString()) return time.textContent === value;
+        const label = date.toDateString() === yesterday.toDateString() ? (zh ? '昨天' : 'Yesterday')
+          : (date.getFullYear() === now.getFullYear() ? monthDay : yearMonthDay).format(date);
+        return time.textContent === `${label} ${value}`;
+      }) ? { count: times.length, formats: window.messageTimeFormats, legacy: window.legacyMessageTimeCalls } : null;
+    };
     for (const [language, timeZone] of [['en', 'America/New_York'], ['zh', 'Asia/Shanghai']]) {
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.setViewportSize({ width: 1440, height: 900 });
       await cdp.send('Emulation.setTimezoneOverride', { timezoneId: timeZone });
       await page.goto(`${url}?size=long&language=${language}`);
       await page.locator('.response-text').last().waitFor();
-      const times = await page.evaluate(({ language, timeZone }) => {
-        const formatter = new Intl.DateTimeFormat(language === 'zh' ? 'zh-CN' : 'en-GB',
-          { hour: '2-digit', minute: '2-digit', hour12: false, timeZone });
-        const times = [...document.querySelectorAll('.message-time')];
-        return { count: times.length, formats: window.messageTimeFormats, legacy: window.legacyMessageTimeCalls,
-          correct: times.every(time => time.textContent === formatter.format(new Date(time.dateTime))) };
-      }, { language, timeZone });
-      assert.equal(times.count, 360);
+      const times = await page.evaluate(readMessageTimes, { language, timeZone });
+      assert.ok(times, 'Reply dates and all clock times match the current locale and time zone');
+      assert.ok(times.count > 0 && times.count < 40, `Only near-viewport timestamps should mount: ${times.count}`);
       assert.ok(times.formats < 30, 'Formatters must not scale with the number of messages');
       assert.equal(times.legacy, 0, 'No per-message locale formatter reconstruction');
-      assert.equal(times.correct, true);
       await cdp.send('Emulation.setTimezoneOverride', { timezoneId: 'Australia/Perth' });
       await page.evaluate(() => window.interactionFixture.setContextUsage(47));
-      await page.waitForFunction(() => [...document.querySelectorAll('.message-time')].every(time =>
-        time.textContent === new Intl.DateTimeFormat(undefined, {
-          hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Australia/Perth',
-        }).format(new Date(time.dateTime))));
+      await page.waitForFunction(readMessageTimes, { language, timeZone: 'Australia/Perth' });
       await page.evaluate(() => window.interactionFixture.setHistory(
         [undefined, 0, NaN, Infinity, 9e15].flatMap((timestamp, index) => [
           { role: 'user', entryId: `invalid-${index}`, content: 'Invalid date', timestamp },
@@ -661,10 +698,11 @@ try {
     assert.ok(writes < 30, `Disclosure mounts must batch viewport restoration, not write once per row: ${writes}\n${JSON.stringify(
       await page.evaluate(() => [...new Set(window.openingScrollStacks)]))}`);
     assert.equal(await page.locator('#conversation-scroll .messages > article').count(), 100);
-    assert.equal(await page.locator('#conversation-scroll .response-text code.hljs').count(), 50);
+    const highlightedBlocks = await page.locator('#conversation-scroll .response-text code.hljs').count();
+    assert.ok(highlightedBlocks > 0 && highlightedBlocks < 20);
     assert.equal(await page.locator('.composer > .composer-input').evaluate(element => element.value),
       'Draft remains usable during tool-heavy opening');
-    reports.push({ size: 'tool-heavy-opening', scrollWrites: writes, articles: 100, highlightedBlocks: 50 });
+    reports.push({ size: 'tool-heavy-opening', scrollWrites: writes, articles: 100, highlightedBlocks });
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.locator('#conversation-scroll').hover();
     const beforeWheel = await page.locator('#conversation-scroll').evaluate(element => element.scrollTop);

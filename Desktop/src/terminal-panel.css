@@ -45,7 +45,7 @@
 .terminal-mount, .terminal-right-slot { display: contents; }
 .terminal-bottom-slot { flex: 0 0 auto; min-height: 0; min-width: 0; }
 /* A bottom terminal needs the whole main column, not a right inspector's reading gutter. */
-.app.has-bottom-terminal :is(.review-track, .browser-track, .file-preview-track, .subagent-track, .conversation-nav-track).is-open:not(.is-overlay):not(.is-replaced) {
+.app.has-bottom-terminal :is(.review-track, .right-webcontent-track, .file-preview-track, .subagent-track, .conversation-nav-track).is-open:not(.is-overlay):not(.is-replaced) {
   flex-basis: var(--inspector-width, 344px);
 }
 .app.has-bottom-terminal .summary-track.is-docked:not(.is-replaced) { flex-basis: 344px; }

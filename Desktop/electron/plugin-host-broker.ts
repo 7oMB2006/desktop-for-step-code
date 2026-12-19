@@ -1,14 +1,17 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { permissionId, usageReservation, type PermissionScope, type PluginPermissions } from './plugin-permissions';
+import { textOutputLimit } from './plugin-text-resources';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { PluginHostBindingStore, usesHostBroker, type HostBinding, type PluginHostAccountBinding } from './plugin-host-contract.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
 import type { PluginHostRuntime, PluginHostModels } from '../src/capabilities';
-import type { StepHostRoute, StepHostUnavailable } from '../src/step-host-catalog';
+import { step5CatalogCode, type Step5CatalogUnavailable, type StepHostRoute, type StepHostUnavailable } from '../src/step-host-catalog';
 import { HostClientError, LIMITS, boundedJson, keys, parseContext, parseInvoke, parseResult } from '../../examples/plugins/host-client/protocol.mjs';
 import type { Capability, FollowLaunch, HostContext, Invocation, LaunchContext, Results } from '../../examples/plugins/host-client/protocol.mjs';
 
 export interface HostProviderSnapshot {
+  textChoice?: import('./plugin-text-resources').TextChoice;
   revision: string; expiresAt: number; capabilities: HostContext['capabilities'];
   source?: StepHostRoute;
   unavailable?: Partial<Record<Capability, StepHostUnavailable>>;
@@ -16,15 +19,17 @@ export interface HostProviderSnapshot {
 export interface HostProvider {
   accountStatus?(account: PluginHostAccountBinding): 'account-unavailable' | 'account-expired' | 'account-changed' | undefined;
   read(worker: SessionRuntime, models: PluginHostModels, account?: PluginHostAccountBinding): Promise<HostProviderSnapshot>;
-  invoke(snapshot: HostProviderSnapshot, input: Invocation, signal: AbortSignal): Promise<Results[Capability]>;
+  catalogAvailability?(snapshot: HostProviderSnapshot, signal?: AbortSignal, capability?: Capability):
+    Promise<Partial<Record<Capability, Step5CatalogUnavailable>> | undefined>;
+  invoke(snapshot: HostProviderSnapshot, input: Invocation, signal: AbortSignal, revalidate?: () => Promise<void>): Promise<Results[Capability]>;
 }
 type Budgets = { -readonly [K in 'lease' | 'queue' | 'confirmation' | 'provider']: number };
-type Confirmation = { controller: AbortController; promise: Promise<void>; users: number; settled: boolean };
+type Confirmation = { controller: AbortController; promise: Promise<void>; users: number; settled: boolean; denied?: boolean };
 type Lease = {
   worker: SessionRuntime; rpc: SessionRuntime['rpc']; descriptor: ConfigurationDescriptor; binding: HostBinding;
   launch: FollowLaunch; snapshot: HostProviderSnapshot; revision: string; controller: AbortController;
-  timer: NodeJS.Timeout; requests: Set<string>; active: Map<string, AbortController>;
-  grants: Set<Capability>; confirmations: Map<Capability, Confirmation>;
+  timer: NodeJS.Timeout; requests: Set<string>; active: Map<string, AbortController & { capability: Capability; exact?: string }>;
+  grants: Set<Capability>; confirmations: Map<Capability, Confirmation>; approvalRef: string;
 };
 type Waiter = { group: string; ready(): void; reject(): void };
 const fresh = () => createHash('sha256').update(randomBytes(32)).digest('hex');
@@ -76,13 +81,32 @@ export class PluginHostBroker {
   private groups = new Map<string, number>();
   private running = 0;
   private receiving = 0;
+  private unsubscribe?: () => void;
   constructor(private options: {
     root: string; pool: Pick<SessionRuntimes, 'workers' | 'activeId' | 'confirm'>; provider: HostProvider;
     language(): 'zh' | 'en';
     validateConsumer(descriptor: ConfigurationDescriptor, binding: HostBinding, worker: SessionRuntime): Promise<boolean>;
     budgets?: Partial<Budgets>;
+    policies?: PluginPermissions;
+    background?: (worker: SessionRuntime) => boolean;
   }) {
     this.store = new PluginHostBindingStore(options.root);
+    this.unsubscribe = options.policies?.onRevoke((id, instance, capability, exact) => {
+      for (const lease of this.leases.values()) {
+        if (lease.binding.pluginId !== id || instance && lease.binding.instance !== instance) continue;
+        if (!capability) { this.revoke(lease); continue; }
+        const key = capability as Capability;
+        // Only interactive agent requests can acquire a launch grant, even if the worker is now in a cron run.
+        const scope = this.scope(lease, key, 'agent');
+        if (!exact || scope && permissionId(scope) === exact) {
+          lease.grants.delete(key);
+          lease.confirmations.get(key)?.controller.abort();
+          lease.confirmations.delete(key);
+        }
+        for (const request of lease.active.values())
+          if (request.capability === key && (!exact || request.exact === exact)) request.abort(new HostClientError('DENIED'));
+      }
+    });
     this.budgets = { lease: LIMITS.lease, queue: LIMITS.queue, confirmation: LIMITS.confirmation, provider: LIMITS.provider };
     for (const name of Object.keys(this.budgets) as Array<keyof Budgets>) {
       const value = options.budgets?.[name];
@@ -141,7 +165,7 @@ export class PluginHostBroker {
     const lease: Lease = {
       worker, rpc, descriptor: { ...descriptor }, binding, launch, snapshot: snapshot!, revision: fresh(),
       controller: new AbortController(), timer: undefined!, requests: new Set(), active: new Map(),
-      grants: new Set(), confirmations: new Map(),
+      grants: new Set(), confirmations: new Map(), approvalRef: fresh(),
     };
     lease.timer = setTimeout(() => this.revoke(lease), Math.max(1, launch.broker.expiresAt - Date.now())).unref();
     this.leases.set(token, lease);
@@ -162,26 +186,57 @@ export class PluginHostBroker {
   invalidateAccount() {
     for (const lease of this.leases.values()) this.revoke(lease);
   }
+  invalidateTextBindings(lost: ReadonlySet<string>) {
+    for (const lease of this.leases.values()) {
+      const choice = lease.snapshot.textChoice;
+      if (choice && lost.has(choice.selector)) this.revoke(lease);
+    }
+  }
   release(launch: LaunchContext) {
     if (launch.mode !== 'follow') return;
     const lease = this.leases.get(launch.broker.token);
     if (lease?.launch.launchId === launch.launchId) this.revoke(lease);
   }
-  async status(launch: FollowLaunch): Promise<PluginHostRuntime> {
+  async status(launch: FollowLaunch, localOnly = false): Promise<PluginHostRuntime> {
     const lease = this.leases.get(launch.broker.token);
     if (!lease || lease.launch.launchId !== launch.launchId) return { status: 'restart-required' };
-    try { await this.current(lease, false); }
+    let snapshot: HostProviderSnapshot;
+    try {
+      await this.current(lease, false);
+      snapshot = localOnly ? lease.snapshot : await this.catalogContext(lease, lease.controller.signal, false);
+    }
     catch {
       return { status: lease.controller.signal.aborted || Date.now() >= lease.launch.broker.expiresAt
         || !this.sameRuntime(lease.worker, lease.rpc, lease.launch.sessionId) ? 'restart-required' : 'unavailable' };
     }
-    return { status: 'connected', source: lease.snapshot.source, capabilities: lease.snapshot.capabilities
+    return { status: 'connected', source: snapshot.source, approvalRef: lease.approvalRef, capabilities: snapshot.capabilities
       .filter(item => launch.capabilities.includes(item.id)).map(item => ({
         id: item.id, available: item.available,
         ...(item.available ? { model: item.model, channel: item.channel, region: item.region } : {}),
-        ...(lease.snapshot.unavailable?.[item.id] ? { unavailable: lease.snapshot.unavailable[item.id] } : {}),
-        authorization: !item.available ? 'unavailable' : lease.grants.has(item.id) ? 'approved' : 'required',
+        ...(snapshot.unavailable?.[item.id] ? { unavailable: snapshot.unavailable[item.id] } : {}),
+        authorization: !item.available ? 'unavailable' : this.authorized(lease, item.id) ? 'approved' : 'required',
       })) };
+  }
+  async approveFromSettings(launch: FollowLaunch, approvalRef: string, capability: Capability, isCurrent: () => boolean) {
+    const lease = this.leases.get(launch.broker.token);
+    const foreground = () => isCurrent() && this.options.pool.activeId === lease?.worker.id;
+    if (!lease || lease.launch.launchId !== launch.launchId || lease.approvalRef !== approvalRef || !foreground())
+      fail('STALE_CONTEXT');
+    const signal = lease.controller.signal;
+    await wait(this.current(lease), signal);
+    if (!foreground()) fail('STALE_CONTEXT');
+    if (!lease.launch.capabilities.includes(capability)
+      || !lease.snapshot.capabilities.some(item => item.id === capability && item.available)) fail('CAPABILITY_UNAVAILABLE');
+    await this.checkCatalog(lease, signal, capability);
+    if (!foreground()) fail('STALE_CONTEXT');
+    try { await this.approve(lease, capability, signal, foreground); }
+    catch (error) {
+      if (error instanceof HostClientError && error.code === 'DENIED') return 'declined' as const;
+      throw error;
+    }
+    await wait(this.current(lease), signal);
+    if (!foreground()) fail('STALE_CONTEXT');
+    return 'approved' as const;
   }
   private sameRuntime(worker: SessionRuntime, rpc: SessionRuntime['rpc'], sessionId: string) {
     return this.options.pool.workers.get(worker.id) === worker && worker.rpc === rpc
@@ -205,6 +260,26 @@ export class PluginHostBroker {
       if (revokeOnFailure) this.revoke(lease);
       fail('STALE_CONTEXT');
     }
+  }
+  private async catalogContext(lease: Lease, signal: AbortSignal, revokeOnFailure = true): Promise<HostProviderSnapshot> {
+    const snapshot = lease.snapshot;
+    const catalog = await this.options.provider.catalogAvailability?.(snapshot, signal);
+    if (!catalog) return snapshot;
+    await this.current(lease, revokeOnFailure);
+    aborted(signal);
+    return { ...snapshot, unavailable: { ...snapshot.unavailable, ...catalog },
+      capabilities: snapshot.capabilities.map(item => {
+        const reason = catalog[item.id];
+        return reason ? { id: item.id, available: false, reason: step5CatalogCode(reason) } : item;
+      }) };
+  }
+  private async checkCatalog(lease: Lease, signal: AbortSignal, capability: Capability) {
+    const catalog = await this.options.provider.catalogAvailability?.(lease.snapshot, signal, capability);
+    if (!catalog) return;
+    const reason = catalog[capability];
+    if (reason) fail(step5CatalogCode(reason));
+    await this.current(lease);
+    aborted(signal);
   }
   private pump() {
     for (const item of [...this.waiting]) {
@@ -243,29 +318,75 @@ export class PluginHostBroker {
       this.pump();
     });
   }
-  private async approve(lease: Lease, capability: Capability, signal: AbortSignal) {
-    if (lease.grants.has(capability)) return;
+  private scope(lease: Lease, capability: Capability,
+    caller: PermissionScope['caller'] = this.options.background?.(lease.worker) ? 'background' : 'agent'): PermissionScope | undefined {
+    const { pluginId, instance, fingerprint, consumer, account, models } = lease.binding;
+    const model = models[capability];
+    if (!account || !model || !this.options.policies) return;
+    return { pluginId, instance, fingerprint, entry: `mcp:${consumer}`, capability, model,
+      workspace: lease.worker.cwd, caller,
+      accountId: account.id, channel: account.channel, region: account.region,
+      ...(capability === 'model.text' && lease.snapshot.textChoice?.target) };
+  }
+  private authorized(lease: Lease, capability: Capability) {
+    const target = this.scope(lease, capability);
+    const decision = target && this.options.policies?.decision(target);
+    if (decision) return decision === 'allow' || decision === 'session';
+    return target?.caller !== 'background' && lease.grants.has(capability);
+  }
+  private async approve(lease: Lease, capability: Capability, signal: AbortSignal, manual?: () => boolean) {
+    const target = this.scope(lease, capability);
+    const policy = target && this.options.policies?.decision(target);
+    if (policy === 'deny') fail('DENIED');
+    if (this.authorized(lease, capability)) return;
+    if (target?.caller === 'background') fail('AUTHORIZATION_REQUIRED');
     if (this.options.pool.activeId !== lease.worker.id) fail('AUTHORIZATION_REQUIRED');
+    if (policy === 'ask') {
+      if (manual) fail('AUTHORIZATION_REQUIRED');
+      const text = `${lease.launch.pluginId} · ${capability} · ${target!.model} · ${target!.channel} · ${target!.region}`;
+      const approved = await wait(this.options.pool.confirm(lease.worker,
+        this.options.language() === 'zh' ? '允许本次插件调用？可能消耗额度。' : 'Allow this plugin request? Charges may apply.',
+        text, signal, undefined, { id: randomUUID(), localOnly: true, preformatted: true }), signal);
+      if (!approved) fail('DENIED');
+      return;
+    }
     let confirmation = lease.confirmations.get(capability);
-    if (!confirmation) {
+    if (!confirmation || manual && confirmation.settled) {
       const controller = new AbortController();
       const combined = AbortSignal.any([lease.controller.signal, controller.signal, AbortSignal.timeout(this.budgets.confirmation)]);
       const zh = this.options.language() === 'zh';
       const selected = lease.snapshot.capabilities.find(item => item.id === capability)!;
       const [dataZh, dataEn] = requestData[capability];
       const plan = selected.channel === 'plan';
-      const message = zh
+      const scope = zh ? '授权本身不发起模型请求，也不消耗额度。授权后，等待此权限的调用可以继续。'
+        : 'Granting access does not start a model request or use quota. Requests waiting for access can continue afterward.';
+      const details = lease.snapshot.textChoice
+        ? `${lease.launch.pluginId} · ${capability} · ${lease.snapshot.textChoice.label}\n${zh
+          ? '插件文本将发送至上述来源，可能产生费用。仅允许本次启动和会话，不切换渠道。'
+          : 'Plugin text goes to this provider. Charges may apply. This launch and session only, no fallback.'}`
+        : zh
         ? `${lease.launch.pluginId} 申请 ${capability}，模型 ${selected.model}。\n渠道：${plan ? 'Step Plan 套餐' : '开放平台 API（按量计费）'}；地区：${selected.region}。\n${dataZh}将发送给阶跃，${plan ? '可能消耗套餐额度' : '可能产生按量费用'}。仅授权本次启动、会话、插件所选额度账户、模型及本项能力。失败不会切换计费渠道；取消不保证撤回已产生的用量或费用。`
         : `${lease.launch.pluginId} requests ${capability} with ${selected.model}.\nChannel: ${plan ? 'Step Plan' : 'Open Platform API (metered)'}; region: ${selected.region}.\n${dataEn} will be sent to Step and may ${plan ? 'consume plan quota' : 'incur usage charges'}. Approval applies only to this launch, session, the plugin's selected billing account, model and capability. No billing fallback. Cancellation cannot guarantee reversal of incurred usage or charges.`;
       confirmation = { controller, users: 0, settled: false, promise: undefined! };
       const record = confirmation;
       record.promise = wait(this.options.pool.confirm(lease.worker,
-        zh ? '允许插件使用已选额度账户？' : 'Allow the plugin to use its selected billing account?', message, combined), combined)
-        .then(approved => {
+        zh ? '允许插件使用已选额度账户？' : 'Allow the plugin to use its selected billing account?',
+        manual ? `${scope}\n${details}` : details, combined, undefined,
+        manual ? { id: randomUUID(), localOnly: true, preformatted: true } : undefined), combined)
+        .then(async approved => {
           aborted(combined);
-          if (!approved) fail('DENIED');
+          if (!approved) { record.denied = true; fail('DENIED'); }
+          if (manual) {
+            if (!manual()) fail('STALE_CONTEXT');
+            await wait(this.current(lease), combined);
+            if (!manual()) fail('STALE_CONTEXT');
+          }
+          aborted(combined);
           lease.grants.add(capability);
         }).finally(() => { record.settled = true; });
+      if (manual) void record.promise.catch(() => {
+        if (!record.denied && lease.confirmations.get(capability) === record) lease.confirmations.delete(capability);
+      });
       lease.confirmations.set(capability, record);
     }
     confirmation.users++;
@@ -286,7 +407,10 @@ export class PluginHostBroker {
     if (lease.requests.size >= 1024) fail('BUSY');
     lease.requests.add(invocation.requestId);
     const controller = new AbortController();
-    lease.active.set(invocation.requestId, controller);
+    const scope = this.scope(lease, invocation.capability);
+    lease.active.set(invocation.requestId, Object.assign(controller, {
+      capability: invocation.capability, exact: scope && permissionId(scope),
+    }));
     const combined = AbortSignal.any([signal, controller.signal]);
     let release: (() => void) | undefined;
     try {
@@ -294,15 +418,31 @@ export class PluginHostBroker {
         AbortSignal.any([combined, AbortSignal.timeout(this.budgets.queue)]));
       await wait(this.current(lease), combined);
       if (!lease.snapshot.capabilities.some(item => item.id === invocation.capability && item.available)) fail('CAPABILITY_UNAVAILABLE');
+      const policies = this.options.policies;
+      if (policies && !scope) fail('AUTHORIZATION_REQUIRED');
+      const current = () => !combined.aborted && (!scope || (scope.caller === this.scope(lease, invocation.capability)?.caller
+        && scope.workspace === lease.worker.cwd && policies?.decision(scope) !== 'deny'));
+      if (!current()) fail('DENIED');
+      await this.checkCatalog(lease, combined, invocation.capability);
+      if (!current()) fail('STALE_CONTEXT');
       await this.approve(lease, invocation.capability, combined);
       await wait(this.current(lease), combined);
       aborted(combined);
+      if (invocation.capability === 'model.text' && lease.snapshot.textChoice)
+        invocation.input.maxTokens = textOutputLimit(lease.snapshot.textChoice, invocation.input.maxTokens);
+      if (scope && policies && !await policies.reserve(scope, usageReservation(invocation), current)) fail('DENIED');
+      if (!current()) fail('STALE_CONTEXT');
       const providerSignal = AbortSignal.any([combined, AbortSignal.timeout(this.budgets.provider)]);
       let result;
-      try { result = await wait(this.options.provider.invoke(lease.snapshot, invocation, providerSignal), providerSignal); }
+      try { result = await wait(this.options.provider.invoke(lease.snapshot, invocation, providerSignal,
+        async () => {
+          await wait(this.current(lease), providerSignal);
+          if (!current()) fail('STALE_CONTEXT');
+        }), providerSignal); }
       catch (error) { if (error instanceof HostClientError) throw error; return fail('PROVIDER_FAILED'); }
       await wait(this.current(lease), combined);
       aborted(providerSignal);
+      if (!current()) fail('STALE_CONTEXT');
       const response = { version: 1, requestId: invocation.requestId, result };
       parseResult(response, invocation);
       boundedJson(response, LIMITS.response);
@@ -336,8 +476,9 @@ export class PluginHostBroker {
       await wait(this.current(lease), signal);
       if (request.url === '/v1/context') {
         keys(input, []);
+        const snapshot = await this.catalogContext(lease, signal);
         const context = parseContext({ version: 1, revision: lease.revision,
-          capabilities: lease.snapshot.capabilities.filter(item => lease.launch.capabilities.includes(item.id)) }, lease.launch.capabilities);
+          capabilities: snapshot.capabilities.filter(item => lease.launch.capabilities.includes(item.id)) }, lease.launch.capabilities);
         send(200, context);
       } else if (request.url === '/v1/cancel') {
         keys(input, ['requestId']);
@@ -355,6 +496,7 @@ export class PluginHostBroker {
     } finally { if (admitted) this.receiving--; }
   }
   async close() {
+    this.unsubscribe?.();
     this.closed = true;
     this.invalidate();
     const server = this.server;

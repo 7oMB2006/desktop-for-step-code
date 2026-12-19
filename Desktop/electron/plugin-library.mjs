@@ -8,6 +8,8 @@ import { parsePluginConfirmations } from './plugin-confirmation-contract.mjs';
 import { digest, object, optionalFile, packageFingerprint, packagePath, plainFile, PluginFileError, readReceipts, scanInstalled } from './plugin-files.mjs';
 import { verifyPackage } from './plugin-read-scope.mjs';
 import { readPluginHooks } from './plugin-hooks.mjs';
+import { FRONTEND_HTML_LIMIT, parseFrontends } from './plugin-frontend-package.mjs';
+import { parseFrontendCapabilities } from '../src/plugin-frontend-capabilities.mjs';
 
 const backgroundPluginId = 'custom-background';
 const backgroundProvider = 'custom-background-v1';
@@ -147,6 +149,21 @@ function parseRequirements(value) {
   });
   return requirements;
 }
+export function parseWebui(value) {
+  onlyKeys(value, ['port', 'path', 'guide', 'auth', 'managedEntry', 'host']);
+  const { port, path = '/', guide, auth, managedEntry, host } = value;
+  if (!Number.isInteger(port) || port < 1 || port > 65535
+    || typeof path !== 'string' || path.length > 256 || /[^/a-zA-Z0-9_.~-]/u.test(path)
+    || !/^\/(?:[a-zA-Z0-9_.~-]+\/)*[a-zA-Z0-9_.~-]*$/u.test(path)
+    || path.split('/').some(segment => segment === '.' || segment === '..')
+    || auth !== 'local-ticket-v1' || typeof managedEntry !== 'string'
+    || !/^dist\/[a-zA-Z0-9_-]{1,100}\.mjs(?![\s\S])/u.test(managedEntry))
+    throw new PluginFileError('invalid-presentation');
+  const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
+  if (host !== undefined && !declared) throw new PluginFileError('invalid-presentation');
+  return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry, ...(declared && { host: declared }) };
+}
+
 export function parsePresentation(value) {
   if (!object(value) || value.schemaVersion !== 1) throw new PluginFileError('invalid-presentation');
   const names = items => list(items).map(item => {
@@ -194,6 +211,7 @@ export function parsePresentation(value) {
     ...(value.categories !== undefined ? { categories: terms(value.categories, 3, true) } : {}),
     ...(value.keywords !== undefined ? { keywords: terms(value.keywords, 5) } : {}),
     ...(value.desktop !== undefined ? { desktop: parseDesktop(value.desktop) } : {}),
+    ...(value.frontends !== undefined ? { frontends: parseFrontends(value.frontends) } : {}),
     ...(value.requirements !== undefined ? { requirements: parseRequirements(value.requirements) } : {}),
     ...(value.confirmations !== undefined ? { confirmations: parsePluginConfirmations(value.confirmations) } : {}),
     ...(Object.keys(locales).length ? { locales } : {}) };
@@ -268,8 +286,26 @@ export class PluginLibrary {
           if (bytes) {
             const value = JSON.parse(bytes.toString('utf8'));
             if (!object(value)) throw new PluginFileError('invalid-presentation');
-            const { desktop, requirements, ...presentation } = value;
+            const { desktop, requirements, frontends, webui, ...presentation } = value;
             metadata = parsePresentation(presentation);
+            if (webui !== undefined && descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance) {
+              try {
+                const entry = parseWebui(webui);
+                await plainFile(root, entry.guide, 256 * 1024);
+                await plainFile(root, entry.managedEntry, 16 * 1024 * 1024);
+                metadata.webui = entry;
+                if (!partial) reference.allowed.add(entry.guide);
+              } catch { warnings.push('Invalid or unavailable managed WebUI.'); }
+            }
+            if (frontends !== undefined) {
+              try {
+                const entries = parseFrontends(frontends);
+                if (descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance) {
+                  for (const entry of entries) await plainFile(root, entry.entry, FRONTEND_HTML_LIMIT);
+                  metadata.frontends = entries;
+                }
+              } catch { warnings.push('Invalid or unavailable bundled frontend.'); }
+            }
             if (desktop !== undefined) {
               try { metadata.desktop = parseDesktop(desktop); }
               catch { warnings.push('Invalid or unsupported Desktop workspace contribution.'); }
@@ -333,6 +369,8 @@ export class PluginLibrary {
           }
         }
         return { ...publicPlugin, package: { ...metadata, ...hooks, warnings, ref: reference.ref, provenance: descriptor.provenance,
+          ...(descriptor.kind === 'installed' && descriptor.provenance === 'recorded' && descriptor.instance
+            ? { installationId: descriptor.instance } : {}),
           configurationAvailable: descriptor.kind === 'installed' && descriptor.provenance === 'recorded'
             && await fileExists(root, 'dfsc.settings.json'),
           hostSettingsAvailable: descriptor.kind === 'installed' && descriptor.provenance === 'recorded'

@@ -4,7 +4,7 @@
 生产 `main.ts` 已按 runtime 能力标记创建服务，核验原生发现记录后才签发上下文。
 preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有通用模式设置、
 独立 schema 表单及安全授权状态快照；公开桥只接受 opaque ref 和旧 revision。
-安装 SDK 示例不会自动授权；仍需核验消费者、保存设置并完成首次调用确认。
+安装 SDK 示例不会自动授权；仍需核验消费者、保存设置并逐项确认授权。
 
 ## 组件与责任
 
@@ -15,8 +15,11 @@ preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有�
 | `StepPluginHostProvider` | 插件显式选定的官方账户和能力模型、窄请求及结果规范化 | 真实账户权益验收、其他提供商 |
 | SDK 示例 | 自包含 stdio 服务通过真实 broker 调用及拒绝测试 | 正式市场发布及用户安装验收 |
 
-`step-model-account.ts` 从 BVR 原桥提取四条既有账户路由，BVR 继续使用原桥。
-这次不是 BVR 迁移，不把旧 opt-in 或安装状态继承为新协议的付费授权。
+`step-model-account.ts` 从 BVR 原桥提取四条既有账户路由。旧版 BVR 仍可使用原桥，
+社区市场的 BVR 0.2.0 则使用通用宿主协议；旧 opt-in 或安装状态均不继承为付费授权。
+「跟随账户」绑定的是所选账户和插件能力配置的模型，不跟着当前会话的聊天模型切换。
+社区包、作者仓库和外部运行时的版本及验收边界见
+[市场兼容性](RESIDENT_STEP_EXECUTOR.md#marketplace-compatibility)。
 
 ## 主进程签发
 
@@ -37,8 +40,9 @@ preload、renderer 没有新增私有 RPC 或签发接口。插件中心已有�
 
 ## 原生启动与门控
 
-仅当 staged manifest 含 `desktop-plugin-host-launch` 时，主进程向会话 runtime
-传入 `DFSC_RUNTIME_HOST_V1=1`。原生延后 `dfsc.host.json` 声明的消费者，
+仅当 staged manifest 含 `desktop-plugin-host-launch` 时，主进程启用宿主启动协议。
+常驻覆盖层还要求会话自身的 Desktop 启动绑定、通过准入的 stdio 声明和 Windows Job，
+不会把功能标记当作会话授权。原生延后 `dfsc.host.json` 声明的消费者，
 在真实 sessionManager 下保存一次性私有记录；其他 MCP 保持既有启动行为。
 主进程通过私有 `desktop_plugin_host` RPC 查询、复核并启动该消费者。
 没有有效模式、账户或配置时拒绝本次托管启动，不签发租约；已启用异步启动的
@@ -57,8 +61,10 @@ hosted 初始化/目录错误规范化，不把原始错误中的上下文转发
 上下文查询核验原生消费者和已保存的账户/模型，不读取聊天模型，不调用模型、不申请付费确认。
 首次调用某能力时，经既有 `pool.confirm` 等待明确同意，展示插件、模型、
 地区、Plan/API 渠道、数据发送及费用提示。后台会话不能弹确认时直接拒绝。
-生产调用复用既有确认抽屉；设置页只显示逐能力授权观察，
-不能直接批准、签发或续租。尚未验收完整 Electron 中的付费确认流程。
+用户也可以在插件配置的模型行点击「立即授权」，在同一宿主确认流程中
+提前批准当前前台会话的现有租约。提前授权本身不发模型请求，不签发或续租。
+没有提前授权时，首次调用仍会请求确认。设置页只持有临时授权对象引用，
+不持有 Broker 凭据；确认依旧按租约和能力记录。未确认不会自动放行。
 
 确认按租约与能力分别记录；同能力并发请求共享一次确认。
 拒绝后该租约不反复弹窗，也不自动换账户、模型或计费渠道。
@@ -116,9 +122,26 @@ TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允�
 设置页使用通用模型菜单保存到原 `models['model.tts']` 修订，不继承聊天模型或新增付费授权。
 模型菜单和宿主调用共用 `Desktop/src/step-host-catalog.ts`。新渠道或模型须按官方
 文档及具体路由更新目录与回归；允许调用不代表已验证该用户的权益或额度。
-文本、图片与视频目录优先包含官方 Step Plan 推理文档所列的 `step-5-preview` 和
-`step-3.7-flash`；海外开放平台未确认的 `step-3.7-flash` 不开放。未选择模型的能力
+正式 `step-5` 适配中国大陆和海外各自的 Step Plan、开放平台按量 API，通过 `/chat/completions` 提供文本、图片与
+视频理解（本适配器仅接受 MP4 视频），输出均为文本；不适配图片生成、TTS 或 ASR。
+依据[官方 Step Plan 推理接入](https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api.md)
+及 [Step 5 模型规格](https://platform.stepfun.com/docs/zh/guides/models/step-5.md)。
+海外依据 [Step Plan 推理接入](https://platform.stepfun.ai/docs/en/step-plan/integrations/reasoning-api.md)
+及[开放平台概览](https://platform.stepfun.ai/docs/en/quickstart/overview.md)，`step-3.7-flash` 也适配海外按量 API。
+按[中文公告](https://platform.stepfun.com/docs/zh/announcements/step-5-preview-retirement.md)
+和[英文公告](https://platform.stepfun.ai/docs/en/announcements/step-5-preview-retirement.md)，
+2026 年 12 月 18 日北京时间 12:00 起仅 Step Plan 下线 `step-5-preview`。按量 API 仍可使用。
+旧 Plan 插件绑定不可调用，须重新选择并保存；不转移授权，不跨渠道回退。
+聊天的 Plan 默认值映射到正式版，历史会话需明确重选，收藏保留原 ID 并按当前目录显示。
+不改写按量 API、自定义供应商或历史用量记录。未选择模型的能力
 不调用，也不取聊天模型补齐。旧 `follow` 快照只保留为待确认草稿；新选择不向旧版降级为跟随。
+
+正式版在设置、Broker 上下文及提交前均要求同一已绑定账户、同一渠道的认证
+`GET /models` 返回精确 `step-5`。目录没有该 ID、拒绝访问、没有目录或服务失败时，
+设置显示对应原因，无推理、重试或回退。旧 SDK 协议保留规范错误码。目录可见仅表示
+该账户列出了这个 ID，不保证推理权限、套餐充足或成功；原有确认及上游计费规则不变。
+前端的 `account.models` 保留原始账户 ID 列表，`capabilities` 仅在适配且目录列出时
+才展示正式 `step-5`；不因此将任意目录模型变成可调用模型。
 
 单次最多 1000 个 Unicode 字符、音色 ID 最多 128 字符，拒绝空白及音色控制字符；
 不自动拆分长文本、转换格式、上传音频、复刻/管理音色或请求下载 URL。
@@ -130,7 +153,7 @@ TTS 设置默认建议 `stepaudio-2.5-tts`；适用的开放平台渠道也允�
 [国内](https://platform.stepfun.com/docs/zh/api-reference/audio/create-audio)、
 [海外](https://platform.stepfun.ai/docs/en/api-reference/audio/create-audio)。
 两份文档均明确给出各自 `/step_plan/v1/audio/speech`，但不据此承诺实际账户的
-模型权益、套餐包含范围或免费调用。上下文可用性只检查受支持的适配组合，
+模型权益、套餐包含范围或免费调用。除正式 `step-5` 的只读目录校验外，上下文只检查受支持的适配组合，
 不通过隐式付费请求探测权限；实际拒绝返回规范错误，不自动重试或改走 API。
 插件接入说明见 [TTS 接入与交付边界](PLUGIN_TTS_ADAPTER.md)。
 
@@ -177,4 +200,4 @@ StepAudio 非流式 TTS 返回有效 WAV；图片插件通过 `model.image` 调�
 `step-5-preview` 返回与测试图片一致的描述，并核对了渠道、模型及图片哈希。
 图片首次请求返回 `PROVIDER_FAILED`，单次复测通过；首次失败原因未确认。
 这些结果不覆盖正式安装包、其他地区或模型、开放平台 API，也不验证账单或套餐额度。
-BVR 迁移和跨仓库发布不在本轮范围。
+上述 2026-11-18 验收不包含 BVR 迁移、社区市场发布物或常驻执行覆盖层。

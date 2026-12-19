@@ -45,6 +45,25 @@ test('draft promotion preserves input and an in-flight restoration receipt', () 
   assert.deepEqual(store.read({ draftId: 'd' }).owner, { sessionId: 'one' });
   assert.equal(store.restore(sent.receipt).value.text, 'first');
 });
+test('pending pasted text is scoped to its conversation and originating renderer', () => {
+  const store = new ComposerStore(() => {});
+  const draft = { draftId: 'pending-paste' }, session = { sessionId: 'created' };
+  store.setPasteRecovery(draft, 10, true);
+  assert.equal(store.hasPasteRecovery(draft), true);
+  assert.equal(store.hasInput(draft), false, 'Recovery metadata never becomes message content');
+  assert.equal(store.hasPasteRecovery(owner), false);
+  store.write({ owner: draft, revision: 0, value: value('existing draft') });
+  assert.throws(() => store.take(draft, 1, 20), /Resolve the pending paste/);
+  store.promote(draft.draftId, session.sessionId);
+  store.setPasteRecovery(session, 20, false);
+  assert.equal(store.hasPasteRecovery(session), true, 'Another window cannot clear the original');
+  store.setPasteRecovery(session, 20, true);
+  store.setPasteRecovery(draft, 10, false);
+  assert.equal(store.hasPasteRecovery(session), true, 'Releasing an alias clears only its own marker');
+  store.recover(20);
+  assert.equal(store.hasPasteRecovery(session), false);
+  assert.equal(store.take(session, 2).receipt.value.text, 'existing draft');
+});
 test('composer persists ten images, enforces shared slots and bounds the image batch', () => {
   const store = new ComposerStore(() => {});
   const image = (i: number, data = 'AA==') => ({ kind: 'image' as const, name: `${i}.png`,

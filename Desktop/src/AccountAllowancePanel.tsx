@@ -53,9 +53,33 @@ export function allowanceView(value: AccountAllowance, language: string): PlanAl
   };
 }
 
-export function AccountAllowancePanel({ bridge, account, language, active = true }: {
+type PanelProps = {
   bridge: Pick<DesktopBridge, 'accountAllowance' | 'cancelAccountAllowance'>;
   account: Account; language: string; active?: boolean;
+};
+
+export function AccountAllowancePanel(props: PanelProps) {
+  const { account, language } = props;
+  const saved = account.savedChannel;
+  if (!saved) return <ChannelAllowance key={`${account.profile}:${account.userId}`} {...props}/>;
+  const en = language === 'en';
+  const slots = saved.profile.startsWith('step_plan') ? [saved, account] : [account, saved];
+  return <div className="account-allowances">
+    {slots.map(slot => {
+      const current = slot === account;
+      const region = slot.profile?.endsWith('oversea') ? en ? 'International' : '海外' : en ? 'Mainland China' : '中国大陆';
+      return <div className="account-allowance-slot" key={`${saved.revision}:${slot.profile}`}>
+        <span className="account-allowance-route" data-current={current}>
+          {region} · {current ? en ? 'In use' : '当前使用' : en ? 'Saved' : '已保存'}
+        </span>
+        <ChannelAllowance {...props} profile={slot.profile} savedRevision={current ? undefined : saved.revision}/>
+      </div>;
+    })}
+  </div>;
+}
+
+function ChannelAllowance({ bridge, account, language, active = true, profile = account.profile, savedRevision }: PanelProps & {
+  profile?: string; savedRevision?: string;
 }) {
   const [value, setValue] = useState<AccountAllowance>({ status: 'loading', meters: [] });
   const [coolingDown, setCoolingDown] = useState(false);
@@ -64,20 +88,20 @@ export function AccountAllowancePanel({ bridge, account, language, active = true
     const request = ++revision.current;
     setValue(previous => ({ ...previous, status: 'loading' }));
     try {
-      const next = await bridge.accountAllowance(force);
+      const next = await bridge.accountAllowance(force, savedRevision);
       if (revision.current === request) setValue(next);
     } catch {
       if (revision.current === request) setValue(previous => ({
         ...previous, status: hasAccountSnapshot(previous) ? 'stale' : 'error', issue: 'network',
       }));
     }
-  }, [bridge]);
+  }, [bridge, savedRevision]);
   useEffect(() => {
     if (active) {
       setValue({ status: 'loading', meters: [] });
       void load(false);
     }
-    return () => { revision.current++; void bridge.cancelAccountAllowance().catch(() => {}); };
+    return () => { revision.current++; void bridge.cancelAccountAllowance(savedRevision).catch(() => {}); };
   }, [bridge, account, active, load]);
   // Age only the visible snapshot. These timers never trigger network requests.
   useEffect(() => {
@@ -98,9 +122,9 @@ export function AccountAllowancePanel({ bridge, account, language, active = true
     const timer = window.setTimeout(() => setCoolingDown(false), remaining);
     return () => window.clearTimeout(timer);
   }, [value.retryAt]);
-  if (['platform_cn', 'platform_oversea'].includes(account.profile ?? '')) return <ApiBalance value={value} language={language}
+  if (['platform_cn', 'platform_oversea'].includes(profile ?? '')) return <ApiBalance value={value} language={language}
     refreshDisabled={coolingDown || !active} onRefresh={() => { if (!coolingDown && active) void load(true); }}
-    website={account.profile === 'platform_oversea' ? 'https://platform.stepfun.ai' : 'https://platform.stepfun.com/account-overview'}/>;
+    website={profile === 'platform_oversea' ? 'https://platform.stepfun.ai' : 'https://platform.stepfun.com/account-overview'}/>;
   return <PlanAllowance value={allowanceView(value, language)} language={language} refreshDisabled={coolingDown || !active}
     onRefresh={() => { if (!coolingDown && active) void load(true); }}/>;
 }

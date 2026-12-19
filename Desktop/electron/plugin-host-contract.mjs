@@ -18,6 +18,7 @@ export function parseHostModels(value, declared) {
 
 function validAccount(account) {
   keys(account, ['id', 'channel', 'region']);
+  if (hash(account.id) && account.channel === 'service' && account.region === 'provider') return;
   if (!hash(account.id) || !['plan', 'api'].includes(account.channel) || !['cn', 'oversea'].includes(account.region))
     fail('invalid-configuration');
 }
@@ -34,9 +35,24 @@ export function usesHostBroker(binding) {
     || binding.mode === 'routed' && Boolean(binding.account) && hasModels;
 }
 
+export function validateHostGroups(declaration, mode, models, independent = []) {
+  if (!declaration.routing || mode === 'paused') return;
+  const local = mode === 'independent' ? declaration.capabilities : independent;
+  for (const group of declaration.routing.groups) {
+    const selected = new Set();
+    for (const capability of [...group.required, ...group.optional]) {
+      if (mode !== 'independent' && Object.hasOwn(models, capability)) selected.add('host');
+      else if (local.includes(capability)) selected.add('independent');
+      else if (group.required.includes(capability)) fail('invalid-configuration');
+    }
+    if (selected.size > 1 || [...selected].some(source => !group.sources.includes(source))) fail('invalid-configuration');
+  }
+}
+
 // Main-only mode snapshots, shared by settings and the verified native launcher.
 export class PluginHostBindingStore {
   queue = Promise.resolve();
+  ownerWrites = new Map();
   constructor(root) {
     this.root = root;
     this.configurations = new PluginConfigurationStore(root);
@@ -93,7 +109,9 @@ export class PluginHostBindingStore {
     if ((snapshot.mode === 'independent' || snapshot.mode === 'paused') && !snapshot.account
       && Object.keys(snapshot.models).length) fail();
     // A package update revokes the old selection, but must not prevent explicit reselection.
-    if (snapshot.fingerprint !== receipt.fingerprint) return { ...identity, revision: 'unconfigured' };
+    if (snapshot.fingerprint !== receipt.fingerprint) return { ...identity, revision: 'unconfigured',
+      ...(declaration.routing && { previousSelection: { mode: snapshot.mode, models: snapshot.models,
+        independentCapabilities: snapshot.independentCapabilities ?? [] } }) };
     if (snapshot.declarationHash !== declarationHash || snapshot.consumer !== declaration.consumer.server) fail();
     if (declaration.independentTools && snapshot.mode === 'independent') fail();
     parseModels(snapshot.models, declaration.capabilities);
@@ -101,15 +119,19 @@ export class PluginHostBindingStore {
       parseHostIndependent(snapshot.independentCapabilities, declaration.independentCapabilities ?? [], snapshot.models, declaration.independentTools);
       if (!declaration.independentTools && snapshot.account && !Object.keys(snapshot.models).length) fail();
     }
+    validateHostGroups(declaration, snapshot.mode, snapshot.models, snapshot.independentCapabilities);
     let configurationCurrent = snapshot.mode === 'follow' && snapshot.version === 2;
+    let configurationRevision = snapshot.configurationRevision;
     if (direct) {
       try {
         const configuration = await this.configurations.context(descriptor, scope);
         configurationCurrent = configuration.schema.consumer.server === snapshot.consumer
-          && configuration.committed && configuration.saved.revision === snapshot.configurationRevision;
+          && configuration.committed && (configuration.saved.revision === snapshot.configurationRevision
+            || receipt.id === 'dfsc-stepaudio' && configuration.saved.hostSelection === snapshot.revision);
+        if (configurationCurrent) configurationRevision = configuration.saved.revision;
       } catch { configurationCurrent = false; }
     }
-    return { ...snapshot, ...identity, configurationCurrent };
+    return { ...snapshot, ...identity, configurationCurrent, configurationRevision };
   }
   select(descriptor, input) {
     const operation = this.queue.then(() => this.write(descriptor, input));
@@ -143,6 +165,7 @@ export class PluginHostBindingStore {
       // Keep the previous official selection as a draft, without issuing a lease.
       if ('mode' in before && before.account) ({ account, models } = before);
     }
+    validateHostGroups(before.declaration, input.mode, models, independentCapabilities);
     if (input.mode === 'independent' || input.mode === 'routed') {
       const configuration = await this.configurations.context(descriptor);
       if (!configuration.committed || configuration.schema.consumer.server !== before.declaration.consumer.server
@@ -170,8 +193,14 @@ export class PluginHostBindingStore {
     const broker = usesHostBroker(current);
     if (current.mode === 'follow' && !broker) fail('invalid-configuration');
     const dataDirectory = join(this.root, 'desktop-plugins', 'data', current.instance);
-    await writePrivateData(this.root, `desktop-plugins/data/${current.instance}/.dfsc-owner.json`,
-      { version: 1, instance: current.instance });
+    // Concurrent launches for one installation share this identical atomic write.
+    let ownerWrite = this.ownerWrites.get(current.instance);
+    if (!ownerWrite) {
+      ownerWrite = writePrivateData(this.root, `desktop-plugins/data/${current.instance}/.dfsc-owner.json`,
+        { version: 1, instance: current.instance }).finally(() => this.ownerWrites.delete(current.instance));
+      this.ownerWrites.set(current.instance, ownerWrite);
+    }
+    await ownerWrite;
     const rechecked = await this.current(descriptor);
     if (rechecked.revision !== current.revision || !rechecked.configurationCurrent) fail('stale-configuration');
     const context = { version: 'dfsc-launch-v1', mode: broker ? 'follow' : 'independent', pluginId: current.pluginId,
@@ -179,7 +208,7 @@ export class PluginHostBindingStore {
       declarationHash: current.declarationHash, revision: current.revision,
       configurationRevision: current.configurationRevision, launchId: randomUUID(),
       runtimeId: trusted.runtimeId, sessionId: trusted.sessionId, accountRevision: trusted.accountRevision,
-      capabilities: broker && (current.mode === 'routed' || current.declaration.independentTools) ? Object.keys(current.models)
+      capabilities: broker && (current.mode === 'routed' || current.declaration.independentTools || current.declaration.routing) ? Object.keys(current.models)
         : current.mode === 'routed' ? current.independentCapabilities : current.declaration.capabilities,
       ...(current.independentCapabilities ? { independentCapabilities: current.independentCapabilities } : {}),
       models: broker

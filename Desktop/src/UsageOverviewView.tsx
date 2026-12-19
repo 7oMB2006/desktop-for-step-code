@@ -1,6 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, ArrowUpRight, BarChart3, CalendarDays, Check, CircleHelp, Database, HardDrive, LineChart, RefreshCw } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Activity, ArrowUpRight, BarChart3, CalendarDays, Check, CircleHelp, Database, HardDrive, LineChart, RefreshCw, RotateCw } from 'lucide-react';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { AppTooltip } from './AppTooltip';
+import { ScrollThumb } from './ConversationScrollThumb';
+import { IconButton } from './IconButton';
 import { DailyUsage } from './UsageDaily';
 import { useChartPreview } from './UsageChartPreview';
 import { UsageDateRange } from './UsageDateRange';
@@ -14,8 +17,9 @@ import './usage-overview.css';
 type Source = 'all' | 'official' | 'custom';
 const tokens = (day: UsageDay, source: Source) => source === 'official' ? day.official : source === 'custom' ? day.custom : day.official + day.custom + day.unknown;
 const chatCount = (day: UsageDay, source: Source) => source === 'official' ? day.officialChats : source === 'custom' ? day.customChats : day.chats;
-export function UsageOverviewView({ embedded = false, overview, pending = false, error = false, onRefresh, controls, language = 'zh' }: {
-  embedded?: boolean; overview: UsageOverview; pending?: boolean; error?: boolean; onRefresh: () => void; controls?: React.ReactNode; language?: string;
+export function UsageOverviewView({ embedded = false, project = false, overview, pending = false, error = false, onRefresh, onBack, controls, language = 'zh' }: {
+  embedded?: boolean; project?: boolean; overview: UsageOverview; pending?: boolean; error?: boolean; onRefresh: () => void; onBack?: () => void;
+  controls?: React.ReactNode; language?: string;
 }) {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const locale = language === 'zh' ? 'zh-CN' : 'en-US';
@@ -34,20 +38,26 @@ export function UsageOverviewView({ embedded = false, overview, pending = false,
   const [unit, setUnit] = useState<UsageUnit>('default');
   const [chart, setChart] = useState<'bar' | 'line'>('bar');
   const chartPreview = useChartPreview(language);
+  const scroll = useRef<HTMLDivElement>(null);
+  const scrollId = useId();
   const heatScroll = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const container = heatScroll.current;
     if (!container) return;
     const reveal = () => {
       const selectedCell = container.querySelector<HTMLElement>('.heat-cell.is-selected');
-      if (selectedCell && container.scrollWidth > container.clientWidth)
-        container.scrollLeft = selectedCell.offsetLeft - container.offsetLeft - container.clientWidth + 24;
+      if (!selectedCell || container.scrollWidth <= container.clientWidth) return;
+      const { left, right } = container.getBoundingClientRect();
+      const cell = selectedCell.getBoundingClientRect();
+      const gutter = 5; // Keep the cell's focus outline inside the scrollport.
+      if (cell.left < left + gutter) container.scrollLeft += cell.left - left - gutter;
+      else if (cell.right > right - gutter) container.scrollLeft += cell.right - right + gutter;
     };
     reveal();
     const observer = new ResizeObserver(reveal);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [selected]);
+  }, [selected, error]);
   const total = data.reduce((sum, day) => sum + tokens(day, source), 0);
   const active = data.filter(day => tokens(day, source) > 0).length;
   const chats = overview.chats[source];
@@ -70,18 +80,18 @@ export function UsageOverviewView({ embedded = false, overview, pending = false,
     return values.length ? `${prefix}${number(values.reduce((a, b) => a + b, 0))}${suffix}` : '—';
   };
   const points = useMemo(() => trend.map((day, i) => `${trend.length === 1 ? 494 : 34 + i / (trend.length - 1) * 920},${174 - tokens(day, source) / trendMax * 146}`).join(' '), [trend, source, trendMax]);
-  return <div className={`usage-preview-surface${embedded ? ' is-embedded' : ''}`}><main className="usage-page">
-    <header className="usage-header">
-      <div className="usage-title"><img src={new URL('../public/StepCode.svg', import.meta.url).href} alt="" width="27" height="27"/><h1>{t('用量', 'Usage')}</h1><span className="usage-badge"><HardDrive size={12}/>{t('仅本机', 'Local only')}</span></div>
-      {controls && <div className="preview-actions">{controls}</div>}
-    </header>
-    <nav className="usage-tabs" aria-label={t('用量页面', 'Usage pages')}><span aria-current="page">{t('统计总览', 'Overview')}</span>{!embedded && <a className="text-tab" href="./usage-account.html?state=token">{t('套餐与余额', 'Plan and balance')}<ArrowUpRight size={12}/></a>}</nav>
-    <div className="usage-toolbar"><div className="segmented" role="group" aria-label={t('统计来源', 'Usage source')}>{sources.map(([key, label]) =>
-      <button key={key} aria-pressed={source === key} onClick={() => setSource(key)}>{label}</button>)}</div>
-      <div className="scan-state" role="status"><span>{pending ? t('正在扫描本机记录…', 'Scanning local records...') : overview.scannedAt ? `${t('更新于 ', 'Updated at ')}${new Date(overview.scannedAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}` : t('尚未读取', 'Not loaded')}</span><button className="icon-button" aria-label={t('刷新统计', 'Refresh usage')} data-tooltip={t('刷新本机统计', 'Refresh local usage')} disabled={pending} onClick={onRefresh}><RefreshCw size={14}/></button></div>
-    </div>
-    {error ? <section className="usage-error" role="alert"><Activity size={24}/><h2>{t('暂时无法读取本机记录', 'Unable to read local records')}</h2><p>{t('会话文件没有改变，请重新扫描。', 'Session files are unchanged. Please scan again.')}</p><button disabled={pending} onClick={onRefresh}>{t('重新扫描', 'Scan again')}</button></section> :
-      <div className={pending ? 'usage-body is-loading' : 'usage-body'} aria-busy={pending}>
+  const scanStatus = pending ? project ? t('正在读取统计…', 'Loading usage…') : t('正在扫描本机记录…', 'Scanning local records...')
+    : overview.scannedAt ? `${t('更新于 ', 'Updated at ')}${new Date(overview.scannedAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}`
+      : t('尚未读取', 'Not loaded');
+  const sourceFilters = <div className={`workbench-segmented${embedded && !project ? ' workbench-filters' : ''}`} role="group"
+    aria-label={t('统计来源', 'Usage source')}>{sources.map(([key, label]) =>
+      <button type="button" key={key} aria-pressed={source === key} onClick={() => setSource(key)}>{label}</button>)}</div>;
+  const report = error ? <section className="usage-error" role="alert"><Activity size={24}/>
+    <h2>{project ? t('暂时无法读取项目用量', 'Unable to read project usage') : t('暂时无法读取本机记录', 'Unable to read local records')}</h2>
+    {!project && <p>{t('会话文件没有改变，请重新扫描。', 'Session files are unchanged. Please scan again.')}</p>}
+    <button type="button" disabled={pending} onClick={onRefresh}>{project ? t('刷新统计', 'Refresh usage') : t('重新扫描', 'Scan again')}</button>
+  </section> :
+      <div className={pending && (!embedded || project) ? 'usage-body is-loading' : 'usage-body'} aria-busy={pending}>
         <section className="usage-summary" aria-label={t('近一年统计', 'Past year summary')}>
           <div><span><Database size={14}/>{t('Token 总量', 'Total tokens')}</span><strong>{compact(total)}</strong><small>{t('近 365 天', 'Last 365 days')}</small>
             {(yearBtw.tokens > 0 || yearBtw.unreported > 0) && <small>{btwBreakdown(yearBtw)}</small>}</div>
@@ -103,13 +113,13 @@ export function UsageOverviewView({ embedded = false, overview, pending = false,
                 const value = tokens(day, source);
                 return <button key={day.date} className={`heat-cell level-${value ? Math.min(4, Math.ceil(value / max * 4)) : 0}${dayIndex === selected ? ' is-selected' : ''}`}
                   aria-label={`${day.date}${t('，', ', ')}${number(value)} Token`} aria-pressed={dayIndex === selected} tabIndex={dayIndex === selected ? 0 : -1}
-                  {...chartPreview.bind(`day-${day.date}`, { title: day.date, subtitle: prettyDate(day.date), rows: [
+                  {...(!project && chartPreview.bind(`day-${day.date}`, { title: day.date, subtitle: prettyDate(day.date), rows: [
                     ...(source !== 'custom' ? [{ label: t('阶跃官方', 'Step official'), value: number(day.official), color: 'var(--primary)' }] : []),
                     ...(source !== 'official' ? [{ label: t('自定义第三方', 'Custom providers'), value: number(day.custom), color: '#4c9690' }] : []),
                     ...(source === 'all' && day.unknown ? [{ label: t('未识别来源', 'Unknown source'), value: number(day.unknown) }] : []),
                     { label: t('主会话数', 'Main sessions'), value: number(chatCount(day, source)) },
                     { label: t('Token 合计', 'Total tokens'), value: number(value), total: true },
-                  ] })} onClick={() => setSelected(dayIndex)}
+                  ] }))} onClick={() => setSelected(dayIndex)}
                   onKeyDown={event => {
                     const delta = ({ ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 } as Record<string, number>)[event.key];
                     if (delta === undefined) return;
@@ -119,13 +129,25 @@ export function UsageOverviewView({ embedded = false, overview, pending = false,
               })}</div>
             </div>
           </div>
-          <div className="heat-footer"><span>{!total ? (yearBtw.unreported ? t('暂无已报告的 Token 用量', 'No reported token usage yet') : t('还没有本机用量记录', 'No local usage records yet')) : t(`一年里，${active} 天与你一起工作`, `${active} active days together this year`)}</span><div className="heat-legend"><span>{t('少', 'Less')}</span>{[0, 1, 2, 3, 4].map(level => <i key={level} className={`level-${level}`}/>)}<span>{t('多', 'More')}</span></div></div>
+          <div className="heat-footer"><span>{!total
+            ? yearBtw.unreported ? t('暂无已报告的 Token 用量', 'No reported token usage yet')
+              : project ? t('暂无用量记录', 'No usage records') : t('还没有本机用量记录', 'No local usage records yet')
+            : project ? t(`${active} 个活跃日`, `${active} active days`) : t(`一年里，${active} 天与你一起工作`, `${active} active days together this year`)}</span>
+            <div className="heat-legend"><span>{t('少', 'Less')}</span>{[0, 1, 2, 3, 4].map(level => <i key={level} className={`level-${level}`}/>)}<span>{t('多', 'More')}</span></div></div>
         </section>
-        <DailyUsage key={`${daily.date}:${source}`} day={daily} source={source} preview={chartPreview.bind} language={language}/>
+        {project ? <section className="project-usage-day" data-date={daily.date} aria-label={t('选中日期用量', 'Selected day usage')} aria-live="polite">
+          <header><h2>{prettyDate(daily.date)}</h2><span>{number(chatCount(daily, source))} {t('个主会话', 'main chats')}</span></header>
+          <dl>
+            <div><dt>{t('Token 合计', 'Total tokens')}</dt><dd>{number(tokens(daily, source))}</dd></div>
+            {source !== 'custom' && <div><dt>{t('阶跃官方', 'Step official')}</dt><dd>{number(daily.official)}</dd></div>}
+            {source !== 'official' && <div><dt>{t('自定义第三方', 'Custom providers')}</dt><dd>{number(daily.custom)}</dd></div>}
+            {source === 'all' && daily.unknown > 0 && <div><dt>{t('未识别来源', 'Unknown source')}</dt><dd>{number(daily.unknown)}</dd></div>}
+          </dl>
+        </section> : <DailyUsage key={`${daily.date}:${source}`} day={daily} source={source} preview={chartPreview.bind} language={language}/>}
         <section className="usage-trends" aria-labelledby="trend-title">
           <div className="section-heading trend-heading"><h2 id="trend-title">{t('用量趋势', 'Usage trend')}</h2><div className="trend-controls">
             <UsageDateRange value={currentRange} min={data[0].date} max={data.at(-1)!.date} custom={Boolean(customRange)} onChange={setCustomRange} language={language}/>
-            <div className="segmented compact" role="group" aria-label={t('趋势时间范围', 'Trend period')}>
+            <div className="workbench-segmented compact" role="group" aria-label={t('趋势时间范围', 'Trend period')}>
             {[7, 30, 90].map(value => <button key={value} aria-pressed={!customRange && period === value} onClick={() => { setPeriod(value); setCustomRange(undefined); }}>{t(`近 ${value} 天`, `${value} days`)}</button>)}</div>
             <div className="chart-switch" role="group" aria-label={t('图表类型', 'Chart type')}><button className="icon-button" aria-pressed={chart === 'bar'} aria-label={t('柱状图', 'Bar chart')} data-tooltip={t('柱状图', 'Bar chart')} onClick={() => setChart('bar')}><BarChart3 size={16}/></button><button className="icon-button" aria-pressed={chart === 'line'} aria-label={t('折线图', 'Line chart')} data-tooltip={t('折线图', 'Line chart')} onClick={() => setChart('line')}><LineChart size={16}/></button></div></div>
           </div>
@@ -179,21 +201,61 @@ export function UsageOverviewView({ embedded = false, overview, pending = false,
           </svg></div>
           {chart === 'line' && <p className="chart-note">{t('折线展示当前筛选来源的 Token 合计。', 'The line shows total tokens for the selected source.')}</p>}
         </section>
-        {source !== 'custom' ? <section className="usage-cost" aria-label={t('近一年阶跃官方费用估算', 'Past year Step official cost estimates')}><div><h2>{t('阶跃官方估算', 'Step official estimates')}</h2><span>{t('近 365 天 · Desktop 已记录的请求', 'Last 365 days · Requests recorded by Desktop')}</span></div>
+        {!project && (source !== 'custom' ? <section className="usage-cost" aria-label={t('近一年阶跃官方费用估算', 'Past year Step official cost estimates')}><div><h2>{t('阶跃官方估算', 'Step official estimates')}</h2><span>{t('近 365 天 · Desktop 已记录的请求', 'Last 365 days · Requests recorded by Desktop')}</span></div>
           <div><span>Step Plan</span><strong>{estimate('plan')} <small>M Credit</small></strong></div>
           <div><span>{t('官方 API · 国内', 'Official API · China')}</span><strong>{estimate('api', '¥')}</strong></div>
           {data.some(day => day.usd !== null) && <div><span>{t('官方 API · 海外', 'Official API · Global')}</span><strong>{estimate('usd', '$')}</strong></div>}
           <button className="icon-button" aria-label={t('费用估算范围', 'Cost estimate coverage')} data-tooltip={t('M Credit 与金额分别累计，不相加。仅包含 Desktop 已记录的主会话请求，不是官方账单；历史与子代理用量可能未覆盖。', 'M Credit and currency totals are kept separate. Only main-session requests recorded by Desktop are included, not official bills; history and subagents may be missing.')}><CircleHelp size={16}/></button>
-        </section> : <p className="third-party-note"><CircleHelp size={14}/>{t('第三方仅统计 Token，不提供费用估算。', 'Custom providers track tokens only, without cost estimates.')}</p>}
-        <footer className="usage-footnote"><span><Check size={13}/>{t('社区版仅保存在本机，暂不支持随账户云端保存或跨设备同步。', 'Community edition data stays on this device; account cloud storage and cross-device sync are not supported.')}</span><span>{t('不含其他设备记录与官网账单', 'Excludes other devices and official bills')}</span></footer>
+        </section> : <p className="third-party-note"><CircleHelp size={14}/>{t('第三方仅统计 Token，不提供费用估算。', 'Custom providers track tokens only, without cost estimates.')}</p>)}
+        {!project && <footer className="usage-footnote"><span><Check size={13}/>{t('社区版仅保存在本机，暂不支持随账户云端保存或跨设备同步。', 'Community edition data stays on this device; account cloud storage and cross-device sync are not supported.')}</span><span>{t('不含其他设备记录与官网账单', 'Excludes other devices and official bills')}</span></footer>}
         {overview.limited.length > 0 && <p className="coverage-note" role="status">{t('部分历史记录缺少统计元数据，当前结果覆盖不完整。无法识别来源的用量仅计入「全部」，不归入官方或第三方。', 'Some historical records lack usage metadata, so coverage is incomplete. Unknown sources count toward All only, not official or custom providers.')}</p>}
         {overview.btwLimited && <p className="coverage-note" role="status">{t('部分旁问用量未能保存或读取。', 'Some side-question usage records could not be saved or read.')}</p>}
-        <p className="chart-note">{t('主会话去重计数；Token 包含已记录的子代理、分支、上下文压缩和旁问用量。按本机日期统计。', 'Main sessions are deduplicated. Tokens include recorded subagents, branches, context compaction and side questions. Grouped by local date.')}</p>
-        {source !== 'custom' && <p className="chart-note">{t('费用仅累计 Desktop 已保存的估算记录，不含旁问；沿用请求发生时的计费模式与规则，未记录的历史显示「—」。', 'Costs sum saved Desktop estimates, excluding side questions. Estimates use the billing mode and rules at request time; unrecorded history shows a dash.')}
+        <p className="chart-note">{project
+          ? t('只统计所选项目。Token 含已记录的子代理、分支与上下文压缩用量；按电脑日期统计。', 'Only the selected project is counted, using Desktop dates. Tokens include recorded subagents, branches and context compaction.')
+          : t('主会话去重计数；Token 包含已记录的子代理、分支、上下文压缩和旁问用量。按本机日期统计。', 'Main sessions are deduplicated. Tokens include recorded subagents, branches, context compaction and side questions. Grouped by local date.')}</p>
+        {!project && source !== 'custom' && <p className="chart-note">{t('费用仅累计 Desktop 已保存的估算记录，不含旁问；沿用请求发生时的计费模式与规则，未记录的历史显示「—」。', 'Costs sum saved Desktop estimates, excluding side questions. Estimates use the billing mode and rules at request time; unrecorded history shows a dash.')}
           {overview.estimates && t(` 已记录 ${overview.estimates.recorded} 次请求${overview.estimates.unknown ? `，其中 ${overview.estimates.unknown} 次无法估算` : ''}。`, ` ${number(overview.estimates.recorded)} recorded requests${overview.estimates.unknown ? `; ${number(overview.estimates.unknown)} could not be estimated` : ''}.`)}
           {overview.estimates?.limited && t('部分估算文件未能读取。', ' Some estimate files could not be read.')}</p>}
-      </div>}
-    {!embedded && <AppTooltip/>}
+      </div>;
+
+  if (project) return <div className="usage-preview-surface is-embedded is-project"><div className="usage-page">
+    <div className="usage-toolbar">{sourceFilters}<div className="scan-state" role="status">{scanStatus}</div></div>
+    {report}
+    {chartPreview.preview}
+  </div></div>;
+
+  if (embedded) return <div className="usage-preview-surface is-embedded workbench-surface">
+    <WorkbenchHeading title={t('用量', 'Usage')} icon={BarChart3} onBack={onBack}
+      backLabel={t('返回会话', 'Back to conversation')} badge={<span className="workbench-count">{t('仅本机', 'Local only')}</span>}>
+      {sourceFilters}
+      <div className="workbench-actions">
+        <span className="scan-state" role="status">{pending ? t('刷新中…', 'Refreshing...') : scanStatus}</span>
+        <IconButton title={t('刷新统计', 'Refresh usage')} disabled={pending} onClick={onRefresh}><RotateCw size={15}/></IconButton>
+        {controls}
+      </div>
+    </WorkbenchHeading>
+    <div className="workbench-scroll-frame">
+      <div className="workbench-scroll usage-scroll" ref={scroll} id={scrollId}>
+        <main className="usage-page workbench-column">{report}</main>
+      </div>
+      <ScrollThumb scrollRef={scroll} scrollId={scrollId} language={language === 'zh' ? 'zh' : 'en'}
+        label={t('用量页面滚动', 'Usage page scroll')} className="workbench-scroll-thumb" contentSelector=".usage-page" messageCount={data.length}/>
+    </div>
+    {chartPreview.preview}
+  </div>;
+
+  return <div className="usage-preview-surface"><main className="usage-page">
+    <header className="usage-header">
+      <div className="usage-title"><img src={new URL('../public/StepCode.svg', import.meta.url).href} alt="" width="27" height="27"/><h1>{t('用量', 'Usage')}</h1><span className="usage-badge"><HardDrive size={12}/>{t('仅本机', 'Local only')}</span></div>
+      {controls && <div className="preview-actions">{controls}</div>}
+    </header>
+    <nav className="usage-tabs" aria-label={t('用量页面', 'Usage pages')}><span aria-current="page">{t('统计总览', 'Overview')}</span><a className="text-tab" href="./usage-account.html?state=token">{t('套餐与余额', 'Plan and balance')}<ArrowUpRight size={12}/></a></nav>
+    <div className="usage-toolbar">
+      {sourceFilters}
+      <div className="scan-state" role="status"><span>{scanStatus}</span><button className="icon-button" aria-label={t('刷新统计', 'Refresh usage')} data-tooltip={t('刷新本机统计', 'Refresh local usage')} disabled={pending} onClick={onRefresh}><RefreshCw size={14}/></button></div>
+    </div>
+    {report}
+    <AppTooltip/>
     {chartPreview.preview}
   </main></div>;
 }

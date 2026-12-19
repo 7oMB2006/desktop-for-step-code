@@ -74,7 +74,7 @@ function SkillDialog({ title, children, onCancel }: { title: string; children: R
 
 export function SkillsSettings({ bridge, language, busy, runtimeId, revision, target, commands = [], onRestart, preview = false }: {
   bridge: SkillsSettingsBridge; language: string; busy: boolean; runtimeId?: string;
-  revision: number; target?: CapabilityTarget; commands?: ComposerCommand[]; onRestart(): Promise<void>; preview?: boolean;
+  revision: number; target?: CapabilityTarget; commands?: ComposerCommand[]; onRestart(): Promise<boolean>; preview?: boolean;
 }) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const [query, setQuery] = useState(target?.query ?? '');
@@ -265,8 +265,7 @@ export function SkillsSettings({ bridge, language, busy, runtimeId, revision, ta
     setPending('restart');
     setOperationError('');
     try {
-      await onRestart();
-      if (!lifecycle.current) return;
+      if (!await onRestart() || !lifecycle.current) return;
       setPendingRestart(false);
       setNotice(t('已重启当前会话。', 'Current session restarted.'));
     } catch (error) {

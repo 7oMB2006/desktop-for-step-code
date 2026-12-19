@@ -79,18 +79,26 @@ try {
   const active = await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === imported.sessionId,
     'the imported conversation to have an active runtime');
   await waitForSessionFixtureTools(page, active.runtimeId);
+  await page.locator('.composer-wrap.session-navigation-pending').waitFor({ state: 'detached' });
   const followUp = 'Continue the large imported sample.';
-  await page.getByRole('textbox', { name: '消息', exact: true }).fill(followUp);
+  const composer = page.getByRole('textbox', { name: '消息', exact: true });
+  const reply = page.getByText('这一轮已处理完成。', { exact: true });
+  assert.equal(await reply.count(), 0, 'the completion marker must come from this follow-up');
+  await composer.fill(followUp);
+  await page.locator('.composer-action-button[data-action="send"]:enabled').waitFor();
   const sent = performance.now();
-  await page.getByRole('textbox', { name: '消息', exact: true }).press('Enter');
-  await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.sessionId === imported.sessionId
-    && fixture.requests.some(text => text.includes(followUp))
-    && snapshot.messages.some(message => message.role === 'user' && (typeof message.content === 'string'
-      ? message.content === followUp : message.content?.some(block => block.type === 'text' && block.text === followUp))),
-  'the imported conversation to send its follow-up to the provider', 10000);
-  await page.getByText('这一轮已处理完成。', { exact: true }).waitFor({ timeout: Math.max(1, 10000 - (performance.now() - sent)) });
+  await composer.press('Enter');
+  // Snapshot reads materialize the full imported transcript and compete with the turn.
+  await reply.waitFor({ timeout: Math.max(1, 10000 - (performance.now() - sent)) });
   const continueMs = performance.now() - sent;
   assert.ok(continueMs < 10000, `local continuation took ${continueMs.toFixed(0)}ms`);
+  assert.ok(fixture.requests.some(text => text.includes(followUp)),
+    'the provider must receive the imported conversation follow-up');
+  await waitForSessionFixtureSnapshot(page, snapshot => snapshot.runtimeId === active.runtimeId
+    && snapshot.state?.sessionId === imported.sessionId
+    && snapshot.messages.some(message => message.role === 'user' && (typeof message.content === 'string'
+      ? message.content === followUp : message.content?.some(block => block.type === 'text' && block.text === followUp))),
+  'the imported conversation to contain its follow-up');
   assert.equal(await readFile(sourcePath, 'utf8'), original, 'source history remains unchanged');
   assert.deepEqual(errors, []);
   await page.screenshot({ path: join(evidence, 'import-large-electron.png') });

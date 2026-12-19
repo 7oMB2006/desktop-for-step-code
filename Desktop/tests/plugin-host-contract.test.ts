@@ -71,6 +71,28 @@ test('host schema fixtures and native consumer binding reject self-authorized an
     { example: { command: 'node', env: { dfsc_host_token: 'author-controlled' } } },
   ]) assert.throws(() => parseHostDeclaration(declaration, { mcpServers }));
 });
+test('grouped bindings reject incomplete or mixed core assignments without activating optional rows', async t => {
+  const group = { id: 'core', required: ['model.text', 'model.image'], optional: ['model.asr'],
+    sources: ['host', 'independent'], sameAccount: true };
+  const capabilities = [...group.required, ...group.optional];
+  const host = { ...declaration, capabilities, independentCapabilities: capabilities,
+    routing: { version: 1, groups: [group] } };
+  for (const groups of [[], [group, group], [{ ...group, optional: [] }],
+    [{ ...group, optional: ['model.text'] }], [{ ...group, sources: ['auto'] }]])
+    assert.throws(() => parseHostDeclaration({ ...host, routing: { version: 1, groups } }, manifest));
+  assert.throws(() => parseHostDeclaration({ ...host, independentCapabilities: ['model.text'] }, manifest));
+  const { descriptor, store } = await fixture(t, true, host);
+  const models = { 'model.text': 'text', 'model.image': 'vision' };
+  const selected = await store.select(descriptor, { revision: 'unconfigured', mode: 'follow', models, account: fixtureAccount });
+  const partial = { revision: selected.revision, models: { 'model.text': 'text' }, account: fixtureAccount };
+  await assert.rejects(store.select(descriptor, { ...partial, mode: 'follow' }), /invalid-configuration/);
+  await assert.rejects(store.select(descriptor, { ...partial, mode: 'routed', independentCapabilities: ['model.image'] }),
+    /invalid-configuration/);
+  const broker = await mockHost(); t.after(() => broker.close());
+  const launch = await store.launch(descriptor, broker.launch());
+  assert.equal(launch.revision, selected.revision);
+  assert.deepEqual(launch.capabilities, ['model.text', 'model.image']);
+});
 test('independent routing is explicitly declared and disjoint from a Broker lease', async t => {
   assert.deepEqual(parseHostDeclaration({ ...declaration, independentCapabilities: ['model.text'] }, manifest)
     .independentCapabilities, ['model.text']);
@@ -107,6 +129,20 @@ test('a host-only consumer follows without any independent configuration and wri
   await assert.rejects(client.invoke(invocation(context.revision)), /AUTHORIZATION_REQUIRED/);
   assert.equal(broker.counts.provider, 0);
   assert.deepEqual((await readdir(directory)).sort(), ['dfsc.host.json', 'step.plugin.json']);
+});
+test('overlapping launches for one installation preserve its owner marker and keep separate identities', async t => {
+  const { descriptor, store } = await fixture(t);
+  const broker = await mockHost(); t.after(() => broker.close());
+  const selection = await store.select(descriptor, { revision: 'unconfigured', mode: 'follow', account: fixtureAccount });
+  const sessions = ['first', 'second', 'third', 'fourth'];
+  const launches = await Promise.all(sessions.map(sessionId => store.launch(descriptor, broker.launch({ sessionId }))));
+  assert.deepEqual(launches.map(item => item.sessionId), sessions);
+  assert.equal(new Set(launches.map(item => item.launchId)).size, sessions.length);
+  for (const launch of launches) {
+    assert.equal(launch.revision, selection.revision);
+    assert.deepEqual(JSON.parse(await readFile(join(launch.dataDirectory, '.dfsc-owner.json'), 'utf8')),
+      { version: 1, instance: descriptor.instance });
+  }
 });
 test('host-only model selections create new revisions without changing the v1 launch format', async t => {
   const { root, directory, descriptor, receipt } = await fixture(t);

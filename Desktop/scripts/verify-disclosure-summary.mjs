@@ -75,11 +75,14 @@ try {
   assert.equal(await page.locator('.process-tool').getAttribute('data-expanded'), 'true', 'rapid toggles settle expanded');
   await page.evaluate(() => { window.originalTool = document.querySelector('.process-tool'); });
   await load('group');
+  await page.waitForFunction(() => document.querySelector('.compact-process')?.dataset.single === 'false');
   assert.equal(await page.evaluate(() => window.originalTool === document.querySelector('.process-tool')), false, 'a different range owner starts a new group');
   // Verify identity when a tool is the first member and a thought arrives afterward.
   await load('tool');
-  await page.locator('.process-tool > summary').click();
-  await page.locator('.tool-output > summary').click();
+  const restoredTool = page.locator('.compact-process[data-single="true"] .process-tool');
+  await restoredTool.waitFor();
+  assert.equal(await restoredTool.getAttribute('data-expanded'), 'true', 'returning to the same tool restores its expansion choice');
+  await restoredTool.locator('.tool-output > summary').click();
   await page.evaluate(() => {
     window.originalTool = document.querySelector('.process-tool');
     const f = window.disclosureFixture;
@@ -88,6 +91,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.compact-process')?.dataset.single === 'false');
   assert.equal(await page.evaluate(() => window.originalTool === document.querySelector('.process-tool')), true);
   assert.equal(await heading.getAttribute('aria-expanded'), 'true');
+  assert.equal(await page.locator('.process-tool').getAttribute('data-expanded'), 'true', 'tool stays expanded as its group grows');
   assert.equal(await page.locator('.tool-output').getAttribute('open'), null, 'member-local output choice survives group growth');
   const geometry = await thought.locator('summary').evaluate(element => {
     const arrow = element.querySelector('.thinking-chevron').getBoundingClientRect();
@@ -223,6 +227,7 @@ try {
   });
   await loadSavedThought();
   await page.waitForFunction(() => document.querySelector('.thinking')?.dataset.running !== 'true');
+  await thought.locator('summary').click();
   const savedDisclosures = await page.evaluate(() => window.disclosureFixture.disclosures());
   assert.ok(savedDisclosures.length > 0);
   for (const [clicks, restored, expected] of [[0, true, true], [1, false, true], [2, true, false]]) {
@@ -235,7 +240,7 @@ try {
       window.previewThought = document.querySelector('.thinking');
       window.disclosureFixture.restoreDisclosures(entries.map(([key, value]) => [key, { ...value, expanded }]));
     }, { entries: savedDisclosures, expanded: restored });
-    await page.waitForFunction(() => window.disclosureFixture.disclosures().length > 0);
+    await page.waitForFunction(() => window.disclosureFixture.disclosures() !== undefined);
     await page.waitForFunction(expected => document.querySelector('.thinking')?.dataset.expanded === String(expected), expected);
     assert.equal(await page.evaluate(() => window.previewThought === document.querySelector('.thinking')), true,
       'Restoring presentation memory keeps the interactive preview mounted');

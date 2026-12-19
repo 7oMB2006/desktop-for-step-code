@@ -8,9 +8,15 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
 import { submitColdSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
+
+const visibleReason = 'Task worktree acceptance with an instrumented Electron bootstrap';
+if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'isolated-ci')
+  throw new Error(`${visibleReason} must run on isolated GitHub-hosted CI`);
+requireVisibleDesktop(visibleReason);
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-task-workspace-')));
 const project = join(profile, 'Task fixture project');
@@ -299,7 +305,7 @@ try {
   } } }));
 
   const launch = async () => {
-    app = await electron.launch({ args: [entry], env, timeout: 60000 });
+    app = await launchDesktopAcceptance(electron, { args: [entry], env, timeout: 60000 }, { visibleReason });
     appProcess = app.process();
     assert.equal(await realpath(await app.evaluate(({ app }) => app.getPath('userData'))), profile);
     const page = await app.firstWindow();

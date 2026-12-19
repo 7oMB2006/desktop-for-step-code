@@ -21,9 +21,23 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
     await add.waitFor();
     await row.locator('img').evaluate(img => img.decode());
     await add.click();
-    await page.getByRole('alert').waitFor();
+    const messages = page.getByRole('button', { name: '插件消息', exact: true });
+    await page.waitForFunction(() => document.querySelector('.pc-messages-trigger')?.dataset.level === 'error');
+    const feedback = page.getByRole('dialog', { name: '插件消息', exact: true });
+    const failure = feedback.getByText('市场操作失败，请检查来源、网络和 Git 环境。', { exact: true });
+    const closeFeedback = async () => {
+      await feedback.getByRole('button', { name: '关闭插件消息', exact: true }).click();
+      await feedback.waitFor({ state: 'hidden' });
+    };
+    await failure.waitFor();
+    await closeFeedback();
     await add.click();
     await added.waitFor();
+    assert.equal(await feedback.isVisible(), false, 'A successful retry must not reopen the previous error');
+    assert.equal(await messages.getAttribute('data-level'), 'error', 'The previous error remains available for review');
+    await messages.click();
+    await failure.waitFor();
+    await closeFeedback();
     assert.equal(await sources.getAttribute('aria-selected'), 'true');
     assert.equal(await add.count(), 0);
     await discover.click();

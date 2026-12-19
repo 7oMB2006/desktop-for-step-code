@@ -25,7 +25,7 @@ export function quitReasons(pool: Pick<SessionRuntimes, 'workers' | 'isBusy'>, t
 }
 
 export const needsQuitReview = (reasons: QuitReasons) => Boolean(reasons.temporaryJobs || reasons.durableJobs
-  || reasons.runningTasks || reasons.activeGoals || reasons.unknownCronHosts || reasons.transitioning);
+  || reasons.runningTasks || reasons.activeGoals || reasons.unknownCronHosts || reasons.transitioning || reasons.coldSubmissions);
 
 /** The main process owns the decision; renderer snapshots can only answer a current request. */
 export class QuitReview {

@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
@@ -28,7 +29,7 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.DESKTOP_DEV_URL;
 delete env.ELECTRON_RUN_AS_NODE;
 for (const name of ['STEP_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) delete env[name];
-const launch = () => electron.launch({ executablePath, args: stock ? [] : [resolve('.')],
+const launch = () => launchDesktopAcceptance(electron, { executablePath, args: stock ? [] : [resolve('.')],
   cwd: resolve(process.env.DESKTOP_TEST_APP_CWD || '.'), env, timeout: 60000 });
 let app, page;
 try {

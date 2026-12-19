@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
-import type { PluginUpdateOperation } from '../src/plugin-update';
+import { pluginRemovalInProgress, type PluginUpdateOperation } from '../src/plugin-update';
 
 const source = readFileSync(new URL('../src/PluginCenter.tsx', import.meta.url), 'utf8');
 const ast = ts.createSourceFile('PluginCenter.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -31,7 +31,7 @@ function fixture(previous: PluginUpdateOperation | null) {
       return { token: 'new-consent', readiness: 'needs-release' };
     },
   };
-  const create = new Function('operation', 'bridge', 'state', `
+  const create = new Function('operation', 'bridge', 'state', 'pluginRemovalInProgress', `
     const updateOperation = { current: false }, bvrState = { pending: false }, alive = { current: true };
     const nativeRemovals = true, removalPanel = undefined, language = 'en';
     const setPending = value => state.pending = value;
@@ -42,7 +42,7 @@ function fixture(previous: PluginUpdateOperation | null) {
     ${javascript}
     return requestRemoval;
   `);
-  return { state, request: create(operation, bridge, state) as (input: unknown) => Promise<void> };
+  return { state, request: create(operation, bridge, state, pluginRemovalInProgress) as (input: unknown) => Promise<void> };
 }
 const plugin = { id: 'example', name: 'Example', package: { ref: 'installed-ref' } };
 
@@ -67,6 +67,17 @@ test('a known completed removal does not grant consent for a new installation', 
   assert.equal(f.state.open, true);
 });
 
+test('renderer reopens a queued uninstall instead of asking for a second confirmation', async () => {
+  const previous: PluginUpdateOperation = { id: 'existing-consent', pluginId: 'example', version: '1.0.0',
+    installation: 'unchanged', phase: 'waiting', sessions: [], warnings: [] };
+  const f = fixture(previous);
+  await f.request(plugin);
+  assert.equal(f.state.preflights, 0);
+  assert.equal(f.state.panel.operation, previous);
+  assert.equal(f.state.panel.automatic, true);
+  assert.equal(f.state.open, true);
+});
+
 test('concurrent renderer requests cannot create duplicate removal confirmations', async () => {
   const f = fixture(null);
   await Promise.all([f.request(plugin), f.request(plugin)]);
@@ -76,32 +87,37 @@ test('concurrent renderer requests cannot create duplicate removal confirmations
 });
 
 for (const [error, unknown] of [['capability:stale', false], ['capability:operation-denied', false],
-  ['IPC channel closed', true]] as const) {
+  ['IPC channel closed', true], ['', false]] as const) {
   test(`renderer distinguishes a refused apply from a lost reply: ${error}`, async () => {
-    const state = { panel: undefined as any, pending: false };
+    const state = { panel: undefined as any, pending: false, applied: undefined as any };
     const javascript = ts.transpileModule(`const applyRemoval = ${applyInitializer};`, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
     }).outputText;
     const execute = new Function('state', 'failure', `
       const removalPanel = { intent: 'remove', pluginId: 'example', name: 'Example',
-        preflight: { token: 'consent', version: '1.0.0', readiness: 'needs-release', sessions: [] } };
+        preflight: { token: 'consent', version: '1.0.0', readiness: 'needs-release', sessions: [], frontendRunning: !failure || undefined } };
       const operation = { current: false }, updateOperation = { current: false }, alive = { current: true };
       const language = 'en';
       const bridge = {
-        pluginRemovalApply: async () => { throw new Error(failure); },
+        pluginRemovalApply: async input => {
+          state.applied = input;
+          if (failure) throw new Error(failure);
+          return { phase: 'attention', installation: 'unchanged', frontendStopped: true, warnings: [] };
+        },
         pluginRemovalOperation: async () => null,
         capabilityCatalog: async () => ({})
       };
       const setPending = value => state.pending = value;
       const setRemovalPanel = value => state.panel = value;
       const setRemovalOpen = () => {}, setWarnings = () => {}, setSelected = () => {};
-      const acceptCatalog = () => {}, onChanged = async () => {}, setError = () => {};
+      const acceptCatalog = () => {}, onChanged = async () => {}, setError = () => {}, setObservationRevision = () => {};
       const capabilityErrorText = error => String(error);
       ${javascript}
       return applyRemoval();
     `);
     await execute(state, error);
-    assert.equal(state.panel.operation?.installation, unknown ? 'unknown' : undefined);
+    assert.equal(state.panel.operation?.installation, unknown ? 'unknown' : error ? undefined : 'unchanged');
+    assert.equal(state.applied.closeFrontend, error ? undefined : true);
     assert.equal(state.panel.preflight, undefined, 'The consumed consent is never reused');
     assert.equal(state.pending, false);
   });

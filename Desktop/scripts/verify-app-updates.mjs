@@ -131,10 +131,11 @@ try {
   const expectedBaselines = new Map([
     ['29eb460780489801ce8afc8bffc1a2efae7cbded', 'v0.1.7'],
     ['5309624e5deff3d8fee031f0853fe7e07bc68801', 'v0.1.8'],
+    ['e1f1f19b2c7196061e989a02bac79f3bef026e60', 'v0.2.0'],
   ]);
   assert.match(info.runtime?.commit ?? '', /^[a-f0-9]{40}$/);
   assert.equal(info.runtime.baseline, expectedBaselines.get(info.runtime.commit));
-  await versions.getByText(info.runtime.baseline ?? '基线未知', { exact: true }).waitFor();
+  await versions.getByText(info.runtime.baseline ?? '源码构建', { exact: true }).waitFor();
   await versions.getByRole('button', { name: '复制构建提交', exact: true }).click();
   await versions.getByRole('button', { name: '已复制构建提交', exact: true }).waitFor();
   assert.equal(await app.evaluate(() => globalThis.updateFixture.copied), info.runtime.commit);

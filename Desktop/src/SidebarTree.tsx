@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ButtonHTMLAttributes, MouseEvent } from 'react';
 import { Folder, FolderOpen, MessageSquare, MoreHorizontal, Plus, Tag } from 'lucide-react';
 import type { Preferences, Session } from './contracts';
@@ -21,6 +21,7 @@ type Actions = {
   moveSession: (id: string, target: string, after: boolean) => void;
   moveWorkspace: (id: string, target: string, after: boolean) => void;
   create: (path: string) => void;
+  createIndependent: () => void;
   openProject: () => void;
 };
 type Props = {
@@ -56,6 +57,7 @@ export function SidebarTree({ actions, ...props }: Props) {
     moveSession: (id, target, after) => handlers.current.moveSession(id, target, after),
     moveWorkspace: (id, target, after) => handlers.current.moveWorkspace(id, target, after),
     create: path => handlers.current.create(path),
+    createIndependent: () => handlers.current.createIndependent(),
     openProject: () => handlers.current.openProject(),
   }), []);
   return <MemoizedTree {...props} actions={callbacks}/>;
@@ -118,6 +120,9 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
   </div>;
 });
 
+const initialRows = 5;
+const pageSize = 10;
+
 const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const { sessions, preferences, platform, activities, disclosure, query, labelFilter = '', highlightQuery, selected, slow,
     available, loading, navigating, drag, actions } = props;
@@ -141,6 +146,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     return { groups, visible, independent };
   }, [sessions, preferences, query, platform, labelFilter]);
   const { groups, visible, independent } = model;
+  const [limits, setLimits] = useState(() => new Map<string, number>());
   const pinned = useMemo(() => new Set(preferences.pinnedWorkspaces ?? []), [preferences.pinnedWorkspaces]);
   const closed = useMemo(() => {
     const result = new Set(preferences.collapsedWorkspaces ?? []);
@@ -152,15 +158,52 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     query, labelFilter, labelFilter && visible.map(session => session.id), sessions.map(session => [session.id, session.cwd, session.modified])]),
   [preferences.workspaces, preferences.pinnedWorkspaces, preferences.sessionOrder, preferences.sessionSort,
     preferences.archivedSessionIds, query, labelFilter, visible, sessions]);
-  const tree = useSidebarMotion(motionKey);
-  const rows = (items: Session[], group: string) => items.map((session, index) => <SessionRow key={session.id}
-    session={session} group={group} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
-    selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
-    drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
-    searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}
-    labels={labels} labelIds={sessionLabelIds(preferences.sessionLabels, session.id)}
-    previous={items[index - 1]?.id} next={items[index + 1]?.id}
-    disabled={!available || loading && !navigating} loading={loading} actions={actions}/>);
+  const tree = useSidebarMotion(motionKey, limits);
+  const rows = (all: Session[], group: string) => {
+    const limit = limits.get(group) ?? initialRows;
+    let hidden = 0, nextLimit = limit, canCollapse = false;
+    let firstHidden: string | undefined;
+    const items = searching ? all : all.filter(({ id }, index) => {
+      if (index < initialRows) return true;
+      const activity = activities.get(id);
+      if (id === selected || activity === 'running' || activity === 'waiting') return true;
+      if (index < limit) {
+        canCollapse = true;
+        return true;
+      }
+      // Already visible exceptions must not consume slots in the next batch.
+      firstHidden ??= id;
+      if (++hidden <= pageSize) nextLimit = index + 1;
+      return false;
+    });
+    const changePage = (event: MouseEvent<HTMLButtonElement>) => {
+      const button = event.currentTarget;
+      const focusId = !event.detail && firstHidden;
+      setLimits(current => {
+        const next = new Map(current);
+        if (hidden) next.set(group, nextLimit);
+        else next.delete(group);
+        return next;
+      });
+      if (focusId) requestAnimationFrame(() => {
+        if (document.activeElement !== button) return;
+        button.parentElement?.querySelector<HTMLButtonElement>(`[data-reorder-id="${CSS.escape(focusId)}"] > button`)?.focus({ preventScroll: true });
+      });
+    };
+    return <>
+      {items.map((session, index) => <SessionRow key={session.id}
+        session={session} group={group} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
+        selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
+        drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
+        searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}
+        labels={labels} labelIds={sessionLabelIds(preferences.sessionLabels, session.id)}
+        previous={items[index - 1]?.id} next={items[index + 1]?.id}
+        disabled={!available || loading && !navigating} loading={loading} actions={actions}/>)}
+      {(hidden > 0 || canCollapse) && <button type="button" className="session-page" data-more={hidden > 0}
+        aria-description={hidden ? t(`再显示 ${Math.min(hidden, pageSize)} 条会话`, `Show ${Math.min(hidden, pageSize)} more sessions`) : undefined}
+        onClick={changePage}>{hidden ? t('展开显示', 'Show more') : t('收起显示', 'Show less')}</button>}
+    </>;
+  };
   const renderWorkspace = ([id, group]: [string, { path: string; sessions: Session[] }]) => {
     if (searching && !group.sessions.length) return null;
     const expanded = searching || !closed.has(id);
@@ -171,7 +214,8 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         onContextMenu={event => {
           event.preventDefault();
           actions.context({ type: 'workspace', id: group.path, x: Math.max(8, Math.min(event.clientX, innerWidth - 206)),
-            y: Math.max(8, Math.min(event.clientY, innerHeight - 230)) });
+            y: Math.max(8, Math.min(event.clientY, innerHeight - 230)),
+            trigger: event.currentTarget.querySelector<HTMLButtonElement>('.workspace-toggle') ?? undefined });
         }}>
         <button className="workspace-toggle" aria-label={title(group.path)} aria-expanded={expanded}
           aria-disabled={searching || undefined} onClick={() => { if (!searching) actions.toggle(id); }}
@@ -186,7 +230,8 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
           disabled={!available || loading} onClick={() => actions.create(group.path)}><Plus size={15}/></IconButton>
         <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" onClick={event => {
           const rect = event.currentTarget.getBoundingClientRect();
-          actions.context({ type: 'workspace', id: group.path, x: Math.min(rect.right, innerWidth - 206), y: Math.min(rect.bottom, innerHeight - 190) });
+          actions.context({ type: 'workspace', id: group.path, x: Math.min(rect.right, innerWidth - 206),
+            y: Math.min(rect.bottom, innerHeight - 230), trigger: event.currentTarget });
         }}><MoreHorizontal size={15}/></IconButton>
       </div>
       <div className="workspace-disclosure" aria-hidden={!expanded} inert={!expanded}>
@@ -195,15 +240,24 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     </section>;
   };
   const independentExpanded = searching || !closed.has('__independent__');
+  const emptyIndependent = !searching && independent.length === 0;
+  const independentLabel = t('独立会话', 'Independent sessions');
+  const createIndependentLabel = emptyIndependent ? t('新建独立会话', 'New independent session') : undefined;
   return <nav ref={tree} className={`workspace-tree ${drag ? 'is-reordering' : ''}`} aria-label={t('工作区与会话', 'Workspaces and sessions')}
     onScroll={event => { event.currentTarget.dataset.scrolled = String(event.currentTarget.scrollTop > 0); }}>
     {searching && <div className="session-search-status" role="status">{t(`找到 ${visible.length} 个会话`, `${visible.length} sessions found`)}</div>}
     {searching && !visible.length && <p className="list-empty">{t('没有匹配的会话', 'No matching sessions')}</p>}
-    {(!searching || independent.length > 0) && <section className="workspace-group independent-group" aria-label={t('独立会话', 'Independent sessions')}>
-      <div className="workspace-heading"><button className="workspace-toggle" aria-label={t('独立会话', 'Independent sessions')} aria-expanded={independentExpanded}
-        aria-disabled={searching || undefined} onClick={() => { if (!searching) actions.toggle('__independent__'); }}><MessageSquare size={15}/>
-        <span><SessionSearchText text={t('独立会话', 'Independent sessions')} query={highlightQuery}/></span><small>{independent.length}</small></button></div>
-      <div className="workspace-disclosure" aria-hidden={!independentExpanded} inert={!independentExpanded}><div className="workspace-sessions">{rows(independent, '__independent__')}</div></div>
+    {(!searching || independent.length > 0) && <section className="workspace-group independent-group" aria-label={independentLabel}>
+      <div className="workspace-heading"><button type="button" className="workspace-toggle" aria-label={independentLabel}
+        aria-expanded={emptyIndependent ? undefined : independentExpanded} aria-description={createIndependentLabel}
+        data-tooltip={createIndependentLabel} disabled={emptyIndependent && (!available || loading)}
+        aria-disabled={searching || undefined} onClick={() => {
+          if (searching) return;
+          if (emptyIndependent) actions.createIndependent();
+          else actions.toggle('__independent__');
+        }}><MessageSquare size={15}/>
+        <span><SessionSearchText text={independentLabel} query={highlightQuery}/></span><small>{independent.length}</small></button></div>
+      {!emptyIndependent && <div className="workspace-disclosure" aria-hidden={!independentExpanded} inert={!independentExpanded}><div className="workspace-sessions">{rows(independent, '__independent__')}</div></div>}
     </section>}
     {[...pinned].some(id => groups.has(id) && (!searching || groups.get(id)!.sessions.length > 0)) && <div className="pinned-projects">
       <div className="section-label">{t('置顶', 'Pinned')}</div>

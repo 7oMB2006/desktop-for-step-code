@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -32,7 +33,7 @@ if (mode === 'cleanup' || mode === 'retain') {
   }
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
   for (let launch = 0; launch < 2; launch++) {
-    const app = await electron.launch({ executablePath, args: executablePath ? [] : [root], env, timeout: 60000 });
+    const app = await launchDesktopAcceptance(electron, { executablePath, args: executablePath ? [] : [root], env, timeout: 60000 });
     try {
       const page = await app.firstWindow();
       await page.waitForFunction(() => window.desktop && document.querySelector('.new-chat'), undefined, { timeout: 60000 });

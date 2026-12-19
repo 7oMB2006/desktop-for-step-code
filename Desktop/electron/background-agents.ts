@@ -1,6 +1,6 @@
 import { MAX_BACKGROUND_REPLY_LENGTH, type BackgroundAgentLane, type BackgroundAgentReplyRequest,
   type BackgroundAgentReplyReceipt, type BackgroundAgentSnapshot, type BackgroundAgentStep } from '../src/background-agents';
-import { redactSensitiveLines, redactSensitiveText } from '../src/subagent-redact';
+import { redactSensitiveLines, redactSensitiveText, safeSubagentDisplayName } from '../src/subagent-redact';
 import type { SessionRuntime } from './session-runtimes';
 
 const statuses = ['queued', 'running', 'completed', 'failed', 'aborted', 'skipped'];
@@ -34,7 +34,7 @@ export function backgroundAgentsSnapshot(value: unknown, sessionId: string, sett
       const limit = Math.min(12000, outputBudget);
       const text = limit ? output.text.slice(-limit) : '';
       outputBudget -= text.length;
-      return { index, agent: string(step.agent, 200), task: string(step.task, 4000),
+      return { index, agent: string(step.agent, 200), displayName: safeSubagentDisplayName(step.displayName), task: string(step.task, 4000),
         status: statuses.includes(String(step.status)) ? step.status as BackgroundAgentStep['status'] : 'unknown',
         model: string(step.model, 300) || undefined, startedAt: time(step.startedAt), updatedAt: time(step.updatedAt),
         usage: Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite', 'turns']

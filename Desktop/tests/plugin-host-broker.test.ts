@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { withPluginHostAccount } from '../electron/plugin-host-account';
+import { modelServicesSettings, saveModelServices } from '../electron/model-services';
+import { serviceBinding, textBindingChanges } from '../electron/plugin-text-resources';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hostService } from './fixtures/plugin-host-service';
 import { PluginConfigurationStore } from '../electron/plugin-configuration.mjs';
@@ -32,12 +34,245 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { resolve, promise };
 }
+test('decision pool MCP binding cancels pending approval on removal and does not fall back to direct text', async t => {
+  const f = await hostService(t, { configured: false, policies: true });
+  const settings = modelServicesSettings(f.state.auth);
+  const ref = settings.resources[0].ref;
+  const selector = 'dfsc-decision';
+  f.state.auth = saveModelServices(f.state.auth, { ...settings, policy: { ...settings.policy,
+    decisionPool: { members: [ref], default: ref } } });
+  await f.store.select(f.descriptor, { revision: 'unconfigured', mode: 'follow',
+    account: serviceBinding(selector), models: { 'model.text': selector } });
+  const { client } = await clientFor(t, f);
+  const context = await client.context();
+  assert.equal(context.capabilities[0].model, settings.resources[0].model);
+  const confirming = deferred<void>(), release = deferred<boolean>();
+  f.state.confirm = () => { confirming.resolve(); return release.promise; };
+  const pending = client.invoke(input(context.revision));
+  await confirming.promise;
+  const before = f.state.auth;
+  f.state.auth = saveModelServices(before, { revision: 1, policy: settings.policy });
+  f.broker.invalidateTextBindings(textBindingChanges(before, f.state.auth).lost);
+  release.resolve(true);
+  await assert.rejects(pending, /STALE_CONTEXT|CANCELLED/);
+  await assert.rejects(client.context(), /STALE_CONTEXT/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('Step 5 discovers and submits exact CN Step Plan text, image and video requests only after consent', async t => {
+  const submitted: Array<{ path?: string; body: Record<string, unknown>; authorization?: string }> = [];
+  const backend = createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'GET') return response.end(JSON.stringify({ data: [{ id: 'step-5' }, { id: 'step-5-preview' }] }));
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    submitted.push({ path: request.url, body: JSON.parse(Buffer.concat(chunks).toString()),
+      authorization: request.headers.authorization });
+    response.end(JSON.stringify({ choices: [{ message: { content: 'isolated result' } }] }));
+  });
+  await new Promise<void>(resolve => backend.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => { backend.close(() => resolve()); backend.closeAllConnections(); }));
+  const address = backend.address();
+  assert.ok(address && typeof address === 'object');
+  const base = 'https://api.stepfun.com/step_plan/v1';
+  const f = await hostService(t, { model: 'step-5', capabilities: ['model.text', 'model.image', 'model.video'],
+    request: async (url, init) => {
+      assert.ok([`${base}/models`, `${base}/chat/completions`].includes(String(url)));
+      assert.equal(init?.redirect, 'error');
+      return fetch(`http://127.0.0.1:${address.port}${new URL(String(url)).pathname}`, init);
+    } });
+  const { client, launch } = await clientFor(t, f);
+  const context = await client.context();
+  const media = { data: 'AQID', mimeType: 'image/webp' };
+  const requests: Invocation[] = [input(context.revision),
+    { ...input(context.revision), capability: 'model.image', input: { ...input(context.revision).input, image: media } },
+    { ...input(context.revision), capability: 'model.video',
+      input: { ...input(context.revision).input, video: { ...media, mimeType: 'video/mp4' } } }];
+  const seen = await f.broker.status(launch);
+  assert.ok(seen.capabilities?.every(item => item.authorization === 'required' && item.model === 'step-5'));
+  assert.ok(context.capabilities.every(item => item.available && item.model === 'step-5'
+    && item.channel === 'plan' && item.region === 'cn'));
+  for (const [index, request] of requests.entries()) {
+    const confirming = deferred<void>(), approve = deferred<boolean>();
+    f.state.confirm = () => { confirming.resolve(); return approve.promise; };
+    const pending = client.invoke(request);
+    await Promise.race([confirming.promise, pending.then(() => assert.fail('Invoked before confirmation'))]);
+    assert.equal(submitted.length, index);
+    assert.match(f.state.confirmations[index], /模型 step-5。.*Step Plan 套餐.*cn/su);
+    approve.resolve(true);
+    assert.deepEqual(await pending, { type: 'text', text: 'isolated result' });
+    assert.equal(submitted.length, index + 1);
+    const messages = input(context.revision).input.messages;
+    const content = request.capability === 'model.text' ? messages[0].content : [
+      request.capability === 'model.image' ? { type: 'image_url', image_url: { url: 'data:image/webp;base64,AQID' } }
+        : { type: 'video_url', video_url: { url: 'data:video/mp4;base64,AQID' } },
+      { type: 'text', text: messages[0].content },
+    ];
+    assert.deepEqual(submitted[index], { path: '/step_plan/v1/chat/completions', authorization: 'Bearer fixture-main-private-key',
+      body: { model: 'step-5', messages: [{ role: 'user', content }] } });
+  }
+  await assert.rejects(client.invoke({ ...input(context.revision), capability: 'model.video',
+    input: { ...input(context.revision).input, video: { ...media, mimeType: 'video/webm' } } }), { code: 'INVALID_REQUEST' });
+  assert.equal(submitted.length, 3);
+});
+
+test('Step 5 reports catalog refusal reasons without showing consent or making a completion request', async t => {
+  for (const [response, reason, code] of [
+    [() => Response.json({ data: [{ id: 'step-5-preview' }, { id: 'step/step-5' }] }), 'model-not-listed', 'CAPABILITY_UNAVAILABLE'],
+    [() => new Response(null, { status: 401 }), 'account-catalog-denied', 'AUTHORIZATION_REQUIRED'],
+    [() => new Response(null, { status: 404 }), 'account-catalog-missing', 'CAPABILITY_UNAVAILABLE'],
+    [() => new Response(null, { status: 503 }), 'account-catalog-failed', 'PROVIDER_FAILED'],
+    [() => Response.json({ models: [{ id: 'step-5' }] }), 'account-catalog-failed', 'PROVIDER_FAILED'],
+    [() => { throw new Error('fixture network failure'); }, 'account-catalog-failed', 'PROVIDER_FAILED'],
+  ] as const) {
+    const f = await hostService(t, { model: 'step-5', request: async () => response() });
+    const { client, launch } = await clientFor(t, f);
+    const context = await client.context();
+    assert.deepEqual(context.capabilities, [{ id: 'model.text', available: false, reason: code }]);
+    assert.equal((await f.broker.status(launch)).capabilities?.[0].unavailable, reason);
+    await assert.rejects(client.invoke(input(context.revision)), { code });
+    assert.equal(f.state.confirmations.length, 0);
+    assert.equal(f.calls.length, 3);
+    assert.ok(f.calls.every(call => call.url === 'https://api.stepfun.com/step_plan/v1/models' && call.init?.method === 'GET'));
+  }
+});
+
+test('saved Preview bindings cannot invoke or silently transfer consent to Step 5', async t => {
+  const f = await hostService(t, { model: 'step-5-preview' });
+  const { client } = await clientFor(t, f);
+  const context = await client.context();
+  assert.equal(context.capabilities[0].available, false);
+  await assert.rejects(client.invoke(input(context.revision)), { code: 'CAPABILITY_UNAVAILABLE' });
+  assert.equal(f.calls.length + f.state.confirmations.length, 0);
+});
+
+test('Step 5 cannot be enabled by a catalog for audio', async t => {
+  for (const [profile, capability, reason] of [
+    ['step_plan', 'model.asr', 'model-not-adapted'],
+    ['step_plan', 'model.tts', 'model-not-adapted'],
+  ] as const) {
+    const f = await hostService(t, { configured: false, profile, capabilities: [capability] });
+    await f.store.select(f.descriptor, { revision: 'unconfigured', mode: 'follow', account: f.account,
+      models: { [capability]: 'step-5' } });
+    const { client, launch } = await clientFor(t, f);
+    const context = await client.context();
+    assert.equal(context.capabilities[0].available, false);
+    assert.equal((await f.broker.status(launch)).capabilities?.[0].unavailable, reason);
+    const request = capability === 'model.asr'
+      ? { ...input(context.revision), capability, input: { audio: { mimeType: 'audio/wav', data: 'AQID' } } } as const
+      : capability === 'model.tts'
+        ? { ...input(context.revision), capability, input: { text: 'fixture', format: 'wav', voice: 'fixture' } } as const
+        : input(context.revision);
+    await assert.rejects(client.invoke(request), { code: 'CAPABILITY_UNAVAILABLE' });
+    assert.equal(f.calls.length + f.state.confirmations.length, 0);
+  }
+});
+
+test('Step 5 rechecks eligibility after consent and never falls back when the completion is denied or fails', async t => {
+  for (const [listedAtSubmission, status, code] of [
+    [false, 200, 'CAPABILITY_UNAVAILABLE'], [true, 403, 'DENIED'], [true, 402, 'DENIED'],
+    [true, 429, 'BUSY'], [true, 503, 'PROVIDER_FAILED'],
+  ] as const) {
+    let visible = true;
+    const f = await hostService(t, { model: 'step-5', request: async (_url, init) =>
+      init?.method === 'GET' ? Response.json({ data: [{ id: visible ? 'step-5' : 'step-3.7-flash' }] })
+        : new Response(null, { status }) });
+    f.state.confirm = async () => { visible = listedAtSubmission; return true; };
+    const { client } = await clientFor(t, f);
+    await assert.rejects(client.invoke(input((await client.context()).revision)), { code });
+    const calls = f.calls.filter(call => call.init?.method === 'POST');
+    assert.equal(calls.length, listedAtSubmission ? 1 : 0);
+    if (calls.length) {
+      assert.equal(calls[0].url, 'https://api.stepfun.com/step_plan/v1/chat/completions');
+      assert.equal(JSON.parse(String(calls[0].init?.body)).model, 'step-5');
+    }
+    assert.equal(f.state.confirmations.length, 1);
+  }
+});
 test('a failed native startup releases only its own lease', async t => {
   const fixture = await hostService(t);
   const first = await clientFor(t, fixture), second = await clientFor(t, fixture);
   fixture.broker.release(first.launch);
   await assert.rejects(first.client.context(), /STALE_CONTEXT/);
-  assert.equal((await second.client.context()).capabilities[0].model, 'step-5-preview');
+  assert.equal((await second.client.context()).capabilities[0].model, 'step-3.7-flash');
+});
+
+test('foreground advance authorization shares the launch grant without calling the model', async t => {
+  const fixture = await hostService(t);
+  const { launch, client } = await clientFor(t, fixture);
+  const state = await fixture.broker.status(launch);
+  const active = () => true;
+  assert.ok(state.approvalRef);
+  assert.equal((await post(launch, 'approve', { approvalRef: state.approvalRef })).status, 403);
+  assert.equal((await post(launch, 'context')).value.approvalRef, undefined);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.tts', active), /CAPABILITY_UNAVAILABLE/);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, 'wrong-ref', 'model.text', active), /STALE_CONTEXT/);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => false), /STALE_CONTEXT/);
+  assert.equal(fixture.state.confirmations.length, 0);
+  assert.equal(await fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', active), 'approved');
+  assert.equal(fixture.calls.length, 0);
+  assert.equal((await fixture.broker.status(launch)).capabilities?.[0].authorization, 'approved');
+  await client.invoke(input((await client.context()).revision));
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(fixture.state.confirmations.length, 1);
+  assert.match(fixture.state.confirmations[0], /does not start a model request|不发起模型请求/);
+  fixture.broker.release(launch);
+  await assert.rejects(fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', active), /STALE_CONTEXT/);
+});
+
+test('a declined advance authorization blocks first use until the user explicitly retries', async t => {
+  const fixture = await hostService(t);
+  const { launch, client } = await clientFor(t, fixture);
+  const state = await fixture.broker.status(launch);
+  assert.ok(state.approvalRef);
+  fixture.state.approved = false;
+  assert.equal(await fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => true), 'declined');
+  await assert.rejects(client.invoke(input((await client.context()).revision)), /DENIED/);
+  assert.equal(fixture.calls.length, 0);
+  assert.equal(fixture.state.confirmations.length, 1);
+  fixture.state.approved = true;
+  assert.equal(await fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => true), 'approved');
+  assert.equal(fixture.state.confirmations.length, 2);
+});
+
+test('only an explicit retry can reopen an expired first-use confirmation', async t => {
+  const fixture = await hostService(t, { budgets: { confirmation: 600 } });
+  const { launch, client } = await clientFor(t, fixture);
+  const { approvalRef } = await fixture.broker.status(launch);
+  const { revision } = await client.context();
+  assert.ok(approvalRef);
+  fixture.state.confirm = () => new Promise(() => {});
+  await assert.rejects(client.invoke(input(revision)), /TIMEOUT/);
+  fixture.state.confirm = undefined;
+  await assert.rejects(client.invoke(input(revision)), /TIMEOUT/);
+  assert.equal(fixture.state.confirmations.length, 1);
+  assert.equal(fixture.calls.length, 0);
+
+  assert.equal(await fixture.broker.approveFromSettings(launch, approvalRef, 'model.text', () => true), 'approved');
+  assert.equal(fixture.state.confirmations.length, 2);
+  assert.equal(fixture.calls.length, 0);
+  await client.invoke(input(revision));
+  assert.equal(fixture.state.confirmations.length, 2);
+  assert.equal(fixture.calls.length, 1);
+});
+
+test('an advance confirmation cannot approve after losing the current settings context', async t => {
+  const fixture = await hostService(t);
+  const { launch, client } = await clientFor(t, fixture);
+  const state = await fixture.broker.status(launch);
+  assert.ok(state.approvalRef);
+  const entered = deferred<void>(), answer = deferred<boolean>();
+  fixture.state.confirm = () => { entered.resolve(); return answer.promise; };
+  let current = true;
+  const approval = fixture.broker.approveFromSettings(launch, state.approvalRef, 'model.text', () => current);
+  await entered.promise;
+  current = false;
+  answer.resolve(true);
+  await assert.rejects(approval, /STALE_CONTEXT/);
+  assert.equal((await fixture.broker.status(launch)).capabilities?.[0].authorization, 'required');
+  fixture.state.confirm = undefined;
+  await client.invoke(input((await client.context()).revision));
+  assert.equal(fixture.state.confirmations.length, 2);
 });
 
 test('a temporary identity-check interruption does not revoke the lease or its grant', async t => {
@@ -67,7 +302,7 @@ test('only main can issue a receipt-bound lease; missing choice and conflicting 
   await assert.rejects(fixture.broker.issue({ ...fixture.descriptor, instance: randomUUID() }, fixture.worker));
   const { launch, client } = await clientFor(t, fixture);
   assert.equal((await post(launch, 'issue', { pluginId: 'dfsc-host-example' })).status, 403);
-  assert.equal((await client.context()).capabilities[0].model, 'step-5-preview');
+  assert.equal((await client.context()).capabilities[0].model, 'step-3.7-flash');
   assert.equal(fixture.calls.length, 0);
   assert.equal(fixture.state.confirmations.length, 0);
   assert.doesNotMatch(JSON.stringify(await client.context()), /fixture-main-private-key|Bearer|endpoint/);
@@ -97,7 +332,7 @@ test('only explicitly assigned model rows enter the lease, and tools work withou
   const draft = await f.store.select(f.descriptor, { revision: 'unconfigured', mode: 'follow', account: f.account });
   await assert.rejects(f.broker.issue(f.descriptor, f.worker), /AUTHORIZATION_REQUIRED/);
   const official = await f.store.select(f.descriptor, { revision: draft.revision, mode: 'routed', account: f.account,
-    models: { 'model.text': 'step-5-preview' }, independentCapabilities: [], configurationRevision: configured.revision });
+    models: { 'model.text': 'step-3.7-flash' }, independentCapabilities: [], configurationRevision: configured.revision });
   const { launch, client } = await clientFor(t, f);
   assert.deepEqual(launch.capabilities, ['model.text']);
   assert.deepEqual(client.independentCapabilities, []);
@@ -195,7 +430,7 @@ test('the selected model and four official routes stay paired with no independen
     assert.equal(fixture.calls[0].url, `${endpoint}/chat/completions`);
     assert.equal(fixture.calls[0].init?.redirect, 'error');
     assert.equal(new Headers(fixture.calls[0].init?.headers).get('authorization'), 'Bearer fixture-main-private-key');
-    assert.equal(JSON.parse(String(fixture.calls[0].init?.body)).model, 'step-5-preview');
+    assert.equal(JSON.parse(String(fixture.calls[0].init?.body)).model, 'step-3.7-flash');
     assert.equal(fixture.state.confirmations.length, 1);
     assert.match(fixture.state.confirmations[0], /dfsc-host-example.*model.text/su);
     assert.match(fixture.state.confirmations[0], channel === 'plan' ? /可能消耗套餐额度/u : /可能产生按量费用/u);
@@ -223,6 +458,41 @@ test('declined and background approvals do not call a provider; approval is scop
     input: { messages: [{ role: 'user', content: 'inspect' }], video: { mimeType: 'video/mp4', data: 'YWJjZA==' } } });
   assert.equal(fixture.state.confirmations.length, 3);
   assert.equal(fixture.calls.length, 3);
+});
+test('resetting the agent grant while a cron runs requires fresh consent when returning', async t => {
+  let background = false;
+  const f = await hostService(t, { policies: true, background: () => background });
+  const { client } = await clientFor(t, f);
+  const { revision } = await client.context();
+  await client.invoke(input(revision));
+  background = true;
+  const target = { pluginId: f.descriptor.id, instance: f.descriptor.instance, fingerprint: f.descriptor.fingerprint,
+    workspace: f.root, entry: 'mcp:example', capability: 'model.text', model: f.models['model.text']!,
+    accountId: f.account.id, channel: f.account.channel, region: f.account.region, caller: 'agent' as const };
+  await f.policies.change(target, 'allow');
+  await f.policies.change(target, undefined);
+  background = false;
+  await client.invoke(input(revision));
+  assert.equal(f.state.confirmations.length, 2);
+});
+test('an agent lease cannot authorize background requests or bypass a shared installation budget', async t => {
+  let background = false;
+  const f = await hostService(t, { policies: true, background: () => background });
+  const { client } = await clientFor(t, f);
+  const { revision } = await client.context();
+  const target = { pluginId: f.descriptor.id, instance: f.descriptor.instance, fingerprint: f.descriptor.fingerprint,
+    workspace: f.root, entry: 'mcp:example', capability: 'model.text', model: f.models['model.text']!,
+    accountId: f.account.id, channel: f.account.channel, region: f.account.region, caller: 'background' as const };
+  await f.policies.setLimits(target, { requests: 2 });
+  await client.invoke(input(revision));
+  background = true;
+  await assert.rejects(client.invoke(input(revision)), /AUTHORIZATION_REQUIRED/);
+  await f.policies.change(target, 'allow');
+  await client.invoke(input(revision));
+  background = false;
+  await assert.rejects(client.invoke(input(revision)), /DENIED/);
+  assert.equal(f.state.confirmations.length, 1);
+  assert.equal(f.calls.length, 2);
 });
 test('unknown plugin models are explicitly unavailable without provider calls', async t => {
   const fixture = await hostService(t, { capabilities: ['model.video', 'model.asr', 'model.tts'] });
@@ -287,7 +557,7 @@ test('TTS model selection is channel- and region-bound and revokes earlier grant
     ['step_plan', 'stepaudio-3-tts', false], ['platform_oversea', 'stepaudio-3-tts', true],
     ['platform_cn', 'step-tts-2', true], ['step_plan', 'step-tts-mini', false],
     ['step_plan_oversea', 'step-tts-2', false], ['platform_oversea', 'step-tts-mini', false],
-    ['platform_cn', 'step-5-preview', false],
+    ['platform_cn', 'step-3.7-flash', false],
   ] as const) {
     const fixture = await hostService(t, { profile, capabilities: ['model.tts'], request: async () =>
       new Response('fixture bytes', { headers: { 'content-type': 'audio/wav' } }) });
@@ -311,7 +581,7 @@ test('TTS model selection is channel- and region-bound and revokes earlier grant
 });
 test('image understanding uses the selected account route and gets separate consent from video', async t => {
   for (const [model, profile, endpoint] of [
-    ['step-5-preview', 'step_plan', 'https://api.stepfun.com/step_plan/v1'],
+    ['step-3.7-flash', 'step_plan', 'https://api.stepfun.com/step_plan/v1'],
     ['step-3.7-flash', 'step_plan_oversea', 'https://api.stepfun.ai/step_plan/v1'],
   ]) {
     const fixture = await hostService(t, { model, profile, capabilities: ['model.video', 'model.image'] });
@@ -370,7 +640,7 @@ test('image provider failures keep the public error and record only bounded diag
       input: { messages: [{ role: 'user', content: 'private prompt' }],
         image: { mimeType: 'image/png', data: 'aW1hZ2U=' } } }),
     { message: 'dfsc-host:PROVIDER_FAILED' });
-    assert.deepEqual(diagnostics, [{ capability: 'model.image', model: 'step-5-preview', requestId,
+    assert.deepEqual(diagnostics, [{ capability: 'model.image', model: 'step-3.7-flash', requestId,
       channel: 'plan', region: 'cn', stage: scenario.stage,
       ...(scenario.status === undefined ? {} : { httpStatus: scenario.status }),
       ...(scenario.upstreamRequestId ? { upstreamRequestId: scenario.upstreamRequestId } : {}) }]);
@@ -499,7 +769,7 @@ test('chat provider and model changes preserve the selected Plan route and live 
   assert.equal(f.calls.length, 2);
   for (const call of f.calls) {
     assert.equal(call.url, 'https://api.stepfun.com/step_plan/v1/chat/completions');
-    assert.equal(JSON.parse(String(call.init?.body)).model, 'step-5-preview');
+    assert.equal(JSON.parse(String(call.init?.body)).model, 'step-3.7-flash');
   }
 });
 test('per-plugin/session slots span multiple leases and cancelled queued requests never invoke a provider', async t => {

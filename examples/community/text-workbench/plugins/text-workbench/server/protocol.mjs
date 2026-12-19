@@ -1,4 +1,4 @@
-import { analyzeText, optionsFrom, prepareList, validateText, MAX_TEXT_LENGTH } from './text.mjs';
+import { analyzeText, optionsFrom, prepareList, validateText, MAX_TEXT_LENGTH } from '../frontend/text.mjs';
 
 const versions = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const inputSchema = {
@@ -35,7 +35,7 @@ export function createRouter(configuration) {
         initialized = true;
         return reply({
           protocolVersion: versions.includes(request.params.protocolVersion) ? request.params.protocolVersion : '2025-03-26',
-          capabilities: { tools: {} }, serverInfo: { name: 'text-workbench', version: '0.1.0' },
+          capabilities: { tools: {} }, serverInfo: { name: 'text-workbench', version: '0.2.0' },
           instructions: 'Local supplied-text tools. Save settings in DFSC and restart after any configuration change. Never read files or submit credentials.',
         });
       } catch {

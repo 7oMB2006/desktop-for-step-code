@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Wallpaper Engine</title>
+  <link rel="stylesheet" href="/gallery.css">
+  <script type="module" src="/gallery.mjs"></script>
+</head>
+<body>
+  <header><h1>Wallpaper Engine</h1><button id="refresh" type="button">Refresh</button></header>
+  <label>Search <input id="search" type="search" autocomplete="off"></label>
+  <section id="selection" hidden>
+    <img id="preview" alt="" hidden>
+    <h2 id="title"></h2>
+    <div class="actions"><button id="apply" type="button">Set as background</button><button id="restore" type="button" hidden>Restore</button></div>
+  </section>
+  <p id="status" role="status" aria-live="polite"></p>
+  <ul id="items" aria-label="Wallpapers"></ul>
+</body>
+</html>

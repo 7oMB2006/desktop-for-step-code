@@ -1,13 +1,13 @@
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join, dirname, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanDesktopUsage } from './usage-overview.mjs';
 import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.mjs';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { reconcileStepPageServers, prepareStepPageServers } from './steppage-config.mjs';
-import { assertHistoryUnchanged, readHistorySource, readSessionHistory } from './session-history.mjs';
+import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
+import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
 import { createCompactionConfiguration } from './compaction-configuration.mjs';
@@ -37,6 +37,33 @@ const prepareUsage = () => {
   });
   return usageMigration;
 };
+let sessionListing;
+let usageScan;
+const scanProjectUsage = project => {
+  if (!sessions || !agentDir) throw new Error('Desktop usage requires an isolated profile');
+  if (usageScan) {
+    if (usageScan.project === project) return usageScan.result;
+    throw new Error('A usage scan is already in progress');
+  }
+  const cache = join(agentDir, 'desktop-project-usage-cache');
+  const result = scanDesktopUsage(upstream, sessions, cache, new Date(), project).finally(() => { usageScan = undefined; });
+  usageScan = { project, result };
+  return result;
+};
+function listDesktopSessions() {
+  if (!sessions) return Promise.reject(new Error('Desktop sessions require an isolated profile'));
+  return sessionListing ??= (async () => {
+    // A timed-out caller cannot start another scan while either tree is still reading.
+    const results = await Promise.allSettled([
+      upstream.SessionManager.listAll(sessions),
+      upstream.SessionManager.listAll(join(sessions, 'imported')),
+    ]);
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    return results.flatMap(result => result.value).sort((a, b) => new Date(b.modified) - new Date(a.modified))
+      .map(({ allMessagesText, ...session }) => session);
+  })().finally(() => { sessionListing = undefined; });
+}
 const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name, item]) => [name, {
   command: item.command, args: item.args, cwd: item.cwd, url: item.url, enabled: item.enabled !== false,
   configuredSecrets: [...Object.keys(item.env ?? {}), ...Object.keys(item.http_headers ?? {})],
@@ -44,12 +71,28 @@ const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name
 async function dispatch(message) {
   switch (message.type) {
     case 'subagent_definitions': return subagentDefinitions.list();
-    case 'save_subagent_definition': return subagentDefinitions.save(message.input);
+    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
     case 'session_search': return sessionSearch.query(message.query);
     case 'cancel_session_search': sessionSearch.cancel(message.queryId); return null;
+    case 'steppage_workbench_access':
+      return stepPageWorkbenchAccess(upstream.readGlobalStepConfig().mcp_servers ?? {}, message.bundlePath);
+    case 'steppage_workbench_key': {
+      if (!agentDir || !validStepPageKey(message.key)) return { ok: false, issue: 'authorization' };
+      let issue;
+      upstream.updateGlobalMcpConfig(process.env, servers => {
+        const access = stepPageWorkbenchAccess(servers, message.bundlePath);
+        if (access.issue && access.issue !== 'authorization') {
+          issue = access.issue;
+          return servers;
+        }
+        const server = servers[STEPPAGE_SERVER];
+        return { ...servers, [STEPPAGE_SERVER]: { ...server, env: { ...server.env, STEPFUN_API_KEY: message.key.trim() } } };
+      });
+      return issue ? { ok: false, issue } : { ok: true, value: null };
+    }
     case 'prepare_steppage':
     case 'reconcile_steppage': {
       if (!agentDir || !process.env.STEPCODE_STORAGE_ROOT_DIR || typeof message.bundlePath !== 'string')
@@ -77,6 +120,11 @@ async function dispatch(message) {
       }
       return scanDesktopUsage(upstream, sessions, join(agentDir, 'desktop-usage-cache'));
     }
+    case 'project_usage': {
+      if (typeof message.cwd !== 'string' || message.cwd.length > 4096 || !isAbsolute(message.cwd))
+        throw new Error('Invalid usage project');
+      return scanProjectUsage(message.cwd);
+    }
     case 'cron_saved': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim()) throw new Error('Invalid Cron project');
       const trusted = new upstream.ProjectTrustStore(agentDir).get(message.cwd) === true;
@@ -98,6 +146,15 @@ async function dispatch(message) {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim() || message.cwd.length > 32768)
         throw new Error('Desktop project trust requires an isolated profile and folder');
       return new upstream.ProjectTrustStore(agentDir).get(message.cwd) === true;
+    }
+    case 'has_remembered_full_access': {
+      if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim()
+        || message.cwd.length > 32768 || typeof message.projectTrusted !== 'boolean')
+        throw new Error('Invalid permission settings scope');
+      const settings = upstream.createStepSettingsManager(message.cwd, agentDir, {
+        configDirName: '.stepcode', projectTrusted: message.projectTrusted,
+      }).getStepSettings();
+      return settings.permissionPreset === 'full-access' && settings.fullAccessAcknowledged === true;
     }
     case 'trust_project': {
       if (!agentDir || typeof message.cwd !== 'string' || !message.cwd.trim())
@@ -146,14 +203,28 @@ async function dispatch(message) {
       // Custom-provider availability must not suppress the official offline fallback.
       const catalog = available.some(model => model.provider === upstream.STEP_PROVIDER_ID) ? available
         : [...available, ...registry.getAll().filter(model => model.provider === upstream.STEP_PROVIDER_ID)];
-      const models = catalog.map(({ id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens }) => ({
-        id, provider, name, reasoning, input, contextWindow, maxTokens,
-        thinkingLevels: reasoning ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(level =>
-          thinkingLevelMap?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || thinkingLevelMap?.[level] !== undefined)) : ['off'],
-      }));
+      const official = upstream.STEP_PROVIDER_ID;
+      const login = upstream.readStepLoginCredential(authPath);
+      const plan = login?.type === 'oauth' && ['step', 'step_plan', 'step_plan_oversea'].includes(login.profile ?? 'step_plan');
+      const models = catalog.filter(model => !plan || model.provider !== official || model.id !== 'step-5-preview').map(model => {
+        const { id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens } = model;
+        return {
+          id, provider, name, reasoning, input, contextWindow, maxTokens,
+          // Keep the raw declaration separate from the composer defaults below.
+          thinkingLevelMap: thinkingLevelMap ?? {},
+          ...(!available.includes(model) ? { catalogFallback: true } : {}),
+          thinkingLevels: reasoning ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(level =>
+            thinkingLevelMap?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || thinkingLevelMap?.[level] !== undefined)) : ['off'],
+        };
+      });
       const provider = settings.getDefaultProvider() ?? upstream.STEP_DEFAULT_PROVIDER;
-      const id = settings.getDefaultModel() ?? upstream.STEP_DEFAULT_MODEL;
-      const model = models.find(model => model.provider === provider && model.id === id) ?? models[0] ?? { id, provider, name: id };
+      const configured = settings.getDefaultModel();
+      // v018 still defaults to Preview. Never migrate an explicit selection to another billing provider.
+      const retired = provider === official && plan && (!configured || configured === 'step-5-preview');
+      const id = retired ? 'step-5' : configured ?? upstream.STEP_DEFAULT_MODEL;
+      const model = models.find(model => model.provider === provider && model.id === id)
+        ?? (retired ? undefined : models[0])
+        ?? { id, provider, name: id };
       const requested = settings.getDefaultThinkingLevel() ?? 'medium';
       return {
         models,
@@ -164,18 +235,8 @@ async function dispatch(message) {
         }),
       };
     }
-    case 'sessions': {
-      if (!sessions) throw new Error('Desktop sessions require an isolated profile');
-      // A custom native root lists only its direct files. Imported copies live
-      // in a separate child directory, not in the personal CLI session tree.
-      const lists = await Promise.all([
-        upstream.SessionManager.listAll(sessions),
-        upstream.SessionManager.listAll(join(sessions, 'imported')),
-      ]);
-      return lists.flat().sort((a, b) => new Date(b.modified) - new Date(a.modified))
-        .map(({ allMessagesText, ...s }) => s);
-    }
-    case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId);
+    case 'sessions': return listDesktopSessions();
+    case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId, undefined, message.cwd);
     case 'rename_session': {
       const { sessionPath, sessionId, name } = message;
       const { source } = await readHistorySource(upstream, sessions, sessionPath, sessionId);
@@ -185,6 +246,7 @@ async function dispatch(message) {
       manager.appendSessionInfo(name);
       return { name: manager.getSessionName() };
     }
+    case 'copy_selected_session': return prepareSelectedSessionCopy(upstream, sessions, message);
     case 'copy_session': {
       // Copy before starting an agent: restoring a cold original can append runtime metadata.
       const copy = upstream.SessionManager.forkFrom(message.sessionPath, message.cwd, sessions);
@@ -227,6 +289,7 @@ async function dispatch(message) {
       try {
         let apiKey = message.key;
         let uid;
+        let accountSession;
         if (profile.credentialSource === 'browser') {
           const credential = await upstream.loginStepOAuth({
             signal: login.signal,
@@ -234,11 +297,17 @@ async function dispatch(message) {
             onDeviceCode: () => {}, onPrompt: async () => '', onSelect: async () => undefined,
           }, { apiBaseUrl: profile.baseUrl, authBaseUrl: profile.authBaseUrl, env: process.env });
           apiKey = credential.access; uid = credential.uid;
+          if (desktopAuth && message.includeSession && credential.login && upstream.buildStepLoginState
+            && profile.authBaseUrl === upstream.resolveStepLoginProfiles({}).find(p => p.id === profile.id)?.authBaseUrl) {
+            accountSession = upstream.buildStepLoginState(credential.login, profile.id);
+          }
         }
         if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('API key is required');
         await upstream.writeStepLoginCredential({ authPath, profile: profile.id, apiKey, uid });
         stepModelCache = undefined;
-        return desktopAuth ? upstream.readDesktopAuthData() : null;
+        if (!desktopAuth) return null;
+        const credentials = upstream.readDesktopAuthData();
+        return message.includeSession ? { credentials, accountSession } : credentials;
       } finally { login = undefined; }
     }
     case 'refresh_allowance_credential': {
@@ -259,7 +328,7 @@ createInterface({ input: process.stdin }).on('close', () => { void sessionSearch
   let request;
   try { request = JSON.parse(line); const data = await dispatch(request); send({ id: request.id, type: 'response', success: true, data }); }
   catch (error) {
-    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable))$/u.test(error.message)
+    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable|model-unavailable))$/u.test(error.message)
       ? error.message : `Management operation failed: ${request?.type ?? 'invalid request'}`;
     send({ id: request?.id, type: 'response', success: false, error: code });
   }

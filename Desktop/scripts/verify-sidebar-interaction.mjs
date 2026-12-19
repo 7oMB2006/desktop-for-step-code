@@ -4,13 +4,13 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build, preview } from 'vite';
 import { chromium } from 'playwright';
-import { markdownWorker } from '../vite.config.mjs';
+import { expandSidebarFixture } from './expand-sidebar-fixture.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const output = resolve(root, 'test-results/sidebar-interaction');
 const outDir = resolve(output, 'acceptance-site');
 await mkdir(output, { recursive: true });
-await build({ root, configFile: false, base: './', logLevel: 'warn', worker: markdownWorker,
+await build({ root, base: './', logLevel: 'warn',
   build: { outDir, emptyOutDir: true, rolldownOptions: { input: resolve(root, 'tests/fixtures/long-session-interaction.html') } } });
 const server = await preview({ root, configFile: false, build: { outDir }, preview: { host: '127.0.0.1', port: 0 } });
 let browser;
@@ -23,7 +23,21 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   const url = `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/long-session-interaction.html`;
   await page.goto(`${url}?size=short`);
-  await page.waitForFunction(() => !document.querySelector('.new-chat')?.disabled && document.querySelectorAll('.session-row').length === 180);
+  const more = page.getByRole('button', { name: 'Show more', exact: true });
+  const countRows = count => page.waitForFunction(n => document.querySelectorAll('.session-row').length === n, count);
+  await more.waitFor();
+  await countRows(5);
+  await more.click();
+  await countRows(15);
+  assert.equal(await page.locator('.workspace-tree').evaluate(node => node.scrollTop), 0);
+  await more.press('Enter');
+  await countRows(25);
+  await page.waitForFunction(() => document.activeElement?.parentElement?.dataset.reorderId === 'session-15');
+  await expandSidebarFixture(page, 180);
+  await page.getByRole('button', { name: 'Show less', exact: true }).click();
+  await countRows(5);
+  await expandSidebarFixture(page, 180);
+  gates.push('initial-five-ten-more-keyboard-scroll-and-collapse');
   const row = id => page.locator(`.session-row[data-reorder-id="${id}"]`);
   await page.evaluate(() => {
     window.sidebarRetainedRow = document.querySelector('[data-reorder-id="session-7"]');
@@ -62,7 +76,8 @@ try {
   gates.push('retained-row-current-name-menu-and-navigation');
 
   await page.evaluate(async () => {
-    await window.desktop.preferences({ sessionOrder: ['session-2', 'session-1', 'session-0'] });
+    const remaining = window.interactionFixture.sessions.slice(3).map(session => session.id);
+    await window.desktop.preferences({ sessionOrder: [...remaining, 'session-2', 'session-1', 'session-0'] });
     window.interactionFixture.updateSessions(window.interactionFixture.sessions);
   });
   await page.waitForFunction(() => document.querySelector('[data-reorder-kind="workspace"] .session-row')?.dataset.reorderId === 'session-3');

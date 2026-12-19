@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdirSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -295,13 +295,25 @@ test('reauthorization cannot weaken required protection if the confirming window
 
   const directory = join(f.root, 'desktop-plugins', 'hooks'), path = join(directory, 'runtime-v1.json');
   const original = await readFile(path);
+  const historyTemporary = '00000000-0000-4000-8000-000000000000.tmp';
+  await writeFile(join(directory, historyTemporary), '{"version":1,"records":[]}\n');
   const epoch = f.service.epoch;
   let windowCurrent = true, confirmed = 0, staged: string | undefined;
   const change = HookRuntimeStore.prototype.change;
   const mock = t.mock.method(HookRuntimeStore.prototype, 'change', function(this: HookRuntimeStore,
     ...[apply, boundary]: Parameters<typeof change>) {
     return change.call(this, apply, { ...boundary, beforeCommit: () => {
-      staged = readdirSync(directory).find(name => name.endsWith('.tmp'));
+      // A pending history flush can also stage a .tmp in this directory.
+      staged = readdirSync(directory).find(name => {
+        if (!name.endsWith('.tmp')) return false;
+        try {
+          const snapshot = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+          return Array.isArray(snapshot?.grants) && Array.isArray(snapshot?.protections);
+        } catch (error) {
+          if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
+        }
+      });
       windowCurrent = false;
       boundary?.beforeCommit?.();
     } });
@@ -320,7 +332,10 @@ test('reauthorization cannot weaken required protection if the confirming window
   }), /hooks:unavailable/u);
   mock.mock.restore();
 
-  assert.ok(staged && !(await readdir(directory)).includes(staged));
+  const files = await readdir(directory);
+  assert.ok(staged, 'authorization settings were staged before the window expired');
+  assert.ok(!files.includes(staged), 'the aborted settings write removed its temporary file');
+  assert.ok(files.includes(historyTemporary), 'the independent history staging file was not mistaken for the settings file');
   assert.equal(confirmed, 1);
   assert.equal(f.service.epoch, epoch);
   assert.deepEqual(await readFile(path), original);

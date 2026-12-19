@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
 import { projectInstructionsMessage } from '../electron/project-instructions';
+import { runtimeContextReminder } from './runtime-fixture-input';
 // @ts-expect-error Staged Node ESM adapter.
 import { createDesktopSessionSearch } from '../electron/session-search.mjs';
 import { pathToFileURL } from 'node:url';
@@ -27,6 +28,7 @@ test('native prompt preflight failures do not arm restrictions and permit a late
   const host: any = {
     isStreaming: false, model: undefined, _extensionRunner: { hasHandlers: () => false },
     _flushPendingBashMessages() {}, _flushPendingCustomMessages() {}, _expandSkillCommand: (text: string) => text,
+    _expandSkillCommands: (text: string) => ({ text }),
     promptTemplates: [], _modelRuntime: { hasConfiguredAuth: () => false, checkAuth: async () => undefined, isUsingOAuth: () => false },
   };
   await assert.rejects(upstream.AgentSession.prototype.prompt.call(host, prompt), /model/i);
@@ -56,10 +58,11 @@ test('real native init creates once, checks read-only, then restores ordinary to
       for await (const chunk of request) raw += chunk;
       const body = JSON.parse(raw);
       requests.push(body);
-      const latest = [...body.messages].reverse().find((message: any) => message.role === 'user');
+      const messages = body.messages.filter((message: unknown) => !runtimeContextReminder(message));
+      const latest = [...messages].reverse().find((message: any) => message.role === 'user');
       const prompt = prose(latest);
       const system = body.messages.filter((message: any) => message.role === 'system').map(prose).join('\n');
-      const last = body.messages.at(-1);
+      const last = messages.at(-1);
       let delta: any = { content: 'Checked the project; no update was applied.' };
       let reason = 'stop';
       if (last?.role !== 'tool' && system.includes('Mode: create.')) {

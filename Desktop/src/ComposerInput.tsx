@@ -12,11 +12,15 @@ import { composerLinkRanges, composerSessionReferences } from './composer-links'
 import { SessionReferenceLabel, SessionReferenceTitles } from './SessionReferenceLabel';
 import { composerDocument, composerSchema, composerSelection, composerValueSync, isComposerInputChange, selectComposer, type ComposerInputElement } from './composer-input';
 import './composer-input.css';
+import type { DesktopBridge } from './contracts';
 
 interface Props {
-  value: string; disabled: boolean; placeholder: string; label: string; language: 'zh' | 'en';
+  suggestion?: { bridge: Pick<DesktopBridge, 'promptSuggestion' | 'cancelPromptSuggestion' | 'dismissReplyPrediction'>;
+    owner?: string; revision: number; turn: number };
+  value: string; disabled: boolean; placeholder: string; label: string; language: 'zh' | 'en'; plainText?: boolean;
   onChange: (value: string) => void;
   onPaste: (event: ClipboardEvent<HTMLDivElement>) => void;
+  onTextPaste?: (text: string, draft: string, selection: ReturnType<typeof composerSelection>) => boolean;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
 }
 export function ComposerInput(props: Props) {
@@ -29,6 +33,54 @@ export function ComposerInput(props: Props) {
   const sessionLinks = useMemo(() => sessionTitles?.size
     ? composerSessionReferences(props.value).filter(link => sessionTitles.has(link.id)) : [], [props.value, sessionTitles]);
   const [editingReference, setEditingReference] = useState<number>();
+  const [atEnd, setAtEnd] = useState(true);
+  const [composing, setComposing] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [candidate, setCandidate] = useState<{ text: string; prefix: string; scope: string }>();
+  const suggestion = props.suggestion;
+  const scope = suggestion?.owner && !props.disabled && atEnd && !composing
+    ? JSON.stringify([suggestion.owner, suggestion.turn, suggestion.revision]) : '';
+  const suffix = scope && (!props.value || focused) && candidate?.scope === scope && props.value.startsWith(candidate.prefix) && candidate.text.startsWith(props.value)
+    ? candidate.text.slice(props.value.length) : '';
+  const dismissed = useRef('');
+  const handledRounds = useRef<number[]>([]);
+  const outstanding = useRef<(() => void) | undefined>(undefined);
+  // A restored or programmatically replaced draft is not a typing event.
+  const editedDraft = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    const bridge = suggestion?.bridge, owner = suggestion?.owner, prefix = props.value;
+    if (!owner || !prefix || prefix !== editedDraft.current) editedDraft.current = undefined;
+    if (!scope || !bridge || !owner || prefix.length > 512) {
+      // Hide a completed follow-up during a temporary UI block. A new turn,
+      // route revision or session can never display the previous scope.
+      if (prefix) setCandidate(undefined);
+      return;
+    }
+    if (prefix && !focused) return;
+    if (suffix || dismissed.current === JSON.stringify([scope, prefix])) return;
+    if (!prefix && suggestion?.turn && handledRounds.current.includes(suggestion.turn)) return;
+    if (prefix && editedDraft.current !== prefix) { setCandidate(undefined); return; }
+    dismissed.current = '';
+    setCandidate(undefined);
+    const id = crypto.randomUUID();
+    let cancelled = false, started = false;
+    const timer = window.setTimeout(() => {
+      if (prefix && (editedDraft.current !== prefix || !view.current?.hasFocus())) return;
+      if (root.current?.closest('.has-composer-menu') || view.current?.composing) return;
+      started = true;
+      void bridge.promptSuggestion(owner, prefix, id, suggestion?.turn).then(result => {
+        if (!cancelled && result && !view.current?.composing && !root.current?.closest('.has-composer-menu'))
+          setCandidate({ text: prefix + result, prefix, scope });
+      }).catch(() => {});
+    }, prefix ? 320 : 160);
+    const cancel = () => {
+      window.clearTimeout(timer);
+      if (prefix && !cancelled && started) void bridge.cancelPromptSuggestion(id).catch(() => {});
+      cancelled = true;
+    };
+    outstanding.current = cancel;
+    return () => { cancel(); outstanding.current = undefined; };
+  }, [scope, suggestion?.bridge, suggestion?.owner, props.value, suffix, props.value ? focused : false]);
   const references = useRef(sessionLinks);
   references.current = sessionLinks;
   const referenceDecorations = useMemo(() => sessionLinks.flatMap(link => {
@@ -47,6 +99,15 @@ export function ComposerInput(props: Props) {
   const decorations = useMemo(() => {
     const items: Decoration[] = [];
     const portals: { element: HTMLSpanElement; content: React.ReactNode; key: string }[] = [];
+    if (props.plainText) return { items, portals };
+    if (suffix) {
+      const ghost = document.createElement('span');
+      ghost.textContent = suffix;
+      ghost.className = 'composer-suggestion';
+      ghost.contentEditable = 'false';
+      ghost.setAttribute('aria-hidden', 'true');
+      items.push(Decoration.widget(props.value.length + 1, ghost, { side: 1, ignoreSelection: true }));
+    }
     for (const link of composerLinkRanges(props.value)) {
       const element = document.createElement('span');
       element.className = 'composer-inline-link-icon';
@@ -67,7 +128,7 @@ export function ComposerInput(props: Props) {
         Decoration.inline(command.from + 2, command.to + 1, { class: 'composer-command-name' }));
     }
     return { items, portals };
-  }, [props.value, props.language, commands]);
+  }, [props.value, props.language, props.plainText, commands, suffix]);
 
   useLayoutEffect(() => {
     const element = root.current!;
@@ -93,11 +154,29 @@ export function ComposerInput(props: Props) {
       editable: () => !latest.current.disabled,
       dispatchTransaction(transaction) {
         editor.updateState(editor.state.apply(transaction));
-        if (isComposerInputChange(transaction)) latest.current.onChange(editor.state.doc.textContent);
+        if (transaction.selectionSet || transaction.docChanged) {
+          const selection = composerSelection(editor.state);
+          setAtEnd(selection.start === editor.state.doc.textContent.length && selection.start === selection.end);
+        }
+        if (isComposerInputChange(transaction)) {
+          editedDraft.current = editor.state.doc.textContent;
+          latest.current.onChange(editor.state.doc.textContent);
+        }
         if (transaction.selectionSet) {
           if (references.current.length) updateReferenceSelection(editor.state);
           element.dispatchEvent(new Event('select', { bubbles: true }));
         }
+      },
+      handleDOMEvents: {
+        paste(editor, event) {
+          const handler = latest.current.onTextPaste;
+          if (!handler || !editor.editable || event.clipboardData?.files.length) return false;
+          const text = event.clipboardData?.getData('text/plain');
+          // Decide before ProseMirror parses the clipboard or constructs a document.
+          if (!text || !handler(text, editor.state.doc.textContent, composerSelection(editor.state))) return false;
+          event.preventDefault();
+          return true;
+        },
       },
       handlePaste(editor, event) {
         if (event.clipboardData?.files.length) return true;
@@ -145,9 +224,33 @@ export function ComposerInput(props: Props) {
 
   return <>
     <div ref={root} className="composer-input" role="textbox" aria-multiline="true" aria-label={props.label}
-      aria-disabled={props.disabled} data-placeholder={props.placeholder} data-empty={!props.value}
-      onBlur={() => setEditingReference(undefined)}
+      aria-disabled={props.disabled} data-placeholder={props.placeholder} data-empty={!props.value && !suffix}
+      onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={() => {
+        setEditingReference(undefined);
+        setFocused(false);
+        if (props.value) outstanding.current?.();
+      }}
       onPasteCapture={props.onPaste} onKeyDownCapture={event => {
+        const editor = view.current;
+        if (editor && suffix && event.target === event.currentTarget && !event.defaultPrevented && !editor.composing
+          && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !event.repeat
+          && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey
+          && !root.current?.closest('.has-composer-menu') && editor.state.selection.empty
+          && editor.state.doc.textContent === props.value && composerSelection(editor.state).end === props.value.length
+          && (event.key === 'Tab' || event.key === 'Escape')) {
+          event.preventDefault(); event.stopPropagation();
+          outstanding.current?.();
+          if (candidate?.prefix === '' && suggestion?.turn && suggestion.owner) {
+            handledRounds.current = [...handledRounds.current.slice(-63), suggestion.turn];
+            void suggestion.bridge.dismissReplyPrediction(suggestion.owner, suggestion.turn).catch(() => {});
+          }
+          dismissed.current = JSON.stringify([scope, event.key === 'Tab' ? props.value + suffix : props.value]);
+          setCandidate(undefined);
+          if (event.key === 'Tab') editor.dispatch(editor.state.tr.insertText(suffix).scrollIntoView());
+          return;
+        }
         if (event.target === event.currentTarget) props.onKeyDown(event);
       }}/>
     {decorations.portals.map(item => createPortal(item.content, item.element, item.key))}

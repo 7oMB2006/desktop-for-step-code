@@ -176,18 +176,23 @@ test('connector gateway timeout does not replay a dispatched operation', async t
   assert.equal(calls, 1);
 });
 
-test('connector gateway bounds handlers even when clients disconnect before dispatch settles', async t => {
+test('connector gateway bounds handlers even when clients disconnect before dispatch settles', { timeout: 5000 }, async t => {
   let release!: () => void, calls = 0;
   const gate = new Promise<void>(accept => { release = accept; });
+  t.after(release);
   const { gateway, pair } = await fixture(t, async () => { calls++; await gate; return {}; }, { requestTimeoutMs: 100 });
   await gateway.enable();
   const { descriptor } = await pair();
   for (let index = 0; index < 16; index++) assert.equal(await exchange(descriptor, envelope(descriptor)), undefined);
   assert.equal(await exchange(descriptor, envelope(descriptor)), undefined);
   assert.equal(calls, 16);
+  // Slot cleanup follows asynchronous grant revalidation, not just dispatch completion.
+  const pending = [...gateway['inFlight']];
+  assert.equal(pending.length, 16);
   release();
-  await new Promise(accept => setTimeout(accept, 10));
-  assert.equal((await exchange(descriptor, envelope(descriptor))).ok, true);
+  await Promise.all(pending);
+  const recovered = await exchange(descriptor, envelope(descriptor));
+  assert.equal(recovered?.ok, true, 'A new request is admitted after the disconnected handlers settle');
   assert.equal(calls, 17);
 });
 

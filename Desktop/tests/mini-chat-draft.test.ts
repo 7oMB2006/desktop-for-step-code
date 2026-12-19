@@ -7,12 +7,16 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { ComposerStore } from '../electron/composer-store';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
-import { modelPreference, preferredModel } from '../electron/model-preference';
+import { defaultModelPreference, modelPreference, preferredModel } from '../electron/model-preference';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
+import { statusAccount } from '../electron/status-account';
 import type { SessionRuntime } from '../electron/session-runtimes';
 import { TaskWorkspaces, type TaskWorkspace } from '../electron/task-workspaces';
+import { registeredWorkspace, sessionProject } from '../electron/workspace-management';
 import type { Model, Preferences, Snapshot } from '../src/contracts';
 import { draftLaunchChanges, emptyLaunch } from '../src/launch-state';
+import { projectSourceFolders } from '../src/project-source-folders';
+import { composerKey } from '../src/window-conversation';
 
 type Surface = 'main' | 'mini';
 const projectA = 'C:/mini-chat-fixture/project-A';
@@ -30,9 +34,11 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const source = ts.createSourceFile('main.ts', await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
+    'stepPlan', 'activeDefaultModel', 'externallyOwned',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
-    'selectedDraft', 'draftHasContent', 'selectDraft', 'selectedRuntime', 'selectRuntime',
-    'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace'];
+    'selectedDraft', 'draftHasContent', 'parkDraft', 'selectDraft', 'selectedRuntime', 'selectRuntime',
+    'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace',
+    'isIndependentPath', 'primaryWorkspace', 'assignSessionProject'];
   const declarations = names.map(name => {
     const declaration = source.statements.find(node =>
       ts.isFunctionDeclaration(node) && node.name?.text === name
@@ -65,6 +71,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const removalStarted = deferred(), removal = deferred();
   let pauseRemoval = false;
   const observedMainDrafts: (string | undefined)[] = [];
+  const frontendChecks: (string | undefined)[] = [];
   const sessionOptions: string[] = [];
   const providerEffects: string[] = [];
   const removed: string[] = [];
@@ -113,14 +120,22 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const context = {
     readingSelections: new Map<string, { sessionId: string }>(),
     rendererGenerations: new Map([[1, 0], [2, 0]]),
-    window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } }, browser: undefined,
-    sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences,
+    window: { webContents: { id: 1 } }, miniChat: { window: { webContents: { id: 2 } } },
+    browser: undefined, pluginSidebar: undefined, composerKey,
+    pluginFrontendIpc: { closeInvalid: () => frontendChecks.push(api.selectedDraft('main')?.id) },
+    sessionDraft: draft as Draft | undefined, miniView, runtimes, preferences, process,
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
     updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
     providerSettingsPending: true, canApplyProviders: () => true, guardIdle: async () => {},
+    predictionScope: () => 'fixture-scope',
+    predictedTurns: { reset: (scope: string) => assert.equal(scope, 'fixture-scope') },
+    savedProviderVersion: 1, appliedProviderVersion: 0, providerWait: undefined, providerApplyFailed: false,
+    projectedVersion: undefined, previousCatalogVersions: new WeakMap(), isAdditiveModelCatalog: () => false,
+    additiveRecoveryVersion: undefined, providerProjectionUnsafe: false, runtimeManifest: { patches: ['desktop-background-command-state'] },
     projectProviders: async () => { providerEffects.push('projectProviders'); }, authData: {}, dataRoot: 'fixture-data',
     text: (value: string) => value, pathKey: (value: string) => value.toLowerCase(),
-    workspaceDirectory: async (value: string) => value,
+    workspaceDirectory: async (value: string) => value, projectSourceFolders, registeredWorkspace, sessionProject,
+    workerProject: (value: SessionRuntime) => sessionProject(preferences, value.state?.sessionId, value.cwd),
     taskWorkspaces: new TaskWorkspaces(fixtureProfile), verifyTaskSession: verifyTaskSession ?? (async () => undefined),
     cronWakeLaunches: { hasWorkspace: (workspace: string) => wakingWorkspaces.has(workspace) },
     samePath: async (a: string, b: string) => a === b,
@@ -131,7 +146,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     } },
     app: { getPath: () => 'C:/mini-chat-fixture/documents' },
     randomUUID: () => `new-draft-${++sequence}`,
-    preferredModel, modelPreference,
+    preferredModel, modelPreference, defaultModelPreference, statusAccount,
     emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {},
     workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
     queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},
@@ -152,7 +167,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     rememberModel: async () => {}, promptNeedsQueue: () => false, isProjectTrustInput: () => false,
     sessionTitles: { register() {} },
     pendingMessages: { drain() {} },
-    externalTasks: { retains: (value: SessionRuntime) => externalWorkers.has(value) },
+    externalPreparing: new Set<SessionRuntime>(), externalTasks: { retains: (value: SessionRuntime) => externalWorkers.has(value) },
     externalSessionCommandAllowed,
   };
   api = runInNewContext(javascript + '\n({ handle, selectedDraft, selectedRuntime, selectRuntime, performProviderSettings })', context);
@@ -174,7 +189,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     return { started: removalStarted.promise, release: removal.resolve };
   };
   return { api, draft, worker, miniView, runtimes, setup, composers, creatingDrafts, createdDrafts, externalWorkers,
-    observedMainDrafts, sessionOptions, providerEffects, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
+    observedMainDrafts, frontendChecks, sessionOptions, providerEffects, removed, start, navigateAway, holdRemoval, wakingWorkspaces,
     readingSelections: context.readingSelections,
     setModels: (models: Model[]) => { availableModels = models; } };
 }
@@ -185,8 +200,22 @@ test('global New restores the parked draft in its original project', async () =>
   f.navigateAway('main');
   const resumed = await f.api.handle('beginSession', [projectB, true], 'main');
   assert.equal(resumed.draftId, f.draft.id);
+  assert.equal(f.frontendChecks.at(-1), f.draft.id, 'Check bound frontends after restoring the main draft');
   assert.equal(resumed.preferences.workspace, projectA);
   assert.equal(f.composers.read({ draftId: resumed.draftId! }).value.text, 'Unsent text');
+});
+
+test('either window can resume a shared draft held only by pending paste recovery', async () => {
+  const f = await fixture();
+  f.composers.setPasteRecovery({ draftId: f.draft.id }, 1, true);
+  f.navigateAway('main');
+  f.navigateAway('mini');
+  for (const surface of ['mini', 'main'] as const) {
+    const resumed = await f.api.handle('beginSession', [projectB, true], surface);
+    assert.equal(resumed.draftId, f.draft.id);
+    assert.equal(resumed.preferences.workspace, projectA);
+  }
+  await assert.rejects(f.api.handle('createDraftSession', [f.draft.id], 'mini'), /Resolve the pending paste/);
 });
 
 test('ordinary draft creation refuses to connect directly to a managed task worktree', async () => {

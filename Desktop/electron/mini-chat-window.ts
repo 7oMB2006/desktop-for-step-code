@@ -14,7 +14,7 @@ export class MiniChatWindow {
   private disposing = false;
   constructor(private options: {
     preload: string; file: string; devUrl?: string; stateFile: string; background: () => string;
-    noFocus: boolean; changed: (state: MiniChatState) => void; error: (error: unknown) => void;
+    noFocus: boolean; hidden?: boolean; changed: (state: MiniChatState) => void; error: (error: unknown) => void;
     created: (window: BrowserWindow) => void;
   }) {}
   owns(event: IpcMainInvokeEvent | IpcMainEvent) {
@@ -31,7 +31,7 @@ export class MiniChatWindow {
       await this.opening;
     } else if (this.opening) await this.opening;
     const window = this.window!;
-    if (window.isMinimized()) window.restore();
+    if (!this.options.hidden && window.isMinimized()) window.restore();
     if (!this.options.noFocus) { window.show(); window.focus(); }
     this.options.changed(this.state());
     return this.state();
@@ -72,7 +72,8 @@ export class MiniChatWindow {
       title: 'MiniChat', frame: false, show: false, autoHideMenuBar: true,
       backgroundColor: this.options.background(), focusable: !this.options.noFocus,
       webPreferences: { preload: this.options.preload, nodeIntegration: false, contextIsolation: true, sandbox: true,
-        additionalArguments: ['--desktop-mini-chat'], ...(this.options.noFocus ? { backgroundThrottling: false } : {}) },
+        additionalArguments: ['--desktop-mini-chat'], ...(this.options.noFocus ? { backgroundThrottling: false } : {}),
+        ...(this.options.hidden ? { disableDialogs: true } : {}) },
     });
     this.window = window;
     window.setAlwaysOnTop(this.geometry.pinned, pinLevel);

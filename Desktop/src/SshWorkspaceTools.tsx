@@ -109,7 +109,10 @@ function RemoteFilePanel({ call, project, language, report, onClose }: Pick<Tool
     setFile({ ...value, id: path, mode: 'text', language: fileLanguages[hint] });
   };
   return <>
-    <FilePreviewPanel file={file} open replaced={false} overlay={false} expanded={expanded} language={language}
+    <FilePreviewPanel file={file} owner={project.id}
+      tabs={file ? [{ key: file.id, name: file.name, path: file.path, target: { runtimeId: project.id, path: file.path } }] : []}
+      active={file?.id} open replaced={false} overlay={false} expanded={expanded} language={language}
+      onSelectTab={async () => {}} onCloseTab={() => setFile(undefined)} clearDropIssues={() => {}}
       width={width} onWidthChange={setWidth} onClose={onClose} onToggleExpanded={() => setExpanded(value => !value)}
       onError={report} remote={{ browse: () => setShowTree(value => !value), refresh: value => read(value.id) }}/>
     {showTree && <section className="ssh-remote-files" aria-label={t('远端文件', 'Remote files')}>

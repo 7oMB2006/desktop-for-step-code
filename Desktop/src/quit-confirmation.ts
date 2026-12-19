@@ -5,6 +5,7 @@ export interface QuitReasons {
   activeGoals: number;
   unknownCronHosts?: number;
   transitioning?: boolean;
+  coldSubmissions?: number;
 }
 
 export interface QuitReviewState {
@@ -47,6 +48,11 @@ export function quitConfirmation(reasons: QuitReasons, language: 'zh' | 'en') {
       kind: 'transition' as const,
       title: zh ? '会话操作尚未结束' : 'A session operation is in progress',
       description: zh ? '退出将中断正在进行的会话操作。' : 'Quitting interrupts the ongoing session operation.',
+    }] : []),
+    ...(reasons.coldSubmissions ? [{
+      kind: 'transition' as const,
+      title: zh ? '有消息仍待发送或结果未确认' : 'Messages are waiting or unconfirmed',
+      description: zh ? '退出将丢弃未解决的临时草稿，不会自动重发。' : 'Quitting discards unresolved in-memory drafts. No message will be retried automatically.',
     }] : []),
   ];
   const notes = [

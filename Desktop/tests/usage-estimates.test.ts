@@ -14,10 +14,13 @@ const context = (mode: 'plan' | 'api' = 'plan'): EstimateContext => ({
   account: 'test', mode, region: 'cn', rules: { ...defaultEstimateRules },
 });
 test('Plan uses Credit units, exclusive input, cached price, and counts reasoning once', () => {
-  assert.equal(estimateResponse(context(), 'step-5-preview', usage, weekend), 27.35);
-  assert.equal(estimateResponse(context(), 'step-5-preview', usage, weekday), 54.7);
   const old = context(); old.rules.planProtected = true;
-  assert.equal(estimateResponse(old, 'step-5-preview', usage, weekday), 27.35);
+  for (const model of ['step-5', 'step-5-preview']) {
+    assert.equal(estimateResponse(context(), model, usage, weekend), 27.35);
+    assert.equal(estimateResponse(context(), model, usage, weekday), 54.7);
+    assert.equal(estimateResponse(old, model, usage, weekday), 27.35);
+    assert.equal(estimateResponse({ ...context(), region: 'global' }, model, usage, weekday), undefined);
+  }
 });
 test('Beijing peak boundaries do not depend on local timezone', () => {
   for (const time of ['09:00', '11:59', '14:00', '17:59']) assert.equal(isPeakTime(Date.parse(`2026-10-16T${time}:00+08:00`)), true);
@@ -26,12 +29,15 @@ test('Beijing peak boundaries do not depend on local timezone', () => {
 });
 test('API standard, API legacy cache, and global USD rates stay separate from Plan rules', () => {
   const api = context('api');
+  assert.equal(estimateResponse(api, 'step-5', usage, weekday), 27.7);
   assert.equal(estimateResponse(api, 'step-5-preview', usage, weekday), 27.7);
   api.rules.planProtected = true;
   assert.equal(estimateResponse(api, 'step-5-preview', usage, weekday), 27.7);
   api.rules.apiLegacyCache = true;
+  assert.equal(estimateResponse(api, 'step-5', usage, weekday), 27.7);
   assert.equal(estimateResponse(api, 'step-5-preview', usage, weekday), 27.35);
   api.region = 'global';
+  assert.equal(estimateResponse(api, 'step-5', usage, weekday), 3.8);
   assert.equal(estimateResponse(api, 'step-5-preview', usage, weekday), 3.8);
 });
 test('unknown models, router prices, international Plan and malformed usage are unavailable, not free', () => {
@@ -83,6 +89,13 @@ test('manual rules freeze per request; changing a rule never reprices prior reco
   assert.equal(f.service.summary(f.worker).active?.amount, 54.7 + 27.35);
   await assert.rejects(f.service.setRules({ ...defaultEstimateRules }, 'wrong-account'), /changed/);
   await assert.rejects(f.service.setRules({ planProtected: 'yes' }, f.service.settings().accountRef), /Invalid/);
+}));
+test('official Step 5 contributes to the Plan estimate after the response', () => fixture(async f => {
+  const m = f.message('step-5');
+  f.start(m, weekday);
+  assert.equal(f.service.summary(f.worker).active, undefined);
+  f.end(m);
+  assert.equal(formatEstimate(f.service.summary(f.worker).active!, 'en'), '54.7000M');
 }));
 test('repeated end, history reads and compaction do not double-count or discard recorded costs', () => fixture(async f => {
   const m = f.message(); f.start(m); f.end(m); f.end(m);

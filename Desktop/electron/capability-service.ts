@@ -1,27 +1,44 @@
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { RpcManagementStopError, RpcProcess } from './runtime';
 import { PluginLibrary, type PluginReferenceSnapshot } from './plugin-library.mjs';
 import { withVerifiedPackage, type PackageReadScope } from './plugin-read-scope.mjs';
 import { PluginRepositoryInfo } from './plugin-repository.mjs';
 import { PluginConfigurationStore } from './plugin-configuration.mjs';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
-import { PluginHostBindingStore, parseHostIndependent, parseHostModels, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
+import { PluginHostBindingStore, parseHostIndependent, parseHostModels, usesHostBroker, validateHostGroups, type HostBinding, type PluginHostAccountBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
 import { inspectPluginUpdate, recoverPluginUpdate } from './plugin-update.mjs';
-import { dataOnlyThemeFingerprint, digest, optionalFile, scanInstalled } from './plugin-files.mjs';
+import { dataOnlyThemeFingerprint, digest, isAgentTeamOriginalReceipt, optionalFile, packageFingerprint, PluginFileError,
+  readReceipts, scanInstalled } from './plugin-files.mjs';
 import { readInstalledPluginHooks } from './plugin-hooks.mjs';
+import { readFrontendPackage } from './plugin-frontend-package.mjs';
 import { capabilityPolicy, type CapabilityGuard } from './capability-policy';
 import semver from 'semver';
 import type { PluginConfigurationInput, PluginHostRuntime, PluginHostSettings, PluginHostSettingsInput } from '../src/capabilities';
 import type { PluginHostSourceChoice } from '../src/capabilities';
-import { stepHostUnavailable } from '../src/step-host-catalog';
+import { publicTextOption, serviceBinding, type TextChoice } from './plugin-text-resources';
+import { STEP_5_MODEL, stepHostUnavailable, type Step5CatalogUnavailable } from '../src/step-host-catalog';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, CapabilityResult,
   CapabilitySkillDetail, CapabilitySkillText } from '../src/capabilities';
 import type { PluginRemovalRequest, PluginUpdateCompatibility, PluginUpdateRequest } from '../src/plugin-update';
+import type { RemovalFrontendProgress } from './plugin-update-coordinator';
 import type { PluginConfirmationBinding, PluginConfirmationSource } from '../src/plugin-confirmations';
 import { parsePluginConfirmations, validPluginConfirmationBinding } from './plugin-confirmation-contract.mjs';
 import type { SkillMigrationCandidate, SkillMigrationPreview, SkillMigrationResult, SkillMigrationScan, SkillMigrationSelection } from '../src/skill-migration';
 import type { HookInstallation } from '../src/hooks-contract';
+import { PluginWebuiServices } from './plugin-webui-service';
+import { backgroundPermission, type BackgroundSource } from './plugin-background';
+import { activeStepAudioConfiguration, checkStepAudioConnection, keepsStepAudioSelection, projectStepAudioSettings, stepAudioConnectionChanged,
+  stepAudioSettingsProtocol, stepAudioWebuiInput, supportsStepAudioSettings } from './stepaudio-webui-settings';
+import { catalystSettingsProtocol, catalystWebuiInput, projectCatalystSettings, supportsCatalystSettings } from './catalyst-webui-settings';
+import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
+
+type WebuiLaunch = { pluginId: string; instance: string; fingerprint: string; port: number; ticket: string;
+  url: string; title: string; backgroundSource?: BackgroundSource;
+  host?: import('../src/plugin-frontend-capabilities.mjs').FrontendCapabilities };
+type TargetAction<T> = (context: { catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
+  descriptor: ConfigurationDescriptor; scope: PackageReadScope }) => Promise<T>;
 
 const passiveRequests = new Set(['catalog', 'desktop-catalog', 'host-descriptor', 'target-catalog', 'skill-detail', 'skill-file',
   'skill-migration-scan', 'skill-migration-preview', 'skill-migration-file']);
@@ -33,7 +50,9 @@ export class CapabilityService {
   private repositories: PluginRepositoryInfo;
   private configurations: PluginConfigurationStore;
   private hostBindings: PluginHostBindingStore;
+  private webuiServices: PluginWebuiServices;
   private mutation: Promise<unknown> = Promise.resolve();
+  private startupOperations = new Set<Promise<void>>();
   private quarantined = false;
   private runtimeQuarantined = false;
   private desktopUnavailable = false;
@@ -49,12 +68,17 @@ export class CapabilityService {
     validateImage?(bytes: Buffer, maxDimension?: number): boolean;
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
+    beforeFrontendReplacement?(id: string): void | Promise<void>;
+    onBindingsChanged?(instance: string, guest: boolean): void;
+    onWebuiExit?(instance: string, port: number, background?: BackgroundSource): void;
     beforeHookPluginChange?(pluginId?: string): void;
     afterHookPluginChange?(): void;
     hostAvailable?(): boolean;
     hostAccountChoice?(): PluginHostSourceChoice | undefined;
+    textChoices?(): TextChoice[];
+    hostStep5Status?(ticket: string): Promise<Step5CatalogUnavailable | undefined>;
     selectHostAccount?(ticket: unknown): PluginHostAccountBinding | undefined;
-    hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding): Promise<PluginHostRuntime>;
+    hostStatus?(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding, localOnly?: boolean): Promise<PluginHostRuntime>;
     createWorker?(): RpcProcess;
     guardRecovery?: (id: string, recover: () => Promise<void>) => Promise<void>;
   }) {
@@ -62,6 +86,7 @@ export class CapabilityService {
     this.repositories = new PluginRepositoryInfo(options.root, { fetch: options.fetchRepository });
     this.configurations = new PluginConfigurationStore(options.root);
     this.hostBindings = new PluginHostBindingStore(options.root);
+    this.webuiServices = new PluginWebuiServices(options.root, options.node, options.onWebuiExit);
   }
   private async request(type: string, args: Record<string, unknown> = {}, protectsRuntime = false) {
     this.assertHealthy();
@@ -109,8 +134,20 @@ export class CapabilityService {
     if (this.quarantined) throw new Error('capability:management-unavailable');
   }
   private enqueue<T>(action: () => Promise<T>): Promise<T> {
-    const operation = this.mutation.then(action);
+    // Wait only for leases already queued. Later startups wait behind this operation.
+    const startups = [...this.startupOperations];
+    const operation = this.mutation.then(async () => {
+      if (startups.length) await Promise.all(startups);
+      return action();
+    });
     this.mutation = operation.catch(() => {});
+    return operation;
+  }
+  private enqueueStartup<T>(action: () => Promise<T>): Promise<T> {
+    const operation = this.mutation.then(action);
+    const settled = operation.then(() => {}, () => {});
+    this.startupOperations.add(settled);
+    void settled.then(() => this.startupOperations.delete(settled));
     return operation;
   }
   private async themeRemovalFingerprint(input: CapabilityMutation): Promise<string | undefined> {
@@ -141,16 +178,32 @@ export class CapabilityService {
     await this.request('initialize');
     this.initialized = true;
   }
-  recover() { return this.enqueue(async () => {
+  private async pendingUpdate() {
     this.assertHealthy();
     const pending = await inspectPluginUpdate(this.options.root);
+    this.assertHealthy();
+    return pending;
+  }
+  async recover(mode?: 'session-navigation') {
+    if (mode !== 'session-navigation') return this.enqueue(() => this.recoverPending());
+    const queued = await this.enqueueStartup(async () => {
+      if (!await this.pendingUpdate()) return;
+      // Reserve the exclusive slot, but release this startup lease before awaiting it.
+      return { recovery: this.enqueue(() => this.recoverPending()) };
+    });
+    if (queued) await queued.recovery;
+  }
+  private async recoverPending() {
+    const pending = await this.pendingUpdate();
     if (!pending) return;
+    this.webuiServices.assertUnused(pending.id);
     if (!this.options.guardRecovery) throw new Error('capability:update-recovery-required');
     await this.options.guardRecovery(pending.id, async () => {
       this.desktopRevision++;
       this.invalidateHookInstallations(pending.id);
       try {
         this.options.beforePluginMutation?.();
+        await this.options.beforeFrontendReplacement?.(pending.id);
         await recoverPluginUpdate(this.options.root, { expectedJournal: pending.fingerprint });
       }
       catch (error) { this.runtimeQuarantined = true; throw error; }
@@ -159,7 +212,7 @@ export class CapabilityService {
         this.options.afterHookPluginChange?.();
       }
     });
-  }); }
+  }
   private invalidateHookInstallations(pluginId?: string) {
     if (pluginId === undefined) this.hookFingerprints.clear();
     else for (const [instance, value] of this.hookFingerprints) {
@@ -227,9 +280,10 @@ export class CapabilityService {
   // Main-only. Native discovery and the read-only management worker independently
   // identify the installed consumer without projecting the whole marketplace.
   withHostDescriptor<T>(pluginId: string, root: string, consumer: string,
-    action: (descriptor: ConfigurationDescriptor) => Promise<T>): Promise<T> {
-    return this.enqueue(async () => {
+    action: (descriptor: ConfigurationDescriptor) => Promise<T>, options?: { resident: boolean }): Promise<T> {
+    const admit = async () => {
       const descriptor = await this.request('host-descriptor', { input: { pluginId, root, consumer } });
+      this.assertHealthy();
       if (descriptor?.kind !== 'installed' || descriptor.provenance !== 'recorded' || descriptor.id !== pluginId
         || typeof descriptor.root !== 'string' || resolve(descriptor.root) !== resolve(root)
         || typeof descriptor.name !== 'string' || typeof descriptor.instance !== 'string'
@@ -237,7 +291,8 @@ export class CapabilityService {
         || typeof descriptor.fingerprint !== 'string' || !/^[a-f0-9]{64}$/u.test(descriptor.fingerprint))
         throw new Error('capability:host-unavailable');
       return action({ ...descriptor, ref: randomUUID() });
-    });
+    };
+    return options?.resident ? this.enqueueStartup(admit) : this.enqueue(admit);
   }
   private async readCatalog(): Promise<CapabilityCatalog> {
     const catalog = await this.library.project(await this.request('catalog'));
@@ -278,12 +333,12 @@ export class CapabilityService {
     }
     return { ...catalog, pluginUpdates: true };
   }
-  private async withTarget<T>(ref: string, mcp: boolean, action: (context: {
-    catalog: CapabilityCatalog; plugin: CapabilityPlugin | MarketplacePlugin;
-    descriptor: ConfigurationDescriptor; scope: PackageReadScope;
-  }) => Promise<T>, writes = false): Promise<T> {
+  private async withTarget<T>(ref: string, mcp: boolean, action: TargetAction<T>, writes = false): Promise<T> {
     if (typeof ref !== 'string' || ref.length > 80) throw new Error('capability:invalid-input');
-    const expected = this.library.referenceSnapshot(ref).descriptor;
+    return this.withTargetIdentity(this.library.referenceSnapshot(ref).descriptor, mcp, action, writes, ref);
+  }
+  private async withTargetIdentity<T>(expected: PluginReferenceSnapshot['descriptor'], mcp: boolean, action: TargetAction<T>,
+    writes: boolean, requiredRef?: string): Promise<T> {
     const identity = (descriptor: PluginReferenceSnapshot['descriptor']) => JSON.stringify([
       resolve(descriptor.root), descriptor.fingerprint, descriptor.kind, descriptor.provenance,
       descriptor.id, descriptor.name, descriptor.instance, descriptor.source, descriptor.marketplace,
@@ -297,13 +352,16 @@ export class CapabilityService {
       return raw;
     };
     let readingIdentity = true, confirmedCommitted = false, actionThrew = false, actionError: unknown;
+    let ref = requiredRef;
     try {
       const raw = await read();
       return await withVerifiedPackage(expected, async scope => {
         // Upgrade only this verified target; a navigation token itself grants no file access.
         const catalog = await this.library.project(raw, { retain: true });
         const plugin = [...catalog.plugins, ...catalog.available][0];
-        if (plugin?.package?.ref !== ref) throw new Error('capability:stale');
+        const projectedRef = plugin?.package?.ref;
+        if (!projectedRef || requiredRef !== undefined && projectedRef !== requiredRef) throw new Error('capability:stale');
+        ref = projectedRef;
         const descriptor = { ...this.library.referenceSnapshot(ref).descriptor, ref };
         readingIdentity = false;
         let result: T;
@@ -317,7 +375,9 @@ export class CapabilityService {
       });
     } catch (error) {
       if (confirmedCommitted || readingIdentity || actionThrew && error !== actionError
-        || String(error) === 'Error: capability:stale') this.library.revoke(ref);
+        || String(error) === 'Error: capability:stale') {
+        if (ref) this.library.revoke(ref);
+      }
       if (confirmedCommitted) throw new Error('capability:settings-committed-unverified');
       throw error;
     }
@@ -343,6 +403,191 @@ export class CapabilityService {
     this.assertDesktop(plugin, descriptor);
     return plugin;
   })); }
+  frontendOwner(ref: string) {
+    const { descriptor } = this.library.referenceSnapshot(ref);
+    if (descriptor.kind !== 'installed' || descriptor.provenance !== 'recorded' || !descriptor.instance)
+      throw new Error('capability:stale');
+    return { pluginId: descriptor.id, instance: descriptor.instance, fingerprint: descriptor.fingerprint };
+  }
+  withPermissionTarget<T>(ref: string, write: boolean, run: (owner: ReturnType<CapabilityService['frontendOwner']>,
+    pkg: NonNullable<CapabilityPlugin['package']>, binding?: HostBinding) => Promise<T>) {
+    return this.enqueue(() => this.withTarget(ref, false, async ({ plugin, descriptor, scope }) => {
+      const owner = this.frontendOwner(ref);
+      if (!plugin.package || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536))
+        throw new Error('capability:stale');
+      const binding = plugin.package.hostSettingsAvailable ? await this.hostBindings.current(descriptor, scope) : undefined;
+      return run(owner, plugin.package, binding && 'mode' in binding ? binding : undefined);
+    }, write));
+  }
+  frontendTarget(ref: string, id: string) { return this.enqueue(() => this.withTarget(ref, false, async ({ plugin, descriptor }) => {
+    const owner = this.frontendOwner(ref);
+    const projected = plugin.package?.frontends?.find(candidate => candidate.id === id);
+    if (!projected) throw new Error('capability:not-found');
+    if (await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
+      throw new Error('capability:update-recovery-required');
+    const captured = await readFrontendPackage(descriptor.root, descriptor.fingerprint, id).catch(error => {
+      if (error instanceof PluginFileError && ['invalid-presentation', 'not-found', 'stale'].includes(error.code))
+        throw new Error('capability:stale');
+      throw error;
+    });
+    if (!isDeepStrictEqual(projected, captured.entry)) throw new Error('capability:stale');
+    return { ...owner, plugin: plugin.name, ...captured };
+  })); }
+  webuiControl(input: PluginWebuiServiceAction) {
+    if (!input || typeof input.ref !== 'string') throw new Error('capability:invalid-input');
+    const { action } = input;
+    const withPort = action === 'save' || action === 'start' || action === 'restart';
+    if ((!withPort && action !== 'status' && action !== 'stop')
+      || Object.keys(input).some(key => !['ref', 'action', ...(withPort ? ['port'] : [])].includes(key))
+      || (withPort && input.port !== null && (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535)))
+      throw new Error('capability:invalid-input');
+    return this.enqueue(() => this.controlWebui(input.ref, input));
+  }
+  webuiOpen(ref: string) { return this.enqueue(() => this.controlWebui(ref)); }
+  managedTasks() { return this.webuiServices.managedTasks(); }
+  async managedTaskAction(taskId: string, action: 'stop' | 'restart', current = () => true): Promise<void> {
+    if (typeof taskId !== 'string' || !/^[0-9a-f-]{36}$/u.test(taskId) || (action !== 'stop' && action !== 'restart'))
+      throw new Error('capability:invalid-input');
+    return this.enqueue(async () => {
+      const identity = this.webuiServices.taskIdentity(taskId);
+      const catalog = await this.readCatalog();
+      const matches = catalog.plugins.filter(plugin => {
+        if (!plugin.package) return false;
+        const descriptor = this.library.referenceSnapshot(plugin.package.ref).descriptor;
+        return descriptor.kind === 'installed' && descriptor.provenance === 'recorded'
+          && descriptor.id === identity.id && descriptor.instance === identity.instance
+          && descriptor.fingerprint === identity.fingerprint && descriptor.root === identity.root;
+      });
+      if (matches.length !== 1 || !matches[0].package) throw new Error('capability:stale');
+      const ref = matches[0].package.ref;
+      let port: number | null = null;
+      if (action === 'restart') port = (await this.controlWebui(ref, { ref, action: 'status' })).customPort;
+      this.webuiServices.assertTask(taskId, identity);
+      await this.controlWebui(ref, action === 'stop' ? { ref, action } : { ref, action, port }, taskId, current);
+    });
+  }
+  private controlWebui(ref: string): Promise<WebuiLaunch>;
+  private controlWebui(ref: string, input: PluginWebuiServiceAction, taskId?: string, current?: () => boolean): Promise<PluginWebuiServiceState>;
+  private async controlWebui(ref: string, input?: PluginWebuiServiceAction, taskId?: string, current?: () => boolean): Promise<WebuiLaunch | PluginWebuiServiceState> {
+    let started: string | undefined;
+    try {
+      return await this.withTarget(ref, false, async ({ plugin, descriptor }) => {
+        const webui = plugin.package?.webui;
+        const { id, instance, fingerprint, root } = descriptor;
+        if (!webui || descriptor.kind !== 'installed' || descriptor.provenance !== 'recorded' || !instance)
+          throw new Error('capability:stale');
+        const mayStart = !input || input.action === 'start' || input.action === 'restart';
+        if (mayStart && (!this.runtimeAvailable
+          || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined))
+          throw new Error('capability:update-recovery-required');
+        const protocol = mayStart && (await supportsStepAudioSettings(descriptor, webui.managedEntry) ? stepAudioSettingsProtocol
+          : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
+        const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
+        const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          background: webui.host?.permissions.includes(backgroundPermission),
+          settings: identity && protocol ? { protocol,
+            request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
+        if (input) {
+          if (taskId) this.webuiServices.assertTask(taskId, target);
+          const state = await this.webuiServices.control(target, input, taskId, current);
+          if (mayStart) started = instance;
+          return state;
+        }
+        let launched = await this.webuiServices.ticket(instance, fingerprint);
+        if (!launched) {
+          const state = await this.webuiServices.control(target, { ref, action: 'status' });
+          await this.webuiServices.control(target, { ref, action: 'start', port: state.customPort });
+          started = instance;
+          launched = await this.webuiServices.ticket(instance, fingerprint);
+        }
+        if (!launched) throw new Error('capability:webui-offline');
+        return { pluginId: id, instance, fingerprint, port: launched.port, ticket: launched.ticket, title: plugin.name,
+          host: webui.host, backgroundSource: launched.backgroundSource,
+          url: `http://127.0.0.1:${launched.port}${webui.path}` };
+      });
+    } catch (error) {
+      if (started) await this.webuiServices.closeInstance(started);
+      throw error;
+    }
+  }
+  private webuiSettings(identity: PluginReferenceSnapshot['descriptor'], protocol: string, body: unknown, alive: () => boolean) {
+    return this.enqueue(async () => {
+      if (!alive()) throw new Error('capability:stale');
+      // An owned child outlives navigation references. Reverify its exact installation, not the current plugin ID.
+      return this.withTargetIdentity(identity, true, async ({ catalog, plugin, descriptor, scope }) => {
+        if (!alive()) throw new Error('capability:stale');
+        const catalyst = protocol === catalystSettingsProtocol;
+        const supports = catalyst ? supportsCatalystSettings : supportsStepAudioSettings;
+        if (!plugin.package?.hostSettingsAvailable || !await supports(descriptor, plugin.package.webui?.managedEntry))
+          throw new Error('capability:read-only');
+        const binding = await this.hostBindings.current(descriptor, scope);
+        const current = await this.configurations.read(descriptor, scope);
+        const consumer = current.schema.consumer.server;
+        const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${consumer}`);
+        if (binding.declaration.consumer.server !== consumer || servers.length !== 1
+          || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
+          throw new Error('capability:configuration-consumer-conflict');
+        if (!alive()) throw new Error('capability:stale');
+        if (!catalyst && body === undefined) return projectStepAudioSettings(current, binding);
+        const choice = catalyst ? this.options.hostAccountChoice?.() : undefined;
+        const withStep5Catalog = async (account: PluginHostSourceChoice): Promise<PluginHostSourceChoice | undefined> => {
+          const step5Catalog = this.options.hostStep5Status
+            ? await this.options.hostStep5Status(account.ticket) ?? 'listed' : 'account-catalog-missing';
+          if (!alive()) throw new Error('capability:stale');
+          if (this.options.selectHostAccount?.(account.ticket)) return { ...account, step5Catalog };
+        };
+        const project = (config: typeof current, selection: typeof binding, account?: PluginHostSourceChoice) => projectCatalystSettings(
+          config, selection, account, Boolean(account && 'mode' in selection && selection.account
+            && this.options.selectHostAccount?.(account.ticket)?.id === selection.account.id));
+        const step5Choice = choice && this.options.hostAvailable?.() && binding.declaration.capabilities
+          .some(id => !stepHostUnavailable(id, choice, STEP_5_MODEL)) ? choice : undefined;
+        if (body === undefined) return project(current, binding, step5Choice ? await withStep5Catalog(step5Choice) : choice);
+        if (!this.runtimeAvailable || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
+          throw new Error('capability:update-recovery-required');
+        if (catalyst) {
+          const { configuration, routing } = catalystWebuiInput(current, binding, body, choice);
+          if (routing) validateHostGroups(binding.declaration, 'routed', routing.models, routing.independentCapabilities);
+          const currentAccount = choice && this.options.selectHostAccount?.(choice.ticket);
+          if (!alive() || routing?.needsAccount && !currentAccount) throw new Error('capability:stale-configuration');
+          if (routing && !this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
+          let verifiedChoice = choice;
+          if (step5Choice) {
+            verifiedChoice = await withStep5Catalog(step5Choice);
+            if (routing?.needsAccount && !verifiedChoice) throw new Error('capability:stale-configuration');
+            if (routing && Object.values(routing.models).includes(STEP_5_MODEL) && verifiedChoice?.step5Catalog !== 'listed')
+              throw new Error(`capability:${verifiedChoice?.step5Catalog ?? 'account-catalog-missing'}`);
+          }
+          if (!alive()) throw new Error('capability:stale');
+          const restore = !routing && 'mode' in binding && binding.mode === 'routed' && binding.configurationCurrent ? binding : undefined;
+          this.options.beforePluginMutation?.(descriptor.instance);
+          const saved = await this.configurations.save(descriptor, configuration);
+          if (routing?.needsAccount && (!alive() || this.options.selectHostAccount?.(choice?.ticket)?.id !== currentAccount?.id))
+            throw new Error('capability:host-selection-incomplete');
+          const next = routing || restore ? await this.hostBindings.select(descriptor, {
+            revision: binding.revision, mode: 'routed', configurationRevision: saved.revision,
+            account: routing ? routing.needsAccount ? currentAccount : undefined : restore?.account,
+            models: routing?.models ?? restore?.models,
+            independentCapabilities: routing?.independentCapabilities ?? restore?.independentCapabilities,
+          }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+          this.options.onBindingsChanged?.(descriptor.instance!, true);
+          return project(saved, next, verifiedChoice);
+        }
+        const input = stepAudioWebuiInput(current, binding, body);
+        if (!alive()) throw new Error('capability:stale');
+        const active = activeStepAudioConfiguration(binding);
+        const connectionChanged = active && stepAudioConnectionChanged(current, input);
+        const saved = await this.configurations.save(descriptor, input, active && !connectionChanged ? binding.revision : undefined);
+        const next = connectionChanged ? await this.hostBindings.select(descriptor, {
+          revision: binding.revision, mode: binding.mode, configurationRevision: saved.revision,
+          ...(binding.mode === 'routed' ? { account: binding.account, models: binding.models,
+            independentCapabilities: binding.independentCapabilities } : {}),
+        }).catch(() => { throw new Error('capability:host-selection-incomplete'); }) : binding;
+        this.options.onBindingsChanged?.(descriptor.instance!, true);
+        return projectStepAudioSettings(saved, next);
+      }, body !== undefined);
+    });
+  }
+  closeWebui() { return this.enqueue(() => this.webuiServices.close()); }
   confirmationPlugins() { return this.enqueue(async () => {
     const catalog = await this.readCatalog();
     return catalog.plugins.filter(plugin => plugin.package?.provenance === 'recorded'
@@ -414,7 +659,21 @@ export class CapabilityService {
       }
     });
   }
-  hostSettings(input: { ref: string }, save?: PluginHostSettingsInput): Promise<PluginHostSettings> {
+  hostApprovalTarget(ref: string) {
+    return this.enqueue(() => this.withTarget(ref, true, async ({ catalog, descriptor, scope }) => {
+      if (descriptor.kind !== 'installed' || descriptor.provenance !== 'recorded')
+        throw new Error('capability:host-unavailable');
+      const binding = await this.hostBindings.current(descriptor, scope);
+      if (!('mode' in binding) || !binding.configurationCurrent || !usesHostBroker(binding))
+        throw new Error('capability:host-approval-stale');
+      const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${binding.consumer}`);
+      if (servers.length !== 1 || !servers[0].enabled || servers[0].source !== 'plugin'
+        || servers[0].pluginId !== descriptor.id || servers[0].transport !== 'stdio')
+        throw new Error('capability:host-approval-stale');
+      return { binding };
+    }));
+  }
+  hostSettings(input: { ref: string }, save?: PluginHostSettingsInput, guest = false, current = () => true): Promise<PluginHostSettings> {
     return this.enqueue(async () => {
       const fields = ['ref', 'revision', 'mode', 'models', 'configuration', 'accountTicket', 'independentCapabilities'];
       if (!input || typeof input.ref !== 'string' || Object.keys(input).some(key =>
@@ -434,13 +693,20 @@ export class CapabilityService {
       const servers = catalog.mcp.filter(server => server.name === `${descriptor.id}__${binding.declaration.consumer.server}`);
       if (servers.length !== 1 || servers[0].source !== 'plugin' || servers[0].pluginId !== descriptor.id
         || servers[0].transport !== 'stdio') throw new Error('capability:configuration-consumer-conflict');
+      let step5CheckedTicket: string | undefined;
+      const choices = binding.declaration.routing?.groups.some(group => group.sources.includes('host')
+        && [...group.required, ...group.optional].includes('model.text') && group.required.every(id => id === 'model.text'))
+        ? this.options.textChoices?.() : undefined;
+      // Pin the reviewed selector destinations, not just the plugin's on-disk binding.
+      const revision = () => choices?.length ? digest(JSON.stringify([binding.revision,
+        choices.map(c => [c.selector, c.ref])])) : binding.revision;
       if (save) {
         this.assertHealthy();
         if (!this.runtimeAvailable
           || await optionalFile(this.options.root, 'desktop-plugins/update-transaction.json', 65536) !== undefined)
           throw new Error('capability:update-recovery-required');
         if (!this.options.hostAvailable?.()) throw new Error('capability:host-unavailable');
-        if (JSON.stringify(save).length > 150000 || save.revision !== binding.revision)
+        if (JSON.stringify(save).length > 150000 || save.revision !== revision())
           throw new Error('capability:stale-configuration');
         const routed = save.mode === 'routed', direct = routed || save.mode === 'independent';
         const canUseAccount = save.mode === 'account' || routed;
@@ -457,33 +723,62 @@ export class CapabilityService {
         const needsAccount = save.mode === 'account' || routed
           && (Object.keys(models!).length > 0 || independentTools && save.accountTicket !== undefined);
         if (!needsAccount && save.accountTicket !== undefined) throw new Error('capability:invalid-configuration');
-        const account = needsAccount ? this.options.selectHostAccount?.(save.accountTicket) : undefined;
-        if (needsAccount && !account) throw new Error('capability:stale-configuration');
-        if (account && models && Object.entries(models).some(([capability, model]) =>
-          stepHostUnavailable(capability as keyof typeof models, account, model)))
+        const service = choices?.find(c => c.selector === models?.['model.text']);
+        if (!service && models?.['model.text']?.startsWith('dfsc-')) throw new Error('capability:stale-configuration');
+        const serviceCurrent = () => !service || this.options.textChoices?.()
+          .some(c => c.selector === service.selector && c.ref === service.ref);
+        if (service && (save.accountTicket !== undefined || Object.keys(models!).length !== 1))
           throw new Error('capability:invalid-configuration');
+        const account = service ? serviceBinding(service.selector)
+          : needsAccount ? this.options.selectHostAccount?.(save.accountTicket) : undefined;
+        if (needsAccount && !account) throw new Error('capability:stale-configuration');
+        if (account && account.channel !== 'service' && models) {
+          const choice = this.options.hostAccountChoice?.();
+          for (const [capability, model] of Object.entries(models)) {
+            const reason = stepHostUnavailable(capability as keyof typeof models, choice ?? account, model);
+            if (reason === 'model-not-shared') throw new Error('capability:host-unavailable');
+            if (reason) throw new Error(`capability:${model === STEP_5_MODEL ? reason : 'invalid-configuration'}`);
+          }
+          if (Object.values(models).includes(STEP_5_MODEL)) {
+            const reason = this.options.hostStep5Status
+              ? await this.options.hostStep5Status(save.accountTicket!)
+              : 'account-catalog-missing';
+            if (!this.options.selectHostAccount?.(save.accountTicket)) throw new Error('capability:stale-configuration');
+            if (reason) throw new Error(`capability:${reason}`);
+            step5CheckedTicket = save.accountTicket;
+          }
+        }
         const independentCapabilities = routed
           ? parseHostIndependent(save.independentCapabilities, binding.declaration.independentCapabilities ?? [], models!, independentTools) : undefined;
-        if (direct) {
-          const config = await this.configurations.read(descriptor, scope);
-          if (config.schema.consumer.server !== binding.declaration.consumer.server)
-            throw new Error('capability:configuration-consumer-conflict');
-        }
-        this.options.beforePluginMutation?.(descriptor.instance);
-        const config = direct ? await this.configurations.save(descriptor, save.configuration!) : undefined;
-        try {
-          binding = await this.hostBindings.select(descriptor, { revision: save.revision,
-            mode: save.mode === 'account' ? 'follow' : save.mode,
-            ...(config ? { configurationRevision: config.revision } : {}),
-            ...(canUseAccount ? { models, account } : {}),
-            ...(independentCapabilities ? { independentCapabilities } : {}) });
-        } catch (error) {
-          // Two commit pointers are not one transaction. Never claim the old mode
-          // still works when its independent configuration was already replaced.
-          if (config) throw new Error('capability:host-selection-incomplete');
-          throw error;
+        validateHostGroups(binding.declaration, save.mode === 'account' ? 'follow' : save.mode, models ?? {}, independentCapabilities);
+        const previous = direct ? await this.configurations.read(descriptor, scope) : undefined;
+        if (previous && previous.schema.consumer.server !== binding.declaration.consumer.server)
+          throw new Error('capability:configuration-consumer-conflict');
+        const stepAudio = previous && await supportsStepAudioSettings(descriptor, plugin.package?.webui?.managedEntry);
+        if (stepAudio) checkStepAudioConnection(previous!, save.configuration!);
+        if (!current() || !serviceCurrent()) throw new Error('capability:stale-configuration');
+        if (stepAudio && keepsStepAudioSelection(binding, save, account?.id)
+          && !stepAudioConnectionChanged(previous!, save.configuration!)) {
+          const committed = await this.configurations.save(descriptor, save.configuration!, binding.revision);
+          binding = { ...binding as HostBinding, configurationRevision: committed.revision };
+        } else {
+          this.options.beforePluginMutation?.(descriptor.instance);
+          const config = direct ? await this.configurations.save(descriptor, save.configuration!) : undefined;
+          try {
+            if (!current() || !serviceCurrent()) throw new Error('capability:stale-configuration');
+            binding = await this.hostBindings.select(descriptor, { revision: binding.revision,
+              mode: save.mode === 'account' ? 'follow' : save.mode,
+              ...(config ? { configurationRevision: config.revision } : {}),
+              ...(canUseAccount ? { models, account } : {}),
+              ...(independentCapabilities ? { independentCapabilities } : {}) });
+          } catch (error) {
+            // Two commit pointers are not one transaction.
+            if (config) throw new Error('capability:host-selection-incomplete');
+            throw error;
+          }
         }
       }
+      if (save) this.options.onBindingsChanged?.(descriptor.instance!, guest);
       const selected = 'mode' in binding ? binding : undefined;
       let independent, independentError;
       if (plugin.package?.configurationAvailable) {
@@ -500,14 +795,27 @@ export class CapabilityService {
       const runtime: PluginHostRuntime = !this.options.hostAvailable?.() ? { status: 'unsupported' }
         : !servers[0].enabled ? { status: 'disabled' }
           : save && save.mode !== 'paused' ? fallback
-            : await this.options.hostStatus?.(descriptor, binding).catch(() => fallback) ?? fallback;
+            : await this.options.hostStatus?.(descriptor, binding, guest).catch(() => fallback) ?? fallback;
       // Construct the public projection explicitly; never spread a binding, receipt or launch.
-      const source = selected?.account && { channel: selected.account.channel, region: selected.account.region };
+      const source = selected?.account && (selected.account.channel === 'service'
+        ? { channel: 'service' as const, region: 'provider' as const }
+        : { channel: selected.account.channel, region: selected.account.region });
       const legacyFollow = selected?.mode === 'follow' && !source;
-      const account = this.options.hostAccountChoice?.();
-      const accountMatches = Boolean(account && selected?.account
-        && this.options.selectHostAccount?.(account.ticket)?.id === selected.account.id);
-      return { ref: input.ref, revision: binding.revision, consumer: binding.declaration.consumer.server,
+      let account = this.options.hostAccountChoice?.();
+      if (!guest && account && this.options.hostAvailable?.() && binding.declaration.capabilities.some(id =>
+        !stepHostUnavailable(id, account!, STEP_5_MODEL))) {
+        const ticket = account.ticket;
+        const step5Catalog = step5CheckedTicket === ticket ? 'listed'
+          : this.options.hostStep5Status ? await this.options.hostStep5Status(ticket) ?? 'listed' : 'account-catalog-missing';
+        account = this.options.selectHostAccount?.(ticket) ? { ...account, step5Catalog } : undefined;
+      }
+      const accountMatches = selected?.account?.channel === 'service'
+        ? !!choices?.some(c => c.selector === selected.models['model.text'] && serviceBinding(c.selector).id === selected.account?.id)
+        : Boolean(account && selected?.account && this.options.selectHostAccount?.(account.ticket)?.id === selected.account.id);
+      return { ref: input.ref, revision: revision(), consumer: binding.declaration.consumer.server,
+        ...(choices && { textChoices: choices.map(c => ({ ...publicTextOption(c), label: c.label })) }),
+        ...(binding.declaration.routing && { routing: binding.declaration.routing }),
+        ...('previousSelection' in binding && { previousSelection: binding.previousSelection }),
         capabilities: [...binding.declaration.capabilities],
         mode: selected?.mode === 'independent' || selected?.mode === 'paused' || selected?.mode === 'routed'
           ? selected.mode : source ? 'account' : null,
@@ -543,6 +851,7 @@ export class CapabilityService {
       throw new Error('capability:invalid-input');
     input = { ...input };
     return this.enqueue(async () => {
+      this.webuiServices.assertUnused(input.id);
       const { expected, version, installed, candidate } = await this.updateExpected(input);
       const report = await this.request('plugin-update-preflight', { input: { action: 'plugin-update', ...input, ...expected } });
       const theme = await dataOnlyThemeFingerprint(installed.root, input.id) === installed.fingerprint
@@ -559,11 +868,18 @@ export class CapabilityService {
       || typeof input.ref !== 'string') throw new Error('capability:invalid-input');
     return this.withTarget(input.ref, false, async ({ plugin, descriptor }) => {
       if (descriptor.kind !== 'installed' || descriptor.id !== input.id) throw new Error('capability:stale');
-      const expected = { expectedFingerprint: descriptor.fingerprint,
-        ...(descriptor.instance ? { expectedInstance: descriptor.instance } : {}) };
+      if (descriptor.id === 'agent-team' && (descriptor.provenance !== 'recorded'
+        || isAgentTeamOriginalReceipt(descriptor.id, descriptor.fingerprint)))
+        throw new Error('capability:plugin-state-preservation-required');
+      const frontendRunning = this.webuiServices.hasRemovalService(descriptor) ? true as const : undefined;
+      // A failed removal can leave an intact package with a revoked, removing receipt.
+      const retry = descriptor.provenance === 'unknown' && (await readReceipts(this.options.root)).installations.find(item =>
+        item.state === 'removing' && item.folder === descriptor.name && item.id === descriptor.id && item.fingerprint === descriptor.fingerprint);
+      const instance = descriptor.instance || (retry ? retry.instance : undefined);
+      const expected = { expectedFingerprint: descriptor.fingerprint, ...(instance ? { expectedInstance: instance } : {}) };
       const identity = digest(JSON.stringify([descriptor.root, descriptor.id, descriptor.name,
-        descriptor.instance, descriptor.source, descriptor.marketplace, descriptor.fingerprint]));
-      return { status: 'compatible' as const, changes: [], stamp: identity, identity,
+        instance, descriptor.source, descriptor.marketplace, descriptor.fingerprint]));
+      return { status: 'compatible' as const, changes: [], stamp: identity, identity, frontendRunning, descriptor, retry: Boolean(retry),
         version: plugin.version || 'unknown',
         scope: await dataOnlyThemeFingerprint(descriptor.root, input.id) === descriptor.fingerprint
           ? 'theme' as const : 'runtime' as const, expected };
@@ -590,11 +906,13 @@ export class CapabilityService {
             ? [await optionalFile(this.options.root, 'bvr/config.json', 1024 * 1024)] : [])])) };
     }));
   }
-  remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string }) {
-    return this.mutate({ action: 'plugin-remove', id: input.id }, guard, { ...checked, removal: { ...input } });
+  remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string; frontendRunning?: true },
+    frontendProgress?: RemovalFrontendProgress) {
+    return this.mutate({ action: 'plugin-remove', id: input.id }, guard, { ...checked, removal: { ...input }, frontendProgress });
   }
   mutate(input: CapabilityMutation, guard?: CapabilityGuard,
-    checked?: { stamp: string; identity: string; removal?: PluginRemovalRequest }): Promise<CapabilityResult> {
+    checked?: { stamp: string; identity: string; removal?: PluginRemovalRequest; frontendRunning?: true;
+      frontendProgress?: RemovalFrontendProgress }): Promise<CapabilityResult> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('capability:invalid-input');
     const request = JSON.stringify(input);
     // A 128 KiB UTF-8 document can expand to six JSON characters per byte.
@@ -604,9 +922,12 @@ export class CapabilityService {
     input = JSON.parse(request);
     return this.enqueue(async () => {
       this.assertHealthy();
+      if (input.action === 'plugin-update' || input.action === 'plugin-remove' && !checked?.frontendRunning)
+        this.webuiServices.assertUnused(input.id);
       capabilityPolicy(input.action);
       let expected: Record<string, string> | undefined;
       let themeId: string | undefined;
+      let removal: Awaited<ReturnType<CapabilityService['removalExpected']>> | undefined;
       const fingerprint = await this.themeRemovalFingerprint(input);
       const installation = await this.installExpected(input);
       if (fingerprint && input.action === 'plugin-remove') {
@@ -626,7 +947,7 @@ export class CapabilityService {
           themeId = input.id;
       }
       if (input.action === 'plugin-remove' && checked?.removal) {
-        const removal = await this.removalExpected(checked.removal);
+        removal = await this.removalExpected(checked.removal);
         if (checked.removal.id !== input.id || removal.identity !== checked.identity || removal.stamp !== checked.stamp)
           throw new Error('capability:stale');
         expected = removal.expected;
@@ -659,6 +980,11 @@ export class CapabilityService {
           expected ??= { expectedFingerprint: descriptor.fingerprint, expectedSource: descriptor.source };
         }
         await this.initializeStorage();
+        if (removal && checked?.frontendRunning) {
+          await this.webuiServices.stopForRemoval(removal.descriptor);
+          checked.frontendProgress?.('stopped');
+          await recheck?.();
+        }
         if (input.action.startsWith('marketplace-') || ['plugin-install', 'plugin-remove', 'plugin-update', 'plugin-check-updates'].includes(input.action)) {
           this.library.invalidate();
           this.desktopRevision++;
@@ -667,16 +993,37 @@ export class CapabilityService {
         if (policy.scope === 'runtime') this.options.beforePluginMutation?.(expected?.expectedInstance);
         if (input.action === 'plugin-install' || input.action === 'plugin-remove' || input.action === 'plugin-update') {
           hookInstallationsChanged = true;
-          if (input.action !== 'plugin-install') this.invalidateHookInstallations(input.id);
+          if (input.action !== 'plugin-install') {
+            this.invalidateHookInstallations(input.id);
+            await this.options.beforeFrontendReplacement?.(input.id);
+          }
         }
-        return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
-          policy.scope === 'runtime');
+        checked?.frontendProgress?.('writing');
+        try {
+          return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
+            policy.scope === 'runtime');
+        } catch (error) {
+          if (removal && (checked?.frontendRunning || removal.retry) && await this.removalIntact(removal))
+            checked?.frontendProgress?.('intact');
+          throw error;
+        }
       } finally {
         if (desktopInvalidated) this.desktopRevision++;
         try { release?.(); }
         finally { if (hookInstallationsChanged) this.options.afterHookPluginChange?.(); }
       }
     });
+  }
+  private async removalIntact({ descriptor, expected }: Awaited<ReturnType<CapabilityService['removalExpected']>>) {
+    if (!expected.expectedInstance || !this.available || !this.runtimeAvailable) return false;
+    try {
+      const matches = (await scanInstalled(this.options.root)).filter(item => item.id === descriptor.id);
+      if (matches.length !== 1 || matches[0].folder !== descriptor.name
+        || await packageFingerprint(descriptor.root) !== expected.expectedFingerprint) return false;
+      const receipt = (await readReceipts(this.options.root)).installations.find(item => item.folder === descriptor.name);
+      return receipt?.instance === expected.expectedInstance && receipt.id === descriptor.id
+        && receipt.fingerprint === expected.expectedFingerprint && ['installed', 'removing'].includes(receipt.state);
+    } catch { return false; }
   }
   importSkill(path: string): Promise<CapabilityResult> { return this.enqueue(async () => {
     await this.initializeStorage();
@@ -728,6 +1075,7 @@ export class CapabilityService {
     return this.request('skill-migration-apply', { items }, true);
   }); }
   async stop() {
+    await this.closeWebui();
     await Promise.all([...this.workers].map(async worker => {
       try { await worker.stopManagement(); }
       catch (error) {

@@ -25,6 +25,20 @@
 .composer-input .composer-text { margin: 0; padding: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-input[data-empty="true"]::before { content: attr(data-placeholder); position: absolute; color: var(--muted); pointer-events: none; }
 .composer-input[aria-disabled="true"] { opacity: .45; }
+.composer-input .composer-suggestion { color: var(--muted); pointer-events: none; user-select: none; }
+.composer-input .composer-suggestion::after {
+  content: "Tab";
+  display: inline-block;
+  margin-inline-start: 7px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--muted) 44%, var(--border));
+  border-radius: 3px;
+  background: transparent;
+  font: 500 .78em/1.36 var(--body-font);
+  vertical-align: .08em;
+  white-space: nowrap;
+}
+.has-composer-menu .composer-suggestion { display: none; }
 .composer-inline-link-text { color: oklch(.47 .13 250); }
 :root[data-theme="dark"] .composer-inline-link-text { color: oklch(.77 .10 250); }
 .composer-command-name { color: var(--primary); }

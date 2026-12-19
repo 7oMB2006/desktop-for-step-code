@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, localOnly, platformOnly, validateInventory, windowsGroups } from './ci-acceptance.mjs';
+import { acceptanceGroups, acceptanceTimeouts, defaultAcceptanceTimeout, localOnly, macosGroupScripts,
+  platformOnly, validateInventory, windowsGroups } from './ci-acceptance.mjs';
 import { executeScript, groupScripts, runGroup } from './ci-windows.mjs';
 import { assertStagingNodeVersion } from '../Desktop/scripts/staging-node-version.mjs';
 
@@ -52,6 +53,22 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   }
 });
 
+test('LAN browser checks use Chromium CI on both platforms while native host checks stay local', () => {
+  const browser = 'verify-web-remote.mjs', native = 'verify-web-remote-electron.mjs';
+  assert.ok(groupScripts('interface').includes(browser));
+  assert.ok(macosGroupScripts('interface').includes(browser));
+  assert.ok(localOnly.includes(native));
+  assert.ok(!Object.values(acceptanceGroups).flat().includes(native));
+  assert.ok(!macosGroupScripts('all').includes(native));
+});
+
+test('file preview fixtures run in interface acceptance on both platforms', () => {
+  for (const script of ['verify-file-preview.mjs', 'verify-visual-file-preview.mjs', 'verify-file-preview-interaction.mjs']) {
+    assert.ok(groupScripts('interface').includes(script));
+    assert.ok(macosGroupScripts('interface').includes(script));
+  }
+});
+
 test('context virtualization runs in interface CI while comparative timing stays local', () => {
   const functional = 'verify-context-virtualization.mjs';
   const benchmark = 'verify-context-performance.mjs';
@@ -63,7 +80,7 @@ test('context virtualization runs in interface CI while comparative timing stays
 });
 
 test('macOS package verification is registered in native CI without entering Windows groups', () => {
-  assert.deepEqual(platformOnly, { macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'] });
+  assert.deepEqual(platformOnly.macos, ['verify-macos-package.mjs', 'verify-macos-updater.mjs']);
   const workflow = readFileSync(new URL('../.github/workflows/macos-integration.yml', import.meta.url), 'utf8');
   const acceptance = readFileSync(new URL('../.github/workflows/macos-acceptance.yml', import.meta.url), 'utf8');
   for (const script of platformOnly.macos) {
@@ -73,6 +90,19 @@ test('macOS package verification is registered in native CI without entering Win
   assert.throws(() => validateInventory(files, acceptanceGroups, localOnly, {}), /Unassigned/);
   assert.throws(() => validateInventory(files, acceptanceGroups, localOnly,
     { macos: [...platformOnly.macos, acceptanceGroups.runtime[0]] }), /Duplicate/);
+});
+
+test('Darwin resident refusal requires the ARM64 public candidate package, not a production runtime', () => {
+  const script = 'verify-darwin-resident-admission.mjs';
+  assert.deepEqual(platformOnly.darwinCandidate, [script]);
+  assert.ok(!windowsGroups.flatMap(groupScripts).includes(script));
+  assert.ok(!macosGroupScripts('all').includes(script));
+  const workflow = readFileSync(new URL('../.github/workflows/public-step-code-candidate.yml', import.meta.url), 'utf8');
+  const step = workflow.split(/\n {6}- name: /).find(step => step.includes(`node scripts/${script}`));
+  assert.ok(step);
+  assert.match(step, /if: matrix\.target == 'darwin-arm64'/);
+  assert.match(step, /package\/mac-arm64\/DFSC Public Image Evaluation\.app/);
+  assert.match(step, /package-integrity\.json/);
 });
 
 test('inventory rejects duplicate, missing, new unassigned and unknown-group entries', () => {

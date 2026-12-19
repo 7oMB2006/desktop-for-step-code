@@ -8,7 +8,16 @@ export const ERROR_CODES: readonly ErrorCode[];
 export const LIMITS: Readonly<Record<'manifest' | 'launch' | 'request' | 'text' | 'response' | 'audio' | 'image'
   | 'lease' | 'provider' | 'confirmation' | 'queue' | 'perPluginConcurrency' | 'globalConcurrency', number>>;
 export class HostClientError extends Error { constructor(code: string); code: ErrorCode; }
+export interface HostRouting {
+  readonly version: 1;
+  readonly groups: readonly {
+    readonly id: string; readonly required: readonly Capability[]; readonly optional: readonly Capability[];
+    readonly sources: readonly ('host' | 'independent')[]; readonly sameAccount?: true;
+  }[];
+}
+export function parseRouting(value: unknown, declared: readonly Capability[], independent?: readonly Capability[]): HostRouting;
 export interface HostDeclaration {
+  readonly routing?: HostRouting;
   readonly schemaVersion: 1; readonly hostApiVersion: 1;
   readonly consumer: { readonly kind: 'mcp-stdio'; readonly server: string };
   readonly capabilities: readonly Capability[];
@@ -33,7 +42,7 @@ export type LaunchContext = FollowLaunch | IndependentLaunch;
 export interface HostContext {
   version: 1; revision: string;
   capabilities: Array<{ id: Capability; available: boolean; reason?: ErrorCode;
-    model?: string; channel?: 'plan' | 'api'; region?: 'cn' | 'oversea' }>;
+    model?: string; channel?: 'plan' | 'api' | 'service'; region?: 'cn' | 'oversea' | 'provider' }>;
 }
 export interface Media { mimeType: string; data: string; }
 export interface Inputs {

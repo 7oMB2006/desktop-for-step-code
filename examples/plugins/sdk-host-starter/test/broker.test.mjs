@@ -53,7 +53,7 @@ test('actual SDK tools cross the main broker with explicit consent and fixed Ste
   const { fixture, client, launch, stderr } = await service(t, true);
   assert.equal((await client.listTools()).tools.length, 2);
   const context = await client.callTool({ name: 'host_context', arguments: {} });
-  assert.equal(JSON.parse(context.content[0].text).capabilities[0].model, 'step-5-preview');
+  assert.equal(JSON.parse(context.content[0].text).capabilities[0].model, 'step-3.7-flash');
   assert.equal(fixture.calls.length, 0);
   assert.equal(fixture.state.confirmations.length, 0);
   const result = await client.callTool({ name: 'summarize_text', arguments: { text: 'offline fixture' } });

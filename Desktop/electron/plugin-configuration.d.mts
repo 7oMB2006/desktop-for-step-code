@@ -8,6 +8,6 @@ export function parseConfigurationSchema(value: unknown): PluginConfigurationSch
 export class PluginConfigurationStore {
   constructor(root: string);
   read(descriptor: ConfigurationDescriptor, scope?: PackageReadScope): Promise<PluginConfiguration>;
-  save(descriptor: ConfigurationDescriptor, input: PluginConfigurationInput): Promise<PluginConfiguration>;
+  save(descriptor: ConfigurationDescriptor, input: PluginConfigurationInput, hostSelection?: string): Promise<PluginConfiguration>;
   revoke(id: string): Promise<void>;
 }

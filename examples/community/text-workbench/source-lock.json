@@ -1,14 +1,14 @@
 {
   "format": "local-sha256-v1",
   "plugin": "text-workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "published": false,
   "gitCommit": null,
   "files": [
     {
       "path": "CHANGELOG.md",
-      "size": 334,
-      "sha256": "2689bc4aaf679613b88e3bd8b2eea8fc1662687adb4ae3194388f4a6d6b708b5"
+      "size": 659,
+      "sha256": "4d256efadc5ede42ca43b1571aaf4250722754157d40f842ce11c8dfd465a8c3"
     },
     {
       "path": "LICENSE",
@@ -17,8 +17,8 @@
     },
     {
       "path": "README.md",
-      "size": 691,
-      "sha256": "232b098a7021f07e61d9f0ecdf60d0841ac3f2d558a6bbd408c7724263b4d456"
+      "size": 936,
+      "sha256": "59b3755085dab9b142f20e10a5953b702e6c171124e787242bb5f7c03e24a385"
     },
     {
       "path": "assets/icon.png",
@@ -32,8 +32,8 @@
     },
     {
       "path": "dfsc.plugin.json",
-      "size": 366,
-      "sha256": "59338741c09a788a0d63dd266f150d27e6921e99a1d5d2bd299b8f638528c1db"
+      "size": 537,
+      "sha256": "8a096df1ba1804d5d94b6e6ad19401c471cc0ad372324779584a61ed3b274c36"
     },
     {
       "path": "dfsc.settings.json",
@@ -42,13 +42,68 @@
     },
     {
       "path": "docs/GUIDE.md",
-      "size": 3045,
-      "sha256": "2d219498ca9d4dfc92bc20fc451962e60eee434d52ad4d5b44777827de709726"
+      "size": 4023,
+      "sha256": "0ca30dd1854366332bbf207bbb5237d24758757378be6cc56005977027fe4a3a"
     },
     {
       "path": "docs/SETTINGS.md",
       "size": 1212,
       "sha256": "c42576de057df8c23138d55f088d058c18eafa00ee6cecd76aa592fc88b1caa7"
+    },
+    {
+      "path": "frontend/icon.png",
+      "size": 346,
+      "sha256": "1418cf4198c9d78e83d6278f1f5c68ac150f3f3be92a204a47ca8bae9346a9bb"
+    },
+    {
+      "path": "frontend/index.html",
+      "size": 4302,
+      "sha256": "a40e4c8d7cba62b735e43d44224b28aac6904f5061931b15d4ba40fd24cb936a"
+    },
+    {
+      "path": "frontend/preview.mjs",
+      "size": 3545,
+      "sha256": "d0cc8d6773a54630414a137592eb226fd7a8a8be39bf2c2c0fd562be7b399b7b"
+    },
+    {
+      "path": "frontend/text.mjs",
+      "size": 2965,
+      "sha256": "92884f5018b81855cb2dbc854e82d295cce9957faf3ad5d1bed424964648f043"
+    },
+    {
+      "path": "frontend/vendor/licenses.txt",
+      "size": 60173,
+      "sha256": "b0de6901db0a49bf5670d76f1af2cfd5c604e5d95a39b46a891036e706226ecb"
+    },
+    {
+      "path": "frontend/vendor/list-checks.svg",
+      "size": 381,
+      "sha256": "a16ce6b9645e1ad68bdaff2cfecb1c8417361756aa78757e274fc02b6e2135ad"
+    },
+    {
+      "path": "frontend/vendor/markdown-parser.mjs",
+      "size": 115862,
+      "sha256": "af50acb0c674f891fb9ccaf6e3978c1b53cc43fafabb78d935590a75a4c1f446"
+    },
+    {
+      "path": "frontend/vendor/text-select.svg",
+      "size": 714,
+      "sha256": "afe1326367c1d4a2a47a7efce735b6737a337212a6d6360d6e91666a51e7dca9"
+    },
+    {
+      "path": "frontend/vendor/x.svg",
+      "size": 289,
+      "sha256": "d323a5fa5af8c263562cea32dc37fc2abbb6d975a422aaa1b435b662f5868118"
+    },
+    {
+      "path": "frontend/workbench.css",
+      "size": 8169,
+      "sha256": "3cd2666d3c522f8ed79d53079936a0d6c603dd4bca07439920c86c830ef9c760"
+    },
+    {
+      "path": "frontend/workbench.mjs",
+      "size": 7084,
+      "sha256": "eb7a51510e9a792407f842dc65865eee03a4ba635938e264a5aa74a5edea26e5"
     },
     {
       "path": "server/configuration.mjs",
@@ -57,18 +112,13 @@
     },
     {
       "path": "server/protocol.mjs",
-      "size": 3549,
-      "sha256": "b2fc757000cc0cd4c7cf2da88c6dfcc0e306390cf7bc1f1c4e7bf4bd209420dc"
+      "size": 3559,
+      "sha256": "0bc622ad216dc4313ad1aa48f6851ffe912f57a5fb63cd490ed0672688d47626"
     },
     {
       "path": "server/stdio.mjs",
       "size": 833,
       "sha256": "b759bc47051c7cecd8ed9bbbfb43d9e8bc8ede5976cad1d1c5ed02640c65f4ad"
-    },
-    {
-      "path": "server/text.mjs",
-      "size": 2965,
-      "sha256": "92884f5018b81855cb2dbc854e82d295cce9957faf3ad5d1bed424964648f043"
     },
     {
       "path": "skills/text-workbench/SKILL.md",
@@ -78,7 +128,7 @@
     {
       "path": "step.plugin.json",
       "size": 472,
-      "sha256": "99535eade7a6ee0c28edb19b6b6c29cd9795d3ff52d236641e96b9e263c297d6"
+      "sha256": "6a6088e56273cbae1e1a1050ae0e1d2c0d08597a78bca73b0ab31fc975256cc8"
     }
   ]
 }

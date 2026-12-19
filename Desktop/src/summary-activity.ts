@@ -46,7 +46,7 @@ export function summaryAgents(messages: Message[], busy: boolean, activity?: Bac
         const callId = item.call?.id ?? item.result?.toolCallId;
         const carried = (callId ? callOrigins.get(callId) ?? item.index : item.index) < lastTurn;
         if (carried && !(registered && (status === 'running' || status === 'queued'))) return;
-        records.push({ key: `subagent:${item.key}:${index}`, agent: redactSensitiveText(task.agent),
+        records.push({ key: `subagent:${item.key}:${index}`, agent: task.displayName || redactSensitiveText(task.agent),
           task: redactSensitiveText(task.task), status, carried, target: { type: 'subagent', task } });
       });
     }

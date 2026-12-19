@@ -6,10 +6,14 @@ import { CapabilityGate } from '../electron/capability-gate';
 import type { CapabilityPolicy } from '../electron/capability-policy';
 import { capabilityFailureCode, capabilityFailureDetails } from '../electron/capability-failure.mjs';
 import { CapabilityService } from '../electron/capability-service';
+import { PluginBackground } from '../electron/plugin-background';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
 import { RpcManagementStopError, type RpcProcess } from '../electron/runtime';
 import { pluginWindowMethodAllowed } from '../electron/plugin-window-policy';
-import { removeWorkspace } from '../electron/workspace-management';
+import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, registeredWorkspace, removeWorkspace, sessionProject,
+  workspaceKey } from '../electron/workspace-management';
+import { projectSourceFolders } from '../src/project-source-folders';
+import { DEFAULT_BACKGROUND_OPTIONS } from '../src/custom-background';
 import { resolveTheme } from '../src/theme';
 import { forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 
@@ -22,6 +26,14 @@ function find(predicate: (node: ts.Node) => boolean): ts.Node {
   assert.ok(result);
   return result;
 }
+test('startup awaits the permission store before plugin recovery can revoke grants', () => {
+  const startup = find(node => ts.isCallExpression(node) && node.expression.getText(file) === 'app.whenReady().then');
+  const awaited = (name: string) => find(node => node.pos >= startup.pos && node.end <= startup.end
+    && ts.isAwaitExpression(node) && node.expression.getText(file).startsWith(name));
+  const load = awaited('pluginPolicies.load()');
+  const recover = awaited('capabilityService.recover()');
+  assert.ok(load.end < recover.pos);
+});
 const javascript = (source: string) => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -53,6 +65,7 @@ function mutationFixture(policy: CapabilityPolicy, unsafeFailure = false, mutati
       const cronWakeLaunches = { busy: false };
       const runtimes = { workers: new Map() }, preferences = {}, themePacks = { packs: [] };
       const window = { webContents: { send() {} } }, markCapabilityPhase = () => {};
+      const flushBindingNotifications = () => {};
       ${acquireMutation.getText(file)}
       return { locked: () => settingsMutation, invoke: async args => { ${mutationCase.statements.map(node => node.getText(file)).join('\n')} } };
     `));
@@ -148,6 +161,9 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
     const updateInstalling = false, quitting = false, quitPending = false;
     const capabilityGate = { active: false }, capabilityService = { available: true, runtimeAvailable: true };
     const pluginHosts = { async resumeDeferred() { state.resumes++; } };
+    const flushBindingNotifications = () => {
+      if (settingsMutation) throw new Error('Notifying before releasing settings');
+    };
     const miniChat = { owns: event => event.sender === miniContents && event.senderFrame === miniContents.mainFrame };
     const pluginWindows = undefined;
     const miniMethods = ${miniMethods.initializer!.getText(file)};
@@ -156,6 +172,8 @@ function ipcFixture(handler: (method: string, args: unknown[], surface: 'main' |
     const rendererGenerations = { get: () => state.generation };
     const miniNavigation = { get busy() { return state.miniBusy; } };
     const runtimes = { workers: new Map() }, selectedRuntime = () => undefined, text = value => value;
+    const coldNavigations = new Map();
+    const detachColdNavigation = surface => coldNavigations.delete(surface);
     const composers = { submit: async (_receipt, _owner, execute) => { state.submissions++; return execute(); } };
     const canApplyProviders = () => true;
     const diagnoseCapabilityMutation = async (_method, _input, action) => {
@@ -182,6 +200,7 @@ test('actual main passive capability reads never trigger pending provider applic
   const f = ipcFixture();
   for (const method of [
     'capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginChoosePath', 'pluginWindowOpen',
+    'pluginFrontend', 'browserLayout', 'pluginSidebarList', 'pluginSidebarLayout',
     'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
     'themeScene', 'themePoster', 'themeImage',
     'customBackgroundState', 'customBackgroundImage', 'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove',
@@ -243,6 +262,17 @@ test('Hook preload forwards only to current main IPC and blocks writes during tr
   assert.equal(f.state.resumes, 0);
 });
 
+test('project source editing stays main-only and does not apply pending provider settings', async () => {
+  const f = ipcFixture();
+  for (const method of ['editProjectSources', 'chooseProjectSourceFolder', 'saveProjectSources']) {
+    assert.equal(await f.read(method), method);
+    await assert.rejects(f.miniRead(method), /Return to the main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+  }
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
+});
+
 function hookWorkspaceWriteFixture() {
   const functions = ['queuePreferenceWrite', 'persistPreferences', 'savePreferences', 'editWorkspaceMembership',
     'saveWorkspacePreferences', 'withHookWorkspaceChange', 'retireHookWorkspace',
@@ -276,6 +306,7 @@ function hookWorkspaceWriteFixture() {
     let transition = false, startupWorkspaceIssue, startupError;
     const deletingArchived = false, sessionDraft = undefined, sessionNavigation = { busy: false }, miniNavigation = { busy: false };
     const cronWakeLaunches = { hasWorkspace: () => false }, text = value => value, pathKey = value => value;
+    const primaryWorkspace = value => value, cachedSessions = () => [];
     const preferencesFile = 'preferences.json', runtimes = { workers };
     const samePath = async (left, right) => left === right, externallyOwned = () => false;
     const taskHookWorkspaces = { required: worker => worker.cwd.startsWith('task/'), parent: worker => worker.project };
@@ -344,6 +375,115 @@ test('actual workspace removal rebinds a late resident before publishing and rev
     ['forget-declarative', 'project-ref', ['other-project']], ['forget-runtime', 'project-ref', ['other-project']],
     ['resume', 'resident'], ['opened', 'resident', false], ['resume', 'late-task'], ['resume', 'late'], ['opened', 'late', false],
   ]);
+});
+
+test('actual source-folder save protects the original primary only for surviving isolated conversations', async () => {
+  const guard = find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'projectPrimaryHasTaskSessions');
+  const save = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'saveProjectSources') as ts.CaseClause;
+  const create = new Function('bindings', 'workers', 'history', 'events', javascript(`
+    const original = { primary: 'project', additional: ['extra'] };
+    const edit = { project: 'project' };
+    let projectSourceEdit = edit, startupWorkspaceIssue, transition = false;
+    let preferences = { workspaces: ['project'], workspaceSourceFolders: { project: original } };
+    const quitting = false, quitPending = false, deletingArchived = false, settingsMutation = false;
+    const creatingDrafts = new Set(), pathKey = value => value, isChildSession = id => id.startsWith('child');
+    const requireProjectSourceEdit = () => edit, sourceFoldersInput = value => value, projectSourceFolders = () => original;
+    const otherProjectUsesPrimary = () => false, isPrivateSourceFolder = () => false, isAvailableSourceFolder = async () => true;
+    const taskWorkspaces = { async associations() { events.push('bindings'); return bindings; } };
+    const admin = { async request(method) { events.push(method); return history; } };
+    const runtimes = { workers };
+    const editWorkspaceMembership = async action => { events.push('locked'); return action(); };
+    const saveWorkspacePreferences = async update => { events.push('save'); preferences = update(preferences); };
+    const retireHookWorkspace = async (_path, update) => { events.push('retire'); await saveWorkspacePreferences(update); };
+    const emit = event => events.push(event.type);
+    ${guard.getText(file)}
+    return async (...args) => { ${save.statements.map(statement => statement.getText(file)).join('\n')} };
+  `));
+  const bindings = new Map([
+    ['bound-task', { project: 'project', path: 'managed/task' }],
+    ['child-task', { project: 'project', path: 'managed/child' }],
+    ['other-task', { project: 'another', path: 'managed/other' }],
+  ]);
+  const promote = { primary: 'extra', additional: ['project'] };
+  const live = { state: { sessionId: 'bound-task' }, cwd: 'managed/task' };
+  for (const [workers, history, readsHistory] of [
+    [[live], [], false],
+    [[], [{ id: 'bound-task', cwd: 'managed/task' }], true],
+  ] as const) {
+    const events: string[] = [];
+    await assert.rejects(create(bindings, workers, history, events)('editor', promote), /project-folders:task-workspaces/);
+    assert.deepEqual(events, ['locked', 'bindings', ...(readsHistory ? ['sessions'] : [])]);
+  }
+
+  const events: string[] = [];
+  const ordinary = { id: 'bound-task', cwd: 'project' }; // An unrelated history must not revive a stale binding.
+  const child = { id: 'child-task', cwd: 'managed/child' };
+  const other = { id: 'other-task', cwd: 'managed/other' };
+  const allowed = await create(bindings, [], [ordinary, child, other], events)('editor', promote);
+  assert.deepEqual(allowed.workspaceSourceFolders.project, promote);
+  assert.deepEqual(events, ['locked', 'bindings', 'sessions', 'retire', 'save', 'desktop_preferences']);
+
+  events.length = 0;
+  const removeExtra = await create(bindings, [live], [], events)('editor', { primary: 'project', additional: [] });
+  assert.deepEqual(removeExtra.workspaceSourceFolders, {});
+  assert.deepEqual(events, ['locked', 'save', 'desktop_preferences']);
+});
+
+test('opening a legacy workspace alias normalizes registration while configured project keys stay stable', async () => {
+  const methods = ['connect', 'projectForDirectory', 'sessionWorkspacePath', 'assignSessionProject']
+    .map(name => find(node => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(file));
+  const open = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'workspace') as ts.CaseClause;
+  const create = new Function('preferences', 'alias', 'duplicate', 'canonical', 'helpers', javascript(`
+    const { canonicalizeWorkspaceAliases, registeredWorkspace, sessionProject, nextHookWorkspaceGenerations,
+      projectSourceFolders, workspaceKey: pathKey } = helpers;
+    const primaryWorkspace = path => projectSourceFolders(preferences, path, process.platform).primary;
+    const workspaceDirectory = async path => path === alias || path === duplicate ? canonical : path;
+    const realpath = workspaceDirectory;
+    const samePath = async (a, b) => await realpath(a) === await realpath(b);
+    const isTaskWorktreePath = () => false, isIndependentPath = () => false, text = value => value;
+    let generations = new Map([[pathKey(alias), 'original-generation']]), transition = false, status;
+    const runtimes = { open: async (_node, _entry, cwd) => ({ cwd, state: { sessionId: 'new' } }), recycle: async () => {} };
+    const capabilityService = { recover: async () => {} }, selectRuntime = () => {}, savePreferences = async () => {};
+    const editWorkspaceMembership = action => action();
+    const saveWorkspacePreferences = async (update, change) => {
+      preferences = update(preferences);
+      generations = nextHookWorkspaceGenerations(generations, preferences.workspaces, change);
+    };
+    const authEnvironment = () => ({}), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
+    const snapshot = async worker => ({
+      preferences: { ...preferences, workspace: worker.cwd },
+      projectPath: sessionProject(preferences, worker.state.sessionId, worker.cwd),
+      generations,
+    });
+    ${methods.join('\n')}
+    return async (args, surface = 'main') => { ${open.statements.map(statement => statement.getText(file)).join('\n')} };
+  `));
+  const alias = '/project-link', duplicate = '/another-project-link', canonical = '/real-project', other = '/other';
+  const initial = { workspaces: [alias, other, duplicate], workspace: alias, workspaceNames: { [alias]: 'My project' },
+    pinnedWorkspaces: [alias, duplicate], collapsedWorkspaces: [duplicate, '__independent__'],
+    workspaceSessionProjects: { old: duplicate, independent: null }, workspaceSessionRedirects: { moved: alias } };
+  const helpers = { canonicalizeWorkspaceAliases, registeredWorkspace, sessionProject, nextHookWorkspaceGenerations,
+    projectSourceFolders, workspaceKey };
+  const opened = await create(initial, alias, duplicate, canonical, helpers)([alias]);
+  assert.equal(opened.preferences.workspace, canonical);
+  assert.deepEqual(opened.preferences.workspaces, [canonical, other]);
+  assert.deepEqual(opened.preferences.workspaceNames, { [canonical]: 'My project' });
+  assert.deepEqual(opened.preferences.pinnedWorkspaces, [canonical]);
+  assert.deepEqual(opened.preferences.collapsedWorkspaces, [canonical, '__independent__']);
+  assert.deepEqual(opened.preferences.workspaceSessionProjects, { old: canonical, independent: null });
+  assert.deepEqual(opened.preferences.workspaceSessionRedirects, { moved: canonical });
+  assert.equal(opened.projectPath, canonical);
+  assert.equal(opened.generations.get(canonical), 'original-generation');
+
+  const configured = { ...initial, workspaceSourceFolders: { [alias]: { primary: canonical, additional: [other] } } };
+  const withSources = await create(configured, alias, duplicate, canonical, helpers)([alias]);
+  assert.deepEqual(withSources.preferences.workspaces, initial.workspaces);
+  assert.deepEqual(withSources.preferences.workspaceSourceFolders, configured.workspaceSourceFolders);
+  assert.equal(withSources.preferences.workspace, canonical);
+  assert.equal(withSources.projectPath, alias);
+  assert.equal(withSources.generations.get(alias), 'original-generation');
 });
 
 test('skill read IPC stays passive and inaccessible to MiniChat and untrusted frames', async () => {
@@ -420,6 +560,105 @@ test('plugin reload IPC stays main-only and does not dispatch from MiniChat or u
   assert.equal(calls.length, 5);
 });
 
+test('plugin frontend and dock IPC are only dispatched from the trusted main frame', async () => {
+  const calls: unknown[] = [];
+  const f = ipcFixture((method, args, surface) => { calls.push([method, args, surface]); });
+  const request = { action: 'list', ref: 'installed-plugin' };
+  const methods: [string, unknown[]][] = [
+    ['pluginFrontend', [request]], ['pluginSidebarList', []], ['pluginSidebarLayout', [null, 0]],
+    ['pluginSidebarPermissions', ['guest', 1]], ['pluginSidebarDismissHost', ['guest', 1]],
+  ];
+  for (const [method, args] of methods) {
+    await assert.rejects(f.miniRead(method, ...args), /main window/);
+    await assert.rejects(f.untrustedRead(method), /Untrusted sender/);
+    assert.equal(pluginWindowMethodAllowed(method, args, 'plugin-ref'), false);
+    await f.read(method, ...args);
+  }
+  assert.deepEqual(calls, methods.map(([method, args]) => [method, args, 'main']));
+  assert.equal(f.state.applications, 0);
+  assert.equal(f.state.resumes, 0);
+});
+
+test('actual frontend launcher rechecks replacement, renderer, and conversation ownership after verification', async () => {
+  const clause = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
+    && node.expression.text === 'pluginFrontend') as ts.CaseClause;
+  const replacement = find(node => ts.isPropertyAssignment(node)
+    && node.name.getText(file) === 'beforeFrontendReplacement') as ts.PropertyAssignment;
+  const create = new Function('capabilityService', 'capabilityFailureCode', 'pluginFrontends', 'window', 'pluginSidebar', 'state',
+    'pluginBackground', javascript(`
+    const quitting = false, quitPending = false, settingsMutation = false, updateInstalling = false;
+    const rendererGenerations = { get: () => state.generation };
+    const capabilityGate = { get active() { return state.busy; } };
+    const frontendAttachment = () => undefined;
+    const pluginFrontendIpc = { replacement: id => state.retired.push(id) };
+    const pluginPolicies = { revoke: async id => state.revoked.push(id) };
+    return {
+      invoke: async (surface, args) => { ${clause.statements.map(statement => statement.getText(file)).join('\n')} },
+      replace: ${replacement.initializer.getText(file)},
+    };
+  `));
+  const request = { action: 'open', ref: 'installed-plugin', entry: 'workbench', surface: 'sidebar', context: 7 };
+  for (const change of ['none', 'replacement', 'navigation', 'renderer', 'mutation']) {
+    const state = { generation: 1, context: 7, busy: false, retired: [] as string[], revoked: [] as string[] };
+    const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified',
+      plugin: 'Sample', entry: { id: request.entry, title: 'Workbench' } };
+    const pluginBackground = new PluginBackground(() => {});
+    pluginBackground.set({ pluginId: target.pluginId, current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, async dispose() {} }, DEFAULT_BACKGROUND_OPTIONS);
+    let release!: (value: typeof target) => void;
+    const verified = new Promise<typeof target>(resolve => { release = resolve; });
+    const window = { webContents: { id: 1 }, isDestroyed: () => false }, sidebar = {};
+    let reads = 0, launches = 0, recheck: (() => boolean) | undefined;
+    const runtime = {
+      revision: 0,
+      invalidate(id: string) {
+        assert.equal(id, target.pluginId);
+        this.revision++;
+      },
+      open(result: unknown, surface: string, parent: unknown, current: () => boolean, destination: unknown) {
+        assert.equal(result, target);
+        assert.equal(surface, 'sidebar');
+        assert.equal(parent, window);
+        assert.equal(destination, sidebar);
+        launches++;
+        recheck = current;
+        return 'opened';
+      },
+    };
+    const f = create({ async frontendTarget(ref: string, entry: string) {
+      assert.equal(ref, request.ref);
+      assert.equal(entry, request.entry);
+      reads++;
+      return verified;
+    } }, capabilityFailureCode, runtime, window, {
+      assertContext(context: number) { if (context !== state.context) throw new Error('capability:frontend-context'); },
+      sidebar: () => sidebar,
+    }, state, pluginBackground);
+    const opening = f.invoke('main', [request]);
+    assert.equal(reads, 1, change);
+    if (change === 'replacement') await f.replace(target.pluginId);
+    if (change === 'navigation') state.context++;
+    if (change === 'renderer') state.generation++;
+    if (change === 'mutation') state.busy = true;
+    release(target);
+    if (change === 'none') {
+      assert.equal(await opening, 'opened');
+      assert.equal(launches, 1);
+      assert.equal(recheck?.(), true);
+      await f.replace(target.pluginId);
+      assert.deepEqual(state.revoked, [target.pluginId]);
+      assert.deepEqual(state.retired, [target.pluginId], 'Broker retirement is part of the replacement boundary');
+      assert.equal(recheck?.(), false, 'native launch must also be able to detect a late replacement');
+    } else {
+      await assert.rejects(opening, change === 'navigation' ? /capability:frontend-context/ : /capability:stale/);
+      assert.equal(launches, 0, change);
+    }
+    assert.equal(Boolean(pluginBackground.state()), change !== 'none' && change !== 'replacement');
+    pluginBackground.clear();
+    await pluginBackground.drain();
+  }
+});
+
 function deleteSessionFixture() {
   const clause = find(node => ts.isCaseClause(node) && ts.isStringLiteral(node.expression)
     && node.expression.text === 'deleteSession') as ts.CaseClause;
@@ -428,18 +667,23 @@ function deleteSessionFixture() {
   let entered!: () => void, confirm!: () => void;
   const dialogEntered = new Promise<void>(resolve => { entered = resolve; });
   const confirmation = new Promise<void>(resolve => { confirm = resolve; });
-  const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[],
+  const state = { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [] as string[], discardedDockOwners: [] as string[],
     usagePrepared: false, usageEvicted: [] as string[] };
-  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', javascript(`
+  const create = new Function('state', 'confirmation', 'entered', 'sessionLabels', 'forgetSessionLabels', 'forgetSessionWorkspace', javascript(`
     let settingsMutation = false, transition = false;
-    const deletingArchived = false, preferences = { language: 'en', sessionLabels }, miniView = {}, window = {};
+    const deletingArchived = false, miniView = {}, window = {};
+    const preferences = { language: 'en', sessionLabels,
+      workspaceSessionProjects: { saved: '/shop', other: '/another-project' },
+      workspaceSessionRedirects: { saved: '/shop-client', other: '/another-folder' } };
     const worker = { id: 'background', state: { sessionId: 'saved' }, mutating: false, operations: 0 };
+    let retiring = false;
     const runtimes = { workers: new Map([[worker.id, worker]]),
+      assertSessionReleased() { if (retiring) throw new Error('capability:runtime-cleanup-unconfirmed'); },
       async assertIdle() {}, async remove() { state.removes++; } };
     const text = value => value, listSessions = async () => [{ id: 'saved', path: 'saved.jsonl' }];
-    let sessionCatalog = [{ id: 'saved' }], savedLabels;
+    let sessionCatalog = [{ id: 'saved' }], savedPreferences;
     const sessionLabelWrites = Promise.resolve();
-    const savePreferences = async () => { savedLabels = preferences.sessionLabels; };
+    const savePreferences = async () => { savedPreferences = structuredClone(preferences); };
     const externallyOwned = () => false;
     const cronWakeLaunches = new Set();
     const ${cronGuard.getText(file)};
@@ -459,15 +703,21 @@ function deleteSessionFixture() {
       if (!state.trashed) throw new Error('browser owner discarded before session deletion');
       state.discardedBrowserOwners.push(owner);
     } };
+    const pluginSidebar = { discard(owner) {
+      if (!state.trashed) throw new Error('dock owner discarded before session deletion');
+      state.discardedDockOwners.push(owner);
+    } };
     const workflowBindings = { async remove() {} }, usageEstimates = { evict(id) { state.usageEvicted.push(id); } };
     return { worker, lock: () => { settingsMutation = true; }, replace: () => runtimes.workers.set(worker.id, { ...worker }),
+      retire: () => { runtimes.workers.delete(worker.id); retiring = true; },
       reserveCronOwner: () => cronWakeLaunches.add('saved'),
       failUsage: () => { usageError = true; },
-      savedLabels: () => savedLabels,
+      savedLabels: () => savedPreferences?.sessionLabels,
+      savedPreferences: () => savedPreferences,
       invoke: async () => { const args = ['saved']; ${clause.statements.map(node => node.getText(file)).join('\n')} } };
   `));
   const labels = normalizeSessionLabels({ bySession: { saved: ['resume'], other: ['status-red'] } });
-  return { ...create(state, confirmation, entered, labels, forgetSessionLabels), state, confirm, dialogEntered };
+  return { ...create(state, confirmation, entered, labels, forgetSessionLabels, forgetSessionWorkspace), state, confirm, dialogEntered };
 }
 
 test('actual deletion refuses the update lock before prompting and rechecks it after confirmation', async () => {
@@ -496,7 +746,10 @@ test('actual deletion refuses the update lock before prompting and rechecks it a
   assert.equal(ready.state.trashed, 1);
   assert.deepEqual(ready.state.usageEvicted, ['saved']);
   assert.deepEqual(ready.state.discardedBrowserOwners, ['session:saved']);
+  assert.deepEqual(ready.state.discardedDockOwners, ['session:saved']);
   assert.deepEqual(ready.savedLabels().bySession, { other: ['status-red'] });
+  assert.deepEqual(ready.savedPreferences().workspaceSessionProjects, { other: '/another-project' });
+  assert.deepEqual(ready.savedPreferences().workspaceSessionRedirects, { other: '/another-folder' });
 });
 
 test('actual deletion preserves the conversation when usage history cannot be prepared', async () => {
@@ -509,6 +762,7 @@ test('actual deletion preserves the conversation when usage history cannot be pr
   assert.equal(f.state.removes, 0);
   assert.equal(f.state.trashed, 0);
   assert.deepEqual(f.state.usageEvicted, []);
+  assert.deepEqual(f.state.discardedDockOwners, []);
   assert.equal(f.savedLabels(), undefined);
 });
 
@@ -516,7 +770,7 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   const initial = deleteSessionFixture();
   initial.reserveCronOwner();
   await assert.rejects(initial.invoke(), /preparing a scheduled task/);
-  assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [],
+  assert.deepEqual(initial.state, { dialogs: 0, removes: 0, trashed: 0, discardedBrowserOwners: [], discardedDockOwners: [],
     usagePrepared: false, usageEvicted: [] });
 
   const during = deleteSessionFixture();
@@ -525,8 +779,23 @@ test('actual deletion checks a Cron wake reservation before and after asking for
   during.reserveCronOwner();
   during.confirm();
   await assert.rejects(pending, /preparing a scheduled task/);
-  assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [],
+  assert.deepEqual(during.state, { dialogs: 1, removes: 0, trashed: 0, discardedBrowserOwners: [], discardedDockOwners: [],
     usagePrepared: false, usageEvicted: [] });
+});
+
+test('actual deletion cannot trash history while a hidden runtime is retiring', async () => {
+  const initial = deleteSessionFixture();
+  initial.retire();
+  await assert.rejects(initial.invoke(), /runtime-cleanup-unconfirmed/);
+  assert.equal(initial.state.dialogs, 0);
+
+  const during = deleteSessionFixture();
+  const pending = during.invoke();
+  await during.dialogEntered;
+  during.retire();
+  during.confirm();
+  await assert.rejects(pending, /runtime-cleanup-unconfirmed/);
+  assert.equal(during.state.trashed, 0);
 });
 
 test('actual snapshot does not query a transport while an update owns its mutation', async () => {
@@ -838,18 +1107,23 @@ for (const exitConfirmed of [true, false]) {
     await assert.rejects(service.initialize(), /management-committed/);
     let settle!: () => void;
     const settled = new Promise<void>(resolve => { settle = resolve; });
-    const create = new Function('capabilityService', 'settle', javascript(`
+    const create = new Function('capabilityService', 'settle', 'pluginBackground', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = false;
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
-      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], externalShutdowns: 0,
-        externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0 };
+      const state = { quits: 0, errors: 0, prevented: 0, diagnostics: [], messages: [], detached: [], externalShutdowns: 0,
+        externalFlushes: 0, hooksDisposals: 0, hookRuntimeDisposals: 0, frontendsClosed: 0 };
+      const coldSubmissions = { count: 0 };
+      const detachColdNavigation = surface => state.detached.push(surface);
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
-      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop, network = stop;
+      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop, network = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
+      const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
+      const frontendBroker = { invalidate() {} };
       const capabilityGate = { async whenIdle() {} };
+      const runtimeExecution = undefined;
       const btwUsageLedger = stop;
       const externalConnectors = { async shutdown() { state.externalShutdowns++; } };
       const externalTasks = { async flush() { state.externalFlushes++; } };
@@ -866,16 +1140,18 @@ for (const exitConfirmed of [true, false]) {
         quitting: () => quitting, pending: () => quitPending,
       };
     `));
-    const f = create(service, settle);
+    const f = create(service, settle, new PluginBackground(() => {}));
     f.start();
     await settled;
     assert.equal(f.state.prevented, 1);
+    assert.deepEqual(f.state.detached, ['main', 'mini']);
     assert.equal(f.state.quits, exitConfirmed ? 1 : 0);
     assert.equal(f.state.errors, exitConfirmed ? 0 : 1);
     assert.deepEqual(f.state.diagnostics, exitConfirmed ? [] : [{ kind: 'quit-failure', stage: 'services' }]);
     if (!exitConfirmed) assert.match(f.state.messages[0], /退出未完成/);
     assert.equal(f.state.externalShutdowns, 1);
     assert.equal(f.state.externalFlushes, exitConfirmed ? 1 : 0);
+    assert.equal(f.state.frontendsClosed, 1);
     assert.equal(f.state.hooksDisposals, exitConfirmed ? 1 : 0);
     assert.equal(f.state.hookRuntimeDisposals, exitConfirmed ? 1 : 0);
     assert.equal(f.quitting(), exitConfirmed);
@@ -889,21 +1165,44 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
   test(`actual before-quit ${duringStartup ? 'during startup' : 'in workspace'} waits for the capability writer before ${failExternalShutdown ? 'reporting external shutdown failure' : 'stopping services'}`, { timeout: 10000 }, async () => {
     const gate = new CapabilityGate(), events: string[] = [];
     let release!: () => void, finished!: () => void, disposeStarted!: () => void, finishDisposal!: () => void;
+    let startFlush!: () => void, finishFlush!: () => void, finishBackground!: () => void, startBackground!: () => void;
     const writing = new Promise<void>(resolve => { release = resolve; });
     const settled = new Promise<void>(resolve => { finished = resolve; });
     const disposing = new Promise<void>(resolve => { disposeStarted = resolve; });
     const disposal = new Promise<void>(resolve => { finishDisposal = resolve; });
+    const flushStarted = new Promise<void>(resolve => { startFlush = resolve; });
+    const flushFinished = new Promise<void>(resolve => { finishFlush = resolve; });
+    const backgroundCleanupStarted = new Promise<void>(resolve => { startBackground = resolve; });
+    const backgroundCleanup = new Promise<void>(resolve => { finishBackground = resolve; });
+    const pluginBackground = new PluginBackground(() => {});
+    pluginBackground.set({ pluginId: 'sample', current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, async dispose() {
+        events.push('background-cleanup-started');
+        startBackground();
+        await backgroundCleanup;
+        events.push('background-cleanup-finished');
+      } }, DEFAULT_BACKGROUND_OPTIONS);
+    const runtimeExecution = { async flush() {
+      events.push('runtime-execution-flushing');
+      startFlush();
+      await flushFinished;
+      events.push('runtime-execution-flushed');
+    } };
     const operation = gate.run(async () => { await writing; events.push('write-finished'); });
     const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
-      'disposeStarted', 'disposal', javascript(`
+      'disposeStarted', 'disposal', 'runtimeExecution', 'pluginBackground', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
+      const detached = [], coldSubmissions = { count: 0 };
+      const detachColdNavigation = surface => detached.push(surface);
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
-      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, admin = stop;
+      const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop;
       const network = { async stop() { events.push('network-stopped'); } };
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
+      const pluginFrontends = { invalidate() { events.push('frontends-closed'); } }, pluginSidebar = undefined;
+      const frontendBroker = { invalidate() { events.push('frontend-requests-invalidated'); } };
       const btwUsageLedger = { async flush() { events.push('btw-usage-flushed'); } };
       const capabilityService = { async stop() { events.push('service-stopped'); } };
       const externalConnectors = { async shutdown() {
@@ -925,26 +1224,40 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
       const emit = () => { events.push('error'); finished(); };
       const app = { quit() { events.push('quit'); finished(); } };
       const handler = ${beforeQuit.arguments[1].getText(file)};
-      return { start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
+      return { detached, start: () => handler({ preventDefault() {} }), pending: () => quitPending, quitting: () => quitting,
         restarting: () => restartAfterStartupQuit };
     `));
-    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal);
+    const f = create(gate, events, finished, failExternalShutdown, duringStartup, disposeStarted, disposal, runtimeExecution, pluginBackground);
     f.start();
     assert.equal(f.pending(), true);
+    assert.deepEqual(f.detached, ['main', 'mini'], 'Close cold navigation on both surfaces before draining the writer');
     await Promise.resolve();
     assert.equal(events.length, 0, 'No service may stop while a capability write is pending');
     release();
+    try {
+      await Promise.race([backgroundCleanupStarted, settled]);
+      assert.equal(pluginBackground.state(), undefined);
+      assert.deepEqual(events, ['write-finished', 'background-cleanup-started', 'frontend-requests-invalidated'],
+        'Window and service shutdown must wait for the revoked background to finish cleaning up');
+    } finally { finishBackground(); }
     if (!failExternalShutdown) {
+      try {
+        await Promise.race([flushStarted, disposing, settled]);
+        assert.ok(events.includes('runtime-execution-flushing'));
+        assert.equal(events.includes('external-flushed'), false, 'Persistence must wait for the runtime execution setting');
+      } finally { finishFlush(); }
       await Promise.race([disposing, settled]);
       assert.ok(events.includes('hook-runtime-disposing'));
       assert.equal(events.includes('quit'), false, 'Hook runtime disposal must finish before quit');
       finishDisposal();
     }
     await Promise.all([operation, settled]);
+    const backgroundEvents = ['write-finished', 'background-cleanup-started', 'frontend-requests-invalidated', 'background-cleanup-finished'];
     assert.deepEqual(events, failExternalShutdown
-      ? ['write-finished', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
+      ? [...backgroundEvents, 'frontends-closed', 'external-stopped', ...(duringStartup ? ['startup-failed:STOP_FAILED'] : []),
         'quit-failure:external-connectors', 'error']
-      : ['write-finished', 'external-stopped', 'service-stopped', 'network-stopped', 'external-flushed', 'btw-usage-flushed',
+      : [...backgroundEvents, 'frontends-closed', 'external-stopped', 'service-stopped', 'network-stopped', 'runtime-execution-flushing',
+        'runtime-execution-flushed', 'external-flushed', 'btw-usage-flushed',
         'hook-runtime-disposing', 'hooks-disposed', 'hook-runtime-disposed', 'quit']);
     assert.equal(f.pending(), !failExternalShutdown);
     assert.equal(f.quitting(), !failExternalShutdown);

@@ -28,7 +28,17 @@ export interface StoredBackgroundState {
 
 export interface CustomBackgroundState extends StoredBackgroundState {
   available: boolean;
+  plugin?: PluginBackgroundState;
 }
+
+export interface PluginBackgroundState {
+  revision: string;
+  kind: 'image' | 'video';
+  title: string;
+  options: BackgroundOptions;
+}
+
+export const workspaceBackgroundScheme = 'dfsc-workspace-media';
 
 export const DEFAULT_BACKGROUND_OPTIONS: Readonly<BackgroundOptions> = Object.freeze({
   enabled: false,

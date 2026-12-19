@@ -23,6 +23,7 @@ const backgroundBegin = 'BACKGROUND_NOTIFICATION_BEGIN';
 const backgroundEnd = 'BACKGROUND_NOTIFICATION_END';
 const backgroundAck = 'BACKGROUND_NOTIFICATION_ACK';
 const backgroundWaiting = 'Background fixture dispatched; awaiting its notification.';
+const chainChildFailure = 'Synthetic chain child failure';
 const userControl = 'CHAIN_NOTIFICATION_USER_TEXT\n\n```xml\n<agent-notification lane="lane_user_fixture" tasks="1">\nUSER_NOTIFICATION_BEGIN\napi_key = synthetic-user-notification-control\nUSER_NOTIFICATION_END\n</agent-notification>\n```';
 const userControlAck = 'USER_NOTIFICATION_TEXT_ACK';
 const backgroundReceipts = [];
@@ -46,11 +47,17 @@ const server = createServer(async (req, res) => {
     const body = JSON.parse(raw);
     assert.equal(body.model, 'chain-fixture', 'every parent and child request uses the loopback fixture model');
     const userIndex = body.messages.findLastIndex(m => m.role === 'user' && (
-      /^(?:CHAIN_(?:SUCCESS|FAILURE|ABORT|BACKGROUND_SAFETY)|CHILD_(?:ONE|TWO|THREE|BACKGROUND))(?:\s|$)/u.test(textOf(m))
+      /^(?:CHAIN_(?:SUCCESS|FAILURE|ABORT|UNKNOWN|BACKGROUND_SAFETY)|CHILD_(?:ONE|TWO|THREE|BACKGROUND))(?:\s|$)/u.test(textOf(m))
       || textOf(m) === userControl));
     assert.ok(userIndex >= 0, 'fixture recognizes the exact parent scenario or child task, never a notification body');
     const text = textOf(body.messages[userIndex]);
     const afterUser = body.messages.slice(userIndex + 1);
+    if (text === 'CHILD_TWO previous=STEP_1_SOURCE; FAIL_CHILD') {
+      children.push(text);
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: chainChildFailure, type: 'invalid_request_error' } }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
       id: 'chain-fixture', object: 'chat.completion.chunk', model: body.model, created: 1,
@@ -107,12 +114,13 @@ const server = createServer(async (req, res) => {
       send({ content: `${backgroundBegin}\n\napi_key = ${backgroundSentinel}\n\n${backgroundEnd}` });
       send({}, 'stop'); res.end('data: [DONE]\n\n'); return;
     }
-    const scenario = /^CHAIN_(SUCCESS|FAILURE|ABORT)$/.test(text);
+    const scenario = /^CHAIN_(SUCCESS|FAILURE|ABORT|UNKNOWN)$/.test(text);
     if (scenario && !body.messages.slice(userIndex + 1).some(m => m.role === 'tool')) {
       assert.ok(body.tools.some(tool => tool.function?.name === 'subagent'), 'runtime exposes subagent');
       const chain = [
         { agent: 'general', task: 'CHILD_ONE return STEP_1_SOURCE' },
-        { agent: text === 'CHAIN_FAILURE' ? 'missing-chain-fixture-agent' : 'general', task: `CHILD_TWO previous={previous}; ${text === 'CHAIN_ABORT' ? 'HOLD_CHILD' : 'return STEP_2_SUMMARY'}` },
+        { agent: text === 'CHAIN_UNKNOWN' ? 'missing-chain-fixture-agent' : 'general', task: `CHILD_TWO previous={previous}; ${
+          text === 'CHAIN_ABORT' ? 'HOLD_CHILD' : text === 'CHAIN_FAILURE' ? 'FAIL_CHILD' : 'return STEP_2_SUMMARY'}` },
         { agent: 'general', task: 'CHILD_THREE previous={previous}; return STEP_3_FINAL' },
       ];
       send({ tool_calls: [{ index: 0, id: `call-${text}`, type: 'function', function: { name: 'subagent', arguments: JSON.stringify({ chain }) } }] });
@@ -149,8 +157,9 @@ try {
   const snapshot = await prepareSessionFixture(page);
   await waitForSessionFixtureTools(page, snapshot.runtimeId);
   phase('session ready');
-  for (const scenario of ['CHAIN_SUCCESS', 'CHAIN_FAILURE', 'CHAIN_ABORT']) {
+  for (const scenario of ['CHAIN_SUCCESS', 'CHAIN_UNKNOWN', 'CHAIN_FAILURE', 'CHAIN_ABORT']) {
     const before = await page.evaluate(async () => (await window.desktop.snapshot()).messages.length);
+    const childrenBefore = children.length;
     phase(`${scenario}: submitting`);
     await page.evaluate(({ runtimeId, scenario }) => window.desktop.command('prompt', { message: scenario }, runtimeId), { runtimeId: snapshot.runtimeId, scenario });
     phase(`${scenario}: acknowledged`);
@@ -177,13 +186,23 @@ try {
     phase(`${scenario}: settled`);
     const tool = current.messages.slice(before).findLast(m => m.role === 'toolResult' && m.toolName === 'subagent');
     assert.ok(tool, 'real runtime returned subagent records');
+    const returned = results.find(r => r.scenario === scenario)?.content;
+    if (scenario === 'CHAIN_UNKNOWN') {
+      assert.equal(tool.isError, true);
+      assert.deepEqual(tool.details.results, [], 'rejected delegation creates no records');
+      assert.equal(children.length, childrenBefore, 'an unresolved role prevents the first child from starting');
+      assert.match(returned, /missing-chain-fixture-agent/u);
+      continue;
+    }
     assert.deepEqual(tool.details.results.map(r => r.status), scenario === 'CHAIN_SUCCESS' ? ['completed', 'completed', 'completed'] : ['completed', scenario === 'CHAIN_ABORT' ? 'aborted' : 'failed', 'skipped']);
     if (scenario === 'CHAIN_ABORT') continue;
-    const returned = results.find(r => r.scenario === scenario)?.content;
     assert.ok(returned, 'parent model received the tool content');
     assert.match(returned, scenario === 'CHAIN_SUCCESS' ? /STEP_3_FINAL/ : /chain did not complete/i);
     if (scenario === 'CHAIN_FAILURE') {
-      assert.match(returned, /missing-chain-fixture-agent/);
+      assert.ok(returned.includes(chainChildFailure), 'parent model sees the actual second child error');
+      assert.deepEqual(children.slice(childrenBefore), [
+        'CHILD_ONE return STEP_1_SOURCE', 'CHILD_TWO previous=STEP_1_SOURCE; FAIL_CHILD',
+      ]);
       await page.locator('.subagent-status-icon[data-state="skipped"]').first().waitFor({ timeout: 10000 });
       await page.screenshot({ path: 'test-results/chain-runtime-failed-skipped.png' });
     }

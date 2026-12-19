@@ -1,8 +1,10 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
-import { cp, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,15 +13,24 @@ import { installationReceipt, packageFingerprint, writeReceipts } from '../elect
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
 
+const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const executablePath = process.env.DESKTOP_VERIFY_EXE && await realpath(process.env.DESKTOP_VERIFY_EXE);
+const resources = executablePath
+  ? resolve(dirname(executablePath), process.platform === 'darwin' ? '../Resources' : 'resources')
+  : desktop;
+const runtimeNode = join(resources, 'runtime', 'node', process.platform === 'win32' ? 'node.exe' : 'node');
+assert.ok(await stat(runtimeNode).then(info => info.isFile(), () => false),
+  `${executablePath ? 'Packaged' : 'Staged'} Node required for the SDK consumer: ${runtimeNode}`);
+
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-host-authorization-')));
 const root = join(profile, 'step-runtime'), directory = join(root, 'plugins', 'host-example');
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT ?? 'test-results/plugin-host-authorization');
 await mkdir(join(root, 'plugins'), { recursive: true });
 await mkdir(output, { recursive: true });
-await cp(resolve('../examples/plugins/sdk-host-starter/plugins/dfsc-host-example'), directory, { recursive: true });
+await cp(resolve(desktop, '../examples/plugins/sdk-host-starter/plugins/dfsc-host-example'), directory, { recursive: true });
 const manifest = JSON.parse(await readFile(join(directory, 'step.plugin.json'), 'utf8'));
-manifest.mcpServers.example.command = resolve('runtime/node', process.platform === 'win32' ? 'node.exe' : 'node');
-manifest.mcpServers.example.args = [resolve('tests/fixtures/host-sdk-proxy.mjs'), 'dist/server.mjs'];
+manifest.mcpServers.example.command = runtimeNode;
+manifest.mcpServers.example.args = [join(desktop, 'tests/fixtures/host-sdk-proxy.mjs'), 'dist/server.mjs'];
 manifest.mcpServers.example.env = { STEPFUN_API_KEY: 'DFSC_INDEPENDENT_PLUGIN', DFSC_TEST_RETAIN_LAUNCH: '1' };
 await writeFile(join(directory, 'step.plugin.json'), JSON.stringify(manifest));
 const receipt = installationReceipt({ name: 'host-example' }, { name: 'local-fixture', kind: 'local', path: profile },
@@ -28,7 +39,7 @@ receipt.state = 'installed';
 await writeReceipts(root, { version: 1, installations: [receipt] });
 await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
 await writeFile(join(root, 'config.toml'),
-  'defaultProvider = "step"\ndefaultModel = "step-5-preview"\n[telemetry]\nenabled = false\n');
+  'defaultProvider = "step"\ndefaultModel = "step-3.7-flash"\n[telemetry]\nenabled = false\n');
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
 
 const keys = { cn: 'isolated-host-account-cn', oversea: 'isolated-host-account-global' };
@@ -36,29 +47,43 @@ let region = 'cn', sequence = 0, phase = 'launch', app, page;
 const errors = [], transportErrors = [], calls = [], chatCalls = [];
 const plainPrompt = 'Reply without the unavailable plugin';
 const plainReply = 'Ordinary chat remains available.';
+const runtimeDateReminder = /^<system-reminder>\nCurrent runtime context\. This snapshot supersedes earlier runtime-context snapshots\.\n(?:Git: the working directory is not inside a git repository\.\n)?Today's date: \d{4}-\d{2}-\d{2}\. Use this date over any earlier date in the system prompt\.\n<\/system-reminder>$/u;
+const messageText = content => typeof content === 'string' ? content
+  : Array.isArray(content) && content.every(part => part.type === 'text') ? content.map(part => part.text).join('\n') : '';
 let heldResponse;
 const server = createServer(async (request, response) => {
+  let check = 'official route';
   try {
     const url = new URL(new URL(request.url, 'http://fixture').searchParams.get('url'));
     assert.ok(['api.stepfun.com', 'api.stepfun.ai'].includes(url.hostname), 'Only official fixture routes are accepted');
+    check = 'account bearer';
     assert.equal(request.headers.authorization, `Bearer ${keys[region]}`);
     response.setHeader('content-type', 'application/json');
     if (url.pathname.endsWith('/models')) {
-      response.end(JSON.stringify({ data: [{ id: 'step-5-preview', name: 'Isolated Step model', context_window: 256000 }] }));
+      response.end(JSON.stringify({ data: [{ id: 'step-3.7-flash', name: 'Isolated Step model', context_window: 256000 }] }));
     } else if (url.pathname.includes('/models/')) {
-      response.end(JSON.stringify({ id: 'step-5-preview', enable_reason: false, reasoning_effort_support_list: ['off'] }));
+      response.end(JSON.stringify({ id: 'step-3.7-flash', enable_reason: false, reasoning_effort_support_list: ['off'] }));
     } else if (url.pathname.endsWith('/accounts')) {
       response.end(JSON.stringify({ object: 'account', type: 'prepaid', balance: 12 }));
     } else {
+      check = 'completion route';
       assert.equal(url.pathname, '/v1/chat/completions');
       assert.equal(url.hostname, region === 'cn' ? 'api.stepfun.com' : 'api.stepfun.ai');
+      check = 'completion payload';
       let raw = '';
       for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 128 * 1024); }
       const body = JSON.parse(raw);
-      assert.equal(body.model, 'step-5-preview');
+      assert.equal(body.model, 'step-3.7-flash');
       if (body.stream === true) {
+        check = 'ordinary chat phase';
         assert.equal(phase, 'ordinary chat after failed plugin startup');
-        assert.match(JSON.stringify(body.messages.at(-1).content), /Reply without the unavailable plugin/);
+        check = 'ordinary chat prompt';
+        const last = body.messages.at(-1);
+        const hasRuntimeDate = last?.role === 'user' && runtimeDateReminder.test(messageText(last.content));
+        const actual = body.messages.at(hasRuntimeDate ? -2 : -1);
+        assert.equal(actual?.role, 'user');
+        assert.ok(messageText(actual.content).includes(plainPrompt));
+        check = 'ordinary chat tool exclusion';
         assert.ok(!body.tools?.some(tool => /dfsc-host-example|host_context|summarize_text/.test(tool.function.name)));
         chatCalls.push({ region });
         response.setHeader('content-type', 'text/event-stream');
@@ -77,7 +102,7 @@ const server = createServer(async (request, response) => {
       else response.end(JSON.stringify({ choices: [{ message: { content: `Isolated summary: ${text}` } }] }));
     }
   } catch {
-    transportErrors.push('Fixture rejected an unexpected route, account or payload');
+    transportErrors.push(`Fixture rejected ${check}`);
     if (!response.headersSent) response.writeHead(500);
     response.end('{}');
   }
@@ -138,19 +163,42 @@ let ref;
 const settings = () => page.evaluate(ref => window.desktop.pluginHostSettings({ ref }), ref);
 const confirmationTitle = '允许插件使用已选额度账户？';
 const confirmation = () => page.getByRole('dialog', { name: confirmationTitle, exact: true });
+const capture = async name => {
+  if (process.env.DESKTOP_ACCEPTANCE_MODE && process.env.DESKTOP_ACCEPTANCE_MODE !== 'background')
+    return page.screenshot({ path: join(output, name) });
+  const png = await app.evaluate(async ({ BrowserWindow }, url) => {
+    const window = BrowserWindow.getAllWindows().find(window => window.webContents.getURL() === url);
+    if (!window || window.isVisible() || window.isFocused()) throw new Error('Expected a hidden authorization window');
+    let timer;
+    try {
+      const image = await Promise.race([
+        window.webContents.capturePage(undefined, { stayHidden: true }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Hidden page capture timed out')), 10000); }),
+      ]);
+      if (image.isEmpty() || window.isVisible() || window.isFocused()) throw new Error('Hidden page capture failed');
+      return image.toPNG().toString('base64');
+    } finally { clearTimeout(timer); }
+  }, page.url());
+  await writeFile(join(output, name), Buffer.from(png, 'base64'));
+};
 const assertPrivate = value => assert.doesNotMatch(JSON.stringify(value),
   /isolated-host-account-|DFSC_INDEPENDENT_PLUGIN|dfsc-launch-v1|DFSC_LAUNCH_CONTEXT|declarationHash|executionHash|"broker"|"token"/);
 try {
-  app = await electron.launch({
-    ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
+  app = await launchDesktopAcceptance(electron, {
+    ...(executablePath ? { executablePath } : { args: [desktop] }),
     env, timeout: 60000,
   });
+  const activePackage = await app.evaluate(({ app }) => ({ packaged: app.isPackaged, resources: process.resourcesPath }));
+  assert.equal(activePackage.packaged, Boolean(executablePath));
+  if (executablePath)
+    assert.equal(relative(await realpath(activePackage.resources), await realpath(resources)), '',
+      'The SDK consumer must use the Node belonging to the launched package');
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(installRuntimeFixturePreload, { preload });
   await app.evaluate(({ BrowserWindow, net, dialog }, { base }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1280, 900);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1280, 900);
     dialog.showMessageBox = async () => ({ response: 1 });
     net.fetch = (input, init) => {
       const url = new URL(String(input));
@@ -173,7 +221,7 @@ try {
   const initial = await settings();
   await page.evaluate(input => window.desktop.pluginSaveHostSettings(input),
     { ref, revision: initial.revision, mode: 'account', accountTicket: initial.account.ticket,
-      models: { 'model.text': 'step-5-preview' } });
+      models: { 'model.text': 'step-3.7-flash' } });
   await page.evaluate(() => window.desktop.newIndependentSession());
   await reloadSession();
   await until(async () => (await settings()).runtime.status === 'connected', 'Actual SDK consumer did not connect');
@@ -216,7 +264,7 @@ try {
   assert.match(await confirmation().innerText(), /开放平台 API（按量计费）.*cn/s);
   assert.match(await confirmation().innerText(), /插件提供的文字.*可能产生按量费用/s);
   assert.deepEqual(calls, []);
-  await page.screenshot({ path: join(output, 'confirmation-cn.png') });
+  await capture('confirmation-cn.png');
   await confirmation().getByRole('button', { name: '取消', exact: true }).click();
   assert.match(JSON.stringify(await result(pending)), /dfsc-host:DENIED/);
   assert.deepEqual(calls, []);
@@ -234,11 +282,18 @@ try {
   assert.deepEqual(calls, []);
   assert.equal((await settings()).runtime.capabilities[0].authorization, 'required');
 
-  mark('approval and same-launch reuse');
-  pending = await tool('summarize_text', 'approved');
+  mark('advance approval from plugin configuration and same-launch reuse');
+  await page.getByRole('button', { name: '插件市场', exact: true }).click();
+  await page.getByRole('button', { name: '配置 DFSC SDK Host Example', exact: true }).click();
+  const authorize = page.getByRole('button', { name: '立即授权：文本', exact: true });
+  await authorize.click();
   await confirmation().waitFor();
+  assert.match(await confirmation().innerText(), /不发起模型请求/);
   assert.deepEqual(calls, []);
   await confirmation().getByRole('button', { name: '确认', exact: true }).click();
+  await page.locator('.pc-host-form').getByText('本次启动已授权', { exact: true }).waitFor();
+  assert.deepEqual(calls, [], 'Advance consent itself must never call the model');
+  pending = await tool('summarize_text', 'approved');
   assert.match(JSON.stringify(await result(pending)), /Isolated summary: approved/);
   assert.equal((await settings()).runtime.capabilities[0].authorization, 'approved');
   assert.match(JSON.stringify(await result(await tool('summarize_text', 'approved-again'))), /Isolated summary: approved-again/);
@@ -280,7 +335,7 @@ try {
   assert.equal(calls.length, 3);
   mark('ordinary chat after failed plugin startup');
   const failedRuntime = await snapshot();
-  const chatModel = failedRuntime.models.find(model => model.provider === 'step' && model.id === 'step-5-preview');
+  const chatModel = failedRuntime.models.find(model => model.provider === 'step' && model.id === 'step-3.7-flash');
   assert.ok(chatModel);
   if (failedRuntime.state.model.provider !== chatModel.provider || failedRuntime.state.model.id !== chatModel.id)
     await page.evaluate(model => window.desktop.command('set_model', { provider: model.provider, modelId: model.id }), chatModel);
@@ -322,17 +377,33 @@ try {
   await confirmation().waitFor();
   assert.match(await confirmation().innerText(), /开放平台 API（按量计费）.*oversea/s);
   assert.equal(calls.length, 3, 'Replacement account is not invoked before its own approval');
-  await page.screenshot({ path: join(output, 'confirmation-oversea.png') });
+  await capture('confirmation-oversea.png');
   await confirmation().getByRole('button', { name: '确认', exact: true }).click();
   assert.match(JSON.stringify(await result(pending)), /Isolated summary: new-account/);
   assert.deepEqual(calls.map(call => call.region), ['cn', 'cn', 'cn', 'oversea']);
   assertPrivate([initial, before, after, replaced, await settings(), await page.locator('body').innerText()]);
   assert.deepEqual(errors, []);
   assert.deepEqual(transportErrors, []);
+  await writeFile(join(output, 'result.json'), JSON.stringify({
+    passed: true, packaged: Boolean(executablePath), platform: process.platform, arch: process.arch,
+    sdkNodeSource: executablePath ? 'package-resources' : 'staged-runtime',
+    denial: true, pendingCancellation: true, inFlightCancellation: true, accountReplacement: true,
+    staleLaunchDenied: true, providerCalls: calls.length, ordinaryChatCalls: chatCalls.length,
+  }, null, 2) + '\n');
   console.log('Production Electron authorization passed: real SDK/native consumer, versioned confirmation and reload restoration, production denial/approval, MCP pending/in-flight cancellation, per-launch reuse and account replacement. Only isolated loopback provider requests were made; no real account or paid model.');
 } catch (error) {
   console.error(`Host authorization failure during ${phase}`);
-  if (page && !page.isClosed()) await page.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  if (page && !page.isClosed()) {
+    const current = ref && await settings().catch(() => undefined);
+    const startup = (await snapshot().catch(() => undefined))?.state?.desktopStartup;
+    const sdkLaunchMarkerPresent = await stat(join(data, 'test-launch.json')).then(info => info.isFile(), () => false);
+    await writeFile(join(output, 'result.json'), JSON.stringify({
+      passed: false, phase, packaged: Boolean(executablePath), sdkLaunchMarkerPresent,
+      hostStatus: current?.runtime.status, discovery: startup?.discovery,
+      hostedTools: startup?.tools?.filter(tool => tool.hosted).map(tool => ({ status: tool.status })),
+    }, null, 2) + '\n').catch(() => {});
+    await capture('failure.png').catch(() => {});
+  }
   throw error;
 } finally {
   try { if (app) await closeDesktopFixtureAndWait(app); }

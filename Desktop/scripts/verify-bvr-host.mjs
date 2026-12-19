@@ -35,7 +35,7 @@ const server = createServer(async (req, res) => {
   try {
     if (req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'step-5-preview', context_window: 32768, max_output_tokens: 2048,
+      res.end(JSON.stringify({ data: [{ id: 'step-5', context_window: 32768, max_output_tokens: 2048,
         input_modalities: ['text', 'image'], reasoning_effort_support_list: ['off'] }] }));
       return;
     }
@@ -44,7 +44,7 @@ const server = createServer(async (req, res) => {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const frame = (delta, finish_reason = null) => `data: ${JSON.stringify({
-      id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'step-5-preview',
+      id: 'fixture', object: 'chat.completion.chunk', created: 1, model: 'step-5',
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`;
     if (modelCalls++ === 0) {
@@ -64,9 +64,9 @@ const server = createServer(async (req, res) => {
 await new Promise(done => server.listen(0, '127.0.0.1', done));
 const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
 const config = join(profile, 'fixture-models.json');
-await writeFile(config, JSON.stringify({ defaultProvider: 'step', defaultModel: 'step-5-preview',
+await writeFile(config, JSON.stringify({ defaultProvider: 'step', defaultModel: 'step-5',
   providers: { step: { baseUrl, api: 'openai-completions', apiKey: 'offline-model-fixture',
-    models: [{ id: 'step-5-preview', name: 'Local fixture', input: ['text', 'image'], contextWindow: 32768, maxTokens: 2048 }] } } }));
+    models: [{ id: 'step-5', name: 'Local fixture', input: ['text', 'image'], contextWindow: 32768, maxTokens: 2048 }] } } }));
 const events = [];
 const pool = new SessionRuntimes(event => {
   events.push(event);
@@ -85,7 +85,7 @@ const bridge = new BvrBridge(profile, pool, () => ({
 }), () => false, () => 'en', async (url, init) => {
   hostCalls++;
   assert.equal(String(url), 'https://api.stepfun.com/step_plan/v1/chat/completions');
-  assert.equal(JSON.parse(init.body).model, 'step-5-preview');
+  assert.equal(JSON.parse(init.body).model, 'step-5');
   return Response.json({ choices: [{ message: { content: 'offline host research result' } }] });
 });
 try {

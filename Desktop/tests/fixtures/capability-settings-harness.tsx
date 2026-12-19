@@ -103,7 +103,7 @@ function Preview() {
     ].map(([id, Icon, title]: any) => <button key={id} aria-label={title} aria-current={page === id ? 'page' : undefined} className={page === id ? 'selected' : ''} onClick={() => setPage(id)}><Icon size={17}/>{title}</button>)}</nav>
       {page === 'skills' ? <SkillsDetailPreview language={language}/> :
         <div key={page} className="settings-content"><CapabilitySettings page={page} bridge={bridge} language={language} busy={false} runtimeId="preview" target={target}
-          settings={{ mcp: {} }} onEditMcp={name => setEdit(name || 'MCP')} onChanged={async () => {}} onRestart={async () => {}}/></div>}
+          settings={{ mcp: {} }} onEditMcp={name => setEdit(name || 'MCP')} onChanged={async () => {}} onRestart={async () => true}/></div>}
     </div></section></div>}
     {edit && <div className="modal-backdrop higher"><section className="small-dialog form-text-focus"><header><h2>{edit}</h2><button className="icon-button" aria-label="Close editor" onClick={() => setEdit(undefined)}><X size={18}/></button></header><label>URL<input defaultValue="https://example.com/mcp"/></label><button onClick={() => setEdit(undefined)}>{language === 'zh' ? '取消' : 'Cancel'}</button></section></div>}
   </div>;

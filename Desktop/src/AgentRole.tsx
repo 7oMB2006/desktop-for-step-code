@@ -24,17 +24,17 @@ const roles: Record<string, Role> = {
 };
 export function roleFor(agent: string) { return Object.hasOwn(roles, agent) ? roles[agent] : fallback; }
 
-export function AgentRoleIcon({ agent, language }: { agent?: string; language: 'zh' | 'en' }) {
+export function AgentRoleIcon({ agent, displayName, language }: { agent?: string; displayName?: string; language: 'zh' | 'en' }) {
   const role = roleFor(agent ?? ''), Icon = role.icon;
-  const label = agent ? `${role.name[language === 'zh' ? 0 : 1]} · ${agent}`
+  const label = agent ? `${displayName || role.name[language === 'zh' ? 0 : 1]} · ${agent}`
     : language === 'zh' ? '代理角色未提供' : 'Agent role not reported';
   return <span className="agent-role-icon" data-agent-role={agent || 'unknown'} role="img" aria-label={label} title={label}>
     <Icon size={15} aria-hidden="true"/>
   </span>;
 }
 
-export function AgentRoleLabel({ agent, language }: { agent: string; language: 'zh' | 'en' }) {
+export function AgentRoleLabel({ agent, displayName, language }: { agent: string; displayName?: string; language: 'zh' | 'en' }) {
   const role = roleFor(agent);
-  return <span className="agent-role-label"><AgentRoleIcon agent={agent} language={language}/>
-    <span>{role.name[language === 'zh' ? 0 : 1]}</span><code>{agent}</code></span>;
+  return <span className="agent-role-label"><AgentRoleIcon agent={agent} displayName={displayName} language={language}/>
+    <span>{displayName || role.name[language === 'zh' ? 0 : 1]}</span><code>{agent}</code></span>;
 }

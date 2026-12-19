@@ -4,9 +4,10 @@ import type { SkillMigrationBridge } from './skill-migration';
 import type { BtwBridge } from './btw';
 import type { LaunchState } from './launch-state';
 import type { BackgroundAgentClient } from './background-agents';
-import type { WindowConversationBridge, WindowPresentation } from './window-conversation';
+import type { ComposerOwner, WindowConversationBridge, WindowPresentation } from './window-conversation';
 import type { RemoteBridge } from './remote';
 import type { SshWorkspaceBridge } from './ssh-workspace';
+import type { WebRemoteBridge } from './web-remote';
 import type { ExternalConnectorBridge } from './external-connectors';
 import type { SpeechBridge } from './speech';
 import type { WebSearchBridge } from './web-search';
@@ -20,8 +21,16 @@ export interface Message { desktopImported?: boolean }
 export interface Message { desktopInput?: { version: 1; text: string } }
 export interface Content { historical?: boolean }
 export interface Snapshot { browserOwner?: string }
+export interface Snapshot { suggestionRound?: number; suggestions?: { revision: number; next: boolean; draft: boolean } }
 export interface Snapshot { startupWorkspaceIssue?: string }
 export interface Snapshot { firstRun?: { required: boolean } }
+export type RuntimeExecutionMode = 'legacy' | 'resident';
+export interface RuntimeExecutionState {
+  desired: RuntimeExecutionMode;
+  active: RuntimeExecutionMode;
+  available: boolean;
+}
+export interface Snapshot { runtimeExecution?: RuntimeExecutionState }
 export interface RuntimeStartupTiming {
   processReadyMs: number;
   sessionRestoreMs: number;
@@ -37,22 +46,30 @@ export interface Snapshot { statusAccount?: StatusAccount }
 export interface Snapshot { estimate?: import('./usage-estimates').SessionEstimate; quitReview?: import('./quit-confirmation').QuitReviewState }
 export interface Session { id: string; path: string; cwd: string; workspacePath?: string; name?: string; automaticTitle?: string; firstMessage: string; created?: string; modified: string; messageCount: number; independent?: boolean }
 export interface SessionReading { sessionId: string; version?: string; messages: Message[]; modelChanges?: ModelChange[] }
+export interface SessionSelectionPreview { sessionId: string; model?: Pick<Model, 'id' | 'provider'>; modelName?: string; thinkingLevel?: string; thinkingServiceDefault?: boolean; permissionPreset?: PermissionPreset; contextUsage?: SessionStats['contextUsage']; unavailable?: boolean }
+export type ColdSubmissionStatus = 'waiting' | 'submitting' | 'uncertain' | 'accepted' | 'cancelled' | 'restored' | 'discarded' | 'failed';
+export type ColdSubmissionFailure = 'binding' | 'selection' | 'readiness' | 'admission' | 'full-access';
+export interface ColdSubmissionUpdate { sessionId: string; status: ColdSubmissionStatus; reason?: ColdSubmissionFailure }
 export interface SessionReadingUnavailable {
   sessionId: string;
-  unavailable: 'source-limit' | 'response-limit' | 'node-limit' | 'future-format' | 'changed' | 'queue-timeout' | 'timeout' | 'unavailable';
+  unavailable: 'source-limit' | 'response-limit' | 'node-limit' | 'future-format' | 'changed' | 'queue-timeout' | 'timeout' | 'unavailable'
+    | 'attachment-format' | 'attachment-scope' | 'attachment-invalid' | 'attachment-missing' | 'attachment-corrupt' | 'attachment-limit';
 }
 export type SessionReadingResult = SessionReading | SessionReadingUnavailable | null;
-export interface Model { id: string; provider: string; name: string; providerName?: string; reasoning?: boolean; thinkingLevels?: string[]; thinkingServiceDefault?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number; declaredInput?: string[]; declaredOutput?: string[]; metadataSource?: 'upstream' | 'manual' }
+export interface Model { id: string; provider: string; name: string; providerName?: string; reasoning?: boolean; thinkingLevels?: string[]; thinkingLevelMap?: Record<string, string | null>; thinkingServiceDefault?: boolean; catalogFallback?: boolean; input?: string[]; contextWindow?: number; maxTokens?: number; declaredInput?: string[]; declaredOutput?: string[]; metadataSource?: 'upstream' | 'manual' }
 export interface Preferences { preferredModel?: Pick<Model, 'provider' | 'id' | 'name'> }
 export interface Preferences { favoriteModels?: import('./model-favorites').ModelIdentity[] }
 export interface Preferences { autoGenerateSessionTitles?: boolean; sessionTitleModel?: import('./model-favorites').ModelIdentity | null }
 export interface Preferences extends Partial<import('./panel-preferences').PanelPreferences> {}
+export interface Preferences { rightRail?: import('./right-rail-preferences').RightRailLayout }
 export interface NotificationPreferences { approvalNotifications: boolean; completionNotifications: boolean; completionSound: boolean }
 export interface Preferences extends Partial<NotificationPreferences> {}
 export interface Preferences { sessionLabels?: import('./session-labels').SessionLabelState }
 export interface Content { type: string; text?: string; thinking?: string; id?: string; name?: string; arguments?: unknown; data?: string; mimeType?: string }
-export type ComposerAttachment = { kind: 'image'; name: string; content: Content } | { kind: 'file'; id: string; name: string; size: number };
-export interface PendingMessage { id: string; message: string; attachmentCount: number; version: number; sending?: boolean; steered?: boolean }
+export type ComposerFileAttachment = { kind: 'file'; id: string; name: string; size: number; source?: 'paste' };
+export type PastedTextAttachment = ComposerFileAttachment & { source: 'paste' };
+export type ComposerAttachment = { kind: 'image'; name: string; content: Content } | ComposerFileAttachment;
+export interface PendingMessage { id: string; message: string; attachmentCount: number; version: number; sending?: boolean; steered?: boolean; retry?: 'unknown' | 'rejected' }
 export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number; totalTokens?: number; cost?: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } }
 export interface SessionStats { toolCalls: number; assistantMessages: number; userMessages?: number; toolResults?: number; totalMessages?: number; cost?: number; tokens: Usage & { total: number }; contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null } }
 export type PermissionPreset = 'ask' | 'approve-for-me' | 'full-access';
@@ -79,14 +96,35 @@ export interface RuntimeSummary { runtimeId: string; sessionId: string; cwd: str
 export interface Preferences { themeMotion?: boolean; themeBrightness?: number; stellarTaskMap?: boolean }
 export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
-export interface Snapshot { providerApplyFailed?: boolean }
+export interface Snapshot { providerApplyFailed?: boolean; providerUpdate?: import('./runtime-tasks').ProviderUpdate }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
 export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
-export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo }
+export interface Preferences {
+  workspaceSourceFolders?: Record<string, import('./project-source-folders').ProjectSourceFolders>;
+  workspaceSessionProjects?: Record<string, string | null>;
+}
+export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
+export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
-export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
+export interface AccountIdentity {
+  userId: string; profile: 'step_plan' | 'step_plan_oversea';
+  nickname?: string; avatarDataUrl?: string;
+}
+export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string;
+  identity?: AccountIdentity;
+  savedChannel?: { profile: string; revision: string; userId?: string };
+  sessionStatus?: 'missing' | 'present' | 'needs-refresh' }
 export interface McpServer { command?: string; args?: string[]; url?: string; cwd?: string; enabled?: boolean; configuredSecrets?: string[] }
+export type SiteIssue = 'setup' | 'disabled' | 'configuration' | 'authorization' | 'unavailable' | 'invalid-response' | 'not-found' | 'preview';
+export type SiteResult<T> = { ok: true; value: T } | { ok: false; issue: SiteIssue };
+export interface StepSite {
+  id: string; name: string; slug: string; liveUrl?: string; liveVersionId?: string; updatedAt?: number;
+  state: 'published' | 'unpublished' | 'offline';
+}
+export interface StepSiteVersion { id: string; label: string; live: boolean; revoked: boolean; createdAt?: number }
+export interface StepSiteDetail { site: StepSite; versions: StepSiteVersion[] }
+export interface SitePreviewBounds { x: number; y: number; width: number; height: number }
 export interface StepPagePreparation {
   status: 'missing' | 'preparing' | 'ready' | 'failed';
   installed: boolean; version?: string;
@@ -168,8 +206,23 @@ export interface PluginWindowSnapshot {
     material?: import('./theme-material').ThemeMaterial;
   };
 }
-export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge, RemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
+  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+  modelServicesSettings(): Promise<import('./model-services').ModelServicesSettings>;
+  promptSuggestion(owner: string, prefix: string, requestId: string, round?: number): Promise<string | undefined>;
+  cancelPromptSuggestion(requestId: string): Promise<void>;
+  dismissReplyPrediction(owner: string, round: number): Promise<void>;
+  saveModelServices(input: import('./model-services').ModelServicesSave): Promise<import('./model-services').ModelServicesSettings>;
   pluginWindowOpen(input: { ref: string }): Promise<void>;
+  pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
+  pluginWebuiOpen?(input: { ref: string; context: number }): Promise<PluginSidebarSnapshot>;
+  pluginWebuiService?(input: import('./capabilities').PluginWebuiServiceAction): Promise<import('./capabilities').PluginWebuiServiceState>;
+  onPluginFrontendsChanged?(callback: () => void): () => void;
+  pluginSidebarList?(): Promise<PluginSidebarSnapshot>;
+  pluginSidebarPermissions?(id: string, context: number): Promise<void>;
+  pluginSidebarDismissHost?(id: string, context: number): Promise<void>;
+  pluginSidebarLayout?(bounds: BrowserBounds | null, context: number): Promise<void>;
+  onPluginSidebarChanged?(callback: (snapshot: PluginSidebarSnapshot) => void): () => void;
   pluginWindowState(): Promise<PluginWindowSnapshot>;
   pluginWindowConfigure(): Promise<void>;
   globalInstructions(): Promise<import('./global-instructions').GlobalInstructions>;
@@ -188,6 +241,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   pluginConfiguration(input: { ref: string }): Promise<import('./capabilities').PluginConfiguration>;
   pluginSaveConfiguration(input: import('./capabilities').PluginConfigurationInput): Promise<import('./capabilities').PluginConfiguration>;
   pluginHostSettings(input: { ref: string }): Promise<import('./capabilities').PluginHostSettings>;
+  pluginPermissions(input: import('./plugin-permissions').PluginPermissionRequest): Promise<import('./plugin-permissions').PluginPermissionSnapshot>;
+  pluginHostApprove(input: import('./capabilities').PluginHostApprovalInput): Promise<'approved' | 'declined'>;
   pluginSaveHostSettings(input: import('./capabilities').PluginHostSettingsInput): Promise<import('./capabilities').PluginHostSettings>;
   pluginChoosePath(input: { ref: string; field: string }): Promise<string | null>;
   themeScene(id: string): Promise<import('./theme-packs').StellarScene>;
@@ -196,8 +251,12 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   customBackgroundState(): Promise<import('./custom-background').CustomBackgroundState>;
   customBackgroundImage(revision: string): Promise<import('./theme-packs').ThemeImage>;
   customBackgroundImport(): Promise<import('./custom-background').CustomBackgroundState | null>;
-  customBackgroundSave(input: { patch: Partial<import('./custom-background').BackgroundOptions> }): Promise<import('./custom-background').CustomBackgroundState>;
+  customBackgroundSave(input: { patch: Partial<import('./custom-background').BackgroundOptions>; pluginRevision?: string }): Promise<import('./custom-background').CustomBackgroundState>;
   customBackgroundRemove(): Promise<import('./custom-background').CustomBackgroundState>;
+  pluginBackgroundImage?(revision: string): Promise<import('./theme-packs').ThemeImage>;
+  pluginBackgroundFailed?(revision: string): Promise<boolean>;
+  pluginBackgroundRestore?(revision: string): Promise<import('./custom-background').CustomBackgroundState>;
+  pluginBackgroundVisible?(): Promise<boolean>;
   capabilityMutate(input: import('./capabilities').CapabilityMutation): Promise<import('./capabilities').CapabilityResult>;
   capabilityImportSkill(): Promise<import('./capabilities').CapabilityResult | null>;
   bvrConfiguration(): Promise<import('./bvr-settings').BvrConfiguration>;
@@ -228,6 +287,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   onUpdateEvent(callback: (state: AppUpdateState) => void): () => void;
   fileOpen(target?: FileTarget, destination?: string, browserContext?: number): Promise<FileOpenResult | null>;
   fileOpenOptions(target: FileTarget): Promise<FileOpeningOptions>;
+  onFilePreviewDrop?(callback: (event: FilePreviewDropEvent) => void): () => void;
+  releaseFilePreviewDrops?(ids: string[]): Promise<void>;
   browserOpenLink(address: string, context?: number): Promise<BrowserSnapshot>;
   artifactFiles(runtimeId: string, paths: string[]): Promise<ArtifactFile[]>;
   conversationImage(runtimeId: string, sessionId: string, reference: string): Promise<string | null>;
@@ -237,6 +298,10 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   workflows(runtimeId: string, sessionId: string): Promise<import('./workflow-catalog').WorkflowCatalog>;
   clm(runtimeId: string, entryId?: string): Promise<import('./clm').ClmSnapshot>;
   clmAction(runtimeId: string, sessionId: string, action: import('./clm').ClmAction, guidance?: string): Promise<void>;
+  runtimeTasks(): Promise<import('./runtime-tasks').RuntimeTaskReport>;
+  managedTaskAction(taskId: string, action: 'stop' | 'restart'): Promise<void>;
+  runtimeTaskAction(target: import('./runtime-tasks').RuntimeTaskTarget, action: import('./runtime-tasks').RuntimeTaskAction): Promise<{ logs?: string }>;
+  retryProviderSettings(): Promise<Snapshot>;
   rightPanelWidthMenu(selected: 'standard' | 'wide' | 'fullscreen', position: { x: number; y: number }): Promise<'standard' | 'wide' | 'fullscreen' | undefined>;
   browserList(): Promise<BrowserSnapshot>;
   browserCreate(address?: string, context?: number): Promise<BrowserSnapshot>;
@@ -267,9 +332,22 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   quitRespond(id: string, confirmed: boolean): Promise<void>;
   systemTheme(): Promise<{ systemDark: boolean }>;
   snapshot(): Promise<Snapshot>;
+  setRuntimeExecutionMode(mode: RuntimeExecutionMode): Promise<RuntimeExecutionState>;
   contextMessages(runtimeId: string, sessionId: string): Promise<Message[]>;
   beginSession(workspace?: string, resume?: boolean): Promise<Snapshot>;
+  beginSiteDraft(siteId: string | undefined, workspace?: string, chooseFolder?: boolean): Promise<Snapshot | null>;
+  siteList(): Promise<SiteResult<StepSite[]>>;
+  siteFavicon(siteId: string): Promise<string | undefined>;
+  siteSaveKey(key: string): Promise<SiteResult<null>>;
+  siteDetail(siteId: string): Promise<SiteResult<StepSiteDetail>>;
+  sitePreview(key: string, siteId: string, versionId?: string): Promise<SiteResult<null>>;
+  sitePreviewLayout(key: string, bounds: SitePreviewBounds | null): Promise<void>;
+  sitePreviewClose(key: string): Promise<void>;
+  siteOpenExternal(siteId: string): Promise<SiteResult<null>>;
   chooseSessionProject(): Promise<Snapshot | null>;
+  editProjectSources(project: string): Promise<import('./project-source-folders').ProjectSourceEditorState>;
+  chooseProjectSourceFolder(editId: string): Promise<string | null>;
+  saveProjectSources(editId: string, folders: import('./project-source-folders').ProjectSourceFolders): Promise<Preferences>;
   setDraftTaskWorkspace(draftId: string, isolated: boolean): Promise<Snapshot>;
   createDraftSession(draftId: string): Promise<Snapshot>;
   sessionStartup(runtimeId: string, sessionId: string): Promise<RuntimeState['desktopStartup']>;
@@ -287,6 +365,11 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   renameSession(id: string, name: string): Promise<void>;
   changeSessionLabel(id: string, action: import('./session-labels').SessionLabelAction): Promise<string>;
   navigateSession(id: string, selectionRevision?: number): Promise<Snapshot | null>;
+  sessionSelectionPreview(id: string, revision: number): Promise<SessionSelectionPreview>;
+  coldComposerTake(owner: import('./window-conversation').ComposerOwner, revision: number, navigation: number): Promise<{ snapshot: import('./window-conversation').ComposerSnapshot }>;
+  coldCancel(sessionId: string): Promise<void>;
+  coldSubmissionState(sessionId: string): Promise<ColdSubmissionUpdate | undefined>;
+  coldResolve(sessionId: string, restore: boolean): Promise<void>;
   sessionReading(id: string): Promise<SessionReading | null>;
   sessionReading(id: string, selectionRevision: number): Promise<SessionReadingResult>;
   cancelSessionReading(selectionRevision: number): Promise<void>;
@@ -295,17 +378,18 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   retryMessage(entryId: string, message: string, runtimeId: string): Promise<void>;
   deleteSession(id: string): Promise<boolean>;
   deleteArchivedSessions(ids: string[]): Promise<boolean>;
-  restart(): Promise<Snapshot>;
+  restart(runtimeId?: string): Promise<Snapshot | null>;
   settings(): Promise<Settings>;
   compactionSettings(): Promise<import('./compaction-settings').CompactionSettings>;
   subagentRoleSettings(): Promise<import('./subagent-role-models').SubagentRoleSettings>;
   subagentDefinitions(): Promise<import('./subagent-definitions').SubagentDefinitionCatalog>;
   saveSubagentDefinition(input: import('./subagent-definitions').SubagentDefinitionDraft & { revision: string | null }): Promise<import('./subagent-definitions').PersonalSubagent>;
   removeSubagentDefinition(input: { slug: string; revision: string }): Promise<null>;
+  revokePluginSubagentRole(runtimeId: string, sessionId: string, roleId: string): Promise<void>;
   saveSubagentRole(role: import('./subagent-role-models').SubagentRole, model: import('./subagent-role-models').SubagentRoleModel | null): Promise<import('./subagent-role-models').SubagentRoleModels>;
   saveCompactionSettings(update: import('./compaction-settings').CompactionSettingsUpdate): Promise<import('./compaction-settings').CompactionSettings>;
-  accountAllowance(refresh?: boolean): Promise<import('./account-allowance').AccountAllowance>;
-  cancelAccountAllowance(): Promise<void>;
+  accountAllowance(refresh?: boolean, savedRevision?: string): Promise<import('./account-allowance').AccountAllowance>;
+  cancelAccountAllowance(savedRevision?: string): Promise<void>;
   estimateSettings(): Promise<import('./usage-estimates').EstimateSettings>;
   usageOverview(): Promise<import('./usage-overview').UsageOverview>;
   setEstimateRules(rules: import('./usage-estimates').EstimateRules, accountRef: string): Promise<import('./usage-estimates').EstimateSettings>;
@@ -315,6 +399,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   cancelProviderTest(): Promise<void>;
   deleteProvider(id: string): Promise<Snapshot>;
   login(profile: string, key?: string): Promise<import('./account-remote').AccountChangeResult>;
+  savedChannel(action: 'activate' | 'forget', revision: string): Promise<import('./account-remote').AccountChangeResult>;
   cancelLogin(): Promise<void>;
   logout(): Promise<import('./account-remote').AccountChangeResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
@@ -323,6 +408,9 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   chooseAttachments(): Promise<ComposerAttachment[]>;
   importFile(file: File): Promise<ComposerAttachment>;
   importClipboardImage(data: string, mimeType: string, name: string): Promise<ComposerAttachment>;
+  setPasteRecovery(owner: ComposerOwner, pending: boolean): Promise<void>;
+  importPastedText(owner: ComposerOwner, text: string): Promise<PastedTextAttachment>;
+  discardPastedText(owner: ComposerOwner, id: string): Promise<boolean>;
   imageAction(action: 'copy' | 'save' | 'reveal', src: string, name: string): Promise<boolean>;
   saveDiagramSvg(svg: string): Promise<boolean>;
   copyText(text: string): Promise<void>;
@@ -361,23 +449,40 @@ export interface AppUpdateState {
 export interface TurnUndoState { state: 'available' | 'unavailable' | 'conflict' | 'undone' | 'failed'; token?: string }
 export interface LinkPreview { url: string; title?: string; description?: string; icon?: string }
 export interface ArtifactFile { path: string; exists: boolean; canOpen: boolean; size?: number; kind: import('./turn-artifacts').ArtifactKind }
-export type FileTarget = { runtimeId: string; path: string } | { grantId: string };
+export type FileTarget = { runtimeId: string; path: string } | { grantId: string } | { pastedTextId: string; owner: ComposerOwner };
 export interface FileDestination { id: string; label: string; icon?: string }
 export interface FileOpeningOptions { choices: FileDestination[]; selected: string }
-export type FilePreviewContent = { path: string; name: string; size: number } & (
+export type DocxInline =
+  | { kind: 'text'; text: string; bold?: boolean; italic?: boolean; underline?: boolean }
+  | { kind: 'image'; resource?: string; alt: string };
+export type DocxBlock =
+  | { kind: 'paragraph'; heading?: number; content: DocxInline[] }
+  | { kind: 'table'; rows: { cells: { span: number; blocks: DocxBlock[] }[] }[] };
+export interface DocxContent { blocks: DocxBlock[]; images: Record<string, string> }
+export type FilePreviewContent = { path: string; name: string; size: number; pastedText?: true } & (
   { mode: 'markdown' | 'text'; text: string; language?: string }
   | { mode: 'table'; text: string; format: 'CSV' | 'TSV'; language?: never }
   | { mode: 'image'; image: string; format: string; text?: string; language?: string }
   | { mode: 'pdf'; bytes: Uint8Array; text?: never; language?: never }
+  | ({ mode: 'docx'; text?: never; language?: never } &
+    ({ document: DocxContent; reason?: never } | { document?: never; reason: 'size' | 'document' }))
 );
 export type FilePreviewData = FilePreviewContent & { id: string };
+export type DroppedFilePreview = { id: string; path: string; name: string };
+export type FilePreviewDropIssue = { name?: string; reason: 'native' | 'too-many' | 'regular' | 'unsupported' | 'sensitive' | 'unreadable' | 'context' };
+export type FilePreviewDropEvent = { id: number; result?: { files: DroppedFilePreview[]; issues: FilePreviewDropIssue[] } };
 export type FileOpenResult = { destination: 'preview'; file: FilePreviewData }
   | { destination: 'browser'; browser: BrowserSnapshot } | { destination: 'external' };
 export type BrowserAction = 'navigate' | 'back' | 'forward' | 'reload' | 'stop' | 'stopTesting' | 'external' | 'zoomIn' | 'zoomOut' | 'zoomReset';
 export interface BrowserBounds { x: number; y: number; width: number; height: number }
+export interface PluginSidebarSnapshot {
+  revision: number; owner?: string; context: number; activeId?: string;
+  tabs: { id: string; installationId: string; entry: string; title: string; loading: boolean;
+    error?: string; managed?: true; hostPermissions?: true }[];
+}
 export type BrowserProfile = 'personal' | 'agent';
 export type BrowserPresetMode = 'anonymous' | 'agent';
-export type BrowserHandoffMode = 'read';
+export type BrowserHandoffMode = 'read' | 'control';
 export interface BrowserSite { domain: string; favicon?: string }
 export type BrowserProfileTarget = string | { origin: string };
 export interface BrowserProfileSite extends BrowserSite { host?: string; openOrigin?: string }
@@ -435,6 +540,7 @@ export interface SessionSummary {
 }
 export interface SessionStatusDetails {
   trusted?: boolean; agents?: string[]; agentsTruncated?: boolean;
+  sourceFolders?: string[];
   collaboration?: 'Plan' | 'Default'; version?: string;
   versionSource?: 'override' | 'embedded' | 'fallback'; endpoint?: string;
   provider?: string; model?: string; commit?: string; node?: string;

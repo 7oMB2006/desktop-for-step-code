@@ -71,6 +71,12 @@ function AnimatedEffortLevel({ level, index, color, language }: { level: string;
   </span>;
 }
 
+export type ModelEffortPreview = {
+  name: string;
+  stage: 'unavailable' | 'saved' | 'reading' | 'unconfirmed';
+  thinkingServiceDefault?: boolean;
+};
+
 interface Props {
   model?: Model;
   models: Model[];
@@ -81,6 +87,7 @@ interface Props {
   language: 'zh' | 'en';
   disabled: boolean;
   pending?: boolean;
+  preview?: ModelEffortPreview;
   availabilityIssue?: ModelAvailabilityIssue | null;
   onModel: (model: Model) => Promise<unknown>;
   onEffort: (level: string) => Promise<unknown>;
@@ -99,7 +106,7 @@ export function ModelEffortPlaceholder({ language, failed }: { language: 'zh' | 
   </div>;
 }
 
-export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, level, levels, language, disabled, pending, availabilityIssue, onModel, onEffort, onConfigure }: Props) {
+export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, level, levels, language, disabled, pending, preview, availabilityIssue, onModel, onEffort, onConfigure }: Props) {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'effort' | 'models' | 'parameters'>('effort');
   const [previewIndex, setPreviewIndex] = useState(0);
@@ -119,6 +126,9 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
   const unavailableLabel = zh ? '模型不可用' : 'Model unavailable';
   const modelName = model?.name || model?.id || (zh ? '选择模型' : 'Select model');
   const parameters = models.find(m => m.id === model?.id && m.provider === model?.provider) ?? model;
+  const unavailable = preview?.stage === 'unavailable' || Boolean(availabilityIssue);
+  const serviceDefault = preview ? preview.thinkingServiceDefault : model?.thinkingServiceDefault;
+  const displayName = preview?.name ?? (unavailable ? unavailableLabel : modelName);
   const modalities: Record<string, { icon: typeof Type; label: string }> = {
     text: { icon: Type, label: zh ? '文本' : 'Text' }, image: { icon: Image, label: zh ? '图片' : 'Image' },
     audio: { icon: AudioLines, label: zh ? '音频' : 'Audio' }, video: { icon: Video, label: zh ? '视频' : 'Video' }, file: { icon: File, label: zh ? '文件' : 'File' },
@@ -272,13 +282,13 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
     {recoveryFailed && <div role="alert">{zh ? '切换未完成。请重试、选择其他模型，或检查供应商配置。' : 'The switch did not complete. Try again, choose another model, or check provider settings.'}</div>}
     {onConfigure && <button type="button" onClick={() => { setOpen(false); onConfigure(); }}><SlidersHorizontal size={13}/>{zh ? '供应商设置' : 'Provider settings'}</button>}
   </div>;
-  return <div className="model-effort" ref={root}>
-    <button ref={trigger} type="button" className="model-effort-trigger" aria-label={availabilityIssue ? unavailableLabel : zh ? '模型与思考强度' : 'Model and thinking level'} aria-expanded={open} aria-haspopup="dialog" disabled={disabled} onClick={() => { setOpen(value => !value); setView(availabilityIssue ? 'models' : 'effort'); }}>
-      {availabilityIssue && <CircleAlert size={13} aria-hidden="true"/>}
-      <span className="model-effort-name">{availabilityIssue ? unavailableLabel : modelName}</span>
-      {!availabilityIssue && (level || model?.thinkingServiceDefault) && <span className={`model-effort-level${level === 'ultra' && !model?.thinkingServiceDefault ? ' model-effort-ultra-text' : ''}`}>{model?.thinkingServiceDefault ? zh ? '服务默认' : 'Service default' : effortLabel(level!, language)}</span>}
+  return <div className="model-effort" ref={root} data-selection={preview?.stage}>
+    <button ref={trigger} type="button" className="model-effort-trigger" aria-label={unavailable ? displayName : zh ? '模型与思考强度' : 'Model and thinking level'} aria-expanded={open && !disabled} aria-haspopup="dialog" disabled={disabled} onClick={() => { setOpen(value => !value); setView(availabilityIssue ? 'models' : 'effort'); }}>
+      {unavailable && <CircleAlert size={13} aria-hidden="true"/>}
+      <span className="model-effort-name">{displayName}</span>
+      {!unavailable && (level || serviceDefault) && <span className={`model-effort-level${level === 'ultra' && !serviceDefault ? ' model-effort-ultra-text' : ''}`}>{serviceDefault ? zh ? '服务默认' : 'Service default' : effortLabel(level!, language)}</span>}
     </button>
-    {open && <div ref={popover} className={`model-effort-popover ${view}-view`} style={{ '--effort-color': effortColor } as CSSProperties} role="dialog" aria-label={zh ? '模型与思考强度' : 'Model and thinking level'}>
+    {open && !disabled && <div ref={popover} className={`model-effort-popover ${view}-view`} style={{ '--effort-color': effortColor } as CSSProperties} role="dialog" aria-label={zh ? '模型与思考强度' : 'Model and thinking level'}>
       <div className="model-effort-flip">
       <div className="model-effort-panel model-effort-effort-panel" inert={view !== 'effort'} aria-hidden={view !== 'effort'}>
         <div className="model-effort-info">
@@ -319,7 +329,7 @@ export function ModelEffortPicker({ model, models, favoriteModels, onFavorite, l
         </div>
       </div>
       <div className="model-effort-panel model-effort-parameters-panel" inert={view !== 'parameters'} aria-hidden={view !== 'parameters'}>
-        <button type="button" className="model-effort-back" onClick={() => setView('effort')}><ChevronLeft size={16}/>{zh ? '模型参数' : 'Model parameters'}</button>
+        <button type="button" className="model-effort-back" onClick={returnToEffort}><ChevronLeft size={16}/>{zh ? '模型参数' : 'Model parameters'}</button>
         <div className="model-parameters-body">
           <div className="model-parameters-identity"><strong>{modelName}</strong><small>{parameters?.providerName ?? parameters?.provider}</small></div>
           <div className="model-parameters-modalities" aria-label={zh ? '输入模态' : 'Input modalities'}>

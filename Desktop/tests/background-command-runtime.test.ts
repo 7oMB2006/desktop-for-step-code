@@ -121,7 +121,19 @@ test('real RPC shell processes survive session navigation and fork, and stop onl
     const env = isolatedEnvironment(profile);
     const a = await pool.open(process.execPath, entry, workspace, env);
     const pidA = await start(a, 0);
+    // Compare the live registry with a fresh host reading the same isolated projection.
+    const registryName = async (worker: SessionRuntime) => {
+      const { models } = await worker.rpc.request('get_available_models');
+      return models.find((model: { provider: string; id: string }) =>
+        model.provider === 'fixture' && model.id === 'fixture')?.name;
+    };
+    const projection = join(profile, 'models.json');
+    const updated = JSON.parse(await readFile(projection, 'utf8'));
+    updated.providers.fixture.models[0].name = 'Updated fixture';
+    await writeFile(projection, JSON.stringify(updated));
     const b = await pool.open(process.execPath, entry, workspace, env);
+    assert.equal(await registryName(b), 'Updated fixture');
+    assert.equal(await registryName(a), 'Background command fixture');
     assert.notEqual(b.state?.sessionId, a.state?.sessionId);
     await assertCommands(b, 0);
     await pool.recycle();
@@ -151,7 +163,7 @@ test('real RPC shell processes survive session navigation and fork, and stop onl
     await assertCommands(fork, 0);
     await pool.recycle();
     assert.deepEqual([alive(pidA), alive(pidB)], [true, true]);
-    await assert.rejects(pool.assertIdle(a, { stopHost: true }), /bash_kill/);
+    await assert.rejects(pool.assertIdle(a, { stopHost: true }), /Stop background commands/);
     await pool.assertIdle(a, { stopHost: true, allowStoppingBackgroundCommands: true });
     await pool.remove(a);
     await waitFor('A process exit', () => !alive(pidA));

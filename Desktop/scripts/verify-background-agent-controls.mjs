@@ -1,12 +1,14 @@
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { prepareSessionFixture, waitForSessionFixtureTools } from './session-fixture.mjs';
+import { fileURLToPath } from 'node:url';
+import { prepareSessionFixture, waitForSessionFixtureSnapshot, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 
 const profile = await mkdtemp(join(tmpdir(), 'step-background-controls-'));
 const root = join(profile, 'step-runtime');
@@ -14,6 +16,10 @@ await mkdir(root, { recursive: true });
 await mkdir('test-results', { recursive: true });
 const children = new Map();
 const failures = [];
+const otherPrompt = 'CONTROL-OTHER-SESSION';
+const blockedPrompt = 'CONTROL-OTHER-BEFORE-TOOLS';
+const otherRequests = [];
+const releaseTools = join(profile, 'release-other-session-tools');
 let modelRequests = 0;
 const text = message => typeof message?.content === 'string' ? message.content
   : message?.content?.filter(block => block.type === 'text').map(block => block.text).join('\n') ?? '';
@@ -24,6 +30,7 @@ const server = createServer(async (request, response) => {
     const body = JSON.parse(raw);
     modelRequests++;
     const task = text(body.messages.findLast(message => message.role === 'user'));
+    if (task === otherPrompt || task === blockedPrompt) otherRequests.push(task);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = (delta, finish_reason = null) => response.write(`data: ${JSON.stringify({
       id: 'background-controls', object: 'chat.completion.chunk', model: body.model, created: 1,
@@ -67,14 +74,23 @@ const app = await electron.launch({
   ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }),
   env, timeout: 60000,
 });
+let compositor;
 try {
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
+  const assertHiddenWindow = () => app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1400, 900);
+    if (window.isVisible() || window.isFocused() || window.isFocusable())
+      throw new Error('Background controls must run in a hidden, nonfocusable fixture');
   });
+  await assertHiddenWindow();
+  // Keep compositor frames flowing for real geometry checks without showing the native window.
+  compositor = await page.context().newCDPSession(page);
+  compositor.on('Page.screencastFrame', ({ sessionId }) =>
+    void compositor.send('Page.screencastFrameAck', { sessionId }).catch(() => {}));
+  await compositor.send('Page.startScreencast', { format: 'jpeg', maxWidth: 160, maxHeight: 120 });
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1400, 900));
   const owner = await prepareSessionFixture(page);
   await waitForSessionFixtureTools(page, owner.runtimeId);
   await page.evaluate(runtimeId => window.desktop.command('prompt', { message: 'CONTROL-PARENT' }, runtimeId), owner.runtimeId);
@@ -247,9 +263,10 @@ try {
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(620, 780));
     await checkViewGroups();
     await lane(second.id).locator('.background-agent-disclosure > summary').click();
-    await page.waitForTimeout(300);
-    await lane(second.id).getByRole('button', { name: '停止任务', exact: true }).focus();
-    const focus = await lane(second.id).getByRole('button', { name: '停止任务', exact: true }).evaluate(button => {
+    const stop = lane(second.id).getByRole('button', { name: '停止任务', exact: true });
+    await settleLayout(stop);
+    await stop.focus();
+    const focus = await stop.evaluate(button => {
       const box = button.getBoundingClientRect(), clips = [];
       for (let node = button.parentElement; node; node = node.parentElement) {
         const style = getComputedStyle(node);
@@ -259,7 +276,8 @@ try {
     });
     for (const clip of focus.clips) {
       assert.ok(focus.box.left - 4 >= clip.left - 1 && focus.box.right + 4 <= clip.right + 1, 'Four-sided focus horizontal gutter');
-      assert.ok(focus.box.top - 4 >= clip.top - 1 && focus.box.bottom + 4 <= clip.bottom + 1, 'Four-sided focus vertical gutter');
+      assert.ok(focus.box.top - 4 >= clip.top - 1 && focus.box.bottom + 4 <= clip.bottom + 1,
+        `Four-sided focus vertical gutter: ${JSON.stringify({ button: focus.box, clip })}`);
     }
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.screenshot({ path: `test-results/background-controls-${theme}-narrow.png` });
@@ -302,18 +320,39 @@ try {
   await lane(second.id).waitFor();
   assert.equal(await lane(second.id).getAttribute('data-lane-status'), 'completed', 'Reload reads the same current runtime');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1400, 900));
-  const other = await page.evaluate(async () => {
-    const next = await window.desktop.newIndependentSession();
-    await window.desktop.command('prompt', { message: 'CONTROL-OTHER-SESSION' }, next.runtimeId);
-    return next;
-  });
+  // Force the new worker to bind while a real tool handshake is still pending.
+  await appendFile(join(root, 'config.toml'), [
+    '', '[mcp_servers.other_session_fixture]', `command = ${JSON.stringify(process.execPath)}`,
+    `args = ${JSON.stringify([fileURLToPath(new URL('../tests/fixtures/startup-mcp.mjs', import.meta.url))])}`,
+    '[mcp_servers.other_session_fixture.env]', `FIXTURE_MCP_RELEASE = ${JSON.stringify(releaseTools)}`, '',
+  ].join('\n'));
+  const other = await page.evaluate(() => window.desktop.newIndependentSession());
   assert.notEqual(other.runtimeId, snapshot.runtimeId);
-  await page.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  const otherTool = state => state?.desktopStartup?.tools.find(tool => tool.name === 'other_session_fixture');
+  await waitForSessionFixtureSnapshot(page, next => next.runtimeId === other.runtimeId
+    && next.state?.sessionId === other.state.sessionId && otherTool(next.state)?.status === 'connecting',
+  'the new independent session with a pending MCP handshake');
+  const submitOther = message => page.evaluate(({ runtimeId, message }) =>
+    window.desktop.command('prompt', { message }, runtimeId), { runtimeId: other.runtimeId, message });
+  await assert.rejects(submitOther(blockedPrompt), /STARTUP_NOT_READY: wait for tools or reconnect this runtime/);
+  assert.deepEqual(otherRequests, [], 'The refused prompt must not reach the model');
+  await writeFile(releaseTools, '');
+  const ready = await waitForSessionFixtureTools(page, other.runtimeId);
+  assert.equal(ready.state.sessionId, other.state.sessionId);
+  assert.equal(otherTool(ready.state)?.status, 'connected');
+  await submitOther(otherPrompt);
+  await waitForSessionFixtureSnapshot(page, next => next.runtimeId === other.runtimeId
+    && next.state?.sessionId === other.state.sessionId && !next.state.isStreaming
+    && next.messages.some(message => message.role === 'assistant' && text(message).includes('Parent is idle')),
+  'the new independent session to finish its one admitted prompt');
+  assert.deepEqual(otherRequests, [otherPrompt], 'No retry or replay across tool readiness');
+  assert.ok(!(await readFile(ready.state.sessionFile, 'utf8')).includes(blockedPrompt), 'A refused prompt cannot persist');
   await page.reload();
   const navigate = async sessionId => {
     await page.locator(`.session-row[data-reorder-id="${sessionId}"] > button`).first().click();
-    await page.waitForFunction(async sessionId => (await window.desktop.snapshot()).state.sessionId === sessionId
-      && document.querySelector(`.session-row[data-reorder-id="${sessionId}"] > button`)?.getAttribute('aria-current') === 'page'
+    await waitForSessionFixtureSnapshot(page, current => current.state?.sessionId === sessionId,
+      'the selected session to bind to its runtime');
+    await page.waitForFunction(sessionId => document.querySelector(`.session-row[data-reorder-id="${sessionId}"] > button`)?.getAttribute('aria-current') === 'page'
       && !document.querySelector('.session-reading-preview')
       && document.querySelector('.composer-wrap')?.getAttribute('aria-busy') !== 'true'
       && !document.querySelector('.composer > .composer-input')?.disabled, sessionId);
@@ -328,7 +367,7 @@ try {
   await app.evaluate((_electron, runtimeId) => {
     Object.assign(globalThis.backgroundControlsFixture, { mode: 'hold-read', holdRuntimeId: runtimeId });
   }, snapshot.runtimeId);
-  await panel.getByRole('button', { name: '刷新代理详情', exact: true }).click();
+  // The real periodic refresh can already be held and disable the manual refresh button.
   const readDeadline = Date.now() + 10000;
   while (!await app.evaluate(() => globalThis.backgroundControlsFixture.readHeld)) {
     assert.ok(Date.now() < readDeadline, 'The outgoing session query reaches the delayed response');
@@ -346,9 +385,12 @@ try {
   await navigate(snapshot.state.sessionId);
   await lane(second.id).waitFor();
   assert.equal(await panel.locator('.background-agent-lane').count(), 2, 'Returning reads only the original runtime');
+  await assertHiddenWindow();
   assert.deepEqual(failures, []); assert.deepEqual(errors, []);
-  console.log('Background controls passed: real IPC/RPC, read-only step details, return focus/scroll, live completion, targeted stop, independent parent/peer, stale reads, unconfirmed stop, no retry, reload, late-response session isolation, narrow focus and reduced motion.');
+  console.log('Background controls passed: real IPC/RPC, read-only step details, return focus/scroll, live completion, targeted stop, independent parent/peer, stale reads, unconfirmed stop, no retry, reload, independent-session tool readiness, late-response isolation, narrow focus and reduced motion.');
 } finally {
+  await compositor?.send('Page.stopScreencast').catch(() => {});
+  await compositor?.detach().catch(() => {});
   await app.evaluate(() => globalThis.backgroundControlsFixture?.releaseRead?.()).catch(() => {});
   for (const release of children.values()) release();
   await closeDesktopFixture(app);

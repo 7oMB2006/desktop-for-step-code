@@ -14,7 +14,8 @@ import type { BrowserAction, BrowserBounds, BrowserEvent, BrowserHandoffMode, Br
 type Tab = { view: WebContentsView; info: BrowserTab; owner: string; navigation: number; faviconRevision: number;
   faviconAbort?: AbortController; faviconPage?: URL; previewOrigin?: string;
   automationScope?: AutomationScope; initialLoad?: Promise<void>; playwright?: PlaywrightPreview; onPlaywrightUserStop?: () => void;
-  document: number; attached?: boolean };
+  onPreviewUserStop?: () => void;
+  document: number; attached?: Extract<AutomationScope, { kind: 'attached' }> };
 type TabOptions = { local?: { path: string; origin: string }; activate?: boolean; previewOrigin?: string;
   automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile };
 type Conversation = { activeId?: string };
@@ -43,7 +44,7 @@ export class BrowserTabs {
   readonly profilesReady = this.profiles.restore();
 
   constructor(private window: BrowserWindow, private emit: (event: BrowserEvent) => void,
-    private language: () => 'zh' | 'en', private currentOwner: () => string) {
+    private language: () => 'zh' | 'en', private currentOwner: () => string, private hidden = false) {
     this.owner = currentOwner();
     for (const profile of ['personal', 'agent'] as const) {
       const browserSession = session.fromPartition(partitions[profile]);
@@ -130,7 +131,7 @@ export class BrowserTabs {
       && tab.automationScope?.kind !== 'public' && tab.info.profile !== 'agent' && tab.info.url === url);
     return existing ? this.select(existing.info.id) : this.create(url);
   }
-  openPreview(owner: string, address: string) {
+  openPreview(owner: string, address: string, onUserStop?: () => void) {
     this.sync();
     if (this.disposed || this.window.isDestroyed()) throw new Error('Browser is closed');
     const url = browserPreviewUrl(address);
@@ -138,6 +139,7 @@ export class BrowserTabs {
     const existing = [...this.tabs.values()].find(tab => tab.owner === owner && tab.automationScope?.kind === 'local'
       && tab.automationScope.origin === origin && tab.info.url === url);
     const tab = existing ?? this.createTab(owner, url, { previewOrigin: origin, automationScope: { kind: 'local', origin } });
+    tab.onPreviewUserStop = onUserStop;
     if (existing) {
       this.conversations.set(owner, { activeId: tab.info.id });
       this.render();
@@ -172,8 +174,9 @@ export class BrowserTabs {
     const persistentWorker = fullAccessWorker();
     const mode = await new Promise<BrowserHandoffMode | 'remove' | undefined>(resolve => {
       Menu.buildFromTemplate([
-        { label: persistentWorker ? zh ? '持续共享：仅查看' : 'Keep shared: View only'
-          : zh ? '下轮交给 Agent：仅查看' : 'Share next turn: View only', enabled: !this.handoffs.get(tab.owner)?.worker, click: () => resolve('read') },
+        { label: persistentWorker ? zh ? '持续共享：允许操作当前标签' : 'Keep shared: Allow control of this tab'
+          : zh ? '下轮交给 Agent：仅查看' : 'Share next turn: View only',
+          enabled: !this.handoffs.get(tab.owner)?.worker, click: () => resolve(persistentWorker ? 'control' : 'read') },
         { label: zh ? '取消共享' : 'Remove sharing', enabled: this.handoffs.get(tab.owner)?.id === id, click: () => resolve('remove') },
       ]).popup({ window: this.window, callback: () => resolve(undefined) });
     });
@@ -181,7 +184,7 @@ export class BrowserTabs {
     this.assertContext(context);
     if (this.require(id) !== tab || tab !== this.activeTab() || tab.document !== document || this.handoffOrigin(tab) !== origin)
       throw new Error('The original browser page is no longer available');
-    if (mode === 'remove') this.handoffs.delete(tab.owner);
+    if (mode === 'remove') this.revokeTabHandoff(tab);
     else {
       if (this.handoffs.get(tab.owner)?.worker) throw new Error('A tab is already shared for this turn');
       if (persistentWorker !== fullAccessWorker()) throw new Error('Browser sharing permissions changed. Open the sharing menu again.');
@@ -204,17 +207,21 @@ export class BrowserTabs {
   sharedMode(owner: string, grant: BrowserHandoff) {
     return this.handoffs.get(owner) === grant ? grant.mode : 'unavailable';
   }
-  attachPlaywright(owner: string, worker: string, grant: BrowserHandoff, signal?: AbortSignal, onUserStop?: () => void) {
+  attachPlaywright(owner: string, worker: string, grant: BrowserHandoff, runAuthorized: () => boolean,
+    signal?: AbortSignal, onUserStop?: () => void) {
     const tab = this.tabs.get(grant.id);
-    if (this.disposed || this.handoffs.get(owner) !== grant || grant.worker !== worker
-      || !tab || tab.owner !== owner || tab.document !== grant.document
-      || this.handoffOrigin(tab) !== grant.origin || this.automation.has(worker) || signal?.aborted)
+    if (!tab) throw new Error('The shared tab is no longer available');
+    const authorized = () => !this.disposed && this.handoffs.get(owner) === grant && grant.worker === worker
+      && this.tabs.get(grant.id) === tab && tab.owner === owner && tab.document === grant.document && runAuthorized();
+    if (!authorized() || this.handoffOrigin(tab) !== grant.origin || this.automation.has(worker) || signal?.aborted)
       throw new Error('The shared tab is no longer available');
-    if (!grant.persistentWorker) this.handoffs.delete(owner);
-    return this.connectPlaywright(tab, worker, { kind: 'attached', origin: grant.origin }, signal, () => false, onUserStop);
+    return this.connectPlaywright(tab, worker, { kind: 'attached', origin: grant.origin, mode: grant.mode },
+      signal, () => false, onUserStop, authorized, () => {
+        if (grant.mode === 'read' && this.handoffs.get(owner) === grant) this.handoffs.delete(owner);
+      });
   }
   private async connectPlaywright(target: Tab, worker: string, scope: AutomationScope, signal: AbortSignal | undefined,
-    takeReveal: () => boolean, onUserStop?: () => void) {
+    takeReveal: () => boolean, onUserStop?: () => void, authorized?: () => boolean, onDetach?: () => void) {
     const contents = target.view.webContents;
     const lease = new PlaywrightPreview(contents, scope, () => {
       if (target.playwright !== lease) return;
@@ -222,14 +229,15 @@ export class BrowserTabs {
       target.attached = undefined;
       target.playwright = undefined;
       target.onPlaywrightUserStop = undefined;
+      onDetach?.();
       if (target.info.testing) {
         target.info.testing = undefined;
         target.info.playwrightBusy = undefined;
         this.changed();
       }
-    });
+    }, authorized);
     target.playwright = lease;
-    target.attached = scope.kind === 'attached' || undefined;
+    target.attached = scope.kind === 'attached' ? scope : undefined;
     target.onPlaywrightUserStop = onUserStop;
     if (target.attached) {
       target.info.testing = true;
@@ -245,6 +253,7 @@ export class BrowserTabs {
       if (target.info.error || signal?.aborted) throw new Error('Browser page did not load');
       await lease.start(this.playwrightViewport(target));
       if (target.playwright !== lease || signal?.aborted) throw new Error('Playwright preview permission ended');
+      lease.assertAuthorized();
       target.info.testing = true;
       const reveal = takeReveal();
       if (reveal) {
@@ -265,6 +274,7 @@ export class BrowserTabs {
     const lease = tab?.playwright;
     if (!lease || !tab.info.testing || tab.owner !== owner) throw new Error('No approved Playwright preview in this conversation');
     this.sync();
+    lease.assertAuthorized();
     if (input.action === 'show') {
       return { content: [{ type: 'text', text: 'The original preview tab is available in this conversation’s Browser panel. The user controls its visibility.' }] };
     }
@@ -387,9 +397,9 @@ export class BrowserTabs {
       nodeIntegration: false, nodeIntegrationInSubFrames: false,
       contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false,
       navigateOnDragDrop: false,
-      disableDialogs: Boolean(automationScope),
+      disableDialogs: this.hidden || Boolean(automationScope),
       backgroundThrottling: Boolean(automationScope)
-        || !(process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA)),
+        || !(this.hidden || process.env.DESKTOP_TEST_NO_FOCUS === '1' && Boolean(process.env.DESKTOP_TEST_USER_DATA)),
     } });
     const tab: Tab = { view, owner, navigation: 0, document: 0, faviconRevision: 0, previewOrigin, automationScope, info: { id, title: '', url: 'about:blank', loading: false, profile,
       canGoBack: false, canGoForward: false, zoom: 1, localFile: local?.path } };
@@ -438,8 +448,11 @@ export class BrowserTabs {
     contents.on('did-start-navigation', event => {
       if (!event.isMainFrame) return;
       tab.document++;
-      this.cancelHandoff(tab);
-      if (tab.attached) { tab.onPlaywrightUserStop?.(); tab.playwright?.close(); }
+      const grant = this.handoffs.get(tab.owner);
+      // While attached, control follows the same tab through allowed navigation.
+      // will-navigate/will-redirect enforce the origin before it can commit.
+      if (tab.attached?.mode === 'control' && grant?.id === id) grant.document = tab.document;
+      else this.revokeTabHandoff(tab);
     });
     contents.on('did-navigate-in-page', (event, target, isMainFrame) => { if (isMainFrame) navigation(event, target); });
     contents.on('did-start-loading', () => { tab.info.loading = true; tab.info.error = undefined; update(); });
@@ -463,13 +476,18 @@ export class BrowserTabs {
       tab.playwright?.close();
       tab.info.loading = false; tab.info.error = 'Page process exited'; update();
     });
-    contents.on('destroyed', () => tab.playwright?.close());
+    contents.on('destroyed', () => { this.revokeTabHandoff(tab); tab.playwright?.close(); });
     const allowsTopLevel = (target: string) => {
       if (automationScope) return automationNavigation(target, automationScope);
       const origin = local?.origin ?? tab.previewOrigin;
       return browserNavigation(target) && (!origin || new URL(target).origin === origin);
     };
-    const guard = (event: Electron.Event, target: string, _inPlace?: boolean, mainFrame = true) => {
+    const guard = (event: Electron.Event, target: string, mainFrame: boolean) => {
+      if (mainFrame && tab.attached?.mode === 'control' && !automationNavigation(target, tab.attached)) {
+        event.preventDefault();
+        this.revokeTabHandoff(tab);
+        return;
+      }
       const allowed = automationScope || mainFrame && tab.previewOrigin ? allowsTopLevel(target)
         : browserNavigation(target) && (!local || target === 'about:blank' || new URL(target).origin === local.origin);
       if (!allowed) {
@@ -482,8 +500,8 @@ export class BrowserTabs {
         }
       }
     };
-    contents.on('will-navigate', guard);
-    contents.on('will-redirect', guard);
+    contents.on('will-navigate', event => guard(event, event.url, true));
+    contents.on('will-redirect', event => guard(event, event.url, event.isMainFrame));
     contents.on('will-frame-navigate', event => {
       if (!browserNavigation(event.url) || (local && new URL(event.url).origin !== local.origin)
         || (automationScope && !allowsTopLevel(event.url))) event.preventDefault();
@@ -503,10 +521,10 @@ export class BrowserTabs {
       const primary = process.platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta;
       if (input.type !== 'keyDown' || !primary || input.alt) return;
       const key = input.key.toLowerCase();
-      if (key === 'l') { event.preventDefault(); this.emit({ type: 'address', context: this.context }); this.window.webContents.focus(); }
+      if (key === 'l') { event.preventDefault(); this.emit({ type: 'address', context: this.context }); if (!this.hidden) this.window.webContents.focus(); }
       else if (key === 't') { event.preventDefault(); this.fromTab(tab); }
       else if (key === 'w') { event.preventDefault(); this.close(id); }
-      else if (key === 'r') { event.preventDefault(); tab.onPlaywrightUserStop?.(); tab.playwright?.close(); contents.reload(); }
+      else if (key === 'r') { event.preventDefault(); void this.action(id, 'reload'); }
     });
     contents.on('context-menu', (_event, params) => {
       this.sync();
@@ -542,7 +560,7 @@ export class BrowserTabs {
         if (this.tabs.get(id) === tab && !contents.isDestroyed()) return this.load(tab, url);
       });
     } else if (url !== 'about:blank') tab.initialLoad = this.load(tab, url);
-    else if (activate && this.bounds) { this.window.webContents.focus(); this.emit({ type: 'address', context: this.context }); }
+    else if (activate && this.bounds) { if (!this.hidden) this.window.webContents.focus(); this.emit({ type: 'address', context: this.context }); }
     this.render();
     return tab;
   }
@@ -647,6 +665,7 @@ export class BrowserTabs {
   }
   close(id: string): BrowserSnapshot {
     const tab = this.require(id);
+    tab.onPreviewUserStop?.();
     tab.onPlaywrightUserStop?.();
     if (this.activeTab() === tab) {
       const siblings = [...this.tabs.values()].filter(item => item.owner === tab.owner);
@@ -670,12 +689,18 @@ export class BrowserTabs {
     this.handoffs.delete(tab.owner);
     this.changed();
   }
+  private revokeTabHandoff(tab: Tab) {
+    this.cancelHandoff(tab);
+    if (tab.attached) { tab.onPlaywrightUserStop?.(); tab.playwright?.close(); }
+  }
   async action(id: string, action: BrowserAction, address?: string): Promise<BrowserSnapshot> {
     const tab = this.require(id);
     const contents = tab.view.webContents;
     if (['stopTesting', 'navigate', 'back', 'forward', 'reload', 'stop'].includes(action)
       || (tab.playwright && ['zoomIn', 'zoomOut', 'zoomReset'].includes(action))) {
       this.cancelHandoff(tab);
+      tab.onPreviewUserStop?.();
+      tab.onPreviewUserStop = undefined;
       tab.onPlaywrightUserStop?.();
       tab.playwright?.close();
     }
@@ -708,11 +733,12 @@ export class BrowserTabs {
     this.render(); this.changed();
     return this.snapshot();
   }
-  layout(bounds: BrowserBounds | null, expected?: unknown) {
+  layout(bounds: BrowserBounds | null, expected?: unknown, beforeShow?: () => void) {
     const context = this.assertContext();
     if (expected !== undefined && context !== expected) return;
     const [width, height] = this.window.getContentSize();
     this.bounds = browserBounds(bounds, width, height);
+    if (this.bounds) beforeShow?.();
     if (this.bounds && this.canCreate() && !this.conversations.has(this.owner)) this.create();
     this.render();
   }
@@ -724,8 +750,12 @@ export class BrowserTabs {
     for (const tab of this.tabs.values()) {
       if (tab.view.webContents.isDestroyed()) continue;
       const visible = tab === active && !!bounds && tab.info.url !== 'about:blank' && !tab.info.error;
-      if (visible) tab.view.setBounds(bounds!);
-      tab.view.setVisible(visible);
+      if (visible && bounds) {
+        const previous = tab.view.getBounds();
+        if (bounds.x !== previous.x || bounds.y !== previous.y || bounds.width !== previous.width || bounds.height !== previous.height)
+          tab.view.setBounds(bounds);
+      }
+      if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
       const playwright = tab.playwright;
       if (playwright) void playwright.layout(this.playwrightViewport(tab)).catch(() => playwright.close());
     }

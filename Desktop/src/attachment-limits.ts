@@ -1,6 +1,8 @@
 export const MAX_ATTACHMENTS = 10;
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const MAX_IMAGE_BATCH_BYTES = 20 * 1024 * 1024;
+export const MAX_PASTED_TEXT_BYTES = 1024 * 1024;
+export const MAX_CLIPBOARD_TEXT_LENGTH = 2_000_000;
 
 export function imageBatchTooLarge(images: readonly { data?: string }[]) {
   let bytes = 0;

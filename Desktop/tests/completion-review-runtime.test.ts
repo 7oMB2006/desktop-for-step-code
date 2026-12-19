@@ -7,7 +7,19 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { RpcProcess, isolatedEnvironment } from '../electron/runtime';
 
-const controller = () => import(pathToFileURL(resolve('runtime/step/dist/modes/rpc/desktop-completion-review.js')).href);
+async function controller() {
+  const file = 'modes/rpc/desktop-completion-review.js';
+  const staged = resolve('runtime/step/dist', file);
+  const manifest = JSON.parse(await readFile(resolve('runtime/manifest.json'), 'utf8'));
+  if (manifest.evaluationOnly && manifest.commit === 'e1f1f19b2c7196061e989a02bac79f3bef026e60') {
+    // The packaged carrier has bundled dependencies only. Resolve the identical
+    // controller from the replayed checkout for the direct-import tests.
+    const source = resolve('../Step-Code/packages/coding-agent/dist', file);
+    assert.deepEqual(await readFile(source), await readFile(staged));
+    return import(pathToFileURL(source).href);
+  }
+  return import(pathToFileURL(staged).href);
+}
 type Action = (phase: number, host: any, options: any, emit: (event: any) => void) => Promise<void>;
 async function fixture(action?: Action, afterDelivery?: Action) {
   const { DesktopCompletionReview } = await controller();

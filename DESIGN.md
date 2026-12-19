@@ -39,6 +39,18 @@ force-stop action. Uninstall remains destructive even without runtime owners and
 always requires confirmation. Keep conversation history, unrelated MCP settings
 and production profiles outside removal scope. A failed release blocks deletion;
 an uncertain result offers review instead of an automatic retry.
+If the target has a running managed frontend, show shutdown in that same
+confirmation. Verify the target service stopped before uninstalling. When the
+package is proven intact after a failed removal, show the stopped service and
+offer a fresh removal check without restarting it.
+New catalog issues open the inline Plugin Messages popover without taking focus.
+Dismiss automatic openings five seconds after the latest issue; leave manual
+openings and previously shown messages available without replaying on navigation.
+Reopening a committed update result can show a failed restoration as
+reconnected once the host observes the same conversation fully usable. This
+does not replay the update or rewrite its journal. Unresolved remote forwarding
+and other failures remain visible; a historical recovery result does not open
+itself over the catalog.
 An idle affected Remote session can pause forwarding during confirmed maintenance.
 Name the pause in the confirmation action. Preserve the channel authorization and
 show forwarding recovery separately from package and session recovery. When
@@ -65,6 +77,31 @@ Text tabs use the titlebar's compact rounded hit target with horizontal padding
 and themed hover and keyboard focus. Keep the selection underline separate from
 the hover surface; browser and terminal close buttons remain separate targets.
 Compact inspectors can reduce horizontal padding without removing the focus ring.
+
+## Right-Rail File Preview
+
+Keep a single file in the existing compact identity row. Show the shared text
+tabs when more than one file is open. Reopening a file selects its existing tab;
+same-name tabs display the shortest distinguishing folder suffix. Arrow keys,
+Home and End select tabs, and Delete closes the focused tab. Closing the active
+tab selects its next neighbor, otherwise the previous one. Closing the last
+returns focus to the chooser. Retain metadata and reading state per tab, but load
+only the selected file's content. A different conversation or project starts
+with an empty preview context; no tabs or text scale persist across restarts.
+
+An open File Preview accepts trusted native, local regular file drops in either
+the empty or occupied state. Highlight only during a file drag and report
+skipped files in the panel. Drops are read-only, do not route to the browser or
+composer, and do not launch file associations. The existing chooser and chat
+and delivery links retain their opening policies. At most 16 tabs are open per
+context. Preview text, including SVG source, CSV/TSV cells and DOCX text, can be
+scaled from 80% to 200% without changing the chat typography. The toolbar's
+percentage resets to 100%. Ctrl on Windows or Cmd on macOS plus `+`, `=`, `-`,
+or `0` applies only while the text preview owns focus. On Windows, Ctrl+wheel
+over the plain text/code, Markdown (rendered or source), or DOCX reading area
+uses the same steps without moving focus or scrolling the preview. Unmodified
+wheel scrolling is unchanged. PDF and image sizes are controlled by their
+existing preview modes.
 
 ## Desktop Hooks
 
@@ -117,6 +154,27 @@ Stellar and other themes supply colors and materials, not a different focus
 width, strength or animation. Keep focus visible during autofocus, scrolling
 and sidebar search disclosure. Toggles, radios, sliders, ordinary action buttons
 and file-drop feedback retain their dedicated indicators.
+
+## Attention Highlight
+
+Use `AttentionHighlight` when progress requires a user decision or an attempted
+action is blocked by an unresolved choice. Highlight the review entry or the
+question, never the destructive answer. Do not use it for ordinary Save buttons,
+recommendations, promotions, errors, loading, or ongoing work.
+
+Wrap one element that forwards `className`. The default `surface` keeps text
+steady (Skills review and provider confirmations). Use `content` for compact
+approval, question and plan controls with an icon and label. Preserve the
+control's semantics, keyboard focus, hit area and position.
+
+Enter in 180 ms, sweep the theme accent every 4.8 s and breathe the background
+and inset border every 3.4 s. Reduced motion keeps a static accent. Disabled
+controls do not pulse. Clear the highlight when the decision is resolved or
+cancelled. Routine renders must not restart it. A repeated blocked attempt may
+replay the message only, without changing the pending target or remounting
+buttons. In provider settings, keep Cancel and Discard beside the highlighted
+message in the fixed footer, with Test connection and Save still available on
+the right. Wrap action groups only when space runs out.
 
 ## Page Loading
 
@@ -198,6 +256,27 @@ and Remove project only for remembered projects. A directory that blocks
 startup remains recoverable on the initial main view, but ordinary snapshots
 must not reopen the dismissed banner. An explicit retry can surface a new
 failure.
+
+## Desktop Workbenches
+
+Sites, Usage, Schedules, the plugin catalog and Remote access use
+`Desktop/src/WorkbenchHeading.tsx` and `workbench.css`. Use a single heading
+inside `workbench-surface`, not a separate return strip. Pass the actual back
+destination and localized label, a 20px feature icon or detail breadcrumb,
+one h1 and optional `workbench-count`. Detail headings can receive focus.
+Keep filters or a `workbench-segmented` tablist beside the title and put
+commands in `workbench-actions`. Preserve each view's keyboard and focus logic.
+
+Align the heading and body with `workbench-column` (1140px maximum, shared
+container gutters). Reflow filters below the title at 710px and stack actions
+at 380px based on available panel width, not window width. Scroll long content
+independently using `workbench-scroll-frame`, `workbench-scroll` and `ScrollThumb`.
+The shared shell owns the theme background (`--bg`), heading and gutters.
+Do not override it with page-specific wallpaper or transparency. Body layout
+is feature-specific: Remote access keeps channel cards, while dense lists
+can use `workbench-list` and `workbench-item-mark`. Keep status and platform
+restrictions next to the item they describe.
+Check wide and narrow layouts in both languages and themes.
 
 ## Existing Components
 
@@ -285,9 +364,18 @@ provenance from English template wording or rewrite unmarked historical messages
 
 Summary MCP switches edit the same persistent per-server configuration as Settings.
 Live connection counts remain runtime-owned. Saved changes show Restart pending
-until an explicit idle-session restart applies them; running work and scheduled
+until an explicit session restart applies them; cancellation keeps them pending.
+Running work and scheduled
 hosts keep their existing restart guards. Switches have no tooltip, retain their
 compact footprint and expose a larger invisible hit target.
+
+If background shell commands are the only blocker to a manual runtime restart,
+show a localized native warning with Cancel as the default and Escape action.
+Name which work stops, what is preserved and any temporary Remote pause. Confirm
+only for the same session and worker; recheck state before replacing it. Unknown
+state never offers a force option. Plugin update, removal and idle recycling
+never inherit this confirmation. Plugin maintenance distinguishes a running
+background command from an active conversation turn in the affected-session list.
 
 Runtime tool startup never reserves a transcript banner or auto-opens details.
 Only failures or unconfirmed cleanup mark the existing sidebar Plugins entry
@@ -314,9 +402,18 @@ still require their specific safe-application checks; editable drafts remain usa
 
 Plugins use a main-view catalog and a separate detail level, not a split sidebar
 or a small settings modal. Installed, Discover and Marketplaces share existing
-theme tokens and cubic/reduced-motion disclosure behavior. Installed cards have
-an MCP service switch without a tooltip, a verified GitHub link and an icon-only
-configuration gear. A service switch does not claim to unload skills or commands.
+theme tokens and cubic/reduced-motion disclosure behavior. The catalog shares
+the solid Workbench surface, centered column, header and scrolling used by
+Sites, Usage and Scheduled Tasks. Catalog tabs sit beside the title as a
+segmented control. The trailing messages button reveals catalog-level notices
+and errors in place without moving the grid; keep plugin-specific requirements
+on their cards and configuration errors in their forms. Installed cards use at
+most two columns and fall back to one based on available content width. Installed
+cards keep category tags beside the version and place repository stars above the
+footer, separately from installation provenance. Expose guide, verified GitHub
+and guarded uninstall as icon actions on wide cards and move them into the same
+overflow menu on narrow cards. The MCP service switch has no tooltip and does not
+claim to unload skills or commands.
 Details retain an accessible back action, sticky tabs, a shared trackless thumb
 and a persistent save/restart footer. Main navigation preserves local plugin
 configuration and conversation drafts; leaving a dirty plugin detail requires
@@ -324,9 +421,37 @@ confirmation. BVR has independent address/key/model fields for its main model
 and ASR connection. Saved keys are never loaded into renderer inputs. Generic
 plugins may declare bounded settings with a verified native configuration consumer;
 unsupported plugins retain raw MCP controls in technical Settings. Arbitrary
-plugin frontends are not executed. Package Markdown and images are read on demand
+plugin code never executes in the Desktop renderer. Package Markdown and images are read on demand
 through opaque references, never renderer filesystem access. Tutorials and
 authorship remain author declarations; GitHub Stars are host-queried snapshots.
+
+Recorded installations may expose authored pages and a managed WebUI in the same
+Frontends detail tab. List entries with the destinations they declare and use host
+controls to open, find or close the appropriate instances. A single entry with a
+single supported destination may open directly from the detail header. Keep WebUI
+process status, port, restart and stop under that entry without exposing them on
+offline pages. Keep these controls separate from
+the MCP switch. Installation never opens a page or chooses a destination on the
+user's behalf. The author owns the page, not first-party navigation, agent
+controls or credentials.
+
+The sidebar destination follows its conversation and uses a dedicated inspector
+with the shared header, width and close controls. It does not open a Browser tab
+or include an address bar or history controls. Switching tools or hiding the
+inspector leaves the page state intact; close from plugin details to end the
+instance. A normal independent window is separately focusable. A Windows desktop
+floating window is bounded, transparent and opens without taking focus.
+Moving, pinning above other applications and custom hit regions are optional
+properties of that window. Shape-enabled windows do not intercept clicks before
+they have a valid input region. Transparency alone is not click-through.
+Continuous movement should honor reduced motion.
+
+Opening an existing instance reveals the same surface. Finding a moving desktop
+window brings it within reach and briefly pauses host-applied moves. Host controls
+can close it even if the authored page does not respond. Detached windows can
+stay open while the main window is hidden, but not after application exit or
+package replacement or removal. Make unsupported destinations and failed opens
+explicit without opening another surface automatically.
 
 Host-model plugins reuse this same detail form and save/restart footer. An
 unconfigured installation has no selected source. Source selection is explicit,
@@ -342,8 +467,11 @@ stored secrets never return to the renderer. The unframed
 connection/authorization list is a query snapshot, not a balance or success
 guarantee. Show actual session model, channel, region and per-capability approval
 only when confirmed. Saving, failed saves, management changes and session/restart
-changes invalidate the observation without discarding unsaved fields. Do not
-restart a session, grant access or renew a lease from this form.
+changes invalidate the observation without discarding unsaved fields. The
+existing active lease may show a highlighted authorization action for a
+confirmed and available capability. It opens the host confirmation; it does not
+invoke a provider, restart a session, or create or renew a lease. Retain the
+first-call confirmation for users who skip the advance authorization.
 
 Model connection settings share one three-source group. A plugin that only
 uses its own model provider may explicitly declare the independent connection
@@ -402,8 +530,9 @@ complete focus gutters, and reject dismissed or stale-package results.
 
 Plugin authoring, fixed layout, control/copy conventions and the BVR mapping
 are documented in `docs/PLUGIN_AUTHORING.md`. `examples/plugins` separates a
-native-installable resource starter from a host-owned React field template;
-neither declares a third-party frontend SDK.
+native-installable resource starter from a host-owned React field template.
+`examples/community/text-workbench` and `examples/community/desktop-companion`
+demonstrate the separate packaged frontend contract.
 
 Marketplace cards expose declared authors, DFSC version requirements and
 required/optional external preparation. Unknown authors and requirements remain
@@ -497,9 +626,22 @@ execution readiness. A cold preview supports text selection, copying and
 historical disclosures; it never authorizes runtime mutations. Text edits are
 stored against the selected session, including overtaken or failed navigation.
 The editor keeps its identity, focus and caret through authoritative handoff.
-Sending, attachments, permissions and runtime-dependent controls remain gated
-until the target runtime is confirmed. Do not dim or disable the whole composer
-to express execution startup; only unavailable tools are subdued.
+A supported local draft can be reserved before binding. Reuse the first-send
+preparation chip and offer a separate Cancel; the shared Send action must not
+become a cancel action on a double click. The host waits for the exact selected
+runtime, verifies its model, approval mode and tool readiness, and restores
+unsent input without discarding newer edits. Navigation or closing the owning
+window cancels until dispatch; a dispatched request is never replayed
+automatically. An unconfirmed reply must be reviewed before restoring the
+draft. The pending draft is in memory like other composer drafts; explicit app
+quit warns that unresolved input will not survive. No permissions, commands or
+new file imports run from the preview. Full Access never auto-sends a cold
+draft; retain it for a manual send after readiness. Use the same toolbar
+components and resting paint through binding. Show only the target's known
+model, effort, permission and context usage. An unknown value stays neutral;
+it does not spin or borrow from another conversation. Preparing Send does
+not visually dim the rest of the toolbar. Summary alone can open during
+navigation; only verified target history is shown until binding.
 
 The sidebar Schedules icon toggles its view without replacing the active
 conversation or its draft. Its pressed state and return tooltip reflect the
@@ -812,7 +954,19 @@ outside the picker.
 
 Automatic continuation shares that timeline-event styling, with a 14px RotateCcw icon, an accent semibold upright label and a muted interruption reason. It records a requested attempt, never confirmed recovery or a specific network diagnosis. The Windows runtime preserves the original input/start pipeline and model instruction but stores a structured `step-auto-resume` custom message, not a human-authored turn. Rendering and replay require its versioned source metadata; no English-text matching rewrites old history. The note has no user bubble, editing controls, disclosure or activity animation, and its internal instruction is excluded from copied assistant prose.
 
-Session selection uses a latest-target queue in the main process. Preparing cold history does not activate it or clear unread state; only the newest prepared target may commit. The sidebar and title identify the pending target immediately, while an uncached target shows neutral transcript placeholders. Recently viewed histories may appear from a bounded, disposable, inert reading cache during reconnection. That cache never restores runtime controls or approval requests. The composer and session tools stay unavailable until an authoritative identity is installed. Loading indication appears only after a short delay; confirmed content uses a brief cubic fade and respects reduced motion. Reading position uses a persisted message anchor plus relative offset, with scroll-top fallback and user-scroll override. Background task output invalidates cached history rather than presenting cached runtime state as live.
+Session selection uses a latest-target queue in the main process. Preparing cold history does not activate it or clear unread state; only the newest prepared target may commit. The sidebar and title identify the pending target immediately, while an uncached target shows neutral transcript placeholders. Recently viewed histories may appear from a bounded, disposable, inert reading cache during reconnection. That cache never restores runtime controls or approval requests. Once painted, the same target transcript takes the live snapshot in place with no second entrance animation. Retain the visible message at its pixel offset across bind and reflow, or follow the tail if it was already followed. Reading position uses a persisted message anchor plus relative offset, with scroll-top fallback and user-scroll override. Background task output invalidates cached history rather than presenting cached runtime state as live.
+
+Saved model and effort are per-target, independently resolved from explicit
+selections on the active branch. The preview stops spinning as soon as the
+bounded lookup settles. Without a saved value, report it as unconfirmed until
+the runtime supplies it. The standard composer toolbar stays mounted across
+reading and runtime bind, with the original control sizes and interactions.
+While startup blocks edits, a confirmed target permission keeps its usual
+color without waiting for the model preview. Display only the target model
+and effort; an unknown value stays neutral. The preview does not grant
+execution readiness.
+If the bound session's saved model is unavailable, the model picker can select
+a replacement without making the composer ready to send.
 
 The delayed sidebar loading ring stays fixed at 12px and cannot inherit title-span flex growth. Closing the browser preserves the shared cubic layout-reservation transition so the conversation returns smoothly. Native webpage content hides immediately because its opaque surface cannot follow the shell fade; switching to another panel still releases the outgoing reservation immediately.
 
@@ -846,6 +1000,30 @@ Session context menus provide Copy session reference through the existing main-p
 
 Sidebar navigation follows Codex-style grouping: independent sessions appear in their own collapsible section, followed by remembered project directories with indented history rows and per-directory new-session actions. A session's history cannot create a project entry by itself. Session dates and message counts live in tooltips. Session names use the explicit name, then the first user message, in both the sidebar and title bar. Project context menus open the directory in Explorer and rename its displayed label without moving the folder. Session context menus rename, archive, copy references and branch sessions. Sidebar Branch copies the selected saved, idle session's complete persisted history through the upstream SessionManager API before loading it in a new worker, so restoring a cold source cannot append metadata to the original. It does not open/read-mark the source. The new session inherits effective permissions, keeps the same workspace, uses a unique branch name and leaves drafts and other active tasks intact. Empty, running and approval-waiting targets cannot be branched. This does not create a Git branch or isolate project files.
 
+Edit project in the project menu opens a native dialog with a primary source and
+optional additional folders. Use the native directory picker and keep changes
+in the dialog until Save; Cancel and Escape discard the draft and restore
+trigger focus. A conversation belongs to at most one sidebar project even when
+multiple projects reference the same folder. Changing the primary affects the
+default working directory for new local conversations, not existing working
+directories, grouping, or running processes. Context > Status shows the working
+directory and available additional sources separately.
+
+Source paths are context for subsequent local turns, not extra tool permissions,
+project trust, instructions loaded from additional folders, or copies in an
+isolated worktree. Remote sessions, external tasks, and Cron turns retain their
+own execution scope. Removing a source does not delete files or move history.
+Changing the primary retires the old directory's Desktop Hook grants; extra
+folders never grant Hook authority. If isolated worktree conversations still
+depend on the original primary, keep it registered and show an inline error
+on Save. Additional folders remain editable.
+
+When the unfiltered Independent sessions section is empty, its heading opens an
+independent proposal via the same action as File > New independent session.
+This does not create a worker or saved history. The icon and zero count stay in
+place; the tooltip and accessible description name the action. A search or label
+filter never turns the heading into a new-session action.
+
 Independent sessions always remain the first sidebar section, followed by pinned projects and ordinary projects. Archived sessions live only in Settings > Archived, grouped by project with an independent-session group, search and project filtering. Opening an archived title does not restore it; Unarchive returns it to its saved sidebar group and manual order. Single-session and all-archive permanent deletion execute directly without a secondary confirmation. The current session, active tasks and non-archived IDs are protected; deletion unlinks validated Desktop-profile JSONL history only, never project files. Project context menus pin/unpin whole projects; the pinned heading has no add-project button. Projects always have a persisted fixed order, and reopening a project cannot promote it. Sessions default to persisted manual order; General offers manual or recently updated first without discarding the saved manual order. New sessions enter at the top of their own group without reordering older rows. Primary-button long press drags sessions within their group and projects within their pinned/ordinary section, with a compact label preview, insertion line and edge scrolling. Drag completion never activates the row. Escape cancels; Alt+Up/Down provides keyboard reordering. Switching sessions or receiving output does not disturb manual positions.
 
 Session-operation notices occupy the second row below the window bar and center within the main conversation view, not the whole window. Content-sized neutral bubbles enter with cubic easing and follow sidebar/right-panel layout changes. Archive includes View and Undo; Undo restores the session and replaces the same bubble with normal text and a small green check, removing its actions and smoothly reducing its width without repeating the entrance. Success expires after three seconds, with hover/focus pausing. Copy and branch use the same surface. MCP warnings use an amber icon, retain the original diagnostic and provide View MCP; full diagnostic history stays in Settings. Reduced-motion skips the entrance, resize and content fade.
@@ -855,6 +1033,23 @@ Remote preparation is not a global notice. Only a confirmed Remote preparation b
 Windows chrome: a 46px application-owned titlebar follows the active theme. A sidebar toggle and File, Edit, View and Help menus occupy the left side; the active session title occupies the flexible drag region, capped at 300px and truncating sooner on narrow windows to leave drag space while retaining the full title in a tooltip. Runtime restart and session statistics remain available from the View menu instead of occupying a separate conversation header. The three 46px window control buttons are excluded from dragging. Window close preserves running-task confirmation. Layout content and modal overlays begin below the titlebar. The transcript fades softly into the composer; a square scroll-to-bottom control appears while the reader is away from the latest message.
 
 The right edge has a permanent narrow tool rail, with Summary above Conversation navigation and tooltips to the left. The conversation keeps native scrolling but hides Chromium's track, replacing its visible thumb with a trackless full-height drag handle. A separate, fixed-pitch user-turn ruler follows the reading position and fades distant turns. Marks preview the turn on hover/focus and scroll to it on click. A navigation panel lists those turns with the original user-message timestamp always visible below each preview, aligned right, using local month/day and 24-hour time. Missing or invalid timestamps are omitted, not replaced by the current clock. A summary panel reserves the same space but has no invented summary data yet. Wide windows allocate layout width for an open panel, while narrow windows overlay it. The existing tool details panel uses that slot instead of stacking another panel. Switching back to a conversation restores its Summary, Browser, Conversation navigation, or Context selection (including the selected Context/Status/CLM tab), or its explicit closure, after navigation resolves. This is window-lifetime presentation; browser tab ownership is defined separately below. Panels tied to a specific file, diff, terminal, agent, or side question do not automatically reopen.
+
+The bottom gear on the right rail opens the anchored configuration popover.
+The user can hide built-in shortcuts or pin installed bundled frontends that
+declare `sidebar`. The host renders the shortcuts and owns their clicks. The
+rail, list and drag preview share each entry's icon: use the installed package's
+validated PNG for plugins, with the generic plugin icon as fallback.
+Visible entries have a dedicated grip, an insertion line and edge scrolling.
+Save on drop; Escape or release outside the list cancels. Alt+Up/Down on the
+grip moves one slot and retains focus. Hidden and unavailable items keep their
+saved slots. Default and reset preserve the existing built-in order with no
+plugin pins. Keep the gear reachable while the shortcuts scroll.
+
+Rail layout belongs to the Desktop profile, not to a conversation or an author.
+An update may retain a pin for the same recorded installation and entry;
+installing a package does not create a pin. Hiding or unpinning a shortcut does
+not close its page or remove other ways of opening it. Native web content
+yields to the popover and returns in place when it closes.
 
 Developers use this tool through long work sessions under changing ambient light. Appearance settings group six palettes into Classic / Light and Shadow (天光初霁, 素笺留白, 星河未眠) and Color / Between Mountains and Seas (沧海夜航, 绛夜微醺, 翠林听雨). Plain color labels remain beneath each name. The user-approved concept swatches guide the cool morning light, neutral paper, cold gray night, ocean blue, muted wine and forest green palettes. System follows the OS between Light and Dark; explicit palettes ignore OS changes. Small interface previews show each palette's sidebar, canvas and interaction color. Typography remains independent below the palette controls.
 
@@ -874,6 +1069,12 @@ Context, Changes and Conversation navigation share the `right-panel-header` visu
 
 Conversation navigation lists the newest saved turn first, retaining the original chronological numbers. The transcript and ruler remain oldest-first. Compaction only changes the model's working context, shown in the Context panel; the transcript and navigation follow the saved history of the active branch instead.
 
+Long transcripts keep lightweight, chronological message anchors. Message content
+mounts around the viewport, including in saved-reading and search previews.
+The current tail and explicit restore, search, navigation, focus and selection
+targets remain available. Replacing offscreen content with its measured space
+does not discard messages, change copied prose or change the model's context.
+
 Inspection-oriented right panels share a header expand/restore control. Context and Changes expand leftward across the main view while retaining the window bar, sidebar and right rail; this is not native window fullscreen. Both directions use 260ms cubic width transitions, disabled during native window resizing and under reduced motion. Expansion preserves the mounted content, filters, disclosures and reading position where the resized scroll range permits. Context uses a centered, bounded reading surface and two-column statistics when space permits. Covered conversation controls are inert. Escape first restores the inspector and returns focus to its expand control; closing or switching tools clears expansion. Future inspection tools should reuse this convention. Conversation navigation deliberately has no expand control, and its row backgrounds and pointer targets span the full panel width with padding inside each row. Summary remains outside this convention.
 
 Reference: https://github.com/openchamber/openchamber (MIT), README chat screenshot and workspace organization. No OpenChamber branding or runtime copied.
@@ -887,6 +1088,13 @@ Downward scrolling to the actual bottom or the explicit return-to-bottom action
 resumes following. The explicit action also follows output arriving during its
 smooth transition. Normal disclosure reflows retain automatic following when
 the reader has not paused it, and nested tool-output scrolling stays native.
+
+Sidebar session lists start with five rows per independent, pinned or ordinary
+group. Show more reveals up to ten additional hidden rows without scrolling to
+the end. Show less restores the initial limit. Keep selected, running and
+approval-waiting sessions visible in their sorted positions beyond the limit,
+without reopening explicitly closed groups. Search and label filters bypass
+these limits without changing them.
 
 ## Conversation Presentation
 
@@ -990,6 +1198,20 @@ Steering immediately moves the selected draft out of the queue chip into a right
 
 The composer accepts file selection, pasted images and file drops. Dropping files over the active conversation transcript highlights the composer as the destination and adds them to the current draft without sending. PNG/JPEG/WebP images are inline model inputs; other regular files are explicit local path references for runtime tools, not natively parsed document inputs. The ten attachment slots are shared by images and files. Limits are 10 MiB per image, 20 MiB for all images in a message, and 50 MiB per other file. File paths remain behind opaque IDs in the main process.
 
+If a plain-text paste would exceed the prompt limit after replacing the
+selection and serializing existing quotes, stage just that paste as a UTF-8
+text attachment (up to 1 MiB). Do not insert it into the editor, replace the
+selection or send automatically. Reuse the existing attachment strip, remove
+action and read-only File Preview, including Copy. The file stays with the
+original composer across navigation. While saving, prevent that composer from
+sending or steering; Stop remains independent. On failure retain the original
+in the originating window for explicit copy (or save for larger text), retry or
+discard. An unresolved paste keeps its draft available across conversation
+switches in that window, even when the composer is otherwise empty. It does not
+copy the original to another window or save it separately. Do not send partial
+content or expand runtime file permissions. Pasted text previews are scoped to
+their conversation, and a delivered attachment remains available from history.
+
 The `desktop_session_attachments` tool lets the main Agent list or export user images from its own conversation's saved active branch, including inputs before compaction. Export defaults to the latest image-bearing user message; explicit selection uses a stable message ID and optional one-based image index. It preserves the received bytes and order and returns only temporary paths and metadata. Hidden inputs, assistant images, tool screenshots, and other branches or conversations are excluded. A bounded Desktop-owned cache reuses paths for repeated exports and clears the files on worker disconnect or app quit. Normal file tool and output permissions still apply.
 
 Composer thumbnails and transcript images share an anchored image preview: cubic expansion from the thumbnail and return on close, drag panning, cursor-centered wheel zoom with or without Ctrl or Command, keyboard focus return and reduced-motion support. Wheel zoom is limited to the preview image area. Obvious preview controls and hover-only removal buttons have no tooltip. Image context menus follow the client language: Copy/Save As in the preview and composer; Add to chat/Copy image/Open in Explorer/Download a copy in the transcript. Explorer uses a reusable desktop-owned image cache under userData `cache/image-previews/`, with one replaceable file per image format, separate from configuration and runtime data. The cache is rebuildable, not a permanent image archive; explicit save actions use a native save dialog.
@@ -1061,13 +1283,15 @@ Each tab reserves a fixed icon slot for the website favicon, with a globe fallba
 
 The Desktop Agent tool `desktop_open_preview` opens an explicit loopback HTTP URL in the calling conversation, reusing the same URL when already open there. A background conversation remembers the opened panel without taking focus or replacing the visible conversation's panel. Newly opened preview pages cannot navigate the top-level tab or create popups outside the preview origin unless the user explicitly takes the tab elsewhere; web resource loading remains subject to the usual browser rules. The tool acknowledges a tab and its current load state, not successful rendering or verification. It adds no Playwright runtime dependency, MCP registration, remote debugging endpoint or page automation.
 
-`desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. In Full Access, Desktop skips the confirmation only when it can verify that the listener was started within the current turn by that conversation's runtime. Other permission tiers and unknown or pre-existing local services still require confirmation. A user stop or takeover prevents another automatic connection in that turn. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
+In a local interactive Desktop turn, Full Access permits both `desktop_open_preview` and `desktop_playwright` to open loopback HTTP services without confirmation, regardless of who started the listener or when. Other permission tiers still require confirmation. A user stop or takeover prevents another automatic opening or connection in that turn.
+
+`desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
 
 Browser and Terminal offer Standard, Wide and Fullscreen widths through native header menus. Standard retains the existing width; Wide uses approximately 60% of the available main view while leaving at least 480 pixels for the conversation when docked. Narrow overlays converge Standard and Wide rather than squeezing the conversation further. Fullscreen/restore retains the previous non-fullscreen width. Their selection survives panel and conversation switches within the renderer lifetime, but is not persisted across relaunch/reload. Width changes use the existing cubic animation, with the native page following the measured viewport. The compact trigger includes its layout icon, label and shared DisclosureChevron in one hit area. Chinese uses an 84-pixel trigger; English retains 126 pixels for its longer labels. An Electron native menu opens above the WebContentsView without hiding or reloading the page.
 
-Public HTTPS browsing leaves the panel and its current selection alone when another tab is already selected. The new tab remains in the owning conversation and uses the same activity state and Stop control. The default is anonymous; a configured Agent profile opens in view-only mode. The toolbar's Share with Agent button offers view-only sharing for the selected existing page. Show the pending mode and a cancel action until the Agent connects; then use the existing tab accent, activity icon and Stop control. Do not switch the selected tab or open the panel when connecting to an existing page.
+Public HTTPS browsing leaves the panel and its current selection alone when another tab is already selected. The new tab remains in the owning conversation and uses the same activity state and Stop control. The default is anonymous; a configured Agent profile opens in view-only mode. The toolbar's Share with Agent button explicitly grants the selected existing page. Show the pending mode and a cancel action until the Agent connects; then use the existing tab accent, activity icon and Stop control. Do not switch the selected tab or open the panel when connecting to an existing page.
 
-In Full Access, the same menu and footer explicitly say the tab is kept shared. Retain the idle share status and cancel action between turns, without displaying the connected treatment. Other permission tiers label the grant as next-turn only.
+In Full Access, explicitly sharing offers control and the footer shows that the tab is kept shared and can be interacted with. Retain the idle share status and cancel action between turns, without displaying the connected treatment. Other permission tiers share for the next turn only, in view-only mode. Raising the permission tier does not change an existing grant.
 
 While connected, the Agent's tab uses the shared full [TaskProgressFill](Desktop/src/TaskProgressFill.tsx) in the existing two-pixel underline slot. The flowing line stays between tool calls, follows the connection when the Agent changes tabs, and disappears on disconnect or turn end. It indicates ownership during the turn, not a percentage or successful completion. Only an in-flight operation replaces the favicon with MatrixPulse. Manual selection stays independent: an ordinary selected tab keeps its accent underline even if the Agent works in a different tab. Reduced motion keeps a static gradient; forced colors use a solid system highlight.
 
@@ -1081,6 +1305,8 @@ SVG, PNG, JPEG, WebP and GIF open as passive images on a theme-aware transparenc
 
 PDF opens as a read-only, paged canvas with previous/next controls, a page number field and a fit-width/actual-size toggle. Rendering uses bundled assets and does not activate links, scripts, forms or annotations. Encrypted files and files too large to preview remain available through the explicit system opener. CSV and TSV open in a read-only grid with sticky column headings, optional first-row headers, paging and a source toggle. Cell values remain text, including leading zeros and formulas. The grid reports when its bounded preview omits records or columns.
 
+DOCX opens as a read-only flow of main-document text, headings, tables and supported embedded images. It does not reproduce original pagination or full Word styling. Linked media is not fetched and hyperlinks display as text. Corrupt or oversized documents retain explicit external opening; legacy `.doc` is external only.
+
 File Preview is an independent right-rail tool with an empty state and a native Windows file chooser. It offers Standard, Wide and Fullscreen through an application-styled anchored menu. The last Standard/Wide preference survives relaunch; fullscreen restores that underlying preference. Narrow overlays retain a bounded width. Its width, fullscreen/restore and enter/exit use the existing cubic right-panel transitions. Opening a file does not attach its contents to the conversation or give the model access to it. Renderer requests carry a workspace-scoped reference or opaque file permission, never unrestricted filesystem reads.
 
 The split opening control uses the shared DisclosureChevron and an application-rendered anchored menu, not a Windows popup. Choices include the internal destination, system default application, recommended Windows applications registered for the extension, and the native other-application picker. Selecting a destination opens once; the main half displays the selected application's icon/name and opens it again when clicked. Successful explicit choices are stored by file extension in Desktop preferences and restored across panels, conversations and relaunch. Labels and icons are read from current associations rather than persisted images; an unavailable application falls back to the internal destination. The other-application picker remains a one-time command because Windows does not return the chosen handler identity. No system file association is changed. Executables and shell/script execution types remain excluded from external opening.
@@ -1092,7 +1318,7 @@ Local HTML uses an ephemeral, credential-free browser partition and a loopback s
 ## Subagent Models
 
 Settings > General uses an unframed row per built-in Step Code role with
-provider-qualified model selection, a supported thinking-level selector and
+provider-qualified model selection, an optional thinking-level override and
 an explicit per-row save. Inherit is the default; an unavailable saved value
 remains visible until repaired or cleared. Keep focus and report save failures
 in place. Saves apply to new ordinary delegations, without switching or
@@ -1109,10 +1335,27 @@ Use a grouped list and one detail inspector; narrow settings show the list or th
 detail, with a return action that restores focus. The detail shows identity, duty,
 model settings, and role definition in that order. Built-in model and effort use
 the shared selects and an inline save; older runtimes retain those controls in
-General. Personal roles share the model layout, but show editable fields only
+General. Both pickers use the same available catalog and keep models selectable
+without a manual effort. A model-only choice uses the child's defaults, not
+the parent's effort. Personal roles keep their model-only definition and show editable fields only
 after Edit. Switching roles keeps drafts; cancel requires an explicit discard
 for changed drafts, and failed writes retain them. Local-file definitions stay
 read-only in Settings. Confirm deletion in a modal.
+
+Personal roles have an editable display name and a stable invocation ID. Legacy
+definitions without a display name retain their existing slug; old records
+without a name snapshot fall back to their recorded ID. New roles suggest an
+English ID or generate one for non-English names; saving fixes it. Warn about
+known name collisions and resolve ambiguous names before delegation. Conversation
+and background views show the recorded name, not a later rename. Older runtimes
+keep role editing but clearly report that display-name mapping is unavailable.
+
+Installed plugin roles appear as read-only catalog entries with their source,
+stable ID, effective name and aliases. Distinguish names supplied by the plugin
+from host compatibility names. Copying a role into a personal role carries no
+tool grants or model selection. A current-session revoke action targets only the
+selected role and session; it requires confirmation and reports failures in
+place. Capability availability follows the staged runtime, not the renderer.
 
 ## Interface Complexity
 
@@ -1144,8 +1387,9 @@ localStorage or the personal Step Code profile.
 Main conversations and saved-reading previews use the same presentation.
 Manual disclosure choices survive subsequent streaming/snapshot updates.
 Choosing any preset (including the active one), resetting or changing a custom
-option reapplies the current defaults to already mounted historical records.
-Only disclosure state is reset; prose and runtime state are not remounted.
+option reapplies the current defaults to ordinary records. Manual disclosures
+for imported tools and their groups do not reset. Prose and runtime state are
+not remounted for a preset change.
 Ordinary tool groups never cross thinking boundaries; compact process groups
 can contain both thinking and tools. Neither crosses prose, image or turn
 boundaries. Approval, missing-result, Subagent, Workflow, Plan, structured
@@ -1153,6 +1397,14 @@ questions and peer-delivery records remain separate. Errors remain separate
 except for ordinary tool failures in Simple. Group
 summaries count actual operations without model-generated narration or inferred
 validation success. Partial tool output remains pending until the final event.
+Adjacent imported calls with matching saved results use a separate, neutral
+Historical tools disclosure in all presets and Custom, independent of ordinary
+tool grouping or expansion defaults. It is initially closed. It never joins
+live groups, crosses the original boundaries or implies a successful outcome.
+Prose, failures, missing records and dedicated interactions stay separate.
+Imported tool group contents unmount after closing. Very large tool and compact
+process groups mount a bounded page of records on expansion, preserving
+individual outcomes, original order and manual disclosures.
 Expanding a group retains its trigger. Expanded multi-record tool and process
 groups add a secondary, theme-accented Collapse process action at the end. The
 action closes only that group with the same cubic motion as the header and

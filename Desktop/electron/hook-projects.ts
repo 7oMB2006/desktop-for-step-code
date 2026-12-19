@@ -57,12 +57,14 @@ export class HookProjects {
 
   constructor(private options: {
     registered: () => readonly string[];
+    directory?: (registered: string) => string;
     generation: (registered: string) => RegistrationGeneration | undefined;
     name: (registered: string) => string | undefined;
     trusted: (canonical: string) => Promise<boolean>;
   }) {}
 
   private key(path: string) { return normalizedWorkspaceKey(path, process.platform); }
+  private directory(registered: string) { return this.options.directory?.(registered) ?? registered; }
 
   private async physical(path: string): Promise<PhysicalProject | undefined> {
     try {
@@ -83,8 +85,9 @@ export class HookProjects {
   private async identity(registered: string): Promise<ProjectIdentity | undefined> {
     const generation = this.options.generation(registered);
     if (generation === undefined) return;
-    const item = await this.physical(registered);
-    if (!item || !this.isRegistered(registered, generation)) return;
+    const path = this.directory(registered);
+    const item = await this.physical(path);
+    if (!item || !this.isRegistered(registered, generation) || this.directory(registered) !== path) return;
     const ref = generation === null ? item.physical : createHash('sha256').update(JSON.stringify([
       'dfsc-hook-registration-v1', item.physical, generation,
     ])).digest('hex');
@@ -139,7 +142,7 @@ export class HookProjects {
   }
 
   async workspace(path: string) {
-    const exact = this.options.registered().find(registered => this.key(registered) === this.key(path));
+    const exact = this.options.registered().find(registered => this.key(this.directory(registered)) === this.key(path));
     if (exact !== undefined) {
       const item = await this.identity(exact);
       if (!item || !this.isRegistered(item.registered, item.generation)) return;

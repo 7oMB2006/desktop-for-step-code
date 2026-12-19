@@ -21,7 +21,7 @@ export async function assertHistoryUnchanged(root, file, source) {
 
 // The upstream open/load helpers may migrate or repair files. Preview only reads
 // bytes and uses the upstream in-memory migration and context projection.
-export async function readHistorySource(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_SOURCE_BYTES, includeContext = true) {
+export async function readHistorySource(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_SOURCE_BYTES, includeContext = true, cwd) {
   if (!root || typeof file !== 'string' || typeof sessionId !== 'string') throw new Error('Invalid history request');
   const [directory, canonical] = await Promise.all([realpath(root), realpath(file)]);
   const rel = relative(directory, canonical);
@@ -44,11 +44,18 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
     const source = { directory, canonical, identity: identity(before) };
     await assertHistoryUnchanged(root, file, source);
     const bytes = buffer.subarray(0, length);
-    const values = upstream.parseSessionEntries(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    let values = upstream.parseSessionEntries(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     const header = values[0];
     if (header?.type !== 'session' || header.id !== sessionId || typeof header.cwd !== 'string')
       throw new Error('History identity changed');
     if (header.version > upstream.CURRENT_SESSION_VERSION) throw new HistoryReadError('future-format');
+    if (hasRawSessionImages(values)) {
+      if (typeof upstream.hydrateSessionImageEntries !== 'function') throw new HistoryReadError('attachment-format');
+      // Use the authorized requested path, not a canonicalized alias that might
+      // hide a redirect. The worker receives the project from Electron main.
+      values = upstream.hydrateSessionImageEntries(values, { root, file, cwd: cwd ?? header.cwd, sessionId },
+        Math.min(maxBytes, MAX_HISTORY_RESPONSE_BYTES));
+    }
     upstream.migrateSessionEntries(values);
     const entries = values.filter(value => value.type !== 'session');
     const byId = new Map();
@@ -64,7 +71,7 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
       id = byId.get(id).parentId;
     }
     const result = {
-      sessionId, cwd: header.cwd, entries, leafId, source,
+      sessionId, cwd: header.cwd, header, entries, leafId, source,
       version: createHash('sha256').update(bytes).digest('hex'),
       ...(includeContext ? { messages: upstream.buildSessionContext(entries, leafId, byId).messages } : {}),
     };
@@ -72,15 +79,55 @@ export async function readHistorySource(upstream, root, file, sessionId, maxByte
   } finally { await handle.close(); }
 }
 
+export function hasRawSessionImages(entries) {
+  return entries.some(entry => {
+    const content = entry?.type === 'message' ? entry.message?.content
+      : entry?.type === 'custom_message' ? entry.content : undefined;
+    return Array.isArray(content) && content.some(block => block?.type === 'dfsc_image_ref');
+  });
+}
+
+export async function prepareSelectedSessionCopy(upstream, root, { sessionPath, sessionId, cwd, kind, entryId, leafId }) {
+  if (kind !== 'fork' && kind !== 'clone') throw new Error('Unsupported branch operation');
+  let history;
+  try {
+    history = await readHistorySource(upstream, root, sessionPath, sessionId, undefined, false, cwd);
+  } catch (error) {
+    // Only a decline before any copy was made can use the old source route.
+    if ((error instanceof HistoryReadError && error.reason === 'source-limit')
+      || error?.reason === 'attachment-limit') return null;
+    throw error;
+  }
+  if (history.leafId !== leafId) throw new Error('Session history changed; reopen it and try again');
+  const entries = new Map(history.entries.map(entry => [entry.id, entry]));
+  let selected, lastMessage;
+  for (let id = leafId; id;) {
+    const entry = entries.get(id);
+    if (entry.type === 'message') {
+      lastMessage ??= entry;
+      if (id === entryId) selected = entry;
+    }
+    id = entry.parentId;
+  }
+  if (selected?.message?.role !== (kind === 'fork' ? 'user' : 'assistant')) throw new Error('Invalid branch point');
+  if (kind === 'clone' && lastMessage !== selected) throw new Error('Only the latest reply can be branched');
+  await assertHistoryUnchanged(root, sessionPath, history.source);
+  const copy = upstream.SessionManager.branchFromSnapshot(history.source.canonical, cwd, history.source.directory,
+    [history.header, ...history.entries], kind === 'fork' ? selected.parentId : leafId);
+  return { path: copy.getSessionFile(), id: copy.getSessionId() };
+}
+
 // Preserve the existing small-history management/search API. Larger projections
 // must use the isolated reader, never expand the shared management frame.
-export async function readSessionHistory(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_PREVIEW_BYTES) {
+export async function readSessionHistory(upstream, root, file, sessionId, maxBytes = MAX_HISTORY_PREVIEW_BYTES, cwd) {
   try {
-    const { source, ...result } = await readHistorySource(upstream, root, file, sessionId,
-      Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES));
+    const { source, header: _header, ...result } = await readHistorySource(upstream, root, file, sessionId,
+      Math.min(maxBytes, MAX_HISTORY_PREVIEW_BYTES), true, cwd);
     await assertHistoryUnchanged(root, file, source);
     return Buffer.byteLength(JSON.stringify(result), 'utf8') <= MAX_HISTORY_RESPONSE_BYTES ? result : null;
   } catch (error) {
+    if (cwd && typeof error?.reason === 'string' && error.reason.startsWith('attachment-'))
+      return { sessionId, unavailable: error.reason };
     if (error instanceof HistoryReadError) return null;
     throw error;
   }

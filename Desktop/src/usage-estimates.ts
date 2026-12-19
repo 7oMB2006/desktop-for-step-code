@@ -16,17 +16,19 @@ export interface EstimateContext {
   account: string; mode: 'plan' | 'api'; region: 'cn' | 'global'; rules: EstimateRules;
 }
 export const defaultEstimateRules: EstimateRules = { planProtected: false, apiLegacyCache: false };
-export const PRICE_VERSION = 'step-official-2026-10-17';
+export const PRICE_VERSION = 'step-estimates-2026-12-16';
 
 // Input is already cache-exclusive in the runtime's normalized Usage contract.
 // Rates are per million tokens; reasoning is included in output, never added twice.
 const cn: Record<string, readonly [number, number, number]> = {
+  'step-5': [7, .70, 20],
   'step-5-preview': [7, .70, 20],
   'step-3.7-flash': [1.35, .27, 8.1],
   'step-3.5-flash': [.7, .14, 2.1],
   'step-3.5-flash-2603': [.7, .14, 2.1],
 };
 const global: Record<string, readonly [number, number, number]> = {
+  'step-5': [1, .1, 2.7],
   'step-5-preview': [1, .1, 2.7],
   'step-3.7-flash': [.2, .04, 1.15],
   'step-3.5-flash': [.1, .02, .3],
@@ -46,10 +48,10 @@ export function estimateResponse(context: EstimateContext, model: string, usage:
   const rates = (context.region === 'cn' ? cn : global)[model];
   if (!rates) return; // Routers, unknown models and non-text billing must not look free.
   let [input, cache, output] = rates;
-  if (model === 'step-5-preview' && context.region === 'cn'
-    && (context.mode === 'plan' || context.rules.apiLegacyCache)) cache = .35;
-  const multiplier = context.mode === 'plan' && model === 'step-5-preview'
-    && !context.rules.planProtected && isPeakTime(at) ? 2 : 1;
+  const planStep5 = context.mode === 'plan' && (model === 'step-5' || model === 'step-5-preview');
+  // Domestic Plan estimates use the same base rates for Step 5 and its Preview.
+  if (planStep5 || (context.region === 'cn' && model === 'step-5-preview' && context.rules.apiLegacyCache)) cache = .35;
+  const multiplier = planStep5 && !context.rules.planProtected && isPeakTime(at) ? 2 : 1;
   const value = ((usage.input + usage.cacheWrite) * input + usage.cacheRead * cache + usage.output * output) / 1e6 * multiplier;
   return Number.isFinite(value) ? value : undefined;
 }

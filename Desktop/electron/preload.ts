@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { DesktopBridge, DesktopTheme } from '../src/contracts';
+import type { DesktopBridge, DesktopTheme, FilePreviewDropEvent, FilePreviewDropIssue } from '../src/contracts';
+import { MAX_FILE_PREVIEW_TABS } from '../src/file-preview-interaction';
 
 window.addEventListener('desktop-shell-ready', () => ipcRenderer.send('desktop:shell-ready'), { once: true });
 
@@ -33,6 +34,8 @@ new MutationObserver(() => {
 
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
 const invokeSsh = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop-ssh', method, ...args);
+const previewDropListeners = new Set<(event: FilePreviewDropEvent) => void>();
+let previewDropId = 0;
 const bridge: DesktopBridge = {
   ssh: {
     hosts: () => invokeSsh('hosts'),
@@ -58,6 +61,11 @@ const bridge: DesktopBridge = {
   testNetwork: url => invoke('testNetwork', url),
   speechSettings: () => invoke('speechSettings'),
   webSearchSettings: () => invoke('webSearchSettings'),
+  modelServicesSettings: () => invoke('modelServicesSettings'),
+  promptSuggestion: (owner, prefix, requestId, round) => invoke('promptSuggestion', owner, prefix, requestId, round),
+  cancelPromptSuggestion: requestId => invoke('cancelPromptSuggestion', requestId),
+  dismissReplyPrediction: (owner, round) => invoke('dismissReplyPrediction', owner, round),
+  saveModelServices: input => invoke('saveModelServices', input),
   saveWebSearch: (revision, edit) => invoke('saveWebSearch', revision, edit),
   saveSpeech: (config, revision, key) => invoke('saveSpeech', config, revision, key),
   acknowledgeSpeech: revision => invoke('acknowledgeSpeech', revision),
@@ -67,6 +75,23 @@ const bridge: DesktopBridge = {
   cancelSpeech: id => invoke('cancelSpeech', id),
   surface: process.argv.includes('--desktop-plugin-window') ? 'plugin' : process.argv.includes('--desktop-mini-chat') ? 'mini' : 'main',
   pluginWindowOpen: input => invoke('pluginWindowOpen', input),
+  pluginFrontend: input => invoke('pluginFrontend', input),
+  pluginWebuiOpen: input => invoke('pluginWebuiOpen', input),
+  pluginWebuiService: input => invoke('pluginWebuiService', input),
+  pluginSidebarList: () => invoke('pluginSidebarList'),
+  pluginSidebarPermissions: (id, context) => invoke('pluginSidebarPermissions', id, context),
+  pluginSidebarDismissHost: (id, context) => invoke('pluginSidebarDismissHost', id, context),
+  pluginSidebarLayout: (bounds, context) => invoke('pluginSidebarLayout', bounds, context),
+  onPluginSidebarChanged: callback => {
+    const listener = (_event: unknown, snapshot: import('../src/contracts').PluginSidebarSnapshot) => callback(snapshot);
+    ipcRenderer.on('plugin-sidebar-changed', listener);
+    return () => ipcRenderer.removeListener('plugin-sidebar-changed', listener);
+  },
+  onPluginFrontendsChanged: callback => {
+    const listener = () => callback();
+    ipcRenderer.on('plugin-frontends-changed', listener);
+    return () => ipcRenderer.removeListener('plugin-frontends-changed', listener);
+  },
   pluginWindowState: () => invoke('pluginWindowState'),
   pluginWindowConfigure: () => invoke('pluginWindowConfigure'),
   hookSettings: () => invoke('hookSettings'),
@@ -100,6 +125,8 @@ const bridge: DesktopBridge = {
   composerRestore: receipt => invoke('composerRestore', receipt),
   remoteState: () => invoke('remoteState'),
   remoteAction: action => invoke('remoteAction', action),
+  webRemoteState: () => invoke('webRemoteState'),
+  webRemoteAction: action => invoke('webRemoteAction', action),
   externalConnectorState: () => invoke('externalConnectorState'),
   externalConnectorAction: action => invoke('externalConnectorAction', action),
   projectInstructions: owner => invoke('projectInstructions', owner),
@@ -117,6 +144,8 @@ const bridge: DesktopBridge = {
   pluginRemovalPreflight: input => invoke('pluginRemovalPreflight', input),
   pluginRemovalApply: input => invoke('pluginRemovalApply', input),
   pluginRemovalOperation: input => invoke('pluginRemovalOperation', input),
+  pluginRemovalWait: input => invoke('pluginRemovalWait', input),
+  pluginRemovalCancelWait: input => invoke('pluginRemovalCancelWait', input),
   pluginReloadStart: input => invoke('pluginReloadStart', input),
   pluginReloadPreview: input => invoke('pluginReloadPreview', input),
   pluginReloadApply: input => invoke('pluginReloadApply', input),
@@ -130,6 +159,8 @@ const bridge: DesktopBridge = {
   pluginConfiguration: input => invoke('pluginConfiguration', input),
   pluginSaveConfiguration: input => invoke('pluginSaveConfiguration', input),
   pluginHostSettings: input => invoke('pluginHostSettings', input),
+  pluginPermissions: input => invoke('pluginPermissions', input),
+  pluginHostApprove: input => invoke('pluginHostApprove', input),
   pluginSaveHostSettings: input => invoke('pluginSaveHostSettings', input),
   pluginChoosePath: input => invoke('pluginChoosePath', input),
   themeScene: id => invoke('themeScene', id),
@@ -139,6 +170,10 @@ const bridge: DesktopBridge = {
   customBackgroundImage: revision => invoke('customBackgroundImage', revision),
   customBackgroundImport: () => invoke('customBackgroundImport'),
   customBackgroundSave: input => invoke('customBackgroundSave', input),
+  pluginBackgroundImage: revision => invoke('pluginBackgroundImage', revision),
+  pluginBackgroundFailed: revision => invoke('pluginBackgroundFailed', revision),
+  pluginBackgroundRestore: revision => invoke('pluginBackgroundRestore', revision),
+  pluginBackgroundVisible: () => invoke('pluginBackgroundVisible'),
   customBackgroundRemove: () => invoke('customBackgroundRemove'),
   capabilityMutate: input => invoke('capabilityMutate', input),
   capabilityImportSkill: () => invoke('capabilityImportSkill'),
@@ -182,6 +217,11 @@ const bridge: DesktopBridge = {
   },
   fileOpen: (target, destination, browserContext) => invoke('fileOpen', target, destination, browserContext),
   fileOpenOptions: target => invoke('fileOpenOptions', target),
+  onFilePreviewDrop: callback => {
+    previewDropListeners.add(callback);
+    return () => { previewDropListeners.delete(callback); };
+  },
+  releaseFilePreviewDrops: ids => ipcRenderer.invoke('desktop:file-preview-release', ids),
   browserOpenLink: (address, context) => invoke('browserOpenLink', address, context),
   artifactFiles: (runtimeId, paths) => invoke('artifactFiles', runtimeId, paths),
   conversationImage: (runtimeId, sessionId, reference) => invoke('conversationImage', runtimeId, sessionId, reference),
@@ -226,6 +266,10 @@ const bridge: DesktopBridge = {
   workflows: (runtimeId, sessionId) => invoke('workflows', runtimeId, sessionId),
   clm: (runtimeId, entryId) => invoke('clm', runtimeId, entryId),
   clmAction: (runtimeId, sessionId, action, guidance) => invoke('clmAction', runtimeId, sessionId, action, guidance),
+  runtimeTasks: () => invoke('runtimeTasks'),
+  managedTaskAction: (taskId, action) => invoke('managedTaskAction', taskId, action),
+  runtimeTaskAction: (target, action) => invoke('runtimeTaskAction', target, action),
+  retryProviderSettings: () => invoke('retryProviderSettings'),
   repositoryFileDiff: (runtimeId, base, path) => invoke('repositoryFileDiff', runtimeId, base, path),
   turnUndo: (runtimeId, toolIds, action, token) => invoke('turnUndo', runtimeId, toolIds, action, token),
   windowControl: action => invoke('windowControl', action),
@@ -233,13 +277,26 @@ const bridge: DesktopBridge = {
   systemTheme: () => ipcRenderer.invoke('desktop-system-theme'),
   newIndependentSession: () => invoke('newIndependentSession'), openSessionFolder: () => invoke('openSessionFolder'), openWorkspaceFolder: path => invoke('openWorkspaceFolder', path),
   snapshot: () => invoke('snapshot'), chooseWorkspace: () => invoke('chooseWorkspace'), workspace: path => invoke('workspace', path),
+  setRuntimeExecutionMode: mode => ipcRenderer.invoke('desktop-runtime-execution-mode', mode),
   contextMessages: (runtimeId, sessionId) => invoke('contextMessages', runtimeId, sessionId),
   removeWorkspace: path => invoke('removeWorkspace', path), relocateWorkspace: path => invoke('relocateWorkspace', path),
   moveSessionToProject: (id, destination) => invoke('moveSessionToProject', id, destination),
   beginSession: (workspace, resume) => invoke('beginSession', workspace, resume),
+  beginSiteDraft: (id, workspace, chooseFolder) => invoke('beginSiteDraft', id, workspace, chooseFolder),
+  siteList: () => invoke('siteList'),
+  siteFavicon: id => invoke('siteFavicon', id),
+  siteSaveKey: key => invoke('siteSaveKey', key),
+  siteDetail: id => invoke('siteDetail', id),
+  sitePreview: (key, id, version) => invoke('sitePreview', key, id, version),
+  sitePreviewLayout: (key, bounds) => invoke('sitePreviewLayout', key, bounds),
+  sitePreviewClose: key => invoke('sitePreviewClose', key),
+  siteOpenExternal: id => invoke('siteOpenExternal', id),
   setDraftTaskWorkspace: (draftId, isolated) => invoke('setDraftTaskWorkspace', draftId, isolated),
   openTaskWorkspaceFolder: sessionId => invoke('openTaskWorkspaceFolder', sessionId),
   chooseSessionProject: () => invoke('chooseSessionProject'),
+  editProjectSources: project => invoke('editProjectSources', project),
+  chooseProjectSourceFolder: editId => invoke('chooseProjectSourceFolder', editId),
+  saveProjectSources: (editId, folders) => invoke('saveProjectSources', editId, folders),
   createDraftSession: draftId => invoke('createDraftSession', draftId),
   sessionStartup: (runtimeId, sessionId) => invoke('sessionStartup', runtimeId, sessionId),
   command: (type, args, runtimeId) => invoke('command', type, args, runtimeId), sessions: () => invoke('sessions'), switchSession: id => invoke('switchSession', id),
@@ -247,20 +304,26 @@ const bridge: DesktopBridge = {
   changeSessionLabel: (id, action) => invoke('changeSessionLabel', id, action),
   navigateSession: (id, revision) => invoke('navigateSession', id, revision),
   sessionReading: (id: string, revision?: number) => invoke('sessionReading', id, revision),
+  sessionSelectionPreview: (id, revision) => invoke('sessionSelectionPreview', id, revision),
+  coldComposerTake: (owner, revision, navigation) => invoke('coldComposerTake', owner, revision, navigation),
+  coldCancel: id => invoke('coldCancel', id),
+  coldSubmissionState: id => invoke('coldSubmissionState', id),
+  coldResolve: (id, restore) => invoke('coldResolve', id, restore),
   cancelSessionReading: revision => invoke('cancelSessionReading', revision),
   branchSession: (kind, entryId, runtimeId) => invoke('branchSession', kind, entryId, runtimeId),
   cloneSession: id => invoke('cloneSession', id),
   retryMessage: (entryId, message, runtimeId) => invoke('retryMessage', entryId, message, runtimeId),
-  deleteSession: id => invoke('deleteSession', id), restart: () => invoke('restart'), settings: () => invoke('settings'),
+  deleteSession: id => invoke('deleteSession', id), restart: runtimeId => invoke('restart', runtimeId), settings: () => invoke('settings'),
   compactionSettings: () => invoke('compactionSettings'),
   subagentRoleSettings: () => invoke('subagentRoleSettings'),
   subagentDefinitions: () => invoke('subagentDefinitions'),
   saveSubagentDefinition: input => invoke('saveSubagentDefinition', input),
   removeSubagentDefinition: input => invoke('removeSubagentDefinition', input),
+  revokePluginSubagentRole: (runtimeId, sessionId, roleId) => invoke('revokePluginSubagentRole', runtimeId, sessionId, roleId),
   saveSubagentRole: (role, model) => invoke('saveSubagentRole', role, model),
   saveCompactionSettings: update => invoke('saveCompactionSettings', update),
-  accountAllowance: refresh => invoke('accountAllowance', refresh),
-  cancelAccountAllowance: () => invoke('cancelAccountAllowance'),
+  accountAllowance: (refresh, savedRevision) => invoke('accountAllowance', refresh, savedRevision),
+  cancelAccountAllowance: savedRevision => invoke('cancelAccountAllowance', savedRevision),
   estimateSettings: () => invoke('estimateSettings'),
   usageOverview: () => invoke('usageOverview'),
   searchSessions: query => invoke('searchSessions', query),
@@ -268,6 +331,7 @@ const bridge: DesktopBridge = {
   setEstimateRules: (rules, accountRef) => invoke('setEstimateRules', rules, accountRef),
   deleteArchivedSessions: ids => invoke('deleteArchivedSessions', ids),
   login: (profile, key) => invoke('login', profile, key), cancelLogin: () => invoke('cancelLogin'), logout: () => invoke('logout'),
+  savedChannel: (action, revision) => invoke('savedChannel', action, revision),
   saveProvider: (provider, key) => invoke('saveProvider', provider, key),
   discoverProviderModels: (provider, key) => invoke('discoverProviderModels', provider, key),
   testProvider: (provider, modelId, key) => invoke('testProvider', provider, modelId, key),
@@ -286,12 +350,57 @@ const bridge: DesktopBridge = {
     return invoke('importFile', path);
   },
   importClipboardImage: (data, mimeType, name) => invoke('importClipboardImage', data, mimeType, name),
+  setPasteRecovery: (owner, pending) => invoke('setPasteRecovery', owner, pending),
+  importPastedText: (owner, text) => invoke('importPastedText', owner, text),
+  discardPastedText: (owner, id) => invoke('discardPastedText', owner, id),
   imageAction: (action, src, name) => invoke('imageAction', action, src, name),
   saveDiagramSvg: svg => invoke('saveDiagramSvg', svg),
   copyText: text => invoke('copyText', text),
   onEvent: callback => { const handler = (_: unknown, event: any) => callback(event); ipcRenderer.on('runtime-event', handler); return () => ipcRenderer.removeListener('runtime-event', handler); },
 };
 contextBridge.exposeInMainWorld('desktop', bridge);
+if (bridge.surface === 'main' && process.isMainFrame) {
+  const panel = (target: EventTarget | null) => target instanceof Element
+    ? target.closest('#file-panel[aria-hidden="false"]:not([inert])') : null;
+  window.addEventListener('drop', event => {
+    if (!event.isTrusted || !panel(event.target) || !event.dataTransfer?.types.includes('Files')) return;
+    event.preventDefault();
+    const listeners = [...previewDropListeners];
+    if (!listeners.length) return;
+    const id = ++previewDropId;
+    const issues: FilePreviewDropIssue[] = [];
+    const paths: string[] = [];
+    const files = event.dataTransfer.files;
+    for (const file of Array.from(files).slice(0, MAX_FILE_PREVIEW_TABS)) {
+      const path = webUtils.getPathForFile(file);
+      if (path) paths.push(path);
+      else issues.push({ name: file.name, reason: 'native' });
+    }
+    if (!files.length) issues.push({ reason: 'native' });
+    if (files.length > MAX_FILE_PREVIEW_TABS) issues.push({ reason: 'too-many' });
+    for (const listener of listeners) listener({ id });
+    // The path-bearing channel is private to this trusted event handler, never on the bridge.
+    void (paths.length ? ipcRenderer.invoke('desktop:file-preview-drop', paths) : Promise.resolve({ files: [], issues: [] }))
+      .then(result => ({ files: result.files, issues: [...issues, ...result.issues] }),
+        () => ({ files: [], issues: [...issues, { reason: 'context' as const }] }))
+      .then(result => { for (const listener of listeners) if (previewDropListeners.has(listener)) listener({ id, result }); });
+  }, true);
+
+  // Menu accelerators are dispatched above the DOM. Report actual preview focus
+  // so the host can bypass only those accelerators without swallowing the DOM key.
+  let zoomFocus = false;
+  const updateZoomFocus = () => {
+    const next = Boolean(panel(document.activeElement)?.hasAttribute('data-preview-text-zoom'));
+    if (next === zoomFocus) return;
+    zoomFocus = next;
+    ipcRenderer.send('desktop:file-preview-zoom-focus', next);
+  };
+  window.addEventListener('focusin', updateZoomFocus);
+  window.addEventListener('focusout', () => queueMicrotask(updateZoomFocus));
+  new MutationObserver(updateZoomFocus).observe(document, {
+    subtree: true, attributes: true, attributeFilter: ['data-preview-text-zoom', 'inert'],
+  });
+}
 const theme: DesktopTheme = {
   themePacks: resolvedTheme.themePacks,
   customBackground: resolvedTheme.customBackground,

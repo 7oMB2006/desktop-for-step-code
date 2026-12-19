@@ -1,5 +1,5 @@
 const codes = new Set([
-  'invalid-input', 'already-exists', 'not-found', 'stale', 'plugin-conflict',
+  'invalid-input', 'already-exists', 'not-found', 'stale', 'plugin-conflict', 'plugin-state-preservation-required',
   'invalid-configuration', 'stale-configuration', 'update-configuration-mismatch', 'settings-committed-unverified', 'configuration-schema-changed',
   'configuration-consumer-conflict', 'invalid-path', 'read-only', 'too-large',
   'marketplace-failed', 'profile-isolation', 'resource-in-use', 'storage',
@@ -11,6 +11,10 @@ const codes = new Set([
   'runtime-ownership-unknown', 'runtime-state-unknown', 'runtime-plugin-starting',
   'runtime-cleanup-unconfirmed', 'runtime-changed', 'release-unconfirmed',
   'directory-not-empty',
+  'webui-offline', 'webui-unverified', 'webui-panel-failed', 'webui-port-in-use',
+  'webui-start-failed', 'webui-stop-failed', 'webui-in-use', 'webui-key-required',
+  'model-not-listed', 'account-catalog-denied', 'account-catalog-missing', 'account-catalog-failed',
+  'frontend-context', 'frontend-tab-limit', 'frontend-limit', 'frontend-load', 'frontend-unsupported',
   'management-unavailable', 'management-committed', 'management-uncertain', 'scheduled-work',
   'marketplace-network', 'marketplace-dns', 'marketplace-proxy', 'marketplace-tls',
   'marketplace-auth', 'marketplace-source-unavailable', 'marketplace-git-missing',

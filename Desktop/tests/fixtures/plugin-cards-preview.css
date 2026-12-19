@@ -1,0 +1,12 @@
+.pc-cards-preview main { display: flex; flex-direction: column; min-width: 0; }
+.pc-cards-preview .pc-center { flex: 1; min-height: 0; }
+.pc-cards-preview-controls {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 5px;
+  margin-inline-start: auto;
+  flex: none;
+}
+.pc-cards-preview-controls .icon-button { width: 28px; height: 28px; }
+.pc-cards-preview-controls .first-run-segmented button { min-height: 24px; }

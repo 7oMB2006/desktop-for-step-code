@@ -10,7 +10,7 @@ import { importProviderModel } from '../src/provider-model-import';
 
 test('preset choices create independent unsaved drafts with no credential or active model', () => {
   assert.deepEqual([...new Set(providerPresets.map(preset => preset.brand))],
-    ['stepfun', 'deepseek', 'kimi', 'zhipu', 'bailian', 'minimax', 'openai', 'anthropic', 'gemini', 'siliconflow', 'ark']);
+    ['stepfun', 'deepseek', 'kimi', 'zhipu', 'bailian', 'minimax', 'openai', 'anthropic', 'gemini', 'siliconflow', 'ark', 'opencode', 'command-code']);
   assert.equal(new Set(providerPresets.map(preset => preset.id)).size, providerPresets.length);
   for (const preset of providerPresets) {
     const first = providerPresetDraft(preset, 'zh');
@@ -257,4 +257,85 @@ test('Bailian Token Plan sends a subscription key only to the official Token Pla
     return Response.json(chatReply);
   });
   assert.equal(result.outcome, 'reply');
+});
+
+test('OpenCode Go preset discovers chat models and tests with the saved Go key', async () => {
+  const preset = providerPresets.find(p => p.id === 'opencode-go')!;
+  const draft = providerPresetDraft(preset, 'en');
+  assert.deepEqual([draft.name, draft.baseUrl, draft.api, preset.billing, preset.officialApiOnly],
+    ['OpenCode Go', 'https://opencode.ai/inference/go/openai/v1', 'openai-completions', 'subscription', true]);
+  const key = 'go-fixture-key';
+  const models = await discoverProviderModels({}, draft, key, async (url, init) => {
+    assert.equal(url, 'https://opencode.ai/inference/go/openai/v1/models');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('authorization'), `Bearer ${key}`);
+    assert.equal(headers.has('x-opencode-session'), false);
+    return Response.json({ data: [
+      { id: 'go-chat', type: 'chat' }, { id: 'go-decision', type: 'decision' }, { id: 'go-embedding', type: 'embedding' },
+    ] });
+  });
+  assert.deepEqual(models.map(model => model.id), ['go-chat']);
+  const ready = { ...draft, models: models.map(model => importProviderModel(model)) };
+  assert.throws(() => saveProviderAuth({}, ready), /API key is required/);
+  assert.throws(() => saveProviderAuth({}, { ...ready, keyless: true }, key), /An official API key is required/);
+  const auth = saveProviderAuth({}, ready, key);
+  const [saved] = providerInfos(auth);
+  assert.equal(saved.hasKey, true);
+  assert.ok(!JSON.stringify(saved).includes(key));
+  const [model] = providerModelNames([{ id: 'go-chat', name: 'Go Chat', provider: saved.id }], auth);
+  assert.deepEqual([model.providerBrand, model.providerBilling], ['opencode', 'subscription']);
+  const result = await testProvider(auth, saved, model.id, undefined, undefined, async (url, init) => {
+    assert.equal(url, 'https://opencode.ai/inference/go/openai/v1/chat/completions');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('authorization'), `Bearer ${key}`);
+    assert.ok(headers.get('x-opencode-session'));
+    return Response.json(chatReply);
+  });
+  assert.equal(result.outcome, 'reply');
+});
+
+test('Command Code presets share the catalog but import and test only their own protocol', async () => {
+  const root = 'https://api.commandcode.ai/provider';
+  const key = 'command-code-fixture';
+  const cases = [
+    ['command-code-chat', 'openai-completions', `${root}/v1`, '/chat/completions', chatReply],
+    ['command-code-responses', 'openai-responses', `${root}/v1`, '/responses',
+      { object: 'response', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] }] }],
+    ['command-code-messages', 'anthropic-messages', root, '/messages',
+      { type: 'message', role: 'assistant', content: [{ type: 'text', text: 'OK' }] }],
+  ] as const;
+  for (const [presetId, api, baseUrl, path, reply] of cases) {
+    const preset = providerPresets.find(p => p.id === presetId)!;
+    const draft = providerPresetDraft(preset, 'en');
+    assert.deepEqual([draft.baseUrl, draft.api, preset.billing, preset.officialApiOnly], [baseUrl, api, 'credits', true]);
+    const assertHeaders = (init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      const anthropic = api === 'anthropic-messages';
+      assert.equal(headers.get('authorization'), anthropic ? null : `Bearer ${key}`);
+      assert.equal(headers.get('x-api-key'), anthropic ? key : null);
+      assert.equal(headers.get('anthropic-version'), anthropic ? '2023-06-01' : null);
+      assert.equal(headers.has('x-opencode-session'), false);
+      assert.equal(init.redirect, 'error');
+    };
+    const models = await discoverProviderModels({}, draft, key, async (url, init) => {
+      assert.equal(url, `${root}/v1/models`);
+      assertHeaders(init);
+      return Response.json({ data: [
+        ...cases.map(([id, , , endpoint]) => ({ id, supported_endpoints: [endpoint] })),
+        { id: 'missing-support' }, { id: 'decision', supported_endpoints: ['/systemone'] },
+      ] });
+    });
+    assert.deepEqual(models.map(m => m.id), [presetId]);
+    const ready = { ...draft, models: models.map(model => importProviderModel(model)) };
+    assert.throws(() => saveProviderAuth({}, { ...ready, keyless: true }, key), /An official API key is required/);
+    const auth = saveProviderAuth({}, ready, key);
+    const [saved] = providerInfos(auth);
+    const result = await testProvider(auth, saved, presetId, undefined, undefined, async (url, init) => {
+      assert.equal(url, `${root}/v1${path}`);
+      assertHeaders(init);
+      assert.equal(JSON.parse(String(init.body)).model, presetId);
+      return Response.json(reply);
+    });
+    assert.equal(result.outcome, 'reply');
+  }
 });

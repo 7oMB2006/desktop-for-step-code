@@ -2,6 +2,8 @@ import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, readdir, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { captureAccount } from './account-capture.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
@@ -113,14 +115,14 @@ const launch = async root => {
   delete env.DESKTOP_TEST_STARTUP_WINDOW;
   delete env.DESKTOP_DEV_URL;
   delete env.STEP_API_KEY;
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     ...(process.env.DESKTOP_VERIFY_EXE ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000,
   });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow, dialog, nativeTheme }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1280, 900);
+    window.setSize(1280, 900);
     nativeTheme.themeSource = 'light';
     dialog.showMessageBox = async () => ({ response: 1 });
   });
@@ -175,8 +177,10 @@ Object.defineProperty(globalThis, 'fetch', { configurable: true, get: () => rout
     models: [{ id: 'unused', name: 'Unused', reasoning: false, vision: false, contextWindow: 32768, maxTokens: 1024 }],
   }), address);
 };
+const accountOnly = process.argv.includes('--account-only');
+if (accountOnly && process.argv.includes('--exit-only')) throw new Error('Choose either --account-only or --exit-only');
 try {
-  await verifyFirstRunExit(output);
+  if (!accountOnly) await verifyFirstRunExit(output);
   if (!process.argv.includes('--exit-only')) {
   mark('fresh profile, real production entry and interrupted setup');
   const root = await profile();
@@ -187,11 +191,11 @@ try {
   assert.equal(await page.locator('.first-run-lab').count(), 0, 'production has no mock scenario controls');
   assert.equal(await page.evaluate(() => typeof window.require), 'undefined');
   await checkImages();
-  await page.screenshot({ path: join(output, '01-account-light.png') });
+  await captureAccount(app, page, join(output, '01-account-light.png'));
   await app.evaluate(({ nativeTheme }) => { nativeTheme.themeSource = 'dark'; });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
   await checkImages();
-  await page.screenshot({ path: join(output, '01-account-dark.png') });
+  await captureAccount(app, page, join(output, '01-account-dark.png'));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
     window.setMinimumSize(320, 480); window.setSize(390, 800);
@@ -200,11 +204,13 @@ try {
   await page.locator('.first-run-service').filter({ hasText: 'Step API' }).click();
   await assertFocusVisible(page, page.getByLabel('API Key', { exact: true }), 'narrow dark onboarding key');
   await checkImages();
-  await page.screenshot({ path: join(output, '01-account-dark-narrow-en.png') });
+  await captureAccount(app, page, join(output, '01-account-dark-narrow-en.png'));
   await app.evaluate(({ nativeTheme }) => { nativeTheme.themeSource = 'light'; });
   await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   await assertFocusVisible(page, page.getByLabel('API Key', { exact: true }), 'narrow light onboarding key');
-  await page.screenshot({ path: join(output, '01-account-light-narrow-en.png') });
+  await captureAccount(app, page, join(output, '01-account-light-narrow-en.png'));
+  if (accountOnly) await close();
+  else {
   await menu('Language', '简体中文');
   await app.evaluate(({ BrowserWindow, nativeTheme }) => {
     BrowserWindow.getAllWindows()[0].setSize(1280, 900);
@@ -367,6 +373,7 @@ try {
   await waitForSessionFixtureSnapshot(page, value => value.permissionPreset === 'ask', 'restored Ask permissions');
   assert.equal(requests.length, 1, 'restoring runtime controls does not send another model request');
   await close();
+  }
 
   mark('official API regions, invalid credentials, Plan cancellation and Full Access safety');
   const accountRoot = await profile();
@@ -387,7 +394,8 @@ try {
   await page.getByRole('heading', { name: '从哪里开始？', exact: true }).waitFor();
   assert.equal((await page.evaluate(() => window.desktop.settings())).account.profile, 'platform_oversea');
   await page.getByRole('button', { name: '更改', exact: true }).click();
-  await page.locator('.first-run-service').filter({ hasText: 'Step Plan' }).click();
+  await page.locator('.first-run-service').filter({ hasText: '阶跃账户' }).click();
+  await page.getByRole('button', { name: '登录阶跃账户', exact: true }).waitFor();
   await page.getByRole('button', { name: '中国大陆', exact: true }).click();
   await next();
   const waitAuthUrl = async () => {
@@ -421,6 +429,9 @@ try {
   await next();
   await page.getByRole('heading', { name: '开始阶跃。', exact: true }).waitFor();
   assert.equal((await snapshot()).permissionPreset, 'full-access');
+  const reviewModel = (await snapshot()).state.model;
+  assert.equal(reviewModel.provider, 'step');
+  assert.equal(reviewModel.id, 'step-3.5-flash', 'review uses a listed model when the Plan default is unavailable');
   assert.equal((await snapshot()).runtimeId, undefined);
   assert.equal(officialRequests.length, 0, 'authorization, no-plan account and setup never send a model request');
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -438,12 +449,13 @@ try {
   assert.equal((await snapshot()).messages.filter(message => message.role === 'user').length, 0);
   await close();
 
+  if (!accountOnly) {
   mark('legacy upgrade bypass preserves settings');
   const legacy = await profile();
   await writeFile(join(legacy, 'preferences.json'), JSON.stringify({ language: 'en', theme: 'dark', workspaces: [], favoriteModels: [{ provider: 'step', id: 'step-5-preview' }] }));
   await launch(legacy);
   await page.locator('.new-session').waitFor({ timeout: 60000 });
-  value = await snapshot();
+  const value = await snapshot();
   assert.equal(value.firstRun.required, false);
   assert.equal(value.preferences.language, 'en');
   assert.equal(value.preferences.theme, 'dark');
@@ -459,9 +471,11 @@ try {
   assert.equal((await snapshot()).firstRun.required, false);
   assert.equal(await readFile(join(future, 'first-run.json'), 'utf8'), futureRecord);
   await close();
+  }
   assert.deepEqual(errors, []);
   assert.deepEqual(transportErrors, []);
-  console.log('Production first-run lifecycle, native chooser, saved provider, permissions, model handoff and loopback first send passed.');
+  console.log(accountOnly ? 'First-run account and authorization checks passed.'
+    : 'Production first-run lifecycle, native chooser, saved provider, permissions, model handoff and loopback first send passed.');
   }
 } catch (error) {
   console.error(`First-run failure during ${phase}`);

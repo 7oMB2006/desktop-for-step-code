@@ -253,6 +253,18 @@ test('new-session acceptance awaits IPC draft persistence instead of browser Pro
   assert.equal(draftPolls, 1);
 });
 
+test('settings acceptance waits for the title switch save before asserting the snapshot and disk value', async () => {
+  const text = await readFile(new URL('../scripts/verify-settings-dialog.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(text, /waitForFunction\(\s*async\b/);
+  const toggle = text.indexOf('for (const enabled of [false, true])');
+  const settled = text.indexOf("return input?.checked === expected && !input.hasAttribute('aria-disabled');", toggle);
+  const snapshot = text.indexOf('assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles), enabled);', settled);
+  const disk = text.indexOf('assert.equal(await readTitlePreference(), enabled);', snapshot);
+  assert.match(text, /const preferencesFile = join\(profile, 'preferences\.json'\);/);
+  assert.match(text, /const readTitlePreference = async \(path = preferencesFile\) => JSON\.parse\(await readFile\(path, 'utf8'\)\)\.autoGenerateSessionTitles;/);
+  assert.ok(toggle >= 0 && toggle < settled && settled < snapshot && snapshot < disk);
+});
+
 test('new-session cleanup always awaits orderly shutdown and releases its loopback server', async () => {
   const source = ts.createSourceFile('verify-new-session.mjs',
     await readFile(new URL('../scripts/verify-new-session.mjs', import.meta.url), 'utf8'),
@@ -592,6 +604,45 @@ test('fixture polling preserves IPC failures', async () => {
     () => true, 'a connected session'), error => error === failure);
 });
 
+test('cross-session acceptance waits for the actual peer reply and then a new unread, settled snapshot', async () => {
+  const script = await readFile(new URL('../scripts/verify-cross-session.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(script, /\.waitForFunction\(\s*async\b/u);
+  const file = ts.createSourceFile('verify-cross-session.mjs', script, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const declaration = file.statements.find(ts.isTryStatement)?.tryBlock.statements.filter(ts.isVariableStatement)
+    .flatMap(statement => [...statement.declarationList.declarations]).find(node => node.name.getText(file) === 'waitForQueuedPeerReply');
+  assert.ok(declaration?.initializer);
+  const targetId = 'peer';
+  const source = { runtimeId: 'source-worker', state: { sessionId: 'source' } };
+  const ready = { ...source, runtimes: [{ status: 'completed' }], unreadSessionIds: [targetId] };
+  const snapshots = [
+    ready, // Unread from the preceding turn; the expected assistant reply is absent.
+    ready, // The awaited read begins here but the snapshot itself is already old.
+    { ...ready, unreadSessionIds: [] },
+    { ...ready, runtimes: [{ status: 'running' }] },
+    { ...ready, state: { sessionId: 'another-session' } },
+    ready,
+  ];
+  let reads = 0;
+  const page = {
+    evaluate: (callback: (id: string) => unknown, id: string) => runInNewContext(`(${callback})(id)`, {
+      id, window: { desktop: { sessionReading: async (peer: string) => {
+        assert.equal(peer, targetId);
+        return { sessionId: peer, messages: [{ role: 'assistant',
+          content: [{ type: 'text', text: `Peer receipt ${++reads}` }] }] };
+      } } },
+    }),
+  };
+  const wait = runInNewContext(`(${declaration.initializer.getText(file)})`, {
+    page, targetId,
+    waitForSessionFixtureSnapshot: async (_: unknown, predicate: (snapshot: typeof ready) => Promise<unknown>) => {
+      for (const [index, snapshot] of snapshots.entries())
+        assert.equal(await predicate(snapshot), index === snapshots.length - 1);
+    },
+  });
+  await wait(source);
+  assert.equal(reads, 2);
+});
+
 const startupRefusal = 'Message not sent. Retry when tools are ready, or reconnect this conversation if the connection failed.';
 const coldDraft = { draftId: 'draft', messages: [] };
 const coldReady = { runtimeId: 'worker', state: { sessionId: 'session', desktopStartup: {
@@ -830,7 +881,12 @@ async function hostSettingsAcceptance() {
         assert.ok(!poll, 'the independent consumer readiness check must be unique');
         poll = node;
       }
-      if (node.expression.getText(source) === 'electron.launch') launch = node;
+      assert.notEqual(node.expression.getText(source), 'electron.launch', 'native fixture must not bypass launch preflight');
+      if (node.expression.getText(source) === 'launchDesktopAcceptance') {
+        assert.ok(!launch, 'the guarded fixture launch must be unique');
+        assert.equal(node.arguments[0]?.getText(source), 'electron');
+        launch = node;
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -897,7 +953,7 @@ test('native host settings acceptance launches the selected source or packaged t
   for (const selected of [undefined, 'verified-packaged-app']) {
     const env = { DESKTOP_TEST_USER_DATA: 'isolated-profile' };
     const options = runInNewContext(`const executablePath = ${executable.getText(source)};
-      (${launch.arguments[0].getText(source)})`, {
+      (${launch.arguments[1].getText(source)})`, {
       process: { env: { DESKTOP_VERIFY_EXE: selected } }, env,
       resolve: (path: string) => path === '.' ? 'source-entry' : `normalized/${path}`,
     });

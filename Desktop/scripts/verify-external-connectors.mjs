@@ -28,6 +28,41 @@ try {
   for (const [theme, width, language] of [['light', 1360, 'zh'], ['dark', 1360, 'en'], ['light', 390, 'zh'], ['dark', 390, 'en']]) {
     await page.setViewportSize({ width, height: 900 });
     await page.emulateMedia({ reducedMotion: width < 700 ? 'reduce' : 'no-preference' });
+    await page.goto(`${base}?theme=${theme}&lang=${language}`);
+    const remote = page.locator('.remote-live');
+    const cards = remote.locator('.remote-channel-option');
+    await cards.first().waitFor();
+    assert.equal(await cards.count(), 3);
+    assert.equal(await cards.last().isEnabled(), true);
+    const [first, second, third] = await cards.evaluateAll(nodes => nodes.map(node => ({
+      x: node.offsetLeft, y: node.offsetTop, width: node.offsetWidth,
+    })));
+    assert.equal(first.x, third.x);
+    assert.equal(first.width, third.width);
+    assert.ok(third.y > second.y);
+    if (width > 580) {
+      assert.equal(first.y, second.y);
+      assert.ok(second.x > first.x);
+    } else {
+      assert.equal(first.x, second.x);
+      assert.ok(second.y > first.y);
+    }
+    assert.ok(await remote.evaluate(node => getComputedStyle(node).backgroundColor !== 'rgba(0, 0, 0, 0)'));
+    assert.equal(await remote.locator('h1').count(), 1);
+    assert.ok(await remote.locator('.workbench-heading, .remote-tabs, .remote-page, .remote-channel-option')
+      .evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1)));
+    await page.screenshot({ path: `${output}/channels-${theme}-${width}.png` });
+    const tabs = remote.getByRole('tab');
+    await tabs.first().press('End');
+    await remote.locator('.remote-runtime').waitFor();
+    await tabs.last().press('ArrowLeft');
+    await remote.locator('.remote-connections').waitFor();
+    await tabs.nth(1).press('Home');
+    await cards.first().click();
+    await remote.locator('.remote-channel-back').click();
+    await page.goto(`${base}?platform=mac`);
+    await cards.last().waitFor();
+    assert.equal(await cards.last().isDisabled(), true);
     await open(theme, language);
     assert.equal(await page.getByRole('switch').isChecked(), false);
     assert.equal(await page.locator('.external-connector-form button[type=submit]').isDisabled(), true);

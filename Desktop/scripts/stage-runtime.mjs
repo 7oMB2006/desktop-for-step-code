@@ -8,7 +8,9 @@ import { assertStagingNodeVersion } from './staging-node-version.mjs';
 import { buildRemoteAdapter } from './build-remote-adapter.mjs';
 import { defaultRuntimeBaseline, readRuntimeBaseline } from './runtime-baseline.mjs';
 import { stageSshHelpers } from './stage-ssh-helpers.mjs';
+import { residentRuntimeBaseline } from './runtime-baseline.mjs';
 import { buildWindowsHookJob } from './build-windows-hook-job.mjs';
+import { buildWindowsResidentJob } from './build-windows-resident-job.mjs';
 
 const args = process.argv.slice(2);
 const sshHost = args[0] === '--ssh-host';
@@ -22,10 +24,9 @@ if (sshHost) {
 const upstream = resolve(args[0] ?? process.env.DESKTOP_STEP_CODE_SOURCE ?? '../Step-Code');
 const runtime = resolve(args[1] ?? 'runtime');
 const nodeExecutable = process.platform === 'win32' ? 'node.exe' : 'node';
-const { name: baseline, manifest: integrationManifest } = await readRuntimeBaseline();
+const { name: baseline, manifest: integrationManifest, patchFile } = await readRuntimeBaseline();
 const platformManifest = integrationManifest.platforms?.[process.platform];
 const PINNED_COMMIT = integrationManifest.commit;
-const patchFile = `patches/${baseline}/step-code-desktop.patch`;
 const isolatedBaseline = baseline !== defaultRuntimeBaseline;
 if (sshHost && isolatedBaseline) throw new Error('The SSH host requires the default pinned runtime baseline');
 if (isolatedBaseline) {
@@ -69,7 +70,7 @@ for (const [name, relative, expected] of patchedFiles) {
   // produced instead of rejecting a correctly patched tree.
   const hash = execFileSync('git', ['hash-object', relative], { cwd: upstream, encoding: 'utf8' }).trim();
   if (hash !== expected) {
-    throw new Error(`Patched source ${relative} does not match the expected content; apply scripts/apply-step-code-desktop-patch.mjs to the pinned checkout before staging`);
+    throw new Error(`Patched source ${relative} does not match the expected content; apply ${patchFile} with scripts/apply-step-code-desktop-patch.mjs before staging`);
   }
   patchedSourceHashes[name] = hash;
 }
@@ -146,15 +147,21 @@ await cp(join(source, 'dist'), join(runtime, 'step/dist'), { recursive: true });
 for (const name of ['package.json', 'README.md']) await cp(join(source, name), join(runtime, 'step', name));
 for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) await cp(join(upstream, name), join(runtime, name));
 await cp('../LICENSE', join(runtime, 'DESKTOP-LICENSE'));
+let windowsResidentJobSha256;
 const windowsHookJobSha256 = sshHost ? await stageSshHelpers(runtime, stagedNode) : await stageDesktopHelpers();
 
 async function stageDesktopHelpers() {
   await cp('electron/admin.mjs', join(runtime, 'admin.mjs'));
+  const refreshSource = join(upstream, 'packages/providers/src/step-provider/login-refresh.ts');
+  if (baseline !== 'v017') await build({ entryPoints: [refreshSource], outfile: join(runtime, 'account-refresh.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24' });
   await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
   const windowsRuntimeJob = join(runtime, 'windows-runtime-job.ps1');
   await cp('electron/windows-runtime-job.ps1', windowsRuntimeJob);
   const hookJobSha256 = process.platform === 'win32'
     ? await buildWindowsHookJob(join(runtime, 'windows-hook-job.exe'), windowsRuntimeJob) : undefined;
+  if (baseline === residentRuntimeBaseline)
+    windowsResidentJobSha256 = await buildWindowsResidentJob(join(runtime, 'windows-resident-job.exe'));
   await build({ entryPoints: ['electron/compaction-configuration.ts'], outfile: join(runtime, 'compaction-configuration.mjs'),
     bundle: true, platform: 'node', format: 'esm', target: 'node24' });
   await cp('electron/capability-admin.mjs', join(runtime, 'capability-admin.mjs'));
@@ -217,7 +224,8 @@ for (const name of ['jiti', '@silvia-odwyer/photon-node']) {
 const patchIds = integrationManifest.patchIds ?? ['windows-build', 'desktop-auth-exports', 'desktop-memory-auth', 'subagent-child-env', 'desktop-summary-rpc', 'desktop-plan-review', 'desktop-clarification-beta', 'desktop-cron-state', 'desktop-cron-management', 'desktop-plugin-management', 'desktop-cron-recovery', 'desktop-cron-management-beta', 'desktop-cron-recovery-guard', 'desktop-session-import', 'desktop-session-cron-scope', 'desktop-auto-resume-origin', 'desktop-background-lifecycle', 'desktop-background-control', 'desktop-btw', 'desktop-template-input', 'desktop-subagent-redaction', 'desktop-background-reply', 'desktop-completion-review', 'desktop-mcp-credential-isolation', 'desktop-plugin-host-launch', 'desktop-ultra-effort', 'desktop-workflow-role', 'desktop-async-startup', 'desktop-plugin-mcp-reload', 'desktop-subagent-role-models', 'desktop-subagent-session-privacy'];
 if (baseline === 'v017') patchIds.push('desktop-gemini-api', 'desktop-web-search');
 await writeFile(join(runtime, 'manifest.json'), JSON.stringify({ commit, upstreamCommits: (integrationManifest.upstream?.commits ?? []).map(entry => entry.sha),
-  platform: process.platform, arch: process.arch, node: process.version, nodeSha256, windowsHookJobSha256, entry: 'step/dist/bundle/step.js',
+  platform: process.platform, arch: process.arch, node: process.version, nodeSha256, windowsHookJobSha256, windowsResidentJobSha256,
+  entry: 'step/dist/bundle/step.js',
   ...(sshHost ? { layout: 'dfsc-ssh-host-v1' } : {}),
   patches: [...patchIds, ...(platformManifest?.patchIds ?? [])], patchedSourceHashes }, null, 2));
 console.log(`Staged ${sshHost ? 'DFSC SSH host, Step Code' : 'Step Code'} ${commit} with ${process.version}`);

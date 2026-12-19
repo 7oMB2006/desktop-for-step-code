@@ -136,6 +136,8 @@
   .first-run-lab-actions > .first-run-menu { margin-right: auto; }
   .first-run-main { padding: 28px 22px 20px; }
   .first-run-flow { margin-top: 30px; }
+  .first-run-steps { gap: 4px; --tab-padding-inline: 5px; grid-template-columns: 1fr 1.2fr 1fr; }
+  .first-run-steps button { gap: 5px; }
   .first-run-heading h1 { font-size: 23px; }
   .first-run-services { gap: 8px; }
   .first-run-service { gap: 8px; padding: 13px 9px; min-height: 140px; }
@@ -149,8 +151,7 @@
 @media (max-width: 380px) {
   .first-run-service-name { font-size: 12px; }
   .first-run-service-detail { font-size: 10px; }
-  .first-run-steps { gap: 4px; --tab-padding-inline: 5px; }
-  .first-run-steps button { font-size: 11px; gap: 5px; }
+  .first-run-steps button { font-size: 11px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .first-run-stage, .first-run-credentials, .first-run-spinner { animation: none; }

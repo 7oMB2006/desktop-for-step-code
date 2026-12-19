@@ -65,7 +65,7 @@ test('current runtime status wins over saved status and the first duplicate wins
   assert.equal(read([], saved, []).get('a'), 'running');
 });
 
-const actions = { navigate() {}, context() {}, toggle() {}, moveSession() {}, moveWorkspace() {}, create() {}, openProject() {} };
+const actions = { navigate() {}, context() {}, toggle() {}, moveSession() {}, moveWorkspace() {}, create() {}, createIndependent() {}, openProject() {} };
 const preferences: SidebarPreferences = { language: 'en', workspace: 'D:\\Project', workspaces: ['D:\\Project', 'D:\\Other'] };
 function render(sessions: Session[], patch: Partial<Parameters<typeof SidebarTree>[0]> = {}) {
   const markup = renderToStaticMarkup(createElement(SidebarTree, {
@@ -81,6 +81,46 @@ test('tree retains ordered, independent, archived and explicitly hidden session 
   assert.deepEqual([...document.querySelectorAll('.session-row')].map(row => row.getAttribute('data-reorder-id')), ['c', 'b', 'a']);
   assert.equal(document.querySelectorAll('[data-reorder-kind="workspace"]').length, 2);
   assert.equal(document.querySelector('.workspace-heading.current .workspace-toggle')?.getAttribute('aria-label'), 'Project');
+});
+test('sidebar limits each group separately and keeps active exceptions in order outside filters', () => {
+  const sessions = Array.from({ length: 12 }, (_, i) => session(String(i)));
+  const independent = sessions.map(item => session(`ind-${item.id}`, { independent: true }));
+  const prefs = { ...preferences, sessionOrder: sessions.map(item => item.id), pinnedWorkspaces: ['d:/project'] };
+  const document = render([...sessions, ...independent], { preferences: prefs, selected: '10',
+    activities: new Map([['7', 'waiting'], ['8', 'running']]) });
+  assert.deepEqual([...document.querySelectorAll('.pinned-projects .session-row')].map(row => row.getAttribute('data-reorder-id')),
+    ['0', '1', '2', '3', '4', '7', '8', '10']);
+  assert.equal(document.querySelectorAll('.independent-group .session-row').length, 5);
+  assert.equal(document.querySelectorAll('.session-page').length, 2);
+  assert.equal(render(sessions.slice(0, 5)).querySelector('.session-page'), null);
+  const search = render(sessions, { query: 'First' });
+  assert.equal(search.querySelectorAll('.session-row').length, 12);
+  assert.equal(search.querySelector('.session-page'), null);
+  const filtered = render(sessions, { labelFilter: 'resume', preferences: { ...prefs, sessionLabels: {
+    bySession: Object.fromEntries(sessions.map(item => [item.id, ['resume']])), custom: [], recent: [],
+  } } });
+  assert.equal(filtered.querySelectorAll('.session-row').length, 12);
+  assert.equal(filtered.querySelector('.session-page'), null);
+});
+test('only an unfiltered empty independent group offers to open a draft', () => {
+  const project = session('a');
+  const independent = session('b', { independent: true });
+  const heading = '.independent-group .workspace-toggle';
+  const empty = render([project]).querySelector(heading)!;
+  assert.equal(empty.querySelector('small')?.textContent, '0');
+  assert.equal(empty.getAttribute('aria-description'), 'New independent session');
+  assert.equal(empty.hasAttribute('aria-expanded'), false);
+  assert.equal(empty.hasAttribute('disabled'), false);
+  assert.equal(render([project], { loading: true }).querySelector(heading)?.hasAttribute('disabled'), true);
+  assert.equal(render([project], { available: false }).querySelector(heading)?.hasAttribute('disabled'), true);
+
+  const populated = render([project, independent]).querySelector(heading)!;
+  assert.equal(populated.getAttribute('aria-expanded'), 'true');
+  assert.equal(populated.hasAttribute('aria-description'), false);
+  assert.equal(render([project, independent], { query: 'First a' }).querySelector(heading), null);
+  assert.equal(render([project, independent], { labelFilter: 'resume', preferences: {
+    ...preferences, sessionLabels: { bySession: { a: ['resume'] }, custom: [], recent: [] },
+  } }).querySelector(heading), null);
 });
 test('search keeps source previews, optional highlighting and forced-open groups', () => {
   const document = render([session('a'), session('b', { name: 'Other' })], {

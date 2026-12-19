@@ -1,4 +1,5 @@
 import type { Model, ModelAvailabilityIssue } from '../src/contracts';
+import { isStepPreview, STEP_5_MODEL } from '../src/step-host-catalog';
 import { activeHistory, type HistoryEntry } from './session-branching';
 import { isImportedHistoryEntry } from './session-transcript';
 import type { SessionRuntime } from './session-runtimes';
@@ -16,6 +17,10 @@ export function modelPreference(value: unknown): ModelPreference | undefined {
 export function preferredModel(models: Model[], preferred: ModelPreference | undefined, fallback?: Model): Model | undefined {
   if (!preferred) return fallback;
   return models.find(model => model.provider === preferred.provider && model.id === preferred.id) ?? preferred;
+}
+
+export function defaultModelPreference(model: ModelPreference | undefined, plan: boolean) {
+  return plan && isStepPreview(model) ? { provider: 'step', id: STEP_5_MODEL, name: STEP_5_MODEL } : model;
 }
 
 export function savedSessionModel(entries: HistoryEntry[], leafId: string | null): ModelPreference | undefined {

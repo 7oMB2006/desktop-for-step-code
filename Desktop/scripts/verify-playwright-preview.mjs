@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,11 +9,16 @@ import { createServer as createViteServer } from 'vite';
 import { prepareAgentPreviewFixture } from './agent-preview-fixture.mjs';
 import { waitForBrowserFixtureSnapshot } from './browser-fixture.mjs';
 import { submitSessionFixture } from './session-fixture.mjs';
+import { settleLayout } from './settle-layout.mjs';
 import { mkdtemp } from './test-profile.mjs';
 import { outsideSite, publicBrowserFixture, publicHome } from './public-browser-fixture.mjs';
 
 const tool = 'desktop_playwright';
 const handoffHost = 'handoff.dfsc-fixture.test';
+const browserPermissions = process.argv.includes('--browser-permissions-only');
+const permissionsOnly = browserPermissions || process.argv.includes('--local-permissions-only');
+const handoffOnly = process.argv.includes('--handoff-only');
+assert.ok(!permissionsOnly || !handoffOnly);
 const html = `<!doctype html><title>Playwright preview fixture</title><body style="margin:0">
     <canvas width="160" height="160"></canvas>
     <form><label>Name <input required></label><label>Private code <input autocomplete="one-time-code"></label>
@@ -45,6 +51,12 @@ const html = `<!doctype html><title>Playwright preview fixture</title><body styl
       void fetch('/pulse?fixture-secret=mcp-diagnostics');
     };
     </script>`;
+const handoffHtml = `<!doctype html><title>Handoff fixture</title>
+    <form method="post" action="/submit-handoff"><label>Name <input name="name" required></label>
+    <label>Private code <input autocomplete="one-time-code"></label>
+    <label>Choice <select name="choice"><option value="first">First</option><option value="second">Second</option></select></label>
+    <button>Apply example</button></form>
+    <p>Untouched</p><a href="/popup" target="_blank">Open popup</a><div style="height:2000px"></div>`;
 let backend;
 let frontend;
 let app;
@@ -59,6 +71,7 @@ let afterOwnedConnect;
 let afterPublicConnect;
 let resumeSharedFixture;
 let resumeNavigatedFixture;
+const resumeAttached = new Map();
 let publicFixture;
 let failure;
 let page;
@@ -95,9 +108,11 @@ const ref = (text, label) => {
 };
 // Vite's file access checks must see the real path, not a Windows TEMP short-name alias.
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'step-playwright-preview-')));
-try {
+verification: try {
   const frontendRoot = join(profile, 'frontend');
   const marker = join(frontendRoot, 'marker.js');
+  let outsideHits = 0;
+  const submissions = [];
   const ownedPortPath = join(profile, 'owned-preview-port.txt');
   await mkdir(frontendRoot);
   await writeFile(join(frontendRoot, 'index.html'), html);
@@ -119,10 +134,28 @@ try {
         else next();
       });
       server.middlewares.use('/pulse', (_request, response) => { response.writeHead(418).end(); });
+      server.middlewares.use('/same-redirect', (_request, response) => { response.writeHead(302, { location: '/?same-final' }).end(); });
+      server.middlewares.use('/cross-redirect', (_request, response) => {
+        const { port } = server.httpServer.address();
+        response.writeHead(302, { location: `http://127.0.0.1:${port}/outside-handoff` }).end();
+      });
+      server.middlewares.use('/outside-handoff', (_request, response) => { outsideHits++; response.end('outside'); });
+      server.middlewares.use('/submit-handoff', async (request, response) => {
+        let data = '';
+        for await (const chunk of request) data += chunk;
+        submissions.push({ method: request.method, body: Object.fromEntries(new URLSearchParams(data)) });
+        response.writeHead(303, { location: '/?submitted' }).end();
+      });
+      server.middlewares.use((request, response, next) => {
+        if (request.headers.host?.split(':')[0] !== handoffHost || !request.headers.accept?.includes('text/html')) return next();
+        response.writeHead(200, { 'content-type': 'text/html' }).end(request.url === '/?submitted'
+          ? handoffHtml.replace('Untouched', 'Submitted') : handoffHtml);
+      });
     } }],
   });
   await frontend.listen();
   const origin = `http://127.0.0.1:${frontend.httpServer.address().port}`;
+  const handoffOrigin = origin.replace('127.0.0.1', handoffHost);
   const index = await fetch(origin, { headers: { Accept: 'text/html' } });
   assert.equal(index.status, 200, 'Vite must serve the isolated frontend index');
   assert.match(await index.text(), /<title>Playwright preview fixture<\/title>/);
@@ -142,7 +175,10 @@ try {
   const ownedOperations = [['command'], ['start', () => ({ url: ownedOrigin })], ['snapshot'], ['start', () => ({ url: ownedOrigin })]];
   const unrelatedOperations = [['start', () => ({ url: origin })]];
   const publicDeniedOperations = [['start', () => ({ url: publicHome })]];
-  const publicOperations = [['start', () => ({ url: publicHome })], ['snapshot'],
+  const publicOperations = browserPermissions ? [
+    ['start', () => ({ url: publicHome })], ['navigate', () => ({ url: outsideSite })],
+    ['stop'], ['start', () => ({ url: outsideSite })], ['snapshot'],
+  ] : [['start', () => ({ url: publicHome })], ['snapshot'],
     ['type', () => ({ ref: ref(resultByOperation.get('public:snapshot:2'), 'textbox "Search"'), text: 'browser fixture' })],
     ['press', () => ({ key: 'Enter' })], ['snapshot'], ['navigate', () => ({ url: outsideSite })],
     ['click', () => ({ ref: ref(resultByOperation.get('public:snapshot:5'), 'Open profile') })],
@@ -153,6 +189,9 @@ try {
     ['press', () => ({ key: 'Enter' })], ['navigate', () => ({ url: origin })], ['stop'],
     ['start', () => ({ url: origin })]];
   const staleOperations = [['attach'], ['start', () => ({ url: origin })]];
+  const fill = (mode, text) => ['type', () => ({ ref: ref(resultByOperation.get(`${mode}:snapshot`), 'textbox "Name"'), text })];
+  const handoffClick = (mode, name) => ['click', () => ({ ref: ref(resultByOperation.get(`${mode}:snapshot`), name) })];
+  const deniedAfterAttach = mode => [['attach'], ['snapshot'], fill(mode, 'Stale mutation')];
   const signedInOperations = [['start', () => ({ url: publicHome })], ['snapshot'],
     ['type', () => ({ ref: ref(resultByOperation.get('signedIn:snapshot'), 'textbox "Search"'), text: 'not allowed' })],
     ['navigate', () => ({ url: publicHome })]];
@@ -161,13 +200,27 @@ try {
   const liveProfile = /space\.bilibili\.com\/506159361/;
   const liveOperations = [['start', () => ({ url: liveUrl })], ['snapshot'], ['snapshot'], ['snapshot']];
   const stages = { stopped: 0, normal: 0, denied: 0, background: 0, owned: 0, unrelated: 0,
-    publicDenied: 0, public: 0, live: 0, sharedRead: 0, sharedAgain: 0, sharedFollowup: 0,
-    sharedIndependent: 0, sharedOnce: 0, afterDowngrade: 0, afterOnce: 0, stale: 0, navigated: 0, signedIn: 0 };
+    publicDenied: 0, public: 0, live: 0, sharedRead: 0, sharedFollowup: 0,
+    sharedIndependent: 0, sharedOnce: 0, afterDowngrade: 0, afterOnce: 0, stale: 0, navigated: 0, signedIn: 0,
+    sharedFill: 0, sharedSubmit: 0, sharedWrong: 0, sharedUnshared: 0, sharedRevoked: 0, sharedDown: 0, sharedClosed: 0,
+    sharedStopped: 0, sharedCross: 0, sharedRestart: 0 };
   const scenarios = { stopped: stoppedOperations, normal: normalOperations, denied: deniedOperations,
     background: backgroundOperations, owned: ownedOperations, unrelated: unrelatedOperations,
     publicDenied: publicDeniedOperations, public: publicOperations, live: liveOperations,
-    sharedRead: shared('sharedRead'), sharedAgain: shared('sharedAgain'), sharedFollowup: [['attach'], ['snapshot']],
-    sharedIndependent: [['start', () => ({ url: origin })]], sharedOnce: [['attach']], afterDowngrade: [['attach']], afterOnce: [['attach']],
+    sharedRead: shared('sharedRead'), sharedFollowup: [['attach'], ['snapshot']],
+    sharedIndependent: [['start', () => ({ url: origin })]], sharedOnce: shared('sharedOnce'), afterDowngrade: [['attach']], afterOnce: [['attach']],
+    sharedFill: [['attach'], ['snapshot'], fill('sharedFill', 'Owner submits'),
+      ['select', () => ({ ref: ref(resultByOperation.get('sharedFill:snapshot'), 'combobox "Choice"'), values: ['second'] })], ['snapshot']],
+    sharedSubmit: [['attach'], ['snapshot'], fill('sharedSubmit', 'Agent submitted'), handoffClick('sharedSubmit', 'Apply example'), ['snapshot'],
+      handoffClick('sharedSubmit', 'Open popup'), ['press', () => ({ key: 'PageDown' })],
+      ['navigate', () => ({ url: `${handoffOrigin}/same-redirect` })], ['snapshot']],
+    sharedWrong: [['attach'], ['press', () => ({ key: 'Enter' })]],
+    sharedUnshared: [['attach'], ['press', () => ({ key: 'Enter' })]],
+    sharedRestart: [['attach']],
+    sharedRevoked: deniedAfterAttach('sharedRevoked'), sharedDown: deniedAfterAttach('sharedDown'),
+    sharedClosed: deniedAfterAttach('sharedClosed'), sharedStopped: deniedAfterAttach('sharedStopped'),
+    sharedCross: [['attach'], ['navigate', () => ({ url: origin })],
+      ['navigate', () => ({ url: `${handoffOrigin}/cross-redirect` })], ['snapshot']],
     stale: staleOperations,
     navigated: staleOperations, signedIn: signedInOperations };
   const pendingTools = new Map();
@@ -195,11 +248,13 @@ try {
           .map(message => contentText(message.content)).join('\n');
         assert.match(system, /use desktop_playwright in the current conversation by default/);
         assert.match(system, /Do not work around that outcome by launching a headed browser/);
-        if (['sharedRead', 'sharedAgain', 'sharedFollowup', 'sharedIndependent', 'stale', 'navigated'].includes(scenario))
-          assert.match(system, /kept an existing browser tab shared \(view only\)/);
-        if (scenario === 'sharedOnce') assert.match(system, /shared an existing browser tab for this turn \(view only\)/);
-        if (['afterDowngrade', 'afterOnce'].includes(scenario))
+        if (['sharedFollowup', 'sharedIndependent', 'stale', 'navigated', 'sharedFill', 'sharedSubmit', 'sharedRevoked', 'sharedDown',
+          'sharedClosed', 'sharedStopped', 'sharedCross'].includes(scenario))
+          assert.match(system, /kept an existing browser tab shared \(Full Access tab control\)/);
+        if (['sharedRead', 'sharedOnce'].includes(scenario)) assert.match(system, /shared an existing browser tab for this turn \(view only\)/);
+        if (['afterDowngrade', 'afterOnce', 'sharedWrong', 'sharedUnshared', 'sharedRestart'].includes(scenario))
           assert.doesNotMatch(system, /(?:kept|shared) an existing browser tab/);
+        assert.match(system, /If the user says they will submit, fill and verify, then stop without submitting/);
       }
       providerSteps.push([scenario, stage, last?.tool_call_id]);
       if (scenario === 'stopped' && stage === 9) {
@@ -217,7 +272,7 @@ try {
         resultByOperation.set(scenario === 'denied' && stage === 2 ? 'invalid:start'
           : scenario === 'owned' && stage === 4 ? 'owned:reconnect'
             : scenario === 'public' ? `public:${operation}:${stage}`
-            : scenario.startsWith('shared') && operation === 'type' ? `${scenario}:${operation}:${stage}`
+            : scenario.startsWith('shared') && ['type', 'navigate'].includes(operation) ? `${scenario}:${operation}:${stage}`
             : `${scenario === 'stopped' ? '' : `${scenario}:`}${operation}`, contentText(last.content));
         if (scenario === 'owned' && stage === 1) {
           const port = await waitFor(() => readFile(ownedPortPath, 'utf8').catch(() => ''), 'owned dev server ready');
@@ -260,6 +315,9 @@ try {
         response.write(chunk({ role: 'assistant' })); resumeSharedFixture = send;
       } else if (scenario === 'navigated' && stage === 0) {
         response.write(chunk({ role: 'assistant' })); resumeNavigatedFixture = send;
+      } else if ((['sharedRevoked', 'sharedDown', 'sharedClosed', 'sharedStopped'].includes(scenario) && stage === 2)
+        || (scenario === 'sharedSubmit' && stage === 7)) {
+        response.write(chunk({ role: 'assistant' })); resumeAttached.set(scenario, send);
       } else if (scenario === 'live' && stage > 1) setTimeout(send, 650);
       else send();
     } catch (error) { failure = error; response.destroy(); }
@@ -285,8 +343,8 @@ try {
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.DESKTOP_EXPERIMENTAL_PLAYWRIGHT_PREVIEW;
-  const launch = () => _electron.launch({ ...(executablePath ? { executablePath } : {}),
-    args: [...(executablePath ? [] : [desktop]), `--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`],
+  const launch = () => launchDesktopAcceptance(_electron, { ...(executablePath ? { executablePath } : {}),
+    args: [...(executablePath ? [] : [desktop]), ...(permissionsOnly ? [] : [`--host-resolver-rules=MAP ${handoffHost} 127.0.0.1`])],
     cwd: profile, env, timeout: 60_000 });
   app = await launch();
   if (executablePath) assert.equal(await app.evaluate(({ app }) => app.isPackaged), true);
@@ -304,16 +362,18 @@ try {
     }
     window.setOpacity(0);
     window.setIgnoreMouseEvents(true);
-    window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive();
     window.setSize(1500, 960);
   });
   await page.getByText('Step Code connected', { exact: true }).waitFor({ state: 'attached', timeout: 60_000 });
   await page.evaluate(() => {
-    window.previewFixture = { confirmations: [], publicConfirmations: [], images: [], reveals: [] };
+    window.previewFixture = { confirmations: [], publicConfirmations: [], uiRequestCount: 0, images: [], reveals: [] };
     window.desktop.onBrowserEvent(event => {
       if (event.type === 'open-preview') window.previewFixture.reveals.push(event.owner);
     });
     window.desktop.onEvent(event => {
+      if (event.type === 'extension_ui_request' && ['select', 'confirm', 'input', 'editor'].includes(event.method))
+        window.previewFixture.uiRequestCount++;
       if (event.type === 'extension_ui_request' && event.title === 'Allow Playwright to test this local preview?')
         window.previewFixture.confirmations.push(event);
       if (event.type === 'extension_ui_request' && event.title === 'Allow the agent to browse this site?')
@@ -329,23 +389,40 @@ try {
   };
   await select('playwright-a');
   const input = page.locator('.composer > .composer-input');
+  const permission = preset => page.evaluate(async preset => {
+    const { runtimeId } = await window.desktop.snapshot();
+    return window.desktop.command('set_permission_preset', { preset }, runtimeId);
+  }, preset);
+  const fullAccess = async () => {
+    const enabling = permission('full-access');
+    const confirm = page.getByRole('dialog', { name: 'Enable full access?', exact: true })
+      .getByRole('button', { name: 'Enable for this session', exact: true });
+    if (await Promise.race([enabling.then(() => false), confirm.waitFor().then(() => true)])) await confirm.click();
+    await enabling;
+  };
+  const approval = page.getByRole('dialog', { name: 'Allow Playwright to test this local preview?', exact: true });
+  const stop = page.getByRole('button', { name: 'Stop Playwright testing', exact: true });
+  const panel = page.getByRole('complementary', { name: 'Browser', exact: true });
+  const rail = page.locator('button[aria-controls="browser-panel"]');
+  const activity = panel.locator('.browser-tab-activity');
+  if (!handoffOnly) {
+  const reveals = () => page.evaluate(() => window.previewFixture.reveals);
+  const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
+  const publicConfirmations = () => page.evaluate(() => window.previewFixture.publicConfirmations.length);
+  if (permissionsOnly) {
+    await verifyDenial();
+  } else {
   await input.fill('Verify the local frontend with Playwright.');
   await submitSessionFixture(page, () => input.press('Enter'));
-  const approval = page.getByRole('dialog', { name: 'Allow Playwright to test this local preview?', exact: true });
   await Promise.race([
     approval.waitFor(),
     waitFor(() => afterStart, 'approval or early tool failure').then(() => { throw new Error(resultByOperation.get('start')); }),
   ]);
-  const stop = page.getByRole('button', { name: 'Stop Playwright testing', exact: true });
-  const panel = page.getByRole('complementary', { name: 'Browser', exact: true });
-  const rail = page.locator('button[aria-controls="browser-panel"]');
   const title = panel.getByRole('tab', { name: 'Playwright preview fixture', exact: true });
   const pulse = panel.locator('.browser-tab')
     .filter({ has: page.getByRole('tab', { name: 'Playwright preview fixture', exact: true }) }).locator('.matrix-pulse');
-  const activity = panel.locator('.browser-tab-activity');
   const flow = activity.locator('.task-progress-current');
   const playingPixel = pulse.locator('.matrix-executing .matrix-pixel').first();
-  const reveals = () => page.evaluate(() => window.previewFixture.reveals);
   assert.equal(await panel.count(), 0, 'approval alone must not reveal the browser');
   assert.deepEqual(await reveals(), []);
   await approval.getByRole('button', { name: 'Confirm', exact: true }).click();
@@ -468,6 +545,7 @@ try {
   await activity.waitFor({ state: 'detached' });
   assert.equal(await title.getAttribute('aria-description'), null, 'stopping returns the tab to ordinary chrome');
   assert.equal(await title.getAttribute('aria-selected'), 'true');
+  await settleLayout(panel);
   const [retained] = await nativeTab();
   assert.equal(retained.id, original.id);
   assert.equal(retained.attached, false);
@@ -502,15 +580,12 @@ try {
   assert.equal(await page.evaluate(() => window.previewFixture.confirmations.length), 3);
   assert.deepEqual(await reveals(), ['session:playwright-a', 'session:playwright-a'], 'the next turn can reveal after new approval');
   await panel.waitFor();
+  await settleLayout(panel);
   assert.deepEqual(await nativeTab(), [retained]);
-  await input.fill('Verify denied approval in a later local turn.');
-  await submitSessionFixture(page, () => input.press('Enter'));
-  await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await page.getByText('Fixture denied verification finished.', { exact: true }).waitFor();
-  assert.match(resultByOperation.get('denied:start'), /not approved/);
-  assert.match(resultByOperation.get('invalid:start'), /loopback|localhost|local HTTP/i);
+  await verifyDenial();
   assert.equal(await page.evaluate(() => window.previewFixture.confirmations.length), 4);
   assert.equal((await reveals()).length, 2, 'denial must not reveal another panel');
+  await settleLayout(panel);
   assert.deepEqual(await nativeTab(), [retained]);
 
   await panel.getByRole('button', { name: 'Close browser panel' }).click();
@@ -531,8 +606,6 @@ try {
   afterBackgroundConnect();
   await page.getByText('Fixture background verification finished.', { exact: true }).waitFor();
   await stop.waitFor({ state: 'hidden' });
-  const publicApproval = page.getByRole('dialog', { name: 'Allow the agent to browse this site?', exact: true });
-  const publicConfirmations = () => page.evaluate(() => window.previewFixture.publicConfirmations.length);
   const beforePublicDenial = await page.evaluate(() => window.desktop.browserList());
   await input.fill('Verify that I can decline anonymous browsing.');
   await submitSessionFixture(page, () => input.press('Enter'));
@@ -541,15 +614,18 @@ try {
   assert.match(resultByOperation.get('publicDenied:start'), /not approved/);
   assert.equal(await publicConfirmations(), 1);
   assert.deepEqual((await page.evaluate(() => window.desktop.browserList())).tabs, beforePublicDenial.tabs);
+  }
+  async function verifyDenial() {
+    await input.fill('Verify denied approval in a later local turn.');
+    await submitSessionFixture(page, () => input.press('Enter'));
+    await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.getByText('Fixture denied verification finished.', { exact: true }).waitFor();
+    assert.match(resultByOperation.get('denied:start'), /not approved/);
+    assert.match(resultByOperation.get('invalid:start'), /loopback|localhost|local HTTP/i);
+  }
   const totalConfirmations = () => page.evaluate(() => window.previewFixture.confirmations.length);
   const beforeFullAccess = await totalConfirmations();
-  const enabling = page.evaluate(async () => {
-    const { runtimeId } = await window.desktop.snapshot();
-    return window.desktop.command('set_permission_preset', { preset: 'full-access' }, runtimeId);
-  });
-  await page.getByRole('dialog', { name: 'Enable full access?', exact: true })
-    .getByRole('button', { name: 'Enable for this session', exact: true }).click();
-  await enabling;
+  await fullAccess();
   await input.fill('Verify the same-turn owned preview without confirmation.');
   await submitSessionFixture(page, () => input.press('Enter'));
   await Promise.race([
@@ -567,10 +643,13 @@ try {
   assert.equal(await totalConfirmations(), beforeFullAccess + 1);
   await input.fill('Try the unrelated local service in Full Access.');
   await submitSessionFixture(page, () => input.press('Enter'));
-  await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
   await page.getByText('Fixture unrelated verification finished.', { exact: true }).waitFor();
-  assert.match(resultByOperation.get('unrelated:start'), /not approved/);
-  assert.equal(await totalConfirmations(), beforeFullAccess + 2);
+  assert.match(resultByOperation.get('unrelated:start'), /original preview tab/);
+  assert.equal(await totalConfirmations(), beforeFullAccess + 1);
+  if (permissionsOnly && !browserPermissions) {
+    console.log('Local Playwright verification passed, including Full Access, existing services and user stop.');
+    break verification;
+  }
   await panel.getByRole('button', { name: 'Close browser panel' }).click();
   publicFixture = await publicBrowserFixture(profile);
   const profiles = () => page.evaluate(() => window.desktop.browserProfiles());
@@ -588,7 +667,19 @@ try {
   await waitFor(() => afterPublicConnect, 'Full Access public browsing');
   assert.match(resultByOperation.get('public:start:1'), /isolated built-in tab/);
   assert.equal(await panel.count(), 0, 'public browsing must not open the panel');
-  assert.equal(await publicConfirmations(), 1, 'Full Access must not prompt for the first public site');
+  assert.equal(await publicConfirmations(), browserPermissions ? 0 : 1, 'Full Access must not prompt for the first public site');
+  if (browserPermissions) {
+    afterPublicConnect();
+    await page.getByText('Fixture public verification finished.', { exact: true }).waitFor();
+    assert.match(resultByOperation.get('public:navigate:2'), /outside the attached browser site/);
+    assert.match(resultByOperation.get('public:start:4'), /isolated built-in tab/);
+    assert.match(resultByOperation.get('public:snapshot:5'), /Guest access/);
+    assert.equal(await publicConfirmations(), 0);
+    assert.ok(publicFixture.requests.some(request => request.host === new URL(outsideSite).hostname));
+    assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie && request.path !== '/private'));
+    console.log('Local and anonymous cross-site browser permissions passed.');
+    break verification;
+  }
   await rail.click();
   await activity.waitFor();
   assert.equal(await activity.locator('xpath=..').getByRole('tab').getAttribute('aria-selected'), 'false',
@@ -596,20 +687,19 @@ try {
   assert.equal(await panel.locator('.browser-tab.is-active .browser-tab-activity').count(), 0);
   await panel.getByRole('button', { name: 'Close browser panel' }).click();
   afterPublicConnect();
-  await publicApproval.getByRole('button', { name: 'Cancel', exact: true }).click();
   await page.getByText('Fixture public verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('public:snapshot:2'), /Public CDN loaded/);
   assert.match(resultByOperation.get('public:snapshot:5'), /Anonymous search result/);
   assert.match(resultByOperation.get('public:navigate:6'), /outside the attached browser site/);
   assert.match(resultByOperation.get('public:snapshot:8'), /Public profile opened/);
-  assert.match(resultByOperation.get('public:start:10'), /not approved/);
+  assert.match(resultByOperation.get('public:start:10'), /isolated built-in tab/);
   assert.equal(await panel.count(), 0);
-  assert.equal(await publicConfirmations(), 2);
-  assert.deepEqual(await reveals(), Array(4).fill('session:playwright-a'));
+  assert.equal(await publicConfirmations(), 1);
+  assert.deepEqual(await reveals(), Array(5).fill('session:playwright-a'));
   assert.ok(publicFixture.requests.some(request => request.path === '/asset.js'));
   assert.ok(publicFixture.requests.some(request => request.path === '/profile'));
-  assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie
-    && request.path !== '/private' && request.host !== new URL(outsideSite).hostname));
+  assert.ok(publicFixture.requests.some(request => request.host === new URL(outsideSite).hostname));
+  assert.ok(publicFixture.requests.every(request => request.method === 'GET' && !request.cookie && request.path !== '/private'));
   const guest = await page.evaluate(async () =>
     (await window.desktop.browserList()).tabs.find(tab => tab.title === 'Public profile'));
   assert.ok(guest, 'the public guest remains available after the turn');
@@ -620,12 +710,17 @@ try {
   assert.ok(manual.activeId && manual.activeId !== guest.id, 'manually opening the same URL must create a separate tab');
   assert.ok(manual.tabs.some(tab => tab.id === guest.id));
   await page.evaluate(({ activeId, context }) => window.desktop.browserClose(activeId, context), manual);
+  }
   // Exercise the production settings, including native tab creation in a different partition.
-  const runScenario = async (mode, wait = true) => {
-    await input.fill(`Run browser scenario ${mode}.`);
-    await submitSessionFixture(page, () => input.press('Enter'));
+  const runScenario = async (mode, wait = true, intent = '') => {
+    const input = page.locator('.composer > .composer-input');
+    await input.fill(`Run browser scenario ${mode}. ${intent}`.trim());
+    await submitSessionFixture(page, () => page.getByRole('button', { name: 'Send', exact: true }).click());
     if (wait) await page.getByText(`Fixture ${mode} verification finished.`, { exact: true }).waitFor();
   };
+  const profiles = () => page.evaluate(() => window.desktop.browserProfiles());
+  if (!handoffOnly) {
+  const { hostname: publicHost, origin: publicOrigin } = new URL(publicHome);
   const settings = page.locator('.sidebar-settings');
   const presetSection = page.locator('[data-settings-anchor="browser-presets"]');
   await settings.click();
@@ -650,7 +745,6 @@ try {
   assert.ok(publicFixture.requests.filter(request => request.path === '/asset.js').every(request => !request.cookie));
   assert.ok(publicFixture.requests.every(request => !request.cookie?.includes('manual_fixture')));
   assert.equal(await panel.count(), 0, 'signed-in browsing must not open the panel');
-  const { hostname: publicHost, origin: publicOrigin } = new URL(publicHome);
   assert.ok((await profiles()).sites.agent.some(site =>
     site.domain === 'example.com' && site.host === publicHost && site.openOrigin === publicOrigin));
   assert.doesNotMatch(JSON.stringify(await profiles()), /agent_fixture|manual_fixture|asset_fixture/);
@@ -685,9 +779,14 @@ try {
   await panel.waitFor();
   const agentManual = await page.evaluate(() => window.desktop.browserList());
   assert.equal(agentManual.tabs.find(tab => tab.id === agentManual.activeId)?.profile, 'agent');
+  await settingsDialog.waitFor({ state: 'hidden' });
+  } else {
+    await rail.click();
+    await panel.waitFor();
+    await fullAccess();
+  }
 
   // Use a non-loopback HTTP URL so the localhost preview exception cannot mask a handoff regression.
-  const handoffOrigin = origin.replace('127.0.0.1', handoffHost);
   const existingUrl = `${handoffOrigin}/?user-draft`;
   const openManual = async url => page.evaluate(async url => {
     const { context } = await window.desktop.browserList();
@@ -705,56 +804,92 @@ try {
   await setDraft('User draft');
   const other = await openManual(`${origin}/?other-tab`);
   await page.evaluate(({ activeId, context }) => window.desktop.browserSelect(activeId, context), prefilled);
-  const share = async index => {
-    await app.evaluate(({ Menu }, index) => {
+  const share = async (mode = 'control') => {
+    await app.evaluate(({ Menu }, mode) => {
       // Select the real menu action without opening a foreground OS menu.
       const popup = Menu.prototype.popup;
       Menu.prototype.popup = function (options) {
         Menu.prototype.popup = popup;
-        if (this.items.length !== 2 || !this.items[0].label.endsWith('View only') || this.items[1].label !== 'Remove sharing')
+        const label = mode === 'control' ? 'Keep shared: Allow control of this tab' : 'Share next turn: View only';
+        if (this.items.length !== 2 || this.items[0].label !== label || this.items[1].label !== 'Remove sharing')
           throw new Error('Unexpected shared-tab permission options');
-        this.items[index].click();
+        this.items[0].click();
         options.callback?.();
       };
-    }, index);
+    }, mode);
     await panel.getByRole('button', { name: 'Share tab with Agent' }).click();
     await panel.getByRole('button', { name: 'Remove sharing' }).waitFor();
   };
-  await share(0);
+  await runScenario('sharedUnshared');
+  assert.match(resultByOperation.get('sharedUnshared:attach'), /No tab is available/);
+  assert.match(resultByOperation.get('sharedUnshared:press'), /No approved Playwright preview/);
+  await permission('ask');
+  await share('read');
+  await fullAccess();
   await page.evaluate(({ activeId, context }) => window.desktop.browserSelect(activeId, context), other);
   await runScenario('sharedRead');
   assert.match(resultByOperation.get('sharedRead:attach'), /view-only/);
   assert.match(resultByOperation.get('sharedRead:snapshot'), /User draft/);
   assert.match(resultByOperation.get('sharedRead:type:3'), /does not allow/);
+  assert.match(resultByOperation.get('sharedRead:type:4'), /does not allow/);
+  assert.match(resultByOperation.get('sharedRead:press'), /does not allow/);
+  assert.match(resultByOperation.get('sharedRead:navigate:6'), /does not allow/);
   assert.match(resultByOperation.get('sharedRead:start'), /shared tab only/);
   assert.deepEqual(await inspectDraft(), { name: 'User draft', code: '', state: 'Untouched' });
 
   await page.evaluate(({ activeId, context }) => window.desktop.browserSelect(activeId, context), prefilled);
-  await share(0);
-  await runScenario('sharedAgain');
-  assert.match(resultByOperation.get('sharedAgain:attach'), /original shared page/);
-  assert.match(resultByOperation.get('sharedAgain:type:3'), /does not allow/);
-  assert.match(resultByOperation.get('sharedAgain:type:4'), /does not allow/);
-  assert.match(resultByOperation.get('sharedAgain:press'), /does not allow/);
-  assert.match(resultByOperation.get('sharedAgain:navigate'), /does not allow/);
-  assert.deepEqual(await inspectDraft(), { name: 'User draft', code: '', state: 'Untouched' });
-  assert.equal(await findNative(), samePage);
-  assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).debugger.isAttached(), samePage), false);
-  await panel.getByText('Kept shared · View only', { exact: true }).waitFor();
+  await share();
+  await select('playwright-b');
+  await fullAccess();
+  await runScenario('sharedWrong');
+  assert.match(resultByOperation.get('sharedWrong:attach'), /No tab is available/);
+  assert.match(resultByOperation.get('sharedWrong:press'), /No approved Playwright preview/);
+  await select('playwright-a');
+  await panel.getByText('Kept shared · Can interact', { exact: true }).waitFor();
+  const countApprovals = () => page.evaluate(() => window.previewFixture.uiRequestCount);
+  const shareApprovals = await countApprovals();
+  await runScenario('sharedFill', true, 'Fill this form; I will submit it.');
+  assert.match(resultByOperation.get('sharedFill:attach'), /Full Access tab control/);
+  assert.match(resultByOperation.get('sharedFill:snapshot'), /Owner submits/);
+  assert.match(resultByOperation.get('sharedFill:snapshot'), /option "Second" \[selected\]/);
+  assert.deepEqual(submissions, [], 'owner-submit intent leaves the form unsubmitted');
+  assert.deepEqual(await inspectDraft(), { name: 'Owner submits', code: '', state: 'Untouched' });
   // The next local turn may attach again without a second share; the debugger and activity stay per-turn.
   await runScenario('sharedFollowup');
-  assert.match(resultByOperation.get('sharedFollowup:attach'), /original shared page/);
-  assert.match(resultByOperation.get('sharedFollowup:snapshot'), /User draft/);
-  await panel.getByText('Kept shared · View only', { exact: true }).waitFor();
+  assert.match(resultByOperation.get('sharedFollowup:attach'), /Full Access tab control/);
+  assert.match(resultByOperation.get('sharedFollowup:snapshot'), /Owner submits/);
+  await panel.getByText('Kept shared · Can interact', { exact: true }).waitFor();
   await activity.waitFor({ state: 'detached' });
   assert.equal(await findNative(), samePage);
   assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).debugger.isAttached(), samePage), false);
-  await share(0);
-  await runScenario('sharedIndependent', false);
-  await approval.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await page.getByText('Fixture sharedIndependent verification finished.', { exact: true }).waitFor();
-  assert.match(resultByOperation.get('sharedIndependent:start'), /not approved/);
-  await panel.getByText('Kept shared · View only', { exact: true }).waitFor();
+  const handoffState = () => page.evaluate(() => window.desktop.browserList());
+  const beforeSubmit = await handoffState();
+  await runScenario('sharedSubmit', false, 'Fill and submit this test form, then navigate.');
+  const resumeSubmit = await waitFor(() => resumeAttached.get('sharedSubmit'), 'submit, popup attempt and scroll on original tab');
+  assert.deepEqual(submissions, [{ method: 'POST', body: { name: 'Agent submitted', choice: 'second' } }]);
+  assert.equal((await inspectDraft()).state, 'Submitted');
+  await waitFor(() => app.evaluate(({ webContents }, id) => webContents.fromId(id)
+    .executeJavaScript('scrollY > 0'), samePage), 'original tab scrolled');
+  assert.deepEqual((await handoffState()).tabs.map(tab => tab.id), beforeSubmit.tabs.map(tab => tab.id));
+  resumeSubmit();
+  await page.getByText('Fixture sharedSubmit verification finished.', { exact: true }).waitFor();
+  assert.match(resultByOperation.get('sharedSubmit:snapshot'), /Untouched/);
+  assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).getURL(), samePage), `${handoffOrigin}/?same-final`);
+  assert.equal((await handoffState()).activeId, prefilled.activeId);
+  assert.equal(await countApprovals(), shareApprovals);
+  console.log('Original shared WebContents filled, selected, clicked submit, scrolled, and navigated via same-origin redirect without approvals.');
+  await runScenario('sharedIndependent');
+  assert.match(resultByOperation.get('sharedIndependent:start'), /original preview tab/);
+  assert.equal(await countApprovals(), shareApprovals);
+  assert.ok((await handoffState()).tabs.some(tab => tab.id === prefilled.activeId && tab.handoff === 'control'
+    && tab.handoffPersistent), 'independent preview must preserve the original shared tab');
+  assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id)?.getURL(), samePage),
+    `${handoffOrigin}/?same-final`);
+  await page.evaluate(async id => {
+    const { context } = await window.desktop.browserList();
+    return window.desktop.browserSelect(id, context);
+  }, prefilled.activeId);
+  await panel.getByText('Kept shared · Can interact', { exact: true }).waitFor();
   await runScenario('stale', false);
   await waitFor(() => resumeSharedFixture, 'submitted turn waiting before attach');
   await panel.getByRole('button', { name: 'Remove sharing' }).click();
@@ -762,16 +897,51 @@ try {
   await page.getByText('Fixture stale verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('stale:attach'), /shared tab is no longer available/);
   assert.match(resultByOperation.get('stale:start'), /shared tab only/);
-  assert.equal(await findNative(), samePage);
-  await share(0);
+  assert.equal((await handoffState()).activeId, prefilled.activeId);
+  await share();
   await runScenario('navigated', false);
   await waitFor(() => resumeNavigatedFixture, 'submitted turn waiting before same-origin navigation');
-  await page.evaluate(async ({ activeId, context, url }) => window.desktop.browserAction(activeId, 'navigate', url, context),
-    { ...prefilled, url: `${handoffOrigin}/?different-document` });
+  await page.evaluate(async ({ id, url }) => {
+    const { context } = await window.desktop.browserList();
+    return window.desktop.browserAction(id, 'navigate', url, context);
+  }, { id: prefilled.activeId, url: `${handoffOrigin}/?different-document` });
   resumeNavigatedFixture();
   await page.getByText('Fixture navigated verification finished.', { exact: true }).waitFor();
   assert.match(resultByOperation.get('navigated:attach'), /shared tab is no longer available/);
   assert.match(resultByOperation.get('navigated:start'), /shared tab only/);
+  await share();
+  await runScenario('sharedCross');
+  assert.match(resultByOperation.get('sharedCross:navigate:2'), /outside the attached browser site/);
+  assert.match(resultByOperation.get('sharedCross:snapshot'), /No approved Playwright preview/);
+  assert.equal(outsideHits, 0, 'a cross-origin redirect may not request its destination');
+  assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).getURL(), samePage),
+    `${handoffOrigin}/?different-document`);
+  for (const scenario of ['sharedRevoked', 'sharedDown', 'sharedStopped', 'sharedClosed']) {
+    await share();
+    await runScenario(scenario, false);
+    const resume = await waitFor(() => resumeAttached.get(scenario), `attached before ${scenario}`);
+    assert.match(resultByOperation.get(`${scenario}:attach`), /Full Access tab control/);
+    assert.equal(await app.evaluate(({ webContents }, id) => webContents.fromId(id).debugger.isAttached(), samePage), true);
+    if (scenario === 'sharedRevoked') await stop.click();
+    if (scenario === 'sharedDown') await permission('ask');
+    if (scenario === 'sharedClosed') await page.evaluate(({ activeId, context }) => window.desktop.browserClose(activeId, context), await handoffState());
+    if (scenario === 'sharedStopped') await page.getByRole('button', { name: 'Stop response', exact: true }).click();
+    resume();
+    await waitFor(() => app.evaluate(({ webContents }, id) =>
+      !webContents.fromId(id)?.debugger.isAttached(), samePage), `detached after ${scenario}`);
+    if (scenario !== 'sharedStopped') {
+      await page.getByText(`Fixture ${scenario} verification finished.`, { exact: true }).waitFor();
+      assert.match(resultByOperation.get(`${scenario}:type:3`), /No approved Playwright preview|requires an active local/);
+    }
+    assert.ok((await handoffState()).tabs.every(tab => !tab.handoff));
+    if (scenario !== 'sharedClosed') assert.equal((await inspectDraft()).name, '');
+    if (scenario === 'sharedStopped') await page.getByRole('button', { name: 'Send', exact: true }).waitFor();
+    if (scenario === 'sharedDown') {
+      await runScenario('afterDowngrade');
+      assert.match(resultByOperation.get('afterDowngrade:attach'), /No tab is available/);
+      await fullAccess();
+    }
+  }
   if (liveUrl) {
     await input.fill('Run a live Bilibili search in the built-in browser.');
     await submitSessionFixture(page, () => input.press('Enter'));
@@ -780,44 +950,45 @@ try {
     assert.match(resultByOperation.get('live:snapshot'), liveProfile);
     console.log('Live Bilibili: anonymous user search returned the requested account in the embedded tab.');
   }
-  await page.evaluate(async id => {
-    const { context } = await window.desktop.browserList();
-    return window.desktop.browserSelect(id, context);
-  }, prefilled.activeId);
-  await share(0);
-  await panel.getByText('Kept shared · View only', { exact: true }).waitFor();
-  await page.evaluate(async () => {
-    const { runtimeId } = await window.desktop.snapshot();
-    return window.desktop.command('set_permission_preset', { preset: 'ask' }, runtimeId);
-  });
+  await openManual(existingUrl);
+  await permission('ask');
   const removeShare = panel.getByRole('button', { name: 'Remove sharing' });
-  await removeShare.waitFor({ state: 'hidden' });
-  await runScenario('afterDowngrade');
-  assert.match(resultByOperation.get('afterDowngrade:attach'), /No tab is available/);
-  await share(0);
+  await share('read');
   await panel.getByText('Shared next turn · View only', { exact: true }).waitFor();
   await runScenario('sharedOnce');
   assert.match(resultByOperation.get('sharedOnce:attach'), /view-only/);
+  assert.match(resultByOperation.get('sharedOnce:type:3'), /does not allow/);
+  assert.match(resultByOperation.get('sharedOnce:press'), /does not allow/);
   await removeShare.waitFor({ state: 'hidden' });
   await runScenario('afterOnce');
   assert.match(resultByOperation.get('afterOnce:attach'), /No tab is available/);
   assert.deepEqual(await app.evaluate(() => globalThis.previewFixtureFocus), []);
-  await app.evaluate(async ({ session }, url) => {
-    const agent = session.fromPartition('persist:desktop-browser-agent');
-    await agent.cookies.set({ url, name: 'persist_fixture', value: 'restart', expirationDate: Date.now() / 1000 + 86400 });
-    await agent.cookies.flushStore();
-  }, publicHome);
+  await fullAccess();
+  await share();
+  if (!handoffOnly) {
+    await app.evaluate(async ({ session }, url) => {
+      const agent = session.fromPartition('persist:desktop-browser-agent');
+      await agent.cookies.set({ url, name: 'persist_fixture', value: 'restart', expirationDate: Date.now() / 1000 + 86400 });
+      await agent.cookies.flushStore();
+    }, publicHome);
+  }
   await app.close();
   app = await launch();
   page = await app.firstWindow();
-  await page.waitForFunction(() => Boolean(window.desktop));
-  const restored = await profiles();
-  assert.ok(restored.presets.some(preset => preset.domain === 'example.com' && preset.mode === 'agent'));
-  assert.ok(restored.sites.agent.some(site => site.domain === 'example.com'));
-  assert.ok(await app.evaluate(async ({ session }, url) =>
-    (await session.fromPartition('persist:desktop-browser-agent').cookies.get({ url, name: 'persist_fixture' }))
-      .some(cookie => cookie.value === 'restart'), publicHome));
-  console.log('Playwright browser: local and public browsing, profiles, existing HTTP tab handoff, background form, WebGL, and HMR passed.');
+  await page.getByText('Step Code connected', { exact: true }).waitFor({ state: 'attached', timeout: 60_000 });
+  await select('playwright-a');
+  await runScenario('sharedRestart');
+  assert.match(resultByOperation.get('sharedRestart:attach'), /No tab is available/);
+  if (!handoffOnly) {
+    const restored = await profiles();
+    assert.ok(restored.presets.some(preset => preset.domain === 'example.com' && preset.mode === 'agent'));
+    assert.ok(restored.sites.agent.some(site => site.domain === 'example.com'));
+    assert.ok(await app.evaluate(async ({ session }, url) =>
+      (await session.fromPartition('persist:desktop-browser-agent').cookies.get({ url, name: 'persist_fixture' }))
+        .some(cookie => cookie.value === 'restart'), publicHome));
+    console.log('Playwright browser: local and public browsing, profiles, existing HTTP tab handoff, background form, WebGL, and HMR passed.');
+  }
+  console.log('Playwright handoff: read grants, exact-tab control, native POST, redirects, scope isolation and revocation passed.');
 } catch (error) {
   if (failure) console.error('Fixture provider failed:', failure);
   console.error('Fixture provider steps:', providerSteps);

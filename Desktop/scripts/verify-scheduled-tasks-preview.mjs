@@ -16,6 +16,7 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(url);
   const tasks = page.getByRole('region', { name: '定时任务', exact: true });
+  const search = tasks.getByRole('searchbox', { name: '搜索定时任务' });
   await tasks.waitFor();
   const assertSharedSelects = async () => {
     assert.equal(await page.locator('select').count(), 0, 'No browser-native select menus');
@@ -70,9 +71,9 @@ try {
   await page.getByRole('button', { name: '整理项目待办', exact: false }).click();
   await page.getByRole('heading', { name: '整理项目待办', exact: true }).waitFor();
   await page.getByRole('button', { name: '返回任务列表' }).click();
-  await page.locator('.scheduled-toolbar').waitFor();
+  await search.waitFor();
   assert.equal(await page.locator('.scheduled-page').evaluate(node => getComputedStyle(node).animationName), 'scheduled-enter');
-  await page.getByRole('textbox', { name: '搜索定时任务' }).fill('不存在');
+  await search.fill('不存在');
   await page.getByRole('heading', { name: '没有匹配的任务' }).waitFor();
   await page.getByRole('button', { name: '清除筛选' }).click();
   assert.equal(await page.locator('.scheduled-row').count(), 3);
@@ -119,7 +120,7 @@ try {
   await page.getByRole('heading', { name: '暂无定时任务' }).waitFor();
   await screenshot('scheduled-tasks-empty');
   await choose('预览数据', '任务列表');
-  for (const width of [900, 760, 640, 390]) {
+  for (const width of [900, 760, 640, 390, 320]) {
     await page.setViewportSize({ width, height: 820 });
     if (width === 390) await page.getByRole('button', { name: '切换侧栏' }).click();
     await screenshot(`scheduled-tasks-${width}`);
@@ -145,9 +146,9 @@ try {
   await page.getByRole('heading', { name: '创建定时任务', exact: true }).waitFor();
   assert.equal(await page.locator('.scheduled-page').evaluate(node => getComputedStyle(node).animationName), 'none');
   await page.getByRole('button', { name: '取消', exact: true }).click();
-  await page.locator('.scheduled-toolbar').waitFor();
+  await search.waitFor();
   assert.deepEqual(errors, []);
-  console.log('PASS: equal sidebar actions, list/detail and online-host navigation, offline-host guard, keyboard tooltip, search/project filter, create preview, delete confirmation, empty state, light/dark, four widths, reduced motion, zero page errors.');
+  console.log('PASS: equal sidebar actions, list/detail and online-host navigation, offline-host guard, keyboard tooltip, search/project filter, create preview, delete confirmation, empty state, light/dark, five widths, reduced motion, zero page errors.');
 } finally {
   await browser.close();
 }

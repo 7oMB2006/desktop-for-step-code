@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { expectCronBlockedMove } from './expect-cron-blocked-move.mjs';
-import { waitForSessionFixtureTools } from './session-fixture.mjs';
+import { waitForNewSessionButton, waitForSessionFixtureTools } from './session-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-session-move-')));
@@ -184,9 +184,16 @@ try {
     await page.evaluate(theme => window.desktop.preferences({ theme }), theme);
     await page.reload();
     // Reload deliberately discards unconfirmed movement.
-    await page.waitForFunction(() => document.querySelector('.new-chat')?.disabled === false);
-    await row(page, 'move-one').click({ button: 'right' });
-    await page.getByRole('menuitem', { name: '移至项目…', exact: true }).click();
+    await waitForNewSessionButton(page, theme);
+    const trigger = row(page, 'move-one');
+    await trigger.scrollIntoViewIfNeeded();
+    // A resize or workspace scroll dismisses the menu. Finish restoring the
+    // sidebar's layout and scroll position before opening it after reload.
+    await settleLayout(page.locator('.workspace-tree'));
+    const move = page.getByRole('menuitem', { name: '移至项目…', exact: true });
+    await trigger.click({ button: 'right' });
+    await settleLayout(move);
+    await move.click();
     await dialog().getByRole('radio').first().check();
     await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setSize(width, 900), width);
     await page.waitForFunction(narrow => (innerWidth <= 760) === narrow, width <= 760);

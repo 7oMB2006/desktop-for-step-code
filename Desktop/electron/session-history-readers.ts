@@ -24,7 +24,7 @@ export class SessionHistoryReaders {
     if (this.closed || revision <= (this.revisions.get(owner) ?? -1)) return Promise.resolve(null);
     this.cancel(owner);
     this.revisions.set(owner, revision);
-    const key = JSON.stringify([request.sessionId, request.file, version]);
+    const key = JSON.stringify([request.root, request.profile, request.cwd, request.sessionId, request.file, version]);
     let job = this.jobs.get(key);
     if (!job || job.controller.signal.aborted) {
       job = { key, request, subscribers: new Set(), controller: new AbortController() };
@@ -121,7 +121,9 @@ export function historyProcessRunner(node: string, entry: string, storage: strin
         const value = payload.reading;
         if (!value || typeof value !== 'object') throw new Error('Invalid reading result');
         if (value.unavailable) {
-          const allowed = ['changed', 'source-limit', 'future-format', 'response-limit', 'node-limit', 'unavailable'];
+          const allowed = ['changed', 'source-limit', 'future-format', 'response-limit', 'node-limit', 'unavailable',
+            'attachment-format', 'attachment-scope', 'attachment-invalid', 'attachment-missing',
+            'attachment-corrupt', 'attachment-limit'];
           if (!allowed.includes(value.unavailable)) throw new Error('Invalid reading result');
         } else {
           if (value.sessionId !== request.sessionId || !Array.isArray(value.messages) || typeof value.version !== 'string')

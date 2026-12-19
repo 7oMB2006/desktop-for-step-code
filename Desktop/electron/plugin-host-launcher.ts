@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { PluginHostBroker, type HostProvider } from './plugin-host-broker';
 import { plainFile } from './plugin-files.mjs';
 import { usesHostBroker, type HostBinding, type UnconfiguredHostBinding } from './plugin-host-contract.mjs';
-import type { PluginHostRuntime } from '../src/capabilities';
+import type { PluginHostCapability, PluginHostRuntime } from '../src/capabilities';
 import type { ConfigurationDescriptor } from './plugin-configuration.mjs';
 import type { CapabilityService } from './capability-service';
 import type { SessionRuntime, SessionRuntimes } from './session-runtimes';
@@ -42,6 +42,8 @@ export class PluginHostLauncher {
   constructor(private options: {
     root: string; pool: Pick<SessionRuntimes, 'workers' | 'activeId' | 'confirm'>;
     capabilities: Pick<CapabilityService, 'withHostDescriptor'>; provider: HostProvider;
+    policies?: import('./plugin-permissions').PluginPermissions;
+    background?: (worker: SessionRuntime) => boolean;
     language(): 'zh' | 'en'; available(): boolean;
   }) {
     this.broker = new PluginHostBroker({ ...options,
@@ -58,6 +60,7 @@ export class PluginHostLauncher {
   }
   invalidateInstance(instance: string) { this.broker.invalidateInstance(instance); }
   invalidateAccount() { this.broker.invalidateAccount(); }
+  invalidateTextBindings(lost: ReadonlySet<string>) { this.broker.invalidateTextBindings(lost); }
   async resumeDeferred() {
     if (!this.options.available()) return;
     const pending = [...this.deferred];
@@ -121,6 +124,8 @@ export class PluginHostLauncher {
         let valid = true, timedOut = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
+          // Only the resident lane can clean up a rejected launch after native publication.
+          const resident = Boolean(worker.startup && rpc.isResident);
           const operation = this.options.capabilities.withHostDescriptor(record.pluginId, record.root, record.consumer, async descriptor => {
             if (!valid || !current()) throw new Error('Stale plugin launch');
             const launch = await this.broker.issue(descriptor, worker);
@@ -130,7 +135,7 @@ export class PluginHostLauncher {
               { action: 'start', requestId: record.requestId, context: JSON.stringify(launch) }, 30000);
             if (!valid || !current() || result?.started !== true) throw new Error('Plugin launch failed');
             attachment.started = true;
-          });
+          }, { resident });
           if (worker.startup) await Promise.race([operation, new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => { timedOut = true; valid = false; reject(new Error('Plugin startup timed out')); }, 120000);
           })]);
@@ -153,7 +158,7 @@ export class PluginHostLauncher {
       if (identityCurrent() && !this.options.available()) this.deferred.set(worker, rpc);
     }
   }
-  async status(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding): Promise<PluginHostRuntime> {
+  async status(descriptor: ConfigurationDescriptor, binding: HostBinding | UnconfiguredHostBinding, localOnly = false): Promise<PluginHostRuntime> {
     if (!('mode' in binding)) return { status: 'unconfigured' };
     if (binding.mode === 'paused') {
       const worker = this.options.pool.workers.get(this.options.pool.activeId ?? '');
@@ -167,7 +172,8 @@ export class PluginHostLauncher {
     const broker = usesHostBroker(binding);
     if (binding.mode === 'follow' && !broker) return { status: 'source-paused' };
     const account = broker ? binding.account : undefined;
-    const source = account && { channel: account.channel, region: account.region };
+    const source = account && (account.channel === 'service' ? { channel: 'service' as const, region: 'provider' as const }
+      : { channel: account.channel, region: account.region });
     const accountStatus = account && this.options.provider.accountStatus?.(account);
     if (accountStatus) return { status: accountStatus, source };
     if (!this.options.available()) return { status: 'unavailable', source };
@@ -184,12 +190,22 @@ export class PluginHostLauncher {
     const valid = attachment?.launch && await this.validate(descriptor, binding, worker, true).catch(() => false);
     if (this.options.pool.activeId !== worker.id || this.options.pool.workers.get(worker.id) !== worker) return { status: 'unavailable' };
     if (!attachment?.launch || !valid) return observed('restart-required');
-    const status = attachment.launch.mode === 'follow' ? await this.broker.status(attachment.launch)
+    const status = attachment.launch.mode === 'follow' ? await this.broker.status(attachment.launch, localOnly)
       : observed('connected');
     if (this.options.pool.activeId !== worker.id || this.attachments.get(worker)?.get(attachment.record.requestId) !== attachment)
       return { status: 'unavailable' };
     return status.status === 'connected' && attachment.launch.independentCapabilities
       ? { ...status, independentCapabilities: [...attachment.launch.independentCapabilities] } : status;
+  }
+  async approve(binding: HostBinding, approvalRef: string, capability: PluginHostCapability, isCurrent: () => boolean) {
+    const worker = this.options.pool.workers.get(this.options.pool.activeId ?? '');
+    const attachment = worker && [...this.attachments.get(worker)?.values() ?? []].find(item =>
+      item.started && item.rpc === worker.rpc && item.record.sessionId === worker.state?.sessionId
+      && item.launch?.instance === binding.instance && item.launch.revision === binding.revision);
+    if (!worker || attachment?.launch?.mode !== 'follow') throw new HostClientError('STALE_CONTEXT');
+    return this.broker.approveFromSettings(attachment.launch, approvalRef, capability, () =>
+      isCurrent() && this.options.pool.activeId === worker.id
+      && this.attachments.get(worker)?.get(attachment.record.requestId) === attachment);
   }
   private async validate(descriptor: ConfigurationDescriptor, binding: HostBinding, worker: SessionRuntime, connected = false) {
     if (!this.options.available()) throw new HostClientError('BUSY');

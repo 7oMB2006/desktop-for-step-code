@@ -5,6 +5,7 @@ export function readRuntimeBaseline(name?: string): Promise<{
   manifest: {
     commit: string;
     patchIds?: string[];
+    patches: Record<string, string>;
     sources: Record<string, string>;
     patchedSources: Record<string, string>;
   };

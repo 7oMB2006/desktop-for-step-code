@@ -22,6 +22,7 @@ before(async () => {
   if (existsSync(job)) {
     jobSha256 = createHash('sha256').update(await readFile(job)).digest('hex');
     assert.equal(JSON.parse(await readFile('runtime/manifest.json', 'utf8')).windowsHookJobSha256, jobSha256);
+    job = await realpath(job);
   }
   else {
     jobFixture = await mkdtemp(join(process.env.DESKTOP_TEST_SCRATCH ?? tmpdir(), 'dfsc-hook-job-build-'));

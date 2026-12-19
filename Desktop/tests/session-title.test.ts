@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { SessionTitles } from '../electron/session-title';
 import type { SessionRuntime } from '../electron/session-runtimes';
 import { saveProviderAuth } from '../electron/custom-providers';
+import { modelServicesSettings, saveModelServices } from '../electron/model-services';
 import { quotePrompt } from '../src/chat-quotes';
 import type { ModelIdentity } from '../src/model-favorites';
 import type { ProviderApi } from '../src/contracts';
@@ -57,7 +58,7 @@ test('generates once with the full short first message and the Plan output budge
   assert.deepEqual(Object.keys(body), ['model', 'reasoning_effort', 'max_tokens', 'messages']);
   assert.equal(body.model, model.id);
   assert.equal(body.reasoning_effort, 'low');
-  assert.equal(body.max_tokens, 512);
+  assert.equal(body.max_tokens, 1024);
   assert.equal(body.messages.length, 2);
   assert.deepEqual(body.messages[1], { role: 'user', content: message });
 });
@@ -110,7 +111,7 @@ test('keeps the existing Open Platform API behavior for official Step chats', as
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url, 'https://api.stepfun.ai/v1/chat/completions');
   const body = JSON.parse(String(requests[0].init.body));
-  assert.equal(body.max_tokens, 192);
+  assert.equal(body.max_tokens, 1024);
   assert.equal(body.messages[1].content, prefix);
 });
 
@@ -151,6 +152,41 @@ const manual = { provider: 'desktop-custom-00000000-0000-4000-8000-000000000001'
 const titleProvider = (api: ProviderApi, enabled = true, keyless = false) => ({
   id: manual.provider, enabled, keyless, name: 'Title fixture', api, baseUrl: 'https://title-provider.test/prefix/v1',
   models: [{ id: manual.id, name: 'Title model', contextWindow: 4096, maxTokens: 128, reasoning: false, vision: false }],
+});
+
+test('inherited titles use the configured auxiliary model and never fall back to Plan on rotation', async () => {
+  const { worker, state, titles, requests, names } = fixture();
+  const provider = titleProvider('openai-completions');
+  const auth = saveProviderAuth(state.auth, provider, 'fixture');
+  const { revision, resources, policy } = modelServicesSettings(auth);
+  const ref = resources[0].ref;
+  state.auth = saveModelServices(auth, { revision, policy: { ...policy, title: 'inherit',
+    auxiliaryPool: { members: [ref], default: ref } } });
+  titles.register(worker);
+  titles.accepted(worker, 'Test the current selection');
+  await setImmediate();
+  assert.equal(requests[0].url, 'https://title-provider.test/prefix/v1/chat/completions');
+  assert.deepEqual(names, ['Inspect preview behavior']);
+  state.auth = saveProviderAuth(state.auth, provider, 'replacement');
+  titles.register(worker);
+  titles.accepted(worker, 'No fallback');
+  await setImmediate();
+  assert.equal(requests.length, 1);
+});
+
+test('Command Code Anthropic titles append the SDK versioned Messages path', async () => {
+  const { worker, state, titles, requests, names } = fixture(async () =>
+    Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Command Code title' }] }));
+  state.auth = saveProviderAuth({}, {
+    ...titleProvider('anthropic-messages'), baseUrl: 'https://api.commandcode.ai/provider', presetId: 'command-code-messages',
+  }, 'title-fixture-key');
+  state.selected = manual;
+  titles.register(worker);
+  titles.accepted(worker, 'Title this command');
+  await setImmediate();
+  assert.deepEqual(names, ['Command Code title']);
+  assert.equal(requests[0].url, 'https://api.commandcode.ai/provider/v1/messages');
+  assert.equal(new Headers(requests[0].init.headers).get('x-api-key'), 'title-fixture-key');
 });
 
 test('manual titles use the exact provider, model, credential and API without a Step login', async () => {

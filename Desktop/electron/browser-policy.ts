@@ -1,7 +1,21 @@
-import type { BrowserBounds } from '../src/contracts';
+import type { BrowserBounds, BrowserHandoffMode } from '../src/contracts';
 import { publicBrowserSite } from './public-browser-policy';
+import type { PermissionPreset } from './permission-status';
 
 export const MAX_BROWSER_TABS = 12;
+
+export function autoApproveLocalPreview(preset: PermissionPreset | undefined, run?: { stoppedByUser?: boolean }) {
+  return preset === 'full-access' && !!run && !run.stoppedByUser;
+}
+
+export function autoApprovePublicSite(preset: PermissionPreset | undefined,
+  run: { stoppedByUser?: boolean; publicSite?: string } | undefined,
+  scope: Extract<AutomationScope, { kind: 'public' }>) {
+  if (!run || run.stoppedByUser) return false;
+  if (run.publicSite === scope.site) return true;
+  // An Agent profile preset is not anonymous. Preserve its first-site rule.
+  return preset === 'full-access' && (!run.publicSite || scope.signedIn === false);
+}
 
 export function browserUrl(input: unknown): string {
   if (typeof input !== 'string' || input.length > 8192) throw new Error('Invalid browser address');
@@ -33,7 +47,7 @@ export function browserPreviewUrl(input: unknown): string {
 }
 
 export type AutomationScope = { kind: 'local'; origin: string } | { kind: 'public'; site: string; signedIn?: boolean }
-  | { kind: 'attached'; origin: string };
+  | { kind: 'attached'; origin: string; mode: BrowserHandoffMode };
 
 export function browserAutomationTarget(input: unknown): { url: string; scope: AutomationScope } {
   try {

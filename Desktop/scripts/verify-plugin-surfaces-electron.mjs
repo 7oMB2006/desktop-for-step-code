@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -372,7 +373,7 @@ async function captureRetainedReading(page) {
 }
 try {
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
-  app = await electron.launch({
+  app = await launchDesktopAcceptance(electron, {
     ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [resolve(process.env.DESKTOP_VERIFY_MAIN || '.')]),
       '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
@@ -390,7 +391,7 @@ try {
     'The production preload exposes the actual app version used by PluginCenter');
   const mainId = await app.evaluate(({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows()[0];
-    view.setOpacity(0); view.setIgnoreMouseEvents(true); view.showInactive(); view.setSize(1440, 940);
+    view.setOpacity(0); view.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') view.showInactive(); view.setSize(1440, 940);
     return view.id;
   });
   await main.getByRole('button', { name: 'Surface retained conversation', exact: true }).click();
@@ -429,7 +430,7 @@ try {
   await main.getByRole('button', { name: 'Plugin marketplace', exact: true }).click();
   await center().getByRole('tab', { name: /^Discover/ }).click();
   for (const plugin of plugins) {
-    await center().getByRole('textbox', { name: 'Search plugins', exact: true }).fill(plugin.id);
+    await center().getByRole('searchbox', { name: 'Search plugins', exact: true }).fill(plugin.id);
     const row = center().locator('.pc-plugin-row').filter({ hasText: plugin.name });
     const genericFixture = fixturePlugins.includes(plugin);
     if (genericFixture) {
@@ -482,7 +483,7 @@ try {
   await main.getByRole('button', { name: 'Plugin marketplace', exact: true }).click();
   const allPlugins = center().getByRole('button', { name: 'All plugins', exact: true });
   if (await allPlugins.isVisible()) await allPlugins.click();
-  await center().getByRole('textbox', { name: 'Search plugins', exact: true }).fill('');
+  await center().getByRole('searchbox', { name: 'Search plugins', exact: true }).fill('');
   await center().getByRole('tab', { name: /^Installed/ }).click();
   await center().getByRole('button', { name: `Read ${fixturePlugins[0].name} guide`, exact: true }).click();
   await center().getByRole('button', { name: 'Open Main Surface', exact: true }).click();
@@ -624,7 +625,7 @@ try {
   native.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows().find(view => view.getTitle() === 'Window Surface');
-    view.setOpacity(0); view.setIgnoreMouseEvents(true); view.showInactive();
+    view.setOpacity(0); view.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') view.showInactive();
   });
   await native.getByRole('heading', { name: 'Window Surface start', exact: true }).waitFor();
   assert.equal(await native.evaluate(() => window.desktop.surface), 'plugin');
@@ -729,13 +730,14 @@ try {
   if (await center().getByRole('button', { name: 'All plugins', exact: true }).isVisible())
     await center().getByRole('button', { name: 'All plugins', exact: true }).click();
   await center().getByRole('tab', { name: /^Installed/ }).click();
-  await center().getByRole('textbox', { name: 'Search plugins', exact: true }).fill(fixturePlugins[1].id);
-  const removedCard = center().locator('.pc-plugin-row').filter({ hasText: fixturePlugins[1].name });
+  const dependencyPlugin = fixturePlugins[0];
+  await center().getByRole('searchbox', { name: 'Search plugins', exact: true }).fill(dependencyPlugin.id);
+  const removedCard = center().locator('.pc-plugin-row').filter({ hasText: dependencyPlugin.name });
   await removedCard.locator('.pc-extra-requirement').click();
   const removedPopover = main.getByRole('dialog', { name: 'Extra requirements', exact: true });
-  await removedPopover.waitFor({ state: 'visible' });
-  await mutate({ action: 'plugin-remove', id: fixturePlugins[1].id });
-  assert.equal((await catalog()).plugins.some(plugin => plugin.id === fixturePlugins[1].id), false);
+  await removedPopover.getByText('Fixture required runtime', { exact: true }).waitFor({ state: 'visible' });
+  await mutate({ action: 'plugin-remove', id: dependencyPlugin.id });
+  assert.equal((await catalog()).plugins.some(plugin => plugin.id === dependencyPlugin.id), false);
   // External mutations do not refresh PluginCenter's local catalog until its existing check action runs.
   await center().getByRole('button', { name: 'Check plugin updates', exact: true }).evaluate(element => element.click());
   await removedCard.waitFor({ state: 'detached' });
@@ -756,7 +758,7 @@ try {
   const bridgeSpace = workspaceFor(bridgePlugin), panel = bridgeSpace.locator('.plugin-connection');
   await panel.getByRole('heading', { name: 'No profile selected', exact: true }).waitFor();
   assert.equal(bridgeRequests.length, 0, 'no selected profile means no credential reads or transport calls');
-  const plainPlugin = await installed(fixturePlugins[0].id);
+  const plainPlugin = await installed(fixturePlugins[1].id);
   await assert.rejects(main.evaluate(ref => window.desktop.pluginConnectionState({ ref }), plainPlugin.package.ref), /capability:invalid-input/);
   await app.evaluate(({ dialog }) => {
     globalThis.originalPluginProfileDialog = dialog.showOpenDialog;

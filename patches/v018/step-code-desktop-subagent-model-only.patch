@@ -1,0 +1,72 @@
+diff --git a/packages/coding-agent/src/features/subagent/desktop-role-models.ts b/packages/coding-agent/src/features/subagent/desktop-role-models.ts
+index ae2e4e6..f3c2930 100644
+--- a/packages/coding-agent/src/features/subagent/desktop-role-models.ts
++++ b/packages/coding-agent/src/features/subagent/desktop-role-models.ts
+@@ -2,8 +2,11 @@ import { readFile } from "node:fs/promises";
+ import { join } from "node:path";
+ import type { ThinkingLevel } from "@step-harness/agent-core";
+ 
+-export type DesktopSubagentModel = { provider: string; id: string; effort: ThinkingLevel };
+-export type DesktopSubagentModelEvidence = DesktopSubagentModel & { source: "role" | "inherited" | "definition" | "explicit" };
++export type DesktopSubagentModel = { provider: string; id: string; effort?: ThinkingLevel };
++export type DesktopSubagentModelEvidence = DesktopSubagentModel & {
++	effort: ThinkingLevel;
++	source: "role" | "inherited" | "definition" | "explicit";
++};
+ 
+ export async function readDesktopRoleModels(): Promise<ReadonlyMap<string, DesktopSubagentModel> | undefined> {
+ 	if (process.env.STEP_CLIENT !== "desktop-for-step-code" || !process.env.STEPCODE_STORAGE_ROOT_DIR) return undefined;
+@@ -22,9 +25,9 @@ export async function readDesktopRoleModels(): Promise<ReadonlyMap<string, Deskt
+ 		if (!["general", "explore", "review", "planner"].includes(role) ||
+ 			!row || typeof row.provider !== "string" || !row.provider || row.provider.length > 200 || /[\/\s:]/.test(row.provider) ||
+ 			typeof row.id !== "string" || !row.id || row.id.length > 300 || /[\r\n\0]/.test(row.id) ||
+-			!["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(row.effort))
++			(row.effort !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(row.effort)))
+ 			throw new Error("Invalid Desktop subagent role model");
+-		roles.set(role, { provider: row.provider, id: row.id, effort: row.effort });
++		roles.set(role, { provider: row.provider, id: row.id, ...(row.effort === undefined ? {} : { effort: row.effort }) });
+ 	}
+ 	return roles;
+ }
+diff --git a/packages/coding-agent/src/features/subagent/rpc-adapter.ts b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
+index 8327274..8f30d56 100644
+--- a/packages/coding-agent/src/features/subagent/rpc-adapter.ts
++++ b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
+@@ -343,8 +343,8 @@ export async function createSubagentRpcSession(
+ 		// list. Serialized transports default to durable events, so ask for them.
+ 		const args = ["--mode", "rpc", "--session-id", sessionId, "--include-live-events"];
+ 		if (model) args.push("--model", model);
+-		if (selected) args.push("--thinking", selected.effort);
+-		else if (input.thinkingLevel && !input.agent.model) args.push("--thinking", input.thinkingLevel);
++		if (selected?.effort !== undefined) args.push("--thinking", selected.effort);
++		else if (!selected && input.thinkingLevel && !input.agent.model) args.push("--thinking", input.thinkingLevel);
+ 		const tools = pluginTools ? pluginTools.map((tool) => tool.name) : normalizeChildTools(input.agent.tools);
+ 		if (tools && tools.length > 0) args.push("--tools", tools.join(","));
+ 		let pluginToolCatalog: string | undefined;
+@@ -790,21 +790,22 @@ export async function createSubagentRpcSession(
+ 						typeof provider === "string" &&
+ 						typeof id === "string" &&
+ 						typeof effort === "string";
++					const exactModel = exactDefinitionModel ?? (input.desktopModelSource === "inherited" ? model : undefined);
+ 					if (
+ 						(selected &&
+ 							(!hasModel ||
+ 								provider !== selected.provider ||
+ 								id !== selected.id ||
+-								effort !== selected.effort)) ||
+-						(exactDefinitionModel && (!hasModel || `${provider}/${id}` !== exactDefinitionModel))
++								(selected.effort !== undefined && effort !== selected.effort))) ||
++						(exactModel && (!hasModel || `${provider}/${id}` !== exactModel))
+ 					) {
+ 						closeStdin();
+ 						settleTurn((current) => {
+ 							current.exitCode = 1;
+ 							current.stopReason = "error";
+ 							const expected = selected
+-								? `${selected.provider}/${selected.id} (${selected.effort})`
+-								: exactDefinitionModel;
++								? `${selected.provider}/${selected.id}${selected.effort === undefined ? "" : ` (${selected.effort})`}`
++								: exactModel;
+ 							current.errorMessage = `Configured model or thinking level unavailable for ${input.agent.name}: ${expected}. Check the model in Desktop settings. No fallback model was used.`;
+ 						});
+ 						return;

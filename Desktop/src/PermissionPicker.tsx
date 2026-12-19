@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Goal, Hand, ShieldAlert, ShieldCheck, Shield, Lightbulb, Network, ScanLine } from 'lucide-react';
 import type { PermissionPreset } from './contracts';
 import { emptyLaunch, type LaunchMode, type LaunchState } from './launch-state';
+import { AttentionHighlight } from './AttentionHighlight';
 
 const presets: { id: PermissionPreset; zh: string; en: string; descriptionZh: string; descriptionEn: string }[] = [
   { id: 'ask', zh: '请求批准', en: 'Ask', descriptionZh: '写入与命令执行先确认', descriptionEn: 'Confirm writes and commands' },
@@ -15,6 +16,8 @@ interface Props {
   language: 'zh' | 'en';
   disabled: boolean;
   supported: boolean;
+  preparing?: boolean;
+  presetRestrictions?: Partial<Record<PermissionPreset, string>>;
   onSelect: (preset: PermissionPreset) => Promise<unknown>;
   onReview?: () => void;
   launch?: LaunchState;
@@ -23,7 +26,7 @@ interface Props {
   onLaunch?: (mode: LaunchMode, enabled: boolean) => Promise<unknown>;
 }
 
-export function PermissionPicker({ preset, language, disabled, supported, onSelect, onReview,
+export function PermissionPicker({ preset, language, disabled, supported, preparing, presetRestrictions, onSelect, onReview,
   launch = emptyLaunch(), launchSupported, busy, onLaunch }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
@@ -48,14 +51,17 @@ export function PermissionPicker({ preset, language, disabled, supported, onSele
   const active = presets.find(item => item.id === preset);
   const ActiveIcon = onReview ? Hand : preset ? icons[preset] : Shield;
   return <div className="permission-picker" ref={root}>
-    <button ref={trigger} type="button" className={`permission-trigger${onReview ? ' permission-review' : preset ? ` permission-${preset}` : ''}`}
-      aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open}
-      aria-label={onReview ? (zh ? '处理审批' : 'Review approval') : (zh ? '访问权限' : 'Access permissions')}
-      data-tooltip={!onReview && !supported ? (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
-      disabled={disabled || (!onReview && (!supported || pending))} onClick={() => onReview ? onReview() : setOpen(value => !value)}>
-      <ActiveIcon size={16}/><span>{onReview ? (zh ? '处理审批' : 'Review approval') : active ? (zh ? active.zh : active.en) : (zh ? '访问权限' : 'Permissions')}</span>
-    </button>
-    {open && !onReview && <div className="permission-menu" role="menu" aria-label={zh ? '访问权限' : 'Access permissions'}
+    <AttentionHighlight active={Boolean(onReview)} variant="content">
+      <button ref={trigger} type="button" className={`permission-trigger${!onReview && preset ? ` permission-${preset}` : ''}`}
+        aria-haspopup={onReview ? 'dialog' : 'menu'} aria-expanded={onReview ? false : open && !disabled && supported}
+        aria-label={onReview ? (zh ? '处理审批' : 'Review approval') : (zh ? '访问权限' : 'Access permissions')}
+        data-tooltip={!onReview && !supported ? preparing ? (zh ? '等待会话就绪' : 'Waiting for conversation')
+          : (zh ? '当前运行时不支持权限切换' : 'Permission switching unavailable') : undefined}
+        disabled={disabled || (!onReview && (!supported || pending))} onClick={() => onReview ? onReview() : setOpen(value => !value)}>
+        <ActiveIcon size={16}/><span>{onReview ? (zh ? '处理审批' : 'Review approval') : active ? (zh ? active.zh : active.en) : (zh ? '访问权限' : 'Permissions')}</span>
+      </button>
+    </AttentionHighlight>
+    {open && !disabled && supported && !onReview && <div className="permission-menu" role="menu" aria-label={zh ? '访问权限' : 'Access permissions'}
       onKeyDown={event => {
         const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
@@ -90,14 +96,15 @@ export function PermissionPicker({ preset, language, disabled, supported, onSele
       </>}
       {presets.map(item => {
         const Icon = icons[item.id];
-        return <button type="button" role="menuitemradio" aria-checked={item.id === preset} className={`permission-option-${item.id}`} key={item.id} disabled={pending} onClick={async () => {
+        const restriction = presetRestrictions?.[item.id];
+        return <button type="button" role="menuitemradio" aria-checked={item.id === preset} className={`permission-option-${item.id}`} key={item.id} disabled={pending || Boolean(restriction)} onClick={async () => {
           setOpen(false);
           if (item.id === preset) return;
           setPending(true);
           try { await onSelect(item.id); } finally { setPending(false); }
         }}>
           <Icon size={17}/>
-          <span className="permission-option"><strong>{zh ? item.zh : item.en}</strong><small>{zh ? item.descriptionZh : item.descriptionEn}</small></span>
+          <span className="permission-option"><strong>{zh ? item.zh : item.en}</strong><small>{restriction ?? (zh ? item.descriptionZh : item.descriptionEn)}</small></span>
           {item.id === preset && <Check size={15}/>}
         </button>;
       })}

@@ -37,6 +37,8 @@ let taskUpdateRequests = 0;
 let taskSummaryRequests = 0;
 let nextTurnRequests = 0;
 let finishTaskAnswer;
+let finishNextTurn;
+const confirmationPrompt = '下一轮只回复确认即可。';
 const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({
   id: 'progress', object: 'chat.completion.chunk', model: 'fixture', created: 1,
   choices: [{ index: 0, delta, finish_reason }],
@@ -62,8 +64,11 @@ const server = createServer(async (request, response) => {
     taskSummaryRequests++;
     response.write(chunk({ role: 'assistant', content: '归档已完成，正在汇总结果。' }));
     finishTaskAnswer = () => response.end(chunk({ content: '本轮任务已完成。' }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+  } else if (scenario.includes(confirmationPrompt)) {
+    nextTurnRequests++;
+    response.write(chunk({ role: 'assistant', content: '确认。' }));
+    finishNextTurn = () => response.end(chunk({}, 'stop') + 'data: [DONE]\n\n');
   } else {
-    if (scenario.includes('下一轮只回复确认即可。')) nextTurnRequests++;
     response.end(chunk({ role: 'assistant', content: '确认。' }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
   }
 });
@@ -193,7 +198,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.sb-task-progress')?.dataset.phase === 'complete');
   assert.equal(await page.evaluate(() => window.progressAudio.length), 1);
   assert.equal(await progress.evaluate(element => element.getAnimations().length), 0);
-  await page.locator('.composer > .composer-input').fill('下一轮只回复确认即可。');
+  await page.locator('.composer > .composer-input').fill(confirmationPrompt);
   await page.locator('.composer > .composer-input').press('Enter');
   const history = board.locator('.sb-task-history');
   const trigger = history.getByRole('button', { name: /已完成计划.*2 项/ });
@@ -201,11 +206,26 @@ try {
   assert.equal(await progress.count(), 0, 'Next turn retires all previous completed tasks');
   assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
   await trigger.click();
-  await history.getByRole('button', { name: /验证并归档/ }).waitFor();
+  const retiredTask = history.getByRole('button', { name: /验证并归档/ });
+  await retiredTask.waitFor();
   await page.locator('.conversation .message.assistant .response-text').getByText('确认。', { exact: true }).waitFor();
-  await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.isStreaming === false,
-    'the confirmation turn to finish');
+  const latestUser = snapshot => snapshot.messages.findLast(message => message.role === 'user');
+  const streaming = await page.evaluate(() => window.desktop.snapshot());
+  const turnTime = latestUser(streaming)?.timestamp;
+  assert.ok(Number.isFinite(turnTime));
+  assert.equal(streaming.state?.isStreaming, true, 'Open history before the confirmation turn settles');
+  assert.equal(typeof finishNextTurn, 'function');
+  finishNextTurn();
+  finishNextTurn = undefined;
+  const settled = await waitForSessionFixtureSnapshot(page, snapshot => snapshot.state?.isStreaming === false
+    && latestUser(snapshot)?.timestamp === turnTime && !!latestUser(snapshot)?.entryId,
+    'the confirmation turn to finish and publish its saved user entry');
+  const entryId = latestUser(settled).entryId;
+  await page.locator(`.conversation .message.user[data-message-entry-id=${JSON.stringify(entryId)}]`).waitFor({ state: 'attached' });
   await page.waitForFunction(() => document.querySelector('.conversation')?.getAttribute('aria-busy') === 'false');
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'true',
+    'Saving the same turn must not close the history a reader opened while it streamed');
+  await retiredTask.waitFor();
   await page.screenshot({ path: 'test-results/task-history-electron.png' });
   await page.reload();
   await page.waitForFunction(() => document.querySelector('.conversation')?.getAttribute('aria-busy') === 'false');

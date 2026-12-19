@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { Message } from '../src/contracts';
 import { firstUserText, type SessionRuntime, type SessionRuntimes } from './session-runtimes';
 import { sessionReference, sessionIdFromReference } from '../src/session-reference';
-import { browserPreviewUrl } from './browser-policy';
+import { autoApproveLocalPreview, browserPreviewUrl } from './browser-policy';
 import { hasScheduledCron } from './cron-state';
 import type { SessionAttachmentExports } from './session-attachment-exports';
 
@@ -31,7 +31,11 @@ export class SessionCollaboration {
     private attachments?: SessionAttachmentExports,
     private openPreview?: (worker: SessionRuntime, url: string) => unknown,
     private playwrightPreview?: (worker: SessionRuntime, request: Record<string, unknown>, signal?: AbortSignal) => unknown,
-    private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> }) {}
+    private webSearch?: { ready: () => boolean; search: (query: unknown, signal: AbortSignal) => Promise<unknown> },
+    private projectSources?: (worker: SessionRuntime, current: () => boolean) => Promise<string[]>,
+    private frontend?: (worker: SessionRuntime, data: Record<string, unknown>, signal: AbortSignal | undefined,
+      authorized: () => boolean) => Promise<unknown>,
+    private previewRun?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined) {}
 
   async start() {
     await this.attachments?.clearStale();
@@ -78,6 +82,7 @@ export class SessionCollaboration {
     this.tokens.set(token, worker);
     return {
       env: { DESKTOP_SESSION_URL: this.url, DESKTOP_SESSION_TOKEN: token, DESKTOP_CRON_STATE: '1',
+        ...(this.projectSources ? { DESKTOP_PROJECT_SOURCE_FOLDERS: '1' } : {}),
         ...(this.attachments ? { DESKTOP_SESSION_ATTACHMENTS: '1' } : {}),
         ...(this.openPreview ? { DESKTOP_BROWSER_PREVIEW: '1' } : {}),
         ...(this.playwrightPreview ? { DESKTOP_PLAYWRIGHT_PREVIEW: '1' } : {}) },
@@ -88,6 +93,7 @@ export class SessionCollaboration {
         ...(this.attachments ? ['--tool-override', 'desktop_session_attachments=allow'] : []),
         ...(this.openPreview ? ['--tool-override', 'desktop_open_preview=allow'] : []),
         ...(this.playwrightPreview ? ['--tool-override', 'desktop_playwright=allow'] : []),
+        ...(this.frontend ? ['--tool-override', 'desktop_plugin_frontend=allow'] : []),
         '--tool-override', 'desktop_sessions=allow',
         '--tool-override', 'desktop_read_session=allow',
         '--tool-override', 'desktop_send_message=allow'],
@@ -107,6 +113,17 @@ export class SessionCollaboration {
     requireSource();
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid session request');
     const data = request as Record<string, unknown>;
+    if (data.action === 'plugin-frontend' && this.frontend)
+      return this.frontend(source, data, signal, isAuthorized);
+    if (data.action === 'project-source-folders') {
+      const sessionId = source.state?.sessionId, rpc = source.rpc;
+      if (!this.projectSources || Object.keys(data).length !== 2 || !sessionId || data.sessionId !== sessionId)
+        throw new Error('Project source folders are unavailable');
+      const current = () => !signal?.aborted && isAuthorized() && this.pool.workers.get(source.id) === source
+        && source.rpc === rpc && source.state?.sessionId === sessionId;
+      const paths = await this.projectSources(source, current);
+      return { paths: current() ? paths : [] };
+    }
     if (data.action === 'attachments') {
       const sessionId = source.state?.sessionId;
       const rpc = source.rpc;
@@ -138,7 +155,8 @@ export class SessionCollaboration {
         throw new Error('Expected only a local preview URL');
       const url = browserPreviewUrl(data.url);
       const zh = this.language() === 'zh';
-      if (!await this.pool.confirm(source, zh ? '允许打开这个本地预览？' : 'Allow this local preview?',
+      if (!autoApproveLocalPreview(source.permissionPreset, this.previewRun?.(source))
+        && !await this.pool.confirm(source, zh ? '允许打开这个本地预览？' : 'Allow this local preview?',
         zh ? `将在隔离标签页访问以下地址：
 
 ${url}` : `Open this exact address in an isolated tab:

@@ -112,14 +112,15 @@ export class PluginConfigurationStore {
     return { ref: descriptor.ref, revision: saved?.revision ?? 'unconfigured', configured: Boolean(context.committed), schema, values, hasSecret };
   }
   async read(descriptor, scope) { return this.project(await this.context(descriptor, scope)); }
-  save(descriptor, input) {
-    const operation = this.queue.then(() => this.write(descriptor, input));
+  save(descriptor, input, hostSelection) {
+    const operation = this.queue.then(() => this.write(descriptor, input, hostSelection));
     this.queue = operation.catch(() => {});
     return operation;
   }
-  async write(descriptor, input) {
+  async write(descriptor, input, hostSelection) {
     if (!object(input) || typeof input.revision !== 'string' || !object(input.values) || !object(input.secrets)) fail();
     const context = await this.context(descriptor), { receipt, schema, schemaHash, saved } = context;
+    if (hostSelection !== undefined && (receipt.id !== 'dfsc-stepaudio' || !/^[a-f0-9]{64}$/u.test(hostSelection))) fail();
     if (input.revision !== (saved?.revision ?? 'unconfigured')) throw new PluginFileError('stale-configuration');
     const fields = schema.groups.flatMap(group => group.fields), values = {}, secrets = {};
     if (Object.keys(input.values).some(key => !fields.some(field => field.id === key && field.type !== 'secret'))
@@ -138,7 +139,8 @@ export class PluginConfigurationStore {
       }
     }
     const revision = digest(JSON.stringify([schemaHash, saved?.revision, values, secrets, Date.now(), Math.random()]));
-    const data = { version: 1, instance: receipt.instance, id: receipt.id, schemaHash, revision, values, secrets };
+    const data = { version: 1, instance: receipt.instance, id: receipt.id, schemaHash, revision, values, secrets,
+      ...(hostSelection ? { hostSelection } : {}) };
     const content = JSON.stringify(data);
     if (Buffer.byteLength(content, 'utf8') + 1 > snapshotLimit) throw new PluginFileError('too-large');
     await writePrivateData(this.root, `desktop-plugins/settings/${receipt.instance}/${revision}.json`, data);

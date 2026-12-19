@@ -9,6 +9,7 @@ import { CapabilityService } from '../electron/capability-service';
 import { PluginLibrary } from '../electron/plugin-library.mjs';
 import { packageFingerprint } from '../electron/plugin-files.mjs';
 import type { RpcProcess } from '../electron/runtime';
+import { rightRailPluginEntries, rightRailPluginKey } from '../src/right-rail-preferences';
 
 const { createCapabilitySettings } = await import(pathToFileURL(resolve('electron/capability-settings.mjs')).href);
 
@@ -98,6 +99,28 @@ test('navigation omits unknown, duplicate and incomplete installations', async t
   f.receipts.find(value => value.id === 'pending').state = 'pending';
   await f.save();
   assert.deepEqual((await f.manager.desktopCatalog()).plugins.map((value: any) => value.id), ['recorded']);
+});
+
+test('passive navigation discovers recorded sidebar frontends without a workspace declaration', async t => {
+  const f = await fixture(t);
+  for (const [name, surfaces] of [['sidebar-tools', ['sidebar', 'window']], ['only-window', ['window']]] as const) {
+    const { directory, receipt } = await f.plugin(name, name, false);
+    await writeFile(join(directory, 'dfsc.plugin.json'), JSON.stringify({
+      schemaVersion: 1, frontends: [{ id: 'workbench', title: 'Workbench', entry: 'frontend/index.html', surfaces }],
+    }));
+    await mkdir(join(directory, 'frontend'));
+    await writeFile(join(directory, 'frontend', 'index.html'), '<!doctype html><title>Workbench</title>');
+    receipt.fingerprint = await packageFingerprint(directory);
+  }
+  await f.save();
+  const navigation = await f.manager.desktopCatalog();
+  assert.deepEqual(navigation.plugins.map((plugin: { id: string }) => plugin.id), ['sidebar-tools']);
+  const projected = await new PluginLibrary(f.root).project(navigation, { partial: true });
+  assert.equal(projected.plugins[0].package?.desktop, undefined);
+  assert.deepEqual(rightRailPluginEntries(projected).map(({ id, entry, title }) => ({ id, entry, title })), [{
+    id: rightRailPluginKey(f.receipts.find(receipt => receipt.id === 'sidebar-tools').instance, 'workbench'),
+    entry: 'workbench', title: 'Workbench',
+  }]);
 });
 
 test('an inert menu entry never authorizes modified package documents', async t => {

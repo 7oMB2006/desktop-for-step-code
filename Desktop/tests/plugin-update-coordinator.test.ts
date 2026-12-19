@@ -3,10 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { CapabilityGate } from '../electron/capability-gate';
 import { PluginUpdateCoordinator } from '../electron/plugin-update-coordinator';
-import { RuntimeIdleError, runtimeUpdateTarget, sameRuntimeUpdateTarget,
+import { BackgroundCommandStateError, BackgroundCommandsRunningError, RuntimeIdleError, RuntimeUpdateRestoreError,
+  runtimeUpdateTarget, sameRuntimeUpdateTarget,
   type RuntimeUpdateLease, type RuntimeUpdateTarget, type SessionRuntime, type SessionRuntimes } from '../electron/session-runtimes';
 import type { PluginUpdateOperation, PluginUpdateRequest } from '../src/plugin-update';
 import type { ToolStartup } from '../src/runtime-startup';
@@ -17,6 +18,7 @@ type PrivateState = {
   operation?: PluginUpdateOperation;
   previews: Map<string, { expires: number }>;
   persist(): Promise<void>;
+  readRestorationDiagnostics(operation: PluginUpdateOperation): Promise<void>;
 };
 type Event = { kind: string; locked: boolean; runtimeId?: string; phase?: PluginUpdateOperation['phase'] };
 const request: PluginUpdateRequest = { id: 'example', ref: 'installed-ref', candidate: 'candidate-ref' };
@@ -31,21 +33,25 @@ function fixture(config: {
   root?: string;
   scope?: 'runtime' | 'theme';
   workers?: { used?: boolean; busy?: boolean; disconnected?: boolean; unknownSummary?: boolean; missingHistory?: boolean;
+    backgroundCommands?: number | 'unknown';
     mcpStatus?: ToolStartup['status']; jobEmpty?: boolean; remote?: boolean }[];
   failReleaseAt?: number;
-  failRestoreAt?: number;
+  restoreFailures?: (Error | undefined)[];
   pauseMutation?: boolean;
   realPersistence?: boolean;
   warnings?: string[];
   removal?: boolean;
   failMutation?: boolean;
+  frontendFailure?: 'stop' | 'intact' | 'unverified';
   remoteHandoff?: boolean;
   failForwarding?: boolean;
+  releaseSupported?: boolean;
+  now?: () => number;
 } = {}) {
   const events: Event[] = [], restored: string[] = [], released: string[] = [];
   const enteredMutation = deferred(), finishMutation = deferred();
   const confirmed = new Set<RuntimeUpdateLease>(), gate = new CapabilityGate();
-  let locked = false, queries = 0, mutations = 0, checks = 0, refreshes = 0, restores = 0;
+  let locked = false, queries = 0, mutations = 0, checks = 0, refreshes = 0;
   const record = (kind: string, extra: Partial<Event> = {}) => events.push({ kind, locked, ...extra });
   const workers = (config.workers ?? [{ used: true }]).map((input, index) => {
     const worker = {
@@ -75,10 +81,15 @@ function fixture(config: {
     hasUnreleasedTransports: false,
     isUpdateTargetCurrent,
     readStartup(worker: SessionRuntime) { return worker.rpc.request('desktop_startup'); },
-    async assertIdle(worker: SessionRuntime) {
+    async assertIdle(worker: SessionRuntime, options: { stopHost?: boolean }) {
       record('idle', { runtimeId: worker.id });
       if (worker.status !== 'connected' || worker.busy || worker.operations || worker.stopping)
         throw new RuntimeIdleError('Session operation in progress');
+      if (options.stopHost) {
+        const backgroundCommands = config.workers?.[workers.indexOf(worker)]?.backgroundCommands;
+        if (backgroundCommands === 'unknown') throw new BackgroundCommandStateError('Unverified command count');
+        if (backgroundCommands) throw new BackgroundCommandsRunningError(backgroundCommands);
+      }
     },
     assertUpdateRestorable(worker: SessionRuntime) {
       if (config.workers?.[workers.indexOf(worker)]?.missingHistory)
@@ -119,7 +130,7 @@ function fixture(config: {
   };
   const coordinator = new PluginUpdateCoordinator({
     root: config.root ?? 'C:/unused-coordinator-fixture',
-    pool, gate, releaseSupported: true,
+    pool, gate, releaseSupported: config.releaseSupported ?? true, now: config.now,
     recordName: config.removal ? 'removal-operation.json' : 'update-operation.json',
     mutationFailureUncertain: config.removal,
     async check() { checks++; return { ...checked }; },
@@ -151,12 +162,13 @@ function fixture(config: {
       record('restore', { runtimeId: lease.worker.id });
       restored.push(lease.worker.id);
       lease.worker.mutating = false;
-      if (restores++ === config.failRestoreAt) throw new Error('Restoration failed');
+      const error = config.restoreFailures?.[restored.length - 1];
+      if (error) throw error;
       lease.worker.status = 'connected';
       confirmed.delete(lease);
     },
     async refreshed() { refreshes++; record('refresh'); },
-    async mutate(input, guard, proof) {
+    async mutate(input, guard, proof, frontendProgress) {
       const release = await guard({ scope: (proof as Checked).scope, pluginId: input.id }, async () => {
         record('recheck');
       });
@@ -164,6 +176,13 @@ function fixture(config: {
         record('mutation');
         enteredMutation.resolve();
         if (config.pauseMutation) await finishMutation.promise;
+        if (proof.frontendRunning) {
+          if (config.frontendFailure === 'stop') throw new Error('capability:webui-stop-failed');
+          frontendProgress('stopped');
+          frontendProgress('writing');
+          if (config.frontendFailure === 'intact') frontendProgress('intact');
+          if (config.frontendFailure) throw new Error('capability:operation-failed');
+        }
         mutations++;
         if (config.failMutation) throw new Error('capability:operation-failed');
         return { warnings: config.warnings ?? [] };
@@ -176,7 +195,7 @@ function fixture(config: {
   const state = coordinator as unknown as PrivateState;
   if (!config.realPersistence) state.persist = async () => { record('persist', { phase: state.operation?.phase }); };
   return {
-    coordinator, state, pool, gate, workers, events, restored, released, enteredMutation, finishMutation,
+    coordinator, state, pool, gate, workers, checked, events, restored, released, enteredMutation, finishMutation,
     record, locked: () => locked,
     counts: () => ({ queries, mutations, checks, refreshes }),
   };
@@ -222,6 +241,35 @@ test('removal partial mutation has unknown outcome and still restores released s
   assert.equal(result.phase, 'attention');
   assert.equal(result.sessions[0].restoration, 'restored');
 });
+
+test('running frontend requires explicit, single-use consent; queued removal does not silently stop it', async () => {
+  const f = fixture({ removal: true, workers: [] });
+  f.checked.frontendRunning = true;
+  const first = await f.coordinator.preflight(request);
+  assert.equal(first.frontendRunning, true);
+  await assert.rejects(f.coordinator.apply({ token: first.token, release: false }), /operation-denied/);
+  await assert.rejects(f.coordinator.apply({ token: first.token, release: false, closeFrontend: true }), /stale/);
+  assert.equal(f.counts().mutations, 0);
+  const next = await f.coordinator.preflight(request);
+  assert.equal((await f.coordinator.apply({ token: next.token, release: false, closeFrontend: true })).frontendStopped, true);
+  const busy = fixture({ removal: true, workers: [{ busy: true }] });
+  busy.checked.frontendRunning = true;
+  const blocked = await busy.coordinator.preflight(request);
+  assert.equal(blocked.canWaitForIdle, undefined);
+  await assert.rejects(busy.coordinator.waitForRemoval({ token: blocked.token }), /operation-denied/);
+});
+
+for (const failure of ['stop', 'intact', 'unverified'] as const) {
+  test(`combined removal distinguishes ${failure} failure`, async () => {
+    const f = fixture({ removal: true, frontendFailure: failure, workers: [] });
+    f.checked.frontendRunning = true;
+    const preview = await f.coordinator.preflight(request);
+    const result = await f.coordinator.apply({ token: preview.token, release: false, closeFrontend: true });
+    assert.equal(result.installation, failure === 'unverified' ? 'unknown' : 'unchanged');
+    assert.equal(result.frontendStopped, failure === 'stop' ? undefined : true);
+    assert.equal(result.phase, 'attention');
+  });
+}
 
 test('data-only removal failure also reports an unknown installation outcome', async () => {
   const f = fixture({ removal: true, failMutation: true, scope: 'theme' });
@@ -284,11 +332,165 @@ for (const worker of [{ busy: true }, { disconnected: true }]) {
     const f = fixture({ removal: true, workers: [worker] });
     const preview = await f.coordinator.preflight(request);
     assert.equal(preview.readiness, 'blocked');
+    assert.equal(preview.canWaitForIdle, worker.busy ? true : undefined);
     await assert.rejects(f.coordinator.apply({ token: preview.token, release: true }), /operation-denied/);
     assert.equal(f.released.length, 0);
     assert.equal(f.counts().mutations, 0);
   });
 }
+
+async function removalWaitFixture(t: TestContext, config: Parameters<typeof fixture>[0] = {}) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-removal-wait-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, ...fixture({ removal: true, workers: [{ busy: true }], ...config, root }) };
+}
+
+test('removal names live background commands and waits for a confirmed natural exit', async t => {
+  const owner = { backgroundCommands: 2 };
+  const f = await removalWaitFixture(t, { workers: [owner, { used: false, backgroundCommands: 1 }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.readiness, 'blocked');
+  assert.equal(preview.canWaitForIdle, true);
+  assert.deepEqual(preview.blockers, ['background-commands-running']);
+  assert.equal(preview.sessions[0].reason, 'background-commands-running');
+  assert.equal(preview.sessions.length, 1, 'Unrelated background commands do not need to stop');
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  assert.deepEqual(f.released, []);
+  assert.equal(f.counts().mutations, 0);
+  owner.backgroundCommands = 0;
+  assert.equal(await f.coordinator.tickRemovalWait(), true);
+  assert.deepEqual(f.released, [f.workers[0].id]);
+  assert.equal((await f.coordinator.latest(request.id))?.installation, 'committed');
+});
+
+test('unverified background commands never offer unattended removal, even on a connected owner', async () => {
+  const f = fixture({ removal: true, workers: [{ backgroundCommands: 'unknown' }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.readiness, 'blocked');
+  assert.equal(preview.canWaitForIdle, undefined);
+  assert.deepEqual(preview.blockers, ['runtime-state-unknown']);
+  assert.equal(preview.sessions[0].status, 'unknown');
+  await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token }), /operation-denied/);
+});
+
+test('manual restart does not carry queued uninstall consent to a replacement transport in the same session', async t => {
+  const owner = { backgroundCommands: 1 };
+  const f = await removalWaitFixture(t, { workers: [owner] });
+  const preview = await f.coordinator.preflight(request);
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  owner.backgroundCommands = 0;
+  f.workers[0].rpc = { ...f.workers[0].rpc };
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  const current = await f.coordinator.latest(request.id);
+  assert.equal(current?.error, 'capability:runtime-changed');
+  assert.equal(current?.installation, 'unchanged');
+  assert.deepEqual(f.released, []);
+});
+
+test('one queued confirmation waits without locking, then releases and restores only owners', async t => {
+  const f = await removalWaitFixture(t, { workers: [{ busy: true }, {}, { used: false, busy: true }] });
+  const preview = await f.coordinator.preflight(request);
+  assert.equal(preview.canWaitForIdle, true);
+  const [queued, duplicate] = await Promise.all([
+    f.coordinator.waitForRemoval({ token: preview.token }), f.coordinator.waitForRemoval({ token: preview.token }),
+  ]);
+  assert.equal(queued.phase, 'waiting');
+  assert.deepEqual(queued, duplicate);
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  assert.equal(f.gate.active, false);
+  assert.equal(f.events.some(event => ['persist', 'acquire', 'release', 'mutation'].includes(event.kind)), false);
+  f.workers[0].busy = false;
+  assert.equal(await f.coordinator.tickRemovalWait(), false, 'A busy non-owner still protects the shared write');
+  f.workers[2].busy = false;
+  assert.equal(await f.coordinator.tickRemovalWait(), true);
+  const result = await f.coordinator.latest(request.id);
+  assert.equal(result?.id, queued.id);
+  assert.equal(result?.phase, 'done');
+  assert.deepEqual([...f.released].sort(), [f.workers[0].id, f.workers[1].id].sort());
+  assert.deepEqual(f.restored, f.released);
+  assert.equal(f.counts().mutations, 1);
+  assert.equal(await f.coordinator.tickRemovalWait(), false);
+  await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token }), /stale/);
+});
+
+test('cancellation during a probe prevents automatic removal and is not replayed on restart', async t => {
+  const f = await removalWaitFixture(t);
+  const preview = await f.coordinator.preflight(request);
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  assert.equal(await fixture({ removal: true, root: f.root }).coordinator.latest(request.id), null);
+  f.workers[0].busy = false;
+  const readStartup = f.pool.readStartup.bind(f.pool), suspended = deferred();
+  f.pool.readStartup = async worker => { await suspended.promise; return readStartup(worker); };
+  const tick = f.coordinator.tickRemovalWait();
+  assert.equal(f.coordinator.cancelRemovalWait({ token: preview.token }).phase, 'cancelled');
+  suspended.resolve();
+  assert.equal(await tick, false);
+  assert.equal((await f.coordinator.latest(request.id))?.phase, 'cancelled');
+  assert.equal(f.counts().mutations, 0);
+  assert.deepEqual(f.released, []);
+});
+
+for (const scenario of ['new-owner', 'package-changed', 'ownership-unknown', 'expired'] as const) {
+  test(`a pending uninstall does not change anything when ${scenario}`, async t => {
+    let now = 1_000;
+    const f = await removalWaitFixture(t, { now: () => now });
+    const preview = await f.coordinator.preflight(request);
+    await f.coordinator.waitForRemoval({ token: preview.token });
+    f.workers[0].busy = false;
+    if (scenario === 'new-owner') f.workers[0].state!.sessionId = randomUUID();
+    if (scenario === 'package-changed') f.checked.identity = 'replacement-package';
+    if (scenario === 'ownership-unknown') f.workers[0].status = 'disconnected';
+    if (scenario === 'expired') now += 30 * 60_000;
+    assert.equal(await f.coordinator.tickRemovalWait(), false);
+    const result = await f.coordinator.latest(request.id);
+    assert.equal(result?.phase, 'attention');
+    assert.equal(result.installation, 'unchanged');
+    assert.equal(result.error, `capability:${({
+      'new-owner': 'runtime-changed', 'package-changed': 'stale',
+      'ownership-unknown': 'runtime-ownership-unknown', expired: 'removal-wait-expired',
+    })[scenario]}`);
+    assert.deepEqual(f.released, []);
+    assert.equal(f.counts().mutations, 0);
+  });
+}
+
+test('a new turn before the first release returns to waiting without exposing a terminal result', { timeout: 5000 }, async t => {
+  const f = await removalWaitFixture(t);
+  const preview = await f.coordinator.preflight(request);
+  await f.coordinator.waitForRemoval({ token: preview.token });
+  f.workers[0].busy = false;
+  const assertIdle = f.pool.assertUpdateIdle.bind(f.pool);
+  f.pool.assertUpdateIdle = async () => { throw new RuntimeIdleError('Another turn started'); };
+  const persist = f.state.persist.bind(f.state), settling = deferred(), resume = deferred();
+  f.state.persist = async () => {
+    if (f.state.operation?.phase === 'attention') { settling.resolve(); await resume.promise; }
+    await persist();
+  };
+  const tick = f.coordinator.tickRemovalWait();
+  await settling.promise;
+  try { assert.equal((await f.coordinator.latest(request.id))?.phase, 'waiting'); }
+  finally { resume.resolve(); await tick; }
+  assert.deepEqual(f.released, []);
+  assert.equal(f.counts().mutations, 0);
+  f.pool.assertUpdateIdle = assertIdle;
+  await f.coordinator.tickRemovalWait();
+  assert.equal((await f.coordinator.latest(request.id))?.phase, 'done');
+});
+
+test('waiting for an unsupported release or an unknown owner is never offered or accepted', async () => {
+  const peers = [
+    fixture({ removal: true, releaseSupported: false, workers: [{ busy: true }] }),
+    fixture({ removal: true, workers: [{ disconnected: true }] }),
+    fixture({ workers: [{ busy: true }] }),
+  ];
+  for (const f of peers) {
+    const preview = await f.coordinator.preflight(request);
+    assert.equal(preview.canWaitForIdle, undefined);
+    await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token }), /operation-denied/);
+    assert.deepEqual(f.released, []);
+  }
+});
 
 test('preflight blocks an unsaved consumer without releasing any session', async () => {
   const f = fixture({ workers: [{ used: true, missingHistory: true }, { used: true }] });
@@ -458,16 +660,78 @@ for (const checkpoint of ['before-restoration', 'between-restorations'] as const
   });
 }
 
-test('a failed restoration does not prevent later leases from being restored', async () => {
-  const f = fixture({ workers: [{}, {}, {}], failRestoreAt: 0 });
-  const preview = await f.coordinator.preflight(request);
-  const result = await f.coordinator.apply({ token: preview.token, release: true });
-  assert.deepEqual(f.restored, f.workers.map(worker => worker.id));
-  assert.deepEqual(result.sessions.map(session => session.restoration), ['failed', 'restored', 'restored']);
-  assert.equal(result.installation, 'committed');
-  assert.equal(result.phase, 'attention');
-  assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package update');
-});
+for (const removal of [false, true]) {
+  test(`${removal ? 'removal' : 'update'} records safe reasons and restores unaffected peers`, async () => {
+    const privateDetail = 'C:/private/project/auth.json';
+    const restoreFailures = [
+      new RuntimeUpdateRestoreError('history', { cause: new Error(privateDetail) }),
+      new RuntimeUpdateRestoreError('model'),
+      Object.assign(new Error(`capability:runtime-open ${privateDetail}`), { code: 'runtime-open' }),
+    ];
+    await storedRecord({ version: 1, operation: operation() }, async (f, root) => {
+      const preview = await f.coordinator.preflight(request);
+      const result = await f.coordinator.apply({ token: preview.token, release: true });
+      assert.deepEqual(f.restored, f.workers.map(worker => worker.id));
+      assert.deepEqual(result.sessions.map(item => [item.restoration, item.restorationFailure]), [
+        ['failed', 'history'], ['failed', 'model'], ['failed', 'unconfirmed'], ['restored', undefined],
+      ]);
+      assert.equal(result.installation, 'committed');
+      assert.equal(result.phase, 'attention');
+      assert.equal(result.error, undefined, 'The package mutation succeeded');
+      const kind = removal ? 'removal' : 'update';
+      const disk = await readFile(join(root, 'desktop-plugins', `${kind}-operation.json`), 'utf8');
+      const diagnostics = await readFile(join(root, 'desktop-plugins', `${kind}-restoration-diagnostics.json`), 'utf8');
+      assert.ok([disk, diagnostics, JSON.stringify(result)].every(value => !value.includes(privateDetail)));
+      assert.deepEqual(JSON.parse(disk), { version: 1, operation: {
+        id: preview.token, pluginId: request.id, version: '2.0.0', phase: 'attention', installation: 'committed', warnings: [],
+        sessions: f.workers.map((worker, index) => ({
+          runtimeId: worker.id, sessionId: worker.state!.sessionId, name: worker.state!.sessionName, status: 'idle',
+          restoration: index < 3 ? 'failed' : 'restored',
+        })),
+      } }, 'The previous build strictly validates this journal before selecting a plugin');
+      assert.deepEqual(JSON.parse(diagnostics), {
+        version: 1, operationId: result.id,
+        failures: ['history', 'model', 'unconfirmed'].map((code, index) => ({
+          runtimeId: f.workers[index].id, sessionId: f.workers[index].state!.sessionId, code,
+        })),
+      });
+      assert.deepEqual(await fixture({ root, workers: [], removal }).coordinator.latest(request.id), result);
+      assert.equal(f.counts().mutations, 1, 'Recovery never reapplies the package mutation');
+    }, { workers: [{}, {}, {}, {}], realPersistence: true, removal, restoreFailures });
+  });
+}
+
+for (const remote of [false, true]) {
+  test(`a later connection updates details without rewriting history${remote ? ' or confirming remote forwarding' : ''}`, async () => {
+    const f = fixture({ workers: [{ remote }], remoteHandoff: remote,
+      restoreFailures: [new RuntimeUpdateRestoreError('runtime-open')] });
+    const preview = await f.coordinator.preflight(request);
+    const result = await f.coordinator.apply({ token: preview.token, release: true });
+    const original = f.workers[0];
+    const timing = { processReadyMs: 1, sessionRestoreMs: 1, snapshotMs: 1, modelRestoreMs: 1, totalMs: 4 };
+    const replacement: SessionRuntime = { ...original, id: randomUUID(), status: 'connected',
+      mutating: false, startup: undefined, startupTiming: undefined };
+    const workers = f.pool.workers;
+    workers.delete(original.id);
+    workers.set(replacement.id, replacement);
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'failed', 'Startup must finish first');
+    replacement.startupTiming = timing;
+    replacement.state = { ...original.state!, sessionId: randomUUID() };
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'failed', 'A different chat is not recovery');
+    replacement.state = original.state;
+    const current = await f.coordinator.latest(request.id);
+    assert.equal(current?.sessions[0].restoration, 'reconnected');
+    assert.equal(current?.sessions[0].restorationFailure, undefined);
+    assert.equal(current?.phase, remote ? 'attention' : 'done');
+    assert.equal(current?.sessions[0].remote, remote ? 'not-restored' : undefined);
+    assert.equal(f.state.operation?.sessions[0].restoration, 'failed');
+    assert.equal(f.state.operation?.sessions[0].restorationFailure, 'runtime-open');
+    assert.equal(result.sessions[0].restoration, 'failed');
+    workers.delete(replacement.id);
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restoration, 'reconnected');
+    assert.equal(f.counts().mutations, 1);
+  });
+}
 
 test('the main-process lock remains held from first interruption through the last restoration', async () => {
   const f = fixture({ workers: [{}, {}] });
@@ -517,13 +781,86 @@ async function storedRecord(record: unknown, action: (f: ReturnType<typeof fixtu
   const root = await realpath(await mkdtemp(join(temporary, 'dfsc-plugin-update-coordinator-')));
   try {
     await mkdir(join(root, 'desktop-plugins'));
-    await writeFile(join(root, 'desktop-plugins/update-operation.json'), JSON.stringify(record));
+    await writeFile(join(root, 'desktop-plugins', config.removal ? 'removal-operation.json' : 'update-operation.json'),
+      JSON.stringify(record));
     await action(fixture({ ...config, root }), root);
   } finally {
     assert.equal(dirname(root), temporary);
     await rm(root, { recursive: true, force: true });
   }
 }
+
+function restorationDiagnostics(saved: PluginUpdateOperation, code = 'permission') {
+  return { version: 1, operationId: saved.id, failures: saved.sessions.filter(item => item.restoration === 'failed')
+    .map(({ runtimeId, sessionId }) => ({ runtimeId, sessionId, code })) };
+}
+
+test('a saved update failure is reconciled when its exact conversation is usable', async () => {
+  const saved = operation('attention');
+  saved.sessions[0].restoration = 'failed';
+  await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+    const diagnosticsPath = join(root, 'desktop-plugins/update-restoration-diagnostics.json');
+    const diagnostics = restorationDiagnostics(saved);
+    await writeFile(diagnosticsPath, JSON.stringify(diagnostics));
+    assert.equal((await f.coordinator.latest(request.id))?.sessions[0].restorationFailure, 'permission');
+    const worker = f.workers[0];
+    worker.state = { ...worker.state!, sessionId: saved.sessions[0].sessionId };
+    worker.startupTiming = { processReadyMs: 1, sessionRestoreMs: 1, snapshotMs: 1, modelRestoreMs: 1, totalMs: 4 };
+    worker.startup = undefined;
+    const current = await f.coordinator.latest(request.id);
+    assert.equal(current?.phase, 'done');
+    assert.equal(current?.sessions[0].restoration, 'reconnected');
+    assert.equal(current?.sessions[0].restorationFailure, undefined);
+    assert.equal(f.counts().mutations, 0);
+    assert.deepEqual(JSON.parse(await readFile(join(root, 'desktop-plugins/update-operation.json'), 'utf8')),
+      { version: 1, operation: saved });
+    assert.deepEqual(JSON.parse(await readFile(diagnosticsPath, 'utf8')), diagnostics);
+  }, { workers: [{}] });
+});
+
+for (const [name, bytes] of [
+  ['stale operation', (record) => JSON.stringify({ ...record, operationId: randomUUID() })],
+  ['unknown version', (record) => JSON.stringify({ ...record, version: 2 })],
+  ['malformed JSON', () => '{"failures":'],
+  ['oversized record', () => ' '.repeat(65537)],
+  ['wrong runtime', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], runtimeId: randomUUID() }] })],
+  ['wrong conversation', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], sessionId: randomUUID() }] })],
+  ['restored row', (record, op) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], runtimeId: op.sessions[2].runtimeId, sessionId: op.sessions[2].sessionId }] })],
+  ['duplicate row', (record) => JSON.stringify({ ...record, failures: [record.failures[0], record.failures[0]] })],
+  ['unknown reason', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], code: 'injected' }] })],
+  ['private detail', (record) => JSON.stringify({ ...record,
+    failures: [record.failures[0], { ...record.failures[1], path: 'C:/private' }] })],
+] satisfies [string, (record: ReturnType<typeof restorationDiagnostics>, op: PluginUpdateOperation) => string][]) {
+  test(`${name} diagnostics do not hide or partially modify a saved removal result`, async () => {
+    const saved = operation('attention');
+    saved.sessions[0].restoration = 'failed';
+    saved.sessions.push({ ...operation().sessions[0], restoration: 'failed' }, operation().sessions[0]);
+    await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+      await writeFile(join(root, 'desktop-plugins/removal-restoration-diagnostics.json'), bytes(restorationDiagnostics(saved), saved));
+      assert.deepEqual(await f.coordinator.latest(request.id), saved);
+      assert.equal(await f.coordinator.latest('another-plugin'), null);
+    }, { workers: [], removal: true });
+  });
+}
+
+test('unwritable diagnostics leave removal progress and the canonical operation intact', async () => {
+  await storedRecord({ version: 1, operation: operation() }, async (f, root) => {
+    await mkdir(join(root, 'desktop-plugins/removal-restoration-diagnostics.json'));
+    const preview = await f.coordinator.preflight(request);
+    const result = await f.coordinator.apply({ token: preview.token, release: true });
+    assert.equal(result.phase, 'attention');
+    assert.equal(result.installation, 'committed');
+    assert.equal(result.sessions[0].restorationFailure, 'permission');
+    assert.deepEqual(result.warnings, []);
+    const canonical = structuredClone(result);
+    delete canonical.sessions[0].restorationFailure;
+    assert.deepEqual(await fixture({ root, workers: [], removal: true }).coordinator.latest(request.id), canonical);
+  }, { workers: [{}], realPersistence: true, removal: true, restoreFailures: [new RuntimeUpdateRestoreError('permission')] });
+});
 
 for (const [name, normalized] of [
   ['\u7814\u7a76\n\u6807\u9898\t\u540e\u7eed', '\u7814\u7a76 \u6807\u9898 \u540e\u7eed'],
@@ -614,8 +951,39 @@ for (const historical of ['terminal', 'invalid'] as const) {
   });
 }
 
+test('a delayed diagnostics read cannot replace a newly started operation', { timeout: 10000 }, async () => {
+  const saved = operation('attention');
+  saved.sessions[0].restoration = 'failed';
+  await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+    await writeFile(join(root, 'desktop-plugins/update-restoration-diagnostics.json'), JSON.stringify(restorationDiagnostics(saved)));
+    const enteredRead = deferred(), finishRead = deferred();
+    const read = f.state.readRestorationDiagnostics.bind(f.state);
+    f.state.readRestorationDiagnostics = async operation => {
+      enteredRead.resolve();
+      await finishRead.promise;
+      await read(operation);
+    };
+    const preview = await f.coordinator.preflight(request);
+    const reading = f.coordinator.latest(request.id);
+    await enteredRead.promise;
+    const applying = f.coordinator.apply({ token: preview.token, release: true });
+    try {
+      await f.enteredMutation.promise;
+      finishRead.resolve();
+      const current = await reading;
+      assert.equal(current?.id, preview.token);
+      assert.equal(current?.phase, 'applying');
+      assert.equal(current?.sessions[0].restorationFailure, undefined);
+    } finally {
+      finishRead.resolve();
+      f.finishMutation.resolve();
+      await applying;
+    }
+  }, { workers: [{}], pauseMutation: true });
+});
+
 for (const phase of ['done', 'attention'] as const) {
-  test(`terminal ${phase} records remain historical facts after reopening`, async () => {
+  test(`legacy terminal ${phase} records without failure codes remain readable`, async () => {
     const saved = operation(phase);
     if (phase === 'attention') {
       saved.sessions[0].restoration = 'failed';
@@ -633,13 +1001,18 @@ for (const phase of ['done', 'attention'] as const) {
 for (const phase of ['releasing', 'applying', 'restoring'] as const) {
   test(`interrupted ${phase} records do not replay consent or claim confirmed restoration`, async () => {
     const saved = operation(phase);
-    await storedRecord({ version: 1, operation: saved }, async f => {
+    if (phase === 'restoring') saved.sessions[0].restoration = 'failed';
+    await storedRecord({ version: 1, operation: saved }, async (f, root) => {
+      if (phase === 'restoring') await writeFile(join(root, 'desktop-plugins/update-restoration-diagnostics.json'),
+        JSON.stringify(restorationDiagnostics(saved, 'session-identity')));
       const loaded = await f.coordinator.latest(request.id);
       assert.equal(loaded?.id, saved.id);
       assert.equal(loaded?.phase, 'attention');
       assert.equal(loaded?.installation, 'unknown');
       assert.equal(loaded?.error, 'capability:update-operation-interrupted');
-      assert.ok(loaded?.sessions.every(session => session.restoration === 'unknown'));
+      assert.ok(loaded?.sessions.every(session => session.restoration === 'unknown' && session.restorationFailure === undefined));
+      assert.deepEqual(JSON.parse(await readFile(join(root, 'desktop-plugins/update-operation.json'), 'utf8')),
+        { version: 1, operation: saved });
       assert.deepEqual(f.restored, []);
       assert.equal(f.counts().mutations, 0);
       assert.equal(f.locked(), false);
@@ -654,6 +1027,9 @@ for (const [name, alter] of [
   ['non-string version', (record: any) => { record.operation.version = {}; }],
   ['null session', (record: any) => { record.operation.sessions = [null]; }],
   ['unknown restoration state', (record: any) => { record.operation.sessions[0].restoration = 'invented'; }],
+  ['non-v1 row field', (record: any) => {
+    Object.assign(record.operation.sessions[0], { restoration: 'failed', restorationFailure: 'history' });
+  }],
   ['non-string warning', (record: any) => { record.operation.warnings = [{ secret: 'not-for-renderer' }]; }],
   ['unexpected private data', (record: any) => { record.operation.secret = 'not-for-renderer'; }],
 ] as const) {

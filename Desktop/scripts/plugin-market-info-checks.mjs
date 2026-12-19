@@ -17,8 +17,8 @@ export async function verifyPluginMarketInfo({ browser, base, output }) {
     if (/^https?:/u.test(request.url()) && new URL(request.url()).origin !== new URL(base).origin)
       externalRequests.push(request.url());
   });
-  const url = `${base.replace(/\/$/u, '')}/tests/fixtures/plugin-center-live.html?metadata=1`;
-  const card = name => page.locator('.pc-plugin-row').filter({ has: page.locator('.pc-card-heading strong', { hasText: new RegExp(`^${name}$`, 'u') }) });
+  const url = `${base.replace(/\/$/u, '')}/tests/fixtures/plugin-center-live.html?metadata=1&original=1`;
+  const card = name => page.locator('.pc-plugin-row').filter({ has: page.locator('.pc-card-open strong', { hasText: new RegExp(`^${name}$`, 'u') }) });
   const guide = name => page.getByRole('button', { name: new RegExp(`^(?:查看 ${name} 使用说明|Read ${name} guide)$`, 'u') });
   const assertAuthor = async (scope, name, language = 'zh') => {
     const author = scope.locator('.pc-market-author');
@@ -155,7 +155,7 @@ export async function verifyPluginMarketInfo({ browser, base, output }) {
     await assertUnifiedRequirementChips();
     checks.push('authors, quiet matching versions, distinct dependency declarations and stars without unavailable card downloads');
 
-    const search = page.getByRole('textbox', { name: '搜索插件', exact: true });
+    const search = page.getByRole('searchbox', { name: '搜索插件', exact: true });
     await search.fill('示例资源贡献者');
     assert.equal(await page.locator('.pc-plugin-row').count(), 1);
     await search.fill('可选媒体转换工具');
@@ -295,7 +295,7 @@ export async function verifyPluginMarketInfo({ browser, base, output }) {
       }
     }
     const scrollingDisclosure = await openDependencies(card('资源工具包'), 'en');
-    const list = page.locator('.pc-plugin-list');
+    const list = page.locator('.pc-catalog-scroll');
     assert.equal(await list.evaluate(element => {
       const before = element.scrollTop;
       element.scrollTop = before > 30 ? before - 30 : before + 30;

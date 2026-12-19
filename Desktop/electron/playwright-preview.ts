@@ -7,10 +7,12 @@ import { automationNavigation, type AutomationScope } from './browser-policy';
 
 type Content = { type: 'text'; text: string } | { type: 'image'; mimeType: 'image/png'; data: string };
 export type PreviewResult = { content: Content[]; isError?: boolean };
-export type PreviewInput = { action: string; url?: string; ref?: string; text?: string; key?: string; level?: 'error' | 'warning' | 'info' };
+export type PreviewInput = { action: string; url?: string; ref?: string; text?: string; key?: string; values?: string[];
+  level?: 'error' | 'warning' | 'info' };
 type Request = { resolve: (value: any) => void; reject: (error: Error) => void };
 const operations = new Map([
   ['start', ['url']], ['attach', []], ['navigate', ['url']], ['click', ['ref']], ['type', ['ref', 'text']], ['press', ['key']],
+  ['select', ['ref', 'values']],
   ['snapshot', []], ['console', []], ['network', []], ['screenshot', []], ['show', []], ['stop', []],
 ]);
 
@@ -26,8 +28,15 @@ export function previewInput(raw: Record<string, unknown>): PreviewInput {
       throw new Error('Invalid Playwright console level');
     input.level = raw.level;
   }
-  for (const key of keys as Array<'url' | 'ref' | 'text' | 'key'>) {
+  for (const key of keys as Array<'url' | 'ref' | 'text' | 'key' | 'values'>) {
     const value = raw[key];
+    if (key === 'values') {
+      if (!Array.isArray(value) || !value.length || value.length > 20
+        || !value.every(option => typeof option === 'string' && option.length <= 512))
+        throw new Error('Invalid Playwright select options');
+      input.values = [...value];
+      continue;
+    }
     if (typeof value !== 'string' || value.length > 4096
       || (key === 'ref' && !/^(?:f\d{1,10})?e\d{1,10}$/.test(value))
       || (key === 'key' && !/^(?:[a-z\d]|Enter|Tab|Escape|Backspace|Delete|Space|Arrow(?:Up|Down|Left|Right)|Home|End|Page(?:Up|Down))$/i.test(value)))
@@ -38,8 +47,9 @@ export function previewInput(raw: Record<string, unknown>): PreviewInput {
 }
 
 export function permittedPreviewAction(scope: AutomationScope, action: string) {
-  if (scope.kind === 'attached' || scope.kind === 'public' && scope.signedIn)
+  if (scope.kind === 'attached' && scope.mode === 'read' || scope.kind === 'public' && scope.signedIn)
     return ['snapshot', 'screenshot', 'show', 'stop'].includes(action);
+  if (action === 'select') return scope.kind === 'attached' && scope.mode === 'control';
   return scope.kind === 'local' || !['console', 'network'].includes(action);
 }
 
@@ -79,9 +89,11 @@ export class PlaywrightPreview {
   private readonly leaseTimeout: NodeJS.Timeout;
 
   constructor(private guest: WebContents, private boundary: AutomationScope, private ended: () => void,
+    private authorized: () => boolean = () => true,
     private helper = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
       'playwright-preview', 'playwright-preview-helper.cjs')) {
-    this.scope = new PreviewProtocolScope(guest, boundary, message => this.post({ type: 'cdp-response', message }), () => this.close());
+    this.scope = new PreviewProtocolScope(guest, boundary, message => this.post({ type: 'cdp-response', message }),
+      () => this.close(), authorized);
     this.leaseTimeout = setTimeout(() => this.close(), 10 * 60_000);
     this.leaseTimeout.unref();
   }
@@ -126,6 +138,7 @@ export class PlaywrightPreview {
 
   private receive = (value: any) => {
     if (this.closed || !value) return;
+    if (!this.authorized()) { this.close(); return; }
     if (value.type === 'ready') this.started?.resolve(undefined);
     if (value.type === 'failed') this.close();
     if (value.type === 'result' && value.id === this.id) {
@@ -162,6 +175,7 @@ export class PlaywrightPreview {
   }
 
   async call(input: PreviewInput, signal?: AbortSignal, onActivity?: (busy: boolean) => void): Promise<PreviewResult> {
+    this.assertAuthorized();
     if (!permittedPreviewAction(this.boundary, input.action))
       throw new Error('This browser grant does not allow that operation');
     if (input.action === 'navigate' && !automationNavigation(input.url, this.boundary))
@@ -175,6 +189,7 @@ export class PlaywrightPreview {
   }
 
   private async execute(input: PreviewInput, signal?: AbortSignal, onActivity?: (busy: boolean) => void): Promise<PreviewResult> {
+    this.assertAuthorized();
     let started = false;
     try {
       return await this.wait<PreviewResult>(request => {
@@ -193,6 +208,13 @@ export class PlaywrightPreview {
 
   async layout(size?: { width: number; height: number }) {
     if (this.boundary.kind !== 'attached') return this.scope.layout(size);
+  }
+
+  assertAuthorized() {
+    if (this.closed || !this.authorized()) {
+      this.close();
+      throw new Error('Playwright preview permission ended');
+    }
   }
 
   private async clearOutput() {

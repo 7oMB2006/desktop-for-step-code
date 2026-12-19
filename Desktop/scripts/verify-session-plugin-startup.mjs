@@ -1,3 +1,4 @@
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -99,7 +100,7 @@ async function setup(label, specifications, resources = false) {
 async function launch(context) {
   const env = { ...process.env, DESKTOP_TEST_USER_DATA: context.profile, DESKTOP_TEST_NO_FOCUS: '1' };
   delete env.ELECTRON_RUN_AS_NODE;
-  const app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+  const app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
     args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 60000 });
   context.app = app;
@@ -111,7 +112,7 @@ async function launch(context) {
   page.on('pageerror', error => context.errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+    window.setOpacity(0); window.setIgnoreMouseEvents(true); if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') window.showInactive(); window.setSize(1440, 960);
   });
   await waitForNewSessionButton(page);
   return page;

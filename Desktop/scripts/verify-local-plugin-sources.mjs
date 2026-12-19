@@ -32,7 +32,7 @@ assert.equal(basename(entry.source), entry.name);
 await mkdir(join(root, 'marketplaces'), { recursive: true });
 await cp(old, join(root, 'marketplaces', 'legacy'), { recursive: true });
 await save(join(profile, 'preferences.json'), { language: 'zh', theme: 'dark' });
-const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile };
+const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 for (const key of Object.keys(env)) if (/api.?key|token|secret|password|authorization/iu.test(key)) delete env[key];
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
 const app = await launchDesktopAcceptance(electron, {

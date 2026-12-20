@@ -1,4 +1,37 @@
+import { useLayoutEffect, useState } from 'react';
 import type { BrowserBounds } from './contracts';
+
+// Only non-modal surfaces participate. Modal backdrops must block the whole page.
+const floatingSurfaces = ['live-turn-popover', 'queue-popover', 'new-session-project-picker',
+  'window-menu-popover', 'sidebar-context', 'app-menu', 'plugin-status-popover'];
+
+export function useNativePanelOverlap(active: boolean) {
+  const [overlap, setOverlap] = useState(false);
+  useLayoutEffect(() => {
+    if (!active) { setOverlap(false); return; }
+    // Live collections follow menu replacement and portals without scanning the
+    // conversation on each frame. Anchors can move without changing size.
+    const panels = document.getElementsByClassName('right-webcontent-viewport');
+    const surfaces = floatingSurfaces.map(name => document.getElementsByClassName(name));
+    let frame = 0;
+    let previous = false;
+    const measure = () => {
+      const panel = Array.from(panels).find(node => node.closest('.right-webcontent-track.is-open:not(.is-replaced)'));
+      const page = panel?.getBoundingClientRect();
+      const next = Boolean(page?.width && page.height && surfaces.some(group => Array.from(group).some(node => {
+        if (node.getAttribute('aria-hidden') === 'true' || node.matches('[popover]:not(:popover-open)')) return false;
+        const box = node.getBoundingClientRect();
+        return box.width > 0 && box.height > 0 && box.left < page.right && box.right > page.left
+          && box.top < page.bottom && box.bottom > page.top;
+      })));
+      if (next !== previous) setOverlap(previous = next);
+      frame = requestAnimationFrame(measure);
+    };
+    measure();
+    return () => cancelAnimationFrame(frame);
+  }, [active]);
+  return active && overlap;
+}
 
 // Measure after layout, including drag writes made in the current animation frame.
 export function observeNativeViewport(element: HTMLElement, layout: (bounds: BrowserBounds | null) => void) {

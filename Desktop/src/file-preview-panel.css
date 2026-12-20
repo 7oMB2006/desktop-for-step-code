@@ -17,7 +17,7 @@
 .file-preview-close-single { flex: none; }
 .file-preview-tabs {
   display: flex; flex: none; gap: 4px; padding: 4px 8px 5px; overflow-x: auto; overflow-y: hidden;
-  scroll-padding-inline: 8px; scrollbar-width: thin; border-bottom: 1px solid var(--border);
+  scroll-padding-inline: 8px; border-bottom: 1px solid var(--border);
 }
 .file-preview-tab { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; max-width: 188px; }
 .file-preview-tab > .text-tab {

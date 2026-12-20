@@ -1,12 +1,60 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Clock3, Folder } from 'lucide-react';
 
 type ActiveTooltip = { anchor: HTMLElement; text: string };
+
+export function sessionAge(modified: string, zh: boolean, now = Date.now()) {
+  const elapsed = now - Date.parse(modified);
+  if (!Number.isFinite(elapsed)) return '';
+  if (elapsed < 60_000) return zh ? '刚刚' : 'Just now';
+  const minutes = Math.floor(elapsed / 60_000);
+  const [amount, unit, chinese] = minutes < 60 ? [minutes, 'minute', '分钟'] as const
+    : minutes < 1440 ? [Math.floor(minutes / 60), 'hour', '小时'] as const
+    : [Math.floor(minutes / 1440), 'day', '天'] as const;
+  return zh ? `${amount} ${chinese}前` : `${amount} ${unit}${amount === 1 ? '' : 's'} ago`;
+}
+
+function SessionTooltip({ anchor, text }: ActiveTooltip) {
+  const { sessionModified, sessionLanguage, sessionProject, sessionCount, sessionPreview } = anchor.dataset;
+  const zh = sessionLanguage === 'zh';
+  const age = sessionAge(sessionModified ?? '', zh);
+  const tags = anchor.getAttribute('aria-description');
+  const count = Number(sessionCount);
+  return <>
+    <div className="session-tip-heading">
+      <strong>{text}</strong>
+      {age && <time dateTime={sessionModified}><Clock3 size={13} aria-hidden="true"/>{age}</time>}
+    </div>
+    <div className="session-tip-details">
+      <div><Folder size={14} aria-hidden="true"/><span>{sessionProject}</span></div>
+      {Number.isFinite(count) && <span>{zh ? `${count} 条消息` : `${count} message${count === 1 ? '' : 's'}`}</span>}
+    </div>
+    {tags && <div className="session-tip-extra">{tags}</div>}
+    {sessionPreview && <div className="session-tip-extra">{sessionPreview}</div>}
+  </>;
+}
 
 export function AppTooltip() {
   const [active, setActive] = useState<ActiveTooltip | null>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const tooltip = useRef<HTMLDivElement>(null);
+  const session = active?.anchor.dataset.sessionModified !== undefined;
+  const [revision, refresh] = useState(0);
+
+  useEffect(() => {
+    if (!active || !session) return;
+    const update = () => refresh(value => value + 1);
+    const observer = new MutationObserver(() => {
+      const text = active.anchor.dataset.tooltip;
+      if (text !== active.text) setActive(text ? { anchor: active.anchor, text } : null);
+      else update();
+    });
+    observer.observe(active.anchor, { attributes: true, attributeFilter: ['data-tooltip', 'data-session-modified',
+      'data-session-project', 'data-session-count', 'data-session-language', 'data-session-preview', 'aria-description'] });
+    const timer = window.setInterval(update, 60_000);
+    return () => { observer.disconnect(); clearInterval(timer); };
+  }, [active, session]);
 
   useEffect(() => {
     let focusFrame = 0;
@@ -88,6 +136,14 @@ export function AppTooltip() {
     if (!active || !tooltip.current?.matches(':popover-open') || !active.anchor.isConnected) return;
     const anchor = active.anchor.getBoundingClientRect();
     const box = tooltip.current.getBoundingClientRect();
+    if (session) {
+      const sidebar = active.anchor.closest('.sidebar')?.getBoundingClientRect();
+      const left = (sidebar?.right ?? anchor.right) + 6;
+      if (left + box.width <= window.innerWidth - 8) {
+        setPosition({ left, top: Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top)) });
+        return;
+      }
+    }
     if (active.anchor.dataset.tooltipSide === 'left') {
       const left = Math.max(8, anchor.left - box.width - 9);
       let top = Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top + (anchor.height - box.height) / 2));
@@ -104,7 +160,10 @@ export function AppTooltip() {
     const above = anchor.top - box.height - 9;
     const top = above >= 8 ? above : Math.min(window.innerHeight - box.height - 8, anchor.bottom + 9);
     setPosition({ left, top });
-  }, [active]);
+  }, [active, session, revision]);
 
-  return createPortal(active && <div ref={tooltip} popover="manual" className="app-tooltip" role="tooltip" style={position ?? { left: -9999, top: -9999 }}>{active.text}</div>, document.body);
+  return createPortal(active && <div ref={tooltip} popover="manual" className={`app-tooltip${session ? ' session-tip' : ''}`}
+    role="tooltip" style={position ?? { left: -9999, top: -9999 }}>
+    {session ? <SessionTooltip {...active}/> : active.text}
+  </div>, document.body);
 }

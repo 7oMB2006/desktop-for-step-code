@@ -26,7 +26,7 @@
   align-items: center;
   gap: 3px;
   min-width: 22px;
-  max-width: 94px;
+  max-width: 104px;
   padding: 2px 3px;
   background: transparent;
   border-color: transparent;
@@ -43,8 +43,9 @@
   text-overflow: ellipsis;
 }
 .workspace-git-button :is(span, small) {
-  font-size: 10px;
+  font-size: 11px;
 }
+.workspace-git-button small { flex: none; white-space: nowrap; }
 .workspace-git-button:hover {
   background: var(--control-bg, var(--surface));
   color: var(--text);

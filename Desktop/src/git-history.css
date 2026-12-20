@@ -18,6 +18,8 @@
   border-color: var(--primary);
 }
 .git-history-viewport {
+  min-width: 0;
+  padding: 0 12px 8px;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -37,20 +39,23 @@
 }
 .git-history-node {
   position: absolute;
-  transform: translate(-50%, -11px);
+  transform: translate(-50%, -12px);
   z-index: 1;
   display: grid;
   justify-items: center;
-  width: 80px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  line-height: 16px;
+  width: 124px;
   padding: 3px 1px;
   border: 0;
   background: transparent;
-  font-size: 10px;
+  font-size: 12px;
   text-align: center;
 }
 .git-history-node > span {
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   border: 2px solid var(--primary);
   border-radius: 50%;
   background: var(--bg);

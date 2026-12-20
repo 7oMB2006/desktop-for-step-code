@@ -118,6 +118,13 @@
   gap: 8px;
 }
 .git-workbench-form > .git-workbench-inline-form { padding: 0; }
+.git-workbench-inline-form > label { margin: 0; padding: 0; }
+.git-workbench-inline-form > label :is(input, .disclosure-select, select),
+.git-workbench-inline-form > button[type="submit"] {
+  box-sizing: border-box;
+  height: 36px;
+  margin-block: 0;
+}
 .git-workbench-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .git-workbench-worktrees li { display: flex; gap: 6px; align-items: flex-start; padding: 5px 2px; }
 .git-workbench-worktrees li > svg { flex: none; margin-top: 2px; color: var(--muted); }

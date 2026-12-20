@@ -211,6 +211,13 @@ try {
   const projectWorktree = worktrees.getByRole('listitem').filter({ has: page.getByText(project, { exact: true }) });
   await projectWorktree.getByText('Current', { exact: true }).waitFor();
   assert.equal(await worktrees.getByText('Current', { exact: true }).count(), 1);
+  const rows = await panel.locator('.git-workbench-form.git-workbench-inline-form').evaluateAll(forms => forms.map(form => {
+    const field = form.querySelector('input,select').getBoundingClientRect();
+    const action = form.querySelector('button[type=submit]').getBoundingClientRect();
+    return [field.top - action.top, field.bottom - action.bottom];
+  }));
+  assert.equal(rows.length, 2);
+  assert.ok(rows.flat().every(offset => Math.abs(offset) <= 1), JSON.stringify(rows));
   await panel.getByRole('combobox', { name: 'Branch to switch to', exact: true }).selectOption('parallel');
   await panel.getByText('This branch is already checked out in', { exact: false }).waitFor();
   assert.equal(await panel.getByRole('button', { name: 'Switch branch', exact: true }).isDisabled(), true);
@@ -269,6 +276,11 @@ try {
   await details.locator(`code[title="${checkoutHead}"]`).waitFor();
   const initiallySelected = graph.getByRole('button', { pressed: true });
   await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
+  assert.ok(await graph.evaluate(el => {
+    const bottom = el.getBoundingClientRect().top + el.clientHeight;
+    return el.scrollHeight === el.clientHeight && [...el.querySelectorAll('.git-history-node')]
+      .every(node => node.getBoundingClientRect().bottom <= bottom - 10);
+  }), 'Graph labels must fit with breathing room and no vertical scrolling');
   const marker = await initiallySelected.locator('span').evaluate(node => {
     const style = getComputedStyle(node);
     return { border: style.borderTopStyle, stroke: style.borderTopColor, fill: style.backgroundColor };

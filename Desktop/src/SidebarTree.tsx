@@ -211,6 +211,10 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
     if (searching && !group.sessions.length) return null;
     const expanded = searching || !closed.has(id);
     const badge = gitBadge?.path === group.path ? gitBadge : undefined;
+    const files = badge && t(`${badge.count} 文件`, `${badge.count} ${badge.count === 1 ? 'file' : 'files'}`);
+    const gitHint = badge
+      ? `${badge.branch ?? t('游离 HEAD', 'Detached HEAD')} · ${t(`${badge.count} 个文件有改动`, `${files} changed`)}`
+      : t('打开 Git 工作台', 'Open Git workbench');
     return <section key={id} className={`workspace-group ${drag?.id === id ? 'session-dragging' : ''} ${drag?.target === id ? drag.after ? 'drop-after' : 'drop-before' : ''} ${drag?.workspaceTarget === group.path ? 'session-drop-target' : ''}`}
       aria-label={group.path} data-session-workspace={group.path} data-reorder-id={id} data-reorder-kind="workspace"
       data-reorder-group={pinned.has(id) ? '__pinned__' : '__projects__'} data-reorder-title={title(group.path)}>
@@ -231,10 +235,10 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
             if (target) actions.moveWorkspace(id, target, event.key === 'ArrowDown');
           }}>{expanded ? <FolderOpen size={15}/> : <Folder size={15}/>}<span><SessionSearchText text={title(group.path)} query={highlightQuery}/></span></button>
         {actions.openGit && <button type="button" className="workspace-git-button" aria-label={`${title(group.path)} · Git`}
-          title={badge ? `${badge.branch ?? t('游离 HEAD', 'Detached HEAD')} · ${badge.count}` : t('打开 Git 工作台', 'Open Git workbench')}
+          data-tooltip={gitHint} aria-description={gitHint}
           disabled={!available || loading} onClick={() => actions.openGit?.(group.path)}>
           <GitBranch size={14} aria-hidden="true"/>
-          {badge && <><span>{badge.branch ?? 'HEAD'}</span><small>{badge.count}</small></>}
+          {badge && <><span>{badge.branch ?? 'HEAD'}</span><small>· {files}</small></>}
         </button>}
         <IconButton title={t(`在 ${basename(group.path)} 新建会话`, `New session in ${basename(group.path)}`)}
           disabled={!available || loading} onClick={() => actions.create(group.path)}><Plus size={15}/></IconButton>

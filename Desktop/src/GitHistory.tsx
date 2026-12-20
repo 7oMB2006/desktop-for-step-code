@@ -7,9 +7,9 @@ import type { DiffLayout } from './panel-preferences';
 import type { GitHubBridge, GitHubPRLabel, GitHubScope } from './github-contract';
 import './git-history.css';
 
-const columnWidth = 82;
-const laneHeight = 37;
-const labelHeight = 24;
+const columnWidth = 132;
+const laneHeight = 80;
+const labelHeight = 36;
 
 export function GitHistory({ scope, language, refresh, layout, onError, currentHead, commitLabel }: {
   scope: GitWorkbenchScope; language: 'zh' | 'en'; refresh: number; layout: DiffLayout;

@@ -8,6 +8,8 @@ import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, n
 import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { LocalPluginWatch, localPluginDirectory } from './local-plugin-watch';
+import { storageLocations } from '../src/device-storage';
 import { appendFile, mkdir, readFile, writeFile, rename, realpath, rmdir, stat } from 'node:fs/promises';
 import { freemem, homedir, hostname } from 'node:os';
 import { acceptanceContract, desktopAcceptanceMode } from './acceptance-mode.mjs';
@@ -176,7 +178,7 @@ import type { PluginFrontendAction } from '../src/capabilities';
 import { SiteService, siteId, withSiteMcp } from './site-service';
 import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
-import { browserProfile, profileSite } from './browser-profiles';
+import { browserProfile, partitions, profileSite } from './browser-profiles';
 import { autoApproveLocalPreview, autoApprovePublicSite, browserAutomationTarget } from './browser-policy';
 import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
@@ -192,6 +194,7 @@ import { UpdateInstaller, InstallerFailure } from './update-installer';
 import { MacUpdateDriver, macUpdateVersion, acknowledgeMacUpdate } from './macos-update-driver';
 import { NativeUpdateDriver } from './native-update-driver';
 import { cleanInstalledUpdate } from './update-cache';
+import { DeviceStorage } from './device-storage';
 import { DesktopTray } from './desktop-tray';
 import { DesktopNotifications } from './desktop-notifications';
 import { TaskbarBadge, completionBadgeText } from './taskbar-badge';
@@ -364,6 +367,12 @@ function maintainUpdateCache() {
     .catch(error => { void crashLog.record('update-cache', error); });
 }
 const macAppTarget = () => resolve(app.getPath('exe'), '../../..');
+const deviceStorage = new DeviceStorage({
+  profileRoot: app.getPath('userData'),
+  installRoot: app.isPackaged ? (process.platform === 'darwin' ? macAppTarget() : dirname(process.execPath)) : undefined,
+  runtimeRoot,
+  browserCache: profile => session.fromPartition(partitions[profile]),
+});
 const installer = new UpdateInstaller(updateVersion, !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
@@ -966,6 +975,17 @@ const emit = (event: unknown) => {
   if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', rendererEvent);
   pluginWindows?.broadcast(message);
 };
+const localPluginWatch = new LocalPluginWatch(dataRoot, async (name, failed, current) => {
+  if (quitting || quitPending) return;
+  try {
+    if (!failed) {
+      while (capabilityGate.active) await capabilityGate.whenIdle();
+      if (!current() || quitting || quitPending || updateInstalling) return;
+      await capabilityGate.run(() => capabilityService.mutate({ action: 'marketplace-local', mode: 'reload', name }));
+    }
+  } catch { failed = true; }
+  if (current() && window && !window.isDestroyed()) window.webContents.send('runtime-event', { type: 'desktop_local_source_changed', name, failed });
+});
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
   (owner, attachment) => pastedText.accepts(owner, attachment));
@@ -6170,6 +6190,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'capabilityCatalog': {
       if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
       const catalog = await capabilityService.catalog();
+      await localPluginWatch.reconcile(catalog.marketplaces);
       return catalog;
     }
     case 'hookSettings': return hooks.settings();
@@ -6552,10 +6573,28 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'customBackgroundRemove': return changeCustomBackground(() => customBackground.remove());
     case 'capabilityMutate': {
+      let mutation = args[0];
+      if (mutation?.action === 'marketplace-local') {
+        const { mode, name, enabled } = mutation;
+        mutation = { action: 'marketplace-local', mode, name, enabled };
+        if (mode === 'open') {
+          const folder = await localPluginDirectory(dataRoot);
+          if (folder === join(app.getPath('userData'), 'local-plugins')) await mkdir(folder, { recursive: true });
+          if (pathKey(await realpath(folder)) !== pathKey(folder) || !(await stat(folder)).isDirectory())
+            throw new Error('capability:invalid-path');
+          if (await shell.openPath(folder)) throw new Error('capability:operation-failed');
+          return { warnings: [] };
+        }
+        if (mode === 'bind' || mode === 'folder' || mode === 'choose-directory') {
+          const result = await dialog.showOpenDialog(originWindow(), { properties: ['openDirectory'] });
+          if (result.canceled || !result.filePaths[0]) return { warnings: [] };
+          mutation.path = result.filePaths[0];
+        }
+      }
       try { return await capabilityGate.run(async () => {
         markCapabilityPhase?.('idle-check');
         let refreshThemes = false;
-        const result = await capabilityService.mutate(args[0], async policy => {
+        const result = await capabilityService.mutate(mutation, async policy => {
           refreshThemes = policy.scope === 'theme'
             || ['plugin-install', 'plugin-remove', 'plugin-update'].includes(args[0]?.action);
           const release = await capabilityGate.guard(policy, {
@@ -6574,6 +6613,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           markCapabilityPhase?.('mutation');
           return release;
         });
+        if (mutation.action === 'marketplace-local' || mutation.action === 'marketplace-remove')
+          await localPluginWatch.reconcile();
         if (refreshThemes) {
           markCapabilityPhase?.('theme-refresh');
           await refreshThemePacks();
@@ -6783,14 +6824,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         });
         if (result.canceled || !result.filePath) return false;
         await writeFile(result.filePath, bytes);
-      } else {
+      } else await deviceStorage.withImagePreviews(async () => {
         // One reusable cache file per format, rather than an unbounded export archive.
         const cacheRoot = join(app.getPath('userData'), 'cache', 'image-previews');
         await mkdir(cacheRoot, { recursive: true });
         const path = join(cacheRoot, imageFileName('image-preview', mimeType));
         await writeFile(path, bytes);
         shell.showItemInFolder(path);
-      }
+      });
       return true;
     }
     case 'openFeedbackFolder': {
@@ -6980,6 +7021,7 @@ else app.whenReady().then(async () => {
   }
   startupCheckpoint('capabilities');
   await capabilityService.initialize();
+  await localPluginWatch.reconcile();
   startupCheckpoint('custom-background');
   await recoverBackgroundSnapshots(app.getPath('userData'));
   await syncCustomBackground();
@@ -7303,6 +7345,33 @@ else app.whenReady().then(async () => {
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
     const currentRenderer = () => !event.sender.isDestroyed() && rendererGenerations.get(senderId) === generation;
+    if (method === 'deviceStorage' || method === 'clearDeviceStorage' || method === 'openDeviceStorageFolder'
+      || method === 'deviceStorageLocations' || method === 'openStorageLocation') {
+      const assertCurrent = () => {
+        if (surface !== 'main' || generation === undefined || !currentRenderer() || quitting || quitPending)
+          throw new Error('Window unavailable');
+      };
+      assertCurrent();
+      if (method === 'deviceStorageLocations' || method === 'openStorageLocation') {
+        const locations = await deviceStorage.locations(await localPluginDirectory(dataRoot));
+        assertCurrent();
+        if (method === 'deviceStorageLocations' && !args.length) return locations;
+        const id = storageLocations.find(key => key === args[0]);
+        if (method !== 'openStorageLocation' || args.length !== 1 || !id) throw new Error('Invalid location');
+        const location = locations[id];
+        if (!location?.available) return 'unavailable';
+        try { return await shell.openPath(location.path) ? 'failed' : 'opened'; }
+        catch { return 'failed'; }
+      }
+      if (method === 'deviceStorage' && !args.length) return deviceStorage.snapshot();
+      if (args.length !== 1 || method === 'deviceStorage') throw new Error('Invalid device storage request');
+      if (method === 'clearDeviceStorage') return deviceStorage.clear(args[0], assertCurrent);
+      const folder = await deviceStorage.resolveFolder(args[0]);
+      assertCurrent();
+      if (!folder) return 'unavailable';
+      try { return await shell.openPath(folder) ? 'failed' : 'opened'; }
+      catch { return 'failed'; }
+    }
     const coldNav = coldNavigations.get(surface);
     const issuer = `${senderId}:${generation}:${surface}:`;
     if (method === 'dismissReplyPrediction') {

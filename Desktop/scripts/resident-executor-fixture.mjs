@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { link, mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -22,6 +22,25 @@ export const readJson = async path => {
   return raw === undefined ? undefined : JSON.parse(raw);
 };
 export const writeJson = (path, value, options) => writeFile(path, `${JSON.stringify(value)}\n`, options);
+export async function writeExclusiveJson(path, value) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  let handle;
+  let owned = false;
+  try {
+    handle = await open(temporary, 'wx');
+    owned = true;
+    await handle.writeFile(`${JSON.stringify(value)}\n`);
+    await handle.close();
+    handle = undefined;
+    await link(temporary, path);
+  } finally {
+    try {
+      if (handle) await handle.close();
+    } finally {
+      if (owned) await unlink(temporary);
+    }
+  }
+}
 
 export async function within(promise, label, timeout = 30_000) {
   let timer;
@@ -283,7 +302,7 @@ async function runMcpChild(path, nonce, observerUrl) {
   const listener = proofListener(nonce);
   try {
     const birth = await observedBirth(processBirth(nonce, await listen(listener)), observerUrl);
-    await writeJson(join(path, 'child.json'), birth, { flag: 'wx' });
+    await writeExclusiveJson(join(path, 'child.json'), birth);
     while (Date.now() < birth.expiresAt && await readOptional(join(path, 'release')) === undefined) await delay(100);
   } finally { listener.close(); }
 }

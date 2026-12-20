@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { link, mkdtemp, mkdir, readFile, realpath, rm, writeFile, symlink } from 'node:fs/promises';
+import { link, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile, symlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { CapabilityService } from '../electron/capability-service';
+import { LocalPluginWatch } from '../electron/local-plugin-watch';
 import { isolatedEnvironment } from '../electron/runtime';
 import { removeLinkEntry } from './fixtures/artifact-cleanup';
 import type { CapabilityMutation } from '../src/capabilities';
@@ -17,15 +19,16 @@ async function fixture(t: test.TestContext) {
   const folder = await realpath(await mkdtemp(join(tmpdir(), 'desktop-capabilities-')));
   const root = join(folder, 'desktop');
   await mkdir(join(root, 'agent'), { recursive: true });
-  const service = new CapabilityService({
+  const createService = () => new CapabilityService({
     root, runtime, node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
     environment: () => isolatedEnvironment(root),
   });
+  const service = createService();
   t.after(async () => {
     await service.stop();
     await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  return { folder, root, service };
+  return { folder, root, service, createService };
 }
 async function marketplace(folder: string, options: { id?: string; link?: boolean } = {}) {
   const source = join(folder, 'fixture-market');
@@ -438,6 +441,115 @@ test('skill supporting files are anchored to one package and changed using their
   }
   assert.deepEqual((await service.skillDetail(id)).files, []);
   assert.match(await readFile(outside, 'utf8'), /name: two/);
+});
+
+test('a dispatched developer refresh expires when the same source is disabled and re-enabled', { timeout: 15000 }, async t => {
+  const { folder, root } = await fixture(t);
+  const source = await marketplace(folder);
+  const registry = join(root, 'desktop-plugins', 'sources.json');
+  await mkdir(join(root, 'desktop-plugins'));
+  let dispatch!: (current: () => boolean) => void;
+  const queued = new Promise<() => boolean>(resolve => { dispatch = resolve; });
+  const watcher = new LocalPluginWatch(root, (_, failed, current) => dispatch(failed ? () => false : current));
+  const toggle = async (watch: boolean) => {
+    await writeFile(registry, JSON.stringify({ sources: [{ name: 'local', local: { path: source, watch } }] }));
+    await watcher.reconcile();
+  };
+  try {
+    await toggle(true);
+    let current: (() => boolean) | undefined;
+    for (let probe = 0; probe < 8 && !current; probe++) {
+      await writeFile(join(source, `watch-probe-${probe}.txt`), `edit ${probe}`);
+      current = await new Promise<(() => boolean) | undefined>(resolve => {
+        const timer = setTimeout(() => resolve(undefined), 1500);
+        void queued.then(value => { clearTimeout(timer); resolve(value); });
+      });
+    }
+    assert.ok(current, 'The real watcher did not dispatch after bounded probe writes');
+    assert.equal(current(), true);
+    await toggle(false);
+    assert.equal(current(), false);
+    await toggle(true);
+    assert.equal(current(), false);
+  } finally { await toggle(false); }
+});
+
+for (const committed of [true, false]) test(`local source recovery cleans only the verified ${committed ? 'backup' : 'candidate'}`, async t => {
+  const { folder, root, service, createService } = await fixture(t);
+  const source = await marketplace(folder);
+  await service.mutate({ action: 'marketplace-add', source });
+  await service.stop();
+  const restart = async () => {
+    const next = createService();
+    try { await next.initialize(); } finally { await next.stop(); }
+  };
+  const directory = join(root, 'desktop-plugins'), transaction = 'source-a12345';
+  const stage = join(directory, transaction), journal = join(directory, 'source-transaction.json');
+  const key = 'fixture-market', target = join(root, 'marketplaces', key);
+  const { sources: [record] } = JSON.parse(await readFile(join(directory, 'sources.json'), 'utf8'));
+  const backup = join(stage, '.previous');
+  await mkdir(stage);
+  if (!committed) await rename(target, backup);
+  const disposable = committed ? backup : target;
+  await mkdir(disposable);
+  await writeFile(join(disposable, 'snapshot'), 'discard');
+  const info = await lstat(disposable);
+  const stamp = createHash('sha256').update(JSON.stringify(['local', null, target, info.dev, info.ino, info.birthtimeMs])).digest('hex');
+  const entry = { key, transaction, before: committed ? stamp : record.stamp, after: committed ? record.stamp : stamp };
+  await writeFile(journal, JSON.stringify(entry));
+  const residue = committed ? backup : join(stage, key);
+  const foreign = join(directory, 'unrelated');
+  await rename(disposable, foreign);
+  await mkdir(disposable);
+  await assert.rejects(restart(), /storage/);
+  await lstat(journal);
+  await rename(disposable, join(stage, 'unknown'));
+  await rename(foreign, disposable);
+  await assert.rejects(restart());
+  await lstat(join(stage, 'unknown'));
+  await lstat(journal);
+  await rename(join(stage, 'unknown'), foreign);
+  await restart();
+  await assert.rejects(lstat(residue), { code: 'ENOENT' });
+  await assert.rejects(lstat(stage), { code: 'ENOENT' });
+  await assert.rejects(lstat(journal), { code: 'ENOENT' });
+  await writeFile(journal, JSON.stringify(entry));
+  await restart();
+  await assert.rejects(lstat(journal), { code: 'ENOENT' });
+  await lstat(foreign);
+  assert.equal(await readFile(join(target, 'example/step.plugin.json'), 'utf8'),
+    await readFile(join(source, 'example/step.plugin.json'), 'utf8'));
+});
+
+test('local source recovery preserves the installation across interrupted publication and rejects a changed ID', async t => {
+  const { folder, root, service } = await fixture(t);
+  const source = await marketplace(folder);
+  await service.mutate({ action: 'marketplace-add', source });
+  await service.mutate({ action: 'plugin-install', name: 'example', marketplace: 'fixture-community' });
+  const directory = join(root, 'desktop-plugins');
+  const key = 'fixture-market', target = join(root, 'marketplaces', key);
+  const { sources: [record] } = JSON.parse(await readFile(join(directory, 'sources.json'), 'utf8'));
+  const transaction = 'source-a12345';
+  await mkdir(join(directory, transaction));
+  await writeFile(join(directory, 'source-transaction.json'), JSON.stringify({
+    key, transaction, before: record.stamp, after: 'a'.repeat(64),
+  }));
+  await rename(target, join(directory, transaction, '.previous'));
+  await service.mutate({ action: 'marketplace-update', name: key });
+  await assert.rejects(lstat(join(directory, transaction)), { code: 'ENOENT' });
+  const catalog = await service.catalog();
+  assert.equal(catalog.plugins[0].update?.status, 'current');
+  assert.equal(catalog.marketplaces.find(item => item.name === key)?.localType, 'market');
+  assert.ok(!JSON.stringify(catalog).includes(JSON.stringify(folder).slice(1, -1)));
+  const manifest = join(source, 'example/step.plugin.json');
+  const previous = JSON.parse(await readFile(manifest, 'utf8'));
+  await writeFile(manifest, JSON.stringify({ ...previous, id: 'other' }));
+  await assert.rejects(service.mutate({ action: 'marketplace-update', name: key }), /plugin-conflict/);
+  assert.equal((await service.catalog()).plugins[0].update?.status, 'current');
+  await writeFile(manifest, JSON.stringify({ ...previous, version: '1.2.0' }));
+  await service.mutate({ action: 'plugin-check-updates' });
+  assert.equal((await service.catalog()).plugins[0].update?.version, '1.2.0');
+  await assert.rejects(service.mutate({ action: 'marketplace-add', source: target }), /invalid-path/);
 });
 
 test('remove marketplace leaves installed plugins intact and builtin sources are read-only', async t => {

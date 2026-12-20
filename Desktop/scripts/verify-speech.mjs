@@ -596,6 +596,25 @@ try {
   assert.ok(startup.some(runtime => runtime.responses.some(response => response.type === 'get_state' && response.success)),
     'Navigation acceptance must observe the real session runtime becoming ready');
   await writeFile(join(evidence, 'runtime-startup.json'), JSON.stringify(startup, null, 2));
+  await page.getByRole('button', { name: '新建会话', exact: true }).click();
+  await until(async () => {
+    const current = await snapshot();
+    return Boolean(current.draftId && current.draftId !== before.draftId) && (await text()).trim() === '';
+  }, 'Navigation fixture did not install an empty intermediate draft');
+  const intermediate = await snapshot();
+  assert.ok(intermediate.draftId && intermediate.draftId !== before.draftId);
+  assert.equal((await text()).trim(), '');
+  await page.locator(`.session-row[data-reorder-id="${materialized.state.sessionId}"] > button`).first().click();
+  await page.waitForFunction(id => {
+    const button = document.querySelector('button[aria-label="语音听写"]');
+    return document.querySelector('.session-row.selected')?.dataset.reorderId === id
+      && !document.querySelector('.composer-tools[data-awaiting-runtime]') && button && !button.disabled;
+  }, materialized.state.sessionId);
+  const returned = await snapshot();
+  assert.equal(returned.state?.sessionId, materialized.state.sessionId);
+  assert.equal(returned.runtimeId, materialized.runtimeId);
+  assert.equal(await text(), keptDraft);
+  assert.equal(calls.length, completed + 2);
   await begin();
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('button[aria-label="语音听写"]') && !document.querySelector('.speech-progress'));
@@ -783,6 +802,8 @@ try {
   await page.locator('.speech-progress').getByRole('button', { name: 'Cancel dictation', exact: true }).click();
   await page.locator('.speech-progress').waitFor({ state: 'detached' });
   await emit([{ type: 'desktop_queue', pendingMessages: [] }, { type: 'agent_end' }, { type: 'desktop_history', messages: [] }]);
+  await page.locator('.live-turn-context').waitFor({ state: 'detached' });
+  await page.locator('.queue-trigger').waitFor({ state: 'detached' });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.getByRole('button', { name: 'Voice dictation', exact: true }).click();
   await page.getByRole('button', { name: 'Finish dictation', exact: true }).waitFor();

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, FolderOpen, FolderPlus, Link2, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
 import type { McpServer, SessionSummary } from './contracts';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, PluginFrontendInstance, PluginPackage, PluginStarSnapshot } from './capabilities';
 import type { CapabilityTarget, PluginTab } from './capability-command';
@@ -134,6 +134,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [tab, setTab] = useState<PluginTab | 'access'>('installed');
   const [query, setQuery] = useState('');
   const [source, setSource] = useState('');
+  const [localRevision, setLocalRevision] = useState(0);
   const [adding, setAdding] = useState(false);
   const [selected, setSelected] = useState<string>();
   const [detailTab, setDetailTab] = useState('config');
@@ -442,11 +443,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         if (nativeUpdates) {
           const preflight = await bridge.pluginUpdatePreflight!({ id: pluginId, ref: plugin.package.ref, candidate: candidate.ref });
           const setup = preflight.changes.some(change => change.code === 'configuration-added' || change.code === 'host-reconfigure');
-          if (preflight.readiness === 'ready' && !setup) return await applyPreflight(pluginId, plugin.name, preflight);
+          const local = catalog.available.some(item => item.localSource && item.package?.ref === candidate.ref);
+          if (preflight.readiness === 'ready' && !setup && !local) return await applyPreflight(pluginId, plugin.name, preflight);
           if (alive.current) {
             setUpdatePanels(current => ({ ...current, [pluginId]: { pluginId, name: plugin.name, preflight, running: false } }));
             setUpdateStates(current => ({ ...current, [pluginId]: { phase: preflight.readiness === 'blocked' ? 'blocked' : 'assistance',
-              version, detailsAvailable: true, summary: preflight.status === 'compatible' && !setup
+              version, detailsAvailable: true, summary: local && preflight.readiness === 'ready' && !setup
+                ? t('确认安装本地变更', 'Confirm local changes') : preflight.status === 'compatible' && !setup
                 ? t('查看阻塞原因与处理方式', 'Review blockers and next steps')
                 : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh')).join('; ') } }));
             setUpdatePanelId(pluginId);
@@ -545,6 +548,16 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     finally { operation.current = false; if (alive.current) setLoading(false); }
   };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, [bridge]);
+  useEffect(() => bridge.onEvent?.(event => {
+    if (event.type !== 'desktop_local_source_changed') return;
+    if (event.failed) setError(t(`本地来源 ${event.name} 刷新失败，请检查目录后重试。`, `Could not refresh ${event.name}. Check the folder and retry.`));
+    else setLocalRevision(value => value + 1);
+  }), [bridge, language]);
+  useEffect(() => {
+    if (!active || !localRevision || operationLocked || bvrState.dirty || confirmation || updatePanelId) return;
+    setLocalRevision(0);
+    void refresh();
+  }, [active, localRevision, operationLocked, bvrState.dirty, confirmation, updatePanelId]);
   useEffect(() => {
     const previous = observedMcp.current;
     observedMcp.current = { active, bridge, key: mcpKey };
@@ -698,6 +711,10 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       const next = await bridge.capabilityCatalog();
       if (alive.current) {
         acceptCatalog(next);
+        if (input.action === 'marketplace-local' && ['scan', 'folder'].includes(input.mode)
+          && next.available.some(item => item.localSource && !item.installed)) {
+          setTab('discover'); setQuery('');
+        }
         if (input.action === 'plugin-install') {
           const added = next.available.find(item => item.name === input.name && item.marketplace === input.marketplace);
           if (added?.installedId) { setSelected(`i:${added.installedId}`);
@@ -970,6 +987,12 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             plugins={shown.flatMap(item => item.installed ? [item.installed] : [])}
             open={(plugin, trigger) => choose(installed.find(item => item.installed === plugin)!, trigger, 'permissions')}/>
           : tab === 'sources' ? <div className="pc-sources">
+            <div className="pc-section-title pc-local-actions">
+              <h3>{t('本地插件', 'Local plugins')}</h3>
+              <button disabled={operationLocked} onClick={() => void perform({ action: 'marketplace-local', mode: 'open' })}><FolderOpen size={15}/>{t('打开目录', 'Open folder')}</button>
+              <button disabled={operationLocked} onClick={() => void perform({ action: 'marketplace-local', mode: 'scan' })}><RefreshCw size={15}/>{t('扫描目录', 'Scan folder')}</button>
+              <button disabled={operationLocked} onClick={() => void perform({ action: 'marketplace-local', mode: 'folder' })}><FolderPlus size={15}/>{t('从文件夹添加', 'Add from folder')}</button>
+            </div>
             <div className="pc-section-title"><h3>{t('市场来源', 'Marketplaces')}</h3><button disabled={operationLocked} onClick={() => setAdding(!adding)}><Plus size={15}/>{t('添加市场', 'Add marketplace')}</button></div>
             {adding && <form className="pc-source-form" onSubmit={event => { event.preventDefault(); void perform({ action: 'marketplace-add', source }); }}>
               <label>{t('市场来源', 'Marketplace source')}<input autoFocus required value={source} disabled={operationLocked} placeholder="owner/repo" onChange={event => setSource(event.target.value)}/></label>
@@ -977,16 +1000,27 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             {marketplaceRows.map(({ market, community }) => {
               const title = community ? t('DFSC 社区市场', 'DFSC Community Marketplace') : market?.name;
               return <div className={`pc-source-row${community ? ' pc-community-source' : ''}`} key={community ? 'community' : `market:${market?.name}`}>
-                {community ? <img className="pc-community-mark" src={communityMarketplaceMark} alt="" width="20" height="20"/> : <Globe size={20}/>}
+                {community ? <img className="pc-community-mark" src={communityMarketplaceMark} alt="" width="20" height="20"/> : market?.kind === 'local' ? <FolderOpen size={20}/> : <Globe size={20}/>}
                 <div><strong>{title}</strong><small>{community ? communityMarketplaceSource.slice('https://'.length, -'.git'.length)
+                  : market?.kind === 'local' ? !market.localType ? t('尚未关联原目录', 'Original folder not linked')
+                    : market.localType === 'default' ? t('默认插件目录', 'Default plugin folder')
+                    : market.localType === 'folder' ? t('本地插件', 'Local plugin') : t('本地市场', 'Local marketplace')
                   : market?.origin ?? t('随运行时提供', 'Provided by runtime')}</small></div>
                 {!market ? <button type="button" className="primary pc-community-add" disabled={operationLocked}
                   onClick={() => void perform({ action: 'marketplace-add', source: communityMarketplaceSource })}>
                   <Plus size={14}/>{t('添加社区市场', 'Add community marketplace')}</button>
                   : market.kind === 'builtin' ? <span className="pc-status">{t('内置', 'Built-in')}</span> : <>
                     {community && <span className="pc-community-added" role="status"><Check size={14}/>{t('已添加', 'Added')}</span>}
-                    <button className="icon-button" disabled={operationLocked} aria-label={t(`更新市场 ${title}`, `Update marketplace ${title}`)}
-                      onClick={() => void perform({ action: 'marketplace-update', name: market.name })}><RefreshCw size={15}/></button>
+                    {market.localType && <label className="pc-local-watch"><input type="checkbox" checked={Boolean(market.watching)} disabled={operationLocked}
+                      onChange={event => void perform({ action: 'marketplace-local', mode: 'watch', name: market.name, enabled: event.target.checked })}/>
+                      {t('开发模式 · 自动刷新来源', 'Dev mode · Auto-refresh source')}</label>}
+                    {market.kind === 'local' && market.localType !== 'default' &&
+                      <button disabled={operationLocked} title={t('关联本地来源目录', 'Link local source folder')}
+                        onClick={() => void perform({ action: 'marketplace-local', mode: 'bind', name: market.name })}><Link2 size={15}/>
+                        {market.localType ? t('重新关联', 'Relink') : t('关联目录', 'Link folder')}</button>}
+                    {(market.kind !== 'local' || market.localType) && <button className="icon-button" disabled={operationLocked} aria-label={t(`更新市场 ${title}`, `Update marketplace ${title}`)}
+                      title={t('刷新来源', 'Refresh source')}
+                      onClick={() => void perform({ action: 'marketplace-update', name: market.name })}><RefreshCw size={15}/></button>}
                     <button className="icon-button pc-danger-button" disabled={operationLocked} aria-label={t(`移除市场 ${title}`, `Remove marketplace ${title}`)}
                       onClick={() => setConfirmation({ title: t(`移除市场 ${title}？已安装插件将保留。`, `Remove marketplace ${title}? Installed plugins are kept.`),
                         action: () => void perform({ action: 'marketplace-remove', name: market.name }) })}><Trash2 size={15}/></button></>}

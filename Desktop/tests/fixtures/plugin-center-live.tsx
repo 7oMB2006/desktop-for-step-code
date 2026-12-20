@@ -139,6 +139,10 @@ let catalog: CapabilityCatalog = {
     { name: 'dfsc-config-example__notes', source: 'plugin', pluginId: 'dfsc-config-example', transport: 'stdio', enabled: true, configurable: true }],
   skills: [], warnings: [],
 };
+if (communityPreview === 'local') {
+  catalog.marketplaces.push({ name: 'wallpaper-pilot-local', kind: 'local', origin: null },
+    { name: 'local-plugins', kind: 'local', origin: null, localType: 'default', watching: false });
+}
 if (communityPreview === 'existing') {
   catalog.marketplaces.push({ name: 'dfsc-community', kind: 'git', origin: 'git@github.com:7OMB2006/dfsc-community-plugins.git' });
 }
@@ -515,6 +519,12 @@ const bridge: PluginCenterBridge = {
     return { path: input.path, text, images: {}, links: {} };
   },
   capabilityMutate: async input => {
+    if (input.action === 'marketplace-local' && communityPreview === 'local') {
+      const source = catalog.marketplaces.find(item => item.name === input.name);
+      if (source && input.mode === 'bind') source.localType = 'market';
+      if (source && input.mode === 'watch') source.watching = input.enabled;
+      return { warnings: [] };
+    }
     if (input.action === 'plugin-check-updates') { updateChecks++; return { warnings: [] }; }
     if (input.action === 'plugin-update') {
       legacyUpdates++;

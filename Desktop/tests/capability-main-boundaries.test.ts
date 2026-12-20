@@ -61,13 +61,16 @@ function mutationFixture(policy: CapabilityPolicy, unsafeFailure = false, mutati
   const create = new Function('capabilityGate', 'capabilityService', 'guardIdle', 'assertPluginUnused', 'refreshThemePacks', 'syncCustomBackground', 'emit',
     javascript(`
       let settingsMutation = false;
+      let watchChecks = 0;
+      const localPluginWatch = { async reconcile() { watchChecks++; } };
       const transition = false, undoBusy = false, updateInstalling = false, quitting = false, quitPending = false;
       const cronWakeLaunches = { busy: false };
       const runtimes = { workers: new Map() }, preferences = {}, themePacks = { packs: [] };
       const window = { webContents: { send() {} } }, markCapabilityPhase = () => {};
       const flushBindingNotifications = () => {};
       ${acquireMutation.getText(file)}
-      return { locked: () => settingsMutation, invoke: async args => { ${mutationCase.statements.map(node => node.getText(file)).join('\n')} } };
+      return { locked: () => settingsMutation, watchChecks: () => watchChecks,
+        invoke: async args => { ${mutationCase.statements.map(node => node.getText(file)).join('\n')} } };
     `));
   return {
     ...create(new CapabilityGate(), service, async () => { idleChecks++; }, async () => {},
@@ -78,9 +81,10 @@ function mutationFixture(policy: CapabilityPolicy, unsafeFailure = false, mutati
 }
 
 test('actual main discovery actions do not scan themes or persist appearance preferences', async () => {
-  for (const action of ['marketplace-add', 'marketplace-update', 'marketplace-remove', 'plugin-check-updates']) {
+  for (const action of ['marketplace-add', 'marketplace-update', 'marketplace-remove', 'marketplace-local', 'plugin-check-updates']) {
     const f = mutationFixture({ scope: 'discovery' });
-    await f.invoke([{ action }]);
+    await f.invoke([action === 'marketplace-local' ? { action, mode: 'scan' } : { action }]);
+    assert.equal(f.watchChecks(), ['marketplace-local', 'marketplace-remove'].includes(action) ? 1 : 0);
     assert.equal(f.refreshes(), 0);
     assert.equal(f.idleChecks(), 0);
     assert.equal(f.locked(), false);

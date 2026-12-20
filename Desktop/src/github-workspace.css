@@ -1,17 +1,61 @@
-.github-workspace {
-  width: min(790px, calc(100vw - 24px));
-  max-height: calc(100dvh - 24px);
-  padding: clamp(14px, 2.6vw, 24px);
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
+.github-workspace { container: github / inline-size; font-size: 14px; }
+.github-workspace > header { width: 100%; padding: 14px 24px; gap: 10px; min-height: 66px; border-bottom: 1px solid var(--border); }
+.github-workspace .plugin-workspace-identity { flex: none; }
+.github-workspace .github-workspace-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; gap: 0; container-type: size; }
+.github-workspace-body > :not(.github-repository, [hidden]) { margin: 16px 24px; }
+.github-workspace .github-repository { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; }
+.github-workspace .github-content { padding: 24px; min-width: 0; overflow-wrap: anywhere; }
+.github-content > .github-stack > section, .github-draft { max-width: 960px; }
+.github-workspace .git-workbench-tabs { padding: 0; }
+.github-workspace .github-root-tabs { padding-inline: 14px; }
+.github-workspace .github-root-tabs > button { min-height: 44px; font-size: 14px; }
+.github-workspace .github-pulls.is-split { grid-template-columns: minmax(234px, 29%) minmax(0, 1fr); gap: 24px; align-items: start; }
+.github-pulls.is-split > :is(.github-pr-list, .github-pr-detail) {
+  max-height: max(320px, calc(100cqh - 96px));
+  overflow: auto;
+  scroll-padding: 8px;
+  padding: 3px 10px 4px 3px;
 }
-.github-workspace > header { align-items: center; margin-bottom: 16px; gap: 4px; }
-.github-workspace > header h2 { display: flex; align-items: center; gap: 8px; }
+.github-pulls.is-split .github-pr-list { border-inline-end: 1px solid var(--border); padding-inline-end: 16px; }
+.github-pulls.is-split .github-pr-list .github-item-list { gap: 4px; }
+.github-pulls.is-split .github-pr-list .github-item-list > li { border: 0; padding: 0; }
+.github-workspace .github-pr-list h3, .github-workspace .github-pulls > .github-row h3 { font-size: 18px; }
+.github-pr-list .github-item-list > li { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.github-pr-list .github-item-list > li > a { flex: none; font-size: 12px; }
+.github-pr-list .github-pr-entry {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); flex: 1; min-width: 0; align-items: start;
+  gap: 6px 8px; padding: 12px 10px; text-align: start; border: 0; border-radius: 6px;
+  color: var(--ink); background: transparent; overflow-wrap: anywhere; font-size: 14px;
+}
+.github-pr-entry > svg { margin-top: 2px; color: var(--primary); }
+.github-pr-entry > span { grid-column: 2; font-size: 12px; color: var(--muted); }
+.github-pr-entry:hover { background: var(--surface); }
+.github-pr-entry[aria-current] { background: color-mix(in srgb, var(--primary) 12%, var(--bg)); }
+.github-workspace :is(button, a):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+@container github (min-width: 1030px) {
+  .github-pulls.is-split > :is(.github-pr-list, .github-pr-detail) { max-height: max(320px, calc(100cqh - 48px)); }
+  .github-workspace .github-repository { grid-template-columns: 164px minmax(0, 1fr); }
+  .github-workspace .github-root-tabs {
+    position: sticky; top: 0; align-self: start; display: grid; padding: 20px 12px;
+    border: 0; border-inline-end: 1px solid var(--border);
+  }
+  .github-workspace .github-root-tabs > button { gap: 10px; min-height: 38px; justify-content: flex-start; }
+  .github-workspace .github-root-tabs > button[aria-current] { background: var(--surface); font-weight: 600; }
+  .github-workspace .github-root-tabs > button[aria-current]::after { display: none; }
+}
+@container github (max-width: 600px) {
+  .github-workspace > header { flex-wrap: wrap; padding: 10px 14px; gap: 6px; }
+  .github-workspace .plugin-workspace-identity { flex: 1; }
+  .github-workspace > header .git-workbench-location { order: 1; flex-basis: 100%; }
+  .github-workspace .github-content { padding: 16px; }
+  .github-workspace .github-root-tabs { padding-inline: 4px; }
+  .github-workspace .github-root-tabs > button { font-size: 13px; padding-inline: 6px; }
+  .github-workspace .github-pair { grid-template-columns: minmax(0, 1fr); }
+}
 .github-workspace > header > button { margin: 0; }
 .github-workspace .git-workbench-location { flex: 1; min-width: 0; flex-wrap: wrap; margin: 0 8px 0 0; padding: 6px 0; }
 .github-workspace .git-workbench-location > :is(strong, bdi, span) { min-width: 0; overflow-wrap: anywhere; }
 .github-workspace .git-workbench-location > strong { flex: 1 1 160px; }
-.github-workspace .git-workbench-tabs { padding: 0; }
 .github-workspace .git-workbench-tabs > button,
 .github-workspace .github-source {
   display: inline-flex;
@@ -58,7 +102,6 @@
 .github-required [data-check=passing] > :is(svg, strong, span:last-child) { color: var(--green); }
 .github-required [data-check=unverified] > svg { color: var(--muted); }
 .github-required p.github-muted { font-size: 12px; }
-.github-root-tabs[data-pending=false]:has(~ div:not([hidden]) > div:not([hidden]) .github-pr-detail) { display: none; }
 .github-workspace .github-pr-detail { gap: 16px; font-size: 14px; }
 .github-workspace .github-pr-detail h3 { font-size: 21px; line-height: 1.4; font-weight: 600; }
 .github-pr-title { gap: 8px; }

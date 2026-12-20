@@ -40,6 +40,7 @@ try {
     const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
     const pull = { ...issue, number: 8, title: '重启后恢复会话的工作树选择', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
       headRef: 'fix/restore-worktree', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
+    const other = { ...pull, number: 7, title: '支持本地插件目录', headRef: 'feat/local-plugins', url: `https://github.com/${repository}/pull/7` };
     const run = { id: 5, name: 'Desktop CI', status: 'completed', conclusion: 'failure', attempt: 3 };
     const job = { id: 7, name: 'Exact fixture job', status: 'completed', conclusion: 'failure', runId: run.id, attempt: run.attempt, headSha: head,
       steps: [{ name: 'Fixture step', status: 'completed', conclusion: 'failure' }] };
@@ -84,9 +85,10 @@ try {
         const query = input.query;
         if (input.scope.workspace !== project || fixture.selected !== 'fixture-connection') throw Error('unexpected repository/account');
         if (query.kind === 'issues') return list([issue]);
-        if (query.kind === 'pulls') return list([pull]);
-        if (query.kind === 'pull' && query.number === pull.number) return {
-          pull, reviews: list([]), checks: list([
+        if (query.kind === 'pulls') return list([pull, other,
+          { ...pull, number: 6, title: '优化 Git 历史图的拖动体验', headRef: 'feat/git-graph', draft: true, url: `https://github.com/${repository}/pull/6` }]);
+        if (query.kind === 'pull' && [pull.number, other.number].includes(query.number)) return {
+          pull: query.number === pull.number ? pull : other, reviews: list([]), checks: list([
             ...['TypeScript', 'Plugin compatibility', 'Lint'].map((name, i) => ({ id: i + 3, name, status: 'completed', conclusion: 'success' })),
             { id: 1, name: 'macOS build', status: 'in_progress' },
             { id: 2, name: 'Windows build', status: 'completed', conclusion: 'failure' },
@@ -147,7 +149,8 @@ try {
     await page.getByRole('menuitem', { name: 'GitHub workspace', exact: true }).click();
   };
   await openWorkspace();
-  const workspace = page.getByRole('dialog', { name: 'GitHub workspace', exact: true });
+  const workspace = page.getByRole('region', { name: 'GitHub workspace', exact: true });
+  await page.locator('main > .github-workspace').waitFor();
   const capture = async name => {
     if (process.env.GITHUB_FIXTURE_SCREENSHOTS !== '1') return;
     const captureFrame = () => app.evaluate(async ({ BrowserWindow }) => {
@@ -224,11 +227,21 @@ try {
   await requirements.getByRole('button', { name: '2 passed' }).click();
   assert.equal(await requirements.getByText(head, { exact: true }).count(), 0);
   await capture('checks');
-  assert.equal(await workspace.getByRole('navigation', { name: 'GitHub workflow' }).count(), 0);
+  await workspace.getByRole('navigation', { name: 'GitHub workflow' }).waitFor();
   if (process.env.GITHUB_FIXTURE_SCREENSHOTS === '1') {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1570, 940));
     await page.evaluate(() => window.desktop.preferences({ language: 'zh' }));
     await page.getByText('暂不能合并：1 项必需检查失败', { exact: true }).waitFor();
+    await page.locator('.github-pulls.is-split .github-pr-entry[aria-current]').waitFor();
     await capture('checks-zh');
+    await page.locator('.github-pr-entry').filter({ hasText: '支持本地插件目录' }).click();
+    await page.locator('.github-pr-title').getByText(/支持本地插件目录/).waitFor();
+    await page.locator('.github-pr-entry').filter({ hasText: '重启后恢复会话' }).click();
+    await page.locator('.github-pr-title').getByText(/重启后恢复会话/).waitFor();
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(930, 800));
+    await page.locator('.github-pulls:not(.is-split) .github-pr-detail').waitFor();
+    await capture('checks-zh-narrow');
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1170, 850));
     await page.evaluate(() => window.desktop.preferences({ language: 'en' }));
     await requirements.getByText('2/3 passed', { exact: true }).waitFor();
   }

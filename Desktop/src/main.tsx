@@ -529,10 +529,11 @@ function App() {
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
-  const [pluginsOpen, setPluginsOpen] = useState(false);
+  const [pluginPage, setPluginsOpen] = useState<boolean | GitHubWorkspaceTarget>(false);
+  const pluginsOpen = Boolean(pluginPage);
+  const githubTarget = typeof pluginPage === 'object' ? pluginPage : undefined;
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
-  const [githubTarget, setGitHubTarget] = useState<GitHubWorkspaceTarget>();
   const [githubWorkbenchRemote, setGitHubWorkbenchRemote] = useState<GitHubScope>();
   const [githubWorkbenchVersion, setGitHubWorkbenchVersion] = useState(0);
   const [railPlugins, setRailPlugins] = useState<RightRailPluginEntry[]>([]);
@@ -812,7 +813,7 @@ function App() {
     return () => { alive = false; generation++; unsubscribe(); };
   }, [capabilityRevision]);
   useEffect(() => {
-    if (!githubStatus?.enabled) setGitHubTarget(undefined);
+    if (!githubStatus?.enabled) setPluginsOpen(page => typeof page === 'object' ? false : page);
     if (!githubStatus?.installed) setTab(current => current === 'github' ? 'account' : current);
   }, [githubStatus?.enabled, githubStatus?.installed]);
   const openFrontendSidebar = async (resolveEntry: () => Promise<{ ref: string; entry: string; managed?: true }>) => {
@@ -1452,9 +1453,13 @@ function App() {
   const githubContextProject = githubContextPath && data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(githubContextPath));
   const openGitHubWorkspace = (scope: GitHubScope, pull?: GitHubWorkspaceTarget['pull'], session?: Session) => {
     session ??= scope.sessionId ? data.sessions.find(item => item.id === scope.sessionId) : undefined;
-    setGitHubTarget({ scope, pull, workspaceName: workspaceTitle(scope.workspace), sessionName: session ? sessionTitle(session, t('会话', 'Conversation')) : undefined });
+    pluginOpener.current = contextMenu?.trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    setSitesOpen(false); setFulltextOpen(false); setScheduledOpen(false); setUtilityView(null); setRemoteOpen(false);
+    setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
+    setDesktopMainId(undefined); setDesktopSideId(undefined);
+    setPluginsOpen({ scope, pull, workspaceName: workspaceTitle(scope.workspace), sessionName: session ? sessionTitle(session, t('会话', 'Conversation')) : undefined });
   };
-  const closeGitHubWorkspace = () => { setGitHubTarget(undefined); setGitHubWorkbenchVersion(value => value + 1); };
+  const closeGitHubWorkspace = () => { closePluginMain(); setGitHubWorkbenchVersion(value => value + 1); };
   function openGitWorkbench(path?: string) {
     setGitProject(path);
     setCompactSidebarOpen(false);
@@ -3411,17 +3416,6 @@ function App() {
     {imageMenu && <ImageContextMenu target={imageMenu} language={data.preferences.language}
       canAdd={Boolean(bridge) && attachments.length < MAX_ATTACHMENTS}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
-    {bridge && githubStatus?.enabled && githubTarget && <GitHubWorkspace bridge={bridge} target={githubTarget} language={data.preferences.language}
-      key={`${githubTarget.scope.workspace}:${githubTarget.scope.sessionId ?? ''}:${githubTarget.scope.remote ?? ''}`}
-      resolvePullTemplate={({ issueNumber, branch }) => {
-        const defaults = gitTemplateDefaults(data.preferences.git, workspaceKey(githubTarget.scope.workspace), {
-          project: githubTarget.workspaceName, branch, issue: issueNumber ? String(issueNumber) : undefined,
-          title: githubTarget.sessionName, slug: githubTarget.sessionName?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-        });
-        const template = gitGuidance && gitGuidance.key === guidanceKey ? gitGuidance.value.pullTemplate : undefined;
-        return template ? { ...defaults, prBody: template.body, source: template.path } : defaults;
-      }}
-      onClose={closeGitHubWorkspace} onSettings={() => { closeGitHubWorkspace(); selectSettingsTab('github'); void openSettings(); }}/>}
     {contextMenu?.type === 'workspace' && <div ref={projectMenu} className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing) return;
@@ -3513,7 +3507,7 @@ function App() {
         onUsage={() => { if (utilityView === 'usage') { setUtilityView(null); setCompactSidebarOpen(false); } else openUsage(); }}
         onRuntimeTasks={() => { if (utilityView === 'tasks') setUtilityView(null); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
-        onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
+        onPlugins={() => { if (pluginPage === true && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
         selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
@@ -3549,10 +3543,25 @@ function App() {
       <CronManager bridge={bridge} onReturnToConversation={() => setScheduledOpen(false)} onOpenHost={async (session, runtimeId) => {
         if (!await navigateSession(session, runtimeId)) throw new Error('Cron host changed; refresh before opening');
       }}/></main>}
-    {pluginsVisited && bridge && <main hidden={!pluginsOpen || Boolean(desktopMainId)} inert={!pluginsOpen || Boolean(desktopMainId) || settingsOpen || Boolean(removeProject)}>
+    {bridge && githubStatus?.enabled && githubTarget && <main inert={settingsOpen || Boolean(removeProject)}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
         <button onClick={() => { setPluginsOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
-      <PluginCenter bridge={bridge} language={data.preferences.language} currentVersion={appUpdate?.currentVersion} active={pluginsOpen && !desktopMainId} busy={anyBusy || busy || loading}
+      <GitHubWorkspace bridge={bridge} target={githubTarget} language={data.preferences.language}
+        key={JSON.stringify(githubTarget.scope)}
+        resolvePullTemplate={({ issueNumber, branch }) => {
+          const defaults = gitTemplateDefaults(data.preferences.git, workspaceKey(githubTarget.scope.workspace), {
+            project: githubTarget.workspaceName, branch, issue: issueNumber ? String(issueNumber) : undefined,
+            title: githubTarget.sessionName, slug: githubTarget.sessionName?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+          });
+          const template = gitGuidance && gitGuidance.key === guidanceKey ? gitGuidance.value.pullTemplate : undefined;
+          return template ? { ...defaults, prBody: template.body, source: template.path } : defaults;
+        }}
+        onClose={closeGitHubWorkspace} onSettings={() => { closeGitHubWorkspace(); selectSettingsTab('github'); void openSettings(); }}/>
+    </main>}
+    {pluginsVisited && bridge && <main hidden={pluginPage !== true || Boolean(desktopMainId)} inert={pluginPage !== true || Boolean(desktopMainId) || settingsOpen || Boolean(removeProject)}>
+      {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
+        <button onClick={() => { setPluginsOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
+      <PluginCenter bridge={bridge} language={data.preferences.language} currentVersion={appUpdate?.currentVersion} active={pluginPage === true && !desktopMainId} busy={anyBusy || busy || loading}
         startup={navigationTarget ? undefined : data.state?.desktopStartup}
         startupDisabled={busy || loading || Boolean(data.pendingMessages?.length) || requests.length > 0}
         runtimeId={data.runtimeId} settings={settings ?? undefined} target={capabilityTarget?.page === 'plugins' ? capabilityTarget : undefined}

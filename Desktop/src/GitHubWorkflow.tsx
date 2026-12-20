@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitPullRequest, RotateCw } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitPullRequest, Plus, RotateCw, Search } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery,
@@ -111,6 +111,7 @@ export function GitHubIssues(props: GitHubFormProps & { onPull(number: number): 
 type PullTarget = Exclude<NonNullable<GitHubWorkspaceTarget['pull']>, { create: true }>;
 
 export function GitHubPulls(props: GitHubFormProps & {
+  active: boolean;
   onNavigate(): void;
   status: GitHubStatus; initialPull?: GitHubWorkspaceTarget['pull']; issueNumber?: number;
   resolvePullTemplate?: (inputs: { issueNumber?: number; branch?: string; repository?: string }) => GitHubPullTemplate;
@@ -122,7 +123,15 @@ export function GitHubPulls(props: GitHubFormProps & {
   const [selected, setSelected] = useState<PullTarget | undefined>(initialPull && 'number' in initialPull && !issueNumber ? initialPull : undefined);
   const [number, setNumber] = useState(selected ? `${selected.number}` : '');
   const listing = !showCreate && !selected;
-  const pulls = useQuery(props, listing ? { kind: 'pulls', page } : undefined);
+  const pane = useRef<HTMLElement>(null);
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 760));
+    observer.observe(pane.current!);
+    return () => observer.disconnect();
+  }, []);
+  const split = wide && !!selected;
+  const pulls = useQuery(props, props.active && (listing || split) ? { kind: 'pulls', page } : undefined);
   const openPull = (number: number) => {
     props.onNavigate();
     setShowCreate(false);
@@ -131,9 +140,17 @@ export function GitHubPulls(props: GitHubFormProps & {
   };
   const back = <button type="button" className="icon-button" title={t('PR 列表', 'PR list')} aria-label={t('PR 列表', 'PR list')} disabled={disabled}
     onClick={() => { props.onNavigate(); setShowCreate(false); setSelected(undefined); }}><ChevronLeft size={18}/></button>;
-  return <section className="github-stack">
+  return <section ref={pane} className={`github-stack github-pulls${split ? ' is-split' : ''}`}>
     {showCreate && <div className="github-row">{back}<h3>{t('新建草稿 PR', 'New draft PR')}</h3></div>}
-    {listing && <div className="github-row">
+    {(listing || split) && <section className="github-stack github-pr-list" aria-label={t('PR 列表', 'PR list')}>
+      <div className="github-row">
+        <h3 className="github-grow">{t('拉取请求', 'Pull requests')}</h3>
+        <RefreshButton t={t} disabled={pulls.loading} onClick={pulls.reload}/>
+        <button type="button" className="github-button is-primary" disabled={disabled} aria-label={t('新建草稿 PR', 'New draft PR')}
+          title={t('新建草稿 PR', 'New draft PR')} onClick={() => { props.onNavigate(); setSelected(undefined); setShowCreate(true); }}>
+          <Plus size={15}/>{!split && t('新建草稿 PR', 'New draft PR')}
+        </button>
+      </div>
       <form className="github-row github-grow" onSubmit={event => {
         event.preventDefault(); if (Number.isSafeInteger(Number(number)) && Number(number) > 0) openPull(Number(number));
       }}>
@@ -141,27 +158,25 @@ export function GitHubPulls(props: GitHubFormProps & {
           <input type="number" min={1} step={1} value={number} required aria-label={t('PR 编号', 'PR number')}
             placeholder={t('PR 编号', 'PR number')} onChange={event => setNumber(event.target.value)}/>
         </label>
-        <button type="submit" className="github-button">{t('查询 PR', 'Look up PR')}</button>
+        <button type="submit" className="icon-button" aria-label={t('查询 PR', 'Look up PR')} title={t('查询 PR', 'Look up PR')}><Search size={16}/></button>
       </form>
-      <RefreshButton t={t} disabled={pulls.loading} onClick={pulls.reload}/>
-      <button type="button" className="github-button is-primary" disabled={disabled} onClick={() => setShowCreate(true)}>{t('新建草稿 PR', 'New draft PR')}</button>
-    </div>}
-    <div hidden={!showCreate}><GitHubPullCreate {...props}/></div>
-    {selected && <GitHubPullDetail key={`${selected.number}:${selected.headSha ?? ''}`} {...props} selected={selected} back={back} repository={props.status.repository}/>}
-    {listing && <>
     <ReadFeedback reading={pulls} t={t}/>
     {pulls.value?.items.length === 0 && <p className="github-muted">{t('此页无 PR。', 'No pull requests on this page.')}</p>}
     {pulls.value && <>
-      <ul className="github-item-list">{pulls.value.items.map(pull => <li key={pull.number} className="github-row">
-        <GitPullRequest size={15}/>
-        <span className="github-grow"><GitHubLink url={pull.url}>#{pull.number} {pull.title}</GitHubLink> · {pullState(pull, t)}
-          <span className="github-route github-muted"><code>{pull.headRepository && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={13}/><code>{pull.baseRef}</code></span>
-        </span>
-        <button type="button" className="github-button" onClick={() => openPull(pull.number)}>{t('评审与检查', 'Review and checks')}</button>
+      <ul className="github-item-list">{pulls.value.items.map(pull => <li key={pull.number}>
+        <button type="button" className="github-pr-entry" aria-current={selected?.number === pull.number ? 'page' : undefined}
+          disabled={disabled} onClick={() => openPull(pull.number)}>
+          <GitPullRequest size={16}/><strong>{pull.title}</strong>
+          <span>#{pull.number} · {pullState(pull, t)} · @{pull.author}</span>
+          <span className="github-route"><code>{pull.headRepository && pull.headRepository !== props.status.repository && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={13}/><code>{pull.baseRef}</code></span>
+        </button>
+        {!split && <GitHubLink url={pull.url}>{t('在 GitHub 打开', 'Open on GitHub')}</GitHubLink>}
       </li>)}</ul>
       <Pagination page={page} result={pulls.value} setPage={setPage} t={t}/>
     </>}
-    </>}
+    </section>}
+    <div hidden={!showCreate}><GitHubPullCreate {...props}/></div>
+    {selected && <GitHubPullDetail key={`${selected.number}:${selected.headSha ?? ''}`} {...props} selected={selected} back={back} repository={props.status.repository}/>}
   </section>;
 }
 

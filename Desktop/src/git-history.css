@@ -19,6 +19,7 @@
 }
 .git-history-viewport {
   min-width: 0;
+  max-height: clamp(282px, 45dvh, 438px);
   padding: 4px 12px 10px;
   overflow: auto;
   scrollbar-width: none;

@@ -28,7 +28,7 @@ export function GitHistory({ scope, language, refresh, layout, onError, currentH
   const [selected, setSelected] = useState('');
   const sequence = useRef(0);
   const viewport = useRef<HTMLDivElement>(null);
-  const pan = useRef<{ pointer: number; x: number; left: number } | null>(null);
+  const pan = useRef<{ pointer: number; x: number; y: number; left: number; top: number } | null>(null);
   const scrollTo = useRef<number | 'end'>('end');
   const commits = history?.commits;
   useEffect(() => {
@@ -54,15 +54,27 @@ export function GitHistory({ scope, language, refresh, layout, onError, currentH
     element.scrollLeft = scrollTo.current === 'end'
       ? element.scrollWidth : element.scrollWidth - element.clientWidth - scrollTo.current;
     const observer = new ResizeObserver(() => {
-      element.toggleAttribute('data-pannable', element.scrollWidth > element.clientWidth);
+      element.toggleAttribute('data-pannable', element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight);
     });
     observer.observe(element);
+    if (element.firstElementChild) observer.observe(element.firstElementChild);
     return () => {
       observer.disconnect();
       pan.current = null;
       element.removeAttribute('data-panning');
     };
   }, [commits, mode]);
+
+  // Appending older commits preserves the first entry and the user's vertical position.
+  const newest = commits?.[0];
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element || !newest) return;
+    const head = element.querySelector<HTMLElement>('[aria-current="location"]');
+    if (head && head.getBoundingClientRect().bottom > element.getBoundingClientRect().bottom) {
+      element.scrollTop = head.offsetTop - (element.clientHeight - head.offsetHeight) / 2;
+    }
+  }, [newest, mode]);
 
   async function more() {
     const desktop = window.desktop;
@@ -91,18 +103,19 @@ export function GitHistory({ scope, language, refresh, layout, onError, currentH
     {history?.truncated && !history.next && <p role="status">{t('已达到历史浏览上限。', 'History browsing limit reached.')}</p>}
     {!commits?.length && !error && <p role="status">{busy ? t('正在读取历史…', 'Reading history…') : t('尚无提交。', 'No commits yet.')}</p>}
     {commits && commits.length > 0 && (mode === 'graph'
-      ? <div className="git-history-viewport" ref={viewport} tabIndex={0} aria-label={t('从左到右浏览开发图', 'Browse development graph from left to right')}
+      ? <div className="git-history-viewport" ref={viewport} tabIndex={0} aria-label={t('浏览开发图', 'Browse development graph')}
         onPointerDown={event => {
           const el = event.currentTarget;
           if (event.pointerType === 'touch' || !event.isPrimary || event.button !== 0 || pan.current
-            || el.scrollWidth <= el.clientWidth || (event.target as Element).closest('.git-history-node')) return;
+            || !el.hasAttribute('data-pannable') || (event.target as Element).closest('.git-history-node')) return;
           el.setPointerCapture(event.pointerId);
-          pan.current = { pointer: event.pointerId, x: event.clientX, left: el.scrollLeft };
+          pan.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, left: el.scrollLeft, top: el.scrollTop };
           el.setAttribute('data-panning', '');
         }}
         onPointerMove={event => {
           const start = pan.current;
-          if (start?.pointer === event.pointerId) event.currentTarget.scrollLeft = start.left + start.x - event.clientX;
+          if (start?.pointer !== event.pointerId) return;
+          event.currentTarget.scrollTo(start.left + start.x - event.clientX, start.top + start.y - event.clientY);
         }}
         onLostPointerCapture={event => {
           if (pan.current?.pointer !== event.pointerId) return;

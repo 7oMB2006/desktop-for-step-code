@@ -304,7 +304,7 @@ try {
   phase = 'development graph selects exact commit and diff';
   await panel.getByRole('button', { name: 'History', exact: true }).click();
   const history = panel.getByRole('region', { name: 'Development history', exact: true });
-  const graph = history.getByLabel('Browse development graph from left to right', { exact: true });
+  const graph = history.getByLabel('Browse development graph', { exact: true });
   const details = history.locator('.git-history-details');
   const checkoutHead = await git('rev-parse', 'HEAD');
   assert.equal(checkoutHead, head);
@@ -364,6 +364,31 @@ try {
   await details.getByRole('button', { name: /previous\.txt/ }).click();
   await details.locator('.turn-diff-table').getByText('new staging during approval', { exact: true }).waitFor();
   checks.push('the graph defaults to the real checkout HEAD before clicks, selects both commits by SHA, and opens the reviewed commit diff');
+  phase = 'overlapping branches pan within the bounded graph';
+  await panel.getByRole('button', { name: 'Branches & sync', exact: true }).click();
+  const tree = await git('rev-parse', `${baseline}^{tree}`);
+  for (let index = 0; index < 8; index++) {
+    const tip = await git('commit-tree', tree, '-p', baseline, '-m', `Parallel topic ${index}`);
+    await git('branch', `pan-${index}`, tip);
+  }
+  await panel.getByRole('button', { name: 'History', exact: true }).click();
+  await graph.getByText('pan-7', { exact: true }).waitFor();
+  await graph.scrollIntoViewIfNeeded();
+  const tall = await graph.boundingBox();
+  assert.ok(tall.height <= 438);
+  const start = await graph.evaluate(el => {
+    el.scrollTo(0, 0);
+    return { overflow: el.scrollHeight - el.clientHeight, top: el.getBoundingClientRect().top };
+  });
+  assert.ok(start.overflow > 120);
+  await page.mouse.move(tall.x + 180, tall.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(tall.x + 100, tall.y - 110, { steps: 6 });
+  await page.mouse.up();
+  const moved = await graph.evaluate(el => [el.scrollLeft, el.scrollTop, el.getBoundingClientRect().top]);
+  assert.deepEqual(moved, [80, 120, start.top]);
+  await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
+  checks.push('overlapping branches pan diagonally without moving the panel or changing the selection');
   assert.deepEqual(errors, []);
   await writeFile('test-results/git-workbench.json', JSON.stringify({ checks, errors, baseline, head }, null, 2));
   console.log(`Git workbench acceptance: ${checks.length} scenarios passed`);

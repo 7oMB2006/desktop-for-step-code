@@ -71,9 +71,10 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
     case 'TAG_PROTECTION_UNVERIFIED': return t('无法验证此 tag 禁止更新和删除的 GitHub 仓库规则。', 'GitHub repository rules protecting this tag against updates and deletion could not be verified.');
     case 'STALE': return t('预览已失效，请重新读取目标并生成预览。', 'The preview expired. Reload the target and prepare the action again.');
     case 'PENDING_VERIFICATION': return t('上次操作的结果待核对。请检查操作记录。', 'An earlier operation needs verification. Check the activity records.');
-    case 'REVIEW_REQUIRED': return t('合并前需要对当前 head 的有效批准。', 'Merging requires a valid approval for the current head.');
+    case 'REVIEW_REQUIRED': return t('GitHub 要求完成评审后才能合并。', 'GitHub requires a review before merging.');
+    case 'CHANGES_REQUESTED': return t('评审者已要求修改，请处理后重新评审。', 'A reviewer requested changes. Resolve them and request another review.');
     case 'MERGE_NOT_READY': return t('GitHub 目前未将此 PR 标记为可合并。', 'GitHub has not marked this PR as mergeable.');
-    case 'REVIEW_UNVERIFIED': return t('未能核实当前 head 的完整评审记录。', 'The full review history for the current head could not be verified.');
+    case 'REVIEW_UNVERIFIED': return t('未能核实 GitHub 的评审要求。', 'Could not verify GitHub review requirements.');
     case 'ALREADY_EXISTS': return t('同一目标已有记录。请刷新并检查。', 'A record already exists for this target. Refresh to inspect it.');
     case 'ASSET_CHANGED': return t('附件已变化或选择已过期。请重新选择文件。', 'The asset changed or the selection expired. Choose the file again.');
     case 'ASSET_NAME_UNSUPPORTED': return t('附件名称不符合上传要求。请用字母、数字、空格、点、下划线或连字符。', 'The asset name is unsupported. Use letters, numbers, spaces, dots, underscores, or hyphens.');

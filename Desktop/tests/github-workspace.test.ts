@@ -208,19 +208,29 @@ test('journals before a mutation and uses reads to resolve an uncertain result a
   assert.equal(writes, 1);
 });
 
-test('merge uses current accepted review and sends expected SHA', async t => {
+function mergePolicyResponse(overrides: Record<string, unknown> = {}) {
+  return Response.json({ data: { repository: { nameWithOwner: 'octo/test', pullRequest: {
+    number: 2, state: 'OPEN', isDraft: false, headRefOid: head, baseRefName: 'main', baseRefOid: base,
+    reviewDecision: null, mergeStateStatus: 'CLEAN', ...overrides,
+  } } } });
+}
+
+test('merge follows GitHub review policy, rechecks on confirmation and permits no required review', async t => {
   const f = await fixture(t);
   await f.connect();
-  let reviewHead = next;
+  let policy: Record<string, unknown> = {};
   f.controls.request = async (url, method, body) => {
     if (url.pathname === `${prefix}/pulls/2`) return Response.json({
       id: 10, number: 2, title: 'Change', state: 'open', draft: false, mergeable: true,
       head: { sha: head, ref: 'feature', repo: { full_name: 'octo/test' } },
       base: { sha: base, ref: 'main', repo: { full_name: 'octo/test' } },
     });
-    if (url.pathname === `${prefix}/pulls/2/reviews`) return Response.json([
-      { id: 333, commit_id: reviewHead, state: 'APPROVED', user: { id: 55 } },
-    ]);
+    if (url.pathname === '/graphql') {
+      const graph = body as { query: string; variables: Record<string, unknown> };
+      assert.match(graph.query, /^query PullMergePolicy/u);
+      assert.deepEqual(graph.variables, { owner: 'octo', name: 'test', number: 2 });
+      return mergePolicyResponse(policy);
+    }
     if (url.pathname === `${prefix}/branches/main`) return Response.json({ name: 'main', commit: { sha: base }, protected: false });
     if (url.pathname === `${prefix}/rules/branches/main`) return Response.json([]);
     if (url.pathname === `${prefix}/pulls/2/merge`) {
@@ -232,11 +242,25 @@ test('merge uses current accepted review and sends expected SHA', async t => {
   const mutation = { kind: 'pull-merge', number: 2, headSha: head, method: 'squash' } as const;
   const prepare = () => f.service.githubPrepare({ scope, mutation }, owner);
   const confirm = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
-  await assert.rejects(prepare(), { code: 'REVIEW_REQUIRED' });
-  reviewHead = head;
-  f.controls.confirm = async () => { reviewHead = next; return true; };
+  for (const [override, code] of [
+    [{ reviewDecision: 'REVIEW_REQUIRED', mergeStateStatus: 'BLOCKED' }, 'REVIEW_REQUIRED'],
+    [{ reviewDecision: 'CHANGES_REQUESTED' }, 'CHANGES_REQUESTED'],
+    [{ reviewDecision: undefined }, 'REVIEW_UNVERIFIED'],
+    [{ mergeStateStatus: 'UNKNOWN' }, 'MERGE_NOT_READY'],
+    [{ reviewDecision: 'APPROVED', mergeStateStatus: 'BLOCKED' }, 'MERGE_NOT_READY'],
+    [{ headRefOid: next }, 'HEAD_CHANGED'],
+    [{ baseRefOid: next }, 'BASE_CHANGED'],
+  ] as const) {
+    policy = override;
+    await assert.rejects(prepare(), { code });
+  }
+  policy = {};
+  f.controls.confirm = async () => { policy = { reviewDecision: 'REVIEW_REQUIRED' }; return true; };
   await assert.rejects(confirm(await prepare()), { code: 'REVIEW_REQUIRED' });
-  reviewHead = head;
+  policy = { reviewDecision: 'APPROVED' };
+  f.controls.confirm = async () => { policy = {}; return true; };
+  await assert.rejects(confirm(await prepare()), { code: 'STALE' });
+  assert.equal(f.requests.filter(x => x.method === 'PUT').length, 0);
   f.controls.confirm = async () => true;
   const preview = await prepare();
   assert.equal(preview.requiredChecks?.state, 'none');
@@ -324,7 +348,6 @@ test('required CI is pinned into merge approval and changes during native confir
       head: { sha: head, ref: 'feature', repo: { full_name: 'octo/test' } },
       base: { sha: base, ref: 'main', repo: { full_name: 'octo/test' } },
     });
-    if (path === `${prefix}/pulls/2/reviews`) return Response.json([{ id: 333, commit_id: head, state: 'APPROVED', user: { id: 55 } }]);
     if (path === `${prefix}/branches/main`) return Response.json({ name: 'main', commit: { sha: base }, protected: false });
     if (path === `${prefix}/rules/branches/main`) return mode.value === 'forbidden' ? new Response(null, { status: 403 }) : Response.json([
       { type: 'required_status_checks', ruleset_id: 8,
@@ -333,6 +356,7 @@ test('required CI is pinned into merge approval and changes during native confir
     if (path === '/graphql') {
       assert.equal(method, 'POST');
       const graph = body as { query: string; variables: Record<string, unknown> };
+      if (graph.query.startsWith('query PullMergePolicy')) return mergePolicyResponse({ reviewDecision: 'APPROVED' });
       assert.match(graph.query, /^query RequiredPullChecks/u);
       assert.equal(graph.variables.head, head);
       assert.equal(graph.variables.number, 2);

@@ -432,7 +432,7 @@ function GitHubPullActions({ pull, language, disabled, prepare, requiredChecksPa
         </DisclosureSelect>
       </label>
       <p className="github-muted">{requiredChecksPassing
-        ? t('宿主会在发送合并前复核当前评审和所需检查。', 'DFSC rechecks the current review and required checks before sending the merge.')
+        ? t('合并前会按 GitHub 仓库规则复核评审要求和必需检查。', 'DFSC rechecks the repository’s review requirements and required checks before merging.')
         : t('必需检查通过，或核实目标分支未配置必需检查后，即可预览合并。', 'Preview the merge after required checks pass or DFSC verifies that the base branch has none.')}</p>
       {requiredChecksPassing ? <PrepareButton t={t} disabled={disabled}/>
         : <div className="github-row"><RefreshButton t={t} disabled={disabled} onClick={onRefreshChecks}/></div>}

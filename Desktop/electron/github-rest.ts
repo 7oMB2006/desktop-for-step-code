@@ -366,7 +366,28 @@ export function githubTransport(request = fetch) {
         statuses: statuses.data, statusesUnavailable: statuses.code,
       } satisfies GitHubPullDetails;
     }
-    return { slug, web, get, change, upload, page, all, read, rawPull, rawRelease, rawJob, attemptJobs, tagCommit, requiredChecks };
+    async function mergePolicy(number: number, head: string, base: GitHubRow) {
+      const data = await graph(token, `query PullMergePolicy($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) {
+          nameWithOwner
+          pullRequest(number: $number) {
+            number state isDraft headRefOid baseRefName baseRefOid reviewDecision mergeStateStatus
+          }
+        }
+      }`, { owner, name, number });
+      const repo = row(data.repository), pr = row(repo.pullRequest);
+      if (repo.nameWithOwner !== slug || pr.number !== number) return fail('REPOSITORY_CHANGED');
+      if (pr.headRefOid !== head) return fail('HEAD_CHANGED');
+      if (pr.baseRefName !== base.ref || pr.baseRefOid !== base.sha) return fail('BASE_CHANGED');
+      if (pr.reviewDecision === 'REVIEW_REQUIRED') return fail('REVIEW_REQUIRED');
+      if (pr.reviewDecision === 'CHANGES_REQUESTED') return fail('CHANGES_REQUESTED');
+      // An explicit null is valid for a PR without a required review. Missing data is not.
+      if (pr.reviewDecision !== null && pr.reviewDecision !== 'APPROVED') return fail('REVIEW_UNVERIFIED');
+      if (pr.state !== 'OPEN' || pr.isDraft !== false || typeof pr.mergeStateStatus !== 'string'
+        || !['CLEAN', 'UNSTABLE', 'HAS_HOOKS'].includes(pr.mergeStateStatus)) return fail('MERGE_NOT_READY');
+      return [pr.reviewDecision, pr.mergeStateStatus];
+    }
+    return { slug, web, get, change, upload, page, all, read, rawPull, rawRelease, rawJob, attemptJobs, tagCommit, requiredChecks, mergePolicy };
   }
   return { actor, repository, graph };
 }

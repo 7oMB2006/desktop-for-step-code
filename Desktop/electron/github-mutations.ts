@@ -153,19 +153,6 @@ async function protectedTag(client: GitHubRemoteClient, tag: string) {
   }
   return fail('TAG_PROTECTION_UNVERIFIED');
 }
-async function sameReviewHead(client: GitHubRemoteClient, number: number, head: string) {
-  const reviews = await client.all(`/pulls/${number}/reviews`, item => item);
-  if (!reviews.complete) return fail('REVIEW_UNVERIFIED');
-  const effective = new Map<number, GitHubRow>();
-  for (const review of reviews.items) {
-    if (review.state !== 'COMMENTED' && review.state !== 'PENDING' && review.user)
-      effective.set(userId(review.user), review);
-  }
-  const approvals = [...effective.values()].filter(review => review.state === 'APPROVED' && review.commit_id === head);
-  if (!approvals.length || [...effective.values()].some(review => review.state === 'CHANGES_REQUESTED'))
-    return fail('REVIEW_REQUIRED');
-  return approvals.map(approval => id(approval.id));
-}
 async function branchSha(client: GitHubRemoteClient, branch: string) {
   const ref = row(await client.get(`/git/ref/heads/${segment(branch)}`));
   const object = row(ref.object);
@@ -247,13 +234,12 @@ export async function prepareMutation(client: GitHubRemoteClient, mutation: GitH
       }
       case 'pull-merge': {
         if (pull.draft !== false || pull.mergeable !== true) return fail('MERGE_NOT_READY');
-        const [approvals, ci] = await Promise.all([
-          sameReviewHead(client, number, headSha), client.requiredChecks(pull),
-        ]);
+        const ci = await client.requiredChecks(pull);
         if (ci.summary.state === 'pending') return fail('REQUIRED_CHECKS_PENDING');
         if (ci.summary.state === 'failed') return fail('REQUIRED_CHECKS_FAILED');
         if (ci.summary.state === 'unverified' || !ci.evidence) return fail('REQUIRED_CHECKS_UNVERIFIED');
-        return { target, lock, snapshot: hash([...original, approvals, ci.evidence]), lines: [...lines, mutation.method],
+        const policy = await client.mergePolicy(number, headSha, base);
+        return { target, lock, snapshot: hash([...original, policy, ci.evidence]), lines: [...lines, mutation.method],
           requiredChecks: ci.summary,
           wire: rest('PUT', `${path}/merge`, { sha: headSha, merge_method: mutation.method }),
           evidence: { kind: 'merge', number, headSha } };

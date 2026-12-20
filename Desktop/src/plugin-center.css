@@ -404,7 +404,7 @@
 .pc-disclosure > summary > small { margin-left: auto; font-size: 10px; }
 .pc-disclosure-content { padding: 18px 4px 6px; }
 .pc-checkbox { display: flex; gap: 8px; align-items: center; font-size: 11px; margin: 3px 0 8px; }
-.pc-checkbox input { accent-color: var(--primary); width: 14px; height: 14px; }
+.pc-checkbox input, .pc-local-watch input { accent-color: var(--primary); width: 14px; height: 14px; }
 .pc-detail-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--border); padding: 10px 4px 12px; flex-shrink: 0; }
 .pc-detail-footer > div:last-child { display: flex; gap: 7px; align-items: center; }
 .pc-detail-footer button { font-size: 11px; }
@@ -486,6 +486,13 @@
 .pc-sources { padding: 8px 4px; }
 .pc-sources > .pc-section-title { margin-bottom: 20px; }
 .pc-sources .pc-section-title button { font-size: 12px; }
+.pc-sources .pc-local-actions { flex-wrap: wrap; justify-content: flex-start; gap: 8px; border-bottom: 1px solid var(--border); padding: 4px 0 20px; }
+.pc-local-actions h3 { margin-right: auto; }
+.pc-local-watch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); padding: 4px; margin: 0; }
+.pc-local-watch input[type="checkbox"] { flex: 0 0 14px; margin: 0; padding: 0; }
+.pc-source-row:has(.pc-local-watch) { flex-wrap: wrap; }
+.pc-source-row:has(.pc-local-watch) > div { min-width: min(180px, 75%); overflow-wrap: anywhere; }
+.pc-source-row > button:not(.icon-button) { font-size: 12px; }
 .pc-source-row { display: flex; align-items: center; gap: 15px; border-bottom: 1px solid var(--border); padding: 22px 4px; }
 .pc-source-row > svg { color: var(--muted); }
 .pc-source-row > div { flex: 1; min-width: 0; }
@@ -591,6 +598,8 @@
   .plugin-center .pc-detail-footer > div:last-child { flex-wrap: wrap; margin-left: auto; }
   .plugin-center .pc-mode > button { min-width: 0; }
   .pc-source-row { flex-wrap: wrap; gap: 12px; }
+  .pc-source-row:has(.pc-local-watch) { column-gap: 6px; }
+  .pc-local-watch { padding-inline: 0; }
   .pc-source-row > div { flex-basis: calc(100% - 44px); }
   .pc-source-row > .pc-status { margin-left: 35px; }
   .pc-source-row > :is(.pc-community-add, .pc-community-added) { margin-left: 32px; }

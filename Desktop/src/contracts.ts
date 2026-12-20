@@ -402,6 +402,11 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   savedChannel(action: 'activate' | 'forget', revision: string): Promise<import('./account-remote').AccountChangeResult>;
   cancelLogin(): Promise<void>;
   logout(): Promise<import('./account-remote').AccountChangeResult>;
+  deviceStorage(): Promise<import('./device-storage').DeviceStorageSnapshot>;
+  deviceStorageLocations(): Promise<import('./device-storage').StorageLocations>;
+  openStorageLocation(id: import('./device-storage').StorageLocation): Promise<import('./device-storage').DeviceStorageFolderResult>;
+  clearDeviceStorage(id: import('./device-storage').DeviceStorageCleanupId): Promise<import('./device-storage').DeviceStorageCleanupResult>;
+  openDeviceStorageFolder(id: import('./device-storage').DeviceStorageFolderId): Promise<import('./device-storage').DeviceStorageFolderResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
   preferences(patch: Partial<Preferences> & { modelFavorite?: import('./model-favorites').ModelFavoriteChange }): Promise<Preferences>;
   images(): Promise<Content[]>;

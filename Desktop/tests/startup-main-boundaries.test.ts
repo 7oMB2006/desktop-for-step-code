@@ -548,7 +548,7 @@ function rendererHandoffFixture() {
     const setNavigationTarget = value => { state.target = value; };
     const setLoading = value => { state.loading = value; };
     const cancelFirstSend = () => { state.sendsCancelled++; };
-    const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {};
+    const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUtilityView = () => {}, setScheduledOpen = () => {};
     const setSitesOpen = value => { state.sitesOpen = value; };
     const setSshOpen = value => { state.sshOpen = value; };
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};

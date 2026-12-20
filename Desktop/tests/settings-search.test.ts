@@ -3,6 +3,8 @@ import test from 'node:test';
 import { searchSettings, type SettingsCategory } from '../src/settings-search';
 
 const categories: readonly SettingsCategory[] = [
+  ['browser', '内置浏览器', 'Built-in browser'],
+  ['device-storage', '设备存储', 'Device storage'],
   ['general', '通用', 'General'], ['appearance', '外观', 'Appearance'],
   ['mcp', 'MCP', 'MCP'], ['account', '账户', 'Account'],
   ['hooks', 'Hooks', 'Hooks'],
@@ -38,6 +40,19 @@ test('locates Hook rules, project import and activity across languages', () => {
   assert.equal(searchSettings('工具进度', categories, 'en')[0]?.anchor, 'hook-rules');
   assert.equal(searchSettings('导入项目 Hooks', categories, 'en')[0]?.anchor, 'hook-import');
   assert.equal(searchSettings('Hook activity', categories, 'zh')[0]?.anchor, 'hook-runs');
+});
+
+test('finds the standalone Device storage entry without a duplicate General option', () => {
+  for (const query of ['设备存储', '存储', '本机数据', '缓存', '清理', '缓存清理', '清理缓存', 'Device storage', 'storage', 'cache', 'cleanup']) {
+    const results = searchSettings(query, categories, 'zh');
+    assert.equal(results[0]?.category, 'device-storage', query);
+    assert.equal(results[0]?.anchor, '', query);
+    assert.equal(results.filter(result => result.label === '设备存储').length, 1, query);
+  }
+  const englishCategories = categories.map(([id, zh, en]) => [id, en, zh] as const);
+  assert.equal(searchSettings('设备存储', englishCategories, 'en')[0]?.label, 'Device storage');
+  assert.deepEqual(searchSettings('storage', categories, 'zh').map(({ category, anchor }) => [category, anchor]),
+    [['device-storage', ''], ['browser', 'browser-profiles']]);
 });
 
 test('matches categories without dumping every setting under that category', () => {

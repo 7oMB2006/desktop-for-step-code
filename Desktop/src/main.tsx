@@ -3,6 +3,7 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
+import { DeviceStoragePanel } from './DeviceStoragePanel';
 import { RuntimeTasksView } from './RuntimeTasksView';
 import { runtimeExecutionSetting, searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
@@ -14,7 +15,7 @@ import { SshWorkspace } from './SshWorkspace';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, MessageCircleQuestion, Plug, Route, Server, Zap } from 'lucide-react';
+import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Server, Zap } from 'lucide-react';
 import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -205,6 +206,7 @@ import type { QuitReviewState } from './quit-confirmation';
 const bridge = window.desktop;
 const isMini = bridge?.surface === 'mini';
 document.documentElement.dataset.windowSurface = bridge?.surface ?? 'main';
+type UtilityView = 'usage' | 'tasks' | 'device-storage';
 registerPluginThemes(window.desktopTheme?.themePacks ?? []);
 // Seed the placeholder with the main-process-resolved theme so the first React
 // write matches the bootstrap instead of flipping to a system guess before the
@@ -504,8 +506,9 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [settingsClosing, setSettingsClosing] = useState(false);
-  const [usageOpen, setUsageOpen] = useState(false);
-  const [runtimeTasksOpen, setRuntimeTasksOpen] = useState(false);
+  const [utilityView, setUtilityView] = useState<UtilityView | null>(null);
+  const [storageFocusRequest, setStorageFocusRequest] = useState(0);
+  const utilityViewOpen = utilityView !== null;
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [sshOpen, setSshOpen] = useState(false);
@@ -1150,9 +1153,9 @@ function App() {
   useLayoutEffect(followLayout, [navigationTarget, followLayout]);
   const sidebarVisible = compactSidebar ? compactSidebarOpen : sidebar;
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
-    && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || usageOpen || remoteOpen || sshOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
+    && !sitesOpen && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !utilityViewOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || utilityViewOpen || remoteOpen || sshOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
     ? null : navigationTarget ? navigationSummary ? 'summary' : null
       : rightPanel === 'plugin-sidebar' && !selectedPluginSidebar ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
@@ -1160,21 +1163,21 @@ function App() {
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
     (visibleRightPanel === 'context' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
       || visibleRightPanel === 'plugin-sidebar' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
-  const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !sitesOpen && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
-    ? bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
+  const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !utilityViewOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
+    ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
   useEffect(() => {
     if (workflowCatalogRequest && (workflowCatalogRequest.runtimeId !== data.runtimeId
       || workflowCatalogRequest.sessionId !== data.state?.sessionId || navigationTarget || settingsOpen
-      || usageOpen || remoteOpen || sshOpen || scheduledOpen || pluginsOpen || fulltextOpen || inspectorExpanded || removeProject || requests.length)) {
+      || utilityViewOpen || remoteOpen || sshOpen || scheduledOpen || pluginsOpen || fulltextOpen || inspectorExpanded || removeProject || requests.length)) {
       setWorkflowCatalogRequest(null);
     }
   }, [workflowCatalogRequest, data.runtimeId, data.state?.sessionId, navigationTarget, settingsOpen,
-    usageOpen, remoteOpen, sshOpen, scheduledOpen, pluginsOpen, fulltextOpen, inspectorExpanded, removeProject, requests.length]);
+    utilityViewOpen, remoteOpen, sshOpen, scheduledOpen, pluginsOpen, fulltextOpen, inspectorExpanded, removeProject, requests.length]);
   useEffect(() => {
     if (bottomTerminalExpanded || sshOpen) return;
-    if (!usageOpen && expandedRightPanel && (expandedRightPanel !== visibleRightPanel || details)) setExpandedRightPanel(null);
-  }, [expandedRightPanel, visibleRightPanel, details, usageOpen, bottomTerminalExpanded, sshOpen]);
+    if (!utilityViewOpen && expandedRightPanel && (expandedRightPanel !== visibleRightPanel || details)) setExpandedRightPanel(null);
+  }, [expandedRightPanel, visibleRightPanel, details, utilityViewOpen, bottomTerminalExpanded, sshOpen]);
   useLayoutEffect(() => {
     const app = appLayout.current;
     if (!app) return;
@@ -1537,7 +1540,7 @@ function App() {
     setPluginsOpen(false);
     setFulltextOpen(false);
     setSearchLocation(undefined);
-    setUsageOpen(false);
+    setUtilityView(null);
     if (!cronRuntimeId) setScheduledOpen(false);
     if (!bridge || switching.current && !navigationPending.current) return false;
     if (!cronRuntimeId && !navigationPending.current && session.id === view.current.sessionId && data.status === 'connected') return true;
@@ -1697,7 +1700,7 @@ function App() {
         if (event.restorePresentation) pendingPresentationRestores.current++;
         if (!isMini && event.restorePresentation) {
           finishSettingsClose();
-          setSshOpen(false); setSitesOpen(false); setRemoteOpen(false); setUsageOpen(false); setScheduledOpen(false);
+          setSshOpen(false); setSitesOpen(false); setRemoteOpen(false); setUtilityView(null); setScheduledOpen(false);
           setPluginsOpen(false); setFulltextOpen(false); setDetails(''); setExpandedRightPanel(null);
         }
         void run(async () => {
@@ -2087,8 +2090,11 @@ function App() {
     setDetails('');
     setRightPanel('browser');
   };
-  const openUsage = () => {
-    if (isMini) { void run(() => handoff('usage')); return; }
+  const openUtilityView = (target: UtilityView) => {
+    if (isMini) {
+      if (target === 'usage') void run(() => handoff('usage'));
+      return;
+    }
     setSshOpen(false);
     setRemoteOpen(false);
     setSitesOpen(false);
@@ -2096,34 +2102,35 @@ function App() {
     finishSettingsClose();
     setPluginsOpen(false);
     setScheduledOpen(false);
-    setRuntimeTasksOpen(false); setUsageOpen(true);
+    setUtilityView(target);
     setCompactSidebarOpen(false);
   };
-  const openRuntimeTasks = () => {
-    if (!bridge || isMini) return;
-    openUsage();
-    setRuntimeTasksOpen(true);
+  const openUsage = () => openUtilityView('usage');
+  const openRuntimeTasks = () => { if (bridge) openUtilityView('tasks'); };
+  const openDeviceStorage = () => {
+    setStorageFocusRequest(n => n + 1);
+    openUtilityView('device-storage');
   };
   const openSites = () => {
     if (!bridge || isMini || navigationPending.current || switching.current) return;
-    setSshOpen(false); finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false); setRemoteOpen(false);
+    setSshOpen(false); finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false); setPluginsOpen(false); setRemoteOpen(false);
     setExpandedRightPanel(null); setCompactSidebarOpen(false); setSitesOpen(true);
   };
   const openScheduled = () => {
     if (isMini) { void run(() => handoff('cron')); return; }
     if (!bridge) return;
     setSshOpen(false); setRemoteOpen(false); setSitesOpen(false);
-    setFulltextOpen(false); setUsageOpen(false); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
+    setFulltextOpen(false); setUtilityView(null); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
     setScheduledOpen(true); setCompactSidebarOpen(false);
   };
   const openRemote = (pluginSessionId?: string) => {
     setSshOpen(false); setSitesOpen(false);
-    finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false); setPluginsOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemotePluginSession(pluginSessionId); setRemoteOpen(true);
   };
   const openSsh = () => {
     if (!bridge?.ssh || isMini) return;
-    finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false);
     setPluginsOpen(false); setRemoteOpen(false); setSitesOpen(false); setCompactSidebarOpen(false); setContextMenu(null);
     setSshVisited(true); setSshOpen(true);
   };
@@ -2139,7 +2146,7 @@ function App() {
     if (isMini) { void run(() => handoff('plugins', target)); return; }
     if (!bridge) return;
     setSshOpen(false); setSitesOpen(false);
-    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUtilityView(null); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     setDesktopMainId(undefined); setDesktopSideId(undefined);
     setCapabilityTarget(target); setPluginsVisited(true); setPluginsOpen(true);
@@ -2155,7 +2162,9 @@ function App() {
     ['subagents', Bot, '子代理', 'Subagents'],
     ['instructions', FileText, '全局指令', 'Global instructions'], ['general', SunMoon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Pencil, '外观', 'Appearance'],
-    ['import', ArrowRightLeft, '迁移中心', 'Migration center'], ['archived', Archive, '已归档', 'Archived'],
+    ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
+    ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
+    ['archived', Archive, '已归档', 'Archived'],
     ['about', Info, '关于', 'About'],
   ] as const;
   const searchingSettings = Boolean(settingsQuery.trim());
@@ -2165,6 +2174,7 @@ function App() {
   const selectSettingsTab = (id: string, anchor?: string) => {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
+    if (id === 'device-storage') { openDeviceStorage(); return; }
     mcpEditRequestRevision.current++;
     setCapabilityTarget(undefined);
     setTab(id);
@@ -2188,7 +2198,7 @@ function App() {
     setDesktopVisited(ids => new Set([...ids, entry.id]));
     setPluginsVisited(true);
     setSitesOpen(false);
-    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUtilityView(null); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     if (entry.desktop.surface === 'side-panel') {
       if (desktopSideId === entry.id && desktopSideOpen) { closePluginSide(); return; }
@@ -2397,7 +2407,7 @@ function App() {
     if (!navigationPending.current && !loading && local) {
       if (local.name === 'btw') {
         if (!connected || !data.runtimeId || !data.state?.sessionId || data.state.isCompacting || firstSend.current
-          || settingsOpen || usageOpen || scheduledOpen || fulltextOpen || inspectorExpanded || requests.length) {
+          || settingsOpen || utilityViewOpen || scheduledOpen || fulltextOpen || inspectorExpanded || requests.length) {
           setError(t('请在已连接的会话中发起旁问，整理上下文时暂不可用。', 'Open a connected conversation first. Side questions are unavailable during context maintenance.'));
           return;
         }
@@ -2881,14 +2891,14 @@ function App() {
     setSshOpen(false);
     setRemoteOpen(false);
     setPluginsOpen(false);
-    setUsageOpen(false);
+    setUtilityView(null);
     setScheduledOpen(false);
     await run(() => setWorkspaceExpanded(workspaceKey(path), true));
     await applySnapshot(() => bridge!.beginSession(path));
   };
   const newSession = () => {
     setSshOpen(false);
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
     const project = data.projectPath ?? data.taskWorkspace?.project;
     const workspace = project ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(project))
       : data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace;
@@ -2896,7 +2906,7 @@ function App() {
   };
   const openIndependentDraft = () => {
     if (!bridge || loading || switching.current) return;
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
     setCompactSidebarOpen(false);
     return applySnapshot(() => bridge.beginSession());
   };
@@ -2912,7 +2922,7 @@ function App() {
     ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
       onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
     : undefined;
-  const openProject = () => { setSshOpen(false); setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
+  const openProject = () => { setSshOpen(false); setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
     if (loading) return;
     setLoading(true);
@@ -2929,7 +2939,7 @@ function App() {
   const toggleTerminal = () => {
     if (sshOpen || navigationPending.current) return;
     setSitesOpen(false);
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); setFulltextOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); setFulltextOpen(false);
     setDetails('');
     if (terminalDock === 'bottom') {
       setBottomTerminalOpen(value => !value);
@@ -2940,7 +2950,7 @@ function App() {
     setSshOpen(false); setSitesOpen(false);
     fulltextAnchor.current = anchor ?? document.querySelector<HTMLButtonElement>('.window-sidebar-toggle');
     setFulltextRequest(previous => ({ id: (previous?.id ?? 0) + 1, text }));
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
     setFulltextOpen(true); setCompactSidebarOpen(false);
   };
   const keyLabel = (action: Parameters<typeof shortcutLabel>[0]) => shortcutLabel(action, bridge?.platform);
@@ -2965,7 +2975,7 @@ function App() {
     return () => window.removeEventListener('keydown', handler, true);
   });
   const feedbackAvailable = Boolean(bridge && data.runtimeId && data.state?.sessionId && !data.draftId
-    && !navigationTarget && !loading && !usageOpen && !pluginsOpen && !scheduledOpen && !remoteOpen && !sshOpen && !fulltextOpen);
+    && !navigationTarget && !loading && !utilityViewOpen && !pluginsOpen && !scheduledOpen && !remoteOpen && !sshOpen && !fulltextOpen);
   const feedbackOpen = Boolean(feedbackAvailable && feedbackTarget
     && feedbackTarget.runtimeId === data.runtimeId && feedbackTarget.sessionId === data.state?.sessionId);
   useEffect(() => { if (!feedbackOpen) setFeedbackTarget(null); }, [feedbackOpen]);
@@ -3011,7 +3021,7 @@ function App() {
       } },
     ] },
   ];
-  const railHidden = sitesOpen || scheduledOpen || usageOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen;
+  const railHidden = sitesOpen || scheduledOpen || utilityViewOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen;
   const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
     || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
@@ -3183,7 +3193,7 @@ function App() {
     }
   };
   const canQuoteDiagram = connected && !loading && !navigationTarget && !composer.conflict
-    && !scheduledOpen && !usageOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && !settingsOpen && !requests.length && !renaming;
+    && !scheduledOpen && !utilityViewOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && !settingsOpen && !requests.length && !renaming;
   const addDiagramQuote = (anchor: HTMLElement) => {
     const quote = canQuoteDiagram && !navigationPending.current && captureDiagramQuote(transcript.current, anchor);
     if (!quote) return t('\u56fe\u8868\u5df2\u4e0d\u53ef\u5f15\u7528', 'This diagram is no longer available to quote');
@@ -3197,7 +3207,7 @@ function App() {
   };
   const workflowCatalogOpen = Boolean(workflowCatalogRequest && workflowCatalogRequest.runtimeId === data.runtimeId
     && workflowCatalogRequest.sessionId === data.state?.sessionId && !navigationTarget && !settingsOpen
-    && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !inspectorExpanded && !removeProject && !requests.length);
+    && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !inspectorExpanded && !removeProject && !requests.length);
   return <CommandContextUsage.Provider value={commandContext}><CommandCatalog.Provider value={commands}><SessionReferenceTitles.Provider value={sessionReferenceTitles}><FileOpeningContext.Provider value={fileOpening}><div ref={appLayout} data-settings-open={settingsOpen || undefined} className={`app ${bridge?.platform === 'darwin' ? 'platform-macos' : ''} ${sidebarVisible ? '' : 'sidebar-hidden'} ${compactSidebar ? 'sidebar-compact' : ''} ${inspectionOpen && !details ? 'summary-open' : ''} ${summaryOverlay ? 'summary-overlay' : ''} ${inspectorExpanded ? 'inspector-expanded' : ''} ${terminalDock === 'bottom' && terminalOpen && !bottomTerminalExpanded ? 'has-bottom-terminal' : ''}`} onContextMenu={e => {
     const element = e.target as HTMLElement;
     const image = element.closest<HTMLImageElement>('img') ?? element.closest('.attachment-preview-image')?.querySelector('img');
@@ -3341,7 +3351,7 @@ function App() {
     {!isMini && <aside className="sidebar" inert={settingsOpen || Boolean(removeProject) || !sidebarVisible}>
       <div className="sidebar-identity"><img src="./StepCode.svg" width="26" height="26" alt=""/><span className="sidebar-wordmark"><img className="wordmark-light" src="./wordmark-light.png" alt="Desktop for Step Code"/><img className="wordmark-dark" src="./wordmark-dark.png" alt="Desktop for Step Code"/></span>
         {bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack)) &&
-          <StellarBrand motion={data.preferences.themeMotion !== false} paused={!sidebarVisible || settingsOpen || scheduledOpen || usageOpen}/>}
+          <StellarBrand motion={data.preferences.themeMotion !== false} paused={!sidebarVisible || settingsOpen || scheduledOpen || utilityViewOpen}/>}
       </div>
       <SidebarTaskActions selected={scheduledOpen} pluginsSelected={pluginsOpen && !desktopMainId} language={data.preferences.language} disabled={!bridge || loading} onNewSession={() => { if (bridge && !loading) void newSession(); }}
         pluginsAttention={!navigationTarget && startupNeedsAttention(data.state?.desktopStartup)}
@@ -3349,15 +3359,15 @@ function App() {
         sessionLabels={availableLabels} labelFilter={sessionLabelFilter} onLabelFilterChange={setSessionLabelFilter}
         fulltextOpen={fulltextOpen}
         onFulltextSearch={openSearch}
-        usageSelected={usageOpen && !runtimeTasksOpen} runtimeTasksSelected={usageOpen && runtimeTasksOpen}
+        usageSelected={utilityView === 'usage'} runtimeTasksSelected={utilityView === 'tasks'}
         sitesSelected={sitesOpen} onSites={() => { if (sitesOpen) { setSitesOpen(false); setCompactSidebarOpen(false); } else openSites(); }}
-        onUsage={() => { if (usageOpen && !runtimeTasksOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
-        onRuntimeTasks={() => { if (usageOpen && runtimeTasksOpen) setUsageOpen(false); else openRuntimeTasks(); }}
+        onUsage={() => { if (utilityView === 'usage') { setUtilityView(null); setCompactSidebarOpen(false); } else openUsage(); }}
+        onRuntimeTasks={() => { if (utilityView === 'tasks') setUtilityView(null); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
-        selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || sshOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
+        selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || sshOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
@@ -3489,7 +3499,7 @@ function App() {
           setError(''); setWorkspaceAttemptIssue(null);
           if (unavailableWorkspace === data.startupWorkspaceIssue) setDismissedStartupIssue(data.startupWorkspaceIssue);
         }}/>}
-      <ConversationSearchLocation active={!navigationTarget && !sitesOpen && !usageOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
+      <ConversationSearchLocation active={!navigationTarget && !sitesOpen && !utilityViewOpen && !remoteOpen && !sshOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
         location={searchLocation} requestId={searchLocateRequest} sessionId={data.state?.sessionId}
         messages={data.messages} root={transcript} language={data.preferences.language}
         onLocate={locateSearchMessage} onRetry={() => setSearchLocateRequest(value => value + 1)}
@@ -3497,9 +3507,12 @@ function App() {
           rememberView(); setFulltextReturnRequest(value => value + 1);
           setFulltextOpen(true); setCompactSidebarOpen(false);
         }} onDismiss={() => setSearchLocation(undefined)}/>
-      {usageOpen && (runtimeTasksOpen ? <RuntimeTasksView language={data.preferences.language} onBack={() => setUsageOpen(false)} currentRuntimeId={data.runtimeId}
-        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/> : <UsageOverviewPanel language={data.preferences.language} onBack={() => setUsageOpen(false)}/>)}
-      <div className="main-content" style={usageOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || usageOpen}>
+      {utilityView === 'tasks' && <RuntimeTasksView language={data.preferences.language} onBack={() => setUtilityView(null)} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/>}
+      {utilityView === 'usage' && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUtilityView(null)}/>}
+      {utilityView === 'device-storage' && <DeviceStoragePanel language={data.preferences.language}
+        focusRequest={storageFocusRequest} onBack={() => setUtilityView(null)} onManagePlugins={() => openPlugins()}/>}
+      <div className="main-content" style={utilityViewOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || utilityViewOpen}>
       <WorkflowCatalogPanel key={`${data.runtimeId ?? data.draftId}:${data.state?.sessionId}`}
         open={workflowCatalogOpen}
         requestId={workflowCatalogRequest?.id ?? 0} runtimeId={data.runtimeId} sessionId={data.state?.sessionId}
@@ -3852,10 +3865,10 @@ function App() {
     <QuoteAnnotations root={transcript} scope={quoteScope} language={data.preferences.language}
       remove={id => setQuotes(value => value.filter(item => item.id !== id))}
       focusedId={focusedQuoteId}
-      quotes={navigationTarget || settingsOpen || preview || requests.length || scheduledOpen || usageOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen ? [] : quotes}
+      quotes={navigationTarget || settingsOpen || preview || requests.length || scheduledOpen || utilityViewOpen || remoteOpen || sshOpen || pluginsOpen || fulltextOpen ? [] : quotes}
       annotate={(id, annotation) => setQuotes(value => value.map(item => item.id === id ? { ...item, annotation } : item))}/>
     <SelectionToolbar root={transcript} scope={quoteScope} language={data.preferences.language}
-      enabled={!scheduledOpen && !usageOpen && !remoteOpen && !sshOpen && !pluginsOpen && !fulltextOpen && connected && !loading && !settingsOpen && !preview && !requests.length && !renaming}
+      enabled={!scheduledOpen && !utilityViewOpen && !remoteOpen && !sshOpen && !pluginsOpen && !fulltextOpen && connected && !loading && !settingsOpen && !preview && !requests.length && !renaming}
       btwDisabled={!data.state?.sessionId || Boolean(data.state?.isCompacting) || Boolean(navigationTarget)}
       onBtw={quote => {
         if (navigationPending.current || !connected || !data.runtimeId || !data.state?.sessionId || data.state.isCompacting || firstSend.current) return false;
@@ -3887,7 +3900,7 @@ function App() {
         handleScrollIntent('backward');
         setQuotes(value => [...value, quote]); return true;
       }}/>
-    {details && !usageOpen && !remoteOpen && !sshOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
+    {details && !utilityViewOpen && !remoteOpen && !sshOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
     {!isMini && <><ConversationNavigationPanel open={visibleRightPanel === 'turns' && !details} replaced={inspectionOpen || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       overlay={!summarySpace} turns={turns} scrollRef={scroll} language={data.preferences.language} onClose={closeRightPanel}
       onSelect={index => { handleScrollIntent('backward'); scrollToTurn(scroll.current, index); if (window.innerWidth <= 900) closeRightPanel(); }}/>
@@ -3946,7 +3959,7 @@ function App() {
         setExpandedRightPanel(value === 'fullscreen' ? 'btw' : null);
       }} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'btw')} onClose={closeRightPanel}
       language={data.preferences.language} modelName={data.state?.model?.name} bridge={bridge}
-      disabled={!connected || loading || Boolean(navigationTarget) || settingsOpen || usageOpen || scheduledOpen || fulltextOpen
+      disabled={!connected || loading || Boolean(navigationTarget) || settingsOpen || utilityViewOpen || scheduledOpen || fulltextOpen
         || Boolean(removeProject) || Boolean(preview) || requests.length > 0 || Boolean(data.state?.isCompacting)}
       request={btwRequest && btwRequest.runtimeId === data.runtimeId && btwRequest.sessionId === data.state?.sessionId ? btwRequest : undefined}
       onRevealQuote={quote => {
@@ -4153,7 +4166,10 @@ function App() {
         </header>
         <div className="settings-layout">
           <nav aria-label={t('设置分类', 'Settings categories')}>{settingsCategories.map(([id, Icon, zh, en]) =>
-            <button key={id} aria-label={t(zh, en)} aria-current={tab === id ? 'page' : undefined} className={`${tab === id ? 'selected' : ''}${id === 'import' ? ' settings-group-start' : id === 'about' ? ' settings-about-tab' : ''}`} onClick={() => selectSettingsTab(id)}><Icon size={17}/>{t(zh, en)}</button>
+            <button key={id} type="button" aria-label={t(zh, en)} aria-current={tab === id ? 'page' : undefined}
+              className={`${tab === id ? 'selected' : ''}${id === 'device-storage' ? ' settings-group-start' : id === 'about' ? ' settings-about-tab' : ''}`}
+              data-tooltip={id === 'device-storage' && compactSidebar ? t(zh, en) : undefined}
+              onClick={() => selectSettingsTab(id)}><Icon size={17}/>{t(zh, en)}</button>
           )}</nav>
           {searchingSettings && <div className="settings-content settings-search-results">
             <h3 role="status">{settingsResults.length ? t(`搜索结果（${settingsResults.length}）`, `Search results (${settingsResults.length})`) : t('没有匹配的设置', 'No matching settings')}</h3>

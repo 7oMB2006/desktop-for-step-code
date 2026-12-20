@@ -1,14 +1,77 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Clock3, Folder, GitBranch } from 'lucide-react';
+import type { RepositoryWorkbenchStatus } from './contracts';
 
 type ActiveTooltip = { anchor: HTMLElement; text: string };
 
-export function AppTooltip({ loadDetail }: { loadDetail?: (anchor: HTMLElement) => Promise<string> } = {}) {
+export function sessionAge(modified: string, zh: boolean, now = Date.now()) {
+  const elapsed = now - Date.parse(modified);
+  if (!Number.isFinite(elapsed)) return '';
+  if (elapsed < 60_000) return zh ? '刚刚' : 'Just now';
+  const minutes = Math.floor(elapsed / 60_000);
+  const [amount, unit, chinese] = minutes < 60 ? [minutes, 'minute', '分钟'] as const
+    : minutes < 1440 ? [Math.floor(minutes / 60), 'hour', '小时'] as const
+    : [Math.floor(minutes / 1440), 'day', '天'] as const;
+  return zh ? `${amount} ${chinese}前` : `${amount} ${unit}${amount === 1 ? '' : 's'} ago`;
+}
+
+function SessionTooltip({ anchor, text }: ActiveTooltip) {
+  const { sessionModified, sessionLanguage, sessionProject, sessionCount, sessionPreview } = anchor.dataset;
+  const zh = sessionLanguage === 'zh';
+  const age = sessionAge(sessionModified ?? '', zh);
+  const tags = anchor.getAttribute('aria-description');
+  const count = Number(sessionCount);
+  return <>
+    <div className="session-tip-heading">
+      <strong>{text}</strong>
+      {age && <time dateTime={sessionModified}><Clock3 size={13} aria-hidden="true"/>{age}</time>}
+    </div>
+    <div className="session-tip-details">
+      <div><Folder size={14} aria-hidden="true"/><span>{sessionProject}</span></div>
+      {Number.isFinite(count) && <span>{zh ? `${count} 条消息` : `${count} message${count === 1 ? '' : 's'}`}</span>}
+    </div>
+    {tags && <div className="session-tip-extra">{tags}</div>}
+    {sessionPreview && <div className="session-tip-extra">{sessionPreview}</div>}
+  </>;
+}
+
+export function AppTooltip() {
   const [active, setActive] = useState<ActiveTooltip | null>(null);
-  const [detail, setDetail] = useState<{ owner: ActiveTooltip; text: string }>();
-  const extra = active && detail?.owner === active ? detail.text : '';
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const tooltip = useRef<HTMLDivElement>(null);
+  const session = active?.anchor.dataset.sessionModified !== undefined;
+  const project = active?.anchor.dataset.tooltipProject;
+  const [git, setGit] = useState<{ owner: ActiveTooltip; status: RepositoryWorkbenchStatus }>();
+  const status = active && git?.owner === active ? git.status : undefined;
+  const zh = active?.anchor.dataset.projectLanguage === 'zh';
+  const [revision, refresh] = useState(0);
+
+  useEffect(() => {
+    const desktop = window.desktop;
+    if (!active || !project || !desktop?.repositoryStatus) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const result = await desktop.repositoryStatus({ kind: 'project', path: project })
+        .catch(() => ({ state: 'failed' as const }));
+      if (!cancelled) setGit({ owner: active, status: result });
+    }, 220);
+    return () => { cancelled = true; clearTimeout(timer); setGit(undefined); };
+  }, [active, project]);
+
+  useEffect(() => {
+    if (!active || !session) return;
+    const update = () => refresh(value => value + 1);
+    const observer = new MutationObserver(() => {
+      const text = active.anchor.dataset.tooltip;
+      if (text !== active.text) setActive(text ? { anchor: active.anchor, text } : null);
+      else update();
+    });
+    observer.observe(active.anchor, { attributes: true, attributeFilter: ['data-tooltip', 'data-session-modified',
+      'data-session-project', 'data-session-count', 'data-session-language', 'data-session-preview', 'aria-description'] });
+    const timer = window.setInterval(update, 60_000);
+    return () => { observer.disconnect(); clearInterval(timer); };
+  }, [active, session]);
 
   useEffect(() => {
     let focusFrame = 0;
@@ -62,17 +125,6 @@ export function AppTooltip({ loadDetail }: { loadDetail?: (anchor: HTMLElement) 
     };
   }, []);
 
-  useEffect(() => {
-    if (!active || !loadDetail || !active.anchor.dataset.tooltipProject) return;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void loadDetail(active.anchor).then(text => {
-        if (!cancelled) setDetail({ owner: active, text });
-      }).catch(() => {});
-    }, 220);
-    return () => { cancelled = true; clearTimeout(timer); setDetail(undefined); };
-  }, [active, loadDetail]);
-
   useLayoutEffect(() => {
     const element = tooltip.current;
     if (!active || !element) return;
@@ -100,7 +152,25 @@ export function AppTooltip({ loadDetail }: { loadDetail?: (anchor: HTMLElement) 
   useLayoutEffect(() => {
     if (!active || !tooltip.current?.matches(':popover-open') || !active.anchor.isConnected) return;
     const anchor = active.anchor.getBoundingClientRect();
-    const box = tooltip.current.getBoundingClientRect();
+    const element = tooltip.current;
+    if (session || project) {
+      const sidebar = active.anchor.closest('.sidebar')?.getBoundingClientRect();
+      const left = (sidebar?.right ?? anchor.right) + 6;
+      const viewport = document.querySelector('.right-webcontent-track.is-open:not(.is-replaced) .right-webcontent-viewport')?.getBoundingClientRect();
+      const limit = viewport?.width && viewport.left >= anchor.right ? viewport.left : window.innerWidth;
+      element.style.maxWidth = `${Math.max(0, limit - 16)}px`;
+      const box = element.getBoundingClientRect();
+      if (left + box.width <= limit - 8) {
+        setPosition({ left, top: Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top)) });
+        return;
+      }
+      const above = anchor.top - box.height - 9;
+      setPosition({ left: Math.max(8, Math.min(anchor.left, limit - box.width - 8)),
+        top: above >= 8 ? above : Math.min(window.innerHeight - box.height - 8, anchor.bottom + 9) });
+      return;
+    }
+    element.style.removeProperty('max-width');
+    const box = element.getBoundingClientRect();
     if (active.anchor.dataset.tooltipSide === 'left') {
       const left = Math.max(8, anchor.left - box.width - 9);
       let top = Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top + (anchor.height - box.height) / 2));
@@ -117,7 +187,21 @@ export function AppTooltip({ loadDetail }: { loadDetail?: (anchor: HTMLElement) 
     const above = anchor.top - box.height - 9;
     const top = above >= 8 ? above : Math.min(window.innerHeight - box.height - 8, anchor.bottom + 9);
     setPosition({ left, top });
-  }, [active, extra]);
+  }, [active, session, project, status, revision]);
 
-  return createPortal(active && <div ref={tooltip} popover="manual" className="app-tooltip" role="tooltip" style={position ?? { left: -9999, top: -9999 }}>{active.text}{extra && <span className="app-tooltip-detail">{extra}</span>}</div>, document.body);
+  return createPortal(active && <div ref={tooltip} popover="manual" className={`app-tooltip${session || project ? ' session-tip' : ''}`}
+    role="tooltip" style={position ?? { left: -9999, top: -9999 }}>
+    {session ? <SessionTooltip {...active}/> : project ? <>
+      <div className="session-tip-heading"><strong>{active.text}</strong></div>
+      <div className="session-tip-details project-tip-path"><Folder size={14} aria-hidden="true"/><span>{project}</span></div>
+      {status && <div className="session-tip-details project-tip-git">
+        {status.state === 'ready' ? <>
+          <div><GitBranch size={14} aria-hidden="true"/><span><bdi>{status.branch ?? (zh ? '游离 HEAD' : 'Detached HEAD')}</bdi></span></div>
+          <span>{status.changedCount ? zh ? `${status.changedCount} 个文件有改动`
+            : `${status.changedCount} ${status.changedCount === 1 ? 'file' : 'files'} changed` : zh ? '无改动' : 'No changes'}</span>
+        </> : status.state === 'not-git' ? zh ? '非 Git 仓库' : 'Not a Git repository'
+          : zh ? 'Git 状态不可用' : 'Git status unavailable'}
+      </div>}
+    </> : active.text}
+  </div>, document.body);
 }

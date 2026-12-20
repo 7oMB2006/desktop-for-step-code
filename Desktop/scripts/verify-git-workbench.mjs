@@ -126,18 +126,25 @@ try {
   const commit = () => preparedDialog.getByRole('button', { name: 'Commit all staged files', exact: true }).click();
 
   phase = 'normal project entry and separate worktrees';
-  const hint = page.locator('.app-tooltip[role="tooltip"]:popover-open');
+  const hint = page.locator('.app-tooltip.session-tip[role="tooltip"]:popover-open');
+  const checkHint = async (path, branch, changes) => {
+    const tip = hint.filter({ hasText: path });
+    await tip.locator('.project-tip-git').filter({ hasText: changes }).waitFor({ timeout: 15000 });
+    assert.equal(await tip.locator('bdi').innerText(), branch);
+    await tip.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+    const box = await tip.boundingBox();
+    const sidebar = await page.locator('.sidebar').first().boundingBox();
+    assert.ok(Math.abs(box.x - sidebar.x - sidebar.width - 6) < 1);
+  };
   const projectName = path => page.getByRole('region', { name: path, exact: true }).locator('.workspace-toggle');
   await projectName(projectId).hover();
-  await hint.filter({ hasText: 'main · 3 files changed' }).waitFor({ timeout: 15000 });
-  assert.ok((await hint.innerText()).includes(projectId));
+  await checkHint(projectId, 'main', '3 files changed');
   await projectName(parallel).hover();
-  await hint.filter({ hasText: 'parallel · 1 file changed' }).waitFor({ timeout: 15000 });
-  assert.ok((await hint.innerText()).includes(parallel));
+  await checkHint(parallel, 'parallel', '1 file changed');
   await page.mouse.move(0, 0);
   await hint.waitFor({ state: 'hidden' });
   await projectName(projectId).focus();
-  await hint.filter({ hasText: 'main · 3 files changed' }).waitFor({ timeout: 15000 });
+  await checkHint(projectId, 'main', '3 files changed');
   checks.push('project hover and keyboard focus show the matching path, branch and changed file count');
   await open('Workspace Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff untracked.txt', exact: true }).waitFor();

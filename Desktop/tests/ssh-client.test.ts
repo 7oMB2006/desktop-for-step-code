@@ -5,7 +5,45 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { sshClientArgs } from '../electron/ssh-client';
-import { SshHosts, sshFingerprint, sshHostInput, unsupportedWindowsKeyscan } from '../electron/ssh-hosts';
+import { SshHosts, sshCandidates, sshFingerprint, sshHostInput, unsupportedWindowsKeyscan } from '../electron/ssh-hosts';
+import { retryDelay } from '../src/ssh-devices';
+import { deploymentCommand, parseDeployment } from '../electron/ssh-deploy';
+
+test('SSH suggestions are literal and do not execute or import config directives', () => {
+  const home = tmpdir();
+  const hosts = sshCandidates(`Host mac-mini
+    HostName 192.0.2.1
+    User example
+    Port=2222
+    IdentityFile "~/.ssh/key with spaces"
+  Host jump
+    User ignored
+    ProxyCommand false
+  Host *
+    User wildcard
+  Match exec "false"
+    User dynamic
+  Host broken
+    User -oBad
+  `, home);
+  assert.deepEqual(hosts, [{ label: 'mac-mini', hostname: '192.0.2.1', port: 2222, username: 'example', identityFile: join(home, '.ssh/key with spaces') }]);
+  assert.deepEqual(sshCandidates('Include ~/.ssh/more\nHost other\n User test', home), []);
+});
+
+test('automatic reconnect has a bounded network-only retry budget', () => {
+  assert.deepEqual([0, 1, 2, 3].map(i => retryDelay('SSH_UNREACHABLE', i)), [2000, 5000, 15000, undefined]);
+  for (const code of ['SSH_INVALID_REPLY', 'SSH_AUTH_FAILED', 'SSH_HOST_NOT_RUNNING', 'SSH_HOST_KEY_REJECTED', 'SSH_INCOMPATIBLE_HOST'])
+    assert.equal(retryDelay(code, 0), undefined);
+});
+
+test('deployment commands only accept allowlisted platforms and pinned hex digests', () => {
+  assert.equal(parseDeployment('darwin-arm64 manual\n').installed, 'manual');
+  assert.equal(parseDeployment('linux-x64 none\n').installed, 'none');
+  assert.throws(() => parseDeployment('linux-x64 none\nnoise'));
+  assert.throws(() => deploymentCommand('linux-x64', '$(false)'));
+  assert.throws(() => deploymentCommand('linux-x64', 'a'.repeat(64), 'bad'));
+  assert.throws(() => deploymentCommand('bad' as 'linux-x64', 'a'.repeat(64)));
+});
 
 test('keyscan compatibility retry only applies to empty unsupported KEX failures', () => {
   const failure = { code: 1, stdout: '', stderr: '# host\r\nchoose_kex: unsupported KEX method example\r\n' };

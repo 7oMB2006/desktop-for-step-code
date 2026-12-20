@@ -39,14 +39,17 @@ let previewDropId = 0;
 const bridge: DesktopBridge = {
   ssh: {
     hosts: () => invokeSsh('hosts'),
+    candidates: () => invokeSsh('candidates'),
+    deployment: id => invokeSsh('deployment', id),
+    install: (id, digest, previous, path) => invokeSsh('install', id, digest, previous, path),
     chooseIdentity: () => invokeSsh('chooseIdentity'),
     inspectHost: input => invokeSsh('inspectHost', input),
     saveHost: (probeId, fingerprint, replaceId) => invokeSsh('saveHost', probeId, fingerprint, replaceId),
     removeHost: id => invokeSsh('removeHost', id),
-    connect: id => invokeSsh('connect', id),
+    connect: (id, attachOnly) => invokeSsh('connect', id, attachOnly),
     disconnect: id => invokeSsh('disconnect', id),
     onDisconnected: receive => {
-      const listener = (_event: Electron.IpcRendererEvent, id: string) => receive(id);
+      const listener = (_event: Electron.IpcRendererEvent, id: string, reason: string) => receive(id, reason);
       ipcRenderer.on('desktop-ssh:disconnected', listener);
       return () => { ipcRenderer.off('desktop-ssh:disconnected', listener); };
     },

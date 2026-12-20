@@ -512,7 +512,7 @@ function App() {
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [sshOpen, setSshOpen] = useState(false);
-  const [sshVisited, setSshVisited] = useState(false);
+  const [sshMount, setSshMount] = useState<HTMLDivElement | null>(null);
   const sshEntry = useRef<HTMLButtonElement>(null);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
   const [pluginsOpen, setPluginsOpen] = useState(false);
@@ -2132,7 +2132,7 @@ function App() {
     if (!bridge?.ssh || isMini) return;
     finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false);
     setPluginsOpen(false); setRemoteOpen(false); setSitesOpen(false); setCompactSidebarOpen(false); setContextMenu(null);
-    setSshVisited(true); setSshOpen(true);
+    setSshOpen(true);
   };
   const closeSsh = () => {
     setSshOpen(false);
@@ -3366,11 +3366,12 @@ function App() {
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
+        sshMount={bridge?.ssh && !isMini ? setSshMount : undefined}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
         selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || sshOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
-          navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
+          navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) { setSshOpen(false); void navigateSession(session); } },
           context: setContextMenu, toggle: toggleWorkspace, moveSession: reorderSession, moveWorkspace: reorderWorkspace,
           create: path => { void createInWorkspace(path); }, createIndependent: () => { void openIndependentDraft(); },
           openProject: () => { void openProject(); },
@@ -3384,7 +3385,7 @@ function App() {
           disabled={!bridge} open={remoteOpen} onClick={() => remoteOpen ? setRemoteOpen(false) : openRemote()}/>
         {bridge?.ssh && <button ref={sshEntry} type="button" className="icon-button remote-entry" data-testid="ssh-workspace-entry"
           aria-label={t('SSH 工作区', 'SSH workspace')} data-tooltip={t('SSH 工作区', 'SSH workspace')}
-          aria-controls={sshVisited ? 'ssh-workspace' : undefined} aria-pressed={sshOpen} onClick={sshOpen ? closeSsh : openSsh}><Server size={17}/></button>}
+          aria-controls="ssh-workspace" aria-pressed={sshOpen} onClick={sshOpen ? closeSsh : openSsh}><Server size={17}/></button>}
       </div><div className="connection remote-footer-status"><span><i className={connected ? 'online' : ''}/>{sshOpen ? t('本机 · ', 'Local: ') : ''}{connected ? t('Step Code 已连接', 'Step Code connected') : loading ? t('连接中', 'Connecting') : t('未连接', 'Disconnected')}</span>
         <small>{appUpdate?.currentVersion ? `v${appUpdate.currentVersion}` : ''}</small></div></div>
     </aside>}
@@ -3856,11 +3857,11 @@ function App() {
       <div ref={terminalBottomHost} className="terminal-bottom-slot"/>
       </div>
     </main></ConversationDisclosureMemory.Provider>
-    {sshVisited && bridge?.ssh && !isMini && <main hidden={!sshOpen} inert={!sshOpen || settingsOpen || Boolean(removeProject)}>
+    {bridge?.ssh && !isMini && <main hidden={!sshOpen} inert={!sshOpen || settingsOpen || Boolean(removeProject)}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('本机会话有待确认的操作', 'A local conversation is awaiting approval')}</span>
         <button onClick={() => { closeSsh(); setApprovalOpen(true); }}>{t('返回本机会话', 'Return to local conversation')}</button></div>}
       <SshWorkspace bridge={bridge.ssh} active={sshOpen && !settingsOpen && !removeProject} language={data.preferences.language}
-        interfaceSettings={interfaceSettings} onBack={closeSsh}/>
+        sidebar={sshMount} query={sessionQuery} onShow={openSsh} interfaceSettings={interfaceSettings} onBack={closeSsh}/>
     </main>}
     <QuoteAnnotations root={transcript} scope={quoteScope} language={data.preferences.language}
       remove={id => setQuotes(value => value.filter(item => item.id !== id))}

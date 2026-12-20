@@ -25,6 +25,7 @@ type Actions = {
   openProject: () => void;
 };
 type Props = {
+  sshMount?: (element: HTMLDivElement | null) => void;
   sessions: Session[];
   preferences: SidebarPreferences;
   platform: string;
@@ -267,5 +268,6 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
       <IconButton title={t('添加工作区', 'Add workspace')} disabled={!available || loading} onClick={() => actions.openProject()}><Plus size={15}/></IconButton></div>}
     {[...groups].filter(([id]) => !pinned.has(id)).map(renderWorkspace)}
     {!searching && !groups.size && <button disabled={!available || loading} onClick={() => actions.openProject()}><FolderOpen size={15}/>{t('打开项目', 'Open project')}</button>}
+    {props.sshMount && <div ref={props.sshMount} hidden={Boolean(labelFilter)}/>}
   </nav>;
 });

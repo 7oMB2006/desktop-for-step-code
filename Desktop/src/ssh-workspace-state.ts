@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { SshActionReceipt, SshApproval, SshConnection, SshHost, SshProject, SshSession, SshSessionState, SshWorkspaceBridge } from './ssh-workspace';
+import { useSshDevices } from './ssh-devices';
+import type { SshActionReceipt, SshApproval, SshConnection, SshHost, SshSessionState, SshWorkspaceBridge } from './ssh-workspace';
 import { encodeSshActionJournal, restoreSshActionJournal, sshActionKey, sshActionProgress, sshErrorCode, sshJournalKey, sshJournalLimit,
   sshRejectedBeforeDispatch, sshTurnBusy, type SshActionIntent, type SshPendingAction } from './ssh-action-journal';
 export { sshTurnBusy } from './ssh-action-journal';
 
 type Language = 'zh' | 'en';
-type Route = { hostId: string; projectId?: string; sessionId?: string };
+export type SshRoute = { hostId: string; projectId?: string; sessionId?: string };
+type Route = SshRoute;
 type TurnAction = { kind: 'submit'; message: string } | { kind: 'plan'; enabled: boolean } |
   { kind: 'stop' } | { kind: 'approve'; approval: SshApproval; answer: { confirmed?: boolean; cancelled?: boolean; value?: string } };
 type CachedState = { scope: string; connectionId: string; value: SshSessionState };
@@ -32,6 +34,12 @@ function loadActions() {
 }
 
 const errors: Record<string, readonly [string, string]> = {
+  SSH_CONNECTION_LIMIT: ['最多可同时连接 8 台设备。', 'Up to eight devices can be connected at once.'],
+  SSH_CONNECT_BUSY: ['此设备正在连接或使用中。', 'This device is connecting or in use.'],
+  SSH_DEPLOY_FAILED: ['宿主安装或更新失败。请检查项目路径、磁盘空间，以及是否还有任务或终端。', 'Check the remote project path, disk space, active tasks and terminals.'],
+  SSH_DEPLOY_INVALID: ['安装包或目标已变化，请重新检查。', 'Bundle or target changed. Check again.'],
+  SSH_DEPLOY_UNSUPPORTED: ['只支持 Linux x64 和 macOS ARM64 普通用户。', 'Requires an ordinary Linux x64 or macOS ARM64 user.'],
+  'host-busy': ['宿主仍有任务、请求或终端，未停止。', 'The host has active tasks, requests or terminals and was not stopped.'],
   SSH_AUTH_FAILED: ['SSH 身份验证失败。请检查远端用户名和凭据。', 'SSH authentication failed. Check the remote username and credentials.'],
   SSH_HOST_KEY_REJECTED: ['主机密钥与记录不一致。请通过独立途径核对后再编辑主机。', 'The host key does not match the saved fingerprint. Verify the key independently before editing this host.'],
   SSH_HOST_KEY_UNAVAILABLE: ['未能读取主机密钥。请检查地址、端口和网络。', 'No host key was returned. Check the address, port and network.'],
@@ -58,16 +66,16 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
   const [route, setRoute] = useState(loadRoute);
   const routeRef = useRef(route);
   const [hosts, setHosts] = useState<SshHost[]>([]);
-  const [connection, setConnection] = useState<SshConnection>();
+  const { devices, connect: attach, disconnect: detach, refreshCatalog } = useSshDevices(bridge);
+  const device = devices.get(route.hostId);
+  const connection = device?.connection;
+  const connecting = Boolean(device?.connecting);
+  const lost = device?.lost;
   const connectionRef = useRef<SshConnection | undefined>(undefined);
-  const [connecting, setConnecting] = useState(false);
-  const connectionLock = useRef(false);
-  const [lost, setLost] = useState(false);
   const [issue, setIssue] = useState('');
   const [readIssue, setReadIssue] = useState('');
-  const [projects, setProjects] = useState<SshProject[]>([]);
-  const [sessions, setSessions] = useState<SshSession[]>([]);
-  const [reload, setReload] = useState(0);
+  const projects = device?.catalog ?? [];
+  const sessions = projects.find(item => item.id === route.projectId)?.sessions ?? [];
   const [opening, setOpening] = useState(false);
   const openingLock = useRef(false);
   const [fresh, setFresh] = useState(false);
@@ -98,9 +106,15 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
   const stopAvailable = !pendingStop && (!pendingUser || pendingUser.intent.kind === 'submit') && (sshTurnBusy(state) || Boolean(interruptedSubmitTurn));
   const project = projects.find(item => item.id === route.projectId);
   const host = hosts.find(item => item.id === route.hostId);
+  const bookmarks = useRef(new Map<string, Route>());
+  const reading = useRef(new Map<string, number>());
+  const snapshots = useRef(new Map<string, CachedState>());
 
   const remember = useCallback((next: Route) => {
     version.current++;
+    bookmarks.current.set(routeRef.current.hostId, routeRef.current);
+    const cached = snapshots.current.get(routeKey(next));
+    snapshotRef.current = cached; setSnapshot(cached);
     routeRef.current = next;
     liveRef.current = false;
     readbacksRef.current = []; setReadbacks([]);
@@ -114,6 +128,10 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     if (previous?.scope === next.scope && !next.value.mounted && !next.value.messages.length && previous.value.messages.length)
       next = { ...next, value: { ...next.value, messages: previous.value.messages } };
     snapshotRef.current = next; setSnapshot(next);
+    const cache = snapshots.current;
+    cache.delete(next.scope);
+    cache.set(next.scope, next);
+    if (cache.size > 8) cache.delete(cache.keys().next().value!);
     return next.value;
   }, []);
   const record = useCallback((key: string, next?: SshPendingAction, requireStorage = false) => {
@@ -131,79 +149,47 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     setPendingActions(updated);
     return true;
   }, []);
-  const setDraft = useCallback((value: string) => setDrafts(items => ({ ...items, [routeKey(routeRef.current)]: value })), []);
+  const setDraft = useCallback((value: string) => setDrafts(items => ({ ...items, [scope]: value })), [scope]);
   const finishDraft = useCallback((key: string, actionId: string, discard: boolean) => {
     const sent = sentDrafts.current.get(actionId);
     sentDrafts.current.delete(actionId);
     if (discard && sent !== undefined) setDrafts(items => items[key]?.trim() === sent ? { ...items, [key]: '' } : items);
   }, []);
-  const refresh = useCallback(() => setReload(value => value + 1), []);
+  const refresh = () => { if (connection) void refreshCatalog(connection); };
   const refreshHosts = useCallback(async () => { setHosts(await bridge.hosts()); }, [bridge]);
   const isProjectCurrent = useCallback((connectionId: string, projectId: string) =>
     activeRef.current && connectionRef.current?.id === connectionId && routeRef.current.projectId === projectId, []);
 
-  const markDisconnected = useCallback((id: string, unexpected: boolean) => {
-    if (connectionRef.current?.id !== id) return;
+  useLayoutEffect(() => {
     version.current++;
-    connectionRef.current = undefined;
+    connectionRef.current = connection;
     liveRef.current = false;
-    setConnection(undefined); setFresh(false); setReadIssue(''); setLost(unexpected);
-  }, []);
+    readbacksRef.current = []; setReadbacks([]);
+    setFresh(false); setReadIssue('');
+  }, [connection]);
   useEffect(() => { void refreshHosts().catch(report); }, [refreshHosts, report]);
-  useEffect(() => bridge.onDisconnected(id => markDisconnected(id, true)), [bridge, markDisconnected]);
   useLayoutEffect(() => {
     if (active) return;
     liveRef.current = false;
     setFresh(false);
   }, [active]);
 
+  const navigate = (next: Route) => {
+    setIssue('');
+    remember(next);
+  };
   const selectHost = (hostId: string) => {
-    if (connectionRef.current || connectionLock.current) return;
-    setProjects([]); setSessions([]); setIssue(''); setLost(false);
-    remember({ hostId });
+    if (routeRef.current.hostId !== hostId) navigate(bookmarks.current.get(hostId) ?? { hostId });
   };
-  const connect = async () => {
-    const { hostId } = routeRef.current;
-    if (!hostId || connectionRef.current || connectionLock.current) return;
-    connectionLock.current = true; setConnecting(true); setIssue('');
-    try {
-      const result = await bridge.connect(hostId);
-      if (routeRef.current.hostId !== hostId) { await bridge.disconnect(result.id); return; }
-      version.current++;
-      connectionRef.current = result;
-      setConnection(result); setLost(false);
-    } catch (error) { report(error); }
-    finally { connectionLock.current = false; setConnecting(false); }
-  };
-  const disconnect = async () => {
-    const current = connectionRef.current;
-    if (!current || connectionLock.current) return;
-    connectionLock.current = true; setConnecting(true);
-    markDisconnected(current.id, false);
-    try { await bridge.disconnect(current.id); }
-    catch (error) { report(error); }
-    finally { connectionLock.current = false; setConnecting(false); }
+  const connect = () => { setIssue(''); return attach(route.hostId); };
+  const disconnect = () => {
+    if (routeRef.current.hostId === route.hostId) liveRef.current = false;
+    return detach(route.hostId).catch(report);
   };
 
   useEffect(() => {
-    if (!active || !connection) return;
-    let live = true;
-    void bridge.call(connection.id, 'project.list', { epoch: connection.epoch }).then(result => {
-      if (live && connectionRef.current?.id === connection.id) setProjects(result);
-    }).catch(error => { if (live && connectionRef.current?.id === connection.id) report(error); });
-    return () => { live = false; };
-  }, [active, bridge, connection, reload, report]);
-  useEffect(() => {
-    if (!active || !connection || !project) return;
-    let live = true;
-    void bridge.call(connection.id, 'session.list', projectScope(connection, project.id)).then(result => {
-      if (live && connectionRef.current?.id === connection.id && routeRef.current.projectId === project.id) setSessions(result);
-    }).catch(error => { if (live && routeRef.current.projectId === project.id) report(error); });
-    return () => { live = false; };
-  }, [active, bridge, connection, project?.id, reload, report]);
-  useEffect(() => {
     const { projectId, sessionId } = route;
-    if (!active || !connection || !project || !projectId || !sessionId) return;
+    if (!active || !connection || device?.stale || !project || !projectId || !sessionId) return;
     let live = true;
     const view = version.current;
     const current = () => live && view === version.current && connectionRef.current?.id === connection.id;
@@ -259,19 +245,20 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     };
     void poll();
     return () => { live = false; clearTimeout(timer); };
-  }, [active, bridge, connection, project?.id, route, scope, accept, finishDraft, record, report, t]);
+  }, [active, bridge, connection, device?.stale, project?.id, route, scope, accept, finishDraft, record, report, t]);
 
   const selectProject = (projectId: string) => {
     const { hostId } = routeRef.current;
-    setSessions([]); setIssue('');
+    setIssue('');
     remember({ hostId, projectId: projectId || undefined });
   };
   const selectSession = (sessionId: string) => {
     setIssue('');
     remember({ ...routeRef.current, sessionId: sessionId || undefined });
   };
-  const open = async (sessionId?: string) => {
-    const current = connectionRef.current;
+  const open = async (sessionId?: string, target?: Route) => {
+    if (target) navigate(target);
+    const current = devices.get(routeRef.current.hostId)?.connection;
     const { hostId, projectId } = routeRef.current;
     if (!current || !projectId || openingLock.current) return;
     const view = version.current;
@@ -279,13 +266,14 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     openingLock.current = true; setOpening(true); setIssue('');
     try {
       const value = await bridge.call(current.id, 'session.open', { ...projectScope(current, projectId), actionId, sessionId });
-      if (view !== version.current || connectionRef.current?.id !== current.id) return;
+      void refreshCatalog(current);
+      if (routeRef.current.hostId !== hostId || routeRef.current.projectId !== projectId
+        || connectionRef.current?.id !== current.id || (!target && view !== version.current)
+        || (target && routeRef.current !== target)) return;
       const next = { hostId, projectId, sessionId: value.session.id };
       const key = routeKey(next);
-      setSessions(items => [value.session, ...items.filter(item => item.id !== value.session.id)]);
       remember(next);
       accept({ scope: key, connectionId: current.id, value });
-      refresh();
     } catch (error) {
       if (view === version.current) {
         report(t('未能确认会话已打开。请先刷新会话列表。', 'Opening the session could not be confirmed. Refresh the session list first.') + ` ${errorText(error, labels.current)}`);
@@ -307,7 +295,7 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     const currentScope = routeKey(chosen);
     const key = sshActionKey(currentScope, action.kind);
     const cached = snapshotRef.current;
-    if (!current || !chosen.projectId || !chosen.sessionId || !liveRef.current || actionRef.current.has(key)
+    if (!current || current.id !== connection?.id || scope !== currentScope || !chosen.projectId || !chosen.sessionId || !liveRef.current || actionRef.current.has(key)
       || cached?.scope !== currentScope || cached.connectionId !== current.id || !state) return;
     const prior = actionRef.current.get(sshActionKey(currentScope, 'submit'));
     if (action.kind === 'stop' ? prior && prior.intent.kind !== 'submit' : actionRef.current.has(sshActionKey(currentScope, 'stop'))) return;
@@ -357,8 +345,10 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
       }
     }
   };
-  return { route, scope, hosts, host, connection, connecting, lost, projects, project, sessions, state, fresh, opening, pending,
+  return { route, scope, hosts, host, connection, connecting, lost, projects, project, sessions, state, fresh, opening, pending, reading: reading.current,
     stopAvailable, acknowledgementAvailable: Boolean(fresh && recovery), acknowledge,
-    issue, readIssue, draft: drafts[scope] ?? '', setDraft, report, clearIssue: () => setIssue(''),
-    refresh, refreshHosts, selectHost, connect, disconnect, selectProject, selectSession, open, run, isProjectCurrent };
+    issue: issue || (device?.error ? errorText(device.error, language) : ''), readIssue, draft: drafts[scope] ?? '', setDraft, report, clearIssue: () => setIssue(''),
+    isSelected: (id: string, link?: string) => activeRef.current && routeRef.current === route && route.hostId === id && link === connectionRef.current?.id,
+    devices, navigate, retry: device?.retry, refresh,
+    refreshHosts, selectHost, connect, disconnect, selectProject, selectSession, open, run, isProjectCurrent };
 }

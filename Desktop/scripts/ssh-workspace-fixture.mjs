@@ -2,18 +2,19 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { createServer as httpServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { createConnection, createServer } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { planContext, planPath } from './plan-context.mjs';
-import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
+import { deploymentCommand, probeDeployment } from '../electron/ssh-deploy.ts';
 
 // This fixture runs inside WSL. Its only externally reachable listener is
 // loopback SSH using a throwaway host key and one explicitly supplied public key.
-const [source, ssh2Path, clientKey] = process.argv.slice(2);
+const [source, ssh2Path, clientKey, digest] = process.argv.slice(2);
 assert.ok(process.platform === 'linux' && process.arch === 'x64' && process.getuid() !== 0);
 assert.ok(isAbsolute(source) && isAbsolute(ssh2Path));
 assert.match(clientKey, /^ssh-ed25519 [A-Za-z0-9+/]{68}$/);
@@ -33,6 +34,10 @@ const profile = join(scratch, 'profile');
 const workspace = join(scratch, 'same-project');
 const otherWorkspace = join(scratch, 'other-project');
 const home = join(scratch, 'home');
+const fresh = join(scratch, 'new');
+const managedProject = join(fresh, 'demo $(false)');
+const managedEntry = join(fresh, '.local/share/dfsc-ssh/connect');
+const managedSocket = join(fresh, '.local/share/dfsc-ssh/profile/dfsc.sock');
 const base = join(home, '.local/share/dfsc-ssh');
 const config = join(base, 'host.json');
 const connectEntry = join(base, 'connect');
@@ -56,8 +61,8 @@ let heldTerminalClient;
 let supervisor;
 let closing = false;
 
-function child(program, args) {
-  const processRef = spawn(program, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+function child(program, args, environment = env) {
+  const processRef = spawn(program, args, { env: environment, stdio: ['pipe', 'pipe', 'pipe'] });
   children.add(processRef);
   processRef.once('close', () => children.delete(processRef));
   processRef.on('error', () => {});
@@ -82,6 +87,10 @@ async function shutdown() {
     server.close(resolve);
     server.closeAllConnections?.();
   }))]);
+  if (await lstat(managedSocket).catch(() => undefined)) {
+    retainTestProfile(scratch);
+    throw new Error('Managed test host still running');
+  }
   await removeTestProfile(scratch);
 }
 
@@ -151,6 +160,8 @@ const provider = httpServer(async (req, res) => {
 });
 
 async function setup() {
+  await mkdir(managedProject, { recursive: true });
+  await mkdir(join(fresh, 'additional'));
   await Promise.all([mkdir(join(profile, 'step/agent'), { recursive: true }), mkdir(workspace), mkdir(otherWorkspace),
     mkdir(base, { recursive: true })]);
   await symlink(runtime, join(base, 'runtime'));
@@ -195,7 +206,10 @@ async function setup() {
     return { privateKey: await readFile(path), publicKey, fingerprint };
   };
   const [firstKey, rotatedKey] = await Promise.all([hostKey('host-key'), hostKey('rotated-key')]);
-  const serverFor = key => new SshServer({ hostKeys: [key.privateKey] }, client => {
+  const allowed = new Map();
+  if (digest) for (const script of [probeDeployment, deploymentCommand('linux-x64', digest)])
+    allowed.set(`exec /bin/sh -c '${script.replaceAll("'", "'\\''")}'`, script);
+  const serverFor = (key, managed = false) => new SshServer({ hostKeys: [key.privateKey] }, client => {
     const requests = new Map();
     client.on('error', () => {});
     client.on('authentication', ctx => {
@@ -210,6 +224,21 @@ async function setup() {
     client.on('session', accept => {
       const session = accept();
       session.on('exec', (accept, reject, info) => {
+        if (managed) {
+          const script = allowed.get(info.command);
+          if (!script && info.command !== bridgeCommand && info.command !== `${bridgeCommand} attach`) { reject(); return; }
+          const stream = accept();
+          const env2 = { ...env, HOME: fresh };
+          const relay = script ? child('/bin/sh', ['-c', script], env2)
+            : child(managedEntry, info.command === bridgeCommand ? [] : ['attach'], env2);
+          stream.on('error', () => {});
+          stream.pipe(relay.stdin);
+          relay.stdout.pipe(stream, { end: false });
+          relay.stderr.pipe(stream.stderr, { end: false });
+          relay.once('close', code => { stream.exit(code ?? 1); stream.end(); });
+          stream.once('close', () => relay.kill('SIGTERM'));
+          return;
+        }
         if (info.command !== bridgeCommand) { reject(); return; }
         const stream = accept();
         const relay = child(connectEntry, []);
@@ -258,12 +287,19 @@ async function setup() {
   });
   const original = serverFor(firstKey);
   const changed = serverFor(rotatedKey);
-  const sshPort = await listening(createServer(socket => {
+  const endpoint = () => listening(createServer(socket => {
     socketSet.add(socket);
     socket.once('close', () => socketSet.delete(socket));
     (rotate ? changed : original).injectSocket(socket);
   }));
-  return { sshPort, previewPort, unavailablePort, workspace, username, previewBody, previewSentinel, publicKey: firstKey.publicKey,
+  const sshPort = await endpoint(), secondPort = await endpoint();
+  const managed = serverFor(firstKey, true);
+  const managedPort = digest && await listening(createServer(socket => {
+    socketSet.add(socket);
+    socket.once('close', () => socketSet.delete(socket));
+    managed.injectSocket(socket);
+  }));
+  return { sshPort, secondPort, managedPort, managedProject, previewPort, unavailablePort, workspace, username, previewBody, previewSentinel, publicKey: firstKey.publicKey,
     fingerprint: firstKey.fingerprint, rotatedFingerprint: rotatedKey.fingerprint, platform: manifest.platform,
     commit: manifest.commit, node: process.version };
 }
@@ -275,6 +311,7 @@ try {
     const { id, op, value } = JSON.parse(line);
     let result;
     if (op === 'stats') result = report;
+    else if (op === 'managed-running') result = Boolean(await lstat(managedSocket).catch(() => undefined));
     else if (op === 'rotate') rotate = value === true;
     else if (op === 'drop-next-submit') dropAck = true;
     else if (op === 'hold-next-terminal-ack') holdTerminalAck = true;

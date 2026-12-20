@@ -3,7 +3,7 @@
 // Optional DESKTOP_VERIFY_ELECTRON points to an Electron binary; DESKTOP_VERIFY_EXE tests a packaged app.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -164,7 +164,8 @@ try {
   }
   const pub = (await readFile(`${keys[0]}.pub`, 'utf8')).trim().split(/\s+/).slice(0, 2).join(' ');
   const fixturePath = (await wsl('wslpath', ['-a', '-u', join(desktop, 'scripts', 'ssh-workspace-fixture.mjs')])).stdout.trim();
-  fixture = jsonPeer('wsl.exe', ['-d', distro, '--exec', `${hostRuntime}/node/node`, fixturePath, hostRuntime, ssh2Path, pub],
+  const digest = process.env.DFSC_SSH_BUNDLES && createHash('sha256').update(await readFile(join(process.env.DFSC_SSH_BUNDLES, 'linux-x64.tgz'))).digest('hex');
+  fixture = jsonPeer('wsl.exe', ['-d', distro, '--exec', `${hostRuntime}/node/node`, fixturePath, hostRuntime, ssh2Path, pub, ...(digest ? [digest] : [])],
     { cwd: desktop }, (id, op, value) => ({ id, op, value }));
   const ready = await bounded(fixture.started, 'native isolated SSH fixture startup');
   const stats = () => fixture.send('stats');
@@ -224,6 +225,8 @@ try {
     await button('Connect host').click();
     await workspace().locator('.ssh-status[data-connected="true"]').waitFor();
   };
+  const autoReconnect = () => workspace().locator('.ssh-status[data-connected="true"]').waitFor({ timeout: 20000 });
+  const selectedSession = () => page.locator('.ssh-device .session-row.selected').getAttribute('data-ssh-session');
   await page.getByTestId('ssh-workspace-entry').click();
   assert.equal(await selectMenu('SSH host').locator('option').count(), 1, 'No machine is implicitly trusted');
   await button('Add SSH host').click();
@@ -249,6 +252,33 @@ try {
   assert.equal((await stats()).signedIn, authBefore, 'Key mismatch is rejected before client authentication');
   assert.deepEqual(JSON.parse(await readFile(join(profile, 'ssh-workspace', 'hosts.json'), 'utf8')), stored);
   await fixture.send('rotate', false);
+  if (digest) {
+    stage = 'managed host provisioning over pinned OpenSSH';
+    await button('Add SSH host').click();
+    await edit('Host name').fill('Managed host');
+    await edit('SSH host address').fill('127.0.0.1');
+    await edit('SSH username').fill(ready.username);
+    await workspace().getByRole('spinbutton', { name: 'SSH port', exact: true }).fill(String(ready.managedPort));
+    await edit('SSH identity file').fill(keys[0]);
+    await button('Inspect host key').click();
+    await edit('Trusted host fingerprint').fill(ready.fingerprint);
+    await button('Save host').click();
+    await button('Check host installation').click();
+    await edit('First project absolute path').fill(ready.managedProject);
+    await button('Install and start').click();
+    await button('Add remote project').waitFor({ timeout: 120000 });
+    await button('Add remote project').click();
+    await button('additional').click();
+    await button('Register folder').click();
+    await until(async () => await selectMenu('Remote project folder').locator('option').count() === 3, 'hot project registration');
+    await capture('managed.png');
+    await button('Stop host').click();
+    await button('Confirm stop idle host for all clients').click();
+    await until(async () => !await fixture.send('managed-running'), 'managed host explicitly stopped');
+    await selectMenu('SSH host').selectOption(stored.hosts[0].id);
+    checked('Verified platform bundle installs over pinned SSH, registers an additional folder and stops explicitly');
+  }
+  stage = 'remote conversation';
   await connect();
   const projects = await raw.send('project.list', { epoch: hello.epoch });
   assert.equal(projects.length, 2);
@@ -258,7 +288,7 @@ try {
   await button('New remote session').click();
   const input = () => edit('Message');
   await until(() => input().isEnabled().catch(() => false), 'new native Step Code session to accept input');
-  const sessionId = await selectMenu('Remote session').inputValue();
+  const sessionId = await selectedSession();
   const session = { ...scope, sessionId };
   const state = () => raw.send('session.state', session);
   const task = (op, turnId, args = {}) => raw.send(op, { ...session, actionId: randomUUID(), turnId, ...args });
@@ -280,11 +310,11 @@ try {
   assert.equal(await input().isDisabled(), true);
   const dropped = (await stats()).droppedAck;
   assert.ok(dropped && dropped.sessionId === sessionId);
-  await connect();
+  await autoReconnect();
   await hasText(transcript(), 'Remote stream first.');
   await button('Stop task').waitFor();
   await until(() => button('Stop task').isEnabled(), 'lost reply to be reconciled without resending');
-  assert.equal(await selectMenu('Remote session').inputValue(), sessionId);
+  assert.equal(await selectedSession(), sessionId);
   const resumed = await state();
   assert.equal(resumed.status, 'running');
   assert.equal((await stats()).submitActions[dropped.actionId], 1, 'Renderer must not replay a lost acknowledgment');
@@ -312,7 +342,7 @@ try {
   assert.equal(await selectMenu('SSH host').inputValue(), stored.hosts[0].id, 'Reopen uses the same trusted host');
   await connect();
   await button('Review approval').waitFor();
-  assert.equal(await selectMenu('Remote session').inputValue(), sessionId);
+  assert.equal(await selectedSession(), sessionId);
   assert.deepEqual((await state()).approvals.map(row => [row.turnId, row.request.id]), [[approval.turnId, approval.request.id]]);
   assert.deepEqual(await fixture.send('files'), ['remote baseline\n', null], 'Application exit and reopen must not approve the action');
   assert.equal((await stats()).model.APPROVAL, 1, 'Application exit and reopen must not replay the prompt');
@@ -351,6 +381,7 @@ try {
   const size = (width, height) => app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), [width, height]);
   await size(900, 700);
   await page.waitForFunction(() => innerWidth <= 900 && innerHeight <= 700);
+  await button('Manage remote devices').click();
   const projectSelect = selectMenu('Remote project folder');
   await assertFocusVisible(page, projectSelect, 'compact SSH project selector', { checkTreatment: true });
   const selection = await projectSelect.evaluate(element => {
@@ -376,6 +407,7 @@ try {
   });
   assert.equal(compact, true, 'Compact file panel stays within the workspace and the viewport');
   await capture('file-preview-compact.png');
+  await button('Manage remote devices').click();
   await size(1340, 900);
   await page.waitForFunction(() => innerWidth > 900);
   await tool('Changes').click();
@@ -414,7 +446,7 @@ try {
   assert.equal((await stats()).terminalWrites, writesBeforeDrop + 1, 'Only one input may be in flight');
   await fixture.send('drop-terminal-ack');
   await hasText(workspace(), 'Connection lost. History is read-only');
-  await connect();
+  await autoReconnect();
   await tool('Terminal').click();
   await terminal.focus();
   const reattached = (await snapshots()).find(value => value.id === typed.id);
@@ -501,6 +533,41 @@ try {
   assert.equal(await (await fetch(url, { signal: AbortSignal.timeout(10000) })).text(), ready.previewBody);
   assert.equal((await stats()).openedPreviews, 1);
   await capture('forward.png');
+  stage = 'two endpoints with identical project and session IDs';
+  const a = stored.hosts[0].id;
+  const row = id => page.locator(`[data-ssh-device="${id}"] [data-ssh-session="${sessionId}"] button`);
+  await input().fill('draft on endpoint A');
+  await button('Manage remote devices').click();
+  await button('Add SSH host').click();
+  await edit('Host name').fill('Second endpoint');
+  await edit('SSH host address').fill('127.0.0.1');
+  await edit('SSH username').fill(ready.username);
+  await workspace().getByRole('spinbutton', { name: 'SSH port', exact: true }).fill(String(ready.secondPort));
+  await edit('SSH identity file').fill(keys[0]);
+  await button('Inspect host key').click();
+  await edit('Trusted host fingerprint').fill(ready.fingerprint);
+  await button('Save host').click();
+  await button('Connect host').waitFor();
+  const b = await selectMenu('SSH host').inputValue();
+  assert.notEqual(a, b);
+  await connect();
+  await row(b).click();
+  await until(() => input().isEnabled(), 'second endpoint opened');
+  assert.equal(await input().textContent(), '');
+  await input().fill('draft on endpoint B');
+  await capture('two-devices.png');
+  await button('Return to local workspace').click();
+  await row(a).click();
+  await until(() => input().isEnabled(), 'first endpoint reselected');
+  assert.equal(await input().textContent(), 'draft on endpoint A');
+  await row(b).click();
+  assert.equal(await input().textContent(), 'draft on endpoint B');
+  await button('Disconnect host').click();
+  assert.equal(await (await fetch(url, { signal: AbortSignal.timeout(10000) })).text(), ready.previewBody);
+  await row(a).click();
+  await tool('Port forwarding').click();
+  await button('Open preview').waitFor();
+  checked('Two simultaneous endpoints isolate same-ID drafts across local navigation; disconnecting B preserves the A tunnel');
   await edit('Remote port').fill(String(ready.unavailablePort));
   await button('Forward port').click();
   await until(() => button('Open preview').count().then(count => count === 2), 'local listener for an unavailable remote service');
@@ -511,7 +578,7 @@ try {
   for (const port of [url.port, unavailable.port]) await until(async () => !await probe(Number(port)), 'listener to close on disconnect');
   await raw.close();
   raw = connectRaw();
-  await connect();
+  await autoReconnect();
   assert.equal((await state()).status, 'idle', 'Detaching preview does not stop the host session');
   await hasText(transcript(), 'Remote follow-up completed.');
   await button('Disconnect host').click();

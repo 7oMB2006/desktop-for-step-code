@@ -22,12 +22,15 @@ export interface SshHostProbe {
   probeId: string;
   fingerprint: string;
 }
+export type SshDeployment = { target: 'linux-x64' | 'darwin-arm64'; installed: 'manual' | 'managed' | 'none'; digest?: string; current?: string };
 export interface SshHello {
   version: typeof sshProtocolVersion;
   epoch: string;
   platform: 'linux' | 'darwin';
   arch: 'x64' | 'arm64';
   root: string;
+  catalog?: boolean;
+  managed?: boolean;
 }
 export interface SshConnection extends SshHello {
   id: string;
@@ -35,6 +38,7 @@ export interface SshConnection extends SshHello {
 }
 export interface SshProject { id: string; name: string; cwd: string }
 export interface SshSession { id: string; name: string; projectId: string }
+export type SshCatalog = (SshProject & { sessions: (SshSession & { activity?: 'running' | 'waiting' })[] })[];
 export interface SshApproval {
   request: UIRequest;
   turnId: string;
@@ -43,6 +47,7 @@ export interface SshSessionState {
   revision: number;
   session: SshSession;
   mounted: boolean;
+  model?: { provider: string; id: string };
   turnId: string | null;
   status: 'starting' | 'idle' | 'running' | 'waiting' | 'failed' | 'interrupted';
   messages: Message[];
@@ -72,7 +77,11 @@ type TerminalScope = ProjectScope & { terminalId: string };
 export interface SshOperations {
   hello: { args: Record<string, never>; value: SshHello };
   'operation.status': { args: HostScope & Action; value: SshActionReceipt | null };
+  'host.stop': { args: HostScope; value: null };
   'project.list': { args: HostScope; value: SshProject[] };
+  'project.catalog': { args: HostScope; value: SshCatalog };
+  'project.browse': { args: HostScope & { path: string }; value: { cwd: string; folders: string[]; parent?: string; truncated: boolean } };
+  'project.register': { args: HostScope & Action & { path: string }; value: SshProject };
   'session.list': { args: ProjectScope; value: SshSession[] };
   'session.open': { args: ProjectScope & Action & { sessionId?: string }; value: SshSessionState };
   'session.state': { args: SessionScope & { afterRevision?: number }; value: SshSessionState | null };
@@ -95,7 +104,8 @@ export interface SshOperations {
 }
 export type SshOperation = keyof SshOperations;
 export const sshOperations: { [Op in SshOperation]: true } = {
-  hello: true, 'operation.status': true, 'project.list': true, 'session.list': true, 'session.open': true,
+  hello: true, 'host.stop': true, 'operation.status': true, 'project.list': true, 'session.list': true, 'session.open': true,
+  'project.catalog': true, 'project.register': true, 'project.browse': true,
   'session.state': true, 'session.submit': true, 'session.plan': true, 'session.stop': true, 'session.approve': true,
   'file.list': true, 'file.read': true, 'git.diff': true, 'git.fileDiff': true,
   'terminal.list': true, 'terminal.create': true, 'terminal.write': true, 'terminal.resize': true, 'terminal.close': true,
@@ -108,13 +118,16 @@ export type SshWireReply = { id: string; ok: true; value: unknown } |
 
 export interface SshWorkspaceBridge {
   hosts(): Promise<SshHost[]>;
+  candidates(): Promise<SshHostInput[]>;
+  deployment(id: string): Promise<SshDeployment>;
+  install(id: string, digest: string, previous: string | undefined, path: string): Promise<void>;
   chooseIdentity(): Promise<string | null>;
   inspectHost(input: SshHostInput): Promise<SshHostProbe>;
   saveHost(probeId: string, expectedFingerprint: string, replaceId?: string): Promise<SshHost>;
   removeHost(hostId: string): Promise<void>;
-  connect(hostId: string): Promise<SshConnection>;
+  connect(hostId: string, attachOnly?: boolean): Promise<SshConnection>;
   disconnect(connectionId: string): Promise<void>;
-  onDisconnected(receive: (connectionId: string) => void): () => void;
+  onDisconnected(receive: (connectionId: string, reason: string) => void): () => void;
   call<Op extends Exclude<SshOperation, 'hello'>>(connectionId: string, op: Op, args: SshArgs<Op>): Promise<SshValue<Op>>;
   forwards(connectionId: string): Promise<SshForward[]>;
   forward(connectionId: string, remotePort: number): Promise<SshForward>;

@@ -8,6 +8,7 @@ import {
   type SshArgs, type SshConnection, type SshForward, type SshHello, type SshHostInput, type SshOperation, type SshValue,
 } from '../src/ssh-workspace';
 import { SshHosts, sshExecutable, type PinnedSshHost } from './ssh-hosts';
+import { deploymentPayload, parseDeployment, probeDeployment } from './ssh-deploy';
 
 const maxPending = 32;
 const maxForwards = 4;
@@ -48,7 +49,8 @@ function hello(value: unknown): SshHello {
     || !(platform === 'linux' && arch === 'x64' || platform === 'darwin' && arch === 'arm64')
     || typeof root !== 'string' || !root.startsWith('/') || root.length > 4096 || /[\x00-\x1f\x7f]/.test(root))
     throw new Error('SSH_INCOMPATIBLE_HOST');
-  return { version, epoch, platform, arch, root };
+  const { managed, catalog } = value as SshHello;
+  return { version, epoch, platform, arch, root, managed: managed === true, catalog: catalog === true };
 }
 
 class RpcConnection {
@@ -58,7 +60,7 @@ class RpcConnection {
   private line = '';
   private closed = false;
   private stderr = '';
-  constructor(private child: ChildProcessWithoutNullStreams, private onClose: () => void) {
+  constructor(private child: ChildProcessWithoutNullStreams, private onClose: (code: string) => void) {
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => this.receive(chunk));
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
       this.stderr = (this.stderr + chunk).slice(-4096);
@@ -123,7 +125,7 @@ class RpcConnection {
       pending.reject(new Error(code));
     }
     this.pending.clear();
-    this.onClose();
+    this.onClose(code);
   }
 }
 
@@ -135,79 +137,132 @@ type Attachment = {
 
 export class SshWorkspaceClient {
   private hostsStore: SshHosts;
-  private attachment?: Attachment;
-  private opening?: { id: string; rpc?: RpcConnection };
-  constructor(private directory: string, private onDisconnected: (id: string) => void = () => {}) {
+  private attached = new Map<string, Attachment>();
+  private opening = new Map<string, { rpc?: RpcConnection }>();
+  private editing = new Set<string>();
+  private transfers = new Set<ChildProcessWithoutNullStreams>();
+  private generation = 0;
+  constructor(private directory: string, private onDisconnected: (id: string, code: string) => void = () => {}) {
     this.hostsStore = new SshHosts(directory);
   }
 
   hosts() { return this.hostsStore.hosts(); }
   inspectHost(input: SshHostInput) { return this.hostsStore.inspectHost(input); }
   async saveHost(probeId: string, expectedFingerprint: string, replaceId?: string) {
-    if (this.opening) throw new Error('SSH_CONNECT_BUSY');
-    const result = await this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId);
-    if (this.attachment?.host.id === replaceId) this.attachment?.rpc.close();
-    return result;
+    if (!replaceId) return this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId);
+    return this.edit(replaceId, () => this.hostsStore.saveHost(probeId, expectedFingerprint, replaceId));
   }
 
   async removeHost(hostId: string) {
-    if (this.opening) throw new Error('SSH_CONNECT_BUSY');
-    await this.hostsStore.removeHost(hostId);
-    if (this.attachment?.host.id === hostId) this.attachment.rpc.close();
+    return this.edit(hostId, () => this.hostsStore.removeHost(hostId));
   }
 
-  private spawn(host: PinnedSshHost, id: string, forwardPort?: number) {
-    return spawn(sshExecutable('ssh'), sshClientArgs(host, pinName(id), forwardPort),
+  private async edit<T>(id: string, operation: () => Promise<T>) {
+    if (this.opening.has(id) || this.attached.has(id) || this.editing.has(id)) throw new Error('SSH_CONNECT_BUSY');
+    this.editing.add(id);
+    try { return await operation(); } finally { this.editing.delete(id); }
+  }
+
+  private spawn(host: PinnedSshHost, id: string, forwardPort?: number, attachOnly = false) {
+    const args = sshClientArgs(host, pinName(id), forwardPort);
+    if (attachOnly) args[args.length - 1] = 'exec "$HOME/.local/share/dfsc-ssh/connect" attach';
+    return spawn(sshExecutable('ssh'), args,
       { cwd: this.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
   }
 
-  async connect(hostId: string): Promise<SshConnection> {
-    if (this.opening) throw new Error('SSH_CONNECT_BUSY');
-    if (this.attachment?.host.id === hostId && this.attachment.rpc.alive) return this.attachment.info;
+  private async deployCommand(hostId: string, generation: number, command: string, payload?: { header: string; archive: Buffer }) {
+    const host = await this.hostsStore.require(hostId);
+    const id = randomUUID(), pin = join(this.directory, pinName(id));
+    await writeFile(pin, `${pinAlias} ssh-ed25519 ${host.publicKey}\n`, { flag: 'wx', mode: 0o600 });
+    try {
+      if (generation !== this.generation) throw new Error('SSH_DISCONNECTED');
+      const args = sshClientArgs(host, pinName(id));
+      args[args.length - 1] = `exec /bin/sh -c '${command.replaceAll("'", "'\\''")}'`;
+      const child = spawn(sshExecutable('ssh'), args, { cwd: this.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      this.transfers.add(child);
+      const timer = setTimeout(() => child.kill(), payload ? 300000 : 20000);
+      try {
+        return await new Promise<string>((resolve, reject) => {
+          let text = '', stderr = '';
+          child.stdout.setEncoding('utf8').on('data', chunk => { text += chunk; if (text.length > 4096) child.kill(); });
+          child.stderr.setEncoding('utf8').on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
+          child.once('error', () => reject(new Error('SSH_OPENSSH_MISSING')));
+          child.once('close', code => {
+            if (code === 0) return resolve(text);
+            const reason = failure(stderr);
+            reject(new Error(reason !== 'SSH_DISCONNECTED' ? reason : code === 70 ? 'SSH_DEPLOY_UNSUPPORTED' : 'SSH_DEPLOY_FAILED'));
+          });
+          child.stdin.on('error', () => {});
+          if (payload) child.stdin.write(payload.header);
+          child.stdin.end(payload?.archive);
+        });
+      } finally { this.transfers.delete(child); clearTimeout(timer); }
+    } finally { await unlink(pin).catch(() => {}); }
+  }
+
+  deployment(hostId: string) {
+    return this.edit(hostId, async () => parseDeployment(await this.deployCommand(hostId, this.generation, probeDeployment)));
+  }
+
+  install(hostId: string, digest: string, previous: string | undefined, path: string) {
+    return this.edit(hostId, async () => {
+      const generation = this.generation;
+      const info = parseDeployment(await this.deployCommand(hostId, generation, probeDeployment));
+      const data = await deploymentPayload(info, digest, previous, path);
+      await this.deployCommand(hostId, generation, data.command, data);
+    });
+  }
+
+  async connect(hostId: string, attachOnly = false): Promise<SshConnection> {
+    if (this.opening.has(hostId) || this.editing.has(hostId)) throw new Error('SSH_CONNECT_BUSY');
+    const existing = this.attached.get(hostId);
+    if (existing?.rpc.alive) return existing.info;
+    if (this.attached.size + this.opening.size >= 8) throw new Error('SSH_CONNECTION_LIMIT');
     const id = randomUUID();
-    const opening: NonNullable<SshWorkspaceClient['opening']> = { id };
-    this.opening = opening;
+    const opening: { rpc?: RpcConnection } = {};
+    this.opening.set(hostId, opening);
     const pin = join(this.directory, pinName(id));
     try {
       const host = await this.hostsStore.require(hostId);
-      if (this.opening !== opening) throw new Error('SSH_DISCONNECTED');
-      this.attachment?.rpc.close();
+      if (this.opening.get(hostId) !== opening) throw new Error('SSH_DISCONNECTED');
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       await writeFile(pin, `${pinAlias} ssh-ed25519 ${host.publicKey}\n`, { flag: 'wx', mode: 0o600 });
-      if (this.opening !== opening) throw new Error('SSH_DISCONNECTED');
-      const rpc = opening.rpc = new RpcConnection(this.spawn(host, id), () => {
-        if (this.attachment?.info.id === id) {
-          for (const forward of this.attachment.forwards.values()) this.closeForward(forward);
-          this.attachment = undefined;
-          this.onDisconnected(id);
+      if (this.opening.get(hostId) !== opening) throw new Error('SSH_DISCONNECTED');
+      const rpc = opening.rpc = new RpcConnection(this.spawn(host, id, undefined, attachOnly), reason => {
+        const attached = this.attached.get(hostId);
+        if (attached?.info.id === id) {
+          this.attached.delete(hostId);
+          for (const forward of attached.forwards.values()) this.closeForward(forward);
+          this.onDisconnected(id, reason);
         }
         void unlink(pin).catch(() => {});
       });
       const info = { ...hello(await rpc.request('hello', {})), id, hostId };
-      if (!rpc.alive || this.opening !== opening) throw new Error('SSH_DISCONNECTED');
-      this.attachment = { info, host, rpc, forwards: new Map() };
+      if (!rpc.alive || this.opening.get(hostId) !== opening) throw new Error('SSH_DISCONNECTED');
+      this.attached.set(hostId, { info, host, rpc, forwards: new Map() });
       return info;
     } catch (error) {
       opening.rpc?.close();
       await unlink(pin).catch(() => {});
       throw error;
     } finally {
-      if (this.opening === opening) this.opening = undefined;
+      if (this.opening.get(hostId) === opening) this.opening.delete(hostId);
     }
   }
 
   private require(connectionId: string) {
-    if (!this.attachment?.rpc.alive || this.attachment.info.id !== connectionId) throw new Error('SSH_DISCONNECTED');
-    return this.attachment;
+    for (const value of this.attached.values()) if (value.info.id === connectionId && value.rpc.alive) return value;
+    throw new Error('SSH_DISCONNECTED');
   }
   disconnect(connectionId: string) {
     this.require(connectionId).rpc.close();
   }
   detachAll() {
-    const opening = this.opening;
-    this.opening = undefined;
-    opening?.rpc?.close();
-    this.attachment?.rpc.close();
+    this.generation++;
+    for (const transfer of this.transfers) transfer.kill();
+    for (const opening of this.opening.values()) opening.rpc?.close();
+    this.opening.clear();
+    for (const connection of this.attached.values()) connection.rpc.close();
   }
 
   async call<Op extends Exclude<SshOperation, 'hello'>>(connectionId: string, op: Op, args: SshArgs<Op>): Promise<SshValue<Op>> {
@@ -216,7 +271,7 @@ export class SshWorkspaceClient {
       || !args || typeof args !== 'object' || Array.isArray(args) || args.epoch !== connection.info.epoch)
       throw new Error('SSH_INVALID_REQUEST');
     const value = await connection.rpc.request(op, args);
-    if (this.attachment !== connection) throw new Error('SSH_DISCONNECTED');
+    if (this.attached.get(connection.host.id) !== connection) throw new Error('SSH_DISCONNECTED');
     return value as SshValue<Op>;
   }
 
@@ -235,7 +290,7 @@ export class SshWorkspaceClient {
     const { server, streams } = listener;
     connection.forwards.set(id, listener);
     server.on('connection', socket => {
-      if (this.attachment !== connection || !connection.forwards.has(id) || streams.size >= maxForwardStreams) {
+      if (this.attached.get(connection.host.id) !== connection || !connection.forwards.has(id) || streams.size >= maxForwardStreams) {
         socket.destroy();
         return;
       }
@@ -262,7 +317,7 @@ export class SshWorkspaceClient {
         server.listen({ host: '127.0.0.1', port: 0, exclusive: true }, resolve);
       });
       const address = server.address();
-      if (this.attachment !== connection || !address || typeof address === 'string') throw new Error();
+      if (this.attached.get(connection.host.id) !== connection || !address || typeof address === 'string') throw new Error();
       server.on('error', () => {
         this.closeForward(listener);
         connection.forwards.delete(id);

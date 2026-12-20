@@ -44,6 +44,7 @@ export interface SshWorkspaceHostOptions {
   platform: SshHello['platform'];
   arch: SshHello['arch'];
   terminalHost?: string;
+  onIdleStop?: () => void;
   transport?: (event: (value: RuntimeEvent) => void) => WorkerTransport;
 }
 
@@ -85,6 +86,7 @@ export class SshWorkspaceHost {
   private nextRevision = 1;
   private nextView = 0;
   private closing = false;
+  private inFlight = 0;
   private shuttingDown?: Promise<void>;
   private workersBySession = new Map<string, Resident>();
   private workersById = new Map<string, Resident>();
@@ -111,12 +113,13 @@ export class SshWorkspaceHost {
 
   hello(): SshHello {
     return { version: sshProtocolVersion, epoch: this.epoch, platform: this.options.platform, arch: this.options.arch,
-      root: this.options.workspaces.items[0].path };
+      root: this.options.workspaces.items[0].path, catalog: true, managed: this.options.workspaces.managed };
   }
 
   async invoke(envelope: unknown): Promise<SshWireReply> {
     const request = object(envelope);
     const id = uuid(request.id);
+    this.inFlight++;
     try {
       const op = string(request.op);
       if (!Object.hasOwn(sshOperations, op)) return deny('unsupported', 'Unsupported SSH host operation');
@@ -128,7 +131,7 @@ export class SshWorkspaceHost {
     } catch (error) {
       const safe = error instanceof HostError ? error : new HostError('host-failed', 'Operation could not be completed on the SSH host');
       return { id, ok: false, error: { code: safe.code, message: safe.message } };
-    }
+    } finally { this.inFlight--; }
   }
 
   private action<T>(actionId: unknown, payload: unknown[], run: (receipt: Receipt) => Promise<T> | T) {
@@ -153,11 +156,37 @@ export class SshWorkspaceHost {
   private async dispatch(op: SshOperation, args: Fields): Promise<unknown> {
     if (op === 'hello') return this.hello();
     if (args.epoch !== this.epoch) return deny('stale-host', 'SSH host restarted; reconnect before making changes');
+    if (op === 'host.stop') {
+      if (!this.options.workspaces.managed || !this.options.onIdleStop) return deny('unsupported', 'Manual host');
+      if (this.inFlight !== 1 || this.opening.size || [...this.workersBySession.values()].some(entry => !this.quiet(entry))
+        || this.options.workspaces.items.some(item => this.terminals?.list(item.path).length))
+        return deny('host-busy', 'The host is busy');
+      this.closing = true;
+      setTimeout(this.options.onIdleStop, 200);
+      return null;
+    }
     if (op === 'operation.status') {
       const action = this.actions.get(uuid(args.actionId));
       return action ? { ...action.receipt } : null;
     }
     if (op === 'project.list') return this.options.workspaces.items.map(({ id, name, path }) => ({ id, name, cwd: path }));
+    if (op === 'project.catalog') return this.options.workspaces.items.map(({ id, name, path }) => ({
+      id, name, cwd: path, sessions: this.options.history.list(id).map(session => {
+        const entry = this.workersBySession.get(session.id);
+        const activity = entry?.worker.status !== 'connected' ? undefined : entry.approvals.size ? 'waiting'
+          : entry.phase === 'running' || entry.submission ? 'running' : undefined;
+        return { ...session, activity };
+      }),
+    }));
+    if (op === 'project.browse') return this.options.workspaces.browse(string(args.path, 4096, true));
+    if (op === 'project.register') {
+      const path = string(args.path, 4096);
+      return this.action(args.actionId, [op, path], async receipt => {
+        const item = await this.options.workspaces.register(path);
+        receipt.status = 'completed';
+        return { id: item.id, name: item.name, cwd: item.path };
+      });
+    }
     const project = await this.options.workspaces.require(string(args.projectId));
     if (this.closing) return deny('unavailable', 'SSH host is stopping');
     switch (op) {
@@ -327,9 +356,13 @@ export class SshWorkspaceHost {
   }
 
   private canRelease(entry: Resident) {
+    return !this.closing && this.workersBySession.get(entry.session.id) === entry && entry.worker.status === 'connected'
+      && entry.phase === 'idle' && this.quiet(entry);
+  }
+
+  private quiet(entry: Resident) {
     const { worker } = entry;
-    return !this.closing && this.workersBySession.get(entry.session.id) === entry && worker.status === 'connected'
-      && entry.phase === 'idle' && !entry.submission && !entry.command && !entry.approvals.size && !worker.operations
+    return entry.phase !== 'running' && !entry.submission && !entry.command && !entry.approvals.size && !worker.operations
       && !worker.mutating && !worker.pendingModel && !worker.stopping && !worker.runActive && !worker.state?.isStreaming
       && !this.runtimes.isBusy(worker);
   }
@@ -620,7 +653,10 @@ export class SshWorkspaceHost {
       return request ? [{ request, turnId: item.turnId }] : [];
     }) : [];
     const { messages, truncated } = projectSshMessages(worker.messages);
+    const model = worker.state?.model;
     return { revision: entry.revision, session: { ...entry.session }, turnId: entry.turnId,
+      ...(model && [model.id, model.provider].every(value => typeof value === 'string' && /^[\w./:-]{1,128}$/.test(value))
+        ? { model: { id: model.id, provider: model.provider } } : {}),
       status: approvals.length ? 'waiting' : entry.phase, messages, approvals, mounted, ...(truncated ? { truncated } : {}),
       ...(worker.launch ? { launch: { ...worker.launch, goal: undefined, review: undefined } } : {}),
       ...(entry.error ? { error: entry.error } : {}),

@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, opendir, realpath, stat } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, open, opendir, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { redactDiffText, sensitiveDiffPath } from '../src/review-source';
 import { createBoundedSecretRedactor } from './feedback-upstream/secret-redaction';
@@ -32,13 +32,26 @@ function pathParts(path: string) {
   return parts;
 }
 
-export class SshHostWorkspaces {
-  private constructor(readonly items: readonly HostWorkspace[]) {}
+type Registry = { home: string; config: string; profile: string; runtime: string };
+export async function managedPath(home: string, input: string, allowHome = false) {
+  const path = await realpath(input);
+  if (path !== input || !isAbsolute(input) || path.length > 4096 || !beneath(home, path) || (!allowHome && path === home)
+    || relative(home, path).split(sep).filter(Boolean).some(part => part.startsWith('.') || !visibleName(part))
+    || !(await lstat(path)).isDirectory()) throw new Error('Choose an ordinary directory inside the remote home');
+  return path;
+}
 
-  static async create(roots: readonly string[], privateProfile: string) {
+export class SshHostWorkspaces {
+  private writing = Promise.resolve();
+  private constructor(private roots: HostWorkspace[], private registry?: Registry) {}
+  get items(): readonly HostWorkspace[] { return this.roots; }
+  get managed() { return Boolean(this.registry); }
+
+  static async create(roots: readonly string[], privateProfile: string, registry?: Registry) {
     if (!roots.length || roots.length > 32) throw new Error('Configure 1 to 32 workspaces on the host');
     const items: HostWorkspace[] = [];
     for (const input of roots) {
+      if (registry) await managedPath(registry.home, input);
       if (!isAbsolute(input)) throw new Error('Host workspace requires an absolute path');
       const path = await realpath(input);
       if (!(await stat(path)).isDirectory() || beneath(path, privateProfile) || beneath(privateProfile, path))
@@ -46,7 +59,41 @@ export class SshHostWorkspaces {
       const id = createHash('sha256').update(process.platform === 'win32' ? path.toLowerCase() : path).digest('hex').slice(0, 32);
       if (!items.some(item => item.id === id)) items.push({ id, name: basename(path), path });
     }
-    return new SshHostWorkspaces(items);
+    return new SshHostWorkspaces(items, registry);
+  }
+
+  async browse(input: string) {
+    if (!this.registry) throw new Error('Manual host');
+    const { home } = this.registry;
+    const cwd = await managedPath(home, input || home, true);
+    const folders: string[] = [];
+    let examined = 0, truncated = false;
+    for await (const entry of await opendir(cwd)) {
+      if (++examined > maxEntries) { truncated = true; break; }
+      if (entry.isDirectory() && !entry.name.startsWith('.') && visibleName(entry.name)) folders.push(join(cwd, entry.name));
+    }
+    return { cwd, folders: folders.sort(), parent: cwd === home ? undefined : dirname(cwd), truncated };
+  }
+
+  register(input: string) {
+    const operation = this.writing.then(async () => {
+      if (!this.registry) throw new Error('Manual host');
+      const { home, profile, runtime, config } = this.registry;
+      const path = await managedPath(home, input);
+      const existing = this.items.find(item => item.path === path);
+      if (existing) return existing;
+      const workspaces = [...this.items.map(item => item.path), path];
+      const next = await SshHostWorkspaces.create(workspaces, profile, this.registry);
+      const data = JSON.stringify({ managed: true, profile, runtime, workspaces });
+      if (Buffer.byteLength(data) > 65536) throw new Error('SSH config is full');
+      const tmp = `${config}.${randomUUID()}`;
+      await writeFile(tmp, data, { flag: 'wx', mode: 0o600 });
+      await rename(tmp, config);
+      this.roots = next.roots;
+      return this.roots.at(-1)!;
+    });
+    this.writing = operation.then(() => {}, () => {});
+    return operation;
   }
 
   async require(id: string) {

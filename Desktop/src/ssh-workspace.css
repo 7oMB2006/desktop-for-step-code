@@ -6,7 +6,22 @@
   display: flex; align-items: center; gap: 10px; padding: 8px 16px;
   min-height: 48px; border-bottom: 1px solid var(--border);
 }
-.ssh-header h1 { margin: 0; min-width: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.ssh-header h1 { margin: 0; min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ssh-navigation[hidden] { display: none; }
+.ssh-device { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 5px; }
+.workspace-tree:has(.ssh-device .session-row) > :is(.session-search-status, .list-empty) { display: none; }
+.ssh-device > .workspace-heading small[data-online=true] { color: var(--green); }
+.ssh-device .workspace-group { padding-left: 8px; }
+.ssh-device .session-activity.waiting { background: var(--primary); }
+.ssh-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); min-width: 0; }
+.ssh-host-editor fieldset > button { margin-bottom: 12px; }
+.ssh-setup, .ssh-folder-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; min-width: 0; }
+.ssh-setup:empty { display: none; }
+.ssh-setup:has(input), .ssh-folder-picker, .ssh-folder-picker > div { flex-basis: 100%; }
+.ssh-setup input { flex: 1 1 160px; padding: 7px; }
+.ssh-folder-picker > div { max-height: 120px; padding: 4px; overflow: auto; }
+.ssh-folder-picker > div button { width: 100%; border: 0; justify-content: start; overflow-wrap: anywhere; }
+.ssh-navigation { max-height: 45%; overflow-y: auto; }
 .ssh-header h1:focus { outline: none; }
 .ssh-status { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .ssh-status i { display: block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }

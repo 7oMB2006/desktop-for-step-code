@@ -1,6 +1,9 @@
 import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ComponentPropsWithoutRef } from 'react';
 import { AlertCircle, ArrowLeft, ClipboardCheck, FileText, FolderOpen, GitBranch, Link2, Pencil, Plug, Plus, RefreshCw, Server, ShieldCheck, Terminal, Trash2, Unplug, X } from 'lucide-react';
 import { ComposerActionIcon } from './ComposerActionIcon';
+import { createPortal } from 'react-dom';
+import { Folder, Settings2 } from 'lucide-react';
+import { SshDeviceSetup } from './SshDeviceSetup';
 import { ComposerInput } from './ComposerInput';
 import { CommandCatalog } from './CommandReference';
 import { ConversationMessages } from './ConversationMessages';
@@ -16,7 +19,7 @@ import { fullAccessRiskPresentation } from './full-access-risk';
 import type { InterfacePreferences } from './interface-presets';
 import { planReview } from './plan-review';
 import { questionnaire, type QuestionDraft } from './questionnaire';
-import type { SshApproval, SshHost, SshHostInput, SshHostProbe, SshWorkspaceBridge } from './ssh-workspace';
+import type { SshApproval, SshCatalog, SshHost, SshHostInput, SshHostProbe, SshWorkspaceBridge } from './ssh-workspace';
 import { sshTurnBusy, useSshWorkspace } from './ssh-workspace-state';
 import { SshWorkspaceTools, sshToolIds, type SshTool } from './SshWorkspaceTools';
 import './ssh-workspace.css';
@@ -48,6 +51,7 @@ function HostEditor({ bridge, host, language, onSaved, onRemoved, onClose, repor
   const [fingerprint, setFingerprint] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [candidates, setCandidates] = useState<SshHostInput[]>();
   const lock = useRef(false);
   const first = useRef<HTMLInputElement>(null);
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
@@ -75,6 +79,15 @@ function HostEditor({ bridge, host, language, onSaved, onRemoved, onClose, repor
     </header>
     <form onSubmit={event => { event.preventDefault(); submit(); }}>
       <fieldset disabled={busy}>
+        {!host && (candidates === undefined ? <button type="button" onClick={() => void task(async () => setCandidates(await bridge.candidates()))}>
+          <FolderOpen size={15}/>{t('从 SSH 配置选择', 'Choose from SSH config')}</button> :
+          candidates.length ? <label>{t('SSH 配置候选', 'SSH config suggestions')}
+            <WorkspaceSelect value="" onChange={event => {
+              const selected = candidates.find(item => item.label === event.target.value);
+              if (selected) change({ ...selected, identityFile: selected.identityFile ?? '' });
+            }}><option value="">{t('选择设备', 'Choose device')}</option>
+              {candidates.map(item => <option key={item.label} value={item.label}>{item.label} · {item.username}@{item.hostname}:{item.port}</option>)}
+            </WorkspaceSelect></label> : <p className="muted">{t('没有可直接使用的配置。', 'No direct connections found.')}</p>)}
         <div className="ssh-host-fields">
           <label>{t('主机名称', 'Host name')}<input ref={first} required maxLength={80} value={input.label} onChange={event => change({ label: event.target.value })}/></label>
           <label>{t('SSH 主机地址', 'SSH host address')}<input required maxLength={253} spellCheck={false} value={input.hostname} onChange={event => change({ hostname: event.target.value })}/></label>
@@ -145,7 +158,7 @@ function SshConversation({ workspace, active, language, interfaceSettings }: { w
   const [reviewOpen, setReviewOpen] = useState(false);
   const drafts = useMemo(() => new Map<string, QuestionDraft>(), [connection?.id, state?.turnId]);
   const scroll = useRef<HTMLDivElement>(null);
-  const follow = useRef(true);
+  const follow = useRef(!workspace.reading.has(scope));
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const busy = sshTurnBusy(state);
   const usable = Boolean(active && connection && state?.mounted && fresh && !opening);
@@ -168,6 +181,19 @@ function SshConversation({ workspace, active, language, interfaceSettings }: { w
     if (active && follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
   }, [active]);
   useLayoutEffect(followTail, [followTail, state?.messages, busy, pending]);
+  useLayoutEffect(() => {
+    const element = scroll.current;
+    if (!element || !active) return;
+    const saved = workspace.reading.get(scope);
+    if (saved !== undefined) element.scrollTop = saved;
+    return () => {
+      if (follow.current) workspace.reading.delete(scope);
+      else {
+        workspace.reading.set(scope, element.scrollTop);
+        if (workspace.reading.size > 64) workspace.reading.delete(workspace.reading.keys().next().value!);
+      }
+    };
+  }, [active, scope, workspace.reading]);
   useEffect(() => { if (!active || !connection) setReviewOpen(false); }, [active, connection?.id]);
   const send = () => {
     const message = draft.trim();
@@ -224,6 +250,8 @@ function SshConversation({ workspace, active, language, interfaceSettings }: { w
                 t('处理审批', 'Review approval')}</span>
             </button>}
             <div className="spacer"/>
+            <small className="ssh-model" title={workspace.host?.label}>{t('远端', 'Remote')} · {state?.model
+              ? `${state.model.provider} / ${state.model.id}` : t('主机配置', 'Host profile')}</small>
             <button type="button" aria-label={showStop ? stopLabel : sendLabel} data-tooltip={showStop ? stopLabel : sendLabel}
               className={showStop ? 'stop-button' : 'send-button'} disabled={showStop ? !usable || !workspace.stopAvailable : !canSend || !draft.trim()}
               onClick={() => showStop ? void run({ kind: 'stop' }) : send()}>
@@ -245,12 +273,56 @@ function SshConversation({ workspace, active, language, interfaceSettings }: { w
   </div>;
 }
 
-export function SshWorkspace({ bridge, active, language, interfaceSettings, onBack }: {
+function RemoteProject({ workspace, host, project, active, query, show, language }: {
+  workspace: Workspace; host: SshHost; project: SshCatalog[number]; active: boolean; query: string; show: () => void; language: Language;
+}) {
+  const [closed, close] = useState(false);
+  const [limit, setLimit] = useState(5);
+  const current = active && workspace.route.hostId === host.id && workspace.route.projectId === project.id;
+  const device = workspace.devices.get(host.id);
+  const route = { hostId: host.id, projectId: project.id };
+  const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+  const expanded = !closed || Boolean(query);
+  const matches = project.sessions.filter(item => `${host.label} ${project.name} ${item.name}`.toLowerCase().includes(query));
+  if (query && !matches.length) return null;
+  return <section className="workspace-group" data-ssh-project={project.id} aria-label={`${host.label}: ${project.cwd}`}>
+    <div className={`workspace-heading${current ? ' current' : ''}`}>
+      <button className="workspace-toggle" aria-expanded={expanded} title={project.cwd} onClick={() => close(!closed)}>
+        {expanded ? <FolderOpen size={15}/> : <Folder size={15}/>}<span>{project.name}</span>
+      </button>
+      <ToolButton label={t(`在 ${host.label} 的 ${project.name} 新建会话`, `New session in ${host.label}: ${project.name}`)}
+        disabled={!device?.connection || workspace.opening} onClick={() => { close(false); show(); void workspace.open(undefined, route); }}>
+        <Plus size={15}/></ToolButton>
+    </div>
+    <div className="workspace-disclosure" aria-hidden={!expanded} inert={!expanded}><div className="workspace-sessions">
+      {matches.map((item, index) => {
+        const selected = current && workspace.route.sessionId === item.id;
+        const activity = device?.connection && !device.stale && !device.error && item.activity;
+        if (!query && index >= limit && !selected && !activity) return null;
+        const status = activity === 'waiting' ? t('等待审批', 'Waiting for approval') : t('运行中', 'Running');
+        return <div key={item.id} className={`session-row${selected ? ' selected' : ''}`} data-ssh-session={item.id}>
+          <button aria-current={selected || undefined} type="button" onClick={() => { show(); workspace.navigate({ ...route, sessionId: item.id }); }}>
+            {activity && <i className={`session-activity ${activity}`} role="img" aria-label={status} title={status}/>}
+            <span>{item.name}</span>
+          </button></div>;
+      })}
+      {!matches.length && <span className="workspace-empty">{t('暂无会话', 'No sessions yet')}</span>}
+      {!query && matches.length > 5 && <button className="session-page" onClick={() => setLimit(limit < matches.length ? limit + 10 : 5)}>
+        {limit < matches.length ? t('展开显示', 'Show more') : t('收起显示', 'Show less')}</button>}
+    </div></div>
+  </section>;
+}
+
+export function SshWorkspace({ bridge, active, language, interfaceSettings, onBack, sidebar, onShow, query }: {
   bridge: SshWorkspaceBridge; active: boolean; language: Language; interfaceSettings: InterfacePreferences; onBack: () => void;
+  sidebar: HTMLDivElement | null; onShow: () => void; query: string;
 }) {
   const workspace = useSshWorkspace(bridge, active, language);
   const { host, route, projects, project, sessions, state, connection, connecting, pending, opening, report } = workspace;
   const [editor, setEditor] = useState<'new' | 'edit'>();
+  const editVersion = useRef(0);
+  const editing = editVersion.current;
+  const [managing, setManaging] = useState(false);
   const [tool, setTool] = useState<SshTool>();
   const title = useRef<HTMLHeadingElement>(null);
   const lang = (zh: string, en: string) => language === 'zh' ? zh : en;
@@ -262,6 +334,9 @@ export function SshWorkspace({ bridge, active, language, interfaceSettings, onBa
   useEffect(() => { setTool(undefined); }, [connection?.id, project?.id]);
   const issue = workspace.issue || workspace.readIssue || state?.error;
   const connected = Boolean(connection);
+  const show = () => { editVersion.current++; setEditor(undefined); setManaging(false); onShow(); };
+  const filter = query.trim().toLowerCase();
+  const chat = Boolean(project && route.sessionId && (connected || workspace.retry || connecting) && !editor);
   const turnPending = workspace.acknowledgementAvailable
     ? lang('无法确认上次操作的结果。它可能已执行，系统不会自动重发。', 'The previous action may have run, but its outcome is unknown. Nothing will be replayed.')
     : pending?.epoch === connection?.epoch ?
@@ -276,24 +351,44 @@ export function SshWorkspace({ bridge, active, language, interfaceSettings, onBa
     { id: 'preview', label: lang('端口转发', 'Port forwarding'), icon: Link2 },
   ] as const;
   return <FileOpeningContext.Provider value={opened}><CommandCatalog.Provider value={emptyCommands}><SessionReferenceTitles.Provider value={undefined}>
+    {sidebar && createPortal(workspace.hosts.map(item => {
+      const device = workspace.devices.get(item.id);
+      const online = Boolean(device?.connection);
+      if (filter && !device?.catalog?.some(row => row.sessions.some(session =>
+        `${item.label} ${row.name} ${session.name}`.toLowerCase().includes(filter)))) return null;
+      return <div key={item.id} className="ssh-device" data-ssh-device={item.id}>
+        <div className="workspace-heading">
+          <button className="workspace-toggle" type="button" title={`${item.username}@${item.hostname}:${item.port}`}
+            onClick={() => { show(); workspace.selectHost(item.id); setManaging(true); }}>
+            <Server size={15}/><span>{item.label}</span>
+            <small data-online={online && !device?.error}>{device?.connecting || device?.retry ? lang('连接中', 'Connecting')
+              : device?.error ? lang('需检查', 'Check') : online ? lang('在线', 'Online') : lang('离线', 'Offline')}</small>
+          </button>
+        </div>
+        {device?.catalog?.map(row => <RemoteProject key={row.id} workspace={workspace} host={item} active={active}
+          project={row} query={filter} show={show} language={language}/>)}
+      </div>;
+    }), sidebar)}
     <section className="ssh-workspace" id="ssh-workspace" aria-label={lang('SSH 工作区', 'SSH workspace')}>
       <header className="ssh-header">
         <ToolButton label={lang('返回本机工作区', 'Return to local workspace')} onClick={onBack}><ArrowLeft size={17}/></ToolButton>
-        <h1 tabIndex={-1} ref={title}>{lang('SSH 工作区', 'SSH workspace')}</h1>
+        <h1 tabIndex={-1} ref={title}>{chat ? state?.session.name ?? lang('远端会话', 'Remote session') : lang('SSH 工作区', 'SSH workspace')}</h1>
         <span className="ssh-status" role="status" data-connected={connected}><i aria-hidden="true"/>{status}</span>
         <div className="spacer"/>
-        {connection && <ToolButton label={lang('断开主机', 'Disconnect host')} disabled={connecting} onClick={() => void workspace.disconnect()}><Unplug size={17}/></ToolButton>}
+        {chat && <ToolButton label={lang('管理远端设备', 'Manage remote devices')} aria-expanded={managing}
+          onClick={() => setManaging(!managing)}><Settings2 size={16}/></ToolButton>}
+        {connection && <ToolButton label={lang('断开主机', 'Disconnect host')} disabled={connecting || !!editor} onClick={() => void workspace.disconnect()}><Unplug size={17}/></ToolButton>}
       </header>
-      <div className="ssh-navigation">
+      <div className="ssh-navigation" hidden={chat && !managing}>
         <label>{lang('SSH 主机', 'SSH host')}
-          <WorkspaceSelect value={route.hostId} disabled={connecting || connected || Boolean(editor)} onChange={event => workspace.selectHost(event.target.value)}>
+          <WorkspaceSelect value={route.hostId} disabled={Boolean(editor)} onChange={event => workspace.selectHost(event.target.value)}>
             <option value="">{lang('选择主机', 'Choose a host')}</option>
             {workspace.hosts.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
           </WorkspaceSelect>
         </label>
+        <ToolButton label={lang('添加 SSH 主机', 'Add SSH host')} disabled={Boolean(editor)} onClick={() => setEditor('new')}><Plus size={16}/></ToolButton>
         {!connected && <div className="ssh-navigation-actions">
-          <ToolButton label={lang('添加 SSH 主机', 'Add SSH host')} disabled={connecting || Boolean(editor)} onClick={() => setEditor('new')}><Plus size={16}/></ToolButton>
-          <ToolButton label={lang('编辑 SSH 主机', 'Edit SSH host')} disabled={connecting || !host || Boolean(editor)} onClick={() => setEditor('edit')}><Pencil size={15}/></ToolButton>
+          <ToolButton label={lang('编辑 SSH 主机', 'Edit SSH host')} disabled={connecting || !!workspace.retry || !host || Boolean(editor)} onClick={() => setEditor('edit')}><Pencil size={15}/></ToolButton>
           <button type="button" disabled={!host || connecting || Boolean(editor)} onClick={() => void workspace.connect()}>
             <Plug size={16}/>{lang('连接主机', 'Connect host')}
           </button>
@@ -317,6 +412,7 @@ export function SshWorkspace({ bridge, active, language, interfaceSettings, onBa
           <ToolButton label={lang('新建远端会话', 'New remote session')} disabled={!project || opening}
             onClick={() => void workspace.open()}><Plus size={18}/></ToolButton>
         </div>}
+        {!editor && <SshDeviceSetup key={connection?.id ?? host?.id} workspace={workspace} bridge={bridge} zh={language === 'zh'}/>}
       </div>
       {project && host && <div className="ssh-target-bar">
         <div className="ssh-target"><Server size={15}/><span title={`${host.username}@${host.hostname}:${host.port}`}>{host.label}</span>
@@ -329,6 +425,7 @@ export function SshWorkspace({ bridge, active, language, interfaceSettings, onBa
       </div>}
       {workspace.lost && <div className="ssh-notice" role="status">
         <span>{lang('连接已中断。当前记录只读，重连后会重新核对主机状态。', 'Connection lost. History is read-only until the host state is checked on reconnect.')}</span>
+        {!!workspace.retry && <button onClick={() => void workspace.disconnect()}>{lang('取消重连', 'Cancel reconnect')}</button>}
       </div>}
       {pending && <div className="ssh-notice" role="status"><span>{turnPending}</span>
         {workspace.acknowledgementAvailable && <button type="button" onClick={workspace.acknowledge}>
@@ -341,9 +438,11 @@ export function SshWorkspace({ bridge, active, language, interfaceSettings, onBa
       {editor ? <div className="ssh-setup-scroll"><HostEditor bridge={bridge} host={editor === 'edit' ? host : undefined} language={language}
         report={report} onClose={() => { setEditor(undefined); workspace.clearIssue(); }}
         onSaved={async value => {
-          await workspace.refreshHosts(); workspace.selectHost(value.id); setEditor(undefined);
+          await workspace.refreshHosts();
+          if (editing === editVersion.current && workspace.isSelected(route.hostId, connection?.id)) { workspace.selectHost(value.id); setEditor(undefined); }
         }} onRemoved={async () => {
-          await workspace.refreshHosts(); workspace.selectHost(''); setEditor(undefined);
+          await workspace.refreshHosts();
+          if (editing === editVersion.current && workspace.isSelected(route.hostId, connection?.id)) { workspace.selectHost(''); setEditor(undefined); }
         }}/></div> :
       <div className="ssh-body">
         {project && route.sessionId ? <SshConversation key={workspace.scope} workspace={workspace} active={active}

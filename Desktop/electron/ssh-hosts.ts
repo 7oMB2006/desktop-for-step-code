@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { isIP } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -72,6 +73,50 @@ export async function scanSshKey(host: SshHostInput) {
 
 const sameEndpoint = (a: SshHostInput, b: SshHostInput) => a.hostname === b.hostname && a.port === b.port && a.username === b.username;
 const displayHost = ({ publicKey: _publicKey, ...host }: PinnedSshHost): SshHost => host;
+
+// Suggestions only. Do not invoke ssh -G (Match exec), resolve Include, or
+// silently turn a proxied alias into a direct connection.
+export function sshCandidates(text: string, home: string): SshHostInput[] {
+  const results: SshHostInput[] = [];
+  const seen = new Set<string>();
+  let current: SshHostInput | undefined;
+  const finish = () => {
+    if (!current || results.length >= maxHosts) return;
+    try {
+      const host = sshHostInput(current);
+      if (!seen.has(host.label.toLowerCase())) results.push(host);
+      seen.add(host.label.toLowerCase());
+    } catch { /* Incomplete or dynamic entries require manual input. */ }
+  };
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = /^(\w+)(?:\s*=\s*|\s+)(.+)$/.exec(line);
+    if (!match) { current = undefined; continue; }
+    const key = match[1].toLowerCase(), value = match[2].replace(/\s+#.*$/, '').replace(/^"([^"]+)"$/, '$1');
+    if (key === 'host' || key === 'match') {
+      finish();
+      current = key === 'host' && hostName.test(value) ? { label: value, hostname: value, username: '', port: 22 } : undefined;
+    } else if (['include', 'proxyjump', 'proxycommand', 'localcommand', 'remotecommand'].includes(key)) {
+      if (!current) return [];
+      current = undefined;
+    } else if (current) {
+      if (key === 'hostname') current.hostname = value;
+      if (key === 'user') current.username = value;
+      if (key === 'port') current.port = /^\d+$/.test(value) ? Number(value) : 0;
+      if (key === 'identityfile') current.identityFile = /^~[/\\]/.test(value) ? join(home, value.slice(2)) : value;
+    }
+  }
+  finish();
+  return results;
+}
+
+export async function readSshCandidates() {
+  const path = join(homedir(), '.ssh', 'config');
+  const info = await lstat(path).catch(() => undefined);
+  if (!info?.isFile() || info.size > 256 * 1024) return [];
+  return sshCandidates(await readFile(path, 'utf8'), homedir());
+}
 
 export class SshHosts {
   private readonly probes = new Map<string, { input: SshHostInput; key: string; fingerprint: string; expires: number }>();

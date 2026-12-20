@@ -115,6 +115,7 @@ import { AuthVault } from './auth-vault';
 import { AccountVault, accountRefresh, type AccountWrite } from './account-session';
 import { RemoteStore } from './remote-store';
 import { SshWorkspaceClient } from './ssh-client';
+import { readSshCandidates } from './ssh-hosts';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
 import { CapabilityService } from './capability-service';
@@ -330,9 +331,9 @@ const conversationTiming = new ConversationTiming(join(app.getPath('userData'), 
 const modelSelections = new ModelSelections(join(app.getPath('userData'), 'model-changes'),
   worker => publishModelSelection(worker), error => { void crashLog.record('model-changes', error); });
 let window: BrowserWindow;
-const sshWorkspace = new SshWorkspaceClient(join(app.getPath('userData'), 'ssh-workspace'), id => {
+const sshWorkspace = new SshWorkspaceClient(join(app.getPath('userData'), 'ssh-workspace'), (id, reason) => {
   if (window && !window.isDestroyed() && !window.webContents.isCrashed())
-    window.webContents.send('desktop-ssh:disconnected', id);
+    window.webContents.send('desktop-ssh:disconnected', id, reason);
 });
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
@@ -7275,6 +7276,9 @@ else app.whenReady().then(async () => {
     if (quitting || quitPending || updateInstalling) throw new Error('SSH_CLIENT_BUSY');
     switch (method) {
       case 'hosts': return sshWorkspace.hosts();
+      case 'candidates': return readSshCandidates();
+      case 'deployment': return sshWorkspace.deployment(args[0]);
+      case 'install': return sshWorkspace.install(args[0], args[1], args[2], args[3]);
       case 'chooseIdentity': {
         const result = await dialog.showOpenDialog(window, { title: preferences.language === 'zh' ? '选择 SSH 私钥文件' : 'Select SSH identity file', properties: ['openFile'] });
         return result.canceled ? null : result.filePaths[0] ?? null;
@@ -7282,7 +7286,7 @@ else app.whenReady().then(async () => {
       case 'inspectHost': return sshWorkspace.inspectHost(args[0]);
       case 'saveHost': return sshWorkspace.saveHost(args[0], args[1], args[2]);
       case 'removeHost': return sshWorkspace.removeHost(args[0]);
-      case 'connect': return sshWorkspace.connect(args[0]);
+      case 'connect': return sshWorkspace.connect(args[0], args[1] === true);
       case 'disconnect': return sshWorkspace.disconnect(args[0]);
       case 'call': return sshWorkspace.call(args[0], args[1], args[2]);
       case 'forwards': return sshWorkspace.forwards(args[0]);

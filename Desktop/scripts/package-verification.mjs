@@ -12,10 +12,11 @@ const desktop = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repository = dirname(desktop);
 const [requested, ...flags] = process.argv.slice(2);
 const dirOnly = flags.includes('--dir');
+const gitSuitePreview = flags.includes('--git-suite-preview');
 const candidate = flags.includes('--resident-candidate');
 assert.equal(process.platform, 'win32', 'This verification package currently targets Windows');
 assert.ok(requested && isAbsolute(requested), 'Pass a new absolute package output directory');
-assert.ok(new Set(flags).size === flags.length && flags.every(flag => ['--dir', '--resident-candidate'].includes(flag)),
+assert.ok(new Set(flags).size === flags.length && flags.every(flag => ['--dir', '--resident-candidate', '--git-suite-preview'].includes(flag)),
   'Expected an absolute output path followed by optional --dir and --resident-candidate flags');
 assert.ok(!candidate || dirOnly, 'The resident candidate requires --dir and cannot produce an installer');
 const output = resolve(requested);
@@ -28,6 +29,7 @@ assert.equal(await realpath(dirname(output)), dirname(output), 'Output parent mu
 const json = async path => JSON.parse(await readFile(path, 'utf8'));
 const { name: baseline, manifest: pin } = await readRuntimeBaseline();
 const resident = baseline === residentRuntimeBaseline;
+assert.ok(!gitSuitePreview || (dirOnly && !resident), 'Git suite preview requires a standard unpacked runtime');
 const preview = resident && !candidate;
 assert.ok(!candidate || resident, `The resident candidate requires the ${residentRuntimeBaseline} runtime baseline`);
 const git = (...args) => execFileSync('git', args, { cwd: repository, encoding: 'utf8' }).trim();
@@ -108,7 +110,8 @@ for (const name of ['dist', 'build', 'scripts'])
 for (const [name, source] of [['runtime', runtime], ['terminal-runtime', terminalRuntime]])
   await symlink(source, join(stage, name), 'junction');
 await writeFile(join(stage, 'package.json'), JSON.stringify({
-  ...metadata, ...(preview ? { dfscResidentPreview: true } : candidate ? { dfscResidentCandidate: candidateMetadata } : {}),
+  ...metadata, ...(gitSuitePreview ? { dfscGitSuitePreview: true } : {}),
+  ...(preview ? { dfscResidentPreview: true } : candidate ? { dfscResidentCandidate: candidateMetadata } : {}),
 }, null, 2) + '\n');
 
 const built = await inventoryFiles(join(stage, 'dist'));
@@ -139,6 +142,7 @@ const { extractFile } = require('@electron/asar');
 const packagedMetadata = JSON.parse(extractFile(appAsar, 'package.json').toString());
 assert.ok(extractFile(appAsar, packagedMetadata.main).includes(Buffer.from(`"${acceptanceContract}"`)),
   'Packaged app must implement the desktop acceptance launch contract');
+assert.equal(packagedMetadata.dfscGitSuitePreview, gitSuitePreview ? true : undefined);
 assert.equal(packagedMetadata.dfscResidentPreview, preview ? true : undefined,
   'Packaged preview profile guard must not depend on the staged runtime');
 assert.deepEqual(packagedMetadata.dfscResidentCandidate, candidateMetadata, 'Packaged resident candidate authorization');

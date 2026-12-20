@@ -63,11 +63,18 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
     catch (cause) { setError(cause); }
     finally { locks.current.identity = false; setChanging(false); repository.reload(); }
   };
-  return <dialog ref={dialog} className="quit-confirmation github-workspace" aria-labelledby={title} aria-busy={disabled}
+  return <dialog ref={dialog} className="quit-confirmation github-workspace" aria-label={t('GitHub 工作区', 'GitHub workspace')} aria-busy={disabled}
     onKeyDown={event => event.stopPropagation()}
     onCancel={event => { event.preventDefault(); if (!locks.current.identity && !locks.current.mutation) onClose(); }}>
     <header>
-      <h2 id={title}><GitHubMark size={18}/>{t('GitHub 工作区', 'GitHub workspace')}</h2>
+      {status?.enabled ? <button type="button" className="git-workbench-location" aria-expanded={showIdentity} aria-controls={title}
+        disabled={!account || !status.repository} onClick={() => setIdentityOpen(!identityOpen)}>
+        <GitHubMark size={18}/>
+        <strong className="github-grow">{status.repository ?? target.workspaceName}</strong>
+        <bdi><GitBranch size={13}/> {status.branch ?? status.headSha?.slice(0, 8)}</bdi>
+        <span>{account ? `@${account.login}` : t('未选账户', 'No account selected')}</span>
+        <DisclosureChevron/>
+      </button> : <h2><GitHubMark size={18}/>{t('GitHub 工作区', 'GitHub workspace')}</h2>}
       <button type="button" className="icon-button" title={t('刷新', 'Refresh')} onClick={repository.reload} disabled={disabled}><RotateCw size={15}/></button>
       <button type="button" className="icon-button" title={t('账户设置', 'Account settings')} onClick={onSettings} disabled={changing || mutating}><Settings2 size={16}/></button>
       <button type="button" ref={close} className="icon-button" aria-label={t('关闭 GitHub 工作区', 'Close GitHub workspace')} disabled={changing || mutating} onClick={onClose}><X size={18}/></button>
@@ -77,14 +84,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
       {(error !== undefined || repository.error !== undefined) && <p className="github-error" role="alert">{gitHubError(error ?? repository.error, t)}</p>}
       {status && (!status.installed || !status.enabled) && <p role="status">{t('在插件市场安装并在设置中启用 GitHub 插件。', 'Install the GitHub plugin from the marketplace and enable it in Settings.')}</p>}
       {status?.enabled && <>
-        <button type="button" className="git-workbench-location" aria-expanded={showIdentity}
-          disabled={!account || !status.repository} onClick={() => setIdentityOpen(!identityOpen)}>
-          <strong className="github-grow">{status.repository ?? target.workspaceName}</strong>
-          <bdi><GitBranch size={13}/> {status.branch ?? status.headSha?.slice(0, 8)}</bdi>
-          <span>{account ? `@${account.login}` : t('未选账户', 'No account selected')}</span>
-          <DisclosureChevron/>
-        </button>
-        <div hidden={!showIdentity} className="github-stack">
+        <div id={title} hidden={!showIdentity} className="github-stack">
         <strong className="github-text">{target.workspaceName}{target.sessionName ? ` · ${target.sessionName}` : ''}</strong>
         <span className="github-muted github-text">{t('所属项目', 'Project')} · <code>{scope.workspace}</code></span>
         <div className="github-pair github-section">
@@ -202,7 +202,7 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
   ] as const;
   const form: GitHubFormProps = { bridge, scope, language, prepare, disabled: busy || Boolean(preview), revision: readRevision };
   return <div className="github-stack">
-    <nav className="git-workbench-tabs" aria-label={t('GitHub 链路', 'GitHub workflow')}>
+    <nav className="git-workbench-tabs github-root-tabs" data-pending={hasUnknown} aria-label={t('GitHub 链路', 'GitHub workflow')}>
       {tabs.map(([id, label, Icon]) => <button type="button" key={id} aria-current={tab === id ? 'page' : undefined}
         disabled={busy || Boolean(preview)} onClick={() => {
           if (id === 'pulls') setVisitedPulls(true);
@@ -229,6 +229,7 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
       {tab === 'issues' && <GitHubIssues {...form} onPull={number => { setIssueForPull(number); setTab('pulls'); }}/>}
       <div hidden={tab !== 'pulls'}>
         {(visitedPulls || issueForPull !== undefined) && <GitHubPulls key={issueForPull ?? 'direct'} {...form}
+          onNavigate={() => { if (outcome?.status !== 'unknown') setOutcome(undefined); }}
           status={status} issueNumber={issueForPull} initialPull={initialPull} resolvePullTemplate={resolvePullTemplate}/>}
       </div>
       {tab === 'releases' && <GitHubReleases {...form} assetBusy={busy} onAsset={work => void run(work)}/>}

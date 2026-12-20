@@ -19,8 +19,8 @@ export function GitHubRequiredChecksView({ requiredChecks, t, compact = false }:
   const [details, setDetails] = useState(false);
   const [showPassed, setShowPassed] = useState(false);
   const summary = {
-    passing: t('当前 head 的必需检查已通过', 'Required checks passed for this head'),
-    pending: t('必需检查在等待运行或等待结果', 'Required checks are queued, running, or awaiting results'),
+    passing: t('必需检查全部通过', 'Required checks passed for this head'),
+    pending: t('正在等待必需检查完成', 'Required checks are queued, running, or awaiting results'),
     failed: t('必需检查未通过', 'Required checks failed'),
     none: t('目标分支未配置必需检查', 'No required checks are configured for the base branch'),
     unverified: t('必需检查尚未核实', 'Required checks could not be verified'),
@@ -39,15 +39,15 @@ export function GitHubRequiredChecksView({ requiredChecks, t, compact = false }:
     .filter(check => showPassed || check.state !== 'passing') : requiredChecks.checks;
   const failed = checks.filter(check => check.state === 'failed').length;
   const headline = compact && requiredChecks.state === 'failed' && failed
-    ? t(`${failed} 项必需检查失败，暂不能合并`, `${failed} required ${failed === 1 ? 'check' : 'checks'} failed. Merge blocked.`)
+    ? t(`暂不能合并：${failed} 项必需检查失败`, `${failed} required ${failed === 1 ? 'check' : 'checks'} failed. Merge blocked.`)
     : summary;
   const evidence = !compact || details;
-  return <section className="github-stack github-required" aria-label={t('合并所需检查', 'Required merge checks')}>
+  return <section className="github-stack github-required" data-result={requiredChecks.state} aria-label={t('合并所需检查', 'Required merge checks')}>
     <div className="github-row github-check-summary" data-check={requiredChecks.state}>
       <Icon size={compact ? 19 : 16}/><strong className="github-grow" data-required-check-state={requiredChecks.state}>{headline}</strong>
       {!!requiredChecks.checks.length && <span className="github-mono">{passed}/{requiredChecks.checks.length} {t('通过', 'passed')}</span>}
     </div>
-    {evidence && <p className="github-muted">PR head · <code>{requiredChecks.headSha}</code></p>}
+    {evidence && <p className="github-muted">{t('来源提交', 'PR head')} · <code>{requiredChecks.headSha}</code></p>}
     {requiredChecks.evaluatedSha && requiredChecks.evaluatedSha !== requiredChecks.headSha && <p className="github-muted">
       {t('GitHub 检查的合并测试提交', 'GitHub checks on the test merge commit')} · <code>{requiredChecks.evaluatedSha}</code>
     </p>}

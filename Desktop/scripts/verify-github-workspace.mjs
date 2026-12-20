@@ -38,8 +38,8 @@ try {
       requiredState: 'failed', includeMergeProof: true };
     globalThis.githubWorkspaceFixture = fixture;
     const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
-    const pull = { ...issue, number: 8, title: 'Restore workspace selection after restart', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
-      headRef: 'feature', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
+    const pull = { ...issue, number: 8, title: '重启后恢复会话的工作树选择', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
+      headRef: 'fix/restore-worktree', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
     const run = { id: 5, name: 'Desktop CI', status: 'completed', conclusion: 'failure', attempt: 3 };
     const job = { id: 7, name: 'Exact fixture job', status: 'completed', conclusion: 'failure', runId: run.id, attempt: run.attempt, headSha: head,
       steps: [{ name: 'Fixture step', status: 'completed', conclusion: 'failure' }] };
@@ -218,12 +218,20 @@ try {
   assert.equal(await rows.count(), 5);
   await checks.getByRole('button', { name: '3 passed' }).click();
   await summary.click();
-  assert.equal(await checks.getByText('Windows build', { exact: true }).count(), 1);
+  assert.equal(await workspace.getByText('Windows build', { exact: true }).count(), 1);
   await requirements.getByRole('button', { name: '2 passed' }).click();
   assert.equal(await requirements.getByRole('listitem').count(), 3);
   await requirements.getByRole('button', { name: '2 passed' }).click();
   assert.equal(await requirements.getByText(head, { exact: true }).count(), 0);
   await capture('checks');
+  assert.equal(await workspace.getByRole('navigation', { name: 'GitHub workflow' }).count(), 0);
+  if (process.env.GITHUB_FIXTURE_SCREENSHOTS === '1') {
+    await page.evaluate(() => window.desktop.preferences({ language: 'zh' }));
+    await page.getByText('暂不能合并：1 项必需检查失败', { exact: true }).waitFor();
+    await capture('checks-zh');
+    await page.evaluate(() => window.desktop.preferences({ language: 'en' }));
+    await requirements.getByText('2/3 passed', { exact: true }).waitFor();
+  }
   assert.equal(await workspace.getByLabel('Base branch', { exact: true }).isVisible(), false);
   await workspace.getByRole('button', { name: 'Review history', exact: true }).click();
   await workspace.getByText('No reviews returned.', { exact: true }).waitFor();
@@ -279,6 +287,7 @@ try {
   assert.equal(calls.filter(row => row.method === 'githubConfirm' && row.input.id === 'pull-merge-fixture').length, 1);
 
   phase = 'unknown release receipt and read-only verification';
+  await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
   await workspace.getByRole('button', { name: 'Releases', exact: true }).click();
   await workspace.getByRole('button', { name: 'Details', exact: true }).click();
   await workspace.getByRole('button', { name: 'Preview publication' }).click();

@@ -172,6 +172,9 @@ export const acceptanceGroups = {
 // Local-only checks are explicitly registered rather than silently skipped.
 // A new verify-*.mjs must be explicitly assigned; never silently default to local-only.
 export const localOnly = [
+  // Requires separately staged Linux WSL runtime and ssh2 fixture paths.
+  // SSH protocol/state tests run in the standard protocol inventory.
+  'verify-ssh-workspace.mjs',
   // Browser-only checks of the narrow recovery surface with a simulated preload.
   'verify-startup-recovery-surface.mjs',
   // Menu state/copy preview; native creation/read-only enforcement also has runtime tests.

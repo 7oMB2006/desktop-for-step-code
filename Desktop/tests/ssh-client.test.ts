@@ -5,7 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { sshClientArgs } from '../electron/ssh-client';
-import { SshHosts, sshFingerprint, sshHostInput } from '../electron/ssh-hosts';
+import { SshHosts, sshFingerprint, sshHostInput, unsupportedWindowsKeyscan } from '../electron/ssh-hosts';
+
+test('keyscan compatibility retry only applies to empty unsupported KEX failures', () => {
+  const failure = { code: 1, stdout: '', stderr: '# host\r\nchoose_kex: unsupported KEX method example\r\n' };
+  assert.equal(unsupportedWindowsKeyscan(failure), true);
+  assert.equal(unsupportedWindowsKeyscan({ ...failure, stdout: 'unexpected key' }), false);
+  assert.equal(unsupportedWindowsKeyscan({ ...failure, stderr: 'timeout' }), false);
+  assert.equal(unsupportedWindowsKeyscan({ ...failure, code: 'ENOENT' }), false);
+});
 import { sshBridgeCommand } from '../src/ssh-workspace';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
 

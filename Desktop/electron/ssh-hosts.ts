@@ -40,10 +40,22 @@ export function sshHostInput(value: unknown): SshHostInput {
   return { label: label.trim(), hostname: hostname.toLowerCase(), port: port!, username, identityFile };
 }
 
+export function unsupportedWindowsKeyscan(error: unknown) {
+  const failure = error as { code?: number; stdout?: string; stderr?: string } | null;
+  return failure?.code === 1 && failure.stdout === ''
+    && /^choose_kex: unsupported KEX method /m.test(failure.stderr ?? '');
+}
+
 export async function scanSshKey(host: SshHostInput) {
   try {
-    const { stdout } = await exec(sshExecutable('ssh-keyscan'), ['-T', '5', '-p', String(host.port), '-t', 'ed25519', '--', host.hostname],
+    const scan = (exe: string) => exec(exe, ['-T', '5', '-p', String(host.port), '-t', 'ed25519', '--', host.hostname],
       { windowsHide: true, timeout: 7000, maxBuffer: 16 * 1024, encoding: 'utf8' });
+    const { stdout } = await scan(sshExecutable('ssh-keyscan')).catch(async error => {
+      // Some Windows keyscan builds fail negotiation even when system ssh works.
+      const root = process.env.ProgramFiles;
+      if (process.platform !== 'win32' || !root || !isAbsolute(root) || !unsupportedWindowsKeyscan(error)) throw error;
+      return scan(join(root, 'Git', 'usr', 'bin', 'ssh-keyscan.exe')).catch(() => { throw error; });
+    });
     const keys = new Set(stdout.split(/\r?\n/).filter(line => line && !line.startsWith('#')).map(line => {
       const fields = line.trim().split(/\s+/);
       if (fields.length !== 3 || fields[1] !== 'ssh-ed25519') throw new Error('invalid key');

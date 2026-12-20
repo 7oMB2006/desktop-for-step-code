@@ -4,10 +4,10 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,8 @@ import { promisify } from 'node:util';
 import { _electron as electron } from 'playwright';
 import { assertFocusVisible } from './assert-focus-visible.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
-import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 
 const [distro, hostRuntime, ssh2Path] = process.argv.slice(2);
 assert.equal(process.platform, 'win32', 'This fixture covers Windows Electron and a Linux x64 WSL SSH host');
@@ -29,6 +30,8 @@ const exec = promisify(execFile);
 const profile = await mkdtemp(join(tmpdir(), 'dfsc ssh acceptance-'));
 const localProject = join(profile, 'same-project');
 const packaged = process.env.DESKTOP_VERIFY_EXE;
+const sourceRuntime = process.env.DESKTOP_VERIFY_RUNTIME;
+assert.ok(!sourceRuntime || isAbsolute(sourceRuntime), 'DESKTOP_VERIFY_RUNTIME must be an absolute path');
 const startedAt = new Date().toISOString();
 const output = join(desktop, 'test-results', packaged ? 'ssh-workspace-packaged' : 'ssh-workspace',
   `run-${startedAt.replace(/[:.]/g, '-')}`);
@@ -125,10 +128,30 @@ function probe(port) {
   });
 }
 
+async function capture(name) {
+  const image = await bounded(app.evaluate(async ({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    const options = { stayHidden: true, stayAwake: true };
+    await contents.capturePage(undefined, options);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const image = await contents.capturePage(undefined, options);
+    return { size: image.getSize(), empty: image.isEmpty(), png: image.toPNG().toString('base64') };
+  }), `hidden screenshot ${name}`);
+  assert.ok(!image.empty && image.size.width > 0 && image.size.height > 0 && image.png.length > 0,
+    `Hidden screenshot ${name} must contain an image`);
+  await writeFile(join(output, name), Buffer.from(image.png, 'base64'));
+}
+
 try {
   await mkdir(output, { recursive: true });
   console.log(`SSH acceptance evidence: ${output}`);
   await mkdir(localProject);
+  if (sourceRuntime && !packaged) {
+    for (const [name, target] of [['runtime', sourceRuntime], ['terminal-runtime', join(desktop, 'terminal-runtime')],
+      ['build', join(desktop, 'build')]]) {
+      await symlink(target, join(profile, name), 'junction');
+    }
+  }
   await mkdir(join(profile, 'step-runtime'));
   await writeFile(join(profile, 'step-runtime', 'config.toml'), '[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(localFile, 'Windows must stay unchanged\n');
@@ -170,7 +193,8 @@ try {
   const executablePath = packaged || process.env.DESKTOP_VERIFY_ELECTRON;
   const pageErrors = [];
   const launch = async () => {
-    app = await electron.launch({ ...(executablePath ? { executablePath } : {}), cwd: desktop, env, timeout: 60000,
+    app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
+      cwd: sourceRuntime && !packaged ? profile : desktop, env, timeout: 60000,
       args: [...(packaged ? [] : [desktop]), '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
     page = await app.firstWindow();
     page.setDefaultTimeout(20000);
@@ -178,9 +202,6 @@ try {
     await app.evaluate(({ BrowserWindow, shell }) => {
       const main = BrowserWindow.getAllWindows()[0];
       main.setSize(1340, 900);
-      main.setOpacity(0);
-      main.showInactive();
-      main.setIgnoreMouseEvents(true);
       globalThis.sshFixtureBrowserOpens = [];
       shell.openExternal = async url => { globalThis.sshFixtureBrowserOpens.push(url); };
     });
@@ -286,6 +307,8 @@ try {
   const localAfterRestart = await select();
   assert.equal(localAfterRestart.preferences.workspace, localProject);
   await page.getByTestId('ssh-workspace-entry').click();
+  await until(async () => await selectMenu('SSH host').inputValue() === stored.hosts[0].id,
+    'the saved host selection to load after reopen');
   assert.equal(await selectMenu('SSH host').inputValue(), stored.hosts[0].id, 'Reopen uses the same trusted host');
   await connect();
   await button('Review approval').waitFor();
@@ -296,7 +319,7 @@ try {
   await button('Review approval').click();
   const approvalDialog = workspace().getByRole('dialog');
   await approvalDialog.waitFor();
-  await page.screenshot({ path: join(output, 'approval.png') });
+  await capture('approval.png');
   await approvalDialog.getByRole('button', { name: /^(Approve this call|Confirm)$/ }).click();
   await hasText(transcript(), 'Remote approval completed.');
   await idle();
@@ -324,7 +347,7 @@ try {
   stage = 'file, Git diff and PTY';
   await inspector().getByRole('button', { name: 'approved.txt', exact: true }).click();
   await hasText(inspector(), 'remote approved content');
-  await page.screenshot({ path: join(output, 'file-preview.png') });
+  await capture('file-preview.png');
   const size = (width, height) => app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), [width, height]);
   await size(900, 700);
   await page.waitForFunction(() => innerWidth <= 900 && innerHeight <= 700);
@@ -352,7 +375,7 @@ try {
       rect.y >= body.y - 1 && rect.bottom <= Math.min(body.bottom, innerHeight) + 1;
   });
   assert.equal(compact, true, 'Compact file panel stays within the workspace and the viewport');
-  await page.screenshot({ path: join(output, 'file-preview-compact.png') });
+  await capture('file-preview-compact.png');
   await size(1340, 900);
   await page.waitForFunction(() => innerWidth > 900);
   await tool('Changes').click();
@@ -370,7 +393,7 @@ try {
   const snapshots = () => raw.send('terminal.list', scope);
   const typed = await until(async () => (await snapshots()).find(value =>
     value.chunks.map(chunk => chunk.data).join('').includes(`DFSC-PTY:${ready.workspace}`)), 'real Linux PTY output');
-  await page.screenshot({ path: join(output, 'terminal.png') });
+  await capture('terminal.png');
   const local = await select();
   assert.equal(local.runtimeId, localAfterRestart.runtimeId);
   assert.equal(local.preferences.workspace, localAfterRestart.preferences.workspace);
@@ -433,7 +456,7 @@ try {
   await assert.rejects(task('session.stop', resumed.turnId), /stale-turn/);
   assert.deepEqual((await state()).approvals.map(item => item.request.id), planWait.approvals.map(item => item.request.id));
   assert.equal((await fixture.send('files'))[1], null);
-  await page.screenshot({ path: join(output, 'plan.png') });
+  await capture('plan.png');
   await plan.getByRole('button', { name: 'Approve and execute', exact: true }).click();
   await hasText(transcript(), 'Remote plan approved.');
   assert.equal((await idle()).launch.plan, false);
@@ -477,7 +500,7 @@ try {
   assert.deepEqual(await browserOpens(), [url.href]);
   assert.equal(await (await fetch(url, { signal: AbortSignal.timeout(10000) })).text(), ready.previewBody);
   assert.equal((await stats()).openedPreviews, 1);
-  await page.screenshot({ path: join(output, 'forward.png') });
+  await capture('forward.png');
   await edit('Remote port').fill(String(ready.unavailablePort));
   await button('Forward port').click();
   await until(() => button('Open preview').count().then(count => count === 2), 'local listener for an unavailable remote service');
@@ -505,7 +528,7 @@ try {
   console.log(JSON.stringify(report, null, 2));
 } catch (error) {
   console.error(`SSH acceptance failed during ${stage}: ${error.stack ?? error}`);
-  await page?.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  if (app) await capture('failure.png').catch(() => {});
   // Print counts and model fixture assertions, not credentials or transcripts.
   const stats = await fixture?.send('stats').catch(() => undefined);
   if (stats) console.error(JSON.stringify({ model: stats.model, modelError: stats.modelError, aborted: stats.aborted,
@@ -513,10 +536,9 @@ try {
   throw error;
 } finally {
   const closing = await Promise.allSettled([app && closeDesktopFixtureAndWait(app), raw?.close()]);
-  if (fixture) {
-    const code = await fixture.close();
-    assert.equal(code, 0, 'Fixture must stop its own supervisor, SSH listener and model server cleanly');
-  }
-  await removeTestProfile(profile);
-  for (const result of closing) if (result.status === 'rejected') throw result.reason;
+  const fixtureClosing = await Promise.allSettled([fixture?.close().then(code =>
+    assert.equal(code, 0, 'Fixture must stop its own supervisor, SSH listener and model server cleanly'))]);
+  if ([...closing, ...fixtureClosing].some(result => result.status === 'rejected')) retainTestProfile(profile);
+  else await removeTestProfile(profile);
+  for (const result of [...closing, ...fixtureClosing]) if (result.status === 'rejected') throw result.reason;
 }

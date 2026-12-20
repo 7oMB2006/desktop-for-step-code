@@ -292,7 +292,7 @@ function Preview() {
     </main> : <main ref={workspace} className="first-run-workspace">
       <header className="first-run-workspace-header"><img src={logoUrl} width="26" height="26" alt=""/><img className="first-run-wordmark" src={dark ? wordmarkDark : wordmarkLight} width="1000" height="151" alt="Desktop for Step Code"/><button onClick={() => enterStage(0)}>{t('初次设置', 'Initial setup')}</button></header>
       <div className="first-run-workspace-body"><NewSession language={language} workspace={scope === 'project' && path ? path : undefined} workspaces={paths} title={value => value.split('\\').at(-1) ?? value}
-        disabled={false} composing={false} onSelect={value => { setScope(value ? 'project' : 'independent'); editPath(value ?? ''); }} onOpenProject={() => enterStage(1)} onSettings={() => enterStage(0)} onOpenChange={noop}/></div>
+        disabled={false} composing={false} onSelect={value => { setScope(value ? 'project' : 'independent'); editPath(value ?? ''); }} onOpenProject={() => enterStage(1)} onOpenChange={noop}/></div>
       <div className="composer-wrap first-run-composer-wrap"><div className="composer">
         <textarea aria-label={t('消息', 'Message')} placeholder={t('你想先做什么？', 'What would you like to work on?')} value={draft} onChange={event => { setDraft(event.target.value); setSent(false); }}/>
         <div className="composer-tools">{permissionPicker}<span className="spacer"/><ModelEffortPicker model={model} models={[model]} level={effort} levels={['low', 'medium', 'high']} language={language} disabled={!account} onModel={async value => setModel(value)} onEffort={async value => setEffort(value)}/>

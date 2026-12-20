@@ -593,7 +593,8 @@ try {
   assert.equal(independentState.preferences.workspaces.length, 2);
   await prepareSessionFixture(page);
   await page.screenshot({ path: 'test-results/desktop-light.png' });
-  await page.getByRole('button', { name: '账户设置', exact: true }).click();
+  assert.equal(await page.locator('.new-session').getByRole('button', { name: '账户设置', exact: true }).count(), 0);
+  await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: '账户', exact: true }).click();
   await page.getByText('未登录', { exact: true }).waitFor();
   await page.getByRole('button', { name: '通用', exact: true }).click();
@@ -634,7 +635,7 @@ try {
   await page.getByRole('dialog', { name: 'Preview locale.png', exact: true }).waitFor({ state: 'hidden' });
   await page.locator('.attachment-card').hover();
   await page.getByRole('button', { name: 'Remove attachment', exact: true }).click();
-  await page.getByRole('button', { name: 'Account settings', exact: true }).click();
+  await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: 'General', exact: true }).click();
   await page.getByRole('dialog').getByLabel(/^(语言|Language)$/).selectOption('zh');
   await page.getByRole('button', { name: '模型与思考强度' }).waitFor();

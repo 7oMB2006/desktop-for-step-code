@@ -25,7 +25,6 @@
 .new-session-project-picker button svg { flex-shrink: 0; }
 .new-session-project-picker button:hover, .new-session-project-picker button:focus-visible, .new-session-project-picker button[aria-pressed="true"] { background: var(--surface); }
 .new-session-project-options { padding-top: 5px; border-top: 1px solid var(--border); }
-.new-session-settings { margin: 20px auto 0; padding: 6px 9px; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
 .new-session .community-note { margin-top: 18px; }
 @media (max-width: 740px) { .new-session h1 { font-size: 22px; } }
 @media (prefers-reduced-motion: reduce) {

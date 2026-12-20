@@ -26,7 +26,7 @@ function Preview() {
   const [conversation, setConversation] = useState(false);
   useEffect(() => { applyTheme(preferences.theme, true, preferences.accentColor); }, [preferences]);
   const welcome = <NewSession language="zh" workspaces={[]} title={p => p} disabled={false} composing={false}
-    onSelect={() => {}} onOpenProject={() => {}} onSettings={() => setSettings(true)} onOpenChange={() => {}}/>;
+    onSelect={() => {}} onOpenProject={() => {}} onOpenChange={() => {}}/>;
   return <div className="theme-preview">
     <header><span>Desktop for Step Code</span><button aria-label="外观设置" onClick={() => setSettings(true)}><Settings size={18}/></button></header>
     <main>{lifecycleTest && conversation ? <div className="theme-preview-message">让想法阶跃星辰。</div> : preferences.theme.startsWith('plugin:')

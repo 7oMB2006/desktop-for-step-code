@@ -3759,7 +3759,7 @@ function App() {
             workspaces={data.preferences.workspaces} directory={projectDirectory}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
-            onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div
+            onOpenProject={() => void openProject()} onOpenChange={setProjectPickerOpen}/> : <div
               key={transcriptSession} className={`messages${savedReading ? ' session-reading-preview' : ''}`} ref={transcript}
               data-transcript-session={transcriptSession}>
             <QuestionContext.Provider value={savedReading ? readingQuestionContext : questionContext}>

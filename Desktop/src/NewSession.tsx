@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, FolderOpen, MessageSquare, Plus, Search, Settings } from 'lucide-react';
+import { Check, FolderOpen, MessageSquare, Plus, Search } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import './new-session.css';
 import { nextGreeting, selectFirstGreeting } from './session-greetings';
@@ -17,12 +17,11 @@ interface Props {
   composing: boolean;
   onSelect: (path?: string) => void;
   onOpenProject: () => void;
-  onSettings: () => void;
   onOpenChange: (open: boolean) => void;
 }
 
 export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, directory = path => path, disabled,
-  composing, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
+  composing, onSelect, onOpenProject, onOpenChange }: Props) {
   const zh = language === 'zh';
   const [text, setText] = useState(() => selectFirstGreeting(language));
   const greetingLanguage = useRef(language);
@@ -154,6 +153,5 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         </div>
       </div>, document.body)}
     </div>
-    <button type="button" className="new-session-settings" disabled={disabled} onClick={onSettings}><Settings size={14}/>{zh ? '账户设置' : 'Account settings'}</button>
   </section>;
 }

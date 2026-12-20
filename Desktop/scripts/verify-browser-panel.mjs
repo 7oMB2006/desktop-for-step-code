@@ -505,6 +505,15 @@ try {
   let native = (await viewState()).find(view => view.url === url && view.visible);
   const host = await panel.locator('.browser-page').boundingBox();
   assert.ok(Math.abs(native.bounds.x - host.x) < 2 && Math.abs(native.bounds.width - host.width) < 2);
+  await page.locator('[data-reorder-id="browser-a"] [data-session-modified]').hover();
+  const sessionTip = page.locator('.session-tip');
+  await sessionTip.locator('time').waitFor();
+  await sessionTip.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+  const tipBounds = await sessionTip.boundingBox();
+  assert.ok(tipBounds.width > 0 && tipBounds.x + tipBounds.width <= native.bounds.x, 'Session tooltip stays outside fullscreen web content');
+  assert.ok((await viewState()).some(view => view.url === url && view.visible), 'Hover keeps native page visible');
+  await page.mouse.move(10, 10);
+  await sessionTip.waitFor({ state: 'detached' });
   const expandedGrip = await page.locator('.right-panel-handle').boundingBox();
   const gripX = expandedGrip.x + 4, gripY = expandedGrip.y + expandedGrip.height / 2;
   await page.mouse.move(gripX, gripY);

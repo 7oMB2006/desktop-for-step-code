@@ -135,15 +135,25 @@ export function AppTooltip() {
   useLayoutEffect(() => {
     if (!active || !tooltip.current?.matches(':popover-open') || !active.anchor.isConnected) return;
     const anchor = active.anchor.getBoundingClientRect();
-    const box = tooltip.current.getBoundingClientRect();
+    const element = tooltip.current;
     if (session) {
       const sidebar = active.anchor.closest('.sidebar')?.getBoundingClientRect();
       const left = (sidebar?.right ?? anchor.right) + 6;
-      if (left + box.width <= window.innerWidth - 8) {
+      const viewport = document.querySelector('.right-webcontent-track.is-open:not(.is-replaced) .right-webcontent-viewport')?.getBoundingClientRect();
+      const limit = viewport?.width && viewport.left >= anchor.right ? viewport.left : window.innerWidth;
+      element.style.maxWidth = `${Math.max(0, limit - 16)}px`;
+      const box = element.getBoundingClientRect();
+      if (left + box.width <= limit - 8) {
         setPosition({ left, top: Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top)) });
         return;
       }
+      const above = anchor.top - box.height - 9;
+      setPosition({ left: Math.max(8, Math.min(anchor.left, limit - box.width - 8)),
+        top: above >= 8 ? above : Math.min(window.innerHeight - box.height - 8, anchor.bottom + 9) });
+      return;
     }
+    element.style.removeProperty('max-width');
+    const box = element.getBoundingClientRect();
     if (active.anchor.dataset.tooltipSide === 'left') {
       const left = Math.max(8, anchor.left - box.width - 9);
       let top = Math.max(8, Math.min(window.innerHeight - box.height - 8, anchor.top + (anchor.height - box.height) / 2));

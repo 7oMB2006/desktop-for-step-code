@@ -2005,7 +2005,9 @@ function App() {
     document.addEventListener('keydown', escape);
     document.addEventListener('scroll', scroll, true);
     window.addEventListener('resize', dismiss);
+    window.addEventListener('blur', dismiss);
     return () => {
+      window.removeEventListener('blur', dismiss);
       document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape);
       document.removeEventListener('scroll', scroll, true); window.removeEventListener('resize', dismiss);
     };
@@ -2336,12 +2338,15 @@ function App() {
       try { await bridge!.command('abort', undefined, id); }
       catch (error) { if (viewId.current === id) throw error; }
       finally {
-        if (viewId.current === id) {
-          stoppingRef.current = false;
-          setStopping(false);
+        try {
           // An agent_end snapshot can still be streaming or invalidated by the queue
           // revision, leaving the live user message without its saved edit point.
-          if (!switching.current && !navigationPending.current) await run(refresh);
+          if (viewId.current === id && !switching.current && !navigationPending.current) await run(refresh);
+        } finally {
+          if (viewId.current === id) {
+            stoppingRef.current = false;
+            setStopping(false);
+          }
         }
       }
     });
@@ -2643,7 +2648,7 @@ function App() {
     });
   };
   const editMessage = async (message: Message, text: string) => {
-    if (!bridge || !message.entryId || !viewId.current || !connected || busy || loading || navigationPending.current) throw new Error(t('会话暂时无法编辑', 'This conversation cannot be edited right now'));
+    if (!bridge || !message.entryId || !viewId.current || !connected || busy || stoppingRef.current || loading || navigationPending.current) throw new Error(t('会话暂时无法编辑', 'This conversation cannot be edited right now'));
     const id = viewId.current;
     setError('');
     await bridge.retryMessage(message.entryId, text, id);
@@ -3607,7 +3612,7 @@ function App() {
               <ConversationMessages runtimeId={savedReading ? undefined : data.runtimeId} messages={savedReading?.messages ?? data.messages}
                 backgroundActivity={savedReading ? undefined : backgroundActivity} modelChanges={savedReading ? savedReading.modelChanges : data.modelChanges}
                 awaitingToolCalls={savedReading ? undefined : requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })}
-                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !loading}
+                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !stopping && !loading}
                 openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout}
                 arrivingUser={savedReading ? null : arrivingUser}
                 onOpenSubagent={savedReading ? () => setError(t('请等待会话打开', 'Wait for the conversation to open')) : openSubagent}

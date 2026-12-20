@@ -60,7 +60,12 @@ test('history uses the actual parent DAG, current refs, author, and immutable co
   assert.deepEqual(bySha.get(squash)?.refs, [{ name: 'main', kind: 'branch' }]);
   assert.deepEqual(bySha.get(initial)?.parents, []);
   const graph = layoutGitHistory(page.commits);
-  assert.equal(graph.edges.filter(edge => edge.child.sha === merge && edge.parent).length, 2);
+  const nodes = new Map(graph.nodes.map(node => [node.sha, node]));
+  for (const sha of [initial, left, merge, squash]) assert.equal(nodes.get(sha)?.lane, 0);
+  assert.ok(nodes.get(feature)!.lane > 0);
+  assert.deepEqual(graph.edges.filter(edge => edge.child.sha === merge).map(edge => [edge.parent?.sha, edge.color]),
+    [[left, nodes.get(left)?.color], [feature, nodes.get(feature)?.color]]);
+  assert.ok(graph.edges.some(edge => edge.child.sha === feature && edge.parent?.sha === initial && edge.color === nodes.get(feature)?.color));
   assert.ok(graph.edges.every(edge => !edge.parent || edge.parent.column < edge.child.column));
   const diff = await gitHistoryCommit(repo, merge, left, 'feature.txt');
   assert.equal(diff.diff?.added, 1);
@@ -69,6 +74,49 @@ test('history uses the actual parent DAG, current refs, author, and immutable co
   assert.equal(rootDiff.diff?.added, 1);
   await assert.rejects(gitHistoryCommit(repo, merge, initial), /Could not read/);
   await assert.rejects(gitHistoryCommit(repo, '--help'), /Invalid/);
+});
+
+test('a topic branching from the main tip uses its own lane before any merge', async t => {
+  const { repo, git, change } = fixture(t);
+  const base = change('a', 'root\n', 'Main tip');
+  git('checkout', '-qb', 'topic');
+  const head = change('b', 'topic\n', 'Topic tip');
+  const page = await gitHistory(repo);
+  const { nodes, edges, lanes } = layoutGitHistory(page.commits, 'topic');
+  assert.equal(lanes, 2);
+  assert.deepEqual(nodes.map(({ sha, lane, column }) => [sha, lane, column]), [[head, 1, 1], [base, 0, 0]]);
+  assert.deepEqual(edges.map(({ child, parent }) => [child.sha, parent?.sha]), [[head, base]]);
+});
+
+test('sequential branches reuse a lane while overlapping branches do not', async t => {
+  const { repo, git, change } = fixture(t);
+  const base = change('a', 'root\n', 'Main root');
+  git('checkout', '-qb', 'one');
+  const one = change('b', 'one\n', 'Topic one');
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--no-ff', '-m', 'Merge one', 'one');
+  git('checkout', '-qb', 'two');
+  const two = change('c', 'two\n', 'Topic two');
+  const sequential = layoutGitHistory((await gitHistory(repo)).commits, 'two');
+  assert.equal(sequential.lanes, 3);
+
+  git('checkout', '-q', 'main');
+  change('a', 'next\n', 'Main after merge');
+  git('branch', '-D', 'two');
+  git('checkout', '-qb', 'three');
+  const three = change('d', 'three\n', 'Topic three');
+  const separated = layoutGitHistory((await gitHistory(repo)).commits, 'three');
+  const separatedNodes = new Map(separated.nodes.map(node => [node.sha, node]));
+  assert.equal(separated.lanes, 2);
+  assert.equal(separatedNodes.get(one)?.lane, separatedNodes.get(three)?.lane);
+  assert.notEqual(separatedNodes.get(one)?.color, separatedNodes.get(three)?.color);
+  assert.ok(!separatedNodes.has(two));
+
+  git('checkout', '-qb', 'four', base);
+  const four = change('e', 'four\n', 'Topic four');
+  const overlapping = layoutGitHistory((await gitHistory(repo)).commits, 'four');
+  const overlappingNodes = new Map(overlapping.nodes.map(node => [node.sha, node]));
+  assert.notEqual(overlappingNodes.get(one)?.lane, overlappingNodes.get(four)?.lane);
 });
 
 test('history distinguishes a missing shallow parent from a true root', async t => {

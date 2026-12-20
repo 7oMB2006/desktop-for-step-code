@@ -149,6 +149,14 @@ try {
   await open('Workspace Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff untracked.txt', exact: true }).waitFor();
   assert.match(await rail.getAttribute('data-tooltip'), /main.*3 files changed/);
+  const location = panel.locator('.git-workbench-location');
+  const facts = panel.locator('.git-workbench-location-facts');
+  assert.equal(await facts.isVisible(), false);
+  await location.click();
+  await facts.getByText(project, { exact: true }).waitFor();
+  await facts.getByText(await git('rev-parse', 'HEAD'), { exact: true }).waitFor();
+  await location.click();
+  await facts.waitFor({ state: 'hidden' });
   assert.equal(await panel.getByText('parallel-only.txt', { exact: true }).count(), 0);
   await open('Parallel Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff parallel-only.txt', exact: true }).waitFor();

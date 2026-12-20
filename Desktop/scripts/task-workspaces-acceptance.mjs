@@ -282,10 +282,14 @@ const wait = async (condition, label) => {
   assert.fail(`Timed out waiting for ${label}`);
 };
 const state = (page, predicate, label) => waitForSessionFixtureSnapshot(page, predicate, label);
-const checkbox = page => page.getByRole('checkbox', { name: '独立工作区', exact: true });
+const worktreeTrigger = page => page.locator('.composer-workspace button[aria-haspopup="menu"]');
+const chooseWorktree = async (page, isolated) => {
+  await worktreeTrigger(page).click();
+  await page.getByRole('menuitemradio', { name: isolated ? '独立工作区' : '当前工作区', exact: true }).click();
+};
 // A host snapshot can reflect the selection before its IPC response is painted.
-const worktreeChoice = (page, checked) => checkbox(page)
-  .and(page.locator(`input:enabled${checked ? ':checked' : ':not(:checked)'}`)).waitFor({ timeout: 30000 });
+const worktreeChoice = (page, checked) => worktreeTrigger(page)
+  .and(page.locator('button:enabled')).filter({ hasText: checked ? '独立工作区' : '当前工作区' }).waitFor({ timeout: 30000 });
 const sessionRow = (page, id) => page.locator(`.session-row[data-reorder-id=${JSON.stringify(id)}]`);
 let app;
 let appProcess;
@@ -360,7 +364,7 @@ try {
   await pickProject('Untrusted fixture project');
   await state(page, value => value.draftId && value.preferences.workspace === untrusted, 'untrusted project draft');
   await worktreeChoice(page, false);
-  await checkbox(page).click();
+  await chooseWorktree(page, true);
   await trustRequired().waitFor();
   await worktreeChoice(page, false);
   const rejected = await page.evaluate(() => window.desktop.snapshot());
@@ -374,7 +378,7 @@ try {
   phase = 'rejecting trust revoked after draft selection';
   await state(page, value => value.draftId && value.preferences.workspace === project, 'trusted project draft');
   await worktreeChoice(page, false);
-  await checkbox(page).click();
+  await chooseWorktree(page, true);
   const readyToRevoke = await state(page, value => value.draftTaskWorkspace === true, 'isolated worktree choice before revocation');
   await worktreeChoice(page, true);
   await writeFile(trustFile, '{}');
@@ -391,7 +395,7 @@ try {
   assert.equal(git(project, 'worktree', 'list', '--porcelain'), sourceTrees);
   assert.equal(git(project, 'for-each-ref', '--format=%(refname) %(objectname)'), sourceRefs);
   await writeFile(trustFile, JSON.stringify({ [project]: true }));
-  await checkbox(page).click();
+  await chooseWorktree(page, false);
   await state(page, value => value.draftTaskWorkspace === false, 'resetting worktree choice for a normal launch');
   await worktreeChoice(page, false);
   await composer.fill('');
@@ -405,10 +409,10 @@ try {
     assert.equal(draft.draftTaskWorkspace, false, 'each new task defaults to its shared project');
     await worktreeChoice(page, false);
     const treesBeforeChoice = git(project, 'worktree', 'list', '--porcelain');
-    await checkbox(page).click();
+    await chooseWorktree(page, true);
     const chosen = await state(page, value => value.draftId === draft.draftId && value.draftTaskWorkspace === true, 'selected isolated worktree');
     await worktreeChoice(page, true);
-    assert.match(await checkbox(page).evaluate(input =>
+    assert.match(await worktreeTrigger(page).evaluate(input =>
       document.getElementById(input.getAttribute('aria-describedby'))?.textContent ?? ''), /未提交的改动不会带入/u);
     assert.equal(chosen.runtimeId, undefined, 'the worktree choice alone launches no runtime');
     assert.equal(git(project, 'worktree', 'list', '--porcelain'), treesBeforeChoice);

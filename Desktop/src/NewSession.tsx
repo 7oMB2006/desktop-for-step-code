@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, FolderOpen, MessageSquare, Plus, Search, Settings } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
@@ -15,7 +15,6 @@ interface Props {
   directory?: (path: string) => string;
   disabled: boolean;
   composing: boolean;
-  taskWorkspace?: { isolated: boolean; disabled: boolean; onChange: (isolated: boolean) => void };
   onSelect: (path?: string) => void;
   onOpenProject: () => void;
   onSettings: () => void;
@@ -23,9 +22,8 @@ interface Props {
 }
 
 export function NewSession({ emblem, renderGreeting, language, workspace, workspaces, title, directory = path => path, disabled,
-  composing, taskWorkspace, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
+  composing, onSelect, onOpenProject, onSettings, onOpenChange }: Props) {
   const zh = language === 'zh';
-  const worktreeHint = useId();
   const [text, setText] = useState(() => selectFirstGreeting(language));
   const greetingLanguage = useRef(language);
   const [count, setCount] = useState(0);
@@ -156,14 +154,6 @@ export function NewSession({ emblem, renderGreeting, language, workspace, worksp
         </div>
       </div>, document.body)}
     </div>
-    {taskWorkspace && <div className="new-session-worktree">
-      <label><input type="checkbox" checked={taskWorkspace.isolated} disabled={disabled || taskWorkspace.disabled}
-        aria-describedby={taskWorkspace.isolated ? worktreeHint : undefined}
-        onChange={event => taskWorkspace.onChange(event.currentTarget.checked)}/>
-        {zh ? '独立工作区' : 'Isolated worktree'}</label>
-      {taskWorkspace.isolated && <p id={worktreeHint}>{zh ? '从项目当前提交创建独立工作区，未提交的改动不会带入。工具仍可访问现有权限允许的路径。'
-        : 'The isolated worktree starts at the project’s current commit. Uncommitted changes aren’t copied. Tools can still access paths allowed by their current permissions.'}</p>}
-    </div>}
     <button type="button" className="new-session-settings" disabled={disabled} onClick={onSettings}><Settings size={14}/>{zh ? '账户设置' : 'Account settings'}</button>
   </section>;
 }

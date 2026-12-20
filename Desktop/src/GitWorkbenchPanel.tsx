@@ -338,6 +338,8 @@ export function GitWorkbenchPanel({
   expanded?: boolean; width?: 'standard' | 'wide'; onWidthChange?: (value: RightPanelWidth) => void; onToggleExpanded?: () => void;
 }) {
   const [pane, setPane] = useState<GitPane>('workspace');
+  const [locationOpen, setLocationOpen] = useState(false);
+  const locationId = useId();
   const [refresh, setRefresh] = useState(0);
   const [state, setState] = useState<{ result?: RepositoryWorkbenchStatus; details?: GitWorkbenchDetails; pending: boolean }>({ pending: true });
   const [inFlight, setInFlight] = useState(false);
@@ -460,16 +462,17 @@ export function GitWorkbenchPanel({
           ? t('已取消 Git 操作。', 'Git operation cancelled.')
           : receipt.commit ? <>{t('已提交', 'Committed')} <code>{receipt.commit.slice(0, 12)}</code></> : t('Git 操作已完成。', 'Git operation completed.')}</p>}
         {result && <>
-          <div className="git-workbench-location">
+          <button type="button" className="git-workbench-location" aria-expanded={locationOpen}
+            aria-controls={locationId} onClick={() => setLocationOpen(value => !value)}>
             <GitBranch size={17} aria-hidden="true"/>
-            <div>
               <strong><bdi>{result.branch ? visibleValue(result.branch) : t('游离 HEAD', 'Detached HEAD')}</bdi></strong>
-              <small> · {t(`${result.changedCount} 个文件有改动`, `${result.changedCount} ${result.changedCount === 1 ? 'file' : 'files'} changed`)}</small>
-              <p><bdi>{visibleValue(result.worktreeName)}</bdi>{result.linkedWorktree ? t(' · 关联工作树', ' · Linked worktree') : ''}</p>
-              {result.head ? <code title={result.head}>{result.head.slice(0, 12)}</code> : <small>{t('尚无提交', 'No commits yet')}</small>}
-            </div>
-          </div>
-          <dl className="git-workbench-facts git-workbench-location-facts">
+              <small>{t(`${result.changedCount} 个文件有改动`, `${result.changedCount} ${result.changedCount === 1 ? 'file' : 'files'} changed`)}</small>
+              <DisclosureChevron/>
+          </button>
+          <dl id={locationId} hidden={!locationOpen} className="git-workbench-facts git-workbench-location-facts">
+            <dt>{result.linkedWorktree ? t('关联工作树', 'Linked worktree') : t('工作树', 'Worktree')}</dt>
+            <dd><bdi>{visibleValue(result.worktreeName)}</bdi></dd>
+            <dt>HEAD</dt><dd>{result.head ? <code>{result.head}</code> : t('尚无提交', 'No commits yet')}</dd>
             {details && <>
               <dt>{t('仓库', 'Repository')}</dt><dd><bdi>{visibleValue(details.commonDir)}</bdi></dd>
               <dt>{t('当前工作树', 'Current worktree')}</dt><dd><bdi>{visibleValue(details.root)}</bdi></dd>

@@ -59,6 +59,20 @@
 }
 .composer-quotes { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; grid-column: 1; grid-row: 1; justify-self: start; }
 .composer-context-bar > .jump-to-bottom { grid-column: 3; grid-row: 1; justify-self: end; }
+.composer-workspace { grid-column: 1; grid-row: 1; display: flex; align-items: center; min-width: 0; gap: 3px; }
+.composer-workspace:where(:not(:has(~ .composer-context-center :is(.live-turn-context, .speech-progress, .composer-prepare-status)))) { grid-column: 1 / 3; }
+.composer-workspace:has(~ .composer-quotes) { grid-column: 3; justify-content: end; }
+.composer-workspace:has(~ .composer-quotes):has(~ .jump-to-bottom) { display: none; }
+.composer-workspace button {
+  min-width: 0; height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 7px;
+  background: transparent; color: var(--muted); border: 0; font-size: 12px;
+}
+.composer-workspace button[aria-haspopup] { flex-shrink: 0; max-width: 100%; }
+.composer-workspace button[aria-expanded=true] > svg:last-child { rotate: 180deg; }
+.composer-workspace button:is(:hover, [aria-expanded=true]) { background: var(--surface); color: var(--ink); }
+.composer-workspace button svg { flex: none; }
+.composer-workspace button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#composer-worktree-note { margin: 0 0 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .quote-chip {
   display: inline-flex; align-items: center; max-width: 100%; border: 1px solid var(--border);
   border-radius: 6px; background: transparent; height: 30px;

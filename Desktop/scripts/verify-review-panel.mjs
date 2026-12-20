@@ -1,12 +1,15 @@
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
+import { captureAccount as captureWindow } from './account-capture.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { verifyInspectorExpansion } from './verify-inspector-expansion.mjs';
 import { sampleMotion } from './sample-motion.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
-import { mkdtemp } from './test-profile.mjs';
+import { mkdtemp, retainTestProfile } from './test-profile.mjs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -98,33 +101,41 @@ await writeFile(join(profile, 'step-runtime', 'models.json'), JSON.stringify({
 }));
 await mkdir('test-results', { recursive: true });
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
-delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
-const app = await electron.launch({ ...(executablePath ? { executablePath } : {}), args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
-  '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 60000 });
+let app;
 try {
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
+    args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 60000 });
   const page = await app.firstWindow();
+  const capture = path => captureWindow(app, page, path);
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
-    const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1706, 1000);
+    const win = BrowserWindow.getAllWindows()[0];
+    win.webContents.setBackgroundThrottling(false);
+    win.setSize(1706, 1000);
   });
-  // Native menus live outside the renderer; inspect their real items through main-process hooks.
-  await app.evaluate(({ Menu }) => {
-    globalThis.reviewMenuFixture = { choice: null, menus: [] };
-    Menu.prototype.popup = function (options) {
-      const fixture = globalThis.reviewMenuFixture;
-      fixture.menus.push(this.items.map(item => ({ label: item.label, checked: item.checked, enabled: item.enabled, type: item.type })));
-      const item = this.items.find(item => item.label === fixture.choice);
-      if (item) item.click();
-      options.callback?.();
-    };
-  });
+  const capturePanel = async path => {
+    const box = await panel.boundingBox();
+    assert.ok(box);
+    const bounds = Object.fromEntries(Object.entries(box).map(([key, value]) => [key, Math.round(value)]));
+    const png = await app.evaluate(async ({ BrowserWindow }, rect) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      const image = await win.webContents.capturePage(rect, { stayHidden: true });
+      if (image.isEmpty()) throw new Error('Empty review panel capture');
+      return image.toPNG().toString('base64');
+    }, bounds);
+    await writeFile(path, Buffer.from(png, 'base64'));
+  };
+  const menu = label => page.getByRole('menu', { name: label, exact: true });
   const choose = async (label, choice) => {
-    await app.evaluate((_, choice) => { globalThis.reviewMenuFixture.choice = choice; }, choice);
-    await panel.getByRole('button', { name: label, exact: true }).click();
+    const trigger = panel.getByRole('button', { name: label, exact: true });
+    await trigger.click();
+    await menu(label).getByRole('menuitemradio', { name: choice, exact: true }).click();
+    await menu(label).waitFor({ state: 'hidden' });
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
   };
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
   await page.evaluate(() => { HTMLMediaElement.prototype.play = () => Promise.resolve(); });
@@ -151,6 +162,8 @@ try {
   await toggle.click();
   const panel = page.getByRole('complementary', { name: '变更', exact: true });
   await panel.waitFor();
+  const source = panel.getByRole('button', { name: '变更来源', exact: true });
+  const baseline = panel.getByRole('button', { name: '对比基线', exact: true });
   await page.waitForFunction(() => !document.querySelector('.review-header button[aria-label="刷新变更"]')?.disabled);
   assert.equal(await panel.locator('.review-file-row').count(), 2);
   await panel.getByRole('button', { name: '预览变更 src/stream.ts', exact: true }).click();
@@ -158,31 +171,54 @@ try {
   await page.waitForTimeout(400);
   assert.ok((await panel.locator('.turn-diff-table').innerText()).includes('updateTool'));
   await page.mouse.move(700, 25);
-  await page.screenshot({ path: 'test-results/review-last-turn-light.png' });
-  await panel.screenshot({ path: 'test-results/review-last-turn-detail.png' });
+  await capture('test-results/review-last-turn-light.png');
+  await capturePanel('test-results/review-last-turn-detail.png');
   await panel.getByRole('button', { name: '切换为左右对比', exact: true }).click();
   await panel.locator('.diff-split-table').waitFor();
   assert.equal(await panel.locator('.review-file.is-open').count(), 1, 'switching diff layout preserves file disclosure');
   assert.deepEqual(await panel.locator('.diff-split-table thead th').allTextContents(), ['修改前', '修改后']);
   assert.ok((await panel.locator('.diff-split-table').innerText()).includes('updateTool'));
   assert.equal((await page.evaluate(() => window.desktop.snapshot())).preferences.diffLayout, 'split');
-  await panel.screenshot({ path: 'test-results/review-split-detail.png' });
+  await capturePanel('test-results/review-split-detail.png');
   await assert.rejects(page.evaluate(() => window.desktop.preferences({ diffLayout: 'vertical' })), /Invalid diff layout/);
-  await choose('变更来源', null);
-  assert.equal(await panel.getByLabel('变更来源').innerText(), '上一轮');
-  await choose('变更来源', '分支');
+  await source.press('Enter');
+  const sourceMenu = menu('变更来源');
+  const branchChoice = sourceMenu.getByRole('menuitemradio', { name: '分支', exact: true });
+  const lastTurnChoice = sourceMenu.getByRole('menuitemradio', { name: '上一轮', exact: true });
+  await lastTurnChoice.waitFor();
+  assert.deepEqual(await sourceMenu.getByRole('menuitemradio').allTextContents(), ['上一轮', '分支']);
+  assert.equal(await source.getAttribute('aria-expanded'), 'true');
+  assert.equal(await source.getAttribute('aria-controls'), await sourceMenu.getAttribute('id'));
+  assert.equal(await lastTurnChoice.getAttribute('aria-checked'), 'true');
+  await lastTurnChoice.press('Escape');
+  await sourceMenu.waitFor({ state: 'hidden' });
+  assert.equal(await source.evaluate(button => button === document.activeElement), true);
+  assert.equal(await source.innerText(), '上一轮');
+  await source.press('Space');
+  await lastTurnChoice.press('ArrowDown');
+  assert.equal(await branchChoice.evaluate(button => button === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  await sourceMenu.waitFor({ state: 'hidden' });
+  assert.equal(await source.evaluate(button => button === document.activeElement), true);
   await panel.getByRole('button', { name: '预览变更 docs/review.md', exact: true }).waitFor();
   assert.equal(await panel.locator('.review-file-row').count(), 4);
   await panel.getByRole('button', { name: '预览变更 src/stream.ts', exact: true }).click();
   await panel.locator('.turn-diff-table').waitFor({ timeout: 30000 });
   await page.waitForTimeout(400);
-  await page.screenshot({ path: 'test-results/review-branch-light.png' });
-  await panel.screenshot({ path: 'test-results/review-branch-detail.png' });
+  await capture('test-results/review-branch-light.png');
+  await capturePanel('test-results/review-branch-detail.png');
   const openPatch = await panel.locator('.turn-diff-table').innerText();
   assert.equal(await panel.locator('.turn-diff[data-layout="split"]').count(), 1, 'branch differences reuse the saved layout');
-  await verifyInspectorExpansion(page, panel, 'diff-expanded-light');
+  await verifyInspectorExpansion(page, panel, 'diff-expanded-light', capture);
   assert.equal(await panel.locator('.turn-diff-table').innerText(), openPatch);
-  assert.equal(await panel.getByLabel('变更来源').innerText(), '分支');
+  assert.equal(await source.innerText(), '分支');
+  await baseline.click();
+  const baseMenu = menu('对比基线');
+  assert.equal(await baseMenu.getByRole('menuitemradio', { name: 'main', exact: true }).getAttribute('aria-checked'), 'true');
+  await baseMenu.getByRole('menuitemradio', { name: 'HEAD', exact: true }).waitFor();
+  await panel.getByRole('heading', { name: '变更', exact: true }).click();
+  await baseMenu.waitFor({ state: 'hidden' });
+  assert.equal(await baseline.innerText(), 'main');
   await choose('对比基线', 'HEAD');
   await page.waitForFunction(() => !document.querySelector('.review-scroll')?.textContent.includes('review.md'));
   assert.equal(await panel.locator('.review-file-row').count(), 3);
@@ -203,7 +239,7 @@ try {
   await panel.locator('.turn-diff-table').waitFor();
   await git('branch', 'review-base', 'main');
   await choose('对比基线', 'review-base');
-  await page.waitForFunction(() => document.querySelector('[aria-label="对比基线"]')?.textContent.trim() === 'review-base');
+  assert.equal(await baseline.innerText(), 'review-base');
   await page.waitForFunction(() => !document.querySelector('.review-header button[aria-label="刷新变更"]')?.disabled);
   await panel.getByRole('button', { name: '预览变更 src/stream.ts', exact: true }).click();
   await panel.locator('.turn-diff-table').waitFor();
@@ -213,14 +249,14 @@ try {
   assert.equal(await panel.locator('.review-file-row').count(), 0);
   assert.equal(await panel.locator('.turn-diff-table').count(), 0);
   assert.equal(await panel.locator('.review-totals').count(), 0);
-  assert.equal(await panel.getByLabel('对比基线').count(), 0);
+  assert.equal(await baseline.count(), 0);
   assert.equal(await panel.locator('.review-footer > span:last-child').innerText(), '');
-  assert.equal(await panel.getByLabel('变更来源').innerText(), '分支');
+  assert.equal(await source.innerText(), '分支');
   await git('branch', 'review-base', 'main');
   await panel.getByRole('button', { name: '刷新变更', exact: true }).click();
   await panel.getByRole('button', { name: '预览变更 docs/review.md', exact: true }).waitFor();
   await choose('对比基线', 'main');
-  await page.waitForFunction(() => document.querySelector('[aria-label="对比基线"]')?.textContent.trim() === 'main');
+  assert.equal(await baseline.innerText(), 'main');
   await page.waitForFunction(() => !document.querySelector('.review-header button[aria-label="刷新变更"]')?.disabled);
   await git('branch', '-D', 'review-base');
   assert.equal(await git('status', '--porcelain'), statusBefore);
@@ -233,16 +269,24 @@ try {
   await panel.getByRole('button', { name: '预览变更 src/stream.ts', exact: true }).click();
   await panel.locator('.turn-diff-table').waitFor();
   await page.waitForTimeout(400);
-  await page.screenshot({ path: 'test-results/review-branch-dark.png' });
-  await verifyInspectorExpansion(page, panel, 'diff-expanded-dark');
+  await capture('test-results/review-branch-dark.png');
+  await verifyInspectorExpansion(page, panel, 'diff-expanded-dark', capture);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 900));
   await page.waitForTimeout(400);
   const box = await panel.boundingBox();
   const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   assert.ok(box.x >= 0 && box.x + box.width <= viewport.width && box.y + box.height <= viewport.height);
   assert.equal(await panel.locator('.review-scroll').evaluate(element => getComputedStyle(element, '::-webkit-scrollbar').width), '4px');
-  await page.screenshot({ path: 'test-results/review-branch-narrow.png' });
-  await verifyInspectorExpansion(page, panel, 'diff-expanded-narrow');
+  await baseline.click();
+  await baseMenu.waitFor();
+  await settleLayout(baseMenu);
+  const menuBox = await baseMenu.boundingBox();
+  assert.ok(menuBox.x >= 0 && menuBox.x + menuBox.width <= viewport.width
+    && menuBox.y >= 0 && menuBox.y + menuBox.height <= viewport.height);
+  await page.keyboard.press('Escape');
+  await baseMenu.waitFor({ state: 'hidden' });
+  await capture('test-results/review-branch-narrow.png');
+  await verifyInspectorExpansion(page, panel, 'diff-expanded-narrow', capture);
   // Sample a real close, including inert content and the retained exit surface.
   await settleLayout(page.locator('.app'));
   const closingMotion = await sampleMotion(page, {
@@ -256,6 +300,10 @@ try {
   await toggle.click();
   await panel.waitFor();
   await page.emulateMedia({ reducedMotion: 'reduce' });
+  await source.click();
+  assert.equal(await sourceMenu.evaluate(element => getComputedStyle(element).transitionDuration), '0s');
+  await page.keyboard.press('Escape');
+  await sourceMenu.waitFor({ state: 'hidden' });
   assert.equal(await panel.evaluate(element => getComputedStyle(element).transitionDuration), '0s');
   await panel.getByRole('button', { name: '全屏查看', exact: true }).click();
   assert.equal(await panel.evaluate(element => getComputedStyle(element).transitionDuration), '0s');
@@ -279,21 +327,15 @@ try {
   await panel.waitFor();
   await choose('变更来源', '分支');
   await panel.getByText('当前目录不是 Git 仓库，无法查看分支差异。', { exact: true }).waitFor();
-  assert.equal(await panel.getByLabel('变更来源').innerText(), '分支');
-  assert.equal(await panel.getByLabel('对比基线').count(), 0);
+  assert.equal(await source.innerText(), '分支');
+  assert.equal(await baseline.count(), 0);
   assert.equal(await panel.locator('.review-totals').count(), 0);
   await panel.getByRole('button', { name: '刷新变更', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.review-header button[aria-label="刷新变更"]')?.disabled);
-  assert.equal(await panel.getByLabel('变更来源').innerText(), '分支');
-  await page.screenshot({ path: 'test-results/review-no-git.png' });
+  assert.equal(await source.innerText(), '分支');
+  await capture('test-results/review-no-git.png');
   await choose('变更来源', '上一轮');
-  await page.waitForFunction(() => document.querySelector('[aria-label="变更来源"]')?.textContent.trim() === '上一轮');
-  assert.equal(await panel.getByLabel('变更来源').innerText(), '上一轮');
-  const menus = await app.evaluate(() => globalThis.reviewMenuFixture.menus);
-  assert.ok(menus.every(menu => menu.every(item => item.enabled && item.type === 'radio')));
-  assert.deepEqual(menus[0].map(item => item.label), ['上一轮', '分支']);
-  assert.equal(menus[0][0].checked, true);
-  assert.ok(menus.some(menu => menu.some(item => item.label === 'HEAD')));
+  assert.equal(await source.innerText(), '上一轮');
   await panel.getByRole('button', { name: '全屏查看', exact: true }).click();
   await panel.getByRole('button', { name: '关闭变更', exact: true }).click();
   await panel.waitFor({ state: 'detached' });
@@ -303,14 +345,19 @@ try {
   assert.equal(await page.locator('.main-content').evaluate(element => element.inert), false);
   assert.deepEqual(errors, []);
   await writeFile('test-results/review-close-frames.json', JSON.stringify(frames, null, 2));
-  console.log('Review passed: real Git and RPC edits, scopes, base switch, immutable index/history, IPC guards, native radio-menu construction/selection/cancel, themes, narrow layouts, cubic close, reduced motion, and selectable non-Git branch empty state retained after refresh. Native OS menu clicks are simulated through main-process hooks. No paid model or real profile used.');
+  console.log('Review passed: real Git and RPC edits, scopes, base switch, immutable index/history, IPC guards, shared menu focus/keyboard/dismissal, themes, narrow layouts, cubic close, reduced motion, and selectable non-Git branch empty state retained after refresh. No paid model or real profile used.');
 } catch (error) {
-  const page = app.windows()[0];
-  if (page) await page.screenshot({ path: 'test-results/review-failure.png' });
+  const page = app?.windows()[0];
+  if (page) await captureWindow(app, page, 'test-results/review-failure.png').catch(console.error);
   throw error;
 } finally {
-  await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }); }).catch(() => {});
-  await app.close();
-  server.closeAllConnections();
-  await new Promise(resolve => server.close(resolve));
+  try {
+    if (app) await closeDesktopFixtureAndWait(app);
+  } catch (error) {
+    retainTestProfile(profile);
+    throw error;
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
 }

@@ -152,6 +152,7 @@ import './plugin-surfaces.css';
 import { capabilityCommand, type CapabilityTarget } from './capability-command';
 import { MigrationSettings } from './MigrationSettings';
 import { NewSession } from './NewSession';
+import { ComposerWorkspace } from './ComposerWorkspace';
 import { TaskWorkspaceDetails } from './TaskWorkspaceDetails';
 import { FirstRun } from './FirstRun';
 import { useAppUpdates } from './AppUpdates';
@@ -602,7 +603,7 @@ function App() {
   const panelOwner = composerKey(composerOwner(data));
   const [gitProject, setGitProject] = useState<string>();
   const [gitGuidance, setGitGuidance] = useState<{ path: string; value: GitRepositoryGuidance }>();
-  const [gitBadge, setGitBadge] = useState<{ path: string; branch: string | null; count: number }>();
+  const [gitBadges, setGitBadges] = useState<Map<string, { branch: string | null; count: number }>>(() => new Map());
   const [gitWidth, setGitWidth] = useState<'standard' | 'wide'>('standard');
   const selectedProject = data.taskWorkspace?.project ?? data.projectPath ?? data.preferences.workspace;
   const activeGitProject = !data.independent && selectedProject
@@ -621,18 +622,32 @@ function App() {
     remote: githubWorkbenchRemote?.workspace === gitPath ? githubWorkbenchRemote.remote : undefined,
   } : undefined, [gitPath, gitScope, githubWorkbenchRemote]);
   const updateGitBadge = useCallback((path: string, status: RepositoryWorkbenchStatus) => {
-    if (status.state === 'ready') setGitBadge({ path, branch: status.branch,
-      count: status.changedCount,
+    setGitBadges(current => {
+      const next = new Map(current);
+      if (status.state === 'ready') next.set(path, { branch: status.branch, count: status.changedCount });
+      else next.delete(path);
+      return next;
     });
-    else setGitBadge(current => current?.path === path ? undefined : current);
   }, []);
   useEffect(() => {
     if (!bridge?.repositoryStatus || isMini || !railGitPath || !railGitScope) return;
     let valid = true;
-    void bridge.repositoryStatus(railGitScope).then(status => {
-      if (valid) updateGitBadge(railGitPath, status);
-    }).catch(() => { if (valid) setGitBadge(undefined); });
-    return () => { valid = false; };
+    let revision = 0;
+    const read = () => {
+      const request = ++revision;
+      void bridge.repositoryStatus(railGitScope).then(status => {
+        if (valid && request === revision) updateGitBadge(railGitPath, status);
+      }).catch(() => {
+        if (valid && request === revision) setGitBadges(current => {
+          const next = new Map(current);
+          next.delete(railGitPath);
+          return next;
+        });
+      });
+    };
+    read();
+    window.addEventListener('focus', read);
+    return () => { valid = false; window.removeEventListener('focus', read); };
   }, [railGitPath, railGitScope, bridge, data.messages.length, isMini, updateGitBadge]);
   const [panelState, setPanelState] = useState<{ owner?: string; selected: RightPanel; remembered: Map<string, RememberedRightPanel> }>(
     () => ({ selected: 'auto', remembered: new Map() }));
@@ -2987,7 +3002,7 @@ function App() {
   const taskWorkspaceSessionId = data.state?.sessionId;
   const taskWorkspaceDraftId = data.draftId;
   const taskWorkspaceOption = bridge && !isMini && taskWorkspaceDraftId && data.draftTaskWorkspace !== undefined
-    ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
+    ? { isolated: data.draftTaskWorkspace,
       onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
     : undefined;
   const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
@@ -3099,7 +3114,8 @@ function App() {
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
   });
   const gitOpen = !details && visibleRightPanel === 'git';
-  const railBadge = gitBadge?.path === (gitOpen ? gitPath : railGitPath) ? gitBadge : undefined;
+  const composerBadge = railGitPath && railGitScope ? gitBadges.get(railGitPath) : undefined;
+  const railBadge = gitOpen && gitPath ? gitBadges.get(gitPath) : composerBadge;
   const gitTitle = t('Git 工作台', 'Git workbench');
   const gitHint = railBadge ? `${gitTitle} · ${railBadge.branch ?? 'HEAD'} · ${t(`${railBadge.count} 个文件有改动`,
     `${railBadge.count} ${railBadge.count === 1 ? 'file' : 'files'} changed`)}` : gitTitle;
@@ -3735,7 +3751,6 @@ function App() {
             workspace={data.projectPath ?? data.taskWorkspace?.project ?? (data.independent ? undefined : data.preferences.workspace)}
             workspaces={data.preferences.workspaces} directory={projectDirectory}
             title={workspaceTitle} disabled={!bridge || loading} composing={!!draft || !!attachments.length || !!quotes.length}
-            taskWorkspace={taskWorkspaceOption}
             onSelect={path => void applySnapshot(() => bridge!.beginSession(path))}
             onOpenProject={() => void openProject()} onSettings={() => void openSettings()} onOpenChange={setProjectPickerOpen}/> : <div
               key={transcriptSession} className={`messages${savedReading ? ' session-reading-preview' : ''}`} ref={transcript}
@@ -3803,7 +3818,15 @@ function App() {
             {t(`此草稿包含 ${navigationInput?.quotes.length ?? 0} 条引用及 ${navigationInput?.attachments.length ?? 0} 个附件`,
               `Draft includes ${navigationInput?.quotes.length ?? 0} quotes and ${navigationInput?.attachments.length ?? 0} attachments`)}</span>}
         </div>}
+        {!navigationTarget && taskWorkspaceOption?.isolated && <p id="composer-worktree-note" role="status">
+          {t('发送时从当前提交创建独立工作区，未提交的改动不会带入。工具访问权限不变。',
+            'Sending creates a worktree from the current commit without uncommitted changes. Tool permissions stay the same.')}
+        </p>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
+        {!isMini && !savedReading && !queuedMessages.length && (taskWorkspaceOption || composerBadge) &&
+          <ComposerWorkspace key={panelOwner} language={data.preferences.language} branch={composerBadge?.branch}
+            option={taskWorkspaceOption} disabled={!bridge || loading || preparingFirstSend}
+            onInspect={() => openGitWorkbench()}/>}
         <span className="composer-prepare-announcement" role="status">{preparingFirstSend ? preparationLabel : ''}</span>
         <QuotePreview quotes={quotes} language={data.preferences.language}
           onHighlight={setFocusedQuoteId}
@@ -4058,7 +4081,8 @@ function App() {
       github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
         bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} language={data.preferences.language}
         onRemote={remote => setGitHubWorkbenchRemote({ workspace: githubWorkbenchScope.workspace, remote })} onOpen={openGitHubWorkspace}/> : undefined}
-      history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status.head} refresh={refresh} layout={panelPreferences.diffLayout}
+      history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status.head} currentBranch={status.branch}
+        changedCount={status.changedCount} refresh={refresh} layout={panelPreferences.diffLayout}
         language={data.preferences.language} onError={setError}
         commitLabel={bridge && githubWorkbenchScope && githubStatus?.enabled ? commit =>
           <GitHistoryGitHubLabel key={`${commit.sha}:${githubWorkbenchKey}`} bridge={bridge} scope={githubWorkbenchScope} commitSha={commit.sha}/> : undefined}/>}

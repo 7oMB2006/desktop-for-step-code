@@ -1089,7 +1089,9 @@ Use neutral white and charcoal surfaces, a restrained rose primary for active co
 
 Disclosure indicators use the custom SVG in `Desktop/src/DisclosureChevron.tsx`: a fixed 14px canvas, 1.5px rounded stroke and theme-inherited color. Use this asset for new expand/dropdown controls rather than text glyphs or solid triangles. Direction changes should rotate the same geometry, not substitute another icon. Native selects can retain their native menu while replacing the closed control's indicator.
 
-The diff inspector's source and base pickers use Electron native radio menus, with the custom disclosure SVG on their triggers. Keep Branch selectable outside Git; explain the unavailable comparison inside the panel rather than disabling the option or forcing Last turn.
+The diff inspector's source and base pickers use `AppMenu` radio items and `DisclosureChevron` triggers. Keep Branch selectable outside Git; explain the unavailable comparison inside the panel rather than disabling the option or forcing Last turn.
+
+Keep branch and draft worktree context in the composer context row. Quotes, the queue and live status take priority when space is limited. Opening the Git workbench does not switch branches. Show the branch and changed file count before repository details; disclose full paths, HEAD and upstream on demand.
 
 Context, Changes and Conversation navigation share the `right-panel-header` visual primitive: 52px height, 20px left/12px right padding, 13px semibold title and 26px close/action buttons. Navigation follows Context's 344px full-height neutral inspector surface and divided, unframed rows; code diffs retain their wider reading surface. Wide layouts consume the existing right gutter before reserving space. Narrow inspectors are nonmodal, leaving visible transcript and composer controls interactive. Navigation retains cubic enter/exit, its right-rail anchor, trackless scrolling and original per-turn timestamps. Summary retains its separate hanging-board treatment.
 

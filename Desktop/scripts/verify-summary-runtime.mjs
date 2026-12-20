@@ -179,14 +179,8 @@ try {
   const review = page.getByRole('complementary', { name: '变更', exact: true });
   await review.waitFor();
   assert.equal(await review.getByRole('button', { name: '变更来源', exact: true }).textContent(), '分支');
-  await app.evaluate(({ Menu }) => {
-    Menu.prototype.popup = function (options) {
-      this.items.find(item => item.label === '上一轮')?.click();
-      options.callback?.();
-    };
-  });
   await review.getByRole('button', { name: '变更来源', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('[aria-label="变更来源"]')?.textContent.trim() === '上一轮');
+  await page.getByRole('menu', { name: '变更来源', exact: true }).getByRole('menuitemradio', { name: '上一轮', exact: true }).click();
   await review.getByRole('button', { name: '关闭变更', exact: true }).click();
   await page.locator('.review-panel').waitFor({ state: 'detached' });
   await page.locator('.right-tool-rail').getByRole('button', { name: '变更', exact: true }).click();

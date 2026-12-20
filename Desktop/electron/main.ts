@@ -51,7 +51,7 @@ import { MiniChatWindow } from './mini-chat-window';
 import { PluginWindows } from './plugin-windows';
 import { PluginConnections } from './plugin-connection';
 import { registerGitHubIpc } from './github-ipc';
-import { fail as githubFailure } from './github-rest';
+import { resolveGitHubScope } from './github-scope';
 import { pluginWindowMethodAllowed } from './plugin-window-policy';
 import { parseWindowPresentation } from './window-presentation';
 import { composerKey, type ComposerOwner, type WindowPresentation } from '../src/window-conversation';
@@ -7477,20 +7477,23 @@ else app.whenReady().then(async () => {
     generation: () => rendererGenerations.get(window.webContents.id),
     available: () => !quitting && !quitPending && !updateInstalling,
     installation: () => capabilityService.githubInstallation(),
-    async resolveScope(scope) {
-      const registered = preferences.workspaces.find(path => pathKey(path) === pathKey(scope.workspace));
-      if (!registered) return githubFailure('WORKSPACE_REQUIRED');
-      const target = await projectGitDirectory(registered).catch(() => githubFailure('WORKSPACE_REQUIRED'));
-      if (!scope.sessionId) {
-        if (!await target.isCurrent()) return githubFailure('WORKSPACE_REQUIRED');
-        return { project: pathKey(registered), worktree: target.cwd };
-      }
-      const worker = runtimes.active;
-      if (sessionDraft || !worker || worker.status !== 'connected' || worker.state?.sessionId !== scope.sessionId
-        || !await samePath(worker.cwd, target.cwd) || !await target.isCurrent() || runtimes.active !== worker || sessionDraft
-        || worker.status !== 'connected' || worker.state?.sessionId !== scope.sessionId) return githubFailure('SESSION_CHANGED');
-      return { project: pathKey(registered), worktree: worker.cwd, sessionId: scope.sessionId };
-    },
+    resolveScope: scope => resolveGitHubScope(scope, {
+      key: pathKey,
+      registered: requested => preferences.workspaces.find(path => pathKey(path) === pathKey(requested)),
+      primary: projectGitDirectory,
+      activeSession: () => {
+        if (sessionDraft || quitting || quitPending || updateInstalling || window.isDestroyed()) return;
+        const worker = runtimes.active;
+        const contents = window.webContents;
+        if (worker && runtimes.workers.get(worker.id) === worker && !worker.stopping
+          && !readingSelections.has(`${contents.id}:${rendererGenerations.get(contents.id)}:main`)) return worker;
+      },
+      sessionOwner: (worker, id) => workerProject(worker)
+        ?? (preferences.workspaceSessionProjects?.[id] !== undefined || isIndependentPath(worker.cwd) ? null : undefined),
+      linked: id => preferences.workspaceSessionWorktrees?.[id],
+      verifyTaskSession,
+      samePath,
+    }),
   });
   const watchBackgroundVisibility = (view: BrowserWindow) => {
     const publish = () => {

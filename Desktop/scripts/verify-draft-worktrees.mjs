@@ -44,13 +44,18 @@ await git(project, 'config', 'commit.gpgsign', 'false');
 await git(project, 'config', 'core.autocrlf', 'false');
 await writeFile(join(project, 'baseline.txt'), 'root\n');
 await writeFile(join(project, 'existing-change.txt'), 'committed\n');
+const template = join('.github', 'pull_request_template.md');
+await mkdir(join(project, '.github'));
+await writeFile(join(project, template), 'Existing checkout template\n');
 await git(project, 'add', '--', '.');
 await git(project, 'commit', '-m', 'root baseline');
 await git(project, 'branch', existingBranch);
 await git(project, 'switch', '-c', baseBranch);
+await writeFile(join(project, template), 'Managed checkout template\n');
 await writeFile(join(project, 'baseline.txt'), 'alternate committed baseline\n');
 await git(project, 'commit', '-am', 'alternate baseline');
 await git(project, 'switch', 'main');
+await writeFile(join(project, template), 'Primary checkout template\n');
 await writeFile(join(project, 'baseline.txt'), 'main committed baseline\n');
 await git(project, 'commit', '-am', 'main baseline');
 await git(project, 'worktree', 'add', existing, existingBranch);
@@ -192,6 +197,36 @@ try {
     assert.deepEqual(persisted.workspaces, [project]);
   };
 
+  // Only the GitHub service is simulated; Git, session ownership and template reads use the actual checkout.
+  const checkDraftPR = async (value, ref, sha, expectedTemplate) => {
+    await app.evaluate(({ ipcMain, BrowserWindow }, expected) => {
+      ipcMain.removeHandler('desktop-github');
+      ipcMain.handle('desktop-github', (_event, method, input) => {
+        const scope = method === 'githubStatus' ? input : input?.scope ?? input;
+        if (scope && (scope.workspace !== expected.project || scope.sessionId !== expected.id))
+          throw Error('Unexpected GitHub scope');
+        if (method === 'githubStatus') return {
+          installed: true, enabled: true, connections: [{ id: 'fixture', login: 'fixture', revision: '1' }],
+          selectedId: 'fixture', sessionConnectionId: 'fixture', repository: 'fixture/project',
+          remotes: [{ name: 'origin', repository: 'fixture/project' }], branch: expected.ref, headSha: expected.sha,
+        };
+        if (method === 'githubReceipts') return [];
+        if (method === 'githubRead') return { items: [], complete: true };
+        throw Error('No GitHub writes allowed');
+      });
+      BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
+    }, { project, id: value.state.sessionId, ref, sha });
+    await panel.getByRole('button', { name: '分支与同步', exact: true }).click();
+    await panel.getByRole('button', { name: '新建草稿 PR', exact: true }).click();
+    const dialog = page.locator('.github-workspace');
+    await dialog.getByLabel('已推送的来源分支', { exact: true }).waitFor();
+    assert.equal(await dialog.getByLabel('已推送的来源分支', { exact: true }).inputValue(), ref);
+    assert.equal(await dialog.getByLabel('已推送的来源提交 SHA', { exact: true }).inputValue(), sha);
+    await dialog.getByText(/仓库模板来源/).waitFor();
+    assert.equal((await dialog.locator('textarea:visible').inputValue()).trim(), expectedTemplate);
+    await dialog.getByRole('button', { name: '关闭 GitHub 工作区' }).click();
+    await panel.getByRole('button', { name: '工作区', exact: true }).click();
+  };
   phase = 'selecting the dirty ordinary worktree without starting a runtime or writing Git';
   const spoof = () => page.evaluate(({ id, path }) => window.desktop.setDraftTaskWorkspace(id, false,
     { kind: 'existing', path, branch: 'main', identity: 'invalid' }), { id: draftReady.draftId, path: project });
@@ -216,6 +251,7 @@ try {
   assert.equal(await branch(existing), existingBranch);
   assert.equal(await head(existing), existingHead);
   await openWorkbench(existing, existingBranch, existingHead, ['existing-change.txt', 'existing-only.txt']);
+  await checkDraftPR(ordinary, existingBranch, existingHead, 'Existing checkout template');
   assert.deepEqual(await gitState(), before, 'launch and inspection preserved ordinary Git state');
   await gitRail.click();
   await panel.waitFor({ state: 'hidden' });
@@ -253,6 +289,7 @@ try {
   assert.equal(await readFile(join(taskPath, 'baseline.txt'), 'utf8'), 'alternate committed baseline\n');
   assert.equal(await localStatus(taskPath), '');
   await openWorkbench(taskPath, taskBranch, baseHead);
+  await checkDraftPR(managed, taskBranch, baseHead, 'Managed checkout template');
   const after = await gitState();
   assert.equal(after.worktrees.match(/^worktree /gmu)?.length, before.worktrees.match(/^worktree /gmu)?.length + 1);
   assert.ok(before.refs.trim().split(/\r?\n/u).every(line => after.refs.trim().split(/\r?\n/u).includes(line)));

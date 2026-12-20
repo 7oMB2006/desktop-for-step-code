@@ -1,4 +1,5 @@
 import { requiredChecksForPull } from './github-required-checks';
+import { sameGitHubHeadSource } from '../src/github-branch-match';
 import type { GitHubAsset, GitHubCheck, GitHubIssue, GitHubPage, GitHubPull, GitHubPullDetails,
   GitHubQuery, GitHubRelease, GitHubReview, GitHubRun, GitHubJob, GitHubPRLabel } from '../src/github-contract';
 
@@ -153,6 +154,8 @@ export function githubTransport(request = fetch) {
         mergeableState: text(item.mergeable_state, 40) || undefined,
       };
     }
+    const headSource = (item: GitHubPull) => item.headRepository && item.headRef
+      ? { repository: item.headRepository, ref: item.headRef } : undefined;
     const review = (item: GitHubRow): GitHubReview => ({
       id: id(item.id), author: user(item.user), body: text(item.body, 15_000),
       state: text(item.state, 80), commitSha: item.commit_id ? sha(item.commit_id) : undefined,
@@ -291,13 +294,24 @@ export function githubTransport(request = fetch) {
         const target = await optional(tagCommit(result.tag));
         return { ...result, targetSha: target.data };
       }
-      if (query.kind === 'related') {
+      if (query.kind === 'related' || query.kind === 'branch-related') {
         const tags: GitHubPRLabel[] = [];
-        for (const head of query.shas) {
-          const { items } = await page(`/commits/${head}/pulls`, pull);
+        let complete = true;
+        for (const head of query.kind === 'related' ? query.shas : [query.sha]) {
+          const path = `/commits/${head}/pulls`;
+          const candidates = query.kind === 'branch-related' ? await all(path, pull) : await page(path, pull);
+          complete &&= candidates.complete;
+          const seen = new Set<number>();
+          const { items } = candidates;
           for (const candidate of items) {
+            if (seen.has(candidate.number)) {
+              complete = false;
+              continue;
+            }
+            seen.add(candidate.number);
             if (candidate.headSha === head)
-              tags.push({ sha: head, number: candidate.number, title: candidate.title, url: candidate.url, evidence: 'head' });
+              tags.push({ sha: head, number: candidate.number, title: candidate.title, url: candidate.url, evidence: 'head',
+                headSource: headSource(candidate), baseRef: candidate.baseRef });
             else if (candidate.mergeCommitSha === head)
               tags.push({ sha: head, number: candidate.number, title: candidate.title, url: candidate.url, evidence: 'merge' });
             else {
@@ -308,7 +322,7 @@ export function githubTransport(request = fetch) {
             }
           }
         }
-        return tags;
+        return query.kind === 'branch-related' ? { items: tags, complete } : tags;
       }
       const initial = await rawPull(query.number, query.headSha);
       const pr = pull(initial);
@@ -326,6 +340,7 @@ export function githubTransport(request = fetch) {
         await rawJob(query.number, head, query.runId, query.attempt);
         return { items, complete: result.complete };
       }
+      if (query.headSource && !sameGitHubHeadSource(query.headSource, headSource(pr))) return fail('HEAD_CHANGED');
       const [reviews, checks, actions, statuses, required] = await Promise.all([
         all(`/pulls/${query.number}/reviews`, review),
         optional(headPage(`/commits/${head}/check-runs`, 'check_runs', head, check, { filter: 'latest' })),
@@ -342,7 +357,8 @@ export function githubTransport(request = fetch) {
         initial.state === 'open' ? requiredChecks(initial) : undefined,
       ]);
       const current = pull(await rawPull(query.number, head));
-      if (current.state !== pr.state || current.baseSha !== pr.baseSha || current.draft !== pr.draft)
+      if (query.headSource && !sameGitHubHeadSource(query.headSource, headSource(current))) return fail('HEAD_CHANGED');
+      if (current.state !== pr.state || current.baseSha !== pr.baseSha || current.baseRef !== pr.baseRef || current.draft !== pr.draft)
         return fail('STALE');
       return {
         pull: current, reviews, requiredChecks: required?.summary, checks: checks.data ?? { items: [], complete: false },

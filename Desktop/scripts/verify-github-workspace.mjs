@@ -140,13 +140,29 @@ try {
   };
   await openWorkspace();
   const workspace = page.getByRole('dialog', { name: 'GitHub workspace', exact: true });
+  const capture = async name => {
+    if (process.env.GITHUB_FIXTURE_SCREENSHOTS !== '1') return;
+    const captureFrame = () => app.evaluate(async ({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      if (win.isVisible()) throw new Error('Expected a hidden fixture window');
+      win.webContents.setBackgroundThrottling(false);
+      return (await win.webContents.capturePage(undefined, { stayHidden: true })).toPNG().toString('base64');
+    });
+    // The first hidden frame can still contain the previous view.
+    await page.waitForTimeout(1200);
+    await captureFrame();
+    await page.waitForTimeout(1600);
+    await writeFile(`test-results/github-current-${name}.png`, Buffer.from(await captureFrame(), 'base64'));
+  };
   const accountSelect = workspace.getByRole('combobox', { name: 'Project default account' });
   await accountSelect.selectOption('fixture-connection');
-  await workspace.getByText('@fixture-one', { exact: true }).waitFor();
+  await workspace.locator('.git-workbench-location').filter({ hasText: '@fixture-one' }).click();
+  await workspace.locator('.github-facts').getByText('@fixture-one', { exact: true }).waitFor();
   assert.equal(await accountSelect.inputValue(), 'fixture-connection');
   assert.equal(await app.evaluate(() => globalThis.githubWorkspaceFixture.selected), 'fixture-connection');
   await workspace.getByText('SSH · Account resolved by local Git', { exact: true }).waitFor();
   await workspace.getByText('Fixture Git Author · fixture@example.invalid', { exact: true }).waitFor();
+  await workspace.locator('.git-workbench-location').click();
 
   phase = 'linked draft PR and native write preview';
   await workspace.getByRole('button', { name: 'Details', exact: true }).click();
@@ -156,6 +172,7 @@ try {
   assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Track issue 3');
   await workspace.getByLabel('Title', { exact: true }).fill('Explicit fixture title');
   await workspace.getByLabel('Base branch', { exact: true }).fill('main');
+  await capture('draft');
   await workspace.getByRole('button', { name: 'Preview write' }).click();
   const preview = workspace.getByRole('region', { name: 'Write preview' });
   await preview.getByText(repository, { exact: true }).waitFor();
@@ -169,9 +186,19 @@ try {
   await workspace.getByText('· Cancelled', { exact: false }).waitFor();
 
   phase = 'specific head, workflow attempt and job';
+  await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
+  await workspace.getByRole('button', { name: 'New draft PR', exact: true }).click();
+  assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Explicit fixture title');
+  await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
   await workspace.getByLabel('PR number', { exact: true }).fill('8');
   await workspace.getByRole('button', { name: 'Look up PR' }).click();
   await workspace.getByText('Exact head fixture · completed · failure').waitFor();
+  await capture('checks');
+  assert.equal(await workspace.getByLabel('Base branch', { exact: true }).isVisible(), false);
+  await workspace.getByRole('button', { name: 'Review history', exact: true }).click();
+  await workspace.getByText('No reviews returned.', { exact: true }).waitFor();
+  assert.equal(await workspace.getByRole('button', { name: 'View jobs' }).count(), 0);
+  await workspace.getByRole('button', { name: 'Checks and workflows', exact: true }).click();
   await workspace.getByRole('button', { name: 'View jobs' }).click();
   await workspace.getByText('Fixture step · completed · failure').waitFor();
   await workspace.getByRole('button', { name: 'Preview rerun for this job' }).click();

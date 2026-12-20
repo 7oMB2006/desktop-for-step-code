@@ -8,6 +8,10 @@
 .github-workspace > header { align-items: center; margin-bottom: 12px; }
 .github-workspace > header h2 { display: flex; align-items: center; gap: 8px; }
 .github-workspace > header > button { margin: 0; }
+.github-workspace .git-workbench-location { flex-wrap: wrap; margin: 0; }
+.github-workspace .git-workbench-location > :is(strong, bdi, span) { min-width: 0; overflow-wrap: anywhere; }
+.github-workspace .git-workbench-location > strong { flex: 1 1 160px; }
+.github-workspace .git-workbench-tabs { padding: 0; }
 .github-mark { display: inline-block; flex: none; vertical-align: -2px; background: currentColor; mask: url('./github-mark.svg') center / contain no-repeat; }
 .github-workspace h3, .github-settings h3 { font-size: 14px; }
 .github-workspace h4, .github-settings h4, .github-branch h4 { font-size: 13px; }

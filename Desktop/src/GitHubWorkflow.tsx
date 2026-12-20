@@ -107,44 +107,56 @@ export function GitHubIssues(props: GitHubFormProps & { onPull(number: number): 
   </section>;
 }
 
-type PullTarget = NonNullable<GitHubWorkspaceTarget['pull']>;
+type PullTarget = Exclude<NonNullable<GitHubWorkspaceTarget['pull']>, { create: true }>;
 
 export function GitHubPulls(props: GitHubFormProps & {
-  status: GitHubStatus; initialPull?: PullTarget; issueNumber?: number;
+  status: GitHubStatus; initialPull?: GitHubWorkspaceTarget['pull']; issueNumber?: number;
   resolvePullTemplate?: (inputs: { issueNumber?: number; branch?: string; repository?: string }) => GitHubPullTemplate;
 }) {
   const { language, disabled, initialPull, issueNumber } = props;
   const t = githubTranslate(language);
   const [page, setPage] = useState(1);
-  const [showCreate, setShowCreate] = useState(issueNumber !== undefined);
-  const [selected, setSelected] = useState<PullTarget | undefined>(initialPull);
-  const [number, setNumber] = useState(initialPull ? `${initialPull.number}` : '');
-  const pulls = useQuery(props, { kind: 'pulls', page });
+  const [showCreate, setShowCreate] = useState(issueNumber !== undefined || Boolean(initialPull && 'create' in initialPull));
+  const [selected, setSelected] = useState<PullTarget | undefined>(initialPull && 'number' in initialPull && !issueNumber ? initialPull : undefined);
+  const [number, setNumber] = useState(selected ? `${selected.number}` : '');
+  const listing = !showCreate && !selected;
+  const pulls = useQuery(props, listing ? { kind: 'pulls', page } : undefined);
+  const openPull = (number: number) => {
+    setShowCreate(false);
+    setSelected({ number });
+    setNumber(String(number));
+  };
   return <section className="github-stack">
-    <div className="github-row"><h3 className="github-grow">{t('拉取请求', 'Pull requests')}</h3>
+    <div className="github-row">
+      {!listing && <button type="button" className="github-button" disabled={disabled} onClick={() => {
+        setShowCreate(false); setSelected(undefined);
+      }}><ChevronLeft size={14}/>{t('PR 列表', 'PR list')}</button>}
+      {listing && <>
+      <form className="github-row github-grow" onSubmit={event => {
+        event.preventDefault(); if (Number.isSafeInteger(Number(number)) && Number(number) > 0) openPull(Number(number));
+      }}>
+        <label className="github-field github-grow">
+          <input type="number" min={1} step={1} value={number} required aria-label={t('PR 编号', 'PR number')}
+            placeholder={t('PR 编号', 'PR number')} onChange={event => setNumber(event.target.value)}/>
+        </label>
+        <button type="submit" className="github-button">{t('查询 PR', 'Look up PR')}</button>
+      </form>
       <RefreshButton t={t} disabled={pulls.loading} onClick={pulls.reload}/>
-      <button type="button" className="github-button" aria-expanded={showCreate} disabled={disabled} onClick={() => setShowCreate(value => !value)}>{t('新建草稿 PR', 'New draft PR')}</button>
+      <button type="button" className="github-button is-primary" disabled={disabled} onClick={() => setShowCreate(true)}>{t('新建草稿 PR', 'New draft PR')}</button>
+      </>}
     </div>
-    {showCreate && <GitHubPullCreate {...props}/>}
-    <form className="github-row" onSubmit={event => {
-      event.preventDefault(); if (Number.isSafeInteger(Number(number)) && Number(number) > 0) setSelected({ number: Number(number) });
-    }}>
-      <label className="github-field github-grow">{t('PR 编号', 'PR number')}
-        <input type="number" min={1} step={1} value={number} required onChange={event => setNumber(event.target.value)}/>
-      </label>
-      <button type="submit" className="github-button">{t('查询 PR', 'Look up PR')}</button>
-    </form>
+    <div hidden={!showCreate}><GitHubPullCreate {...props}/></div>
     {selected && <GitHubPullDetail key={`${selected.number}:${selected.headSha ?? ''}`} {...props} selected={selected}/>}
+    {listing && <>
     <ReadFeedback reading={pulls} t={t}/>
     {pulls.value?.items.length === 0 && <p className="github-muted">{t('此页无 PR。', 'No pull requests on this page.')}</p>}
     {pulls.value && <>
       <ul className="github-item-list">{pulls.value.items.map(pull => <li key={pull.number} className="github-row">
         <span className="github-grow"><GitHubLink url={pull.url}>#{pull.number} {pull.title}</GitHubLink> · {pullState(pull, t)}</span>
-        <button type="button" className="github-button" aria-pressed={selected?.number === pull.number} onClick={() => {
-          setNumber(`${pull.number}`); setSelected({ number: pull.number });
-        }}>{t('评审与检查', 'Review and checks')}</button>
+        <button type="button" className="github-button" onClick={() => openPull(pull.number)}>{t('评审与检查', 'Review and checks')}</button>
       </li>)}</ul>
       <Pagination page={page} result={pulls.value} setPage={setPage} t={t}/>
+    </>}
     </>}
   </section>;
 }
@@ -201,6 +213,7 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
   const t = githubTranslate(language);
   const detail = useQuery(props, { kind: 'pull', number: selected.number, headSha: selected.headSha });
   const [run, setRun] = useState<GitHubRun>();
+  const [section, setSection] = useState<'checks' | 'reviews' | 'description'>('checks');
   const pull = detail.value?.pull;
   const requiredChecks = pull && requiredChecksForHead(detail.value?.requiredChecks, pull.headSha);
   const chooseRun = (next: GitHubRun) => setRun(current => current?.id === next.id && current.attempt === next.attempt ? undefined : next);
@@ -214,10 +227,13 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
         [t('目标分支', 'Base ref'), <code>{pull.baseRef}</code>], [t('当前 head', 'Current head'), <code>{pull.headSha}</code>],
         [t('GitHub 合并状态', 'GitHub merge state'), pull.mergeableState || t('暂无', 'Unavailable')],
       ]}/>
-      {pull.body && <p className="github-text">{pull.body}</p>}
-      <div className="github-pair github-section">
-        <section className="github-stack" aria-label={t('评审记录', 'Review history')}>
-          <h4>{t('评审记录', 'Review history')}</h4>
+      <nav className="git-workbench-tabs" aria-label={t('PR 内容', 'PR sections')}>
+        {([['checks', t('检查与工作流', 'Checks and workflows')], ['reviews', t('评审记录', 'Review history')],
+          ['description', t('说明', 'Description')]] as const).map(([id, label]) =>
+          <button type="button" key={id} aria-current={section === id ? 'page' : undefined} onClick={() => setSection(id)}>{label}</button>)}
+      </nav>
+      {section === 'description' && <p className="github-text">{pull.body || t('暂无说明。', 'No description.')}</p>}
+      {section === 'reviews' && <section className="github-stack" aria-label={t('评审记录', 'Review history')}>
           {detail.value.reviews.items.length === 0 && <p className="github-muted">{t('暂无评审记录。', 'No reviews returned.')}</p>}
           <ul className="github-item-list">{detail.value.reviews.items.map(review => <li key={review.id}>
             <p>@{review.author} · {review.state} · {review.commitSha === pull.headSha
@@ -225,7 +241,8 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
             {review.body && <p className="github-text">{review.body}</p>}
           </li>)}</ul>
           {!detail.value.reviews.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看完整评审记录', 'See the complete review history on GitHub')}</GitHubLink>}
-        </section>
+        </section>}
+      <div hidden={section !== 'checks'} className="github-stack">
         <section className="github-stack" aria-label={t('当前 head 的检查', 'Checks for the current head')}>
           <h4>{t('当前 head 的检查', 'Checks for the current head')}</h4>
           {pull.state === 'open' && requiredChecks && <GitHubRequiredChecksView requiredChecks={requiredChecks} t={t}/>}
@@ -238,7 +255,6 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
             <GitHubChecks checks={detail.value.statuses.items} t={t}/>
           </>}
         </section>
-      </div>
       <section className="github-stack github-section" aria-label="GitHub Actions">
         <h4>GitHub Actions</h4>
         {detail.value.actionsUnavailable && <p className="github-error">{gitHubError(detail.value.actionsUnavailable, t)}</p>}
@@ -250,6 +266,7 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget }) {
         {!detail.value.actions.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部工作流运行', 'See all workflow runs on GitHub')}</GitHubLink>}
         {run && <GitHubJobs key={`${pull.headSha}:${run.id}:${run.attempt}`} {...props} pull={pull} run={run}/>}
       </section>
+      </div>
       {pull.state === 'open' && <GitHubPullActions key={`${pull.number}:${pull.headSha}:${pull.title}:${pull.body}`} {...props}
         pull={pull} requiredChecksPassing={requiredChecksAllowMerge(requiredChecks)} onRefreshChecks={() => { setRun(undefined); detail.reload(); }}/>}
     </>}

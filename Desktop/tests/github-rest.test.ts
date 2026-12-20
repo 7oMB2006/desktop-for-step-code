@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { githubTransport, type GitHubRow } from '../electron/github-rest';
 import { hash, observedMutation } from '../electron/github-mutations';
+import { currentBranchPulls, matchesCurrentPull } from '../src/github-branch-match';
+import type { GitHubPage, GitHubPRLabel } from '../src/github-contract';
 
 const slug = 'fixture-org/fixture-repo';
 const api = 'https://api.github.com';
@@ -222,4 +224,68 @@ test('history labels require an exact head or a verified merge SHA', async () =>
     { sha: head, number: 7, evidence: 'head' },
     { sha: merged, number: 8, evidence: 'merge' },
   ]);
+});
+
+test('chooses only an exact branch, repository and SHA, and requires a choice among duplicates', async () => {
+  const fork = { ...repo, full_name: 'fixture-user/fixture-repo' };
+  const source = { repository: fork.full_name.toUpperCase(), ref: 'reviewed-branch' };
+  const expected = { sha: head, number: 9, evidence: 'head', title: 'Reviewed change',
+    url: `https://github.com/${slug}/pull/9`, headSource: { ...source, repository: fork.full_name }, baseRef: 'main' };
+  const sameSha = [
+    pull(),
+    pull({ number: 8, head: { sha: head, ref: 'Reviewed-branch', repo: fork } }),
+    pull({ number: 9, head: { sha: head, ref: source.ref, repo: fork } }),
+  ];
+  const duplicate = pull({ number: 10, head: { sha: head, ref: source.ref, repo: fork }, base: { sha: base, ref: 'release', repo } });
+  let items = sameSha;
+  const { client } = fixtureRequest(url => {
+    assert.equal(route(url), `/commits/${head}/pulls`);
+    return items;
+  });
+  const get = async () => {
+    const r = await client.read({ kind: 'branch-related', sha: head, branch: 'reviewed-branch' });
+    assert.ok('items' in r && r.items?.every(label => 'evidence' in label));
+    return r as GitHubPage<GitHubPRLabel>;
+  };
+  const single = await get();
+  assert.deepEqual(currentBranchPulls(single, head, source).active, expected);
+  assert.equal(currentBranchPulls(single, head, source, 7).active?.number, 9);
+  assert.equal(currentBranchPulls(single, oldHead, source).active, undefined);
+  assert.equal(currentBranchPulls(single, head).active, undefined);
+  assert.equal(currentBranchPulls({ ...single, complete: false }, head, source).active, undefined);
+  items = [...sameSha, duplicate];
+  const multiple = await get();
+  assert.equal(currentBranchPulls(multiple, head, source).active, undefined);
+  assert.deepEqual(currentBranchPulls(multiple, head, source).matching.map(pull => pull.number), [9, 10]);
+  assert.equal(currentBranchPulls(multiple, head, source, 10).active?.number, 10);
+});
+
+test('rejects PR details when a same-SHA source ref or repository changes during the read', async () => {
+  const query = { kind: 'pull', number: 7, headSha: head, headSource: { repository: slug, ref: 'reviewed-branch' } } as const;
+  for (const changed of ['none', 'ref', 'repository']) {
+    let count = 0;
+    const { client } = fixtureRequest(url => {
+      switch (route(url)) {
+        case '/pulls/7':
+          return ++count === 1 || changed === 'none' ? pull() : pull({
+            head: { sha: head, ref: changed === 'ref' ? 'another-ref' : query.headSource.ref,
+              repo: changed === 'repository' ? { ...repo, full_name: 'other/fixture-repo' } : repo },
+          });
+        case '/pulls/7/reviews': return [];
+        case `/commits/${head}/check-runs`: return { total_count: 0, check_runs: [] };
+        case `/commits/${head}/status`: return { sha: head, state: 'pending', statuses: [] };
+        case '/actions/runs': return { total_count: 0, workflow_runs: [] };
+        default: assert.fail(`Unexpected endpoint ${route(url)}`);
+      }
+    });
+    if (changed === 'none') {
+      const result = await client.read(query);
+      assert.ok('pull' in result && result.pull);
+      const label = { sha: head, number: 7, title: '', url: '', evidence: 'head', headSource: query.headSource } as const;
+      assert.equal(matchesCurrentPull(label, result.pull), true);
+      assert.equal(matchesCurrentPull(label, { ...result.pull, headRef: 'stale-ref' }), false);
+    } else {
+      await assert.rejects(client.read(query), { code: 'HEAD_CHANGED' });
+    }
+  }
 });

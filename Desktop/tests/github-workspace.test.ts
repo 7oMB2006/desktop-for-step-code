@@ -4,9 +4,10 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { GitHubPreview } from '../src/github-contract';
+import type { GitHubHeadSource, GitHubPreview } from '../src/github-contract';
 import { createGitHubWorkspace } from '../electron/github-workspace';
-import { githubRemote } from '../electron/github-local';
+import { githubLocal, githubRemote } from '../electron/github-local';
+import { git } from '../electron/git-workbench-repo';
 
 const alpha = 'github_pat_synthetic_alpha_test_token_123';
 const alphaNew = 'github_pat_synthetic_alpha_test_token_456';
@@ -25,6 +26,7 @@ async function fixture(t: TestContext) {
   const requests: { method: string; path: string; token: string }[] = [];
   const controls = {
     installation: 'verified-installation', token: alpha, timestamp: Date.UTC(2026, 11, 1, 10), head,
+    branch: 'feature', source: { repository: 'octo/test', ref: 'feature' } as GitHubHeadSource | undefined,
     confirm: async (_preview: GitHubPreview) => true,
     selectedFile: undefined as string | undefined,
     request: async (_url: URL, _method: string, _body: unknown) => undefined as Response | undefined,
@@ -52,7 +54,7 @@ async function fixture(t: TestContext) {
     clock: () => controls.timestamp,
     local: async (worktree, preferred) => {
       const remote = { repository: 'octo/test', name: 'origin', pushIdentity: 'ssh' as const };
-      return { root: worktree, commonDir: '/fixtures/common', branch: 'feature', headSha: controls.head,
+      return { root: worktree, commonDir: '/fixtures/common', branch: controls.branch, headSha: controls.head, headSource: controls.source,
         current: !preferred || preferred === 'origin' ? remote : undefined,
         remotes: [remote], author: { name: 'Git author', email: 'git@example.test' } };
     },
@@ -104,6 +106,53 @@ test('project and session credentials stay isolated, with no fallback on disconn
   assert.equal((await f.service.githubStatus(sessionScope)).selectedId, project.id);
   const disk = await readFile(join(f.options.credentialsDirectory, 'github-accounts-v1.enc'));
   assert(!disk.includes(alpha) && !disk.includes(beta));
+});
+
+test('local PR head uses the configured source rather than the selected target repository', async t => {
+  const f = await fixture(t);
+  const setup = (...args: string[]) => git(f.root, args);
+  await setup('init', '-b', 'local-feature');
+  await setup('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '--allow-empty', '-m', 'Fixture');
+  await setup('remote', 'add', 'upstream', 'https://github.com/fixture/upstream.git');
+  assert.deepEqual((await githubLocal(f.root))?.headSource, { repository: 'fixture/upstream', ref: 'local-feature' });
+  await setup('remote', 'add', 'fork', 'https://github.com/fixture/fork.git');
+  assert.equal((await githubLocal(f.root, 'upstream'))?.headSource, undefined);
+  await setup('update-ref', 'refs/remotes/fork/different-feature', 'HEAD');
+  await setup('branch', '--set-upstream-to=fork/different-feature');
+  const tracked = await githubLocal(f.root, 'upstream');
+  assert.equal(tracked?.current?.repository, 'fixture/upstream');
+  assert.deepEqual(tracked?.headSource, { repository: 'fixture/fork', ref: 'different-feature' });
+  await setup('config', 'push.default', 'current');
+  await setup('config', 'branch.local-feature.pushRemote', 'fork');
+  await setup('remote', 'set-url', '--push', 'fork', 'git@github.com:fixture/other-fork.git');
+  assert.deepEqual((await githubLocal(f.root, 'upstream'))?.headSource, { repository: 'fixture/other-fork', ref: 'local-feature' });
+  await setup('switch', '--detach');
+  assert.equal((await githubLocal(f.root, 'upstream'))?.headSource, undefined);
+});
+
+test('branch-related reads stop when the local branch, SHA or source is no longer current', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const query = { kind: 'branch-related', sha: head, branch: 'feature' } as const;
+  const path = `${prefix}/commits/${head}/pulls`;
+  f.controls.request = async url => url.pathname === path ? Response.json([]) : undefined;
+  assert.deepEqual(await f.service.githubRead({ scope, query }), { items: [], complete: true });
+  f.controls.branch = 'other';
+  await assert.rejects(f.service.githubRead({ scope, query }), { code: 'HEAD_CHANGED' });
+  f.controls.branch = query.branch;
+  f.controls.head = next;
+  await assert.rejects(f.service.githubRead({ scope, query }), { code: 'HEAD_CHANGED' });
+  assert.equal(f.requests.filter(request => request.path === path).length, 1);
+  f.controls.head = head;
+  f.controls.request = async url => {
+    if (url.pathname !== path) return;
+    f.controls.source = { repository: 'octo/other-fork', ref: 'feature' };
+    return Response.json([]);
+  };
+  await assert.rejects(f.service.githubRead({ scope, query }), { code: 'STALE' });
+  await assert.rejects(f.service.githubRead({ scope, query: { kind: 'pull', number: 7, headSha: head,
+    headSource: { repository: 'octo/test', ref: 'feature' } } }), { code: 'HEAD_CHANGED' });
+  assert.equal(f.requests.some(request => request.path === `${prefix}/pulls/7`), false);
 });
 
 test('confirmation cancellation, changed head and rotated credential send no mutation', async t => {

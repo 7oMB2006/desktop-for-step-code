@@ -1,5 +1,5 @@
 import { lstat, realpath } from 'node:fs/promises';
-import type { GitHubRemote } from '../src/github-contract';
+import type { GitHubHeadSource, GitHubRemote } from '../src/github-contract';
 import { fail, githubSha, validRepo } from './github-rest';
 import { git, remoteNames, remoteUrls } from './git-workbench-repo';
 
@@ -18,6 +18,42 @@ export function githubRemote(value?: string): { repository: string; transport: '
   const repository = candidate.replace(/\.git$/iu, '');
   if (!validRepo(repository)) return undefined;
   return { repository, transport: scp || url?.[1].startsWith('ssh') ? 'ssh' : 'https' };
+}
+async function githubHeadSource(root: string, headRef: string, remoteCount: number,
+  remotes: GitHubRemote[]): Promise<GitHubHeadSource | undefined> {
+  const branch = headRef.slice('refs/heads/'.length);
+  const [refInfo, branchPushRemote, defaultPushRemote] = await Promise.all([
+    read(root, ['for-each-ref', '--format=%(refname)%00%(push:remotename)%00%(push:remoteref)%00%(upstream:remotename)%00%(upstream:remoteref)', headRef]),
+    read(root, ['config', '--get', `branch.${branch}.pushRemote`]),
+    read(root, ['config', '--get', 'remote.pushDefault']),
+  ]);
+  const fields = refInfo?.split('\n').map(line => line.split('\0')).find(([ref]) => ref === headRef);
+  if (!fields) return;
+  const [, pushRemote, pushRef, upstreamRemote, upstreamRef] = fields;
+  const from = (remoteName: string, ref: string, push: boolean) => {
+    const remote = remotes.find(item => item.name === remoteName);
+    const repository = push ? remote?.pushRepository : remote?.repository;
+    return repository && ref.startsWith('refs/heads/') && ref !== 'refs/heads/'
+      ? { repository, ref: ref.slice('refs/heads/'.length) } : undefined;
+  };
+  if (pushRemote && pushRef) return from(pushRemote, pushRef, true);
+  const explicitPushRemote = branchPushRemote || defaultPushRemote;
+  if (explicitPushRemote) {
+    // A triangular workflow can have no local tracking ref for its push target.
+    const [mode, pushSpec, mirror] = await Promise.all([
+      read(root, ['config', '--get', 'push.default']),
+      read(root, ['config', '--get-all', `remote.${explicitPushRemote}.push`]),
+      read(root, ['config', '--type=bool', '--get', `remote.${explicitPushRemote}.mirror`]),
+    ]);
+    if (mode === 'current' && pushSpec === undefined && mirror !== 'true')
+      return from(explicitPushRemote, headRef, true);
+    return;
+  }
+  if (upstreamRemote && upstreamRef) return from(upstreamRemote, upstreamRef, false);
+  // With no configured target, only one GitHub repository for fetch and push is unambiguous.
+  const [only] = remotes;
+  return remoteCount === 1 && only && only.pushRepository?.toLowerCase() === only.repository.toLowerCase()
+    ? { repository: only.repository, ref: branch } : undefined;
 }
 export async function githubLocal(worktree: string, chosen?: string) {
   const rawRoot = await read(worktree, ['rev-parse', '--show-toplevel']);
@@ -49,9 +85,11 @@ export async function githubLocal(worktree: string, chosen?: string) {
   const remotes = available.filter((remote): remote is GitHubRemote => Boolean(remote));
   const current = chosen ? remotes.find(remote => remote.name === chosen)
     : remotes.length === 1 ? remotes[0] : undefined;
+  const branch = headRef?.startsWith('refs/heads/') ? headRef.slice(11) : undefined;
+  const headSource = branch && headRef ? await githubHeadSource(root, headRef, names.length, remotes) : undefined;
   const author = /^(.*) <([^<>\r\n]+)> \d+ [+-]\d{4}$/u.exec(identity ?? '');
   return {
-    root, commonDir, branch: headRef?.startsWith('refs/heads/') ? headRef.slice(11) : undefined,
+    root, commonDir, branch, ...(headSource ? { headSource } : {}),
     headSha: head && githubSha.test(head) ? head : undefined, remotes, current,
     author: author ? { name: publicLabel(author[1]), email: publicLabel(author[2]) } : undefined,
   };

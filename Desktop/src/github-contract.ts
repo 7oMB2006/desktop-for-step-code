@@ -16,6 +16,7 @@ export interface GitHubRemote {
   pushIdentity: 'ssh' | 'https' | 'unknown';
   pushRepository?: string;
 }
+export interface GitHubHeadSource { repository: string; ref: string }
 export interface GitHubStatus {
   installed: boolean;
   enabled: boolean;
@@ -28,6 +29,7 @@ export interface GitHubStatus {
   author?: { name?: string; email?: string };
   branch?: string;
   headSha?: string;
+  headSource?: GitHubHeadSource;
   storageUnavailable?: boolean;
 }
 export interface GitHubIssue {
@@ -87,22 +89,28 @@ export interface GitHubPullDetails {
   statuses?: { state: string; items: GitHubCheck[] };
   statusesUnavailable?: string;
 }
-export interface GitHubPRLabel { sha: string; number: number; title: string; url: string; evidence: 'head' | 'merge' }
+export interface GitHubPRLabel {
+  sha: string; number: number; title: string; url: string; evidence: 'head' | 'merge';
+  headSource?: GitHubHeadSource;
+  baseRef?: string;
+}
 export type GitHubQuery =
   | { kind: 'issues'; page?: number }
   | { kind: 'pulls'; page?: number }
-  | { kind: 'pull'; number: number; headSha?: string }
+  | { kind: 'pull'; number: number; headSha?: string; headSource?: GitHubHeadSource }
   | { kind: 'jobs'; number: number; headSha: string; runId: number; attempt: number }
   | { kind: 'releases'; page?: number }
   | { kind: 'release'; releaseId: number }
-  | { kind: 'related'; shas: string[] };
+  | { kind: 'related'; shas: string[] }
+  | { kind: 'branch-related'; sha: string; branch: string | null };
 export type GitHubReadResult<Q extends GitHubQuery> =
   Q extends { kind: 'issues' } ? GitHubPage<GitHubIssue> :
   Q extends { kind: 'pulls' } ? GitHubPage<GitHubPull> :
   Q extends { kind: 'pull' } ? GitHubPullDetails :
   Q extends { kind: 'jobs' } ? GitHubPage<GitHubJob> :
   Q extends { kind: 'releases' } ? GitHubPage<GitHubRelease> :
-  Q extends { kind: 'release' } ? GitHubRelease : GitHubPRLabel[];
+  Q extends { kind: 'release' } ? GitHubRelease :
+  Q extends { kind: 'branch-related' } ? GitHubPage<GitHubPRLabel> : GitHubPRLabel[];
 export type GitHubMutation =
   | { kind: 'issue-create'; title: string; body: string }
   | { kind: 'issue-comment'; number: number; body: string }

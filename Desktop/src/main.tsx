@@ -533,7 +533,7 @@ function App() {
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
   const [githubTarget, setGitHubTarget] = useState<GitHubWorkspaceTarget>();
-  const [githubWorkbenchRemote, setGitHubWorkbenchRemote] = useState<{ workspace: string; remote?: string }>();
+  const [githubWorkbenchRemote, setGitHubWorkbenchRemote] = useState<GitHubScope>();
   const [githubWorkbenchVersion, setGitHubWorkbenchVersion] = useState(0);
   const [railPlugins, setRailPlugins] = useState<RightRailPluginEntry[]>([]);
   const [railConfigOpen, setRailConfigOpen] = useState(false);
@@ -602,7 +602,7 @@ function App() {
   type RightPanel = RememberedRightPanel | 'git' | 'review' | 'terminal' | 'file' | 'subagent' | 'btw';
   const panelOwner = composerKey(composerOwner(data));
   const [gitProject, setGitProject] = useState<string>();
-  const [gitGuidance, setGitGuidance] = useState<{ path: string; value: GitRepositoryGuidance }>();
+  const [gitGuidance, setGitGuidance] = useState<{ key: string; value: GitRepositoryGuidance }>();
   const [gitBadges, setGitBadges] = useState<Map<string, { branch: string | null; count: number }>>(() => new Map());
   const [gitWidth, setGitWidth] = useState<'standard' | 'wide'>('standard');
   const selectedProject = data.taskWorkspace?.project ?? data.projectPath ?? data.preferences.workspace;
@@ -621,9 +621,14 @@ function App() {
   const gitTemplateProject = gitProject ?? activeGitProject;
   const gitScope = useMemo<GitWorkbenchScope | undefined>(() => gitProject ? { kind: 'project', path: gitProject }
     : railGitScope, [gitProject, railGitScope]);
-  const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => gitPath && gitScope?.kind === 'project' ? { workspace: gitPath,
-    remote: githubWorkbenchRemote?.workspace === gitPath ? githubWorkbenchRemote.remote : undefined,
-  } : undefined, [gitPath, gitScope, githubWorkbenchRemote]);
+  const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => {
+    if (!gitScope || !gitTemplateProject) return;
+    const sessionId = gitScope.kind === 'session' ? data.state?.sessionId : undefined;
+    if (gitScope.kind === 'session' && !sessionId) return;
+    const remote = githubWorkbenchRemote?.workspace === gitTemplateProject && githubWorkbenchRemote.sessionId === sessionId
+      ? githubWorkbenchRemote.remote : undefined;
+    return { workspace: gitTemplateProject, sessionId, remote };
+  }, [gitTemplateProject, gitScope, data.state?.sessionId, githubWorkbenchRemote]);
   const updateGitBadge = useCallback((path: string, status: RepositoryWorkbenchStatus) => {
     setGitBadges(current => {
       const next = new Map(current);
@@ -1236,16 +1241,22 @@ function App() {
   const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || utilityViewOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
     ? null : navigationTarget ? navigationSummary ? 'summary' : null
       : rightPanel === 'plugin-sidebar' && !selectedPluginSidebar ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
-  const gitGuidancePath = githubTarget?.scope.workspace ?? (visibleRightPanel === 'git' ? gitPath : undefined);
+  const guidanceScope = useMemo<GitWorkbenchScope | undefined>(() => {
+    if (!githubTarget) return visibleRightPanel === 'git' ? gitScope : undefined;
+    const { workspace, sessionId } = githubTarget.scope;
+    if (!sessionId) return { kind: 'project', path: workspace };
+    if (!data.draftId && data.runtimeId && data.state?.sessionId === sessionId && activeGitProject === workspace)
+      return { kind: 'session', runtimeId: data.runtimeId };
+  }, [githubTarget, visibleRightPanel, gitScope, data.draftId, data.runtimeId, data.state?.sessionId, activeGitProject]);
+  const guidanceKey = JSON.stringify(guidanceScope);
   useEffect(() => {
-    if (!bridge?.repositoryGitGuidance || !gitGuidancePath) return;
+    if (!bridge?.repositoryGitGuidance || !guidanceScope) return;
     let active = true;
-    const scope = !githubTarget && gitScope ? gitScope : { kind: 'project' as const, path: gitGuidancePath };
-    void bridge.repositoryGitGuidance(scope).then(value => {
-      if (active) setGitGuidance({ path: gitGuidancePath, value });
+    void bridge.repositoryGitGuidance(guidanceScope).then(value => {
+      if (active) setGitGuidance({ key: guidanceKey, value });
     }).catch(() => { if (active) setGitGuidance(undefined); });
     return () => { active = false; };
-  }, [bridge, gitGuidancePath, gitScope, githubTarget]);
+  }, [bridge, guidanceScope, guidanceKey]);
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
@@ -1440,6 +1451,7 @@ function App() {
   const githubContextPath = contextMenu?.type === 'workspace' ? contextMenu.id : githubContextSession?.workspacePath ?? githubContextSession?.cwd;
   const githubContextProject = githubContextPath && data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(githubContextPath));
   const openGitHubWorkspace = (scope: GitHubScope, pull?: GitHubWorkspaceTarget['pull'], session?: Session) => {
+    session ??= scope.sessionId ? data.sessions.find(item => item.id === scope.sessionId) : undefined;
     setGitHubTarget({ scope, pull, workspaceName: workspaceTitle(scope.workspace), sessionName: session ? sessionTitle(session, t('会话', 'Conversation')) : undefined });
   };
   const closeGitHubWorkspace = () => { setGitHubTarget(undefined); setGitHubWorkbenchVersion(value => value + 1); };
@@ -3406,7 +3418,7 @@ function App() {
           project: githubTarget.workspaceName, branch, issue: issueNumber ? String(issueNumber) : undefined,
           title: githubTarget.sessionName, slug: githubTarget.sessionName?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
         });
-        const template = gitGuidance?.path === githubTarget.scope.workspace ? gitGuidance.value.pullTemplate : undefined;
+        const template = gitGuidance && gitGuidance.key === guidanceKey ? gitGuidance.value.pullTemplate : undefined;
         return template ? { ...defaults, prBody: template.body, source: template.path } : defaults;
       }}
       onClose={closeGitHubWorkspace} onSettings={() => { closeGitHubWorkspace(); selectSettingsTab('github'); void openSettings(); }}/>}
@@ -4083,14 +4095,14 @@ function App() {
       onWidthChange={value => { if (value !== 'fullscreen') setGitWidth(value); setExpandedRightPanel(value === 'fullscreen' ? 'git' : null); }}
       onStatus={status => { if (gitPath) updateGitBadge(gitPath, status); }}
       preferences={gitTemplatesFor(data.preferences.git, gitTemplateProject ? workspaceKey(gitTemplateProject) : undefined)}
-      guidance={gitGuidance && gitGuidance.path === gitPath ? gitGuidance.value.documents : undefined}
+      guidance={gitGuidance && gitGuidance.key === JSON.stringify(gitScope) ? gitGuidance.value.documents : undefined}
       templateContext={gitPath ? { project: workspaceTitle(gitProject ?? activeGitProject ?? gitPath),
         ...(gitPath === railGitPath && (current || data.state?.sessionName) ? {
           title: activeTitle, slug: activeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
         } : {}) } : undefined}
       github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
-        bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} language={data.preferences.language}
-        onRemote={remote => setGitHubWorkbenchRemote({ workspace: githubWorkbenchScope.workspace, remote })} onOpen={openGitHubWorkspace}/> : undefined}
+        bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} branch={status.branch} language={data.preferences.language}
+        onRemote={remote => setGitHubWorkbenchRemote({ ...githubWorkbenchScope, remote })} onOpen={openGitHubWorkspace}/> : undefined}
       history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status.head} currentBranch={status.branch}
         changedCount={status.changedCount} refresh={refresh} layout={panelPreferences.diffLayout}
         language={data.preferences.language} onError={setError}

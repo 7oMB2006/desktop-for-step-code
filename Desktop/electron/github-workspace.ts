@@ -2,8 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, openAsBlob } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import type { GitHubConnection, GitHubFileGrant, GitHubMutation, GitHubOutcome, GitHubPreview,
+import type { GitHubConnection, GitHubFileGrant, GitHubHeadSource, GitHubMutation, GitHubOutcome, GitHubPreview,
   GitHubQuery, GitHubReadResult, GitHubScope, GitHubStatus } from '../src/github-contract';
+import { sameGitHubHeadSource } from '../src/github-branch-match';
 import { createGitHubAccountVault, GitHubAccountError, type GitHubAccount } from './github-account-vault';
 import { githubLocal } from './github-local';
 import { confirmedRejection, githubUuid, hash, inputBoolean, inputId, inputObject, inputSha, inputString, inputUuid, observedMutation,
@@ -20,7 +21,8 @@ type Receipt = GitHubOutcome & {
 };
 type Saved = { version: 1; enabled: boolean; projects: Record<string, string>; sessions: Record<string, string>; receipts: Receipt[] };
 type Pin = { installation: string; enableGeneration: number; scope: GitHubScope; project: string; worktree: string; commonDir: string; remote: string;
-  repository: string; repositoryId: number; account: string; accountId: number; revision: string; branch?: string; headSha?: string };
+  repository: string; repositoryId: number; account: string; accountId: number; revision: string; branch?: string; headSha?: string;
+  headSource?: GitHubHeadSource };
 type File = GitHubFileGrant & { path: string; scope: string; expires: number; owner: string };
 type Pending = { preview: GitHubPreview; owner: string; pin: Pin; mutation: GitHubMutation;
   operation: Awaited<ReturnType<typeof prepareMutation>>; file?: File; headPin?: { slug: string; repositoryId: number } };
@@ -79,7 +81,14 @@ function readQuery(value: unknown): GitHubQuery {
     case 'issues': return { kind: query.kind, page: page() };
     case 'pulls': return { kind: query.kind, page: page() };
     case 'releases': return { kind: query.kind, page: page() };
-    case 'pull': return { kind: query.kind, number: inputId(query.number), headSha: query.headSha === undefined ? undefined : inputSha(query.headSha) };
+    case 'pull': {
+      const headSha = query.headSha === undefined ? undefined : inputSha(query.headSha);
+      const source = query.headSource === undefined ? undefined : inputObject(query.headSource);
+      if (source && (!headSha || !validRepo(source.repository))) return fail('BAD_INPUT');
+      return { kind: query.kind, number: inputId(query.number), headSha,
+        headSource: source && validRepo(source.repository)
+          ? { repository: source.repository, ref: inputString(source.ref, 260) } : undefined };
+    }
     case 'jobs': return { kind: query.kind, number: inputId(query.number), headSha: inputSha(query.headSha),
       runId: inputId(query.runId), attempt: inputId(query.attempt) };
     case 'release': return { kind: query.kind, releaseId: inputId(query.releaseId) };
@@ -87,6 +96,8 @@ function readQuery(value: unknown): GitHubQuery {
       if (!Array.isArray(query.shas) || query.shas.length > 12) return fail('BAD_INPUT');
       return { kind: query.kind, shas: [...new Set(query.shas.map(inputSha))] };
     }
+    case 'branch-related': return { kind: query.kind, sha: inputSha(query.sha),
+      branch: query.branch === null ? null : inputString(query.branch, 260) };
     default: return fail('BAD_INPUT');
   }
 }
@@ -222,11 +233,11 @@ export function createGitHubWorkspace(options: {
     const pin: Pin = {
       installation, enableGeneration, scope, project: resolved.project, worktree: info.root, commonDir: info.commonDir, remote: remote.name,
       repository: access.client.slug, repositoryId: access.repositoryId, account: key, accountId: account.accountId, revision: account.revision,
-      branch: info.branch, headSha: info.headSha,
+      branch: info.branch, headSha: info.headSha, headSource: info.headSource,
     };
     return { account, pin, access, info };
   }
-  async function unchanged(pin: Pin, trackHead = true) {
+  async function unchanged(pin: Pin, trackHead = true, trackSource = false) {
     const [{ installation, saved }, { scope: resolved, info, remote }, account] = await Promise.all([
       installed(), current(pin.scope), credential(pin.account),
     ]);
@@ -234,7 +245,8 @@ export function createGitHubWorkspace(options: {
       || pin.worktree !== info.root || pin.commonDir !== info.commonDir || pin.remote !== remote.name
       || pin.repository.toLowerCase() !== remote.repository.toLowerCase() || selections(saved, resolved).selectedId !== pin.account
       || pin.accountId !== account.accountId || pin.revision !== account.revision
-      || (trackHead && (pin.branch !== info.branch || pin.headSha !== info.headSha))) return fail('STALE');
+      || (trackHead && (pin.branch !== info.branch || pin.headSha !== info.headSha))
+      || (trackSource && (pin.headSource || info.headSource) && !sameGitHubHeadSource(pin.headSource, info.headSource))) return fail('STALE');
   }
   async function headContext(ctx: Awaited<ReturnType<typeof context>>, mutation: GitHubMutation) {
     if (mutation.kind !== 'pull-create' || !mutation.headRemote || mutation.headRemote === ctx.pin.remote) return undefined;
@@ -266,7 +278,7 @@ export function createGitHubWorkspace(options: {
       const resolved = await options.resolveScope(scope);
       const info = await local(resolved.worktree, scope.remote);
       return { ...result, ...selections(saved, resolved), repository: info?.current?.repository, remotes: info?.remotes ?? [],
-        branch: info?.branch, headSha: info?.headSha, author: info?.author };
+        branch: info?.branch, headSha: info?.headSha, headSource: info?.headSource, author: info?.author };
     },
 
     async githubSetEnabled(value: unknown) {
@@ -340,8 +352,13 @@ export function createGitHubWorkspace(options: {
       const raw = inputObject(value);
       const scope = readScope(raw.scope), query = readQuery(raw.query);
       const ctx = await context(scope);
+      if (query.kind === 'branch-related' && (query.sha !== ctx.pin.headSha || query.branch !== (ctx.pin.branch ?? null)))
+        return fail('HEAD_CHANGED');
+      if (query.kind === 'pull' && query.headSource
+        && (query.headSha !== ctx.pin.headSha || !sameGitHubHeadSource(query.headSource, ctx.pin.headSource))) return fail('HEAD_CHANGED');
       const result = await ctx.access.client.read(query);
-      await unchanged(ctx.pin, query.kind === 'related');
+      const trackSource = query.kind === 'branch-related' || (query.kind === 'pull' && Boolean(query.headSource));
+      await unchanged(ctx.pin, query.kind === 'related' || trackSource, trackSource);
       return result as GitHubReadResult<Q>;
     },
 

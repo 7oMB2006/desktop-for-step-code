@@ -1359,6 +1359,8 @@ function App() {
     const escape = (event: KeyboardEvent) => {
       if (event.target instanceof Element && event.target.closest('.xterm')) return;
       if (event.key === 'Escape' && !event.defaultPrevented) {
+        // Let the topmost native popover dismiss even before its first focus frame.
+        if (document.querySelector('.app-menu:popover-open')) return;
         const inTerminal = event.target instanceof Element && event.target.closest('#terminal-panel');
         if (terminalDock === 'bottom' && terminalOpen && (inTerminal || !visibleRightPanel)) {
           event.preventDefault();

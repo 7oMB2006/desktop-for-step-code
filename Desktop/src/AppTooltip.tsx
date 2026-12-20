@@ -3,8 +3,10 @@ import { createPortal } from 'react-dom';
 
 type ActiveTooltip = { anchor: HTMLElement; text: string };
 
-export function AppTooltip() {
+export function AppTooltip({ loadDetail }: { loadDetail?: (anchor: HTMLElement) => Promise<string> } = {}) {
   const [active, setActive] = useState<ActiveTooltip | null>(null);
+  const [detail, setDetail] = useState<{ owner: ActiveTooltip; text: string }>();
+  const extra = active && detail?.owner === active ? detail.text : '';
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const tooltip = useRef<HTMLDivElement>(null);
 
@@ -60,6 +62,17 @@ export function AppTooltip() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!active || !loadDetail || !active.anchor.dataset.tooltipProject) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void loadDetail(active.anchor).then(text => {
+        if (!cancelled) setDetail({ owner: active, text });
+      }).catch(() => {});
+    }, 220);
+    return () => { cancelled = true; clearTimeout(timer); setDetail(undefined); };
+  }, [active, loadDetail]);
+
   useLayoutEffect(() => {
     const element = tooltip.current;
     if (!active || !element) return;
@@ -104,7 +117,7 @@ export function AppTooltip() {
     const above = anchor.top - box.height - 9;
     const top = above >= 8 ? above : Math.min(window.innerHeight - box.height - 8, anchor.bottom + 9);
     setPosition({ left, top });
-  }, [active]);
+  }, [active, extra]);
 
-  return createPortal(active && <div ref={tooltip} popover="manual" className="app-tooltip" role="tooltip" style={position ?? { left: -9999, top: -9999 }}>{active.text}</div>, document.body);
+  return createPortal(active && <div ref={tooltip} popover="manual" className="app-tooltip" role="tooltip" style={position ?? { left: -9999, top: -9999 }}>{active.text}{extra && <span className="app-tooltip-detail">{extra}</span>}</div>, document.body);
 }

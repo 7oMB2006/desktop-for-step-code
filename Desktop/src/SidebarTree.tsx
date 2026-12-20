@@ -218,6 +218,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
             trigger: event.currentTarget.querySelector<HTMLButtonElement>('.workspace-toggle') ?? undefined });
         }}>
         <button className="workspace-toggle" aria-label={title(group.path)} aria-expanded={expanded}
+          data-tooltip={group.path} data-tooltip-project={group.path}
           aria-disabled={searching || undefined} onClick={() => { if (!searching) actions.toggle(id); }}
           aria-keyshortcuts={searching ? undefined : 'Alt+ArrowUp Alt+ArrowDown'} onKeyDown={event => {
             if (searching || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;

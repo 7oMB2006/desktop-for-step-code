@@ -609,6 +609,18 @@ function App() {
     ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(selectedProject))
     : undefined;
   const railGitPath = data.taskWorkspace?.path ?? activeGitProject;
+  const projectTooltip = useCallback(async (anchor: HTMLElement) => {
+    const path = anchor.dataset.tooltipProject;
+    if (!path || !bridge?.repositoryStatus || isMini) return '';
+    const zh = data.preferences.language === 'zh';
+    const status = await bridge.repositoryStatus({ kind: 'project', path }).catch(() => undefined);
+    if (status?.state === 'not-git') return zh ? '非 Git 仓库' : 'Not a Git repository';
+    if (status?.state !== 'ready') return zh ? 'Git 状态不可用' : 'Git status unavailable';
+    const branch = status.branch ?? (zh ? '游离 HEAD' : 'Detached HEAD');
+    const count = status.changedCount;
+    const changes = zh ? `${count} 个文件有改动` : `${count} ${count === 1 ? 'file' : 'files'} changed`;
+    return `${branch} · ${count ? changes : zh ? '无改动' : 'No changes'}`;
+  }, [bridge, data.preferences.language, isMini]);
   const railGitScope = useMemo<GitWorkbenchScope | undefined>(() => data.taskWorkspace
     ? data.runtimeId && !data.draftId ? { kind: 'session', runtimeId: data.runtimeId } : undefined
     : activeGitProject ? { kind: 'project', path: activeGitProject } : undefined,
@@ -3300,7 +3312,7 @@ function App() {
       preferences={data.preferences} bridge={bridge} paused={settingsOpen} customBackground={data.customBackground}
       activity={navigationTarget ? 'navigating' : requests.length ? 'waiting' : busy ? 'running' : 'idle'}
       reading={Boolean(data.messages.length || navigationTarget || hasPendingReceipt)}/>
-    <AppTooltip/>
+    <AppTooltip loadDetail={projectTooltip}/>
     {!isMini && quitReview.request && <QuitConfirmation key={quitReview.request.id}
       reasons={quitReview.request.reasons} language={data.preferences.language}
       stopping={quitReview.request.phase === 'stopping'}

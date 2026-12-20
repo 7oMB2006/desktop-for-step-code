@@ -126,6 +126,19 @@ try {
   const commit = () => preparedDialog.getByRole('button', { name: 'Commit all staged files', exact: true }).click();
 
   phase = 'normal project entry and separate worktrees';
+  const hint = page.locator('.app-tooltip[role="tooltip"]:popover-open');
+  const projectName = path => page.getByRole('region', { name: path, exact: true }).locator('.workspace-toggle');
+  await projectName(projectId).hover();
+  await hint.filter({ hasText: 'main · 3 files changed' }).waitFor({ timeout: 15000 });
+  assert.ok((await hint.innerText()).includes(projectId));
+  await projectName(parallel).hover();
+  await hint.filter({ hasText: 'parallel · 1 file changed' }).waitFor({ timeout: 15000 });
+  assert.ok((await hint.innerText()).includes(parallel));
+  await page.mouse.move(0, 0);
+  await hint.waitFor({ state: 'hidden' });
+  await projectName(projectId).focus();
+  await hint.filter({ hasText: 'main · 3 files changed' }).waitFor({ timeout: 15000 });
+  checks.push('project hover and keyboard focus show the matching path, branch and changed file count');
   await open('Workspace Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff untracked.txt', exact: true }).waitFor();
   assert.match(await rail.getAttribute('data-tooltip'), /main.*3 files changed/);

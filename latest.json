@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "repository": "7oMB2006/desktop-for-step-code",
-  "generatedAt": "2026-12-18T09:01:47.244Z",
+  "generatedAt": "2026-12-20T15:40:43.481Z",
   "channels": {
     "stable": {
       "version": "1.0.5",
@@ -19,17 +19,17 @@
       }
     },
     "preview": {
-      "version": "1.1.0-preview.2",
-      "tag": "v1.1.0-preview.2",
-      "name": "v1.1.0-preview.2 (Windows x64)",
+      "version": "2.0.0-preview.1",
+      "tag": "v2.0.0-preview.1",
+      "name": "v2.0.0-preview.1 (Windows x64)",
       "prerelease": true,
-      "notes": "**Windows x64 · 1.1.0 第二个预览版**\r\n\r\n现在可以让一个会话的预览服务继续运行，切到另一个空闲会话开关 CLM，不必为了切换开关先关掉预览。想知道回答结束后还有什么在跑，也可以直接在侧栏查看。\r\n\r\n## 后台任务\r\n\r\n- 在「后台任务」里搜索会话命令和托管插件服务，查看端口、运行时长、资源占用和启停记录。\r\n- 确认后可以单独停止选中的任务，不影响其他会话。托管插件服务还可以重启，普通命令不会被自动重放。\r\n\r\n## 模型与供应商设置\r\n\r\n- 只改显示名称时，界面可以立即更新。给已有供应商添加模型时，可以先让不受影响的会话使用新配置。\r\n- 需要等待的变更会显示原因，应用失败后可以重试。修改服务地址、密钥或执行需要调用模型的 CLM 整理时，仍会检查是否能安全执行。\r\n\r\n## 插件背景\r\n\r\n支持此功能的托管插件可以在面板可见时，请你确认临时更换工作区背景。主窗口和 MiniChat 共用背景，恢复后保留原来的个人设置。支持 PNG、JPEG，内置主题还支持符合限制的 MP4。\r\n\r\n更新客户端即可获得后台任务管理和配置改进。背景功能还需要适配 `appearance.background.apply` 的插件，每次应用都需确认。此次没有同步上架 Wallpaper Engine 示例插件，也没有向插件开放任意进程控制权限。\r\n\r\n---\r\n\r\n**安装与反馈**：手动下载 `Desktop.for.Step.Code.Setup.1.1.0-preview.2.exe`。稳定版仍为 v1.0.5，本次不含 macOS 安装包或 Android APK。\r\n\r\n这是基于 Step Code 公开源码 `e1f1f19` 和 DFSC 补丁的社区构建。Windows 安装器未签名，系统可能显示 SmartScreen 提示。可用 `SHA256SUMS.txt` 核对下载文件。本次已核对安装器解包内容，未验证从稳定版覆盖升级。\r\n\r\n欢迎在 [Issues](https://github.com/7oMB2006/desktop-for-step-code/issues) 反馈问题。请附复现步骤和「设置 → 关于」中的版本信息，隐去密钥和私人对话。\r\n\r\n[查看相对 Preview.1 的全部改动](https://github.com/7oMB2006/desktop-for-step-code/compare/v1.1.0-preview.1...v1.1.0-preview.2)\r\n",
-      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v1.1.0-preview.2",
-      "publishedAt": "2026-12-18T09:00:37Z",
+      "notes": "**2.0.0 首个预览版，面向 Windows x64。** 相比 v1.1.0-preview.2，你可以同时保存 Step Plan 和 API Key，给会话标题、输入预测分配不同的模型，还能逐个管理插件可以调用哪些模型、能用多少额度。\r\n\r\n**升级提醒**：国内及海外 Step Plan 已停用 `step-5-preview`，默认模型改为 `step-5`。旧会话或插件仍绑定预览模型时，请重新选择可用模型并保存。收藏和用量记录保留，按量 API 的可用模型以当前账号的目录为准。\r\n\r\n## 新功能\r\n\r\n- **双渠道账号**：在账号设置中分别加密保存一份 Step Plan 凭据和一份官方 API Key，分别查看额度和余额。切换时不用重新登录，绑定原渠道的插件调用会暂停，不会自动改用另一渠道扣费。\r\n- **模型路由**：在「设置 → 模型路由」中分别配置辅助模型池和决策模型池。会话标题、回复后的下一句建议和草稿补全可以选用不同模型，也可以额外启用建议筛选。\r\n- **输入预测**：回复结束后可以查看下一句建议，打字时也可以补全草稿。按 `Tab` 只填入输入框，不会自动发送；按 `Esc` 丢弃建议。将未发送的草稿交给模型补全前，需要单独确认发送目标。\r\n- **插件授权与预算**：在插件页查看每个插件的授权和用量，设置预算或撤销授权。把模型加入池中，不会自动授权插件使用。\r\n- **设备存储**：在「设置 → 设备存储」中查看各类数据占用、打开存储位置，逐项确认清理。可以切换本地插件目录或恢复默认路径，原文件不会自动搬迁。\r\n\r\n## 性能优化\r\n\r\n- **长会话列表**：左栏每组默认显示 5 条会话，每次可再展开 10 条，减少首次需要显示的条目。当前选中、运行中和等待审批的会话仍会保留，搜索和标签筛选不受分页限制。\r\n\r\n## 体验优化\r\n\r\n- **内置浏览器**：在「完全访问」模式下，本地交互会话可以直接展示和检查本机回环地址上的 HTTP 服务，匿名浏览公网时也能切换站点。关闭预览或手动接管后，同一轮再次展示需要重新确认。个人资料、共享标签页和付费操作仍受原有授权限制。\r\n- **会话提示**：鼠标悬停或用键盘聚焦左栏会话，即可查看距上次活动的时间、所属项目和消息数，不占用列表空间。\r\n- **工作台与设置**：统一工作台标题、背景和远程访问卡片布局。供应商设置的未保存提示与测试、保存按钮放在一起，重复操作时高亮待处理项。\r\n- **滚动条与图标**：插件、MCP、Skills、移动会话、文件标签和用量图表改用无轨滚动条。调整通用、外观、移除项目和恢复会话等图标。\r\n\r\n## 插件开发\r\n\r\n- **共享模型服务**：适配新版接口的第三方插件可通过 SDK 和宿主协议使用模型绑定、偏好存储、授权与 `model.text`，在用户允许的范围内跟随模型池或固定使用其中一个模型。插件拿不到账号密钥、未发送的草稿或专用决策接口，前端授权也不能转给 MCP 或后台服务。\r\n- **本地插件来源**：在「插件 → 市场来源」中直接添加单个插件目录，或扫描 `local-plugins`，不必手写市场清单。旧来源只有快照时可以重新关联原目录，校验失败会保留上次快照。\r\n- **开发模式**：按来源开启后，修改文件会自动刷新候选包。即使版本号没变，也能手动确认更新。扫描不会执行插件，刷新不会自动安装、授权或重启会话。\r\n\r\n更新客户端即可使用管理入口和本地开发模式。插件要使用新的模型服务，需要作者更新插件包，并由用户授权。\r\n\r\n## 问题修复\r\n\r\n- **停止后编辑消息**：发送后发现错字，即使还没收到第一段回复，也可以停止生成，等停止完成后点击铅笔修改并重发，不用重新打开会话。\r\n- **右栏网页黑屏**：打开本轮 Diff、队列或菜单时，只有被浮层实际挡住的网页或插件侧栏才会临时避让。关闭浮层后保留网页输入和滚动位置。\r\n- **视频背景**：修复主窗口和 MiniChat 中插件 MP4 背景被新会话或消息区遮住的问题。已有视频背景插件无需换包或额外授权。\r\n- **面板布局**：修复插件表单布局错位和右栏原生视图尺寸未及时同步的问题。\r\n\r\n---\r\n\r\n从 Windows 正式版 1.0.5 升级的用户，还能体验此前预览版中的后台任务管理、站点工作台、右栏文件预览、浏览器标签页交接、局域网远程访问及托管插件界面。\r\n\r\n**安装与反馈**：下载 `Desktop.for.Step.Code.Setup.2.0.0-preview.1.exe`。本次仅提供 Windows x64 预览版，不含 macOS 安装包或 Android APK。仅接收正式版的用户仍停留在正式通道，Windows 正式版为 v1.0.5。\r\n\r\n本社区构建基于 Step Code 公开源码 `e1f1f19` 和 DFSC 补丁。Windows 安装器未签名，系统可能显示 SmartScreen 提示，可用 `SHA256SUMS.txt` 核对下载文件。已核对安装器解包内容，并用隔离测试数据验证账号迁移和加密保存；未验证真实账号、从 1.0.5 原位覆盖升级或卸载。建议先备份重要会话和设置。\r\n\r\n欢迎在 [Issues](https://github.com/7oMB2006/desktop-for-step-code/issues) 反馈问题。请附复现步骤和「设置 → 关于」中的版本信息，隐去密钥和私人对话。\r\n\r\n[查看相对 1.1.0 Preview 2 的全部改动](https://github.com/7oMB2006/desktop-for-step-code/compare/v1.1.0-preview.2...v2.0.0-preview.1)\r\n",
+      "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/tag/v2.0.0-preview.1",
+      "publishedAt": "2026-12-20T15:40:19Z",
       "installer": {
-        "name": "Desktop.for.Step.Code.Setup.1.1.0-preview.2.exe",
-        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v1.1.0-preview.2/Desktop.for.Step.Code.Setup.1.1.0-preview.2.exe",
-        "size": 160786072,
+        "name": "Desktop.for.Step.Code.Setup.2.0.0-preview.1.exe",
+        "url": "https://github.com/7oMB2006/desktop-for-step-code/releases/download/v2.0.0-preview.1/Desktop.for.Step.Code.Setup.2.0.0-preview.1.exe",
+        "size": 160908148,
         "inApp": true
       }
     }

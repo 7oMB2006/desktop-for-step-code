@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from 'react';
 import { ArrowLeft, FolderOpen, GitBranch, GitCommitHorizontal, GitFork } from 'lucide-react';
 import { AppMenu } from './AppMenu';
+import { ComposerReferenceChip } from './ComposerContextBar';
 import type { DraftWorkspaceChoices, DraftWorkspaceTarget } from './contracts';
 import { DisclosureChevron } from './DisclosureChevron';
 
@@ -93,6 +94,7 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
   const selectedBranch = base && choices?.branches.findIndex(value => value.name === base.name && value.sha === base.sha);
   return <div className="composer-workspace">
     {option && <>
+      <ComposerReferenceChip>
       <button type="button" className="composer-workspace-mode" ref={anchor} disabled={disabled} aria-haspopup="menu"
         aria-expanded={showMode || showExisting} aria-controls={showExisting ? existingMenuId : id}
         aria-describedby={isolated ? 'composer-worktree-note' : undefined}
@@ -101,6 +103,7 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
         onClick={() => setMenu(value => value === 'mode' || value === 'existing' ? undefined : 'mode')}>
         {selected.icon}<span>{selected.label}</span><DisclosureChevron/>
       </button>
+      </ComposerReferenceChip>
       <AppMenu placement="top-start" anchor={anchor} id={id} open={showMode} label={zh ? '工作区' : 'Workspace'}
         items={items} selected={selected.id} onClose={closeMode} onSelect={value => {
           if (disabled) return;
@@ -116,6 +119,7 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
           if (target) option.onChange(false, { kind: 'existing', ...target });
         }}/>
     </>}
+    {(existing || isolated || branch !== undefined) && <ComposerReferenceChip>
     {existing ? <span className="composer-workspace-target" title={`${name} · ${existing.path}`}>
       <GitBranch size={14}/><span><bdi>{name}</bdi></span>
     </span> : isolated ? <>
@@ -134,9 +138,10 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
           const target = choices?.branches[Number(value.slice('branch-'.length))];
           if (target) option?.onChange(true, { kind: 'base', ...target });
         }}/>
-    </> : branch !== undefined && <button type="button" disabled={disabled} onClick={onInspect}
+    </> : <button type="button" disabled={disabled} onClick={onInspect}
       title={`${zh ? 'Git 工作台' : 'Git workbench'} · ${name}`}>
       <GitBranch size={14}/><span><bdi>{name}</bdi></span>
     </button>}
+    </ComposerReferenceChip>}
   </div>;
 }

@@ -329,6 +329,28 @@ try {
   assert.equal(marker.border, 'solid');
   assert.equal(marker.fill, marker.stroke, 'the selected commit must use a visible filled marker');
 
+  const originalWidth = await graph.evaluate(el => {
+    const width = el.style.width;
+    el.style.width = '300px';
+    el.scrollLeft = 0;
+    return width;
+  });
+  await history.locator('.git-history-viewport[data-pannable]').waitFor();
+  const box = await graph.boundingBox();
+  const drag = async (from, to) => {
+    await page.mouse.move(box.x + from, box.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(box.x + to, box.y + 10, { steps: 5 });
+    await page.mouse.up();
+    assert.equal(await graph.getAttribute('data-panning'), null);
+    return graph.evaluate(el => el.scrollLeft);
+  };
+  assert.ok(await drag(180, 100) > 0);
+  assert.equal(await drag(100, 180), 0);
+  await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
+  await graph.evaluate((el, width) => { el.style.width = width; }, originalWidth);
+  checks.push('dragging empty graph space pans both ways without changing the selected commit');
+
   const selectCommit = async (sha, subject) => {
     const node = graph.getByRole('button').filter({ has: page.getByText(sha.slice(0, 8), { exact: true }) });
     await node.click();

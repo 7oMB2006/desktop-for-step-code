@@ -21,8 +21,17 @@
   min-width: 0;
   padding: 4px 12px 10px;
   overflow: auto;
+  scrollbar-width: none;
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+.git-history-viewport[data-pannable] {
+  cursor: grab;
+  user-select: none;
+}
+.git-history-viewport[data-panning],
+.git-history-viewport[data-panning] * {
+  cursor: grabbing;
 }
 .git-history-graph {
   --git-lane-main: var(--primary);

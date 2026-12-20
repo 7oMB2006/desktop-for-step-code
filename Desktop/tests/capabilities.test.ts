@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { link, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile, symlink } from 'node:fs/promises';
+import { link, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile, symlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
@@ -18,15 +19,16 @@ async function fixture(t: test.TestContext) {
   const folder = await realpath(await mkdtemp(join(tmpdir(), 'desktop-capabilities-')));
   const root = join(folder, 'desktop');
   await mkdir(join(root, 'agent'), { recursive: true });
-  const service = new CapabilityService({
+  const createService = () => new CapabilityService({
     root, runtime, node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
     environment: () => isolatedEnvironment(root),
   });
+  const service = createService();
   t.after(async () => {
     await service.stop();
     await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
-  return { folder, root, service };
+  return { folder, root, service, createService };
 }
 async function marketplace(folder: string, options: { id?: string; link?: boolean } = {}) {
   const source = join(folder, 'fixture-market');
@@ -472,6 +474,53 @@ test('a dispatched developer refresh expires when the same source is disabled an
   } finally { await toggle(false); }
 });
 
+for (const committed of [true, false]) test(`local source recovery cleans only the verified ${committed ? 'backup' : 'candidate'}`, async t => {
+  const { folder, root, service, createService } = await fixture(t);
+  const source = await marketplace(folder);
+  await service.mutate({ action: 'marketplace-add', source });
+  await service.stop();
+  const restart = async () => {
+    const next = createService();
+    try { await next.initialize(); } finally { await next.stop(); }
+  };
+  const directory = join(root, 'desktop-plugins'), transaction = 'source-a12345';
+  const stage = join(directory, transaction), journal = join(directory, 'source-transaction.json');
+  const key = 'fixture-market', target = join(root, 'marketplaces', key);
+  const { sources: [record] } = JSON.parse(await readFile(join(directory, 'sources.json'), 'utf8'));
+  const backup = join(stage, '.previous');
+  await mkdir(stage);
+  if (!committed) await rename(target, backup);
+  const disposable = committed ? backup : target;
+  await mkdir(disposable);
+  await writeFile(join(disposable, 'snapshot'), 'discard');
+  const info = await lstat(disposable);
+  const stamp = createHash('sha256').update(JSON.stringify(['local', null, target, info.dev, info.ino, info.birthtimeMs])).digest('hex');
+  const entry = { key, transaction, before: committed ? stamp : record.stamp, after: committed ? record.stamp : stamp };
+  await writeFile(journal, JSON.stringify(entry));
+  const residue = committed ? backup : join(stage, key);
+  const foreign = join(directory, 'unrelated');
+  await rename(disposable, foreign);
+  await mkdir(disposable);
+  await assert.rejects(restart(), /storage/);
+  await lstat(journal);
+  await rename(disposable, join(stage, 'unknown'));
+  await rename(foreign, disposable);
+  await assert.rejects(restart());
+  await lstat(join(stage, 'unknown'));
+  await lstat(journal);
+  await rename(join(stage, 'unknown'), foreign);
+  await restart();
+  await assert.rejects(lstat(residue), { code: 'ENOENT' });
+  await assert.rejects(lstat(stage), { code: 'ENOENT' });
+  await assert.rejects(lstat(journal), { code: 'ENOENT' });
+  await writeFile(journal, JSON.stringify(entry));
+  await restart();
+  await assert.rejects(lstat(journal), { code: 'ENOENT' });
+  await lstat(foreign);
+  assert.equal(await readFile(join(target, 'example/step.plugin.json'), 'utf8'),
+    await readFile(join(source, 'example/step.plugin.json'), 'utf8'));
+});
+
 test('local source recovery preserves the installation across interrupted publication and rejects a changed ID', async t => {
   const { folder, root, service } = await fixture(t);
   const source = await marketplace(folder);
@@ -487,6 +536,7 @@ test('local source recovery preserves the installation across interrupted public
   }));
   await rename(target, join(directory, transaction, '.previous'));
   await service.mutate({ action: 'marketplace-update', name: key });
+  await assert.rejects(lstat(join(directory, transaction)), { code: 'ENOENT' });
   const catalog = await service.catalog();
   assert.equal(catalog.plugins[0].update?.status, 'current');
   assert.equal(catalog.marketplaces.find(item => item.name === key)?.localType, 'market');

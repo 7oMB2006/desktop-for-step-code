@@ -415,8 +415,8 @@ export function createCapabilitySettings(upstream, options) {
     const bytes = await optionalFile(root, journal, 4096);
     if (!bytes) return;
     const { key, transaction, before, after } = JSON.parse(bytes.toString('utf8'));
-    if (!NAME.test(key) || key === 'builtin' || WINDOWS_DEVICE.test(key) || key.endsWith('.')
-      || !/^source-[a-z0-9]{6}$/iu.test(transaction) || !/^[a-f0-9]{64}$/u.test(after)
+    if (typeof key !== 'string' || !NAME.test(key) || key === 'builtin' || WINDOWS_DEVICE.test(key) || key.endsWith('.')
+      || typeof transaction !== 'string' || !/^source-[a-z0-9]{6}$/iu.test(transaction) || !/^[a-f0-9]{64}$/u.test(after)
       || before !== null && !/^[a-f0-9]{64}$/u.test(before)) throw new CapabilityError('storage');
     const stage = await plainPath(join(root, 'desktop-plugins', transaction));
     const target = join(marketplacesDir, key), backup = join(stage, '.previous');
@@ -438,6 +438,22 @@ export function createCapabilitySettings(upstream, options) {
       if (current === null && before && await inspect(backup) === before) await rename(backup, target);
       if (await inspect(target) !== before) throw new CapabilityError('storage');
     }
+    // Only the superseded snapshot belongs to us. Keep the journal until
+    // even the empty stage is gone, so interrupted cleanup can be replayed.
+    const residue = committed ? backup : join(stage, key);
+    const expected = committed ? before : after;
+    const entries = await readdir(stage).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return [];
+    });
+    if (entries.length) {
+      if (!expected || entries.length !== 1 || entries[0] !== basename(residue)
+        || await inspect(residue) !== expected) throw new CapabilityError('storage');
+      await rm(residue, { recursive: true, maxRetries: 3 });
+    }
+    await rmdir(stage).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
     await unlinkIfPresent(join(root, journal));
   }
   async function localSnapshot(previous, local, signal) {
@@ -461,7 +477,7 @@ export function createCapabilitySettings(upstream, options) {
     await mkdir(marketplacesDir, { recursive: true });
     const stage = await mkdtemp(join(privateDir, 'source-'));
     const backup = join(stage, '.previous');
-    let keep = false;
+    let journaled = false;
     try {
       const folders = local.type === 'folder' ? [path] : local.type === 'default'
         ? (await readdir(path, { withFileTypes: true })).filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
@@ -524,21 +540,17 @@ export function createCapabilitySettings(upstream, options) {
       }
       await writePrivateJson(root, 'source-transaction.json', { key, transaction: basename(stage),
         before: previous ? await sourceStamp(previous) : null, after: await sourceStamp(source, candidate) });
-      keep = true;
+      journaled = true;
       try {
         if (previous) await rename(target, backup);
         await rename(candidate, target);
         await rememberSource(source, local, previous ? sourceIdentity(previous) : undefined);
-        await unlinkIfPresent(join(root, journal));
-      } catch (error) {
+      } finally {
         await recoverLocalSource();
-        keep = false;
-        throw error;
       }
-      keep = false;
       return { source, warnings: result.warnings };
     } finally {
-      if (!keep) await rm(stage, { recursive: true, force: true, maxRetries: 3 });
+      if (!journaled) await rm(stage, { recursive: true, force: true, maxRetries: 3 });
     }
   }
   async function rawMarketNames(source) {

@@ -172,6 +172,13 @@ try {
   assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Track issue 3');
   await workspace.getByLabel('Title', { exact: true }).fill('Explicit fixture title');
   await workspace.getByLabel('Base branch', { exact: true }).fill('main');
+  const source = workspace.getByRole('button', { name: /^Source ·/ });
+  const sha = workspace.getByLabel('Pushed head SHA', { exact: true });
+  assert.equal(await sha.isVisible(), false);
+  await source.click();
+  assert.equal(await sha.inputValue(), head);
+  await source.click();
+  assert.equal(await sha.isVisible(), false);
   await capture('draft');
   await workspace.getByRole('button', { name: 'Preview write' }).click();
   const preview = workspace.getByRole('region', { name: 'Write preview' });
@@ -193,6 +200,7 @@ try {
   await workspace.getByLabel('PR number', { exact: true }).fill('8');
   await workspace.getByRole('button', { name: 'Look up PR' }).click();
   await workspace.getByText('Exact head fixture · completed · failure').waitFor();
+  await workspace.getByText('0/1 passed', { exact: true }).waitFor();
   await capture('checks');
   assert.equal(await workspace.getByLabel('Base branch', { exact: true }).isVisible(), false);
   await workspace.getByRole('button', { name: 'Review history', exact: true }).click();
@@ -236,7 +244,10 @@ try {
   await previewMerge.click();
   const reviewChecks = preview.getByRole('region', { name: 'Required merge checks' });
   await reviewChecks.getByText('Required checks passed for this head', { exact: true }).waitFor();
-  await reviewChecks.getByText('Required fixture check · Passed · GitHub App #21', { exact: true }).waitFor();
+  const passedCheck = reviewChecks.getByRole('listitem').filter({ hasText: 'Required fixture check' });
+  await passedCheck.getByText('GitHub App #21', { exact: true }).waitFor();
+  await passedCheck.getByText('Passed', { exact: true }).waitFor();
+  await reviewChecks.getByText('1/1 passed', { exact: true }).waitFor();
   await preview.getByRole('button', { name: 'Open confirmation' }).click();
   await workspace.getByText('· Cancelled', { exact: false }).waitFor();
   calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);

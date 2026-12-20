@@ -5,13 +5,55 @@
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
-.github-workspace > header { align-items: center; margin-bottom: 12px; }
+.github-workspace > header { align-items: center; margin-bottom: 6px; gap: 4px; }
 .github-workspace > header h2 { display: flex; align-items: center; gap: 8px; }
 .github-workspace > header > button { margin: 0; }
 .github-workspace .git-workbench-location { flex-wrap: wrap; margin: 0; }
 .github-workspace .git-workbench-location > :is(strong, bdi, span) { min-width: 0; overflow-wrap: anywhere; }
 .github-workspace .git-workbench-location > strong { flex: 1 1 160px; }
 .github-workspace .git-workbench-tabs { padding: 0; }
+.github-workspace .git-workbench-tabs > button,
+.github-workspace .github-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  border-radius: 4px;
+}
+.github-workspace .git-workbench-tabs > button:hover,
+.github-workspace .github-source:hover { background: var(--surface); }
+.github-workspace .git-workbench-location bdi { font-size: 12px; }
+.github-workspace .git-workbench-location bdi svg { vertical-align: -2px; }
+.github-workspace .github-route, .github-workspace .github-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.github-route > span:last-child { margin-inline-start: auto; }
+.github-item-list .github-route { margin-top: 5px; }
+.github-workspace .github-source { justify-self: start; color: var(--muted); padding: 5px; }
+.github-source[aria-expanded=true] > svg:last-child { rotate: 180deg; }
+.github-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: end;
+  gap: 10px;
+}
+.github-compare > svg { margin-bottom: 9px; color: var(--muted); }
+.github-workspace .github-draft .github-field { margin: 0; }
+.github-draft textarea { min-height: 132px; }
+.github-draft-footer { justify-content: space-between; }
+.github-draft-footer > label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; margin: 0; }
+.github-draft-footer .github-field { width: 96px; }
+.github-stack.github-required { gap: 6px; }
+.github-required [data-check=failed] > :is(svg, strong, span:last-child) { color: var(--danger); }
+.github-required [data-check=passing] > :is(svg, strong, span:last-child) { color: var(--green); }
+.github-required [data-check=unverified] > svg { color: var(--muted); }
+.github-required p.github-muted { font-size: 12px; }
 .github-mark { display: inline-block; flex: none; vertical-align: -2px; background: currentColor; mask: url('./github-mark.svg') center / contain no-repeat; }
 .github-workspace h3, .github-settings h3 { font-size: 14px; }
 .github-workspace h4, .github-settings h4, .github-branch h4 { font-size: 13px; }

@@ -23,7 +23,7 @@ type PanelProps = {
   dropIssues?: FilePreviewDropIssue[]; clearDropIssues: () => void;
   width: 'standard' | 'wide'; onWidthChange: (value: 'standard' | 'wide') => void;
   onClose: () => void; onToggleExpanded: () => void; onError: (error: string) => void;
-  remote?: { browse(): void; refresh(file: FilePreviewData): Promise<void> };
+  remote?: { browse(): void; refresh(file: FilePreviewData): Promise<void>; picker?: ReactNode };
 };
 type Translate = (cn: string, en: string) => string;
 
@@ -151,7 +151,8 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
       <RightPanelExpandButton expanded={expanded} language={language} onToggle={onToggleExpanded}/>
       <button className="icon-button" {...label('关闭文件预览', 'Close file preview')} onClick={onClose}><X size={16}/></button>
     </header>
-    {hasStrip && <div ref={tabList} className="file-preview-tabs" role="tablist" aria-label={t('已打开的文件', 'Open files')}>
+    {remote?.picker}
+    {!remote?.picker && hasStrip && <div ref={tabList} className="file-preview-tabs" role="tablist" aria-label={t('已打开的文件', 'Open files')}>
       {tabs.map((tab, index) => {
         const name = displayName(tab);
         const hint = previewTabPathHint(tab, tabs);
@@ -174,7 +175,7 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
       </div>
       <button type="button" className="icon-button" {...label('关闭提示', 'Dismiss notice')} onClick={clearDropIssues}><X size={14}/></button>
     </div> : null}
-    {tabs.length > 0 ? <div id={tabPanelId} className="file-preview-tabpanel" role={hasStrip ? 'tabpanel' : undefined}
+    {remote?.picker ? null : tabs.length > 0 ? <div id={tabPanelId} className="file-preview-tabpanel" role={hasStrip ? 'tabpanel' : undefined}
       aria-labelledby={hasStrip && activeIndex >= 0 ? `${tabPanelId}-${activeIndex}` : undefined} tabIndex={-1}>
       {file && reading && present && !replaced ? <FilePreviewBody key={active} file={file} reading={reading} language={language} t={t}
         zoom={zoom} wheelZoom={wheelZoom} setSvgSource={setSvgSource} zoomBy={zoomBy} busy={busy} run={run} onError={onError} closeSingle={closeSingle} remote={remote}/>

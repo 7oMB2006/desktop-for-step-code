@@ -40,6 +40,7 @@ const errors: Record<string, readonly [string, string]> = {
   SSH_DEPLOY_INVALID: ['安装包或目标已变化，请重新检查。', 'Bundle or target changed. Check again.'],
   SSH_DEPLOY_UNSUPPORTED: ['只支持 Linux x64 和 macOS ARM64 普通用户。', 'Requires an ordinary Linux x64 or macOS ARM64 user.'],
   'host-busy': ['宿主仍有任务、请求或终端，未停止。', 'The host has active tasks, requests or terminals and was not stopped.'],
+  'host-failed': ['远端操作未完成，请检查项目范围和访问权限。', 'The remote operation failed. Check the project scope and access permissions.'],
   SSH_AUTH_FAILED: ['SSH 身份验证失败。请检查远端用户名和凭据。', 'SSH authentication failed. Check the remote username and credentials.'],
   SSH_HOST_KEY_REJECTED: ['主机密钥与记录不一致。请通过独立途径核对后再编辑主机。', 'The host key does not match the saved fingerprint. Verify the key independently before editing this host.'],
   SSH_HOST_KEY_UNAVAILABLE: ['未能读取主机密钥。请检查地址、端口和网络。', 'No host key was returned. Check the address, port and network.'],
@@ -62,11 +63,11 @@ function errorText(error: unknown, language: Language) {
   return errors[message]?.[language === 'zh' ? 0 : 1] ?? message;
 }
 
-export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, language: Language) {
+export function useSshWorkspace(bridge: SshWorkspaceBridge | undefined, active: boolean, language: Language) {
   const [route, setRoute] = useState(loadRoute);
   const routeRef = useRef(route);
   const [hosts, setHosts] = useState<SshHost[]>([]);
-  const { devices, connect: attach, disconnect: detach, refreshCatalog } = useSshDevices(bridge);
+  const { devices, connect: attach, disconnect: detach, refreshCatalog, dismissDeviceError } = useSshDevices(bridge);
   const device = devices.get(route.hostId);
   const connection = device?.connection;
   const connecting = Boolean(device?.connecting);
@@ -156,7 +157,7 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     if (discard && sent !== undefined) setDrafts(items => items[key]?.trim() === sent ? { ...items, [key]: '' } : items);
   }, []);
   const refresh = () => { if (connection) void refreshCatalog(connection); };
-  const refreshHosts = useCallback(async () => { setHosts(await bridge.hosts()); }, [bridge]);
+  const refreshHosts = useCallback(async () => { if (bridge) setHosts(await bridge.hosts()); }, [bridge]);
   const isProjectCurrent = useCallback((connectionId: string, projectId: string) =>
     activeRef.current && connectionRef.current?.id === connectionId && routeRef.current.projectId === projectId, []);
 
@@ -189,7 +190,7 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
 
   useEffect(() => {
     const { projectId, sessionId } = route;
-    if (!active || !connection || device?.stale || !project || !projectId || !sessionId) return;
+    if (!bridge || !active || !connection || device?.stale || !project || !projectId || !sessionId) return;
     let live = true;
     const view = version.current;
     const current = () => live && view === version.current && connectionRef.current?.id === connection.id;
@@ -260,7 +261,7 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     if (target) navigate(target);
     const current = devices.get(routeRef.current.hostId)?.connection;
     const { hostId, projectId } = routeRef.current;
-    if (!current || !projectId || openingLock.current) return;
+    if (!bridge || !current || !projectId || openingLock.current) return;
     const view = version.current;
     const actionId = crypto.randomUUID();
     openingLock.current = true; setOpening(true); setIssue('');
@@ -295,7 +296,7 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
     const currentScope = routeKey(chosen);
     const key = sshActionKey(currentScope, action.kind);
     const cached = snapshotRef.current;
-    if (!current || current.id !== connection?.id || scope !== currentScope || !chosen.projectId || !chosen.sessionId || !liveRef.current || actionRef.current.has(key)
+    if (!bridge || !activeRef.current || !current || current.id !== connection?.id || scope !== currentScope || !chosen.projectId || !chosen.sessionId || !liveRef.current || actionRef.current.has(key)
       || cached?.scope !== currentScope || cached.connectionId !== current.id || !state) return;
     const prior = actionRef.current.get(sshActionKey(currentScope, 'submit'));
     if (action.kind === 'stop' ? prior && prior.intent.kind !== 'submit' : actionRef.current.has(sshActionKey(currentScope, 'stop'))) return;
@@ -347,7 +348,8 @@ export function useSshWorkspace(bridge: SshWorkspaceBridge, active: boolean, lan
   };
   return { route, scope, hosts, host, connection, connecting, lost, projects, project, sessions, state, fresh, opening, pending, reading: reading.current,
     stopAvailable, acknowledgementAvailable: Boolean(fresh && recovery), acknowledge,
-    issue: issue || (device?.error ? errorText(device.error, language) : ''), readIssue, draft: drafts[scope] ?? '', setDraft, report, clearIssue: () => setIssue(''),
+    issue: issue || (device?.error ? errorText(device.error, language) : ''), readIssue, draft: drafts[scope] ?? '', setDraft, report,
+    clearIssue: () => { setIssue(''); if (device?.error) dismissDeviceError(route.hostId); },
     isSelected: (id: string, link?: string) => activeRef.current && routeRef.current === route && route.hostId === id && link === connectionRef.current?.id,
     devices, navigate, retry: device?.retry, refresh,
     refreshHosts, selectHost, connect, disconnect, selectProject, selectSession, open, run, isProjectCurrent };

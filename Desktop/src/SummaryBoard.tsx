@@ -65,7 +65,7 @@ export function TaskHistory({ plans, partial, language }: { plans: SummaryPlan[]
   </div>;
 }
 
-export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, messages = [], backgroundActivity, busy = false, showTaskMap = false, onOpenSubagent, onOpenWorkflow, onClose,
+export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, messages = [], backgroundActivity, busy = false, showTaskMap = false, onOpenSubagent, onOpenWorkflow, onClose, remoteRepository,
   mcpBusy = busy, capabilityRevision, onMcpChanged, onRestart, onManageMcp, onManageSkills, tasksRequest, onTasksRequestHandled, reading }: {
   runtimeId?: string; sessionId?: string; language: 'zh' | 'en'; onOpenChanges: () => void;
   tasksRequest?: number; onTasksRequestHandled?: (sequence: number) => void;
@@ -74,6 +74,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
   onManageSkills?: () => void;
   showTaskMap?: boolean;
   reading?: 'available' | 'loading' | 'unavailable';
+  remoteRepository?: () => Promise<RepositoryDiff>;
 }) {
   const [model, setModel] = useState<SessionSummary>();
   const [repository, setRepository] = useState<RepositoryDiff>();
@@ -123,17 +124,17 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
     return () => { live = false; clearTimeout(timer); unsubscribe?.(); };
   }, [runtimeId, sessionId]);
   useEffect(() => {
-    if (!runtimeId || !window.desktop) return;
+    if (!remoteRepository && (!runtimeId || !window.desktop)) { setRepository(undefined); return; }
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const read = async () => {
-      try { const value = await window.desktop!.repositoryDiff(runtimeId); if (live) setRepository(value); }
+      try { const value = await (remoteRepository ? remoteRepository() : window.desktop!.repositoryDiff(runtimeId!)); if (live) setRepository(value); }
       catch { if (live) setRepository(undefined); }
       if (live) timer = setTimeout(read, 5000);
     };
     void read();
     return () => { live = false; clearTimeout(timer); };
-  }, [runtimeId]);
+  }, [runtimeId, remoteRepository]);
   useLayoutEffect(() => {
     const key = (task: SummaryTask) => `${model?.plan?.id ?? ''}:${task.id}`;
     const newlyCompleted = tasks.filter(task => {
@@ -186,7 +187,8 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         partial={!!tasks.length && taskView.history.some(plan => plan.id === (model?.plan?.id ?? 'legacy-plan'))} language={language}/>}
       {!!tasks.length && model?.plan && <p className="sb-plan-title">{model.plan.title}</p>}
       {failed && <p className="sb-state" role="status">{t('暂时无法读取，正在重试', 'Could not refresh. Retrying.')}</p>}
-      {!tasks.length && <p className="sb-state">{reading ? t('连接后可查看实时任务清单', 'Live task plan unavailable until connected')
+      {!tasks.length && <p className="sb-state">{remoteRepository ? t('远端未提供实时任务清单', 'Live task plan unavailable on this host')
+        : reading ? t('连接后可查看实时任务清单', 'Live task plan unavailable until connected')
         : !runtimeId || !sessionId ? t('请先打开一个会话', 'Open a session first') : model ? t('本轮暂无任务清单', 'No task plan this turn') : t('读取中', 'Loading')}</p>}
       {!!done.length && <button className="sb-completed-trigger" type="button" aria-expanded={completedOpen} onClick={() => setCompletedOpen(!completedOpen)}>
         <Check size={13}/><span>{t(`已完成 ${done.length} 项`, `${done.length} completed`)}</span><span className={`sb-fold-icon${completedOpen ? ' is-open' : ''}`}><DisclosureChevron/></span>

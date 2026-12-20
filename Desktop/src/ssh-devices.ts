@@ -20,7 +20,7 @@ export function retryDelay(code: string, attempt: number) {
   return ['SSH_DISCONNECTED', 'SSH_UNREACHABLE', 'SSH_REQUEST_TIMEOUT'].includes(code) ? backoff[attempt] : undefined;
 }
 
-export function useSshDevices(bridge: SshWorkspaceBridge) {
+export function useSshDevices(bridge: SshWorkspaceBridge | undefined) {
   const [devices, render] = useState(new Map<string, Device>());
   const current = useRef(devices);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
@@ -34,7 +34,7 @@ export function useSshDevices(bridge: SshWorkspaceBridge) {
   const refreshCatalog = useCallback(async function read(connection: SshConnection) {
     const { hostId, id, epoch } = connection;
     const same = () => current.current.get(hostId)?.connection === connection;
-    if (!same()) return;
+    if (!bridge || !same()) return;
     clearTimeout(polls.current.get(hostId)?.timer);
     const token: { timer?: ReturnType<typeof setTimeout> } = {};
     polls.current.set(hostId, token);
@@ -57,7 +57,7 @@ export function useSshDevices(bridge: SshWorkspaceBridge) {
   }, [bridge, update]);
   const connect = useCallback(async function attach(hostId: string, attempt = 0) {
     const device = current.current.get(hostId);
-    if (!hostId || device?.connecting || device?.connection) return;
+    if (!bridge || !hostId || device?.connecting || device?.connection) return;
     clearTimeout(timers.current.get(hostId));
     const token = Symbol();
     update(hostId, { token, connecting: true, retry: undefined, error: undefined });
@@ -83,9 +83,10 @@ export function useSshDevices(bridge: SshWorkspaceBridge) {
     clearTimeout(timers.current.get(hostId));
     clearTimeout(polls.current.get(hostId)?.timer);
     update(hostId, { token: undefined, connection: undefined, lost: false, connecting: false, retry: undefined, error: undefined });
-    if (device?.connection) await bridge.disconnect(device.connection.id);
+    if (device?.connection) await bridge?.disconnect(device.connection.id);
   }, [bridge, update]);
   useEffect(() => {
+    if (!bridge) return;
     const unsubscribe = bridge.onDisconnected((id, reason) => {
       for (const [hostId, device] of current.current) {
         if (device.connection?.id !== id) continue;
@@ -103,5 +104,5 @@ export function useSshDevices(bridge: SshWorkspaceBridge) {
       current.current = new Map();
     };
   }, [bridge, connect, update]);
-  return { devices, connect, disconnect, refreshCatalog };
+  return { devices, connect, disconnect, refreshCatalog, dismissDeviceError: (id: string) => update(id, { error: undefined }) };
 }

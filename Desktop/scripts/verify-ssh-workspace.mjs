@@ -129,6 +129,14 @@ function probe(port) {
 }
 
 async function capture(name) {
+  // A hidden compositor can retain the first frame even after the transition duration.
+  await bounded(page.evaluate(async () => {
+    const surfaces = document.querySelectorAll('.summary-track, .summary-board, .approval-drawer, .composer-wrap, .messages, .right-inspector-surface');
+    await Promise.allSettled([...surfaces].flatMap(element => element.getAnimations()
+      .filter(animation => animation.playState === 'running' && Number.isFinite(animation.effect?.getComputedTiming().endTime))
+      .map(animation => animation.finished)));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }), `settled layout ${name}`);
   const image = await bounded(app.evaluate(async ({ BrowserWindow }) => {
     const contents = BrowserWindow.getAllWindows()[0].webContents;
     const options = { stayHidden: true, stayAwake: true };
@@ -210,7 +218,7 @@ try {
   };
   await launch();
   const select = () => page.evaluate(() => window.desktop.snapshot());
-  const workspace = () => page.locator('#ssh-workspace');
+  const workspace = () => page.locator('main[data-environment="ssh"], .ssh-tool-region, #ssh-terminal-panel');
   const button = name => workspace().getByRole('button', { name, exact: true });
   const selectMenu = name => workspace().getByRole('combobox', { name, exact: true });
   const edit = name => workspace().getByRole('textbox', { name, exact: true });
@@ -297,7 +305,31 @@ try {
     return value.mounted && value.status === 'idle' && value;
   }, 'native session to settle');
   const send = async prompt => { await input().fill(prompt); await button('Send message').click(); };
-  const tool = name => workspace().locator('.ssh-tool-buttons').getByRole('button', { name, exact: true });
+  const rail = () => page.getByRole('navigation', { name: 'Right tools' });
+  const tool = name => rail().getByRole('button', { name, exact: true });
+  assert.equal(await rail().count(), 1);
+  assert.equal(await workspace().locator('.ssh-tool-buttons, .ssh-header').count(), 0);
+  assert.equal(await workspace().locator('.conversation-shell .conversation:visible').count(), 1);
+  assert.equal(await page.locator('main[data-environment="ssh"] .conversation-environment[hidden][inert] #conversation-scroll').count(), 1);
+  assert.equal(await workspace().locator('.composer-action-button:visible').count(), 1);
+  assert.equal(await rail().locator('[aria-controls="browser-panel"], [aria-controls="plugin-sidebar-panel"]').count(), 0);
+  const projectPicker = () => page.locator('#ssh-project-picker');
+  const remoteProject = () => workspace().locator('[aria-controls="ssh-project-picker"]');
+  await remoteProject().click();
+  await projectPicker().waitFor();
+  assert.deepEqual(await projectPicker().locator('.new-session-project-list button').evaluateAll(rows => rows.map(row => row.title)),
+    projects.map(project => project.cwd));
+  assert.equal(await projectPicker().getByText('Independent session').count(), 0);
+  await page.keyboard.press('Escape');
+  await projectPicker().waitFor({ state: 'hidden' });
+  await tool('Configure right rail').click();
+  const showFile = page.getByRole('checkbox', { name: 'Show File preview', exact: true });
+  await showFile.uncheck();
+  await tool('File preview').waitFor({ state: 'hidden' });
+  await showFile.check();
+  await tool('File preview').waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Restore defaults' }).count(), 0);
+  await page.getByRole('button', { name: 'Close right rail configuration' }).click();
   assert.equal((await state()).turnId, null);
   await assert.rejects(raw.send('session.state', { ...session, epoch: randomUUID() }), /stale-host/);
   await assert.rejects(raw.send('session.state', { ...session, projectId: projects[1].id }), /unknown-session/);
@@ -359,7 +391,7 @@ try {
 
   stage = 'credential rejection through OpenSSH and Electron';
   await tool('File preview').click();
-  const inspector = () => workspace().locator('.ssh-tool-region');
+  const inspector = () => page.locator('.ssh-tool-region');
   const settings = inspector().getByRole('button', { name: 'settings.json', exact: true });
   await settings.waitFor();
   assert.equal(typeof ready.previewSentinel, 'string');
@@ -377,13 +409,35 @@ try {
   stage = 'file, Git diff and PTY';
   await inspector().getByRole('button', { name: 'approved.txt', exact: true }).click();
   await hasText(inspector(), 'remote approved content');
+  await button('Expand view').click();
+  await page.locator('#ssh-file-panel.is-expanded').waitFor();
+  assert.equal(await input().evaluate(element => !!element.closest('[inert]')), true);
+  await page.keyboard.press('Escape');
+  await page.locator('#ssh-file-panel:not(.is-expanded)').waitFor();
+  await hasText(inspector(), 'remote approved content');
   await capture('file-preview.png');
   const size = (width, height) => app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), [width, height]);
   await size(900, 700);
   await page.waitForFunction(() => innerWidth <= 900 && innerHeight <= 700);
+  const compact = await page.locator('#ssh-file-panel').evaluate(panel => {
+    const rail = document.querySelector('.right-tool-rail').getBoundingClientRect();
+    const body = document.querySelector('main[data-environment="ssh"]').getBoundingClientRect();
+    const rect = panel.getBoundingClientRect();
+    return !!panel.closest('.file-preview-track.is-overlay') && rect.width > 0 && rect.height > 0 &&
+      rect.x >= 0 && rect.right <= rail.left + 1 && rect.y >= body.y - 1 && rect.bottom <= innerHeight + 1;
+  });
+  assert.equal(compact, true, 'Compact inspector stays inside the desktop and leaves the rail reachable');
+  await capture('file-preview-compact.png');
+  await tool('File preview').click();
   await button('Manage remote devices').click();
   const projectSelect = selectMenu('Remote project folder');
   await assertFocusVisible(page, projectSelect, 'compact SSH project selector', { checkTreatment: true });
+  await page.evaluate(() => window.desktop.preferences({ theme: 'dark' }));
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+  await assertFocusVisible(page, projectSelect, 'dark compact SSH project selector', { checkTreatment: true });
+  await capture('remote-dark-compact.png');
+  await page.evaluate(() => window.desktop.preferences({ theme: 'light' }));
+  await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   const selection = await projectSelect.evaluate(element => {
     const indicator = element.parentElement.querySelector('svg[aria-hidden="true"]');
     const arrow = indicator?.getBoundingClientRect();
@@ -398,15 +452,6 @@ try {
   });
   assert.equal(selection.fullPath, `${projects[0].name} (${ready.workspace})`);
   assert.equal(selection.arrowFits && selection.oneLine, true, 'Long project path must leave room for the chooser indicator');
-  const compact = await inspector().evaluate(panel => {
-    const body = panel.closest('.ssh-body').getBoundingClientRect();
-    const rect = panel.getBoundingClientRect();
-    return getComputedStyle(panel).position === 'absolute' && rect.width > 0 && rect.height > 0 &&
-      rect.x >= body.x - 1 && rect.right <= Math.min(body.right, innerWidth) + 1 &&
-      rect.y >= body.y - 1 && rect.bottom <= Math.min(body.bottom, innerHeight) + 1;
-  });
-  assert.equal(compact, true, 'Compact file panel stays within the workspace and the viewport');
-  await capture('file-preview-compact.png');
   await button('Manage remote devices').click();
   await size(1340, 900);
   await page.waitForFunction(() => innerWidth > 900);
@@ -416,7 +461,9 @@ try {
   const diff = await raw.send('git.diff', scope);
   assert.match(JSON.stringify(diff), /approved\.txt/);
   await assert.rejects(raw.send('file.read', { ...scope, path: '../private-marker.txt' }), /host-failed/);
-  await tool('Terminal').click();
+  await page.keyboard.press('Control+j');
+  await page.locator('#ssh-terminal-panel').waitFor();
+  assert.equal(await page.locator('#terminal-panel:visible').count(), 0);
   await button('New terminal').click();
   const terminal = edit('Remote shell');
   await terminal.focus();
@@ -464,7 +511,9 @@ try {
   checked('PTY input rejects stale and cross-project writes; a lost acknowledgment does not replay queued keys, and the same terminal can be used and closed after reconnect');
 
   stage = 'Plan review';
-  await button('Plan').click();
+  await button('Access permissions').click();
+  assert.equal(await workspace().locator('.permission-option-full-access').isDisabled(), true);
+  await workspace().getByRole('menuitemcheckbox', { name: 'Plan', exact: true }).click();
   await until(async () => await button('Plan').getAttribute('aria-pressed') === 'true' && await button('Plan').isEnabled(), 'native Plan control');
   await send('DFSC-PLAN');
   const allowOnce = { name: 'Approve this call', exact: true };
@@ -506,6 +555,18 @@ try {
   await hasText(transcript(), 'Remote follow-up completed.');
   await idle();
   checked('Stop aborts the native model stream and the same session can accept a new turn');
+
+  stage = 'shared workspace navigation and remote summary';
+  await tool('Conversation navigation').click();
+  const navigation = page.locator('#conversation-navigation-panel');
+  await hasText(navigation, 'DFSC-APPROVAL');
+  await navigation.locator('.conversation-turn-list button').last().click();
+  await tool('Summary').click();
+  await page.locator('#summary-board .sb-repository').waitFor();
+  await page.locator('#summary-board .sb-repo-change').click();
+  await page.locator('#ssh-review-panel').waitFor();
+  await tool('Changes').click();
+  checked('One native rail, remote summary and navigation, expansion and Escape, and the terminal shortcut stay scoped to SSH');
 
   stage = 'explicit loopback preview';
   await tool('Port forwarding').click();
@@ -556,12 +617,41 @@ try {
   assert.equal(await input().textContent(), '');
   await input().fill('draft on endpoint B');
   await capture('two-devices.png');
+  await size(1560, 940);
+  await page.waitForFunction(() => innerWidth > 1500);
+  if (await tool('Summary').getAttribute('aria-pressed') !== 'true') await tool('Summary').click();
+  await page.locator('#summary-board .sb-repository').waitFor();
+  await page.waitForFunction(() => {
+    const summary = document.getElementById('summary-board');
+    const composer = document.querySelector('.ssh-conversation .composer');
+    return summary && composer && getComputedStyle(summary).opacity === '1' &&
+      composer.getBoundingClientRect().right <= summary.getBoundingClientRect().left;
+  });
+  await capture('remote-summary.png');
+  const composerBox = async () => {
+    const composer = await page.locator('main .composer:visible').boundingBox();
+    const summary = await page.locator('#summary-board').boundingBox();
+    assert.ok(composer && summary && composer.x + composer.width <= summary.x, 'Docked summary must not overlap the composer');
+    return composer;
+  };
+  const sshBox = await composerBox();
   await button('Return to local workspace').click();
+  await page.locator('main[data-environment="local"] .conversation-shell:visible').waitFor();
+  assert.equal(await tool('Port forwarding').count(), 0);
+  assert.equal(await rail().locator('[aria-controls="terminal-panel"]').count(), 1);
+  await capture('local-workbench.png');
+  const localBox = await composerBox();
+  assert.ok(Math.abs(sshBox.x - localBox.x) <= 1 && Math.abs(sshBox.width - localBox.width) <= 1,
+    `Shared composer geometry: ${JSON.stringify({ sshBox, localBox })}`);
+  await page.locator('main[data-environment="local"] .composer [contenteditable="true"]').fill('local draft');
   await row(a).click();
   await until(() => input().isEnabled(), 'first endpoint reselected');
   assert.equal(await input().textContent(), 'draft on endpoint A');
   await row(b).click();
   assert.equal(await input().textContent(), 'draft on endpoint B');
+  await page.locator('#summary-board .sb-repository').waitFor();
+  await size(1340, 900);
+  await tool('Summary').click();
   await button('Disconnect host').click();
   assert.equal(await (await fetch(url, { signal: AbortSignal.timeout(10000) })).text(), ready.previewBody);
   await row(a).click();
@@ -581,8 +671,23 @@ try {
   await autoReconnect();
   assert.equal((await state()).status, 'idle', 'Detaching preview does not stop the host session');
   await hasText(transcript(), 'Remote follow-up completed.');
+  stage = 'new sessions stay on the selected host';
+  await page.keyboard.press('Control+n');
+  await remoteProject().waitFor();
+  assert.notEqual(await selectedSession(), sessionId);
+  assert.equal(await input().textContent(), '');
+  await capture('remote-new-session.png');
+  await remoteProject().click();
+  await projectPicker().locator('.new-session-project-list button').nth(1).click();
+  await remoteProject().filter({ hasText: projects[1].name }).waitFor();
+  assert.equal((await select()).preferences.workspace, localProject);
+  await row(a).click();
+  await hasText(transcript(), 'Remote follow-up completed.');
+  assert.equal(await input().textContent(), 'draft on endpoint A');
   await button('Disconnect host').click();
-  checked('One explicit preview opens a real SSH direct channel; Windows serves loopback only and closes both listeners on disconnect');
+  await button('Return to local workspace').click();
+  assert.equal(await page.locator('main[data-environment="local"] .composer [contenteditable="true"]').textContent(), 'local draft');
+  checked('Loopback forwards close on disconnect; new sessions and project switching stay remote and preserve both local and remote drafts');
 
   stage = 'conclusion';
   assert.deepEqual(pageErrors, []);

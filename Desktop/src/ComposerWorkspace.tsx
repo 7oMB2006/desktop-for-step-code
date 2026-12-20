@@ -8,7 +8,7 @@ import { DisclosureChevron } from './DisclosureChevron';
 export function ComposerWorkspace({ language, branch, option, disabled, onInspect }: {
   language: 'zh' | 'en';
   branch?: string | null;
-  option?: {
+  option: {
     isolated: boolean;
     target?: DraftWorkspaceTarget;
     onChange: (isolated: boolean, target?: DraftWorkspaceTarget) => void;
@@ -30,15 +30,15 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
   const closeExisting = useCallback(() => setMenu(value => value === 'existing' ? undefined : value), []);
   const closeBase = useCallback(() => setMenu(value => value === 'base' ? undefined : value), []);
   const zh = language === 'zh';
-  const existing = option?.target?.kind === 'existing' ? option.target : undefined;
-  const base = option?.target?.kind === 'base' ? option.target : undefined;
-  const isolated = Boolean(option?.isolated);
-  const showMode = Boolean(option && !disabled && menu === 'mode');
-  const showExisting = Boolean(option && !disabled && menu === 'existing');
+  const existing = option.target?.kind === 'existing' ? option.target : undefined;
+  const base = option.target?.kind === 'base' ? option.target : undefined;
+  const isolated = option.isolated;
+  const showMode = !disabled && menu === 'mode';
+  const showExisting = !disabled && menu === 'existing';
   const showBase = Boolean(isolated && !disabled && menu === 'base');
   const choosing = showExisting || showBase;
-  const loadChoices = useEffectEvent(async () => option!.choices());
-  const reportFailure = useEffectEvent((error: unknown) => option?.onError(error instanceof Error ? error.message : String(error)));
+  const loadChoices = useEffectEvent(() => option.choices());
+  const reportFailure = useEffectEvent((error: unknown) => option.onError(error instanceof Error ? error.message : String(error)));
   useEffect(() => {
     if (!choosing) return;
     let stale = false;
@@ -93,7 +93,6 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
   const selectedWorktree = existing && choices?.worktrees.findIndex(value => value.identity === existing.identity);
   const selectedBranch = base && choices?.branches.findIndex(value => value.name === base.name && value.sha === base.sha);
   return <div className="composer-workspace">
-    {option && <>
       <ComposerReferenceChip>
       <button type="button" className="composer-workspace-mode" ref={anchor} disabled={disabled} aria-haspopup="menu"
         aria-expanded={showMode || showExisting} aria-controls={showExisting ? existingMenuId : id}
@@ -118,7 +117,6 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
           const target = choices?.worktrees[Number(value.slice('worktree-'.length))];
           if (target) option.onChange(false, { kind: 'existing', ...target });
         }}/>
-    </>}
     {(existing || isolated || branch !== undefined) && <ComposerReferenceChip>
     {existing ? <span className="composer-workspace-target" title={`${name} · ${existing.path}`}>
       <GitBranch size={14}/><span><bdi>{name}</bdi></span>
@@ -134,9 +132,9 @@ export function ComposerWorkspace({ language, branch, option, disabled, onInspec
         selected={base ? selectedBranch !== undefined && selectedBranch >= 0 ? `branch-${selectedBranch}` : undefined : 'current'}
         onClose={closeBase} onSelect={value => {
           if (disabled) return;
-          if (value === 'current') { if (base) option?.onChange(true); return; }
+          if (value === 'current') { if (base) option.onChange(true); return; }
           const target = choices?.branches[Number(value.slice('branch-'.length))];
-          if (target) option?.onChange(true, { kind: 'base', ...target });
+          if (target) option.onChange(true, { kind: 'base', ...target });
         }}/>
     </> : <button type="button" disabled={disabled} onClick={onInspect}
       title={`${zh ? 'Git 工作台' : 'Git workbench'} · ${name}`}>

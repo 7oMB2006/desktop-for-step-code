@@ -177,6 +177,7 @@ try {
       && !value.draftId && value.sessions.some(session => session.id === value.state.sessionId),
     'a completed, catalogued first message');
     assert.equal(received.get(prompt), 1, 'the loopback model received exactly one matching prompt');
+    await page.locator('.composer-workspace').waitFor({ state: 'detached' });
     return result;
   };
   const assertOwner = async (value, cwd) => {
@@ -271,10 +272,12 @@ try {
   await hidden();
   const id = ordinary.state.sessionId;
   await waitForSessionFixtureSnapshot(reopened, value => value.sessions.some(session => session.id === id), 'restored catalog', 60000);
-  await reopened.evaluate(id => window.desktop.switchSession(id), id);
+  await reopened.locator(`.session-row[data-reorder-id="${id}"] > button`).first().click();
+  await reopened.getByText(replies.get(existingPrompt), { exact: true }).first().waitFor({ timeout: 60000 });
   const restored = await waitForSessionFixtureSnapshot(reopened, value => value.runtimeId && value.state?.sessionId === id
     && value.status === 'connected', 'restored worktree session', 60000);
   await assertOwner(restored, existing);
+  await reopened.locator('.composer-workspace').waitFor({ state: 'detached' });
   assert.deepEqual(await gitState(), after);
   await hidden();
   console.log('Draft worktrees passed: validated choices, existing dirty checkout, explicit alternate base, project ownership, session-scoped Git, hidden isolated model exchange and restart.');

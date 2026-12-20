@@ -1091,7 +1091,7 @@ Disclosure indicators use the custom SVG in `Desktop/src/DisclosureChevron.tsx`:
 
 The diff inspector's source and base pickers use `AppMenu` radio items and `DisclosureChevron` triggers. Keep Branch selectable outside Git; explain the unavailable comparison inside the panel rather than disabling the option or forcing Last turn.
 
-Keep branch and draft worktree context in the composer context row. Quotes, the queue and live status take priority when space is limited. Opening the Git workbench does not switch branches. Show the branch and changed file count before repository details; disclose full paths, HEAD and upstream on demand.
+Show branch and worktree choices in the composer context row only for new project drafts. In existing sessions, keep the row free of Git labels and use the Git workbench to inspect or switch branches. Quotes, the queue and live status take priority when space is limited. Opening the Git workbench does not switch branches. Show the branch and changed file count before repository details; disclose full paths, HEAD and upstream on demand.
 
 The draft workspace menu distinguishes the project directory, an existing linked checkout, and a new isolated worktree. Existing checkouts retain their files and branch; managed tasks reopen through their original conversation. A new worktree starts from HEAD or an explicitly selected local branch revision on first send. Selecting a target never checks out a branch in the project directory.
 

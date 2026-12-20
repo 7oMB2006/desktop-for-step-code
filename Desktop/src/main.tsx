@@ -3833,7 +3833,7 @@ function App() {
               'Sending creates a worktree from the current commit without uncommitted changes. Tool permissions stay the same.')}
         </p>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
-        {!isMini && !savedReading && !queuedMessages.length && (taskWorkspaceOption || composerBadge) &&
+        {!savedReading && !queuedMessages.length && taskWorkspaceOption &&
           <ComposerWorkspace key={`${panelOwner}:${activeGitProject}`} language={data.preferences.language} branch={composerBadge?.branch}
             option={taskWorkspaceOption} disabled={!bridge || loading || preparingFirstSend}
             onInspect={() => openGitWorkbench()}/>}

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type PointerEvent, type RefObject } from 'react';
 import { scrollOverlayWheel, type ScrollIntent } from './conversation-scroll';
 
 type ScrollMetrics = { top: number; height: number; maxScroll: number; percent: number };
@@ -95,3 +95,17 @@ export function ScrollThumb({ scrollRef, language, sessionId, messageCount, scro
 }
 
 export { ScrollThumb as ConversationScrollThumb };
+
+export function TracklessScroll({ id, className = '', compact, label, language, children, ...props }:
+  ComponentPropsWithoutRef<'div'> & { label: string; language: 'zh' | 'en'; compact?: boolean }) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const generated = useId();
+  const scrollId = id ?? generated;
+  return <div className="trackless-frame">
+    <div {...props} id={scrollId} ref={viewport} className={`trackless-viewport ${className}`}>
+      <div className="trackless-content">{children}</div>
+    </div>
+    <ScrollThumb scrollRef={viewport} scrollId={scrollId} label={label} language={language}
+      compact={compact} contentSelector=":scope > .trackless-content" messageCount={0}/>
+  </div>;
+}

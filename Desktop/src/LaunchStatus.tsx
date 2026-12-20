@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Goal, Lightbulb, Network, Pause, Pencil, Play, Trash2, X, ScanLine } from 'lucide-react';
+import { Check, Goal, Lightbulb, Network, Pause, Pencil, Play, Trash2, X, ScanSearch } from 'lucide-react';
 import { emptyLaunch, goalStatusLabel, type LaunchMode, type LaunchState } from './launch-state';
 import { elapsedTime } from './elapsed-time';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
@@ -146,7 +146,7 @@ export function LaunchStatus({ state = emptyLaunch(), language, disabled, onMode
           onClick={() => void run(() => onDisableStanding ? onDisableStanding() : onMode('ultracode', false))}><X size={15}/></button></div>}
       {(turnUltracode || goal?.ultracode) && !state.ultracode && <div className="launch-state-row"><Network size={16}/><span>Ultracode</span><small>{goal?.ultracode ? zh ? '本次目标' : 'This goal' : zh ? '本次任务' : 'This task'}</small></div>}
       {error && <p className="launch-action-error" role="alert">{reviewErrorText(error, zh)}</p>}
-      {reviewStatus && <div className="launch-state-row"><ScanLine size={16}/><span>{reviewLabel(reviewStatus, zh)}</span>
+      {reviewStatus && <div className="launch-state-row"><ScanSearch size={16}/><span>{reviewLabel(reviewStatus, zh)}</span>
         {state.reviewArmed && <button type="button" className="icon-button" disabled={pending} aria-label={zh ? '取消完成后自查' : 'Disarm completion review'}
           onClick={() => void run(() => onMode('review', false))}><X size={15}/></button>}</div>}
       {reviewStatus && <p className="launch-objective">{reviewReason(state.review?.reason, zh) || (zh
@@ -156,7 +156,7 @@ export function LaunchStatus({ state = emptyLaunch(), language, disabled, onMode
   const triggerIcons = <>{state.plan && <Lightbulb size={16}/>}
     {(state.goalArmed || goal) && <Goal size={16}/>}
     {(state.ultracode || turnUltracode) && <Network size={16}/>}
-    {reviewStatus && <ScanLine size={16}/>}</>;
+    {reviewStatus && <ScanSearch size={16}/>}</>;
   const pulseLabel = goal ? zh ? `目标${goal.status === 'active' ? '推进' : status}` : `Goal: ${status}`
     : state.plan ? zh ? '计划中' : 'Planning' : reviewStatus ? reviewLabel(reviewStatus, zh) : 'Ultracode';
   return <>

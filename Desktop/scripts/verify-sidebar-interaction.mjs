@@ -114,12 +114,47 @@ try {
     await page.waitForTimeout(350);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.screenshot({ path: resolve(output, `sidebar-${theme}-${width}.png`) });
+    const session = row('session-1').locator('button').first();
+    const before = await session.boundingBox();
+    await page.mouse.move(width - 10, 15);
+    await session.hover();
+    const tip = page.locator('.app-tooltip.session-tip');
+    await tip.locator('time').waitFor();
+    await tip.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+    assert.match(await tip.locator('time').innerText(), /ago|Just now/);
+    assert.equal(await tip.locator('strong').innerText(), 'Performance 2');
+    assert.deepEqual(await session.boundingBox(), before);
+    const box = await tip.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= 900);
+    await page.screenshot({ path: resolve(output, `session-tip-${theme}-${width}.png`) });
+    await page.mouse.move(width - 10, 15);
+    await tip.waitFor({ state: 'detached' });
   }
+  gates.push('session-tooltip-age-without-row-reflow');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const toggle = page.locator('[data-reorder-kind="workspace"] .workspace-toggle').first();
   await toggle.click();
   await page.waitForFunction(() => document.querySelector('[data-reorder-kind="workspace"] .workspace-toggle')?.getAttribute('aria-expanded') === 'false');
   gates.push('light-dark-narrow-focus-and-reduced-motion');
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.goto(`${url}?size=short&language=zh`);
+  const target = row('session-1').locator('button').first();
+  await target.waitFor();
+  const modified = await target.getAttribute('data-session-modified');
+  await page.clock.setFixedTime(new Date(Date.parse(modified) + 18 * 3600_000));
+  await page.evaluate(() => window.interactionFixture.setRuntimes([
+    { runtimeId: 'peer', sessionId: 'session-1', cwd: 'D:\\Projects\\Performance', status: 'idle',
+      name: '杂项修复：内置浏览器黑屏、动态壁纸以及左栏会话时间' },
+  ]));
+  await target.getByText(/杂项修复/).waitFor();
+  await target.focus();
+  const age = page.locator('.session-tip time');
+  await age.waitFor();
+  assert.equal(await age.innerText(), '18 小时前');
+  await page.screenshot({ path: resolve(output, 'session-tip-zh.png'), clip: { x: 0, y: 240, width: 600, height: 270 } });
+  await page.keyboard.press('Escape');
+  await age.waitFor({ state: 'detached' });
+  gates.push('chinese-session-age-keyboard-focus-and-dismiss');
   assert.deepEqual(errors, []);
   await writeFile(resolve(output, 'acceptance.json'), JSON.stringify({ gates, errors }, null, 2) + '\n');
   console.log(JSON.stringify({ gates, errors }));

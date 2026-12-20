@@ -64,13 +64,13 @@ export function SidebarTree({ actions, ...props }: Props) {
 }
 
 type RowProps = {
-  session: Session; group: string; language: 'zh' | 'en'; activity: SidebarActivity;
+  session: Session; group: string; project: string; language: 'zh' | 'en'; activity: SidebarActivity;
   selected: boolean; slow: boolean; dragging: boolean; drop?: 'before' | 'after';
   searching: boolean; highlightQuery: string; manual: boolean; previous?: string; next?: string;
   labelIds?: readonly string[]; labels: ReadonlyMap<string, SessionLabel>;
   disabled: boolean; loading: boolean; actions: Actions;
 };
-const SessionRow = memo(function SessionRow({ session, group, language, activity, selected, slow, dragging, drop,
+const SessionRow = memo(function SessionRow({ session, group, project, language, activity, selected, slow, dragging, drop,
   searching, highlightQuery, manual, previous, next, disabled, loading, actions, labelIds, labels }: RowProps) {
   const t = (cn: string, en: string) => language === 'zh' ? cn : en;
   const title = session.name || session.firstMessage || t('新会话', 'New session');
@@ -95,7 +95,10 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
     className={`session-row ${selected ? 'selected' : ''} ${dragging ? 'session-dragging' : ''} ${drop ? `drop-${drop}` : ''}`}
     onContextMenu={context}>
     <button aria-current={selected ? 'page' : undefined} disabled={disabled} onClick={() => actions.navigate(session.id)}
-      aria-description={tagDescription} data-tooltip={tagDescription ? `${title} · ${tagDescription}` : undefined}
+      aria-description={tagDescription} data-tooltip={title} data-session-modified={session.modified}
+      data-session-language={language} data-session-count={session.messageCount}
+      data-session-project={searching ? session.cwd : project}
+      data-session-preview={searching && session.firstMessage !== title ? session.firstMessage : undefined}
       aria-keyshortcuts={!searching && manual && group !== '__archived__' ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
       onKeyDown={event => {
         if (searching || !manual || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key) || group === '__archived__') return;
@@ -107,7 +110,7 @@ const SessionRow = memo(function SessionRow({ session, group, language, activity
         <span aria-hidden="true">{marker.emoji || <Tag size={13}/>}</span>
         {activity !== 'idle' && activityDot}
       </i> : activityDot}
-      {searching || highlightQuery ? <span title={searching ? `${title}\n${session.firstMessage}\n${session.cwd}` : undefined}>
+      {searching || highlightQuery ? <span>
         <SessionSearchText text={title} query={highlightQuery}/>
         {searching && session.name && session.firstMessage && <small className="session-search-preview"><SessionSearchText text={session.firstMessage} query={highlightQuery}/></small>}
       </span> : <SessionTitleText sessionId={session.id} title={title} automaticTitle={session.automaticTitle}/>}
@@ -190,9 +193,11 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         button.parentElement?.querySelector<HTMLButtonElement>(`[data-reorder-id="${CSS.escape(focusId)}"] > button`)?.focus({ preventScroll: true });
       });
     };
+    const workspace = groups.get(group);
+    const project = workspace ? title(workspace.path) : t('独立会话', 'Independent session');
     return <>
       {items.map((session, index) => <SessionRow key={session.id}
-        session={session} group={group} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
+        session={session} group={group} project={project} language={preferences.language} activity={activities.get(session.id) ?? 'idle'}
         selected={session.id === selected} slow={session.id === slow} dragging={drag?.id === session.id}
         drop={drag?.target === session.id ? drag.after ? 'after' : 'before' : undefined}
         searching={Boolean(query.trim())} highlightQuery={highlightQuery} manual={manual && !searching}

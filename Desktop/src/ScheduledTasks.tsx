@@ -632,7 +632,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
           {recovery ? <button type="button" disabled={authorizingOnline && Boolean(recovery.automaticUnavailable)
             || (automatic || authorizingOnline) && recovery.unconfirmed && !acknowledgeUnconfirmed}
             onClick={() => void save(() => onRecover!(recovery.token, automatic || authorizingOnline, acknowledgeUnconfirmed),
-            () => { setRecovery(undefined); setRecovering(false); }, true)}><Play size={15}/>{authorizingOnline ? '确认授权' : '确认恢复调度'}</button>
+            () => { setRecovery(undefined); setRecovering(false); }, true)}>{authorizingOnline ? <><ShieldCheck size={15}/>确认授权</> : <><Play size={15}/>确认恢复调度</>}</button>
             : <button type="button" disabled={!recoverySession} onClick={() => void save(async () =>
               setRecovery(await onPrepareRecovery!(task.id, recoverySession)), () => {}, true)}><ShieldCheck size={15}/>核对恢复配置</button>}
         </footer>
@@ -654,7 +654,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
             if (recovering) { setRecovering(false); return; }
             setRecoverySession(recoveryTargets.some(session => session.id === task.association?.sessionId) ? task.association!.sessionId : '');
             setRecovery(undefined); setAutomatic(false); setAcknowledgeUnconfirmed(false); setRecovering(true);
-          }}><Play size={15}/>{recoveryName} <small>Beta</small></button>}
+          }}>{authorizingOnline ? <ShieldCheck size={15}/> : <Play size={15}/>}{recoveryName} <small>Beta</small></button>}
         {onDelete && (confirmDelete ? <div className="scheduled-delete-confirm" role="group" aria-label={t('确认删除任务', 'Confirm deletion')}
         onKeyDown={event => {
           if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;

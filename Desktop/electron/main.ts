@@ -215,7 +215,7 @@ import type { StartupFailure } from '../src/startup-recovery-contract';
 import { startupPluginUpdateRecoveryNotice } from '../src/startup-recovery-copy';
 import { FirstRun } from './first-run';
 import type { FileTarget, FileDestination, FileOpenResult, FileOpeningOptions } from '../src/contracts';
-import type { BrowserAction } from '../src/contracts';
+import type { BrowserAction, DraftWorkspaceChoices, DraftWorkspaceTarget } from '../src/contracts';
 import { conversationEntries } from '../src/conversation-presentation';
 import { turnChanges } from '../src/turn-changes';
 import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, ProjectTaskWorktree, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
@@ -444,7 +444,9 @@ let startupFailure: StartupFailure = 'INIT_FAILED';
 let startupWorkspaceIssue: string | undefined;
 let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Model[]; thinkingLevel?: string;
   permissionPreset?: PermissionPreset; launch?: LaunchState; modelChanged?: boolean; permissionChanged?: boolean; thinkingChanged?: boolean;
-  isolatedTask?: boolean; taskCandidate?: TaskWorkspace } | undefined = { id: randomUUID() };
+  isolatedTask?: boolean; taskCandidate?: TaskWorkspace; workspaceTarget?: DraftWorkspaceTarget;
+  targetProject?: string } | undefined = { id: randomUUID() };
+const draftChoices = new WeakMap<NonNullable<typeof sessionDraft>, { project: string; options: DraftWorkspaceChoices }>();
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
 const suggestionRequests = new Map<Surface, { id: string; senderId: number; controller: AbortController }>();
@@ -671,7 +673,8 @@ async function localSessionSources(worker: SessionRuntime, allowed = () => true)
   const task = isTaskWorktreePath(worker.cwd) ? await taskWorkspaces.find(id, worker.cwd).catch(() => undefined) : undefined;
   if (isTaskWorktreePath(worker.cwd) && !task) return [];
   const settings = preferences.workspaceSourceFolders?.[pathKey(project)];
-  const paths = foldersOutsideCwd(settings ?? projectSourceFolders(preferences, project, process.platform), worker.cwd, task?.project);
+  const original = task?.project ?? preferences.workspaceSessionWorktrees?.[id]?.project;
+  const paths = foldersOutsideCwd(settings ?? projectSourceFolders(preferences, project, process.platform), worker.cwd, original);
   const available = (await Promise.all(paths.map(async path => !isPrivateSourceFolder(path) && await isAvailableSourceFolder(path)
     ? path : undefined))).filter((path): path is string => Boolean(path));
   return current() && settings === preferences.workspaceSourceFolders?.[pathKey(project)] ? available : [];
@@ -686,6 +689,11 @@ async function authorizedTaskProject(project: string, directory = primaryWorkspa
   return canonical;
 }
 async function verifyTaskSession(id: string, cwd: string, requireProject = false) {
+  const linked = preferences.workspaceSessionWorktrees?.[id];
+  if (linked) {
+    if (pathKey(cwd) !== pathKey(linked.path) || isPrivateSourceFolder(cwd)) throw new Error('Worktree directory changed');
+    await taskWorkspaces.verifyChoice(linked.project, linked);
+  }
   const record = await taskWorkspaces.find(id).catch(error => {
     if (isTaskWorktreePath(cwd)) throw error;
     return undefined;
@@ -3208,7 +3216,8 @@ function remoteSessions() {
 }
 function remoteProjects() {
   const sessions = remoteSessions();
-  return [...new Set([...preferences.workspaces.filter(path => !isTaskWorktreePath(path)), ...sessions.map(session => session.workspace)])].map(workspace => ({
+  return [...new Set([...preferences.workspaces.filter(path => !isTaskWorktreePath(path)),
+    ...sessions.filter(session => !preferences.workspaceSessionWorktrees?.[session.sessionId]).map(session => session.workspace)])].map(workspace => ({
     workspace, name: preferences.workspaceNames?.[pathKey(workspace)]
       || sessions.find(session => session.workspace === workspace)?.workspaceName || basename(workspace),
   }));
@@ -3332,6 +3341,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     startupWorkspaceIssue: surface === 'main' && !draft && !worker ? startupWorkspaceIssue : undefined,
     preferences: { ...preferences, workspace: draft ? draft.workspace : worker?.cwd ?? preferences.workspace }, projectPath, themePacks: themePacks.packs,
     draftTaskWorkspace: surface === 'main' && draft?.workspace ? Boolean(draft.isolatedTask) : undefined,
+    draftWorkspaceTarget: surface === 'main' ? draft?.workspaceTarget : undefined,
     taskWorkspace: surface === 'main' && task ? { project: task.project, path: task.path, branch: task.branch } : undefined,
     customBackground: backgroundState, providerSettingsPending, providerApplyFailed, providerUpdate: providerUpdate(),
     status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
@@ -3700,7 +3710,7 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
 const miniNavigation = new SessionNavigation(prepareSession,
   ({ worker, value }) => commitSessionNavigation(worker, value, 'mini'), () => {}, { settled: recycleSessionRuntimes });
 async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main',
-  taskId?: string, projectPath?: string | null) {
+  taskId?: string, projectPath?: string | null, linked?: Extract<DraftWorkspaceTarget, { kind: 'existing' }>) {
   if (transition) throw new Error('Workspace operation in progress');
   transition = true;
   try {
@@ -3717,10 +3727,24 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
     if (!task) await capabilityService.recover();
     const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
     const environment = { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) };
+    if (linked) {
+      if (!project || sessionPath || surface !== 'main' || isPrivateSourceFolder(canonical) || pathKey(canonical) !== pathKey(linked.path))
+        throw new Error('Invalid worktree selection');
+      await taskWorkspaces.verifyChoice(await authorizedTaskProject(project), linked);
+    }
     const worker = task && taskId && sessionPath ? await startTaskWorker(task, { id: taskId, file: sessionPath })
       : surface === 'mini' ? await runtimes.prepare(nodePath, entry, canonical, environment, sessionPath, undefined, true)
       : await runtimes.open(nodePath, entry, canonical, environment, sessionPath, undefined, true,
-        peer => (workerProject(peer) ?? null) === project);
+        peer => !linked && (workerProject(peer) ?? null) === project);
+    if (linked && project) {
+      const id = worker.state?.sessionId;
+      if (!id || pathKey(worker.cwd) !== pathKey(linked.path)) {
+        await runtimes.remove(worker);
+        throw new Error('Worktree session changed during startup');
+      }
+      preferences.workspaceSessionWorktrees = { ...preferences.workspaceSessionWorktrees,
+        [id]: { project: primaryWorkspace(project), path: linked.path, identity: linked.identity } };
+    }
     const requestedProject = project;
     if (!task && requestedProject && rememberProject && (requestedProject !== canonical || !registeredWorkspace(preferences, requestedProject))) {
       project = await editWorkspaceMembership(async () => {
@@ -3786,6 +3810,8 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
       launch: previous?.launch ?? emptyLaunch() };
     if (selected && previous?.workspace && pathKey(selected) === pathKey(previous.workspace)) {
       next.isolatedTask = previous.isolatedTask;
+      next.workspaceTarget = previous.workspaceTarget;
+      next.targetProject = previous.targetProject;
       next.taskCandidate = previous.taskCandidate;
     }
     const selectedModel = previous?.modelChanged
@@ -4429,14 +4455,49 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           : 'Build a new StepPage site locally without publishing it yet.\n\nSite requirements:';
       return choose ? chooseSessionProject(window, surface, prompt) : beginSession(workspace, surface, false, prompt);
     }
+    case 'draftWorkspaceChoices':
     case 'setDraftTaskWorkspace': {
       const id = text(args[0], 80), isolated = args[1];
       const draft = selectedDraft(surface);
       if (surface !== 'main' || transition || deletingArchived || !draft?.workspace || draft.id !== id
-        || creatingDrafts.has(id) || typeof isolated !== 'boolean') throw new Error('This project draft is no longer active');
-      if (isolated) await authorizedTaskProject(draft.workspace);
-      if (transition || selectedDraft(surface) !== draft || creatingDrafts.has(id)) throw new Error('This project draft changed');
+        || creatingDrafts.has(id)) throw new Error('This project draft is no longer active');
+      const project = primaryWorkspace(draft.workspace);
+      const current = () => !transition && !deletingArchived && selectedDraft(surface) === draft && !creatingDrafts.has(id)
+        && draft.workspace && registeredWorkspace(preferences, draft.workspace) && primaryWorkspace(draft.workspace) === project;
+      if (method === 'draftWorkspaceChoices') {
+        await authorizedTaskProject(draft.workspace);
+        if (!current()) throw new Error('This project draft changed');
+        const options = await taskWorkspaces.choices(project);
+        options.worktrees = options.worktrees.filter(tree => !isPrivateSourceFolder(tree.path));
+        if (!current()) throw new Error('This project draft changed');
+        draftChoices.set(draft, { project, options });
+        return options;
+      }
+      if (typeof isolated !== 'boolean') throw new Error('Invalid workspace mode');
+      const requested = args[2] as DraftWorkspaceTarget | undefined;
+      let target: DraftWorkspaceTarget | undefined;
+      if (requested !== undefined) {
+        const offered = draftChoices.get(draft);
+        if (offered?.project !== project) throw new Error('Refresh the workspace choices');
+        if (isolated && requested?.kind === 'base') {
+          const branch = offered.options.branches.find(item => item.name === requested.name && item.sha === requested.sha);
+          if (branch) target = { kind: 'base', ...branch };
+        } else if (!isolated && requested?.kind === 'existing') {
+          const tree = offered.options.worktrees.find(item => item.identity === requested.identity
+            && item.path === requested.path && item.branch === requested.branch);
+          if (tree) target = { kind: 'existing', ...tree };
+        }
+        if (!target) throw new Error('Invalid workspace selection');
+      }
+      if (isolated || target) await authorizedTaskProject(draft.workspace);
+      if (!current()) throw new Error('This project draft changed');
+      if (draft.workspaceTarget?.kind === 'base' || target?.kind === 'base') {
+        if (draft.workspaceTarget?.kind !== 'base' || target?.kind !== 'base'
+          || target.name !== draft.workspaceTarget.name || target.sha !== draft.workspaceTarget.sha) draft.taskCandidate = undefined;
+      }
       draft.isolatedTask = isolated;
+      draft.workspaceTarget = target;
+      draft.targetProject = target ? project : undefined;
       return viewSnapshot(undefined, false);
     }
     case 'chooseSessionProject': return chooseSessionProject(originWindow(), surface);
@@ -4529,7 +4590,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (draft.workspace && !registeredWorkspace(preferences, draft.workspace)) throw new Error('Unknown workspace');
       if (creatingDrafts.has(draftId)) throw new Error('This draft is already being created in another window');
       const isolated = draft.isolatedTask === true;
-      if (isolated && (surface !== 'main' || !draft.workspace || transition || deletingArchived))
+      const target = draft.workspaceTarget;
+      if ((isolated || target) && (surface !== 'main' || !draft.workspace || transition || deletingArchived))
         throw new Error('Create this isolated task in the main project window');
       if (isolated) transition = true;
       creatingDrafts.add(draftId);
@@ -4543,15 +4605,18 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (selectedDraft(surface) !== draft) throw new Error('This session draft is no longer active');
         if (draft.model && !draft.models?.some(model => model.provider === draft.model!.provider && model.id === draft.model!.id))
           throw unavailableModel(draft.model, preferences.language);
+        if (target && (!draft.workspace || primaryWorkspace(draft.workspace) !== draft.targetProject))
+          throw new Error('Project directory changed. Select a worktree again.');
         if (isolated) {
           const project = await authorizedTaskProject(draft.workspace!);
           if (draft.taskCandidate?.project !== project) draft.taskCandidate = undefined;
-          candidate = draft.taskCandidate ??= await taskWorkspaces.create(project);
+          candidate = draft.taskCandidate ??= await taskWorkspaces.create(project, target?.kind === 'base' ? target : undefined);
         }
         if (candidate) {
           worker = await startTaskWorker(candidate, undefined, undefined, draft.workspace);
         } else {
-          created = await (draft.workspace ? connect(primaryWorkspace(draft.workspace), undefined, true, false, surface, undefined, draft.workspace)
+          created = await (target?.kind === 'existing' ? connect(target.path, undefined, false, false, surface, undefined, draft.workspace, target)
+            : draft.workspace ? connect(primaryWorkspace(draft.workspace), undefined, true, false, surface, undefined, draft.workspace)
             : newIndependentSession(surface));
           worker = runtimes.require(created.runtimeId);
         }
@@ -5083,7 +5148,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (worker?.state?.sessionId && !selectedDraft(surface) && isTaskWorktreePath(worker.cwd))
         return handle('openTaskWorkspaceFolder', [worker.state.sessionId], surface);
       const draft = selectedDraft(surface);
-      const directory = draft ? (draft.workspace && primaryWorkspace(draft.workspace)) : worker?.cwd;
+      const linked = draft?.workspaceTarget?.kind === 'existing' ? draft.workspaceTarget : undefined;
+      if (linked && draft?.workspace) await taskWorkspaces.verifyChoice(primaryWorkspace(draft.workspace), linked);
+      const directory = linked?.path ?? (draft ? (draft.workspace && primaryWorkspace(draft.workspace)) : worker?.cwd);
       if (!directory) throw new Error('No active working directory');
       const error = await shell.openPath(directory);
       if (error) throw new Error(error);
@@ -5191,6 +5258,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (sessionDraft?.workspace && pathKey(sessionDraft.workspace) === pathKey(path)) {
           sessionDraft.workspace = nextProject;
           sessionDraft.isolatedTask = undefined;
+          sessionDraft.workspaceTarget = undefined;
+          sessionDraft.targetProject = undefined;
           sessionDraft.taskCandidate = undefined;
         }
         startupError = undefined;
@@ -6412,7 +6481,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (draft) await beginSession(draft.workspace);
         else if (current) {
           const sessionPath = login ? current.state?.sessionFile : undefined;
-          if (!sessionPath && isTaskWorktreePath(current.cwd)) await beginSession(preferences.workspace);
+          if (!sessionPath && (isTaskWorktreePath(current.cwd) || preferences.workspaceSessionWorktrees?.[current.state?.sessionId ?? '']))
+            await beginSession(preferences.workspace);
           else await connect(current.cwd, sessionPath, false, false, 'main',
             isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined, workerProject(current) ?? null);
         }

@@ -129,7 +129,7 @@ import { GitHubWorkspace, type GitHubWorkspaceTarget } from './GitHubWorkspace';
 import { GitHubBranchPanel } from './GitHubBranchPanel';
 import type { GitHubScope } from './github-contract';
 import type { GitRepositoryGuidance, GitWorkbenchScope } from './git-workbench-scope';
-import type { RepositoryWorkbenchStatus } from './contracts';
+import type { DraftWorkspaceTarget, RepositoryWorkbenchStatus } from './contracts';
 import { SummaryBoard } from './SummaryBoard';
 import { AccountSettings, ProviderIcon, StepPlatformIcon } from './AccountSettings';
 import { ProviderSettings } from './ProviderSettings';
@@ -609,11 +609,14 @@ function App() {
   const activeGitProject = !data.independent && selectedProject
     ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(selectedProject))
     : undefined;
-  const railGitPath = data.taskWorkspace?.path ?? activeGitProject;
-  const railGitScope = useMemo<GitWorkbenchScope | undefined>(() => data.taskWorkspace
+  const linkedDraft = data.draftWorkspaceTarget?.kind === 'existing' ? data.draftWorkspaceTarget : undefined;
+  const linkedSession = data.state?.sessionId ? data.preferences.workspaceSessionWorktrees?.[data.state.sessionId] : undefined;
+  const sessionGitPath = data.taskWorkspace?.path ?? linkedSession?.path;
+  const railGitPath = linkedDraft ? undefined : sessionGitPath ?? activeGitProject;
+  const railGitScope = useMemo<GitWorkbenchScope | undefined>(() => linkedDraft ? undefined : sessionGitPath
     ? data.runtimeId && !data.draftId ? { kind: 'session', runtimeId: data.runtimeId } : undefined
     : activeGitProject ? { kind: 'project', path: activeGitProject } : undefined,
-  [activeGitProject, data.taskWorkspace?.path, data.runtimeId, data.draftId]);
+  [activeGitProject, sessionGitPath, linkedDraft, data.runtimeId, data.draftId]);
   const gitPath = gitProject ?? railGitPath;
   const gitTemplateProject = gitProject ?? activeGitProject;
   const gitScope = useMemo<GitWorkbenchScope | undefined>(() => gitProject ? { kind: 'project', path: gitProject }
@@ -3004,8 +3007,10 @@ function App() {
   const taskWorkspaceSessionId = data.state?.sessionId;
   const taskWorkspaceDraftId = data.draftId;
   const taskWorkspaceOption = bridge && !isMini && taskWorkspaceDraftId && data.draftTaskWorkspace !== undefined
-    ? { isolated: data.draftTaskWorkspace,
-      onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
+    ? { isolated: data.draftTaskWorkspace, target: data.draftWorkspaceTarget,
+      choices: () => bridge.draftWorkspaceChoices(taskWorkspaceDraftId), onError: setError,
+      onChange: (isolated: boolean, target?: DraftWorkspaceTarget) =>
+        void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated, target)) }
     : undefined;
   const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
@@ -3821,12 +3826,15 @@ function App() {
               `Draft includes ${navigationInput?.quotes.length ?? 0} quotes and ${navigationInput?.attachments.length ?? 0} attachments`)}</span>}
         </div>}
         {!navigationTarget && taskWorkspaceOption?.isolated && <p id="composer-worktree-note" role="status">
-          {t('发送时从当前提交创建独立工作区，未提交的改动不会带入。工具访问权限不变。',
-            'Sending creates a worktree from the current commit without uncommitted changes. Tool permissions stay the same.')}
+          {taskWorkspaceOption.target?.kind === 'base'
+            ? t(`发送时从 ${taskWorkspaceOption.target.sha.slice(0, 8)} 创建独立工作区，未提交的改动不会带入。工具访问权限不变。`,
+              `Sending creates a worktree from ${taskWorkspaceOption.target.sha.slice(0, 8)} without uncommitted changes. Tool permissions stay the same.`)
+            : t('发送时从当前提交创建独立工作区，未提交的改动不会带入。工具访问权限不变。',
+              'Sending creates a worktree from the current commit without uncommitted changes. Tool permissions stay the same.')}
         </p>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
         {!isMini && !savedReading && !queuedMessages.length && (taskWorkspaceOption || composerBadge) &&
-          <ComposerWorkspace key={panelOwner} language={data.preferences.language} branch={composerBadge?.branch}
+          <ComposerWorkspace key={`${panelOwner}:${activeGitProject}`} language={data.preferences.language} branch={composerBadge?.branch}
             option={taskWorkspaceOption} disabled={!bridge || loading || preparingFirstSend}
             onInspect={() => openGitWorkbench()}/>}
         <span className="composer-prepare-announcement" role="status">{preparingFirstSend ? preparationLabel : ''}</span>

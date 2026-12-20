@@ -83,6 +83,91 @@ test('parallel task worktrees start at the source commit and isolate normal subp
   assert.equal(await readFile(join(project, 'untracked.txt'), 'utf8'), 'user-owned\n');
 });
 
+test('choices read local branches and eligible registered worktrees without writing Git or profile data', async t => {
+  const { git, project, profile, root, service } = await fixture(t);
+  const head = git(project, 'rev-parse', 'HEAD');
+  const ordinary = join(root, 'ordinary checkout');
+  const missing = join(root, 'missing checkout');
+  const detached = join(root, 'detached checkout');
+  git(project, 'branch', 'topic/branch');
+  git(project, 'tag', 'not-a-branch');
+  git(project, 'update-ref', 'refs/remotes/origin/remote-only', head);
+  git(project, 'worktree', 'add', ordinary, 'topic/branch');
+  git(project, 'worktree', 'add', '-b', 'missing-branch', missing);
+  git(project, 'worktree', 'add', '--detach', detached, head);
+  await rename(missing, join(root, 'retained checkout'));
+  const registration = git(ordinary, 'rev-parse', '--absolute-git-dir');
+  const protectedFiles = [join(project, '.git', 'index'), join(registration, 'index'),
+    join(ordinary, '.git'), join(registration, 'gitdir')];
+  const before = await Promise.all(protectedFiles.map(path => readFile(path)));
+  const registered = git(project, 'worktree', 'list', '--porcelain');
+
+  const { branches, worktrees } = await service.choices(project);
+  assert.deepEqual(branches, ['main', 'missing-branch', 'topic/branch'].map(name => ({ name, sha: head })));
+  assert.equal(worktrees.length, 1);
+  const [selected] = worktrees;
+  assert.equal(selected.path, ordinary);
+  assert.equal(selected.branch, 'topic/branch');
+  assert.ok(selected.identity);
+  await service.verifyChoice(project, selected);
+  await assert.rejects(service.verifyChoice(project, { ...selected, identity: 'forged' }), /selected worktree changed/);
+  await assert.rejects(service.verifyChoice(project, { ...selected, path: project }), /selected worktree changed/);
+  assert.deepEqual(await readdir(profile), []);
+  assert.deepEqual(await Promise.all(protectedFiles.map(path => readFile(path))), before);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), registered);
+
+  const task = await service.create(project);
+  assert.deepEqual((await service.choices(project)).worktrees, [selected]);
+  await assert.rejects(service.verifyChoice(project, { ...selected, path: task.path, branch: task.branch }), /selected worktree changed/);
+  git(ordinary, 'switch', '-c', 'ordinary-new-branch');
+  await assert.rejects(service.verifyChoice(project, selected), /selected worktree changed/);
+  assert.deepEqual((await service.choices(project)).worktrees, [{ ...selected, branch: 'ordinary-new-branch' }]);
+});
+
+test('ordinary worktree choices reject replaced directories and redirected registrations', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const ordinary = join(root, 'ordinary checkout');
+  git(project, 'worktree', 'add', '-b', 'ordinary', ordinary);
+  const [selected] = (await service.choices(project)).worktrees;
+  const registration = git(ordinary, 'rev-parse', '--absolute-git-dir');
+  const marker = await readFile(join(ordinary, '.git'));
+  const retained = join(root, 'retained ordinary checkout');
+  await rename(ordinary, retained);
+  await mkdir(ordinary);
+  await writeFile(join(ordinary, '.git'), marker);
+  await assert.rejects(service.verifyChoice(project, selected), /selected worktree changed/);
+
+  const backlink = join(registration, 'gitdir');
+  await writeFile(backlink, `${join(retained, '.git')}\n`);
+  await assert.rejects(service.verifyChoice(project, selected), /selected worktree changed/);
+  assert.deepEqual((await service.choices(project)).worktrees.map(choice => choice.path), [retained]);
+  await writeFile(backlink, `${join(project, '.git')}\n`);
+  assert.deepEqual((await service.choices(project)).worktrees, []);
+});
+
+test('task creation uses exactly the selected local branch commit and rejects invalid or stale selections', async t => {
+  const { git, project, service } = await fixture(t);
+  const before = git(project, 'rev-parse', 'HEAD');
+  git(project, 'branch', 'topic/base');
+  git(project, 'tag', 'tag-only');
+  git(project, '-c', 'user.name=Desktop Fixture', '-c', 'user.email=desktop@example.invalid',
+    'commit', '--allow-empty', '-m', 'advance main');
+  const head = git(project, 'rev-parse', 'HEAD');
+  const base = (await service.choices(project)).branches.find(branch => branch.name === 'topic/base')!;
+  assert.deepEqual(base, { name: 'topic/base', sha: before });
+  const selected = await service.create(project, base);
+  const fallback = await service.create(project);
+  assert.equal(git(selected.path, 'rev-parse', 'HEAD'), before);
+  assert.equal(git(fallback.path, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(project, 'symbolic-ref', '--short', 'HEAD'), 'main');
+  git(project, 'branch', '-f', 'topic/base', head);
+  const registered = git(project, 'worktree', 'list', '--porcelain');
+  for (const candidate of [base, { name: 'main', sha: before }, { name: 'tag-only', sha: before },
+    { name: 'topic/base~1', sha: before }, { name: 'refs/heads/main', sha: head }, { name: 'main', sha: 'HEAD' }])
+    await assert.rejects(service.create(project, candidate), /selected local branch changed|Invalid task workspace base branch/);
+  assert.equal(git(project, 'worktree', 'list', '--porcelain'), registered);
+});
+
 test('bindings are atomic, exclusive, durable and never redirect a mismatched session', async t => {
   const { project, profile, service, git } = await fixture(t);
   const [first, second] = await Promise.all([service.create(project), service.create(project)]);

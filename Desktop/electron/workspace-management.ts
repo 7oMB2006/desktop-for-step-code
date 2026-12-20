@@ -42,8 +42,10 @@ export function relocatedWorkspace(path: string, preferences: Preferences, sessi
 }
 
 export function forgetSessionWorkspace(preferences: Preferences, id: string) {
-  if (preferences.workspaceSessionProjects?.[id] === undefined && preferences.workspaceSessionRedirects?.[id] === undefined)
+  if (preferences.workspaceSessionProjects?.[id] === undefined && preferences.workspaceSessionRedirects?.[id] === undefined
+    && preferences.workspaceSessionWorktrees?.[id] === undefined)
     return false;
+  delete preferences.workspaceSessionWorktrees?.[id];
   delete preferences.workspaceSessionProjects?.[id];
   delete preferences.workspaceSessionRedirects?.[id];
   return true;
@@ -57,7 +59,10 @@ export function moveSessionToWorkspace(preferences: Preferences, session: Pick<S
   if (!session.id || !session.path) throw new Error('Save this conversation before moving it');
   const owner = sessionProject(preferences, session.id, session.workspacePath ?? session.cwd, platform);
   if (owner && workspaceKey(owner, platform) === key) throw new Error('Conversation is already in this project');
+  const linked = preferences.workspaceSessionWorktrees && { ...preferences.workspaceSessionWorktrees };
+  if (linked) delete linked[session.id];
   return { ...preferences,
+    ...(linked ? { workspaceSessionWorktrees: linked } : {}),
     workspaceSessionProjects: { ...preferences.workspaceSessionProjects, [session.id]: registered },
     workspaceSessionRedirects: { ...preferences.workspaceSessionRedirects, [session.id]: projectSourceFolders(preferences, registered, platform).primary },
     collapsedWorkspaces: preferences.collapsedWorkspaces?.filter(value => value !== key) };

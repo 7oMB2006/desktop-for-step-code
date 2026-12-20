@@ -109,8 +109,15 @@ export interface TaskWorkspaceInfo { project: string; path: string; branch: stri
 export interface Preferences {
   workspaceSourceFolders?: Record<string, import('./project-source-folders').ProjectSourceFolders>;
   workspaceSessionProjects?: Record<string, string | null>;
+  workspaceSessionWorktrees?: Record<string, { project: string; path: string; identity: string }>;
 }
-export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
+export type DraftWorkspaceChoices = {
+  branches: { name: string; sha: string }[];
+  worktrees: { path: string; branch: string; identity: string }[];
+};
+export type DraftWorkspaceTarget = ({ kind: 'existing' } & DraftWorkspaceChoices['worktrees'][number])
+  | ({ kind: 'base' } & DraftWorkspaceChoices['branches'][number]);
+export interface Snapshot { draftTaskWorkspace?: boolean; draftWorkspaceTarget?: DraftWorkspaceTarget; taskWorkspace?: TaskWorkspaceInfo; projectPath?: string }
 export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
@@ -365,7 +372,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   editProjectSources(project: string): Promise<import('./project-source-folders').ProjectSourceEditorState>;
   chooseProjectSourceFolder(editId: string): Promise<string | null>;
   saveProjectSources(editId: string, folders: import('./project-source-folders').ProjectSourceFolders): Promise<Preferences>;
-  setDraftTaskWorkspace(draftId: string, isolated: boolean): Promise<Snapshot>;
+  draftWorkspaceChoices(draftId: string): Promise<DraftWorkspaceChoices>;
+  setDraftTaskWorkspace(draftId: string, isolated: boolean, target?: DraftWorkspaceTarget): Promise<Snapshot>;
   createDraftSession(draftId: string): Promise<Snapshot>;
   sessionStartup(runtimeId: string, sessionId: string): Promise<RuntimeState['desktopStartup']>;
   newIndependentSession(): Promise<Snapshot>;

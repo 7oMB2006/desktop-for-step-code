@@ -1,5 +1,5 @@
 import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type ComponentPropsWithoutRef } from 'react';
-import { AlertCircle, ArrowLeft, ClipboardCheck, FolderOpen, Pencil, Plug, Plus, RefreshCw, Server, ShieldCheck, Trash2, Unplug, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ClipboardCheck, Folder, FolderOpen, Globe, Pencil, Plug, Plus, RefreshCw, Settings2, ShieldCheck, Trash2, Unplug, X } from 'lucide-react';
 import { ComposerAction, ComposerFrame, ConversationShell } from './ConversationFrame';
 import { ComposerContextBar } from './ComposerContextBar';
 import { ConversationScrollThumb } from './ConversationScrollThumb';
@@ -9,7 +9,6 @@ import { PermissionPicker } from './PermissionPicker';
 import { AttentionHighlight } from './AttentionHighlight';
 import type { SshWorkbench } from './ssh-workbench';
 import { createPortal } from 'react-dom';
-import { Folder, Settings2 } from 'lucide-react';
 import { SshDeviceSetup } from './SshDeviceSetup';
 import { ComposerInput } from './ComposerInput';
 import { CommandCatalog } from './CommandReference';
@@ -303,8 +302,16 @@ function SshConversation({ workbench, active, language, interfaceSettings, contr
   </div>;
 }
 
-function RemoteProject({ workspace, host, project, active, query, show, language }: {
+export function RemoteFolderIcon({ expanded = false, size = 15 }: { expanded?: boolean; size?: number }) {
+  const Icon = expanded ? FolderOpen : Folder;
+  return <span className="ssh-folder-icon" aria-hidden="true" style={{ width: size, height: size }}>
+    <Icon size={size}/><Globe size={Math.round(size * .6)} strokeWidth={2.4}/>
+  </span>;
+}
+
+function RemoteProject({ workspace, host, project, active, query, show, language, status, manage }: {
   workspace: Workspace; host: SshHost; project: SshCatalog[number]; active: boolean; query: string; show: () => void; language: Language;
+  status: string; manage: () => void;
 }) {
   const [closed, close] = useState(false);
   const [limit, setLimit] = useState(5);
@@ -315,13 +322,21 @@ function RemoteProject({ workspace, host, project, active, query, show, language
   const expanded = !closed || Boolean(query);
   const matches = project.sessions.filter(item => `${host.label} ${project.name} ${item.name}`.toLowerCase().includes(query));
   if (query && !matches.length) return null;
+  const count = project.sessions.length;
+  const description = `${host.label} · ${t(`${count} 个会话`, `${count} ${count === 1 ? 'session' : 'sessions'}`)}\n${status}\n${project.cwd}`;
+  const manageLabel = t(`管理远端设备 ${host.label}`, `Manage remote device ${host.label}`);
   return <section className="workspace-group" data-ssh-project={project.id} aria-label={`${host.label}: ${project.cwd}`}>
     <div className={`workspace-heading${current ? ' current' : ''}`}>
-      <button className="workspace-toggle" aria-expanded={expanded} title={project.cwd} onClick={() => close(!closed)}>
-        {expanded ? <FolderOpen size={15}/> : <Folder size={15}/>}<span>{project.name}</span>
+      <button className="workspace-toggle" type="button" aria-expanded={expanded} aria-description={description}
+        data-tooltip={`${project.name}\n${description}`} data-tooltip-side="right"
+        aria-disabled={!!query || undefined} onClick={() => { if (!query) close(!closed); }}>
+        <RemoteFolderIcon expanded={expanded}/><span>{project.name}</span>
       </button>
+      <button className="ssh-project-host" type="button" aria-label={manageLabel} aria-description={status}
+        data-tooltip={`${manageLabel} · ${status}\n${host.username}@${host.hostname}:${host.port}`} data-tooltip-side="right"
+        onClick={manage}><span>{host.label}</span></button>
       <ToolButton label={t(`在 ${host.label} 的 ${project.name} 新建会话`, `New session in ${host.label}: ${project.name}`)}
-        disabled={!device?.connection || workspace.opening} onClick={() => { close(false); show(); void workspace.open(undefined, route); }}>
+        disabled={!device?.connection || device.stale || workspace.opening} onClick={() => { close(false); show(); void workspace.open(undefined, route); }}>
         <Plus size={15}/></ToolButton>
     </div>
     <div className="workspace-disclosure" aria-hidden={!expanded} inert={!expanded}><div className="workspace-sessions">
@@ -378,20 +393,26 @@ export function SshWorkspace({ bridge, workbench, active, language, interfaceSet
   return <FileOpeningContext.Provider value={workbench.files}><CommandCatalog.Provider value={emptyCommands}><SessionReferenceTitles.Provider value={undefined}>
     {sidebar && createPortal(workspace.hosts.map(item => {
       const device = workspace.devices.get(item.id);
-      const online = Boolean(device?.connection);
+      const phase = device?.connecting || device?.retry ? 'connecting' : device?.error ? 'error'
+        : device?.connection ? device.stale ? 'connecting' : 'online' : 'offline';
+      const deviceStatus = phase === 'connecting' ? lang('连接中', 'Connecting') : phase === 'error' ? lang('需检查', 'Check connection')
+        : phase === 'online' ? lang('已连接', 'Connected') : lang('离线', 'Offline');
+      const manage = (projectId?: string) => {
+        show();
+        if (!projectId) workspace.selectHost(item.id);
+        else if (route.hostId !== item.id || route.projectId !== projectId) workspace.navigate({ hostId: item.id, projectId });
+        workbench.manage();
+      };
       if (filter && !device?.catalog?.some(row => row.sessions.some(session =>
         `${item.label} ${row.name} ${session.name}`.toLowerCase().includes(filter)))) return null;
-      return <div key={item.id} className="ssh-device" data-ssh-device={item.id}>
-        <div className="workspace-heading">
-          <button className="workspace-toggle" type="button" title={`${item.username}@${item.hostname}:${item.port}`}
-            onClick={() => { show(); workspace.selectHost(item.id); setManaging(true); }}>
-            <Server size={15}/><span>{item.label}</span>
-            <small data-online={online && !device?.error}>{device?.connecting || device?.retry ? lang('连接中', 'Connecting')
-              : device?.error ? lang('需检查', 'Check') : online ? lang('在线', 'Online') : lang('离线', 'Offline')}</small>
+      return <div key={item.id} className="ssh-device" data-ssh-device={item.id} data-connection={phase}>
+        {!device?.catalog?.length && <div className="workspace-heading">
+          <button className="workspace-toggle" type="button" data-tooltip={`${item.username}@${item.hostname}:${item.port}`} onClick={() => manage()}>
+            <Globe size={15}/><span>{item.label}</span><small>{deviceStatus}</small>
           </button>
-        </div>
+        </div>}
         {device?.catalog?.map(row => <RemoteProject key={row.id} workspace={workspace} host={item} active={active}
-          project={row} query={filter} show={show} language={language}/>)}
+          project={row} query={filter} show={show} language={language} status={deviceStatus} manage={() => manage(row.id)}/>)}
       </div>;
     }), sidebar)}
     <section className="ssh-workspace" id="ssh-workspace" aria-label={lang('SSH 工作区', 'SSH workspace')}>
@@ -454,7 +475,7 @@ export function SshWorkspace({ bridge, workbench, active, language, interfaceSet
       <div className="ssh-body">
         {project && route.sessionId ? <SshConversation key={workspace.scope} workbench={workbench} active={active} controls={chat && controls}
           language={language} interfaceSettings={interfaceSettings} newSession={newSession}/> : <div className="ssh-empty">
-          <Server size={28}/><h2>{!connected ? lang('SSH 主机', 'SSH hosts') : !project ? lang('远端项目', 'Remote projects') : lang('远端会话', 'Remote sessions')}</h2>
+          {project ? <RemoteFolderIcon size={28} expanded/> : <Globe size={28}/>}<h2>{!connected ? lang('SSH 主机', 'SSH hosts') : !project ? lang('远端项目', 'Remote projects') : lang('远端会话', 'Remote sessions')}</h2>
           {!connected ? <button type="button" disabled={connecting} onClick={host ? () => void workspace.connect() : () => setEditor('new')}>
             {host ? <Plug size={15}/> : <Plus size={15}/>}
             {host ? lang('连接到所选主机', 'Connect to selected host') : lang('添加主机', 'Add host')}

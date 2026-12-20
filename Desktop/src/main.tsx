@@ -11,7 +11,7 @@ import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-vie
 import { captureDiagramQuote, findQuotedDiagram, type OpenConversationImage } from './ConversationMedia';
 import { revealFocusedTextField } from './form-focus';
 import { RemoteAccessPanel } from './RemoteAccessPanel';
-import { SshWorkspace } from './SshWorkspace';
+import { RemoteFolderIcon, SshWorkspace } from './SshWorkspace';
 import { sshRailTools, useSshWorkbench } from './ssh-workbench';
 import { SshWorkspaceTools } from './SshWorkspaceTools';
 import { sshTurnBusy } from './ssh-workspace-state';
@@ -19,7 +19,7 @@ import { Link2 } from 'lucide-react';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Server, Zap } from 'lucide-react';
+import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
 import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -3411,7 +3411,7 @@ function App() {
           disabled={!bridge} open={remoteOpen} onClick={() => remoteOpen ? setRemoteOpen(false) : openRemote()}/>
         {sshBridge && <button ref={sshEntry} type="button" className="icon-button remote-entry" data-testid="ssh-workspace-entry"
           aria-label={t('SSH 工作区', 'SSH workspace')} data-tooltip={t('SSH 工作区', 'SSH workspace')}
-          aria-controls="ssh-workspace" aria-pressed={sshOpen} onClick={sshOpen ? closeSsh : openSsh}><Server size={17}/></button>}
+          aria-controls="ssh-workspace" aria-pressed={sshOpen} onClick={sshOpen ? closeSsh : openSsh}><RemoteFolderIcon size={17} expanded={sshOpen}/></button>}
       </div><div className="connection remote-footer-status"><span><i className={connected ? 'online' : ''}/>{sshOpen ? t('本机 · ', 'Local: ') : ''}{connected ? t('Step Code 已连接', 'Step Code connected') : loading ? t('连接中', 'Connecting') : t('未连接', 'Disconnected')}</span>
         <small>{appUpdate?.currentVersion ? `v${appUpdate.currentVersion}` : ''}</small></div></div>
     </aside>}

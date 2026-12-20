@@ -7,10 +7,29 @@
   min-height: 48px; border-bottom: 1px solid var(--border);
 }
 .ssh-navigation[hidden] { display: none; }
-.ssh-device { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 5px; }
 .workspace-tree:has(.ssh-device .session-row) > :is(.session-search-status, .list-empty) { display: none; }
-.ssh-device > .workspace-heading small[data-online=true] { color: var(--green); }
-.ssh-device .workspace-group { padding-left: 8px; }
+.ssh-device[data-connection=online] { --ssh-indicator: var(--green); }
+.ssh-device[data-connection=offline] { --ssh-indicator: var(--muted); }
+.ssh-device[data-connection=connecting] { --ssh-indicator: var(--primary); }
+.ssh-device[data-connection=error] { --ssh-indicator: var(--danger); }
+.ssh-device > .workspace-heading :is(svg, small) { color: var(--ssh-indicator); }
+.ssh-device > .workspace-heading small { flex: none; }
+.workspace-toggle > .ssh-folder-icon, .ssh-folder-icon {
+  position: relative; display: inline-flex; flex: none; overflow: visible;
+}
+.ssh-folder-icon > .lucide-globe {
+  position: absolute; right: -2px; bottom: -2px; border-radius: 50%; color: var(--ssh-indicator, var(--green));
+  background: var(--side); box-shadow: 0 0 0 1px var(--side);
+}
+.ssh-device .workspace-group .workspace-toggle { flex-basis: auto; padding-right: 0; }
+.ssh-project-host {
+  flex: 0 4 auto; min-width: min(52px, 30%); max-width: clamp(52px, 100% - 140px, 42%); justify-content: end;
+  min-height: 28px; padding: 4px 3px; border: 0;
+  background: transparent; font-size: calc(11px + var(--ui-delta, 0px)); color: var(--muted);
+}
+.ssh-project-host span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ssh-project-host:is(:hover, :focus-visible) { color: var(--ink); }
+.ssh-device[data-connection=error] .ssh-project-host { color: var(--danger); }
 .ssh-device .session-activity.waiting { background: var(--primary); }
 .ssh-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); min-width: 0; }
 .ssh-host-editor fieldset > button { margin-bottom: 12px; }

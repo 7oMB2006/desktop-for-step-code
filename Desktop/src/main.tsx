@@ -30,7 +30,8 @@ import { reviewActive, reviewErrorText } from './completion-review';
 import { planExecutionResponses } from './plan-execution';
 import { PlanExecution } from './PlanExecution';
 import { PlanReview } from './PlanReview';
-import { ClipboardCheck, SlidersHorizontal } from 'lucide-react';
+import { ClipboardCheck, GitFork, SlidersHorizontal } from 'lucide-react';
+import { TaskWorktreeManager } from './TaskWorktreeManager';
 import { QuestionReview } from './QuestionReview';
 import { QuestionContext } from './QuestionTool';
 import { questionnaire, type QuestionDraft } from './questionnaire';
@@ -216,7 +217,7 @@ import type { QuitReviewState } from './quit-confirmation';
 const bridge = window.desktop;
 const isMini = bridge?.surface === 'mini';
 document.documentElement.dataset.windowSurface = bridge?.surface ?? 'main';
-type UtilityView = 'usage' | 'tasks' | 'device-storage';
+type UtilityView = 'usage' | 'tasks' | 'device-storage' | { project: string; trigger?: HTMLElement };
 registerPluginThemes(window.desktopTheme?.themePacks ?? []);
 // Seed the placeholder with the main-process-resolved theme so the first React
 // write matches the bootstrap instead of flipping to a system guess before the
@@ -519,6 +520,11 @@ function App() {
   const [utilityView, setUtilityView] = useState<UtilityView | null>(null);
   const [storageFocusRequest, setStorageFocusRequest] = useState(0);
   const utilityViewOpen = utilityView !== null;
+  const worktreeView = utilityView && typeof utilityView === 'object' ? utilityView : null;
+  useEffect(() => {
+    if (worktreeView && !data.preferences.workspaces.some(path => workspaceKey(path) === workspaceKey(worktreeView.project)))
+      setUtilityView(null);
+  }, [worktreeView, data.preferences.workspaces]);
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
@@ -990,6 +996,10 @@ function App() {
   const [renameSaving, setRenameSaving] = useState(false);
   const renameLock = useRef(false);
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(null);
+  const projectMenu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (contextMenu?.type === 'workspace') projectMenu.current?.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true });
+  }, [contextMenu]);
   const closeSessionContext = (restoreFocus: boolean) => {
     const trigger = contextMenu?.trigger;
     setContextMenu(null);
@@ -1601,13 +1611,13 @@ function App() {
     // Include events that arrived between the navigation snapshot and its paint.
     if (succeeded) void run(refresh);
   };
-  const navigateSession = async (session: Session, cronRuntimeId?: string) => {
+  const navigateSession = async (session: Session, cronRuntimeId?: string, keepUtility = false) => {
     setSitesOpen(false);
     setRemoteOpen(false);
     setPluginsOpen(false);
     setFulltextOpen(false);
     setSearchLocation(undefined);
-    setUtilityView(null);
+    if (!keepUtility) setUtilityView(null);
     if (!cronRuntimeId) setScheduledOpen(false);
     if (!bridge || switching.current && !navigationPending.current) return false;
     if (!cronRuntimeId && !navigationPending.current && session.id === view.current.sessionId && data.status === 'connected') return true;
@@ -3361,7 +3371,20 @@ function App() {
         return template ? { ...defaults, prBody: template.body, source: template.path } : defaults;
       }}
       onClose={closeGitHubWorkspace} onSettings={() => { closeGitHubWorkspace(); selectSettingsTab('github'); void openSettings(); }}/>}
-    {contextMenu?.type === 'workspace' && <div className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}>
+    {contextMenu?.type === 'workspace' && <div ref={projectMenu} className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === 'Escape') {
+          event.preventDefault(); event.stopPropagation(); setContextMenu(null); contextMenu.trigger?.focus({ preventScroll: true });
+          return;
+        }
+        if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')];
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        event.preventDefault();
+        items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+          : (index + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length]?.focus();
+      }}>
       <button role="menuitem" disabled={!bridge || loading || Boolean(navigationTarget)} onClick={() => {
         setEditProject({ path: contextMenu.id, trigger: contextMenu.trigger });
         setContextMenu(null);
@@ -3380,6 +3403,9 @@ function App() {
           setContextMenu(null); void setPreference({ pinnedWorkspaces: next });
         }}>{pinnedWorkspaces.has(workspaceKey(contextMenu.id)) ? <PinOff size={15}/> : <Pin size={15}/>}
           {pinnedWorkspaces.has(workspaceKey(contextMenu.id)) ? t('取消置顶', 'Unpin project') : t('置顶项目', 'Pin project')}</button>
+        <button role="menuitem" disabled={!bridge || loading || isMini} onClick={() => {
+          setContextMenu(null); openUtilityView({ project: contextMenu.id, trigger: contextMenu.trigger });
+        }}><GitFork size={15}/>{t('工作树', 'Worktrees')}</button>
         <button role="menuitem" onClick={() => { const path = contextMenu.id; setContextMenu(null); void run(() => bridge!.openWorkspaceFolder(path)); }}><FolderOpen size={15}/>{t('在资源管理器中打开', 'Open in Explorer')}</button>
         <button role="menuitem" disabled={!bridge || loading} onClick={() => { const path = contextMenu.id; setContextMenu(null); void repairProject(path); }}><FolderOpen size={15}/>{t('重新定位目录…', 'Locate folder...')}</button>
         <div className="context-separator"/>
@@ -3579,6 +3605,24 @@ function App() {
       {utilityView === 'tasks' && <RuntimeTasksView language={data.preferences.language} onBack={() => setUtilityView(null)} currentRuntimeId={data.runtimeId}
         onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/>}
       {utilityView === 'usage' && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUtilityView(null)}/>}
+      {worktreeView && bridge && <TaskWorktreeManager key={worktreeView.project} project={worktreeView.project}
+        projectName={workspaceTitle(worktreeView.project)} language={data.preferences.language}
+        onClose={() => {
+          setUtilityView(null);
+          const opener = worktreeView.trigger;
+          (opener?.isConnected && !opener.closest('[inert], [hidden]') && opener.getClientRects().length
+            ? opener : document.querySelector<HTMLButtonElement>('.window-sidebar-toggle'))?.focus({ preventScroll: true });
+        }}
+        onOpen={async (id, path, current) => {
+          const matches = (session: Session) => session.id === id && workspaceKey(session.cwd) === workspaceKey(path);
+          const session = latestData.current.sessions.find(matches) ?? (await bridge.sessions()).find(matches);
+          if (!current()) return;
+          if (!session || !await navigateSession(session, undefined, true)) throw new Error('Task session unavailable');
+          if (!current()) return;
+          setUtilityView(null);
+          requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(
+            `.session-row[data-reorder-id="${CSS.escape(id)}"] > button`)?.focus({ preventScroll: true }));
+        }}/>}
       {utilityView === 'device-storage' && <DeviceStoragePanel language={data.preferences.language}
         focusRequest={storageFocusRequest} onBack={() => setUtilityView(null)} onManagePlugins={() => openPlugins()}/>}
       <div className="main-content" style={utilityViewOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || utilityViewOpen}>

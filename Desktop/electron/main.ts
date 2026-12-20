@@ -218,7 +218,7 @@ import type { FileTarget, FileDestination, FileOpenResult, FileOpeningOptions } 
 import type { BrowserAction } from '../src/contracts';
 import { conversationEntries } from '../src/conversation-presentation';
 import { turnChanges } from '../src/turn-changes';
-import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
+import type { DraftModelUpdate, Message, Model, PermissionPreset, Preferences, ProjectTaskWorktree, Session, SessionReadingResult, SessionSelectionPreview, Snapshot } from '../src/contracts';
 import { SessionHistoryReaders, historyProcessRunner } from './session-history-readers';
 import { assertReadingBudget } from './session-reading-budget';
 import { validateSidebarPreferences } from '../src/sidebar-order';
@@ -3147,6 +3147,46 @@ function cachedSessions(): Session[] {
     if (worker.mobileProposal && worker.state?.sessionId) sessions.delete(worker.state.sessionId);
   return [...sessions.values()];
 }
+function registeredTaskWorktreeProject(project: string) {
+  const registered = preferences.workspaces.find(path => pathKey(path) === pathKey(project));
+  if (!registered) throw new Error('Unknown workspace');
+  return registered;
+}
+const taskWorktreeReads = new Map<string, Promise<ProjectTaskWorktree[]>>();
+function projectTaskWorktrees(project: string) {
+  const key = pathKey(project);
+  const current = taskWorktreeReads.get(key);
+  if (current) return current;
+  const pending = readProjectTaskWorktrees(project).finally(() => taskWorktreeReads.delete(key));
+  taskWorktreeReads.set(key, pending);
+  return pending;
+}
+async function readProjectTaskWorktrees(project: string): Promise<ProjectTaskWorktree[]> {
+  const entries = await taskWorkspaces.inventory(project);
+  registeredTaskWorktreeProject(project);
+  if (!entries.length) return [];
+  const cached = new Map(cachedSessions().map(session => [session.id, session]));
+  const needsHistory = entries.some(({ sessionId }) => !cached.has(sessionId));
+  const list = needsHistory ? await listSessions().catch(() => undefined) : undefined;
+  registeredTaskWorktreeProject(project);
+  const sessions = list ? new Map(list.map(session => [session.id, session])) : cached;
+  const workers = new Map([...runtimes.workers.values()].filter(worker => worker.state?.sessionId)
+    .map(worker => [worker.state!.sessionId!, worker]));
+  return entries.map(({ sessionId, workspace, git }) => {
+    const record = sessions.get(sessionId);
+    const session = record && pathKey(record.cwd) === pathKey(workspace.path) ? record : undefined;
+    const runtime = workers.get(sessionId);
+    const worker = runtime && pathKey(runtime.cwd) === pathKey(workspace.path) ? runtime : undefined;
+    const connected = worker?.status === 'connected';
+    const activity = !worker ? 'not-open' : !connected ? 'unknown' : worker.pendingUI.size ? 'waiting'
+      : runtimes.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive ? 'running' : 'idle';
+    return {
+      sessionId, path: workspace.path, branch: workspace.branch, activity, git,
+      session: connected || session?.path && existsSync(session.path) ? 'available' : !needsHistory || list ? 'missing' : 'unknown',
+      title: worker?.state?.sessionName || session?.name || (worker && firstUserText(worker.messages)) || session?.firstMessage || undefined,
+    };
+  });
+}
 function remoteSessions() {
   return cachedSessions().filter(session => !isChildSession(session.id) && !isTaskWorktreePath(session.cwd)
     && !preferences.archivedSessionIds?.includes(session.id))
@@ -5039,6 +5079,28 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const error = await shell.openPath(directory);
       if (error) throw new Error(error);
       return null;
+    }
+    case 'projectTaskWorktrees': {
+      if (surface !== 'main' || args.length !== 1 || !taskCurrent()) throw new Error('task:unavailable');
+      await startup;
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      const entries = await projectTaskWorktrees(registeredTaskWorktreeProject(text(args[0], 2048)));
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      return entries;
+    }
+    case 'openProjectTaskWorktreeFolder': {
+      if (surface !== 'main' || args.length !== 2 || !taskCurrent()) throw new Error('task:unavailable');
+      await startup;
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      const project = registeredTaskWorktreeProject(text(args[0], 2048));
+      const task = await taskWorkspaces.find(text(args[1], 300));
+      if (!task || pathKey(task.project) !== pathKey(project)) throw new Error('Task worktree does not belong to this project');
+      await taskWorkspaces.verify(task);
+      registeredTaskWorktreeProject(project);
+      if (!taskCurrent()) throw new Error('task:unavailable');
+      const error = await shell.openPath(task.path);
+      if (error) throw new Error(error);
+      return;
     }
     case 'openTaskWorkspaceFolder': {
       const id = text(args[0], 300);
@@ -7865,6 +7927,7 @@ else app.whenReady().then(async () => {
       const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech'].includes(method);
       if (method === 'beginSiteDraft' && (settingsMutation || undoBusy || providerApplication)) throw new Error('Shared settings operation in progress');
       if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage',
+        'projectTaskWorktrees', 'openProjectTaskWorktreeFolder',
         'runtimeTasks', 'runtimeTaskAction', 'managedTaskAction', 'retryProviderSettings', 'clm', 'clmAction', 'saveProvider', 'deleteProvider'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
         await applyProviderSettings();
         if (shared && (settingsMutation || speechSaving || capabilityGate.active || !capabilityService.available))

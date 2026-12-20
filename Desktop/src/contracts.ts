@@ -98,6 +98,13 @@ export interface Snapshot { themePacks?: import('./theme-packs').ThemePack[] }
 export interface Snapshot { customBackground?: import('./custom-background').CustomBackgroundState }
 export interface Snapshot { providerApplyFailed?: boolean; providerUpdate?: import('./runtime-tasks').ProviderUpdate }
 export interface Snapshot { restartRemoteNotRestored?: boolean }
+export interface ProjectTaskWorktree extends Pick<TaskWorkspaceInfo, 'path' | 'branch'> {
+  sessionId: string;
+  title?: string;
+  session: 'available' | 'missing' | 'unknown';
+  activity: 'running' | 'waiting' | 'idle' | 'not-open' | 'unknown';
+  git: { state: 'ready'; dirty: boolean; uniqueCommits: number } | { state: 'unavailable' };
+}
 export interface TaskWorkspaceInfo { project: string; path: string; branch: string }
 export interface Preferences {
   workspaceSourceFolders?: Record<string, import('./project-source-folders').ProjectSourceFolders>;
@@ -363,6 +370,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   sessionStartup(runtimeId: string, sessionId: string): Promise<RuntimeState['desktopStartup']>;
   newIndependentSession(): Promise<Snapshot>;
   openSessionFolder(): Promise<void>;
+  projectTaskWorktrees(project: string): Promise<ProjectTaskWorktree[]>;
+  openProjectTaskWorktreeFolder(project: string, sessionId: string): Promise<void>;
   openTaskWorkspaceFolder(sessionId: string): Promise<void>;
   openWorkspaceFolder(path: string): Promise<void>;
   chooseWorkspace(): Promise<Snapshot | null>;

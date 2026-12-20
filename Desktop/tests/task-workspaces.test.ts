@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -158,6 +158,98 @@ test('task Hooks stay closed until durable binding and verify anew after transpo
   await rename(join(task.gitDirectory, 'gitdir'), join(task.gitDirectory, 'gitdir.original'));
   await writeFile(join(task.gitDirectory, 'gitdir'), join(project, '.git'));
   await assert.rejects(reopened.verify(worker), /registration changed/);
+});
+
+test('inventory reports bound worktrees, local changes and commits unique relative to the current project HEAD', async t => {
+  const { git, project, profile, root, service } = await fixture(t);
+  const { project: otherProject } = await fixture(t);
+  assert.deepEqual(await service.inventory(project), []);
+  const [clean, staged, unstaged, untracked, other] = await Promise.all([
+    service.create(project), service.create(project), service.create(project), service.create(project), service.create(otherProject),
+  ]);
+  for (const [sessionId, workspace] of [['clean', clean], ['staged', staged], ['unstaged', unstaged],
+    ['untracked', untracked], ['other', other]] as const)
+    await service.bind(sessionId, workspace, workspace.path);
+  await service.create(project);
+  git(project, 'worktree', 'add', '--detach', join(root, 'external checkout'), 'HEAD');
+
+  const author = ['-c', 'user.name=Desktop Fixture', '-c', 'user.email=desktop@example.invalid'];
+  git(clean.path, ...author, 'commit', '--allow-empty', '-m', 'first task commit');
+  git(clean.path, ...author, 'commit', '--allow-empty', '-m', 'second task commit');
+  git(project, ...author, 'commit', '--allow-empty', '-m', 'independent project commit');
+  await writeFile(join(staged.path, 'index.txt'), 'staged\n');
+  git(staged.path, 'add', '--', 'index.txt');
+  await writeFile(join(unstaged.path, 'shared.txt'), 'unstaged\n');
+  await writeFile(join(untracked.path, 'new file.txt'), 'untracked\n');
+  await utimes(join(clean.path, 'shared.txt'), 946684800, 946684800);
+
+  const protectedFiles = [join(profile, 'task-worktrees', '.session-bindings.json'), join(project, '.git', 'index'),
+    ...[clean, staged, unstaged, untracked].map(workspace => join(workspace.gitDirectory, 'index'))];
+  const before = await Promise.all(protectedFiles.map(path => readFile(path)));
+  const reopened = new TaskWorkspaces(profile);
+  assert.deepEqual(await reopened.inventory(project), [
+    { sessionId: 'clean', workspace: clean, git: { state: 'ready', dirty: false, uniqueCommits: 2 } },
+    { sessionId: 'staged', workspace: staged, git: { state: 'ready', dirty: true, uniqueCommits: 0 } },
+    { sessionId: 'unstaged', workspace: unstaged, git: { state: 'ready', dirty: true, uniqueCommits: 0 } },
+    { sessionId: 'untracked', workspace: untracked, git: { state: 'ready', dirty: true, uniqueCommits: 0 } },
+  ]);
+  assert.deepEqual(await reopened.inventory(otherProject), [
+    { sessionId: 'other', workspace: other, git: { state: 'ready', dirty: false, uniqueCommits: 0 } },
+  ]);
+  assert.deepEqual(await Promise.all(protectedFiles.map(path => readFile(path))), before);
+  git(project, ...author, 'merge', '--no-ff', '-m', 'integrate task', clean.branch);
+  assert.deepEqual((await reopened.inventory(project))[0].git, { state: 'ready', dirty: false, uniqueCommits: 0 });
+});
+
+test('inventory reports staged gitlink changes without comparing submodule worktrees', async t => {
+  const { git, project, service } = await fixture(t);
+  const before = git(project, 'rev-parse', 'HEAD');
+  const author = ['-c', 'user.name=Desktop Fixture', '-c', 'user.email=desktop@example.invalid'];
+  git(project, ...author, 'commit', '--allow-empty', '-m', 'next submodule revision');
+  const after = git(project, 'rev-parse', 'HEAD');
+  // A gitlink does not need a submodule checkout to test the superproject index.
+  git(project, 'update-index', '--add', '--cacheinfo', `160000,${before},nested`);
+  git(project, ...author, 'commit', '-m', 'record initial gitlink');
+  const workspace = await service.create(project);
+  await service.bind('gitlink', workspace, workspace.path);
+  assert.deepEqual((await service.inventory(project))[0].git, { state: 'ready', dirty: false, uniqueCommits: 0 });
+  git(workspace.path, 'update-index', '--cacheinfo', `160000,${after},nested`);
+  assert.equal(git(workspace.path, 'status', '--porcelain=v1', '--ignore-submodules=all'), '');
+  const index = join(workspace.gitDirectory, 'index');
+  const staged = await readFile(index);
+  assert.deepEqual((await service.inventory(project))[0].git, { state: 'ready', dirty: true, uniqueCommits: 0 });
+  assert.deepEqual(await readFile(index), staged);
+});
+
+test('inventory retains unavailable associations and does not recreate missing Git controls', async t => {
+  const { git, project, profile, root, service } = await fixture(t);
+  const [missing, moved, ready] = await Promise.all([service.create(project), service.create(project), service.create(project)]);
+  await service.bind('missing', missing, missing.path);
+  await service.bind('moved', moved, moved.path);
+  await service.bind('ready', ready, ready.path);
+  await rename(missing.path, join(root, 'retained checkout'));
+  git(moved.path, 'switch', '-c', 'no-longer-on-task-branch');
+  const unavailable = { state: 'unavailable' };
+  const inventory = [
+    { sessionId: 'missing', workspace: missing, git: unavailable },
+    { sessionId: 'moved', workspace: moved, git: unavailable },
+    { sessionId: 'ready', workspace: ready, git: { state: 'ready', dirty: false, uniqueCommits: 0 } },
+  ];
+  assert.deepEqual(await service.inventory(project), inventory);
+
+  const included = join(root, 'outside git config');
+  await writeFile(included, '');
+  git(project, 'config', 'extensions.worktreeConfig', 'true');
+  git(project, 'config', '--worktree', 'include.path', included);
+  const allUnavailable = inventory.map(entry => ({ ...entry, git: unavailable }));
+  assert.deepEqual(await service.inventory(project), allUnavailable);
+  git(project, 'config', '--worktree', '--unset', 'include.path');
+  assert.deepEqual(await service.inventory(project), inventory);
+
+  const controls = join(profile, 'task-worktrees', '.git-options-disabled');
+  await unlink(controls);
+  assert.deepEqual(await service.inventory(project), allUnavailable);
+  await assert.rejects(readFile(controls), { code: 'ENOENT' });
 });
 
 test('rejects ineligible source paths without mutating a project', async t => {

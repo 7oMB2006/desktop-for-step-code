@@ -218,7 +218,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         onContextMenu={event => {
           event.preventDefault();
           actions.context({ type: 'workspace', id: group.path, x: Math.max(8, Math.min(event.clientX, innerWidth - 206)),
-            y: Math.max(8, Math.min(event.clientY, innerHeight - 230)),
+            y: Math.max(8, Math.min(event.clientY, innerHeight - 270)),
             trigger: event.currentTarget.querySelector<HTMLButtonElement>('.workspace-toggle') ?? undefined });
         }}>
         <button className="workspace-toggle" aria-label={title(group.path)} aria-expanded={expanded}
@@ -241,7 +241,7 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         <IconButton title={t('更多操作', 'More actions')} aria-haspopup="menu" onClick={event => {
           const rect = event.currentTarget.getBoundingClientRect();
           actions.context({ type: 'workspace', id: group.path, x: Math.min(rect.right, innerWidth - 206),
-            y: Math.min(rect.bottom, innerHeight - 230), trigger: event.currentTarget });
+            y: Math.max(8, Math.min(rect.bottom, innerHeight - 270)), trigger: event.currentTarget });
         }}><MoreHorizontal size={15}/></IconButton>
       </div>
       <div className="workspace-disclosure" aria-hidden={!expanded} inert={!expanded}>

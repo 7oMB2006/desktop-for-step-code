@@ -332,6 +332,28 @@ try {
     const picker = page.getByRole('dialog', { name: '选择项目', exact: true });
     await picker.getByRole('button', { name, exact: true }).click();
   };
+  const projectHeading = path => page.getByRole('region', { name: path, exact: true }).locator('.workspace-heading');
+  const projectMenu = path => projectHeading(path).getByRole('button', { name: '更多操作', exact: true });
+  const manager = () => page.locator('.task-worktree-manager');
+  const managerRow = id => manager().locator(`.task-worktree-manager-row[data-session-id=${JSON.stringify(id)}]`);
+  const openManager = async (path, captureEntry = false) => {
+    await projectHeading(path).hover();
+    await projectMenu(path).click();
+    const menuItem = page.locator('.sidebar-context[role="menu"]').getByRole('menuitem', { name: '工作树', exact: true });
+    if (captureEntry) {
+      await menuItem.waitFor();
+      try {
+        await page.screenshot({ path: 'test-results/task-worktree-manager-entry.png', animations: 'disabled', timeout: 5000 });
+      } catch (error) { console.warn(`Supplemental worktree menu screenshot unavailable (${error.name}).`); }
+    }
+    await menuItem.click();
+    await manager().getByRole('heading', { name: '工作树', exact: true }).waitFor();
+  };
+  const closeManager = () => manager().getByRole('button', { name: '返回会话', exact: true }).click();
+  const managerClosed = async path => {
+    await manager().waitFor({ state: 'hidden' });
+    await projectMenu(path).and(page.locator(':focus')).waitFor();
+  };
   const trustRequired = () => page.getByRole('alert').filter({ hasText: '请先通过 /trust 信任此项目，再创建独立工作区。' });
 
   phase = 'rejecting a registered untrusted project';
@@ -453,6 +475,14 @@ try {
   await state(page, value => lanes.every(lane => value.runtimes?.some(item =>
     item.runtimeId === lane.runtimeId && item.status === 'running')), 'both native tasks running at once');
 
+  phase = 'reading both concurrently running worktrees from the project menu';
+  await openManager(project);
+  for (const lane of lanes) {
+    await managerRow(lane.sessionId).locator('.task-worktree-manager-activity[data-state="running"]').waitFor();
+  }
+  await closeManager();
+  await managerClosed(project);
+
   phase = 'editing the original worktree while both tasks await their tool calls';
   assert.deepEqual(await sourceState(), before);
   await writeFile(join(project, shared), concurrentSourceEdit);
@@ -571,6 +601,133 @@ try {
     }
     await review.getByRole('button', { name: '关闭变更', exact: true }).click();
   }
+
+  phase = 'checking project manager scope, dirty files and unique commits';
+  git(alpha.workspace.path, 'add', '--', shared);
+  git(alpha.workspace.path, '-c', 'user.name=Task Fixture', '-c', 'user.email=task-fixture@example.invalid',
+    'commit', '-m', 'Alpha unique task commit');
+  const extra = 'manager-untracked.txt';
+  await writeFile(join(alpha.workspace.path, extra), 'alpha untracked after the commit\n');
+  const gitState = async (cwd, files) => ({
+    head: git(cwd, 'rev-parse', 'HEAD'),
+    branch: git(cwd, 'branch', '--show-current'),
+    headFile: await readFile(git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'HEAD')),
+    index: await readFile(git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index')),
+    status: gitBytes(cwd, 'status', '--porcelain=v1', '-z'),
+    files: await Promise.all(files.map(file => readFile(join(cwd, file)))),
+  });
+  const managerGitState = () => Promise.all([
+    ...[project, untrusted].map(async path => ({
+      refs: gitBytes(path, 'for-each-ref', '--format=%(refname) %(objectname)'),
+      worktrees: gitBytes(path, 'worktree', 'list', '--porcelain'),
+      checkout: await gitState(path, path === project ? originalFiles : [shared, 'staged.txt']),
+    })),
+    gitState(alpha.workspace.path, [shared, 'staged.txt', extra]),
+    gitState(bravo.workspace.path, [shared, 'staged.txt']),
+    readFile(join(taskRoot, '.session-bindings.json')),
+  ]);
+  const gitBeforeManager = await managerGitState();
+  const newProjectDraft = async () => {
+    await projectHeading(project).hover();
+    await projectHeading(project).getByRole('button', { name: '在 Task fixture project 新建会话', exact: true }).click();
+    return state(page, value => value.draftId && value.preferences.workspace === project, 'project draft for manager navigation');
+  };
+  const managerDraft = await newProjectDraft();
+  const draftComposer = page.getByRole('textbox', { name: '消息', exact: true });
+  const draftText = 'Unsent draft retained by the worktree manager';
+  await draftComposer.fill(draftText);
+  const requestsBeforeManager = modelRequests;
+  const inventory = path => page.evaluate(project => window.desktop.projectTaskWorktrees(project), path);
+  const assertDraftReturned = async path => {
+    await managerClosed(path);
+    await state(page, value => value.draftId === managerDraft.draftId && value.preferences.workspace === project,
+      'the same draft after closing the worktree manager');
+    await draftComposer.waitFor();
+    assert.equal(await draftComposer.evaluate(element => element.value), draftText);
+  };
+
+  await openManager(project, true);
+  const rows = manager().locator('.task-worktree-manager-row');
+  for (const [lane, uniqueCommits] of [[alpha, 1], [bravo, 0]]) {
+    const row = managerRow(lane.sessionId);
+    await row.getByText(lane.workspace.branch, { exact: true }).waitFor();
+    await row.getByText(lane.workspace.path, { exact: true }).waitFor();
+    const gitStatus = row.locator('.task-worktree-manager-git[data-state="dirty"]');
+    await gitStatus.getByText('有未提交改动', { exact: true }).waitFor();
+    await gitStatus.getByText(`${uniqueCommits} 个提交不在项目 HEAD`, { exact: true }).waitFor();
+    assert.equal(await row.locator('.task-worktree-manager-open-session').isEnabled(), true);
+  }
+  assert.equal(await rows.count(), 2);
+  const items = await inventory(project);
+  assert.deepEqual(items.map(item => item.sessionId).sort(), lanes.map(lane => lane.sessionId).sort());
+  for (const [lane, uniqueCommits] of [[alpha, 1], [bravo, 0]]) {
+    const item = items.find(item => item.sessionId === lane.sessionId);
+    assert.equal(item.path, lane.workspace.path);
+    assert.equal(item.branch, lane.workspace.branch);
+    assert.equal(item.session, 'available');
+    assert.deepEqual(item.git, { state: 'ready', dirty: true, uniqueCommits });
+  }
+  await manager().locator('.task-worktree-manager-refresh').click();
+  await manager().locator('.task-worktree-manager-refresh:not([aria-disabled="true"])').waitFor();
+  assert.equal(await rows.count(), 2);
+  assert.equal(await manager().locator('.task-worktree-manager-error').count(), 0);
+  await page.mouse.move(8, 8);
+  await page.screenshot({ path: 'test-results/task-worktree-manager.png', animations: 'disabled', timeout: 5000 });
+
+  phase = 'revealing a verified task path without changing the draft';
+  const revealedFolders = () => app.evaluate(({ app }) => app.taskFixtureReveals);
+  const priorReveals = await revealedFolders();
+  await assert.rejects(page.evaluate(({ project, sessionId }) => window.desktop.openProjectTaskWorktreeFolder(project, sessionId),
+    { project: untrusted, sessionId: alpha.sessionId }));
+  assert.deepEqual(await revealedFolders(), priorReveals, 'A different project cannot reveal this task path');
+  await managerRow(alpha.sessionId).locator('.task-worktree-manager-open-folder').click();
+  await wait(async () => (await revealedFolders()).length > priorReveals.length, 'manager folder handed to Electron shell');
+  assert.deepEqual(await revealedFolders(), [...priorReveals, alpha.workspace.path]);
+  await closeManager();
+  await assertDraftReturned(project);
+
+  phase = 'returning the original draft and focus from an empty project manager';
+  await openManager(untrusted);
+  await manager().locator('.task-worktree-manager-empty').waitFor();
+  assert.equal(await rows.count(), 0);
+  assert.deepEqual(await inventory(untrusted), []);
+  await page.keyboard.press('Escape');
+  await assertDraftReturned(untrusted);
+
+  const openBravoFromManager = async () => {
+    const openSession = managerRow(bravo.sessionId).locator('.task-worktree-manager-open-session');
+    assert.equal(await openSession.isEnabled(), true);
+    await openSession.click();
+    await manager().waitFor({ state: 'hidden' });
+    const opened = await state(page, value => value.state?.sessionId === bravo.sessionId && value.taskWorkspace,
+      'Bravo session selected from the worktree manager');
+    assert.deepEqual(opened.taskWorkspace, bravo.workspace);
+  };
+  phase = 'opening the existing Bravo conversation without any Git write';
+  await openManager(project);
+  await openBravoFromManager();
+
+  phase = 'opening the existing Bravo conversation when the project HEAD is unavailable';
+  await newProjectDraft();
+  const projectHeadRef = git(project, 'symbolic-ref', '--quiet', 'HEAD');
+  const bravoHead = git(bravo.workspace.path, 'rev-parse', '--verify', 'HEAD^{commit}');
+  try {
+    git(project, 'symbolic-ref', 'HEAD', `refs/heads/dfsc-fixture-unborn-${randomUUID()}`);
+    assert.throws(() => git(project, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'), { status: 1 });
+    assert.equal(git(bravo.workspace.path, 'rev-parse', '--verify', 'HEAD^{commit}'), bravoHead);
+    await openManager(project);
+    await managerRow(bravo.sessionId).locator('.task-worktree-manager-git[data-state="unavailable"]')
+      .getByText('Git 状态不可用', { exact: true }).waitFor();
+    const unavailable = (await inventory(project)).find(item => item.sessionId === bravo.sessionId);
+    assert.equal(unavailable?.session, 'available');
+    assert.deepEqual(unavailable.git, { state: 'unavailable' });
+    await openBravoFromManager();
+  } finally {
+    git(project, 'symbolic-ref', 'HEAD', projectHeadRef);
+  }
+  assert.deepEqual(await managerGitState(), gitBeforeManager, 'Inventory, refresh, reveal and navigation must preserve Git and checkout data');
+  assert.equal(modelRequests, requestsBeforeManager, 'Manager actions must not prompt the model');
+
   assert.deepEqual(await sourceState(), editedSource);
   assert.deepEqual(rendererErrors, []);
   assert.deepEqual(fixtureErrors, []);
@@ -581,10 +738,12 @@ try {
     committedBaselineVerified: true, simultaneousSourceEditPreserved: true,
     failedStartupInjected: true, failedStartupRetryReusedWorktree: true, retainedWorktreeErrorShowsPath: true,
     untrustedRejected: true, revokedTrustRejected: true, restoredTaskWorktrees: true, actualFolderReveal: true, taskDiffsVerified: true,
+    managerProjectScope: true, managerActivity: true, managerDirtyAndUniqueCommits: true, managerDraftAndFocusRestored: true,
+    managerFolderAndSessionOpened: true, managerSessionWhenGitUnavailable: true, managerReadOnly: true,
     replacedWorktreeRejected, directoryTextVisibleBesideReview: true, screenshotCaptured,
     tasks: lanes.map(lane => ({ label: lane.label, id: lane.sessionId, ...lane.workspace })),
   }, null, 2) + '\n');
-  console.log('Task worktree acceptance passed: committed baselines, two concurrent native edits, unrelated source edit preserved, stop/restart retention and task changes.');
+  console.log('Task worktree acceptance passed: committed baselines, concurrent native edits, stop/restart retention, and read-only worktree management.');
   if (replacedWorktreeRejected) console.log('Cold sidebar reopen rejected the replaced worktree before spawning a worker or calling the model.');
 } catch (error) {
   acceptanceFailed = true;

@@ -13,6 +13,7 @@ const fileIdentity = /^\d+:\d+$/u;
 const limit = 4 * 1024 * 1024;
 const disabledOptions = '.git-options-disabled';
 const managedDirectory = 'task-worktrees';
+const inventoryWorkers = 3;
 const gitEnvironmentKeys = /^(?:path|pathext|systemroot|systemdrive|windir|comspec|tmp|tmpdir|temp)$/iu;
 
 export type TaskWorkspace = Readonly<{
@@ -26,6 +27,10 @@ export type TaskWorkspace = Readonly<{
 }>;
 
 type Binding = { sessionId: string; workspace: TaskWorkspace };
+export type TaskWorkspaceInventoryEntry = Readonly<Binding & {
+  git: { state: 'ready'; dirty: boolean; uniqueCommits: number } | { state: 'unavailable' };
+}>;
+
 type Git = (cwd: string, ...args: string[]) => Promise<string>;
 
 const key = (path: string) => normalizedWorkspaceKey(path, process.platform);
@@ -358,6 +363,58 @@ export class TaskWorkspaces {
     if (!root) return new Map();
     await this.writing.catch(() => {});
     return new Map((await this.read(root)).map(binding => [binding.sessionId, Object.freeze(binding.workspace)]));
+  }
+
+  async inventory(project: string): Promise<TaskWorkspaceInventoryEntry[]> {
+    const root = await this.root();
+    if (!root) return [];
+    await this.writing.catch(() => {});
+    const bindings = (await this.read(root)).filter(({ workspace }) => same(project, workspace.project));
+    if (!bindings.length) return [];
+
+    const entries: TaskWorkspaceInventoryEntry[] = bindings.map(binding => ({ ...binding, git: { state: 'unavailable' } }));
+    const git = gitIn(root, limit, 10_000);
+    const source = bindings[0].workspace.project;
+    const common = join(source, '.git');
+    let base: string;
+    let projectGitIdentity: string;
+    try {
+      await regularFile(join(root, disabledOptions), 0);
+      await directoryIdentity(source);
+      projectGitIdentity = await directoryIdentity(common);
+      if (!bindings.some(({ workspace }) => workspace.projectGitIdentity === projectGitIdentity)
+        || await existingPath(join(common, 'commondir'))) return entries;
+      await assertLocalConfig(git, root, common);
+      await assertLocalGitData(source, common);
+      base = (await git(source, `--git-dir=${common}`, `--work-tree=${source}`, 'rev-parse', '--verify', 'HEAD^{commit}')).trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(base) || await directoryIdentity(common) !== projectGitIdentity) return entries;
+    } catch { return entries; }
+
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(inventoryWorkers, entries.length) }, async () => {
+      while (next < bindings.length) {
+        const index = next++;
+        const binding = bindings[index];
+        if (binding.workspace.projectGitIdentity !== projectGitIdentity) continue;
+        try {
+          await this.verifyAt(root, binding.workspace, git);
+          const { path } = binding.workspace;
+          // Skip submodule worktrees; the cached diff still checks staged parent gitlinks.
+          const status = await git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=normal',
+            '--ignore-submodules=all', '--no-renames', '--no-show-stash');
+          const dirty = status.length > 0 || await git(path, 'diff', '--cached', '--quiet', '--no-ext-diff', '--no-textconv',
+            '--no-renames', '--ignore-submodules=dirty', 'HEAD', '--').then(() => false, error => {
+            if (error instanceof GitFailure && error.code === 1) return true;
+            throw error;
+          });
+          const count = (await git(path, 'rev-list', '--count', `${base}..HEAD`, '--')).trim();
+          const uniqueCommits = Number(count);
+          if (/^\d+$/u.test(count) && Number.isSafeInteger(uniqueCommits))
+            entries[index] = { ...binding, git: { state: 'ready', dirty, uniqueCommits } };
+        } catch { /* Keep the recorded association visible when its repository cannot be queried. */ }
+      }
+    }));
+    return entries;
   }
 
   async find(sessionId: string, cwd?: string): Promise<TaskWorkspace | undefined> {

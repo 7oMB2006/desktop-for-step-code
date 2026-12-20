@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, GitCommitHorizontal, GitPullRequest, RotateCw } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitPullRequest, RotateCw } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery,
@@ -227,21 +227,34 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
   const detail = useQuery(props, { kind: 'pull', number: selected.number, headSha: selected.headSha });
   const [run, setRun] = useState<GitHubRun>();
   const [section, setSection] = useState<'checks' | 'reviews' | 'description'>('checks');
+  const [showChecks, setShowChecks] = useState(false);
   const pull = detail.value?.pull;
   const requiredChecks = pull && requiredChecksForHead(detail.value?.requiredChecks, pull.headSha);
+  const items = detail.value?.checks.items ?? [];
+  const failed = items.filter(item => checkRank(item) === 0).length;
+  const running = items.filter(item => !item.conclusion && ['pending', 'queued', 'in_progress'].includes(item.status)).length;
+  const summarize = pull?.state === 'open' && requiredChecks?.state === 'failed' && items.length > 0 && !detail.value?.checksUnavailable;
   const chooseRun = (next: GitHubRun) => setRun(current => current?.id === next.id && current.attempt === next.attempt ? undefined : next);
-  return <section className="github-stack" aria-label={t('PR 详情', 'Pull request details')}>
-    <div className="github-row">{props.back}<h3 className="github-grow">{pull ? <GitHubLink url={pull.url}>#{pull.number} {pull.title}</GitHubLink> : `#${selected.number}`}</h3>
+  const mergeLabels: Record<string, string> = {
+    blocked: t('暂不能合并', 'Merge blocked'), dirty: t('有合并冲突', 'Merge conflicts'),
+    behind: t('落后于目标分支', 'Behind base branch'), clean: t('无冲突', 'No conflicts'),
+    unstable: t('检查异常', 'Checks not passing'), unknown: t('合并状态未知', 'Merge state unknown'),
+    draft: t('草稿', 'Draft'),
+  };
+  return <section className="github-stack github-pr-detail" aria-label={t('PR 详情', 'Pull request details')}>
+    <div className="github-row">{props.back}<h3 className="github-grow">{pull ? <GitHubLink url={pull.url}>{pull.title} <span className="github-muted">#{pull.number}</span></GitHubLink> : `#${selected.number}`}</h3>
       {pull && <span className="github-route"><GitPullRequest size={14}/>{pullState(pull, t)}</span>}
       <RefreshButton t={t} disabled={detail.loading || disabled} onClick={() => { setRun(undefined); detail.reload(); }}/></div>
     <ReadFeedback reading={detail} t={t}/>
     {detail.value && pull && <>
       <div className="github-route">
-        <code>{pull.headRepository && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={14}/><code>{pull.baseRef}</code>
-        <code className="github-muted" title={pull.headSha}>{pull.headSha.slice(0, 8)}</code>
-        <span className="github-muted">{t('合并状态', 'Merge state')} · {pull.mergeableState || t('暂无', 'Unavailable')}</span>
+        <code>{pull.headRepository && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={15}/><code>{pull.baseRef}</code>
+        <span className="github-muted" title={pull.headSha}><GitCommitHorizontal size={14}/> {pull.headSha.slice(0, 8)}</span>
+        {pull.state === 'open' && <span className="github-muted" title={pull.mergeableState}>
+          {mergeLabels[pull.mergeableState || 'unknown'] ?? pull.mergeableState}
+        </span>}
       </div>
-      <nav className="git-workbench-tabs" aria-label={t('PR 内容', 'PR sections')}>
+      <nav className="git-workbench-tabs github-pr-sections" aria-label={t('PR 内容', 'PR sections')}>
         {([['checks', t('检查与工作流', 'Checks and workflows')], ['reviews', t('评审记录', 'Review history')],
           ['description', t('说明', 'Description')]] as const).map(([id, label]) =>
           <button type="button" key={id} aria-current={section === id ? 'page' : undefined} onClick={() => setSection(id)}>{label}</button>)}
@@ -258,10 +271,17 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
         </section>}
       <div hidden={section !== 'checks'} className="github-stack">
         <section className="github-stack" aria-label={t('当前 head 的检查', 'Checks for the current head')}>
-          {pull.state === 'open' && requiredChecks && <GitHubRequiredChecksView requiredChecks={requiredChecks} t={t}/>}
-          <h4>{t('当前提交的检查', 'Checks for the current head')}</h4>
+          {pull.state === 'open' && requiredChecks && <GitHubRequiredChecksView compact requiredChecks={requiredChecks} t={t}/>}
+          {summarize ? <button type="button" className="github-source github-all-checks" aria-expanded={showChecks}
+            onClick={() => setShowChecks(!showChecks)}>
+            <strong>{t('当前提交的检查', 'Checks for the current head')}</strong>
+            <span>{t(`已读取 ${items.length} 项`, `${items.length} loaded`)}</span>
+            {failed > 0 && <span>{t(`${failed} 项失败`, `${failed} failed`)}</span>}
+            {running > 0 && <span>{t(`${running} 项进行中`, `${running} in progress`)}</span>}
+            <DisclosureChevron/>
+          </button> : <h4>{t('当前提交的检查', 'Checks for the current head')}</h4>}
           {detail.value.checksUnavailable && <p className="github-error">{gitHubError(detail.value.checksUnavailable, t)}</p>}
-          {!detail.value.checksUnavailable && <GitHubChecks checks={detail.value.checks.items} t={t}/>}
+          {!detail.value.checksUnavailable && (!summarize || showChecks) && <GitHubChecks checks={items} t={t}/>}
           {!detail.value.checks.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看完整检查', 'See all checks on GitHub')}</GitHubLink>}
           {detail.value.statusesUnavailable && <p className="github-error">{gitHubError(detail.value.statusesUnavailable, t)}</p>}
           {detail.value.statuses && <>
@@ -269,12 +289,13 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
             <GitHubChecks checks={detail.value.statuses.items} t={t}/>
           </>}
         </section>
-      <section className="github-stack github-section" aria-label="GitHub Actions">
+      <section className="github-stack" aria-label="GitHub Actions">
         <h4>GitHub Actions</h4>
         {detail.value.actionsUnavailable && <p className="github-error">{gitHubError(detail.value.actionsUnavailable, t)}</p>}
         {!detail.value.actionsUnavailable && detail.value.actions.items.length === 0 && <p className="github-muted">{t('此 head 暂无工作流运行。', 'No workflow runs returned for this head.')}</p>}
-        <ul className="github-item-list">{detail.value.actions.items.map(item => <li key={item.id} className="github-row">
-          <span className="github-grow">{item.name} · {item.status}{item.conclusion ? ` · ${item.conclusion}` : ''} · {t(`尝试 ${item.attempt}`, `Attempt ${item.attempt}`)}</span>
+        <ul className="github-item-list">{orderedChecks(detail.value.actions.items).map(item => <li key={item.id} className="github-row">
+          <CheckRow check={item} t={t}/>
+          <span className="github-muted">{t(`第 ${item.attempt} 次运行`, `Attempt ${item.attempt}`)}</span>
           <button type="button" className="github-button" aria-expanded={run?.id === item.id && run.attempt === item.attempt} onClick={() => chooseRun(item)}>{t('查看任务', 'View jobs')}</button>
         </li>)}</ul>
         {!detail.value.actions.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部工作流运行', 'See all workflow runs on GitHub')}</GitHubLink>}
@@ -287,10 +308,50 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
   </section>;
 }
 
+function checkRank(check: GitHubCheck) {
+  const result = check.conclusion || check.status;
+  if (['failure', 'error', 'timed_out', 'action_required', 'startup_failure'].includes(result)) return 0;
+  return result === 'success' ? 2 : 1;
+}
+
+function orderedChecks<T extends GitHubCheck>(checks: T[]) {
+  return [...checks].sort((a, b) => checkRank(a) - checkRank(b));
+}
+
+function CheckRow({ check, t }: { check: GitHubCheck; t: GitHubTranslate }) {
+  const labels: Record<string, string> = {
+    success: t('通过', 'Passed'), failure: t('失败', 'Failed'), error: t('错误', 'Error'),
+    timed_out: t('超时', 'Timed out'), action_required: t('需要处理', 'Action required'),
+    startup_failure: t('启动失败', 'Startup failed'), cancelled: t('已取消', 'Cancelled'),
+    skipped: t('已跳过', 'Skipped'), neutral: t('中性', 'Neutral'), completed: t('已完成', 'Completed'),
+    pending: t('等待中', 'Pending'), queued: t('排队中', 'Queued'), in_progress: t('运行中', 'Running'),
+  };
+  const result = check.conclusion || check.status;
+  const rank = checkRank(check);
+  const Icon = rank === 0 ? CircleX : rank === 2 ? CircleCheck
+    : ['pending', 'queued', 'in_progress'].includes(result) ? Clock3 : CircleDashed;
+  return <>
+    <Icon size={15} className="github-check-icon" data-rank={rank}/>
+    <span className="github-grow">{check.name}</span>
+    <span className="github-check-label" data-rank={rank} title={[check.status, check.conclusion].filter(Boolean).join(' · ')}>
+      {labels[result] ?? result}
+    </span>
+  </>;
+}
+
 export function GitHubChecks({ checks, t }: { checks: GitHubCheck[]; t: GitHubTranslate }) {
-  return checks.length ? <ul className="github-item-list">{checks.map(check => <li key={check.id}>
-    {check.name} · {check.status}{check.conclusion ? ` · ${check.conclusion}` : ''}
-  </li>)}</ul> : <p className="github-muted">{t('暂无检查记录。', 'No checks returned.')}</p>;
+  const [expanded, setExpanded] = useState(false);
+  const passed = checks.filter(check => checkRank(check) === 2).length;
+  const fold = passed >= 3;
+  const visible = orderedChecks(checks).filter(check => !fold || expanded || checkRank(check) !== 2);
+  return checks.length ? <div>
+    {!!visible.length && <ul className="github-item-list">{visible.map(check => <li className="github-row" key={check.id}>
+      <CheckRow check={check} t={t}/>
+    </li>)}</ul>}
+    {fold && <button type="button" className="github-source" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <CircleCheck size={14}/>{t(`${passed} 项已通过`, `${passed} passed`)}<DisclosureChevron/>
+    </button>}
+  </div> : <p className="github-muted">{t('暂无检查记录。', 'No checks returned.')}</p>;
 }
 
 function GitHubJobs(props: GitHubFormProps & { pull: GitHubPull; run: GitHubRun }) {

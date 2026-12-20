@@ -38,9 +38,9 @@ try {
       requiredState: 'failed', includeMergeProof: true };
     globalThis.githubWorkspaceFixture = fixture;
     const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
-    const pull = { ...issue, number: 8, title: 'Fixture pull', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
+    const pull = { ...issue, number: 8, title: 'Restore workspace selection after restart', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
       headRef: 'feature', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
-    const run = { id: 5, name: 'CI fixture', status: 'completed', conclusion: 'failure', attempt: 3 };
+    const run = { id: 5, name: 'Desktop CI', status: 'completed', conclusion: 'failure', attempt: 3 };
     const job = { id: 7, name: 'Exact fixture job', status: 'completed', conclusion: 'failure', runId: run.id, attempt: run.attempt, headSha: head,
       steps: [{ name: 'Fixture step', status: 'completed', conclusion: 'failure' }] };
     const release = { id: 12, tag: 'v1.0.0', title: 'Fixture release', body: 'Fixture release notes', draft: true, prerelease: false,
@@ -48,7 +48,11 @@ try {
     const list = items => ({ items, complete: true });
     const requiredChecks = () => ({
       state: fixture.requiredState, headSha: head, evaluatedSha: head,
-      checks: fixture.requiredState === 'none' ? [] : [{ name: 'Required fixture check', integrationId: 21, state: fixture.requiredState }],
+      checks: fixture.requiredState === 'none' ? [] : [
+        { name: 'TypeScript', integrationId: 21, state: 'passing' },
+        { name: 'Plugin compatibility', integrationId: 21, state: 'passing' },
+        { name: 'Windows build', integrationId: 21, state: fixture.requiredState },
+      ],
       ...(fixture.requiredState === 'unverified' ? { reason: 'FORBIDDEN' } : {}),
     });
     const pushFixtureStatus = () => window.webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
@@ -82,7 +86,11 @@ try {
         if (query.kind === 'issues') return list([issue]);
         if (query.kind === 'pulls') return list([pull]);
         if (query.kind === 'pull' && query.number === pull.number) return {
-          pull, reviews: list([]), checks: list([{ id: 2, name: 'Exact head fixture', status: 'completed', conclusion: 'failure' }]), actions: list([run]),
+          pull, reviews: list([]), checks: list([
+            ...['TypeScript', 'Plugin compatibility', 'Lint'].map((name, i) => ({ id: i + 3, name, status: 'completed', conclusion: 'success' })),
+            { id: 1, name: 'macOS build', status: 'in_progress' },
+            { id: 2, name: 'Windows build', status: 'completed', conclusion: 'failure' },
+          ]), actions: list([run]),
           requiredChecks: requiredChecks(),
         };
         if (query.kind === 'jobs' && query.headSha === head && query.runId === run.id && query.attempt === run.attempt) return list([job]);
@@ -199,8 +207,22 @@ try {
   await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
   await workspace.getByLabel('PR number', { exact: true }).fill('8');
   await workspace.getByRole('button', { name: 'Look up PR' }).click();
-  await workspace.getByText('Exact head fixture · completed · failure').waitFor();
-  await workspace.getByText('0/1 passed', { exact: true }).waitFor();
+  const requirements = workspace.getByRole('region', { name: 'Required merge checks' });
+  await requirements.getByText('2/3 passed', { exact: true }).waitFor();
+  const checks = workspace.getByRole('region', { name: 'Checks for the current head' });
+  const summary = checks.getByRole('button', { name: /Checks for the current head.*1 failed.*1 in progress/ });
+  await summary.click();
+  const rows = checks.locator(':scope > div .github-item-list > li');
+  assert.deepEqual(await rows.locator('.github-grow').allTextContents(), ['Windows build', 'macOS build']);
+  await checks.getByRole('button', { name: '3 passed' }).click();
+  assert.equal(await rows.count(), 5);
+  await checks.getByRole('button', { name: '3 passed' }).click();
+  await summary.click();
+  assert.equal(await checks.getByText('Windows build', { exact: true }).count(), 1);
+  await requirements.getByRole('button', { name: '2 passed' }).click();
+  assert.equal(await requirements.getByRole('listitem').count(), 3);
+  await requirements.getByRole('button', { name: '2 passed' }).click();
+  assert.equal(await requirements.getByText(head, { exact: true }).count(), 0);
   await capture('checks');
   assert.equal(await workspace.getByLabel('Base branch', { exact: true }).isVisible(), false);
   await workspace.getByRole('button', { name: 'Review history', exact: true }).click();
@@ -217,12 +239,11 @@ try {
 
   phase = 'required checks and merge preview';
   const pr = workspace.getByRole('region', { name: 'Pull request details' });
-  const requirements = pr.getByRole('region', { name: 'Required merge checks' });
   const options = pr.getByRole('button', { name: 'Merge options', exact: true });
   const previewMerge = pr.getByRole('button', { name: 'Preview write', exact: true });
   const refresh = pr.getByRole('button', { name: 'Refresh', exact: true }).first();
   for (const [state, label, allowed] of [
-    ['failed', 'Required checks failed', false],
+    ['failed', '1 required check failed. Merge blocked.', false],
     ['pending', 'Required checks are queued, running, or awaiting results', false],
     ['unverified', 'Required checks could not be verified', false],
     ['none', 'No required checks are configured for the base branch', true],
@@ -231,6 +252,8 @@ try {
     await app.evaluate((_electron, state) => { globalThis.githubWorkspaceFixture.requiredState = state; }, state);
     await refresh.click();
     await requirements.getByText(label, { exact: true }).waitFor();
+    const sources = requirements.getByRole('button', { name: 'Check sources' });
+    if (await sources.getAttribute('aria-expanded') === 'false') await sources.click();
     await requirements.getByText(head, { exact: true }).waitFor();
     await options.click();
     assert.equal(await previewMerge.count(), allowed ? 1 : 0);
@@ -244,10 +267,10 @@ try {
   await previewMerge.click();
   const reviewChecks = preview.getByRole('region', { name: 'Required merge checks' });
   await reviewChecks.getByText('Required checks passed for this head', { exact: true }).waitFor();
-  const passedCheck = reviewChecks.getByRole('listitem').filter({ hasText: 'Required fixture check' });
+  const passedCheck = reviewChecks.getByRole('listitem').filter({ hasText: 'Windows build' });
   await passedCheck.getByText('GitHub App #21', { exact: true }).waitFor();
   await passedCheck.getByText('Passed', { exact: true }).waitFor();
-  await reviewChecks.getByText('1/1 passed', { exact: true }).waitFor();
+  await reviewChecks.getByText('3/3 passed', { exact: true }).waitFor();
   await preview.getByRole('button', { name: 'Open confirmation' }).click();
   await workspace.getByText('· Cancelled', { exact: false }).waitFor();
   calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);

@@ -8,7 +8,7 @@ import { settleLayout } from './settle-layout.mjs';
 
 const example = fileURLToPath(new URL('../../examples/community/text-workbench/', import.meta.url));
 const toolLabels = {
-  summary: 'Summary', context: 'Context', btw: 'Side question', review: 'Changes', terminal: 'Terminal',
+  summary: 'Summary', context: 'Context', btw: 'Side question', review: 'Changes', git: 'Git workbench', terminal: 'Terminal',
   browser: 'Browser', file: 'File preview', subagent: 'Subagents', turns: 'Conversation navigation',
 };
 const defaults = Object.values(toolLabels);

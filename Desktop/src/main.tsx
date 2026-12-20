@@ -604,15 +604,22 @@ function App() {
   const [gitGuidance, setGitGuidance] = useState<{ path: string; value: GitRepositoryGuidance }>();
   const [gitBadge, setGitBadge] = useState<{ path: string; branch: string | null; count: number }>();
   const [gitWidth, setGitWidth] = useState<'standard' | 'wide'>('standard');
-  const activeGitProject = !data.independent && data.preferences.workspace
-    ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(data.preferences.workspace!))
+  const selectedProject = data.taskWorkspace?.project ?? data.projectPath ?? data.preferences.workspace;
+  const activeGitProject = !data.independent && selectedProject
+    ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(selectedProject))
     : undefined;
-  const gitPath = gitProject ?? activeGitProject;
-  const gitScope = useMemo<Extract<GitWorkbenchScope, { kind: 'project' }> | undefined>(() => gitPath ? { kind: 'project', path: gitPath }
-    : undefined, [gitPath]);
-  const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => gitPath ? { workspace: gitPath,
+  const railGitPath = data.taskWorkspace?.path ?? activeGitProject;
+  const railGitScope = useMemo<GitWorkbenchScope | undefined>(() => data.taskWorkspace
+    ? data.runtimeId && !data.draftId ? { kind: 'session', runtimeId: data.runtimeId } : undefined
+    : activeGitProject ? { kind: 'project', path: activeGitProject } : undefined,
+  [activeGitProject, data.taskWorkspace?.path, data.runtimeId, data.draftId]);
+  const gitPath = gitProject ?? railGitPath;
+  const gitTemplateProject = gitProject ?? activeGitProject;
+  const gitScope = useMemo<GitWorkbenchScope | undefined>(() => gitProject ? { kind: 'project', path: gitProject }
+    : railGitScope, [gitProject, railGitScope]);
+  const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => gitPath && gitScope?.kind === 'project' ? { workspace: gitPath,
     remote: githubWorkbenchRemote?.workspace === gitPath ? githubWorkbenchRemote.remote : undefined,
-  } : undefined, [gitPath, githubWorkbenchRemote]);
+  } : undefined, [gitPath, gitScope, githubWorkbenchRemote]);
   const updateGitBadge = useCallback((path: string, status: RepositoryWorkbenchStatus) => {
     if (status.state === 'ready') setGitBadge({ path, branch: status.branch,
       count: status.changedCount,
@@ -620,13 +627,13 @@ function App() {
     else setGitBadge(current => current?.path === path ? undefined : current);
   }, []);
   useEffect(() => {
-    if (!bridge?.repositoryStatus || isMini || !activeGitProject) return;
+    if (!bridge?.repositoryStatus || isMini || !railGitPath || !railGitScope) return;
     let valid = true;
-    void bridge.repositoryStatus({ kind: 'project', path: activeGitProject }).then(status => {
-      if (valid) updateGitBadge(activeGitProject, status);
-    }).catch(() => {});
+    void bridge.repositoryStatus(railGitScope).then(status => {
+      if (valid) updateGitBadge(railGitPath, status);
+    }).catch(() => { if (valid) setGitBadge(undefined); });
     return () => { valid = false; };
-  }, [activeGitProject, bridge, data.messages.length, isMini, updateGitBadge]);
+  }, [railGitPath, railGitScope, bridge, data.messages.length, isMini, updateGitBadge]);
   const [panelState, setPanelState] = useState<{ owner?: string; selected: RightPanel; remembered: Map<string, RememberedRightPanel> }>(
     () => ({ selected: 'auto', remembered: new Map() }));
   const panelSelection = panelState.owner === panelOwner ? panelState.selected
@@ -1215,11 +1222,12 @@ function App() {
   useEffect(() => {
     if (!bridge?.repositoryGitGuidance || !gitGuidancePath) return;
     let active = true;
-    void bridge.repositoryGitGuidance({ kind: 'project', path: gitGuidancePath }).then(value => {
+    const scope = !githubTarget && gitScope ? gitScope : { kind: 'project' as const, path: gitGuidancePath };
+    void bridge.repositoryGitGuidance(scope).then(value => {
       if (active) setGitGuidance({ path: gitGuidancePath, value });
     }).catch(() => { if (active) setGitGuidance(undefined); });
     return () => { active = false; };
-  }, [bridge, gitGuidancePath]);
+  }, [bridge, gitGuidancePath, gitScope, githubTarget]);
   const inspectionOpen = visibleRightPanel === 'summary' || visibleRightPanel === 'context';
   const summaryOverlay = inspectionOpen && !summarySpace;
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
@@ -1415,7 +1423,7 @@ function App() {
     setGitHubTarget({ scope, pull, workspaceName: workspaceTitle(scope.workspace), sessionName: session ? sessionTitle(session, t('会话', 'Conversation')) : undefined });
   };
   const closeGitHubWorkspace = () => { setGitHubTarget(undefined); setGitHubWorkbenchVersion(value => value + 1); };
-  function openGitWorkbench(path: string) {
+  function openGitWorkbench(path?: string) {
     setGitProject(path);
     setCompactSidebarOpen(false);
     setSitesOpen(false); setUtilityView(null); setRemoteOpen(false); setScheduledOpen(false); setPluginsOpen(false); setFulltextOpen(false);
@@ -3090,6 +3098,11 @@ function App() {
     title, panel, icon, pressed: !details && visibleRightPanel === id,
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
   });
+  const gitOpen = !details && visibleRightPanel === 'git';
+  const railBadge = gitBadge?.path === (gitOpen ? gitPath : railGitPath) ? gitBadge : undefined;
+  const gitTitle = t('Git 工作台', 'Git workbench');
+  const gitHint = railBadge ? `${gitTitle} · ${railBadge.branch ?? 'HEAD'} · ${t(`${railBadge.count} 个文件有改动`,
+    `${railBadge.count} ${railBadge.count === 1 ? 'file' : 'files'} changed`)}` : gitTitle;
   const railTools = {
     summary: { ...railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>), action: () => {
       if (navigationPending.current) {
@@ -3103,6 +3116,9 @@ function App() {
     btw: { ...railTool('btw', t('旁问', 'Side question'), 'btw-panel', <MessageCircleQuestion size={18}/>),
       disabled: !connected || loading || Boolean(data.state?.isCompacting) },
     review: railTool('review', t('变更', 'Changes'), 'review-panel', <FileDiff size={18} strokeWidth={1.5}/>),
+    git: { ...railTool('git', gitTitle, 'git-panel', <GitBranch size={18}/>),
+      disabled: !gitOpen && (!railGitScope || loading || !bridge),
+      action: () => { if (gitOpen) closeRightPanel(); else if (railGitScope) openGitWorkbench(); } },
     terminal: { ...railTool('terminal', t('终端', 'Terminal'), 'terminal-panel', <Terminal size={18}/>),
       pressed: terminalOpen, action: toggleTerminal },
     browser: railTool('browser', t('浏览器', 'Browser'), 'browser-panel', <Globe size={18}/>),
@@ -3463,7 +3479,7 @@ function App() {
         onRuntimeTasks={() => { if (utilityView === 'tasks') setUtilityView(null); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
-      <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'} gitBadge={gitBadge}
+      <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
         selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
@@ -3471,7 +3487,7 @@ function App() {
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
           context: setContextMenu, toggle: toggleWorkspace, moveSession: reorderSession, moveWorkspace: reorderWorkspace,
           create: path => { void createInWorkspace(path); }, createIndependent: () => { void openIndependentDraft(); },
-          openProject: () => { void openProject(); }, openGit: openGitWorkbench,
+          openProject: () => { void openProject(); },
         }}/>
       <div className="sidebar-bottom"><div className="sidebar-remote-utilities">
         <button className="icon-button sidebar-settings" aria-label={updateAvailable ? t('设置，有更新', 'Settings, update available') : t('设置', 'Settings')}
@@ -4025,18 +4041,18 @@ function App() {
       overlay={!summarySpace} runtimeId={data.runtimeId} messages={data.messages} busy={busy} language={data.preferences.language}
       onClose={closeRightPanel} onError={setError}/>
     {visibleRightPanel === 'git' && !details && gitScope && <GitWorkbenchPanel
-      key={`${panelOwner}:${gitScope.path}`} scope={gitScope}
+      key={`${panelOwner}:${gitScope.kind}:${gitPath}`} scope={gitScope}
       busy={gitPath ? Boolean(data.runtimes?.some(runtime => (runtime.status === 'running' || runtime.status === 'waiting')
         && workspaceKey(runtime.cwd) === workspaceKey(gitPath)))
-        || (gitPath === activeGitProject && busy) : busy}
+        || (gitPath === railGitPath && busy) : busy}
       overlay={!summarySpace} expanded={inspectorExpanded} width={gitWidth} layout={panelPreferences.diffLayout}
       onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'git')}
       onWidthChange={value => { if (value !== 'fullscreen') setGitWidth(value); setExpandedRightPanel(value === 'fullscreen' ? 'git' : null); }}
       onStatus={status => { if (gitPath) updateGitBadge(gitPath, status); }}
-      preferences={gitTemplatesFor(data.preferences.git, gitPath ? workspaceKey(gitPath) : undefined)}
+      preferences={gitTemplatesFor(data.preferences.git, gitTemplateProject ? workspaceKey(gitTemplateProject) : undefined)}
       guidance={gitGuidance && gitGuidance.path === gitPath ? gitGuidance.value.documents : undefined}
-      templateContext={gitPath ? { project: workspaceTitle(gitPath),
-        ...(gitPath === activeGitProject && (current || data.state?.sessionName) ? {
+      templateContext={gitPath ? { project: workspaceTitle(gitProject ?? activeGitProject ?? gitPath),
+        ...(gitPath === railGitPath && (current || data.state?.sessionName) ? {
           title: activeTitle, slug: activeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
         } : {}) } : undefined}
       github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
@@ -4185,7 +4201,7 @@ function App() {
             onClick={() => void openPinnedFrontend(id)}><PluginShortcutIcon icon={plugin.icon} size={18}/></IconButton>;
           const tool = railTools[id as RightRailBuiltin];
           if (!tool) return null;
-          return <IconButton key={id} title={tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
+          return <IconButton key={id} title={tool.title} data-tooltip={id === 'git' ? gitHint : tool.title} data-tooltip-side="left" aria-controls={tool.panel} aria-pressed={tool.pressed}
             disabled={Boolean(navigationTarget) && id !== 'summary' || 'disabled' in tool && tool.disabled}
             data-workflow-running={(id === 'subagent' && Boolean(runningWorkflow || data.runtimes?.some(runtime => runtime.runtimeId === data.runtimeId && runtime.backgroundCount))) || undefined}
             onClick={tool.action}>{tool.icon}</IconButton>;

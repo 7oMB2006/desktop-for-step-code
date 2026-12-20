@@ -1,7 +1,7 @@
 import type { CapabilityCatalog, CapabilityPluginIcon } from './capabilities';
 
 export const rightRailBuiltins = [
-  'summary', 'context', 'btw', 'review', 'terminal', 'browser', 'file', 'subagent', 'turns',
+  'summary', 'context', 'btw', 'review', 'git', 'terminal', 'browser', 'file', 'subagent', 'turns',
 ] as const;
 export type RightRailBuiltin = typeof rightRailBuiltins[number];
 const builtinIds: ReadonlySet<string> = new Set(rightRailBuiltins);
@@ -60,7 +60,12 @@ export function normalizeRightRailLayout(value?: unknown): RightRailLayout {
   const hidden = isObject(value) && Array.isArray(value.hidden) ? value.hidden.slice(0, rightRailBuiltins.length).filter(isBuiltin) : [];
   const items = new Set(order);
   const missing = rightRailBuiltins.filter(id => !items.has(id));
-  return { order: [...[...items].slice(0, orderLimit - missing.length), ...missing], hidden: [...new Set(hidden)] };
+  const normalized = [...[...items].slice(0, orderLimit - missing.length), ...missing];
+  if (items.has('review') && !items.has('git')) {
+    normalized.splice(normalized.indexOf('git'), 1);
+    normalized.splice(normalized.indexOf('review') + 1, 0, 'git');
+  }
+  return { order: normalized, hidden: [...new Set(hidden)] };
 }
 
 export function validateRightRailLayout(value: unknown): RightRailLayout {

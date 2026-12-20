@@ -15,6 +15,17 @@ test('right rail keeps existing defaults and never selects discovered plugin ent
   assert.deepEqual(normalizeRightRailLayout({ order: '/wrong', hidden: true }), normalizeRightRailLayout());
 });
 
+test('existing layouts gain Git after Changes without overriding a saved Git position or visibility', () => {
+  const old = ['browser', 'review', workbench, 'context'];
+  const upgraded = normalizeRightRailLayout({ order: old, hidden: ['review'] });
+  assert.deepEqual(upgraded.order.slice(0, 5), ['browser', 'review', 'git', workbench, 'context']);
+  const moved = moveRightRailItem(upgraded, 'git', upgraded.order, 'browser', false);
+  const hidden = toggleRightRailItem(moved, 'git');
+  assert.equal(hidden.order[0], 'git');
+  assert.deepEqual(validateRightRailLayout(hidden), hidden);
+  assert.ok(!visibleRightRailItems(hidden, new Map()).includes('git'));
+});
+
 test('right rail patch rejects invalid ids, non-boolean intent encoded as fields, and oversized arrays', () => {
   for (const value of [null, [], {}, { order: ['browser'], hidden: [], open: true },
     { order: ['127.0.0.1:8000'], hidden: [] }, { order: Array(1), hidden: [] },
@@ -39,7 +50,7 @@ test('dropping after or before a distant target moves once and preserves relativ
   const layout = toggleRightRailItem(normalizeRightRailLayout(), workbench);
   const original = [...layout.order];
   const moved = moveRightRailItem(layout, 'summary', layout.order, 'file', true);
-  assert.deepEqual(moved.order, ['context', 'btw', 'review', 'terminal', 'browser', 'file', 'summary', 'subagent', 'turns', workbench]);
+  assert.deepEqual(moved.order, ['context', 'btw', 'review', 'git', 'terminal', 'browser', 'file', 'summary', 'subagent', 'turns', workbench]);
   assert.deepEqual(moveRightRailItem(moved, 'summary', moved.order, 'context', false), layout);
   assert.deepEqual(layout.order, original);
 });
@@ -50,9 +61,9 @@ test('moving a pin preserves hidden built-in and unavailable plugin slots', () =
     order: ['summary', 'context', 'btw', unavailable, 'review', workbench, 'terminal', 'browser', 'file', 'subagent', 'turns'],
     hidden: ['context', 'terminal'],
   });
-  const visible = ['summary', 'btw', 'review', workbench, 'browser', 'file', 'subagent', 'turns'];
+  const visible = ['summary', 'btw', 'review', 'git', workbench, 'browser', 'file', 'subagent', 'turns'];
   const moved = moveRightRailItem(layout, workbench, visible, 'summary', false);
-  assert.deepEqual(moved.order, [workbench, 'context', 'summary', unavailable, 'btw', 'review', 'terminal', 'browser', 'file', 'subagent', 'turns']);
+  assert.deepEqual(moved.order, [workbench, 'context', 'summary', unavailable, 'btw', 'review', 'git', 'terminal', 'browser', 'file', 'subagent', 'turns']);
   assert.equal(moved.hidden, layout.hidden);
   assert.equal(moveRightRailItem(layout, unavailable, visible, 'summary', false), layout);
   assert.equal(moveRightRailItem(layout, workbench, visible, unavailable, true), layout);

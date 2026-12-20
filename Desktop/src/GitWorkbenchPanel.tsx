@@ -464,6 +464,7 @@ export function GitWorkbenchPanel({
             <GitBranch size={17} aria-hidden="true"/>
             <div>
               <strong><bdi>{result.branch ? visibleValue(result.branch) : t('游离 HEAD', 'Detached HEAD')}</bdi></strong>
+              <small> · {t(`${result.changedCount} 个文件有改动`, `${result.changedCount} ${result.changedCount === 1 ? 'file' : 'files'} changed`)}</small>
               <p><bdi>{visibleValue(result.worktreeName)}</bdi>{result.linkedWorktree ? t(' · 关联工作树', ' · Linked worktree') : ''}</p>
               {result.head ? <code title={result.head}>{result.head.slice(0, 12)}</code> : <small>{t('尚无提交', 'No commits yet')}</small>}
             </div>

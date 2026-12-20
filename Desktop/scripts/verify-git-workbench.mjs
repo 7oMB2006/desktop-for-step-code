@@ -55,7 +55,7 @@ await writeFile(join(project, 'untracked.txt'), 'untracked workspace file\n');
 await writeFile(join(parallel, 'parallel-only.txt'), 'parallel worktree file\n');
 const projectKey = process.platform === 'win32' ? projectId.replaceAll('\\', '/').toLowerCase() : projectId;
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
-  theme: 'light', language: 'en', workspaces: [projectId, parallel],
+  theme: 'light', language: 'en', workspace: projectId, workspaces: [projectId, parallel],
   workspaceSourceFolders: { [projectKey]: { primary: project, additional: [] } },
 }));
 await mkdir('test-results', { recursive: true });
@@ -98,10 +98,22 @@ try {
     const button = document.querySelector('#git-panel [aria-label="Refresh Git status"]');
     return button && !button.disabled;
   });
+  const rail = page.locator('button[aria-controls="git-panel"]');
   const open = async title => {
     const projectRow = page.getByRole('region', { name: title === 'Workspace Git' ? projectId : parallel, exact: true });
-    await projectRow.locator('.workspace-heading').hover();
-    await projectRow.getByRole('button', { name: `${title} · Git`, exact: true }).click();
+    assert.equal(await projectRow.locator('.workspace-git-button').count(), 0);
+    if (title === 'Workspace Git') {
+      if (await rail.getAttribute('aria-pressed') === 'true') {
+        await rail.click();
+        await panel.waitFor({ state: 'hidden' });
+      }
+      await rail.click();
+    } else {
+      const heading = projectRow.locator('.workspace-heading');
+      await heading.hover();
+      await heading.getByRole('button', { name: 'More actions', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Open Git workbench', exact: true }).click();
+    }
     await panel.waitFor();
     await ready();
   };
@@ -116,6 +128,7 @@ try {
   phase = 'normal project entry and separate worktrees';
   await open('Workspace Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff untracked.txt', exact: true }).waitFor();
+  assert.match(await rail.getAttribute('data-tooltip'), /main.*3 files changed/);
   assert.equal(await panel.getByText('parallel-only.txt', { exact: true }).count(), 0);
   await open('Parallel Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff parallel-only.txt', exact: true }).waitFor();

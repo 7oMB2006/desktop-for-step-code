@@ -20,33 +20,3 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.workspace-git-button {
-  display: inline-flex;
-  flex: 0 1 auto;
-  align-items: center;
-  gap: 3px;
-  min-width: 22px;
-  max-width: 104px;
-  padding: 2px 3px;
-  background: transparent;
-  border-color: transparent;
-  border-radius: 5px;
-  color: var(--muted);
-}
-.workspace-git-button svg {
-  flex: none;
-}
-.workspace-git-button span {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.workspace-git-button :is(span, small) {
-  font-size: 11px;
-}
-.workspace-git-button small { flex: none; white-space: nowrap; }
-.workspace-git-button:hover {
-  background: var(--control-bg, var(--surface));
-  color: var(--text);
-}

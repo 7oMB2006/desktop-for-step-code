@@ -14,10 +14,12 @@ import { executeWithLog } from './ci-macos.mjs';
 const files = readdirSync(new URL('../Desktop/scripts/', import.meta.url)).filter(file => /^verify-.*\.mjs$/.test(file));
 test('macOS inherits shared feature coverage with only explicit native exclusions', () => {
   validateMacosInventory(files);
-  assert.deepEqual(Object.keys(macosExclusions), ['verify-cold-submission-electron.mjs', 'verify-windows-commands.mjs',
+  assert.deepEqual(Object.keys(macosExclusions), ['verify-cold-submission-electron.mjs', 'verify-resident-session-isolation.mjs', 'verify-windows-commands.mjs',
     'verify-plugin-update-electron.mjs', 'verify-task-workspaces.mjs']);
   assert.ok(acceptanceGroups.sessions.includes('verify-cold-submission-electron.mjs'));
   assert.match(macosExclusions['verify-cold-submission-electron.mjs'], /Windows x64 resident-runtime package/);
+  assert.ok(acceptanceGroups.sessions.includes('verify-resident-session-isolation.mjs'));
+  assert.match(macosExclusions['verify-resident-session-isolation.mjs'], /Windows x64 v018 resident-runtime package/);
   assert.match(macosExclusions['verify-plugin-update-electron.mjs'], /Windows Job Object/);
   assert.match(macosExclusions['verify-task-workspaces.mjs'], /packaged macOS app/);
   const scripts = macosGroupScripts('all');
@@ -95,6 +97,33 @@ test('Mac CI runs the same serial inventory against source and package and stage
     'Documentation route must not download receipts, conclude, download candidates, recheck or promote');
   assert.equal(Object.values(macosAcceptanceGroups).flat().length, macosGroupScripts('all').length);
 });
+
+test('Mac partial reruns keep exact prior artifact IDs and require completed, digest-checked downloads', () => {
+  const read = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  const workflow = read('macos-integration');
+  const acceptance = read('macos-acceptance');
+  for (const [source, step, target, ids, guard, verify] of [
+    [acceptance, 'download', 'candidate', '${{ inputs.artifact-id }}', 'CANDIDATE', 'candidate candidate'],
+    [workflow, 'receipts', 'receipts',
+      '${{ needs.interface.outputs.receipt-id }},${{ needs.sessions.outputs.receipt-id }},${{ needs.runtime.outputs.receipt-id }}',
+      'RECEIPT', 'conclude receipts'],
+    [workflow, 'download', 'candidate', '${{ needs.prepare.outputs.artifact-id }}', 'CANDIDATE', 'candidate candidate'],
+  ]) {
+    const start = source.indexOf(`        id: ${step}\n`);
+    assert.notEqual(start, -1);
+    const end = source.indexOf('\n      - ', start);
+    const download = source.slice(start, end);
+    assert.match(download, /uses: actions\/download-artifact@[a-f0-9]{40} # v8\./);
+    assert.ok(download.includes(`artifact-ids: ${ids}\n`));
+    assert.ok(download.includes(`path: ${target}`));
+    assert.match(download, /digest-mismatch: error/);
+    const checks = source.slice(end).split('\n      - ')[1];
+    assert.ok(checks.includes(`${guard}_DOWNLOAD_PATH: \${{ steps.${step}.outputs.download-path }}`));
+    const gate = checks.indexOf(`: "\${${guard}_DOWNLOAD_PATH:?`);
+    assert.ok(gate >= 0 && gate < checks.indexOf(`node scripts/ci-macos-policy.mjs ${verify}`));
+  }
+});
+
 test('Mac listing validates the complete projected inventory without launching Electron', () => {
   const cli = fileURLToPath(new URL('./ci-macos.mjs', import.meta.url));
   for (const group of ['all', ...Object.keys(macosAcceptanceGroups)]) {

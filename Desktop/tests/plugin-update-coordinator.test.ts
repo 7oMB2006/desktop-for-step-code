@@ -42,6 +42,7 @@ function fixture(config: {
   warnings?: string[];
   removal?: boolean;
   failMutation?: boolean;
+  frontendFailure?: 'stop' | 'intact' | 'unverified';
   remoteHandoff?: boolean;
   failForwarding?: boolean;
   releaseSupported?: boolean;
@@ -167,7 +168,7 @@ function fixture(config: {
       confirmed.delete(lease);
     },
     async refreshed() { refreshes++; record('refresh'); },
-    async mutate(input, guard, proof) {
+    async mutate(input, guard, proof, frontendProgress) {
       const release = await guard({ scope: (proof as Checked).scope, pluginId: input.id }, async () => {
         record('recheck');
       });
@@ -175,6 +176,13 @@ function fixture(config: {
         record('mutation');
         enteredMutation.resolve();
         if (config.pauseMutation) await finishMutation.promise;
+        if (proof.frontendRunning) {
+          if (config.frontendFailure === 'stop') throw new Error('capability:webui-stop-failed');
+          frontendProgress('stopped');
+          frontendProgress('writing');
+          if (config.frontendFailure === 'intact') frontendProgress('intact');
+          if (config.frontendFailure) throw new Error('capability:operation-failed');
+        }
         mutations++;
         if (config.failMutation) throw new Error('capability:operation-failed');
         return { warnings: config.warnings ?? [] };
@@ -233,6 +241,35 @@ test('removal partial mutation has unknown outcome and still restores released s
   assert.equal(result.phase, 'attention');
   assert.equal(result.sessions[0].restoration, 'restored');
 });
+
+test('running frontend requires explicit, single-use consent; queued removal does not silently stop it', async () => {
+  const f = fixture({ removal: true, workers: [] });
+  f.checked.frontendRunning = true;
+  const first = await f.coordinator.preflight(request);
+  assert.equal(first.frontendRunning, true);
+  await assert.rejects(f.coordinator.apply({ token: first.token, release: false }), /operation-denied/);
+  await assert.rejects(f.coordinator.apply({ token: first.token, release: false, closeFrontend: true }), /stale/);
+  assert.equal(f.counts().mutations, 0);
+  const next = await f.coordinator.preflight(request);
+  assert.equal((await f.coordinator.apply({ token: next.token, release: false, closeFrontend: true })).frontendStopped, true);
+  const busy = fixture({ removal: true, workers: [{ busy: true }] });
+  busy.checked.frontendRunning = true;
+  const blocked = await busy.coordinator.preflight(request);
+  assert.equal(blocked.canWaitForIdle, undefined);
+  await assert.rejects(busy.coordinator.waitForRemoval({ token: blocked.token }), /operation-denied/);
+});
+
+for (const failure of ['stop', 'intact', 'unverified'] as const) {
+  test(`combined removal distinguishes ${failure} failure`, async () => {
+    const f = fixture({ removal: true, frontendFailure: failure, workers: [] });
+    f.checked.frontendRunning = true;
+    const preview = await f.coordinator.preflight(request);
+    const result = await f.coordinator.apply({ token: preview.token, release: false, closeFrontend: true });
+    assert.equal(result.installation, failure === 'unverified' ? 'unknown' : 'unchanged');
+    assert.equal(result.frontendStopped, failure === 'stop' ? undefined : true);
+    assert.equal(result.phase, 'attention');
+  });
+}
 
 test('data-only removal failure also reports an unknown installation outcome', async () => {
   const f = fixture({ removal: true, failMutation: true, scope: 'theme' });

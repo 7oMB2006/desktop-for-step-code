@@ -95,21 +95,22 @@ test('catalog and allowance reads do not probe paid models or expose unrelated a
 });
 
 test('frontend discovery separates listed IDs from Step 5 eligibility and never substitutes a completion', async () => {
-  for (const profile of ['step_plan', 'step_plan_oversea', 'platform_cn']) {
+  for (const [profile, endpoint] of [
+    ['step_plan', 'https://api.stepfun.com/step_plan/v1'],
+    ['step_plan_oversea', 'https://api.stepfun.ai/step_plan/v1'],
+    ['platform_cn', 'https://api.stepfun.com/v1'],
+    ['platform_oversea', 'https://api.stepfun.ai/v1'],
+  ]) {
     const { source, prepare, requests } = fixture(profile);
     source.respond = () => Response.json({ data: [{ id: 'step-5' }, { id: 'unadapted-model' }] });
     const catalog = await prepare('account.models').invoke(signal, () => {}) as {
       accountModels: string[]; capabilities: Array<{ capability: string; models: string[] }>;
     };
     assert.deepEqual(catalog.accountModels, ['step-5', 'unadapted-model']);
-    assert.equal(catalog.capabilities.some(item => item.models.includes('step-5')), profile === 'step_plan');
+    assert.ok(catalog.capabilities.some(item => item.models.includes('step-5')));
+    assert.equal(catalog.capabilities.some(item => item.models.includes('step-5-preview')), profile.startsWith('platform_'));
     assert.ok(catalog.capabilities.every(item => !item.models.includes('unadapted-model')));
     const input = { model: 'step-5', parameters: { messages } };
-    if (profile !== 'step_plan') {
-      assert.throws(() => prepare('model.text', input), { code: 'UNAVAILABLE' });
-      assert.equal(requests.length, 1);
-      continue;
-    }
     const operation = prepare('model.text', input);
     for (const [respond, code] of [
       [() => Response.json({ data: [{ id: 'step-5-preview' }] }), 'UNAVAILABLE'],
@@ -125,7 +126,8 @@ test('frontend discovery separates listed IDs from Step 5 eligibility and never 
     assert.deepEqual(await operation.invoke(signal, () => {}), { type: 'text', text: 'isolated result' });
     const paid = requests.filter(({ init }) => init.method === 'POST');
     assert.equal(paid.length, 1);
-    assert.equal(paid[0].url, 'https://api.stepfun.com/step_plan/v1/chat/completions');
+    assert.equal(paid[0].url, `${endpoint}/chat/completions`);
+    assert.ok(requests.filter(({ init }) => init.method === 'GET').every(({ url }) => url === `${endpoint}/models`));
     assert.deepEqual(JSON.parse(String(paid[0].init.body)), { model: 'step-5', messages });
   }
 });
@@ -136,7 +138,7 @@ test('unsupported routes and malformed provider responses never retry on an inde
   assert.throws(() => prepare('model.tts', { model: 'stepaudio-3-tts', parameters: {} }), { code: 'UNAVAILABLE' });
   assert.throws(() => prepare('model.asr', { model: 'stepaudio-2.5-asr',
     parameters: { audio: { mimeType: 'audio/mpeg', data: 'AQID' } } }), { code: 'UNAVAILABLE' });
-  assert.throws(() => prepare('model.text', { model: 'step-5-preview', parameters: { messages, key: 'other' } }),
+  assert.throws(() => prepare('model.text', { model: 'step-3.7-flash', parameters: { messages, key: 'other' } }),
     { code: 'INVALID_REQUEST' });
   assert.equal(requests.length, 0);
   source.respond = () => new Response(null, { status: 404 });
@@ -154,7 +156,7 @@ test('paid confirmations identify the route, input size and output settings with
     parameters: { text: 'private', voice: 'sample', format: 'wav' } }, 'zh');
   assert.match(speech.description, /Step API · oversea · stepaudio-2.5-tts\n音色 "sample" · 7 字符 · wav/u);
   assert.doesNotMatch(speech.description, /private|synthetic-host-only/u);
-  const picture = prepare('model.image', { model: 'step-5-preview',
+  const picture = prepare('model.image', { model: 'step-3.7-flash',
     parameters: { messages, image: { mimeType: 'image/png', data: 'AQID' }, maxTokens: 16 } });
   assert.match(picture.description, /image\/png · 3 B · Max output: 16 tokens/u);
   assert.doesNotMatch(picture.description, /AQID|Describe this|synthetic-host-only/u);
@@ -169,7 +171,7 @@ test('frontend model operations use the bound provider for text, image understan
   for (const permission of ['model.text', 'model.image'] as const) {
     const parameters = permission === 'model.text' ? { messages }
       : { messages, image: { mimeType: 'image/png', data: 'AQID' } };
-    const operation = prepare(permission, { model: 'step-5-preview', parameters });
+    const operation = prepare(permission, { model: 'step-3.7-flash', parameters });
     assert.deepEqual(await operation.invoke(signal, () => {}), text);
   }
   source.respond = () => new Response('data: {"type":"transcript.text.done","text":"example"}\n\n');
@@ -193,7 +195,7 @@ test('frontend model operations use the bound provider for text, image understan
 
 test('a cancelled request or replaced account cannot start a paid operation after preparation', async () => {
   const { prepare, requests, replaceAccount } = fixture();
-  const operation = prepare('model.text', { model: 'step-5-preview', parameters: { messages } });
+  const operation = prepare('model.text', { model: 'step-3.7-flash', parameters: { messages } });
   await assert.rejects(operation.invoke(AbortSignal.abort(), () => {}), { name: 'AbortError' });
   replaceAccount();
   await assert.rejects(operation.invoke(signal, () => {}), { code: 'CAPABILITY_UNAVAILABLE' });

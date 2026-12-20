@@ -21,7 +21,7 @@ const ready = find(node => ts.isCallExpression(node)
   && node.expression.getText(source) === 'app.whenReady().then') as ts.CallExpression;
 const body = (ready.arguments[0] as ts.ArrowFunction).body as ts.Block;
 const statements = body.statements.map(node => node.getText(source));
-const start = statements.indexOf('await syncCustomBackground();') - 1;
+const start = statements.indexOf("startupCheckpoint('custom-background');");
 const end = statements.indexOf('await collaboration.start();');
 assert.ok(start >= 0 && end > start, 'Exercise the real startup background sequence');
 const sequence = statements.slice(start, end + 1).join('\n');
@@ -32,6 +32,11 @@ function fixture(cancelAt?: 'initialize' | 'publish', failAt?: 'initialize') {
     let startupCancelled = false;
     const quitting = false, quitPending = false;
     const startupWindow = { setStage(stage) { calls.push('stage:' + stage); } };
+    const app = { getPath(name) {
+      if (name !== 'userData') throw new Error('Expected profile path');
+      return 'fixture-profile';
+    } };
+    const recoverBackgroundSnapshots = async profile => calls.push('recover:' + profile);
     ${checkpoint.getText(source)}
     const step = name => {
       calls.push(name);
@@ -50,7 +55,8 @@ function fixture(cancelAt?: 'initialize' | 'publish', failAt?: 'initialize') {
 test('startup initializes and reconciles backgrounds before starting collaboration', async () => {
   const f = fixture();
   await f.run();
-  assert.deepEqual(f.calls, ['stage:custom-background', 'initialize', 'publish', 'stage:collaboration', 'collaboration']);
+  assert.deepEqual(f.calls, ['stage:custom-background', 'recover:fixture-profile', 'initialize', 'publish',
+    'stage:collaboration', 'collaboration']);
 });
 
 for (const stage of ['initialize', 'publish'] as const) {
@@ -64,5 +70,6 @@ for (const stage of ['initialize', 'publish'] as const) {
 test('optional background storage failure falls back without blocking startup', async () => {
   const f = fixture(undefined, 'initialize');
   await f.run();
-  assert.deepEqual(f.calls, ['stage:custom-background', 'initialize', 'storage', 'stage:collaboration', 'collaboration']);
+  assert.deepEqual(f.calls, ['stage:custom-background', 'recover:fixture-profile', 'initialize', 'storage',
+    'stage:collaboration', 'collaboration']);
 });

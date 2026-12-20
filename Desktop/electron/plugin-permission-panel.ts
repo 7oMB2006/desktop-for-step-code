@@ -1,0 +1,91 @@
+import type { PluginPackage, PluginHostCapability } from '../src/capabilities';
+import type { PluginPermissionRequest, PluginPermissionSnapshot } from '../src/plugin-permissions';
+import { stepHostModels, stepHostUnavailable } from '../src/step-host-catalog';
+import type { HostBinding } from './plugin-host-contract.mjs';
+import type { TextChoice } from './plugin-text-resources';
+import { digest } from './plugin-files.mjs';
+import { permissionId, type PermissionScope, type PluginPermissions } from './plugin-permissions';
+
+type Owner = Pick<PermissionScope, 'pluginId' | 'instance' | 'fingerprint'>;
+export async function permissionPanel(input: PluginPermissionRequest, owner: Owner, pkg: PluginPackage,
+  binding: HostBinding | undefined, policies: PluginPermissions, options: {
+    account?: import('../src/step-host-catalog').StepHostRoute & { id: string };
+    workspace: string; agentWorkspace?: string; shared: boolean; textChoices?: TextChoice[];
+    current(): boolean; clear(): Promise<void>; invalidate(): void;
+  }): Promise<PluginPermissionSnapshot> {
+  const { account, workspace, agentWorkspace, shared, current } = options;
+  const targets = new Map<string, PermissionScope>();
+  const entries = [...(pkg.frontends ?? []).map(({ id, host }) => ({ id: `static:${id}`, host })),
+    { id: 'managed:webui', host: pkg.webui?.host }];
+  const add = (scope: PermissionScope) => targets.set(permissionId(scope), scope);
+  for (const { selector, target } of options.textChoices ?? []) {
+    const base = { ...owner, ...target, capability: 'model.text' };
+    for (const { id: entry, host } of entries) {
+      if (!host?.permissions.includes('model.text')) continue;
+      add({ ...base, caller: 'frontend', entry, workspace });
+      if (host.permissions.includes('agent.frontend')) add({ ...base, caller: 'agent', entry, workspace });
+    }
+    if (agentWorkspace && binding?.configurationCurrent && binding.account?.channel === 'service'
+      && binding.models['model.text'] === selector && (binding.mode === 'follow' || binding.mode === 'routed'))
+      for (const caller of ['agent', 'background'] as const)
+        add({ ...base, caller, entry: `mcp:${binding.consumer}`, workspace: agentWorkspace });
+  }
+  if (account) {
+    const base = { ...owner, accountId: account.id, region: account.region, channel: account.channel };
+    for (const { id: entry, host } of entries) {
+      if (!host) continue;
+      for (const capability of host.permissions) {
+        if (capability.startsWith('agent.')) continue;
+        const modelId = capability as PluginHostCapability;
+        const models = capability.startsWith('account.') ? [''] :
+          stepHostModels(modelId).filter(model => !stepHostUnavailable(modelId, account, model));
+        for (const model of models) {
+          add({ ...base, caller: 'frontend', entry, workspace, capability, model });
+          if (host.permissions.includes('agent.frontend'))
+            add({ ...base, caller: 'agent', entry, workspace, capability, model });
+        }
+      }
+    }
+    if (agentWorkspace && binding?.configurationCurrent && binding.account?.id === account.id
+      && (binding.mode === 'follow' || binding.mode === 'routed')) {
+      for (const [capability, model] of Object.entries(binding.models)) {
+        if (!model || stepHostUnavailable(capability as PluginHostCapability, account, model)) continue;
+        for (const caller of ['agent', 'background'] as const)
+          add({ ...base, caller, entry: `mcp:${binding.consumer}`, workspace: agentWorkspace, capability, model });
+      }
+    }
+  }
+  const snapshot = () => {
+    const rows = Array.from(targets, ([id, target]) => {
+      const service = options.textChoices?.find(c => c.target.accountId === target.accountId && c.target.model === target.model);
+      return { id, entry: target.entry, caller: target.caller, shared: !!service || shared,
+        capability: target.capability, model: target.model, destination: service?.label,
+        decision: service || shared ? policies.savedDecision(target) : undefined };
+    });
+    const usage = policies.usage(owner);
+    const revision = digest(JSON.stringify([owner, workspace, binding?.revision, account, rows, shared, usage.limits]));
+    return { rows, usage, revision, shared, channel: account?.channel, region: account?.region,
+      storage: entries.some(entry => entry.host?.storage?.length) };
+  };
+  if (!current()) throw new Error('capability:stale');
+  const initial = snapshot();
+  if (input.action === 'read') return initial;
+  const valid = () => current() && snapshot().revision === input.revision;
+  if (!valid()) throw new Error('capability:stale-configuration');
+  switch (input.action) {
+    case 'change': {
+      const target = targets.get(input.id);
+      if (!target || !initial.rows.find(row => row.id === input.id)?.shared || !input.decision)
+        throw new Error('capability:invalid-input');
+      await policies.change(target, input.decision === 'reset' ? undefined : input.decision, valid);
+      if (target.capability.startsWith('account.') && !['allow', 'session'].includes(input.decision)) options.invalidate();
+      break;
+    }
+    case 'budget': await policies.setLimits(owner, input.limits, valid); break;
+    case 'clear': options.invalidate(); await options.clear(); break;
+    case 'revoke': options.invalidate(); await policies.revoke(owner.pluginId); break;
+    default: throw new Error('capability:invalid-input');
+  }
+  if (!current()) throw new Error('capability:settings-committed-unverified');
+  return snapshot();
+}

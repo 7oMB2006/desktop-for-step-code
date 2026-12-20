@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { submitSessionFixture, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
@@ -66,8 +67,11 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
 // Packaged launches bypass Playwright's loader, including its hidden-window screenshot switch.
-const app = await electron.launch({
-  ...(executablePath ? { executablePath, args: ['--enable-features=CDPScreenshotNewSurface'] } : { args: [resolve('.')] }),
+const app = await launchDesktopAcceptance(electron, {
+  executablePath,
+  args: [...(executablePath ? [] : [resolve('.')]),
+    ...(executablePath && process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci' ? ['--enable-features=CDPScreenshotNewSurface'] : []),
+    '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'],
   env, timeout: 60000,
 });
 const errors = [];

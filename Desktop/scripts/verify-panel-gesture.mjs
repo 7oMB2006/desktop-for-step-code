@@ -11,7 +11,7 @@ assert.match(label, /^[a-z0-9-]+$/i);
 const output = resolve(root, 'test-results/panel-gesture');
 const outDir = resolve(output, 'verification-site');
 await mkdir(output, { recursive: true });
-await build({ root, configFile: false, base: './', logLevel: 'warn',
+await build({ root, base: './', logLevel: 'warn',
   build: { outDir, emptyOutDir: true,
     rolldownOptions: { input: resolve(root, 'tests/fixtures/long-session-interaction.html') } } });
 const server = await preview({ root, configFile: false, build: { outDir }, preview: { host: '127.0.0.1', port: 0 } });

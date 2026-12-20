@@ -319,18 +319,25 @@ export class ResidentRuntime {
     const legacy = new RpcProcess(receive, recordLimit, true);
     let lane: ResidentLane | undefined;
     let stopped = false;
+    let routeClaimed = false;
+    const claimRoute = () => {
+      if (stopped || routeClaimed) throw offline();
+      routeClaimed = true;
+    };
     return {
       get pid() { return lane ? undefined : legacy.pid; },
       get isResident() { return Boolean(lane); },
       get residentRetired() { return lane?.retired; },
-      start: (...args) => { if (stopped || lane) throw offline(); legacy.start(...args); },
+      start: (...args) => { claimRoute(); legacy.start(...args); },
       openBound: async input => {
-        if (stopped || lane) throw offline();
+        claimRoute();
+        // Only an explicit decline permits the caller to start a dedicated CLI.
+        const decline = () => { routeClaimed = false; return false; };
         if (input.env.DESKTOP_CRON_RECOVERY === '1' || input.env.STEP_PERMISSION_PRESET
-          || input.env.DESKTOP_CRON_SCOPE_DIR || !input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN) return false;
+          || input.env.DESKTOP_CRON_SCOPE_DIR || !input.env.DESKTOP_SESSION_URL || !input.env.DESKTOP_SESSION_TOKEN) return decline();
         const dedicated = await bvrRequiresDedicatedRuntime(this.profileRoot);
-        if (stopped || lane) throw offline();
-        if (dedicated) return false;
+        if (stopped) throw offline();
+        if (dedicated) return decline();
         const env = Object.fromEntries(Object.entries(input.env).filter(([key, value]) =>
           value !== undefined && !generationEnv.has(key),
         ));
@@ -342,7 +349,7 @@ export class ResidentRuntime {
           const current = this.engine;
           if (current && (current.identity !== identity || !current.live)) {
             if (current.lanes.size) {
-              if (current.live) return false;
+              if (current.live) return decline();
               // A crashed engine cannot acknowledge close. Only its actual
               // exit plus proof for every reserved Job lets it yield ownership.
               await Promise.all([...current.lanes.values()].map(lane => lane.recoverAfterHostExit()));
@@ -359,8 +366,9 @@ export class ResidentRuntime {
           engine.lanes.set(input.runtimeId, next);
           const opened = await next.open(input);
           if (stopped) throw offline();
-          if (!opened) lane = undefined;
-          return opened;
+          if (opened) return true;
+          lane = undefined;
+          return decline();
         }
       },
       request: (...args) => lane ? lane.request(...args) : legacy.request(...args),

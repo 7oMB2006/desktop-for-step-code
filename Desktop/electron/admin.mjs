@@ -7,7 +7,7 @@ import { migrateUsage, readUsage, recoverUsage } from './usage-ledger-overview.m
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { reconcileStepPageServers, prepareStepPageServers, stepPageWorkbenchAccess, validStepPageKey, STEPPAGE_SERVER } from './steppage-config.mjs';
-import { assertHistoryUnchanged, readHistorySource, readSessionHistory } from './session-history.mjs';
+import { assertHistoryUnchanged, prepareSelectedSessionCopy, readHistorySource, readSessionHistory } from './session-history.mjs';
 import { createDesktopSessionSearch } from './session-search.mjs';
 import { projectInstructionsInput, projectInstructionsSnippetCandidate } from './project-instructions.mjs';
 import { createCompactionConfiguration } from './compaction-configuration.mjs';
@@ -71,7 +71,7 @@ const safeMcp = servers => Object.fromEntries(Object.entries(servers).map(([name
 async function dispatch(message) {
   switch (message.type) {
     case 'subagent_definitions': return subagentDefinitions.list();
-    case 'save_subagent_definition': return subagentDefinitions.save(message.input);
+    case 'save_subagent_definition': return subagentDefinitions.save(message.input, message.models);
     case 'remove_subagent_definition': return subagentDefinitions.remove(message.input);
     case 'compaction_settings': return compactionConfiguration.read();
     case 'save_compaction_settings': return compactionConfiguration.save(message.update);
@@ -203,14 +203,28 @@ async function dispatch(message) {
       // Custom-provider availability must not suppress the official offline fallback.
       const catalog = available.some(model => model.provider === upstream.STEP_PROVIDER_ID) ? available
         : [...available, ...registry.getAll().filter(model => model.provider === upstream.STEP_PROVIDER_ID)];
-      const models = catalog.map(({ id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens }) => ({
-        id, provider, name, reasoning, input, contextWindow, maxTokens,
-        thinkingLevels: reasoning ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(level =>
-          thinkingLevelMap?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || thinkingLevelMap?.[level] !== undefined)) : ['off'],
-      }));
+      const official = upstream.STEP_PROVIDER_ID;
+      const login = upstream.readStepLoginCredential(authPath);
+      const plan = login?.type === 'oauth' && ['step', 'step_plan', 'step_plan_oversea'].includes(login.profile ?? 'step_plan');
+      const models = catalog.filter(model => !plan || model.provider !== official || model.id !== 'step-5-preview').map(model => {
+        const { id, provider, name, reasoning, thinkingLevelMap, input, contextWindow, maxTokens } = model;
+        return {
+          id, provider, name, reasoning, input, contextWindow, maxTokens,
+          // Keep the raw declaration separate from the composer defaults below.
+          thinkingLevelMap: thinkingLevelMap ?? {},
+          ...(!available.includes(model) ? { catalogFallback: true } : {}),
+          thinkingLevels: reasoning ? ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].filter(level =>
+            thinkingLevelMap?.[level] !== null && (!['xhigh', 'max', 'ultra'].includes(level) || thinkingLevelMap?.[level] !== undefined)) : ['off'],
+        };
+      });
       const provider = settings.getDefaultProvider() ?? upstream.STEP_DEFAULT_PROVIDER;
-      const id = settings.getDefaultModel() ?? upstream.STEP_DEFAULT_MODEL;
-      const model = models.find(model => model.provider === provider && model.id === id) ?? models[0] ?? { id, provider, name: id };
+      const configured = settings.getDefaultModel();
+      // v018 still defaults to Preview. Never migrate an explicit selection to another billing provider.
+      const retired = provider === official && plan && (!configured || configured === 'step-5-preview');
+      const id = retired ? 'step-5' : configured ?? upstream.STEP_DEFAULT_MODEL;
+      const model = models.find(model => model.provider === provider && model.id === id)
+        ?? (retired ? undefined : models[0])
+        ?? { id, provider, name: id };
       const requested = settings.getDefaultThinkingLevel() ?? 'medium';
       return {
         models,
@@ -222,7 +236,7 @@ async function dispatch(message) {
       };
     }
     case 'sessions': return listDesktopSessions();
-    case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId);
+    case 'session_history': return readSessionHistory(upstream, sessions, message.sessionPath, message.sessionId, undefined, message.cwd);
     case 'rename_session': {
       const { sessionPath, sessionId, name } = message;
       const { source } = await readHistorySource(upstream, sessions, sessionPath, sessionId);
@@ -232,6 +246,7 @@ async function dispatch(message) {
       manager.appendSessionInfo(name);
       return { name: manager.getSessionName() };
     }
+    case 'copy_selected_session': return prepareSelectedSessionCopy(upstream, sessions, message);
     case 'copy_session': {
       // Copy before starting an agent: restoring a cold original can append runtime metadata.
       const copy = upstream.SessionManager.forkFrom(message.sessionPath, message.cwd, sessions);
@@ -274,6 +289,7 @@ async function dispatch(message) {
       try {
         let apiKey = message.key;
         let uid;
+        let accountSession;
         if (profile.credentialSource === 'browser') {
           const credential = await upstream.loginStepOAuth({
             signal: login.signal,
@@ -281,11 +297,17 @@ async function dispatch(message) {
             onDeviceCode: () => {}, onPrompt: async () => '', onSelect: async () => undefined,
           }, { apiBaseUrl: profile.baseUrl, authBaseUrl: profile.authBaseUrl, env: process.env });
           apiKey = credential.access; uid = credential.uid;
+          if (desktopAuth && message.includeSession && credential.login && upstream.buildStepLoginState
+            && profile.authBaseUrl === upstream.resolveStepLoginProfiles({}).find(p => p.id === profile.id)?.authBaseUrl) {
+            accountSession = upstream.buildStepLoginState(credential.login, profile.id);
+          }
         }
         if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('API key is required');
         await upstream.writeStepLoginCredential({ authPath, profile: profile.id, apiKey, uid });
         stepModelCache = undefined;
-        return desktopAuth ? upstream.readDesktopAuthData() : null;
+        if (!desktopAuth) return null;
+        const credentials = upstream.readDesktopAuthData();
+        return message.includeSession ? { credentials, accountSession } : credentials;
       } finally { login = undefined; }
     }
     case 'refresh_allowance_credential': {
@@ -306,7 +328,7 @@ createInterface({ input: process.stdin }).on('close', () => { void sessionSearch
   let request;
   try { request = JSON.parse(line); const data = await dispatch(request); send({ id: request.id, type: 'response', success: true, data }); }
   catch (error) {
-    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable))$/u.test(error.message)
+    const code = error instanceof Error && /^(?:compaction:(invalid|conflict|legacy|profile|unavailable)|subagent:(invalid|conflict|storage|unavailable|model-unavailable))$/u.test(error.message)
       ? error.message : `Management operation failed: ${request?.type ?? 'invalid request'}`;
     send({ id: request?.id, type: 'response', success: false, error: code });
   }

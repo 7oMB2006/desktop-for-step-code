@@ -12,6 +12,7 @@ import type { RuntimeEvent } from '../src/contracts';
 import { BackgroundAgents } from '../electron/background-agents';
 import { backgroundSubagentStates, projectBackgroundSubagentStates } from '../src/conversation-presentation';
 import { mkdtemp } from '../scripts/test-profile.mjs';
+import { runtimeContextReminder } from './runtime-fixture-input';
 
 type BackgroundSlotStatus = {
   slot: number;
@@ -161,7 +162,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       modelRequests++;
-      let task = text(body.messages.findLast((message: any) => message.role === 'user'));
+      let task = text(body.messages.findLast((message: any) => message.role === 'user' && !runtimeContextReminder(message)));
       if (outcome === 'plan') {
         // Native mode announcements can follow the fixture's own user input.
         const input = body.messages.findLast((message: any) => message.role === 'user'
@@ -259,7 +260,7 @@ test(`pinned RPC background lane survives parent end and navigation: ${outcome}`
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   await writeFile(join(profile, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: origin, apiKey: 'isolated-background-fixture',
     models: [{ id: 'fixture', name: 'Background fixture', contextWindow: 100000, maxTokens: 2048 }],
@@ -600,7 +601,7 @@ test('legal agent_send reply resumes a lane: real tool array, derived running, c
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       modelRequests++;
-      const task = text(body.messages.findLast((message: any) => message.role === 'user'));
+      const task = text(body.messages.findLast((message: any) => message.role === 'user' && !runtimeContextReminder(message)));
       const toolReturned = body.messages.some((message: any) => message.role === 'tool');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
@@ -637,7 +638,7 @@ test('legal agent_send reply resumes a lane: real tool array, derived running, c
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   await writeFile(join(profile, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: origin, apiKey: 'isolated-background-fixture',
     models: [{ id: 'fixture', name: 'Background fixture', contextWindow: 100000, maxTokens: 2048 }],
@@ -715,7 +716,7 @@ test('suspended background lane stays gone on reopen: native lanes empty, known-
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       modelRequests++;
-      const task = text(body.messages.findLast((message: any) => message.role === 'user'));
+      const task = text(body.messages.findLast((message: any) => message.role === 'user' && !runtimeContextReminder(message)));
       const toolReturned = body.messages.some((message: any) => message.role === 'tool');
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
@@ -743,7 +744,7 @@ test('suspended background lane stays gone on reopen: native lanes empty, known-
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
   await writeFile(join(profile, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(profile, 'models.json'), JSON.stringify({ providers: { fixture: {
     api: 'openai-completions', baseUrl: origin, apiKey: 'isolated-background-fixture',
     models: [{ id: 'fixture', name: 'Background fixture', contextWindow: 100000, maxTokens: 2048 }],

@@ -1,4 +1,5 @@
 import { fixtureRuntimeChildren } from './fixture-runtime-children.mjs';
+import { expandSidebarFixture } from './expand-sidebar-fixture.mjs';
 import { _electron as electron } from 'playwright';
 import { mkdir, realpath, writeFile, readFile, rename } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -112,7 +113,7 @@ try {
     window.setOpacity(0); window.setIgnoreMouseEvents(true); window.setSize(1400, 900); window.showInactive();
     dialog.showMessageBox = async () => ({ response: 1 });
   });
-  await page.waitForFunction(() => document.querySelectorAll('.session-row').length === 6 && !document.querySelector('.new-chat')?.disabled, undefined, { timeout: 60000 });
+  await expandSidebarFixture(page, 6);
   const row = index => page.locator(`[data-reorder-id="navigation-${index}"] > button`).first();
   await page.exposeFunction('recordNavigationModel', value => modelObservations.push(value));
   const observeModels = () => {

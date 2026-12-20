@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, ArrowLeft, BookOpen, Check, Clock, ExternalLink, FolderOpen, FolderPlus, Link2, Globe, LoaderCircle, PanelRight, Plug, Plus, RefreshCw, RotateCcw, Save, Settings, Trash2, X } from 'lucide-react';
 import type { McpServer, SessionSummary } from './contracts';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityPlugin, MarketplacePlugin, PluginFrontendInstance, PluginPackage, PluginStarSnapshot } from './capabilities';
 import type { CapabilityTarget, PluginTab } from './capability-command';
@@ -10,7 +10,10 @@ import { BvrConfigurationForm, type BvrSettingsBridge } from './BvrConfiguration
 import { PluginConfigurationForm } from './PluginConfigurationForm';
 import type { CustomBackgroundState } from './custom-background';
 import { PluginHostSettingsForm } from './PluginHostSettingsForm';
+import { PluginPermissionPanel } from './PluginPermissionPanel';
+import { hasPluginPermissions, PluginAccess } from './PluginAccess';
 import { ScrollThumb } from './ConversationScrollThumb';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { StepPageSettings } from './StepPageSettings';
 import { PluginDocumentation, PluginDocumentReader, PluginStars } from './PluginDocumentation';
 import { PluginAuthor, PluginCardRequirements, PluginExternalRequirementSummary, PluginRequirements, PluginVersionRequirement } from './PluginMarketplaceMetadata';
@@ -48,7 +51,7 @@ export type PluginCenterBridge = CapabilityBridge & BvrSettingsBridge & Pick<imp
   'pluginDocument' | 'pluginRepositoryInfo' | 'pluginConfiguration' | 'pluginSaveConfiguration' | 'pluginChoosePath'
   | 'pluginHostSettings' | 'pluginSaveHostSettings'>
   & Partial<PluginUpdateBridge & PluginRemovalBridge & PluginReloadBridge & PluginHooksSettingsBridge & PluginRuntimeSettingsBridge
-    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'platform'>>;
+    & Pick<import('./contracts').DesktopBridge, 'pluginFrontend' | 'onPluginFrontendsChanged' | 'pluginWebuiService' | 'pluginHostApprove' | 'pluginPermissions' | 'platform' | 'modelServicesSettings' | 'saveModelServices' | 'onEvent'>>;
 type Entry = { key: string; name: string; description?: string; version?: string; repository?: string;
   icon?: CapabilityPlugin['icon']; source?: string; installed?: CapabilityPlugin; available?: MarketplacePlugin; package?: PluginPackage };
 function FrontendDisclosure({ title, expanded, onToggle, children }: {
@@ -109,17 +112,36 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   const [frontendFailure, setFrontendFailure] = useState<{ ref: string; message: string }>();
   const [webuiSettingsFor, setWebuiSettingsFor] = useState<string>();
   const [webuiGuideFor, setWebuiGuideFor] = useState<string>();
-  const [error, setError] = useState('');
-  const [warnings, setWarnings] = useState<string[]>([]);
-  const [tab, setTab] = useState<PluginTab>('installed');
+  const [error, setCurrentError] = useState('');
+  const [messageError, setMessageError] = useState('');
+  const [warnings, setMessageWarnings] = useState<string[]>([]);
+  const [messageRevision, setMessageRevision] = useState(0);
+  const lastError = useRef('');
+  const lastWarnings = useRef(new Set<string>());
+  const newIssue = () => setMessageRevision(value => value + 1);
+  const setError = (message: string, explicit = true) => {
+    setCurrentError(message);
+    if (!message) return;
+    if (explicit || message !== lastError.current) newIssue();
+    lastError.current = message;
+    setMessageError(message);
+  };
+  const setWarnings = (messages: string[], live = true) => {
+    if (live && messages.some(message => !lastWarnings.current.has(message))) newIssue();
+    lastWarnings.current = new Set(messages);
+    setMessageWarnings(messages);
+  };
+  const [tab, setTab] = useState<PluginTab | 'access'>('installed');
   const [query, setQuery] = useState('');
   const [source, setSource] = useState('');
+  const [localRevision, setLocalRevision] = useState(0);
   const [adding, setAdding] = useState(false);
   const [selected, setSelected] = useState<string>();
   const [detailTab, setDetailTab] = useState('config');
   const [changed, setChanged] = useState(false);
   const [pluginNotice, setPluginNotice] = useState<NoticeToastItem | null>(null);
   const [observationRevision, setObservationRevision] = useState(0);
+  useEffect(() => bridge.onPluginFrontendsChanged?.(() => setObservationRevision(value => value + 1)), [bridge]);
   const [configurationRevision, setConfigurationRevision] = useState(0);
   const [mcpRevision, setMcpRevision] = useState(0);
   const [repositoryPending, setRepositoryPending] = useState(false);
@@ -267,12 +289,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       if (result.installation === 'committed') setSelected(undefined);
     };
     try {
-      try { accept(await bridge.pluginRemovalApply({ token: preflight.token, release: preflight.readiness === 'needs-release' })); }
+      try { accept(await bridge.pluginRemovalApply({ token: preflight.token, release: preflight.readiness === 'needs-release',
+        ...(preflight.frontendRunning && { closeFrontend: true }) })); }
       catch (error) {
         let result: PluginUpdateOperation | null | undefined;
         try { result = await bridge.pluginRemovalOperation?.({ pluginId: panel.pluginId }); } catch {}
         if (result?.id === preflight.token) accept(result);
-        else if (/capability:(?:stale|operation-denied|busy|removal-already-waiting)(?![a-z-])/u.test(String(error))) {
+        else if (/capability:(?:stale|operation-denied|busy|removal-already-waiting|removal-review-required)(?![a-z-])/u.test(String(error))) {
           if (alive.current) setRemovalPanel({ ...panel, preflight: undefined, running: false,
             error: capabilityErrorText(error, language === 'zh') });
         } else if (alive.current) {
@@ -288,7 +311,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       if (alive.current) acceptCatalog(next);
       await onChanged();
     } catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
-    finally { operation.current = false; if (alive.current) setPending(false); }
+    finally { operation.current = false; if (alive.current) { setPending(false); setObservationRevision(value => value + 1); } }
   };
   const waitForRemoval = async () => {
     const panel = removalPanel, preflight = panel?.preflight;
@@ -420,11 +443,13 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         if (nativeUpdates) {
           const preflight = await bridge.pluginUpdatePreflight!({ id: pluginId, ref: plugin.package.ref, candidate: candidate.ref });
           const setup = preflight.changes.some(change => change.code === 'configuration-added' || change.code === 'host-reconfigure');
-          if (preflight.readiness === 'ready' && !setup) return await applyPreflight(pluginId, plugin.name, preflight);
+          const local = catalog.available.some(item => item.localSource && item.package?.ref === candidate.ref);
+          if (preflight.readiness === 'ready' && !setup && !local) return await applyPreflight(pluginId, plugin.name, preflight);
           if (alive.current) {
             setUpdatePanels(current => ({ ...current, [pluginId]: { pluginId, name: plugin.name, preflight, running: false } }));
             setUpdateStates(current => ({ ...current, [pluginId]: { phase: preflight.readiness === 'blocked' ? 'blocked' : 'assistance',
-              version, detailsAvailable: true, summary: preflight.status === 'compatible' && !setup
+              version, detailsAvailable: true, summary: local && preflight.readiness === 'ready' && !setup
+                ? t('确认安装本地变更', 'Confirm local changes') : preflight.status === 'compatible' && !setup
                 ? t('查看阻塞原因与处理方式', 'Review blockers and next steps')
                 : preflight.changes.map(change => pluginUpdateChangeText(change.code, language === 'zh')).join('; ') } }));
             setUpdatePanelId(pluginId);
@@ -519,10 +544,20 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         if (refreshRepositories) { repositoryQueries.current.clear(); setRepositoryRevision(value => value + 1); }
       }
     }
-    catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
+    catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh'), refreshRepositories); }
     finally { operation.current = false; if (alive.current) setLoading(false); }
   };
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, [bridge]);
+  useEffect(() => bridge.onEvent?.(event => {
+    if (event.type !== 'desktop_local_source_changed') return;
+    if (event.failed) setError(t(`本地来源 ${event.name} 刷新失败，请检查目录后重试。`, `Could not refresh ${event.name}. Check the folder and retry.`));
+    else setLocalRevision(value => value + 1);
+  }), [bridge, language]);
+  useEffect(() => {
+    if (!active || !localRevision || operationLocked || bvrState.dirty || confirmation || updatePanelId) return;
+    setLocalRevision(0);
+    void refresh();
+  }, [active, localRevision, operationLocked, bvrState.dirty, confirmation, updatePanelId]);
   useEffect(() => {
     const previous = observedMcp.current;
     observedMcp.current = { active, bridge, key: mcpKey };
@@ -549,7 +584,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           phase: result.installation === 'committed' ? 'updated' : 'assistance', version: result.version,
           detailsAvailable: true, summary: result.error ? pluginUpdateErrorText(result.error, language === 'zh') : undefined,
         } }));
-        setWarnings(result.warnings);
+        setWarnings(result.warnings, false);
         if (running) setUpdateBusy(true);
         if (running || result.installation !== 'committed') setUpdatePanelId(plugin.id);
       }).catch(() => {});
@@ -663,7 +698,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
   });
   const perform = async (input: CapabilityMutation) => {
     if (operation.current || mutationLocked(input)) return;
-    operation.current = true; setPending(true); setError(''); setWarnings([]);
+    operation.current = true; setPending(true); setError('');
     setObservationRevision(value => value + 1);
     try {
       const result = await bridge.capabilityMutate(input);
@@ -676,6 +711,10 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       const next = await bridge.capabilityCatalog();
       if (alive.current) {
         acceptCatalog(next);
+        if (input.action === 'marketplace-local' && ['scan', 'folder'].includes(input.mode)
+          && next.available.some(item => item.localSource && !item.installed)) {
+          setTab('discover'); setQuery('');
+        }
         if (input.action === 'plugin-install') {
           const added = next.available.find(item => item.name === input.name && item.marketplace === input.marketplace);
           if (added?.installedId) { setSelected(`i:${added.installedId}`);
@@ -784,9 +823,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     });
   };
   const matches = (item: Entry) => `${item.name} ${item.description ?? ''} ${item.installed?.id ?? item.available?.name ?? ''} ${item.source ?? ''} ${pluginClassificationText(item.package)} ${pluginMarketplaceSearchText(item.package)}`.toLocaleLowerCase().includes(query.toLocaleLowerCase());
-  const shown = (tab === 'installed' ? installed : available).filter(matches);
+  const shown = (tab === 'installed' || tab === 'access' ? installed : available).filter(matches);
   const compact = installedCardLayout === 'compact' && tab === 'installed';
-  const repositoryEntries = entry ? [entry] : tab === 'sources' ? [] : shown;
+  const repositoryEntries = entry ? [entry] : tab === 'sources' || tab === 'access' ? [] : shown;
   const repositoryKey = JSON.stringify(repositoryEntries.filter(item => item.repository && item.package)
     .map(item => [item.repository, item.package!.ref]));
   useEffect(() => {
@@ -872,7 +911,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .catch(error => setError(capabilityErrorText(error, language === 'zh')))
       .finally(() => { updateOperation.current = false; if (alive.current) setUpdateBusy(false); });
   });
-  const tabs: [PluginTab, string][] = [['installed', t('已安装', 'Installed')], ['discover', t('发现', 'Discover')], ['sources', t('市场来源', 'Marketplaces')]];
+  const tabs: [PluginTab | 'access', string][] = [['installed', t('已安装', 'Installed')], ['discover', t('发现', 'Discover')], ['sources', t('市场来源', 'Marketplaces')]];
+  if (bridge.pluginPermissions && bridge.modelServicesSettings && bridge.saveModelServices)
+    tabs.push(['access', t('权限与额度', 'Permissions & usage')]);
   const communityMarketplace = catalog?.marketplaces.find(isCommunityMarketplace);
   const marketplaceRows = [{ market: communityMarketplace, community: true },
     ...(catalog?.marketplaces ?? [])
@@ -880,17 +921,20 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .map(market => ({ market, community: false }))];
   const hooksPackage = entry?.installed?.package;
   const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksRuntimeAvailable || hooksPackage?.hooksIssue);
+  const showPermissions = Boolean(bridge.pluginPermissions && hasPluginPermissions(configurationPackage));
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
     ...(showHooksTab ? [['hooks', 'Hooks']] : []),
     ...(frontendCount ? [['frontends', t('前端', 'Frontends')]] : []),
+    ...(showPermissions ? [['permissions', t('权限', 'Permissions')]] : []),
     ...(entry?.package?.documentation.changelog ? [['updates', t('更新记录', 'Changelog')]] : [])];
   useEffect(() => {
     if (detailTab === 'updates' && !entry?.package?.documentation.changelog) setDetailTab('about');
     if (detailTab === 'capabilities' && isCustomBackground) setDetailTab('config');
     if (detailTab === 'hooks' && !showHooksTab) setDetailTab('config');
     if (detailTab === 'frontends' && !frontendCount) setDetailTab('about');
-  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab, frontendCount]);
+    if (detailTab === 'permissions' && !showPermissions) setDetailTab('about');
+  }, [entry?.package?.documentation.changelog, detailTab, isCustomBackground, showHooksTab, frontendCount, showPermissions]);
   const tabKeyboard = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=tab]'));
@@ -899,18 +943,18 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       : (current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
     event.preventDefault(); buttons[next]?.click(); buttons[next]?.focus();
   };
+  const messages = active && <PluginCatalogMessages language={language} error={messageError} warnings={warnings}
+    catalogWarnings={catalog?.warnings} revision={messageRevision}/>;
   return <section className="plugin-center pc-center workbench-surface" aria-label={t('插件中心', 'Plugin center')} data-level={entry ? 'detail' : 'catalog'} hidden={!active}>
-    {!entry && <header className="pc-page-header workbench-heading workbench-column" data-list="true">
-      <div className="workbench-title"><IconButton title={t('返回会话', 'Back to conversation')} onClick={onBack}><ArrowLeft size={17}/></IconButton>
-        <Plug size={20} aria-hidden="true"/><h1>{t('插件', 'Plugins')}</h1>
-        {catalog && <span className="workbench-count">{installed.length}</span>}
-      </div>
+    {!entry && <WorkbenchHeading className="pc-page-header" icon={Plug} title={t('插件', 'Plugins')}
+      backLabel={t('返回会话', 'Back to conversation')} onBack={onBack}
+      badge={catalog && <span className="workbench-count">{installed.length}</span>}>
       <div className="workbench-filters pc-catalog-toolbar">
         <div className="workbench-segmented pc-catalog-tabs" role="tablist" aria-label={t('插件目录', 'Plugin catalog')} onKeyDown={tabKeyboard}>
           {tabs.map(([value, label]) => <button type="button" key={value} role="tab" id={`${id}-${value}`} aria-selected={tab === value}
             tabIndex={tab === value ? 0 : -1} aria-controls={`${id}-catalog`} onClick={() => setTab(value)}>{label}</button>)}
         </div>
-        {active && <PluginCatalogMessages language={language} error={error} warnings={warnings} catalogWarnings={catalog?.warnings}/>}
+        {messages}
       </div>
       <div className="workbench-actions">
         <WorkbenchSearch label={t('搜索插件', 'Search plugins')} clearLabel={t('清空搜索', 'Clear search')} value={query} onChange={setQuery}/>
@@ -923,7 +967,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
           : <IconButton title={t('刷新插件目录', 'Refresh plugins')} disabled={pending || loading}
             onClick={() => void refresh(true)}><RefreshCw size={16} className={loading || pending ? 'pc-spin' : undefined}/></IconButton>}
       </div>
-    </header>}
+    </WorkbenchHeading>}
     {entry && <>
       {pending && <p className="cap-pending" role="status"><LoaderCircle size={14} className="pc-spin"/>{t('正在处理', 'Working')}</p>}
       {error && <div className="cap-error" role="alert">{error}</div>}
@@ -939,7 +983,16 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         reconnect={runtimeId ? () => { void restart().catch(error => setError(capabilityErrorText(error, language === 'zh'))); } : undefined}/>}
       <div className="pc-catalog-body" data-tab={tab} id={`${id}-catalog`} role="tabpanel" aria-labelledby={`${id}-${tab}`}>
         {!catalog ? <div className="pc-list-empty">{loading ? t('加载中', 'Loading') : <button onClick={() => void refresh()}>{t('重试', 'Retry')}</button>}</div>
+          : tab === 'access' ? active && <PluginAccess key={runtimeId} language={language} bridge={bridge} locked={operationLocked}
+            plugins={shown.flatMap(item => item.installed ? [item.installed] : [])}
+            open={(plugin, trigger) => choose(installed.find(item => item.installed === plugin)!, trigger, 'permissions')}/>
           : tab === 'sources' ? <div className="pc-sources">
+            <div className="pc-section-title pc-local-actions">
+              <h3>{t('本地插件', 'Local plugins')}</h3>
+              <button disabled={operationLocked} onClick={() => void perform({ action: 'marketplace-local', mode: 'open' })}><FolderOpen size={15}/>{t('打开目录', 'Open folder')}</button>
+              <button disabled={operationLocked} onClick={() => void perform({ action: 'marketplace-local', mode: 'scan' })}><RefreshCw size={15}/>{t('扫描目录', 'Scan folder')}</button>
+              <button disabled={operationLocked} onClick={() => void perform({ action: 'marketplace-local', mode: 'folder' })}><FolderPlus size={15}/>{t('从文件夹添加', 'Add from folder')}</button>
+            </div>
             <div className="pc-section-title"><h3>{t('市场来源', 'Marketplaces')}</h3><button disabled={operationLocked} onClick={() => setAdding(!adding)}><Plus size={15}/>{t('添加市场', 'Add marketplace')}</button></div>
             {adding && <form className="pc-source-form" onSubmit={event => { event.preventDefault(); void perform({ action: 'marketplace-add', source }); }}>
               <label>{t('市场来源', 'Marketplace source')}<input autoFocus required value={source} disabled={operationLocked} placeholder="owner/repo" onChange={event => setSource(event.target.value)}/></label>
@@ -947,16 +1000,27 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
             {marketplaceRows.map(({ market, community }) => {
               const title = community ? t('DFSC 社区市场', 'DFSC Community Marketplace') : market?.name;
               return <div className={`pc-source-row${community ? ' pc-community-source' : ''}`} key={community ? 'community' : `market:${market?.name}`}>
-                {community ? <img className="pc-community-mark" src={communityMarketplaceMark} alt="" width="20" height="20"/> : <Globe size={20}/>}
+                {community ? <img className="pc-community-mark" src={communityMarketplaceMark} alt="" width="20" height="20"/> : market?.kind === 'local' ? <FolderOpen size={20}/> : <Globe size={20}/>}
                 <div><strong>{title}</strong><small>{community ? communityMarketplaceSource.slice('https://'.length, -'.git'.length)
+                  : market?.kind === 'local' ? !market.localType ? t('尚未关联原目录', 'Original folder not linked')
+                    : market.localType === 'default' ? t('默认插件目录', 'Default plugin folder')
+                    : market.localType === 'folder' ? t('本地插件', 'Local plugin') : t('本地市场', 'Local marketplace')
                   : market?.origin ?? t('随运行时提供', 'Provided by runtime')}</small></div>
                 {!market ? <button type="button" className="primary pc-community-add" disabled={operationLocked}
                   onClick={() => void perform({ action: 'marketplace-add', source: communityMarketplaceSource })}>
                   <Plus size={14}/>{t('添加社区市场', 'Add community marketplace')}</button>
                   : market.kind === 'builtin' ? <span className="pc-status">{t('内置', 'Built-in')}</span> : <>
                     {community && <span className="pc-community-added" role="status"><Check size={14}/>{t('已添加', 'Added')}</span>}
-                    <button className="icon-button" disabled={operationLocked} aria-label={t(`更新市场 ${title}`, `Update marketplace ${title}`)}
-                      onClick={() => void perform({ action: 'marketplace-update', name: market.name })}><RefreshCw size={15}/></button>
+                    {market.localType && <label className="pc-local-watch"><input type="checkbox" checked={Boolean(market.watching)} disabled={operationLocked}
+                      onChange={event => void perform({ action: 'marketplace-local', mode: 'watch', name: market.name, enabled: event.target.checked })}/>
+                      {t('开发模式 · 自动刷新来源', 'Dev mode · Auto-refresh source')}</label>}
+                    {market.kind === 'local' && market.localType !== 'default' &&
+                      <button disabled={operationLocked} title={t('关联本地来源目录', 'Link local source folder')}
+                        onClick={() => void perform({ action: 'marketplace-local', mode: 'bind', name: market.name })}><Link2 size={15}/>
+                        {market.localType ? t('重新关联', 'Relink') : t('关联目录', 'Link folder')}</button>}
+                    {(market.kind !== 'local' || market.localType) && <button className="icon-button" disabled={operationLocked} aria-label={t(`更新市场 ${title}`, `Update marketplace ${title}`)}
+                      title={t('刷新来源', 'Refresh source')}
+                      onClick={() => void perform({ action: 'marketplace-update', name: market.name })}><RefreshCw size={15}/></button>}
                     <button className="icon-button pc-danger-button" disabled={operationLocked} aria-label={t(`移除市场 ${title}`, `Remove marketplace ${title}`)}
                       onClick={() => setConfirmation({ title: t(`移除市场 ${title}？已安装插件将保留。`, `Remove marketplace ${title}? Installed plugins are kept.`),
                         action: () => void perform({ action: 'marketplace-remove', name: market.name }) })}><Trash2 size={15}/></button></>}
@@ -1061,6 +1125,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         label={t('插件目录滚动', 'Plugin catalog scroll')} className="workbench-scroll-thumb" contentSelector=".pc-catalog-content" messageCount={shown.length}/>
     </div> : <section className="pc-detail">
       <div className="pc-detail-navigation"><button onClick={back} disabled={pending || bvrState.pending}><ArrowLeft size={15}/>{t('全部插件', 'All plugins')}</button><span>/</span><span>{entry.name}</span>
+        {messages}
         <button className="icon-button" aria-label={t('返回会话', 'Back to conversation')} onClick={onBack}><X size={16}/></button></div>
       <div className="pc-detail-workspace"><div ref={scroll} id={`${id}-scroll`} className="pc-detail-scroll"><div className="pc-detail-document">
         <header className="pc-plugin-header"><div className="pc-plugin-identity"><CapabilityPluginIconView icon={entry.icon}/><div className="pc-plugin-title">
@@ -1200,6 +1265,11 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
               </section>}
             </PluginFrontendsPanel>
           </div>}
+          {showPermissions && configurationPackage && bridge.pluginPermissions && <div id={`${id}-permissions-panel`}
+            role="tabpanel" aria-labelledby={`${id}-detail-permissions`} hidden={detailTab !== 'permissions'}>
+            {active && detailTab === 'permissions' && <PluginPermissionPanel key={`${configurationPackage.ref}:${runtimeId}`}
+              pkgRef={configurationPackage.ref} language={language} request={bridge.pluginPermissions}/>}
+          </div>}
           {entry.package?.documentation.changelog && <div id={`${id}-updates-panel`} role="tabpanel" aria-labelledby={`${id}-detail-updates`} hidden={detailTab !== 'updates'}>
             <div className="pc-document-heading"><span>{t('更新记录', 'Changelog')}</span><span>{entry.package.documentation.changelog}</span></div>
             {active && !pending && !checkingUpdates && detailTab === 'updates' && <PluginDocumentReader key={`${entry.package.ref}-${entry.package.documentation.changelog}`} bridge={bridge} pkg={entry.package} kind="changelog" language={language}/>}
@@ -1207,7 +1277,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         </div>
       </div></div><ScrollThumb scrollRef={scroll} language={language === 'zh' ? 'zh' : 'en'} sessionId={`${entry.key}-${detailTab}`} messageCount={1}
         scrollId={`${id}-scroll`} label={t('插件详情滚动', 'Scroll plugin details')} className="pc-detail-scroll-track" contentSelector=".pc-detail-document" compact/></div>
-      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
+      <footer className="pc-detail-footer" hidden={isCustomBackground || ['hooks', 'frontends', 'permissions'].includes(detailTab) || ['about', 'updates'].includes(detailTab) && !bvrState.dirty && !changed}><span className="pc-save-state" role="status">{hasConfigurationForm && bvrState.dirty ? t('有未保存的更改', 'Unsaved changes')
         : changed ? t('已保存，运行实例待应用', 'Saved; live instances await application') : t('Desktop 独立配置', 'Desktop profile')}</span>
         <div>{hasConfigurationForm && detailTab === 'config' && <button className="primary" type="submit" form={formId}
           disabled={!canEditBvr || !bvrState.dirty || configurationLocked}
@@ -1218,7 +1288,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     </section>}
     {active && pluginNotice && <div className="pc-reload-notice"><NoticeToast notice={pluginNotice}
       language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setPluginNotice(null)} onDetails={() => {}}/></div>}
-    <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language}
+    <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language} busy={pending}
       onClose={() => setRemovalOpen(false)} onApply={() => void applyRemoval()}
       onWait={canWaitForRemoval ? () => void waitForRemoval() : undefined}
       onCancelWait={canWaitForRemoval ? () => void cancelRemovalWait() : undefined}

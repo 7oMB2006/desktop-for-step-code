@@ -40,6 +40,7 @@ function deferred() {
 function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
   const gate = deferred(), initialized = deferred(), release = deferred();
   const calls: string[] = [];
+  const preparations: ({ kind: 'saved'; id: string; path: string } | { kind: 'new' })[] = [];
   const events: any[] = [];
   const javascript = ts.transpileModule(`
     let transition = false, deletingArchived = false, remotePreparation, remotePreparationSequence = 0, requests = 0;
@@ -68,38 +69,51 @@ function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
       } }
     };
     if (resident !== 'none') workers.set(failed.id, failed);
+    async function openRemote(id) {
+      initialized.resolve();
+      await gate.promise;
+      const worker = { id: 'remote-worker', state: { sessionId: id }, permissionPreset: 'ask' };
+      worker.rpc = { request: async (_type, args) => {
+        assert.equal(args.message, '/permissions approve-for-me');
+        worker.permissionPreset = 'approve-for-me';
+      } };
+      workers.set(worker.id, worker);
+      return worker;
+    }
     const runtimes = {
       workers, require: id => workers.get(id),
       hasSessionRetirement: pool.hasSessionRetirement.bind(pool),
       finishSessionRetirement: pool.finishSessionRetirement.bind(pool),
       remove: pool.remove.bind(pool),
-      async prepare(_node, _entry, cwd, env, path) {
-        if (resident !== 'none') {
-          assert.equal(env.remote, undefined, 'Remote must not start another writer for this session');
-          const id = sessions.find(session => session.path === path).id;
-          pool.assertSessionReleased(id, path);
-          calls.push('open:' + id);
-          const worker = { id: id + '-worker', status: 'connected', cwd, state: { sessionId: id },
-            messages: [], pendingUI: new Map() };
-          workers.set(worker.id, worker);
-          return worker;
-        }
-        initialized.resolve();
-        await gate.promise;
-        const worker = { id: 'remote-worker', state: { sessionId: 'remote' }, permissionPreset: 'ask' };
-        worker.rpc = { request: async (_type, args) => {
-          assert.equal(args.message, '/permissions approve-for-me');
-          worker.permissionPreset = 'approve-for-me';
-        } };
+      async prepareSaved(_node, _entry, cwd, env, { id, path }, recoverModel) {
+        const saved = sessions.find(session => session.id === id);
+        assert.ok(saved, 'The startup target must name a known history');
+        assert.equal(path, env.remote ? 'managed/' + saved.path : saved.path);
+        assert.equal(recoverModel, !env.remote);
+        preparations.push({ kind: 'saved', id, path });
+        if (resident === 'none') return openRemote(id);
+        assert.equal(env.remote, undefined, 'Remote must not start another writer for this session');
+        pool.assertSessionReleased(id, path);
+        calls.push('open:' + id);
+        const worker = { id: id + '-worker', status: 'connected', cwd, state: { sessionId: id },
+          messages: [], pendingUI: new Map() };
         workers.set(worker.id, worker);
         return worker;
+      },
+      async prepare(_node, _entry, cwd, env, path) {
+        assert.equal(resident, 'none');
+        assert.equal(cwd, 'project');
+        assert.equal(env.remote, true);
+        assert.equal(path, undefined, 'New Remote execution must not open a saved file');
+        preparations.push({ kind: 'new' });
+        return openRemote('new-session');
       },
     };
     const remoteSessions = () => sessions, cachedSessions = () => sessions;
     const remoteProjects = () => [{ workspace: 'project' }];
     const externalTasks = { retains: () => false };
     const pathKey = value => value, workspaceDirectory = async value => value;
-    const managedSessionFile = async (_root, value) => value;
+    const managedSessionFile = async (_root, value) => 'managed/' + value;
     const join = (...values) => values.join('/');
     const authEnvironment = () => ({}), movedSessionEnvironment = () => ({ remote: true });
     const emit = () => {}, text = value => value, isChildSession = id => id === 'child';
@@ -124,6 +138,7 @@ function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
     }
     return {
       prepare: (source = 'feishu-recovery', preset = 'ask', id = 'remote') => prepareRemoteSession(id, undefined, source, preset),
+      prepareNew: (source, preset) => prepareRemoteSession(undefined, 'project', source, preset),
       invoke, active: () => active, miniActive: () => miniActive,
       recycle: () => pool.recycle(), originalVisible: () => workers.has(failed.id),
       busy: () => transition, setTransition: value => { transition = value; },
@@ -134,9 +149,12 @@ function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
       setStartup: value => { startup = value; }
     };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const create = new Function('SessionNavigation', 'SessionRuntimes', 'gate', 'initialized', 'release', 'calls', 'events', 'assert', 'resident', javascript);
-  const host = create(SessionNavigation, SessionRuntimes, gate, initialized, release, calls, events, assert, resident) as {
-    prepare(source?: RemotePreparationSource, preset?: 'ask' | 'approve-for-me', id?: string): Promise<{ permissionPreset: string }>;
+  const create = new Function('SessionNavigation', 'SessionRuntimes', 'gate', 'initialized', 'release', 'calls',
+    'preparations', 'events', 'assert', 'resident', javascript);
+  type Prepared = { permissionPreset: string; state: { sessionId: string } };
+  const host = create(SessionNavigation, SessionRuntimes, gate, initialized, release, calls, preparations, events, assert, resident) as {
+    prepare(source?: RemotePreparationSource, preset?: 'ask' | 'approve-for-me', id?: string): Promise<Prepared>;
+    prepareNew(source: RemotePreparationSource, preset: 'ask' | 'approve-for-me'): Promise<Prepared>;
     invoke(id: string, surface?: string): Promise<string | null>;
     active(): string; miniActive(): string | undefined; busy(): boolean; setTransition(value: boolean): void;
     recycle(): Promise<void>; originalVisible(): boolean;
@@ -144,15 +162,18 @@ function fixture(resident: 'none' | 'disconnected' | 'idle' = 'none') {
     setDeleting(value: boolean): void; setStartup(value: Promise<void>): void;
     setSettings(value: boolean): void; setUndo(value: boolean): void;
   };
-  const start = host.prepare;
   void initialized.promise.catch(() => {});
-  host.prepare = (...args) => {
-    const preparing = start(...args);
-    // Fail the readiness wait if preparation rejects before reaching the simulated worker.
-    if (resident === 'none') void preparing.catch(initialized.reject);
-    return preparing;
-  };
-  return { host, gate, initialized, release, calls, events };
+  function observePreparation<Args extends unknown[]>(start: (...args: Args) => Promise<Prepared>) {
+    return (...args: Args) => {
+      const preparing = start(...args);
+      // Fail the readiness wait if preparation rejects before reaching the simulated worker.
+      if (resident === 'none') void preparing.catch(initialized.reject);
+      return preparing;
+    };
+  }
+  host.prepare = observePreparation(host.prepare);
+  host.prepareNew = observePreparation(host.prepareNew);
+  return { host, gate, initialized, release, calls, preparations, events };
 }
 
 test('Main and MiniChat share retirement before starting exactly one replacement', async () => {
@@ -171,6 +192,7 @@ test('Main and MiniChat share retirement before starting exactly one replacement
     f.release.resolve();
     assert.deepEqual(await Promise.all([main, mini]), ['local-a', 'local-a']);
     assert.deepEqual(f.calls, ['remove:local-a', 'open:local-a']);
+    assert.deepEqual(f.preparations, [{ kind: 'saved', id: 'local-a', path: 'local-a.jsonl' }]);
   } finally { f.release.resolve(); }
 });
 
@@ -329,6 +351,7 @@ for (const source of ['feishu-recovery', 'feishu-session', 'external-agent', 'we
     const f = fixture();
     const preparing = f.host.prepare(source);
     await f.initialized.promise;
+    assert.deepEqual(f.preparations, [{ kind: 'saved', id: 'remote', path: 'managed/remote.jsonl' }]);
     const navigation = f.host.invoke('local-a');
     await tick();
     assert.deepEqual(f.events, [{ type: 'desktop_navigation_wait', requestId: 1, waiting: { id: 1, source } }]);
@@ -362,6 +385,20 @@ test('external preparation retains the authorized permission tier alongside its 
   assert.equal(await navigation, 'local-a');
   const create = find(node => ts.isVariableDeclaration(node) && node.name.getText(file) === 'externalTasks').getText(file);
   assert.match(create, /prepareRemoteSession\(undefined, cwd, 'external-agent', preset\)/);
+});
+
+test('new external tasks start without a saved target and retain the authorized permission tier', async () => {
+  const f = fixture();
+  const preparing = f.host.prepareNew('external-agent', 'approve-for-me');
+  try {
+    await f.initialized.promise;
+    assert.deepEqual(f.preparations, [{ kind: 'new' }]);
+  } finally { f.gate.resolve(); }
+  const worker = await preparing;
+  assert.equal(worker.state.sessionId, 'new-session');
+  assert.equal(worker.permissionPreset, 'approve-for-me');
+  assert.equal(f.host.active(), 'home');
+  assert.equal(f.host.busy(), false);
 });
 
 test('ordinary navigation never reports a Remote blocker', async () => {

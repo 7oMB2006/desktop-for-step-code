@@ -9,6 +9,7 @@ export function BackgroundStatus({ state, pack, language }: {
   const t = (zh: string, en: string) => language === 'zh' ? zh : en;
   const compatible = resolveThemeBackground(pack, 'image-v1').overridden;
   const status = !state?.available ? t('正在读取背景设置', 'Loading background settings')
+    : state.plugin ? t('正在使用插件背景', 'Plugin background active')
     : state?.issue ? t('图片不可用', 'Image unavailable')
     : !state?.image ? t('未选择图片', 'No image selected')
     : !state.options.enabled ? t('跟随主题 · 图片已保留', 'Theme background · Image retained')

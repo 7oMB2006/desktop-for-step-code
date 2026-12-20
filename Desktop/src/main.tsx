@@ -3,6 +3,8 @@ import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import { ProjectSourcesDialog } from './ProjectSourcesDialog';
 import { UsageOverviewPanel } from './UsageOverviewPanel';
+import { DeviceStoragePanel } from './DeviceStoragePanel';
+import { RuntimeTasksView } from './RuntimeTasksView';
 import { runtimeExecutionSetting, searchSettings } from './settings-search';
 import { DiagramPreviewActions } from './DiagramPreviewActions';
 import { clampDiagramPan, diagramFitZoom, diagramPanLimits } from './diagram-view';
@@ -12,7 +14,8 @@ import { RemoteAccessPanel } from './RemoteAccessPanel';
 import { capabilityErrorText } from './capability-errors';
 import { RemoteNavigationEntry } from './RemoteNavigationEntry';
 import { remoteNavigationWait, type RemoteNavigationWait } from './remote-navigation';
-import { BarChart3, MessageCircleQuestion, Plug, Zap } from 'lucide-react';
+import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
+import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -62,6 +65,7 @@ import { WorkingIndicator } from './WorkingIndicator';
 import { ModelEffortPicker, type ModelEffortPreview } from './ModelEffortPicker';
 import { unconfirmedModelName } from './model-display-name';
 import { PermissionPicker } from './PermissionPicker';
+import { AttentionHighlight } from './AttentionHighlight';
 import { LaunchStatus } from './LaunchStatus';
 import { TurnStatusTrigger } from './TurnStatusTrigger';
 import { goalCompletionResponse } from './launch-state';
@@ -212,6 +216,7 @@ import type { QuitReviewState } from './quit-confirmation';
 const bridge = window.desktop;
 const isMini = bridge?.surface === 'mini';
 document.documentElement.dataset.windowSurface = bridge?.surface ?? 'main';
+type UtilityView = 'usage' | 'tasks' | 'device-storage';
 registerPluginThemes(window.desktopTheme?.themePacks ?? []);
 // Seed the placeholder with the main-process-resolved theme so the first React
 // write matches the bootstrap instead of flipping to a system guess before the
@@ -238,7 +243,8 @@ function ExtensionSelectOptions({ options, labels, requestId, language, onSelect
       label={language === 'zh' ? '滚动选项' : 'Scroll options'} className="extension-select-scroll-track" compact/>
   </div>;
 }
-function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel }: {
+function ConversationErrorBanner({ message, path, error, actions, onDismiss, dismissLabel, panel }: {
+  panel: string | null;
   message: string; path?: string; error?: string; actions: React.ReactNode; onDismiss: () => void; dismissLabel: string;
 }) {
   const banner = useRef<HTMLDivElement>(null);
@@ -246,14 +252,21 @@ function ConversationErrorBanner({ message, path, error, actions, onDismiss, dis
     const element = banner.current;
     const app = element?.closest<HTMLElement>('.app');
     if (!element || !app) return;
-    // The inspector surfaces sit outside the conversation's normal layout.
-    const reserveSpace = () => app.style.setProperty('--conversation-alert-space',
-      element.offsetHeight ? `${element.offsetTop + element.offsetHeight + 4}px` : '0px');
+    const surface = app.querySelector<HTMLElement>('.right-inspector-surface:not([aria-hidden="true"]):not(.is-closing)');
+    const reserveSpace = () => {
+      const overlaps = !surface || element.getBoundingClientRect().right > surface.getBoundingClientRect().left;
+      const space = overlaps && element.offsetHeight ? `${element.offsetTop + element.offsetHeight + 4}px` : '0px';
+      if (app.style.getPropertyValue('--conversation-alert-space') !== space)
+        app.style.setProperty('--conversation-alert-space', space);
+    };
     const observer = new ResizeObserver(reserveSpace);
     reserveSpace();
     observer.observe(element);
+    if (surface) observer.observe(surface);
+    if (element.parentElement) observer.observe(element.parentElement);
+    observer.observe(app);
     return () => { observer.disconnect(); app.style.removeProperty('--conversation-alert-space'); };
-  }, []);
+  }, [panel]);
   return <div ref={banner} className="app-error-banner" data-kind={path ? 'workspace' : 'error'} role="alert">
     {path ? <TriangleAlert size={16} aria-hidden="true"/> : <AlertCircle size={16} aria-hidden="true"/>}
     <div className="app-error-content">
@@ -444,7 +457,8 @@ function App() {
   const [loading, setLoading] = useState(true);
   useEffect(() => { window.dispatchEvent(new Event('desktop-shell-ready')); }, []);
   const [navigationTarget, setNavigationTarget] = useState<{
-    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean; selection?: SessionSelectionPreview; local?: boolean;
+    session: Session; reading?: SessionReading; failed?: boolean; readingUnavailable?: boolean; attachmentIssue?: string;
+    selection?: SessionSelectionPreview; local?: boolean;
   } | null>(null);
   const [navigationSummary, setNavigationSummary] = useState(false);
   const previewSummary = useRef(false);
@@ -502,7 +516,9 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scheduledOpen, setScheduledOpen] = useState(false);
   const [settingsClosing, setSettingsClosing] = useState(false);
-  const [usageOpen, setUsageOpen] = useState(false);
+  const [utilityView, setUtilityView] = useState<UtilityView | null>(null);
+  const [storageFocusRequest, setStorageFocusRequest] = useState(0);
+  const utilityViewOpen = utilityView !== null;
   const [sitesOpen, setSitesOpen] = useState(false);
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
@@ -538,6 +554,7 @@ function App() {
   const settingsSearchInput = useRef<HTMLInputElement>(null);
   const settingsContent = useRef<HTMLDivElement>(null);
   const settingsReady = Boolean(settings);
+  const [routeReady, setRouteReady] = useState(false);
   useLayoutEffect(() => {
     if (!settingsOpen || settingsClosing || !settingsReady || settingsLocation?.category !== tab) return;
     const { anchor } = settingsLocation;
@@ -554,7 +571,7 @@ function App() {
     target.dataset.settingsLocated = '';
     const timer = window.setTimeout(() => { delete target.dataset.settingsLocated; }, 1900);
     return () => { window.clearTimeout(timer); delete target.dataset.settingsLocated; };
-  }, [settingsLocation, settingsOpen, settingsClosing, settingsReady, tab]);
+  }, [settingsLocation, settingsOpen, settingsClosing, settingsReady, tab, routeReady]);
   const globalInstructionsEditor = useGlobalInstructionsEditor(bridge, settingsOpen && tab === 'instructions');
   const [capabilityTarget, setCapabilityTarget] = useState<CapabilityTarget>();
   const [capabilityRevision, setCapabilityRevision] = useState(0);
@@ -1179,9 +1196,9 @@ function App() {
   useLayoutEffect(followLayout, [navigationTarget, followLayout]);
   const sidebarVisible = compactSidebar ? compactSidebarOpen : sidebar;
   const bottomTerminalExpanded = terminalDock === 'bottom' && bottomTerminalOpen && expandedRightPanel === 'terminal'
-    && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
-  const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
+    && !sitesOpen && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const desktopSideOpen = Boolean(desktopSideId) && !isMini && !sitesOpen && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !details;
+  const visibleRightPanel = isMini || desktopSideOpen && !navigationTarget || sitesOpen || utilityViewOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || bottomTerminalExpanded
     ? null : navigationTarget ? navigationSummary ? 'summary' : null
       : rightPanel === 'plugin-sidebar' && !selectedPluginSidebar ? null : rightPanel === 'auto' ? (summarySpace ? 'summary' : null) : rightPanel;
   const gitGuidancePath = githubTarget?.scope.workspace ?? (visibleRightPanel === 'git' ? gitPath : undefined);
@@ -1198,21 +1215,21 @@ function App() {
   const inspectorExpanded = bottomTerminalExpanded || expandedRightPanel === visibleRightPanel && !details &&
     (visibleRightPanel === 'context' || visibleRightPanel === 'git' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser'
       || visibleRightPanel === 'plugin-sidebar' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw');
-  const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
+  const terminalOpen = !isMini && !navigationTarget && !desktopSideOpen && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && (terminalDock === 'bottom'
     ? !sitesOpen && bottomTerminalOpen && (!inspectorExpanded || bottomTerminalExpanded)
     : visibleRightPanel === 'terminal' && !details);
   useEffect(() => {
     if (workflowCatalogRequest && (workflowCatalogRequest.runtimeId !== data.runtimeId
       || workflowCatalogRequest.sessionId !== data.state?.sessionId || navigationTarget || settingsOpen
-      || usageOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || inspectorExpanded || removeProject || requests.length)) {
+      || utilityViewOpen || remoteOpen || scheduledOpen || pluginsOpen || fulltextOpen || inspectorExpanded || removeProject || requests.length)) {
       setWorkflowCatalogRequest(null);
     }
   }, [workflowCatalogRequest, data.runtimeId, data.state?.sessionId, navigationTarget, settingsOpen,
-    usageOpen, remoteOpen, scheduledOpen, pluginsOpen, fulltextOpen, inspectorExpanded, removeProject, requests.length]);
+    utilityViewOpen, remoteOpen, scheduledOpen, pluginsOpen, fulltextOpen, inspectorExpanded, removeProject, requests.length]);
   useEffect(() => {
     if (bottomTerminalExpanded) return;
-    if (!usageOpen && expandedRightPanel && (expandedRightPanel !== visibleRightPanel || details)) setExpandedRightPanel(null);
-  }, [expandedRightPanel, visibleRightPanel, details, usageOpen, bottomTerminalExpanded]);
+    if (!utilityViewOpen && expandedRightPanel && (expandedRightPanel !== visibleRightPanel || details)) setExpandedRightPanel(null);
+  }, [expandedRightPanel, visibleRightPanel, details, utilityViewOpen, bottomTerminalExpanded]);
   useLayoutEffect(() => {
     const app = appLayout.current;
     if (!app) return;
@@ -1391,7 +1408,7 @@ function App() {
   function openGitWorkbench(path: string) {
     setGitProject(path);
     setCompactSidebarOpen(false);
-    setSitesOpen(false); setUsageOpen(false); setRemoteOpen(false); setScheduledOpen(false); setPluginsOpen(false); setFulltextOpen(false);
+    setSitesOpen(false); setUtilityView(null); setRemoteOpen(false); setScheduledOpen(false); setPluginsOpen(false); setFulltextOpen(false);
     setDesktopSideId(undefined);
     setDetails('');
     setRightPanel('git');
@@ -1410,13 +1427,17 @@ function App() {
         && owner === composerKey(composerOwner(latestData.current))) showOperationError(error, path);
     }
   };
-  const changeOfficialAccount = (login: boolean) => void run(async () => {
-    const setChanging = login ? setLoggingIn : setLoggingOut;
+  const changeOfficialAccount = (action: 'login' | 'logout' | 'activate' | 'forget') => void run(async () => {
+    const saved = settings?.account.savedChannel;
+    const setChanging = action === 'login' ? setLoggingIn : setLoggingOut;
     setChanging(true);
     setAccountRemoteFeedback(undefined);
     try {
-      const result = login ? await bridge!.login(loginProfile, key) : await bridge!.logout();
-      if (login) setKey('');
+      const result = action === 'login' ? await bridge!.login(loginProfile, loginProfile.startsWith('platform_') ? key : undefined)
+        : action === 'logout' ? await bridge!.logout() : await bridge!.savedChannel(action, saved!.revision);
+      setKey('');
+      if (action === 'logout') chooseLoginProfile(loginProfile.endsWith('oversea') ? 'step_plan_oversea' : 'step_plan');
+      if (action === 'activate') chooseLoginProfile(saved!.profile);
       if (result?.remotePaused) setAccountRemoteFeedback({ reason: 'completed' });
       setSettings(await bridge!.settings());
       await applySnapshot(() => bridge!.snapshot());
@@ -1586,7 +1607,7 @@ function App() {
     setPluginsOpen(false);
     setFulltextOpen(false);
     setSearchLocation(undefined);
-    setUsageOpen(false);
+    setUtilityView(null);
     if (!cronRuntimeId) setScheduledOpen(false);
     if (!bridge || switching.current && !navigationPending.current) return false;
     if (!cronRuntimeId && !navigationPending.current && session.id === view.current.sessionId && data.status === 'connected') return true;
@@ -1630,7 +1651,8 @@ function App() {
       }
       if (value.sessionId !== session.id) return;
       if ('unavailable' in value) {
-        setNavigationTarget(current => current?.session.id === session.id ? { ...current, readingUnavailable: true } : current);
+        setNavigationTarget(current => current?.session.id === session.id ? { ...current, readingUnavailable: true,
+          attachmentIssue: value.unavailable.startsWith('attachment-') ? value.unavailable : undefined } : current);
         return;
       }
       const trees = await prepare(value.messages);
@@ -1726,6 +1748,7 @@ function App() {
       }
       if (event.type === 'desktop_capture_presentation') { saveWindowPresentation(); return; }
       if (event.type === 'desktop_mini_chat') { setMiniState(event.state); return; }
+      if (event.type === 'desktop_suggestions') { setData(value => ({ ...value, suggestions: event.flags, suggestionRound: undefined })); return; }
       if (event.type === 'desktop_preferences') {
         setData(value => ({ ...value, preferences: { ...event.preferences, workspace: value.preferences.workspace } })); return;
       }
@@ -1744,7 +1767,7 @@ function App() {
         if (event.restorePresentation) pendingPresentationRestores.current++;
         if (!isMini && event.restorePresentation) {
           finishSettingsClose();
-          setSitesOpen(false); setRemoteOpen(false); setUsageOpen(false); setScheduledOpen(false);
+          setSitesOpen(false); setRemoteOpen(false); setUtilityView(null); setScheduledOpen(false);
           setPluginsOpen(false); setFulltextOpen(false); setDetails(''); setExpandedRightPanel(null);
         }
         void run(async () => {
@@ -1858,7 +1881,10 @@ function App() {
         questionDrafts.current.delete(event.id);
         setRequests(previous => previous.filter(request => request.id !== event.id));
       }
-      if (event.type === 'agent_start') setBusy(true);
+      if (event.type === 'agent_start') {
+        setData(value => ({ ...value, suggestionRound: undefined }));
+        setBusy(true);
+      }
       if (['live_context', 'compaction_end', 'auto_compaction_end', 'auto_clm_end', 'agent_end', 'agent_settled', 'desktop_history'].includes(event.type)) setStatusRevision(value => value + 1);
       if (['compaction_start', 'compaction_end', 'auto_compaction_start', 'auto_clm_start', 'auto_compaction_end', 'auto_clm_end'].includes(event.type))
         setData(d => ({ ...d, state: d.state ? { ...d.state, isCompacting: event.type.endsWith('_start') } : d.state }));
@@ -2093,6 +2119,11 @@ function App() {
     loginProfileRevision.current++;
     setLoginProfile(profile);
   };
+  const editLoginKey = (value: string) => {
+    // A delayed settings response must not redirect a key to another region.
+    loginProfileRevision.current++;
+    setKey(value);
+  };
   const closeMcpEdit = useCallback(() => {
     mcpEditRequestRevision.current++;
     setMcpEdit(null);
@@ -2126,39 +2157,48 @@ function App() {
     setDetails('');
     setRightPanel('browser');
   };
-  const openUsage = () => {
-    if (isMini) { void run(() => handoff('usage')); return; }
+  const openUtilityView = (target: UtilityView) => {
+    if (isMini) {
+      if (target === 'usage') void run(() => handoff('usage'));
+      return;
+    }
     setRemoteOpen(false);
     setSitesOpen(false);
     setFulltextOpen(false);
     finishSettingsClose();
     setPluginsOpen(false);
     setScheduledOpen(false);
-    setUsageOpen(true);
+    setUtilityView(target);
     setCompactSidebarOpen(false);
+  };
+  const openUsage = () => openUtilityView('usage');
+  const openRuntimeTasks = () => { if (bridge) openUtilityView('tasks'); };
+  const openDeviceStorage = () => {
+    setStorageFocusRequest(n => n + 1);
+    openUtilityView('device-storage');
   };
   const openSites = () => {
     if (!bridge || isMini || navigationPending.current || switching.current) return;
-    finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false); setRemoteOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false); setPluginsOpen(false); setRemoteOpen(false);
     setExpandedRightPanel(null); setCompactSidebarOpen(false); setSitesOpen(true);
   };
   const openScheduled = () => {
     if (isMini) { void run(() => handoff('cron')); return; }
     if (!bridge) return;
     setRemoteOpen(false); setSitesOpen(false);
-    setFulltextOpen(false); setUsageOpen(false); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
+    setFulltextOpen(false); setUtilityView(null); setPluginsOpen(false); setDetails(''); setExpandedRightPanel(null);
     setScheduledOpen(true); setCompactSidebarOpen(false);
   };
   const openRemote = (pluginSessionId?: string) => {
     setSitesOpen(false);
-    finishSettingsClose(); setFulltextOpen(false); setUsageOpen(false); setScheduledOpen(false); setPluginsOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setUtilityView(null); setScheduledOpen(false); setPluginsOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false); setRemotePluginSession(pluginSessionId); setRemoteOpen(true);
   };
   const openPlugins = (target?: CapabilityTarget) => {
     if (isMini) { void run(() => handoff('plugins', target)); return; }
     if (!bridge) return;
     setSitesOpen(false);
-    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUtilityView(null); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     setDesktopMainId(undefined); setDesktopSideId(undefined);
     setCapabilityTarget(target); setPluginsVisited(true); setPluginsOpen(true);
@@ -2166,6 +2206,7 @@ function App() {
   };
   const settingsCategories = [
     ['account', StepPlatformIcon, '账户', 'Account'], ['providers', ProviderIcon, '供应商', 'Providers'],
+    ['model-routing', Route, '模型路由', 'Model routing'],
     ['web-search', WorldSearchIcon, '联网搜索', 'Web search'],
     ...(!isMini ? [['browser', Globe, '内置浏览器', 'Built-in browser'] as const] : []),
     ...(!isMini && githubStatus?.installed ? [['github', GitHubMark, 'GitHub', 'GitHub'] as const] : []),
@@ -2174,7 +2215,9 @@ function App() {
     ['subagents', Bot, '子代理', 'Subagents'],
     ['instructions', FileText, '全局指令', 'Global instructions'], ['git', GitBranch, 'Git', 'Git'], ['general', SunMoon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Pencil, '外观', 'Appearance'],
-    ['import', ArrowRightLeft, '迁移中心', 'Migration center'], ['archived', Archive, '已归档', 'Archived'],
+    ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
+    ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
+    ['archived', Archive, '已归档', 'Archived'],
     ['about', Info, '关于', 'About'],
   ] as const;
   const searchingSettings = Boolean(settingsQuery.trim());
@@ -2184,6 +2227,7 @@ function App() {
   const selectSettingsTab = (id: string, anchor?: string) => {
     setSettingsQuery('');
     if (id === 'plugins') { openPlugins(); return; }
+    if (id === 'device-storage') { openDeviceStorage(); return; }
     mcpEditRequestRevision.current++;
     setCapabilityTarget(undefined);
     setTab(id);
@@ -2206,7 +2250,7 @@ function App() {
     setDesktopVisited(ids => new Set([...ids, entry.id]));
     setPluginsVisited(true);
     setSitesOpen(false);
-    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUsageOpen(false); setRemoteOpen(false);
+    finishSettingsClose(); setFulltextOpen(false); setScheduledOpen(false); setUtilityView(null); setRemoteOpen(false);
     setDetails(''); setExpandedRightPanel(null); setCompactSidebarOpen(false);
     if (entry.desktop.surface === 'side-panel') {
       if (desktopSideId === entry.id && desktopSideOpen) { closePluginSide(); return; }
@@ -2415,7 +2459,7 @@ function App() {
     if (!navigationPending.current && !loading && local) {
       if (local.name === 'btw') {
         if (!connected || !data.runtimeId || !data.state?.sessionId || data.state.isCompacting || firstSend.current
-          || settingsOpen || usageOpen || scheduledOpen || fulltextOpen || inspectorExpanded || requests.length) {
+          || settingsOpen || utilityViewOpen || scheduledOpen || fulltextOpen || inspectorExpanded || requests.length) {
           setError(t('请在已连接的会话中发起旁问，整理上下文时暂不可用。', 'Open a connected conversation first. Side questions are unavailable during context maintenance.'));
           return;
         }
@@ -2641,7 +2685,9 @@ function App() {
       if (pendingSend) await pendingSend;
       if (!runtimeId || runtimeId !== viewId.current || hasUnresolvedPaste() || view.current.draft.trim()
         || view.current.attachments.length || view.current.quotes.length) return;
-      await bridge!.command('queue_steer_first', undefined, runtimeId);
+      const result = await bridge!.command('queue_steer_first', undefined, runtimeId);
+      if (runtimeId === viewId.current && result?.requiresManualResend)
+        setError(t('重发需在队列中选定具体消息。', 'Select the specific queued message to resend it.'));
     } catch (error) { if (runtimeId === viewId.current) setError(String(error instanceof Error ? error.message : error)); }
   };
   const branchMessage = async (message: Message) => {
@@ -2896,13 +2942,13 @@ function App() {
   const createInWorkspace = async (path: string) => {
     setRemoteOpen(false);
     setPluginsOpen(false);
-    setUsageOpen(false);
+    setUtilityView(null);
     setScheduledOpen(false);
     await run(() => setWorkspaceExpanded(workspaceKey(path), true));
     await applySnapshot(() => bridge!.beginSession(path));
   };
   const newSession = () => {
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
     const project = data.projectPath ?? data.taskWorkspace?.project;
     const workspace = project ? data.preferences.workspaces.find(path => workspaceKey(path) === workspaceKey(project))
       : data.independent ? undefined : current?.workspacePath ?? data.preferences.workspace;
@@ -2910,7 +2956,7 @@ function App() {
   };
   const openIndependentDraft = () => {
     if (!bridge || loading || switching.current) return;
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
     setCompactSidebarOpen(false);
     return applySnapshot(() => bridge.beginSession());
   };
@@ -2926,7 +2972,7 @@ function App() {
     ? { isolated: data.draftTaskWorkspace, disabled: preparingFirstSend,
       onChange: (isolated: boolean) => void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated)) }
     : undefined;
-  const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
+  const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
     if (loading) return;
     setLoading(true);
@@ -2943,7 +2989,7 @@ function App() {
   const toggleTerminal = () => {
     if (navigationPending.current) return;
     setSitesOpen(false);
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false); setFulltextOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); setFulltextOpen(false);
     setDetails('');
     if (terminalDock === 'bottom') {
       setBottomTerminalOpen(value => !value);
@@ -2954,7 +3000,7 @@ function App() {
     setSitesOpen(false);
     fulltextAnchor.current = anchor ?? document.querySelector<HTMLButtonElement>('.window-sidebar-toggle');
     setFulltextRequest(previous => ({ id: (previous?.id ?? 0) + 1, text }));
-    setRemoteOpen(false); setPluginsOpen(false); setUsageOpen(false); setScheduledOpen(false);
+    setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false);
     setFulltextOpen(true); setCompactSidebarOpen(false);
   };
   const keyLabel = (action: Parameters<typeof shortcutLabel>[0]) => shortcutLabel(action, bridge?.platform);
@@ -2979,7 +3025,7 @@ function App() {
     return () => window.removeEventListener('keydown', handler, true);
   });
   const feedbackAvailable = Boolean(bridge && data.runtimeId && data.state?.sessionId && !data.draftId
-    && !navigationTarget && !loading && !usageOpen && !pluginsOpen && !scheduledOpen && !remoteOpen && !fulltextOpen);
+    && !navigationTarget && !loading && !utilityViewOpen && !pluginsOpen && !scheduledOpen && !remoteOpen && !fulltextOpen);
   const feedbackOpen = Boolean(feedbackAvailable && feedbackTarget
     && feedbackTarget.runtimeId === data.runtimeId && feedbackTarget.sessionId === data.state?.sessionId);
   useEffect(() => { if (!feedbackOpen) setFeedbackTarget(null); }, [feedbackOpen]);
@@ -3024,7 +3070,7 @@ function App() {
       } },
     ] },
   ];
-  const railHidden = sitesOpen || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen;
+  const railHidden = sitesOpen || scheduledOpen || utilityViewOpen || remoteOpen || pluginsOpen || fulltextOpen;
   const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
     || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
@@ -3140,10 +3186,10 @@ function App() {
       onAction={(action, value) => rawCommand('goal_action', { action, value })}
       onDisableStanding={() => rawCommand('disable_standing_ultracode')}/>
     {currentTurnWorkflow && <WorkflowTrigger flow={currentTurnWorkflow} language={data.preferences.language} onOpen={openWorkflow} settled={!busy}/>}
-    {reviewQuestion && <TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger permission-review"
+    {reviewQuestion && <AttentionHighlight variant="content"><TurnStatusTrigger className="launch-status-trigger launch-status-pulse question-review-trigger permission-trigger"
       icon={<CircleHelp size={14}/>} label={t('回答问题', 'Answer questions')} detail={<small className="question-beta">Beta</small>}
       aria-label={t('回答问题', 'Answer questions')} aria-haspopup="dialog" aria-expanded={approvalOpen}
-      onClick={() => setApprovalOpen(v => !v)}/>}
+      onClick={() => setApprovalOpen(v => !v)}/></AttentionHighlight>}
   </>;
   const lastConversationEntry = conversationEntries(data.messages).at(-1);
   const activePlanExecution = busy && lastConversationEntry?.type === 'response'
@@ -3196,7 +3242,7 @@ function App() {
     }
   };
   const canQuoteDiagram = connected && !loading && !navigationTarget && !composer.conflict
-    && !scheduledOpen && !usageOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && !settingsOpen && !requests.length && !renaming;
+    && !scheduledOpen && !utilityViewOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && !settingsOpen && !requests.length && !renaming;
   const addDiagramQuote = (anchor: HTMLElement) => {
     const quote = canQuoteDiagram && !navigationPending.current && captureDiagramQuote(transcript.current, anchor);
     if (!quote) return t('\u56fe\u8868\u5df2\u4e0d\u53ef\u5f15\u7528', 'This diagram is no longer available to quote');
@@ -3210,7 +3256,7 @@ function App() {
   };
   const workflowCatalogOpen = Boolean(workflowCatalogRequest && workflowCatalogRequest.runtimeId === data.runtimeId
     && workflowCatalogRequest.sessionId === data.state?.sessionId && !navigationTarget && !settingsOpen
-    && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !inspectorExpanded && !removeProject && !requests.length);
+    && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen && !inspectorExpanded && !removeProject && !requests.length);
   return <CommandContextUsage.Provider value={commandContext}><CommandCatalog.Provider value={commands}><SessionReferenceTitles.Provider value={sessionReferenceTitles}><FileOpeningContext.Provider value={fileOpening}><div ref={appLayout} data-settings-open={settingsOpen || undefined} className={`app ${bridge?.platform === 'darwin' ? 'platform-macos' : ''} ${sidebarVisible ? '' : 'sidebar-hidden'} ${compactSidebar ? 'sidebar-compact' : ''} ${inspectionOpen && !details ? 'summary-open' : ''} ${summaryOverlay ? 'summary-overlay' : ''} ${inspectorExpanded ? 'inspector-expanded' : ''} ${terminalDock === 'bottom' && terminalOpen && !bottomTerminalExpanded ? 'has-bottom-terminal' : ''}`} onContextMenu={e => {
     const element = e.target as HTMLElement;
     const image = element.closest<HTMLImageElement>('img') ?? element.closest('.attachment-preview-image')?.querySelector('img');
@@ -3377,7 +3423,7 @@ function App() {
     {!isMini && <aside className="sidebar" inert={settingsOpen || Boolean(removeProject) || !sidebarVisible}>
       <div className="sidebar-identity"><img src="./StepCode.svg" width="26" height="26" alt=""/><span className="sidebar-wordmark"><img className="wordmark-light" src="./wordmark-light.png" alt="Desktop for Step Code"/><img className="wordmark-dark" src="./wordmark-dark.png" alt="Desktop for Step Code"/></span>
         {bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack)) &&
-          <StellarBrand motion={data.preferences.themeMotion !== false} paused={!sidebarVisible || settingsOpen || scheduledOpen || usageOpen}/>}
+          <StellarBrand motion={data.preferences.themeMotion !== false} paused={!sidebarVisible || settingsOpen || scheduledOpen || utilityViewOpen}/>}
       </div>
       <SidebarTaskActions selected={scheduledOpen} pluginsSelected={pluginsOpen && !desktopMainId} language={data.preferences.language} disabled={!bridge || loading} onNewSession={() => { if (bridge && !loading) void newSession(); }}
         pluginsAttention={!navigationTarget && startupNeedsAttention(data.state?.desktopStartup)}
@@ -3385,14 +3431,15 @@ function App() {
         sessionLabels={availableLabels} labelFilter={sessionLabelFilter} onLabelFilterChange={setSessionLabelFilter}
         fulltextOpen={fulltextOpen}
         onFulltextSearch={openSearch}
-        usageSelected={usageOpen}
+        usageSelected={utilityView === 'usage'} runtimeTasksSelected={utilityView === 'tasks'}
         sitesSelected={sitesOpen} onSites={() => { if (sitesOpen) { setSitesOpen(false); setCompactSidebarOpen(false); } else openSites(); }}
-        onUsage={() => { if (usageOpen) { setUsageOpen(false); setCompactSidebarOpen(false); } else openUsage(); }}
+        onUsage={() => { if (utilityView === 'usage') { setUtilityView(null); setCompactSidebarOpen(false); } else openUsage(); }}
+        onRuntimeTasks={() => { if (utilityView === 'tasks') setUtilityView(null); else openRuntimeTasks(); }}
         onScheduledTasks={() => { if (scheduledOpen) setScheduledOpen(false); else openScheduled(); }}
         onPlugins={() => { if (pluginsOpen && !desktopMainId) setPluginsOpen(false); else openPlugins(); }}/>
       <SidebarTree sessions={data.sessions} preferences={sidebarPreferences} platform={bridge?.platform ?? 'win32'} gitBadge={gitBadge}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
-        selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || usageOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
+        selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
         slow={navigationSlow ? navigationTarget?.session.id : undefined} available={Boolean(bridge)}
         loading={loading} navigating={Boolean(navigationTarget)} drag={sidebarDrag} actions={{
           navigate: id => { const session = data.sessions.find(item => item.id === id); if (session) void navigateSession(session); },
@@ -3506,6 +3553,7 @@ function App() {
         <button onClick={() => void run(() => composer.client.resolveConflict(false))}>{t('采用另一窗口', 'Use other window')}</button>
       </div>}
       {(error || unavailableWorkspace) && !settingsOpen && !removeProject && !mcpEdit && !requests.length && <ConversationErrorBanner
+        panel={details ? null : visibleRightPanel}
         message={unavailableWorkspace ? t('项目目录不可用', 'Project directory unavailable') : reviewErrorText(error, zh)}
         path={unavailableWorkspace} error={unavailableWorkspace && error ? reviewErrorText(error, zh) : undefined}
         actions={(unavailableProject || navigationTarget?.failed) ? <>
@@ -3520,7 +3568,7 @@ function App() {
           setError(''); setWorkspaceAttemptIssue(null);
           if (unavailableWorkspace === data.startupWorkspaceIssue) setDismissedStartupIssue(data.startupWorkspaceIssue);
         }}/>}
-      <ConversationSearchLocation active={!navigationTarget && !sitesOpen && !usageOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
+      <ConversationSearchLocation active={!navigationTarget && !sitesOpen && !utilityViewOpen && !remoteOpen && !scheduledOpen && !pluginsOpen && !fulltextOpen}
         location={searchLocation} requestId={searchLocateRequest} sessionId={data.state?.sessionId}
         messages={data.messages} root={transcript} language={data.preferences.language}
         onLocate={locateSearchMessage} onRetry={() => setSearchLocateRequest(value => value + 1)}
@@ -3528,8 +3576,12 @@ function App() {
           rememberView(); setFulltextReturnRequest(value => value + 1);
           setFulltextOpen(true); setCompactSidebarOpen(false);
         }} onDismiss={() => setSearchLocation(undefined)}/>
-      {usageOpen && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUsageOpen(false)}/>}
-      <div className="main-content" style={usageOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || usageOpen}>
+      {utilityView === 'tasks' && <RuntimeTasksView language={data.preferences.language} onBack={() => setUtilityView(null)} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}/>}
+      {utilityView === 'usage' && <UsageOverviewPanel language={data.preferences.language} onBack={() => setUtilityView(null)}/>}
+      {utilityView === 'device-storage' && <DeviceStoragePanel language={data.preferences.language}
+        focusRequest={storageFocusRequest} onBack={() => setUtilityView(null)} onManagePlugins={() => openPlugins()}/>}
+      <div className="main-content" style={utilityViewOpen ? { display: 'none' } : undefined} inert={inspectorExpanded || utilityViewOpen}>
       <WorkflowCatalogPanel key={`${data.runtimeId ?? data.draftId}:${data.state?.sessionId}`}
         open={workflowCatalogOpen}
         requestId={workflowCatalogRequest?.id ?? 0} runtimeId={data.runtimeId} sessionId={data.state?.sessionId}
@@ -3607,7 +3659,13 @@ function App() {
             }
           }}>
           {navigationTarget && !savedReading ? navigationTarget.readingUnavailable
-            ? <div className="session-reading-unavailable">{t('未能读取历史', 'Could not read history')}</div>
+            ? <div className="session-reading-unavailable">{navigationTarget.attachmentIssue === 'attachment-missing'
+              ? t('历史图片缺失', 'A saved image is missing')
+              : navigationTarget.attachmentIssue === 'attachment-corrupt' || navigationTarget.attachmentIssue === 'attachment-invalid'
+                ? t('历史图片校验失败', 'A saved image failed verification')
+                : navigationTarget.attachmentIssue
+                  ? t('无法读取历史图片', 'Could not read a saved image')
+                  : t('未能读取历史', 'Could not read history')}</div>
             : <div className="session-reading-placeholder" aria-hidden="true"><span/><span/><span/></div>
           : !savedReading && !data.messages.length && !hasPendingReceipt ? <NewSession language={data.preferences.language}
             emblem={bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack))
@@ -3775,7 +3833,14 @@ function App() {
               }}><X size={14}/></IconButton>
             </div>}
           </div>}
-          <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'} label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!composerToolsBlocked && !navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
+          <ComposerInput key={visibleSessionId ?? data.draftId ?? 'empty'}
+            suggestion={bridge && !composerToolsBlocked && !settingsOpen && !workflowCatalogOpen && !speechActive
+              && !attachments.length && !quotes.length && !requests.length && !referencesOpen && !pasteRecovery
+              && data.suggestions && (draft ? data.suggestions.draft : data.suggestions.next && !busy && !data.draftId
+                && !navigationTarget && !!data.suggestionRound && data.state?.sessionId === visibleSessionId)
+              ? { bridge, owner: data.draftId ?? visibleSessionId, revision: data.suggestions.revision, turn: data.suggestionRound ?? 0 }
+              : undefined}
+            label={t('消息', 'Message')} language={data.preferences.language} placeholder={navigationTarget || connected ? t('你想做什么？', 'What would you like to work on?') : t('打开项目以开始', 'Open a project to begin')} value={navigationTarget ? navigationDraft : draft} disabled={!navigationTarget && (!connected || loading)} onChange={changeComposerDraft} onTextPaste={handleTextPaste} onPaste={e => { const files = Array.from(e.clipboardData.files); if (files.length) { e.preventDefault(); e.stopPropagation(); if (!composerToolsBlocked && !navigationPending.current) void importFiles(files); } }} onKeyDown={e => {
             // ProseMirror consumes Escape before the workflow panel's document listener.
             if (e.key === 'Escape' && workflowCatalogOpen && !e.defaultPrevented
               && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229 && !e.repeat) {
@@ -3803,8 +3868,12 @@ function App() {
                 review: Boolean(data.draftId) || data.state?.desktopCompletionReview === 1,
               }} onLaunch={(mode, enabled) => command('set_launch_mode', { mode, enabled })}
               onReview={!navigationTarget && requests.length && !approvalOpen && !renaming && !reviewPlan && !planFeedback && !reviewQuestion ? () => setApprovalOpen(true) : undefined}/>
-            {!navigationTarget && (reviewPlan || planFeedback) && <button className="permission-trigger permission-review plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>}
-            {!navigationTarget && !requests.length && canResubmitPlan && <button className="permission-trigger permission-review plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>}
+            {!navigationTarget && (reviewPlan || planFeedback) && <AttentionHighlight variant="content">
+              <button className="permission-trigger plan-review-trigger" aria-expanded={approvalOpen} onClick={() => setApprovalOpen(v => !v)}><ClipboardCheck size={16}/><span>{t('批阅计划', 'Review plan')}</span></button>
+            </AttentionHighlight>}
+            {!navigationTarget && !requests.length && canResubmitPlan && <AttentionHighlight variant="content">
+              <button className="permission-trigger plan-review-trigger" disabled={composerToolsBlocked || busy || resubmittingPlan} onClick={() => void resubmitPlan()}><ClipboardCheck size={16}/><span>{t('重新批阅计划', 'Review plan again')}</span></button>
+            </AttentionHighlight>}
             {!navigationTarget && <LaunchStatus key={data.runtimeId ?? data.draftId}
               state={{ plan: Boolean(data.launch?.planArmed), ultracode: Boolean(data.launch?.ultracodeArmed), goalArmed: Boolean(data.launch?.goalArmed),
                 reviewArmed: data.launch?.reviewArmed }}
@@ -3859,10 +3928,10 @@ function App() {
     <QuoteAnnotations root={transcript} scope={quoteScope} language={data.preferences.language}
       remove={id => setQuotes(value => value.filter(item => item.id !== id))}
       focusedId={focusedQuoteId}
-      quotes={navigationTarget || settingsOpen || preview || requests.length || scheduledOpen || usageOpen || remoteOpen || pluginsOpen || fulltextOpen ? [] : quotes}
+      quotes={navigationTarget || settingsOpen || preview || requests.length || scheduledOpen || utilityViewOpen || remoteOpen || pluginsOpen || fulltextOpen ? [] : quotes}
       annotate={(id, annotation) => setQuotes(value => value.map(item => item.id === id ? { ...item, annotation } : item))}/>
     <SelectionToolbar root={transcript} scope={quoteScope} language={data.preferences.language}
-      enabled={!scheduledOpen && !usageOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && connected && !loading && !settingsOpen && !preview && !requests.length && !renaming}
+      enabled={!scheduledOpen && !utilityViewOpen && !remoteOpen && !pluginsOpen && !fulltextOpen && connected && !loading && !settingsOpen && !preview && !requests.length && !renaming}
       btwDisabled={!data.state?.sessionId || Boolean(data.state?.isCompacting) || Boolean(navigationTarget)}
       onBtw={quote => {
         if (navigationPending.current || !connected || !data.runtimeId || !data.state?.sessionId || data.state.isCompacting || firstSend.current) return false;
@@ -3894,7 +3963,7 @@ function App() {
         handleScrollIntent('backward');
         setQuotes(value => [...value, quote]); return true;
       }}/>
-    {details && !usageOpen && !remoteOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
+    {details && !utilityViewOpen && !remoteOpen && !pluginsOpen && <aside className="details-panel"><header><FileCode2 size={16}/>{t('详情', 'Details')}<IconButton title={t('关闭', 'Close')} onClick={() => setDetails('')}><X size={17}/></IconButton></header><pre>{details}</pre></aside>}
     {!isMini && <><ConversationNavigationPanel open={visibleRightPanel === 'turns' && !details} replaced={inspectionOpen || visibleRightPanel === 'git' || visibleRightPanel === 'review' || visibleRightPanel === 'terminal' || visibleRightPanel === 'browser' || visibleRightPanel === 'file' || visibleRightPanel === 'subagent' || visibleRightPanel === 'btw' || Boolean(details)}
       overlay={!summarySpace} turns={turns} scrollRef={scroll} language={data.preferences.language} onClose={closeRightPanel}
       onSelect={index => { handleScrollIntent('backward'); scrollToTurn(scroll.current, index); if (window.innerWidth <= 900) closeRightPanel(); }}/>
@@ -3976,7 +4045,7 @@ function App() {
         setExpandedRightPanel(value === 'fullscreen' ? 'btw' : null);
       }} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'btw')} onClose={closeRightPanel}
       language={data.preferences.language} modelName={data.state?.model?.name} bridge={bridge}
-      disabled={!connected || loading || Boolean(navigationTarget) || settingsOpen || usageOpen || scheduledOpen || fulltextOpen
+      disabled={!connected || loading || Boolean(navigationTarget) || settingsOpen || utilityViewOpen || scheduledOpen || fulltextOpen
         || Boolean(removeProject) || Boolean(preview) || requests.length > 0 || Boolean(data.state?.isCompacting)}
       request={btwRequest && btwRequest.runtimeId === data.runtimeId && btwRequest.sessionId === data.state?.sessionId ? btwRequest : undefined}
       onRevealQuote={quote => {
@@ -4184,7 +4253,10 @@ function App() {
         </header>
         <div className="settings-layout">
           <nav aria-label={t('设置分类', 'Settings categories')}>{settingsCategories.map(([id, Icon, zh, en]) =>
-            <button key={id} aria-label={t(zh, en)} aria-current={tab === id ? 'page' : undefined} className={`${tab === id ? 'selected' : ''}${id === 'import' ? ' settings-group-start' : id === 'about' ? ' settings-about-tab' : ''}`} onClick={() => selectSettingsTab(id)}><Icon size={17}/>{t(zh, en)}</button>
+            <button key={id} type="button" aria-label={t(zh, en)} aria-current={tab === id ? 'page' : undefined}
+              className={`${tab === id ? 'selected' : ''}${id === 'device-storage' ? ' settings-group-start' : id === 'about' ? ' settings-about-tab' : ''}`}
+              data-tooltip={id === 'device-storage' && compactSidebar ? t(zh, en) : undefined}
+              onClick={() => selectSettingsTab(id)}><Icon size={17}/>{t(zh, en)}</button>
           )}</nav>
           {searchingSettings && <div className="settings-content settings-search-results">
             <h3 role="status">{settingsResults.length ? t(`搜索结果（${settingsResults.length}）`, `Search results (${settingsResults.length})`) : t('没有匹配的设置', 'No matching settings')}</h3>
@@ -4205,7 +4277,10 @@ function App() {
           </div>}
       <div key={tab} ref={settingsContent} hidden={searchingSettings} className={`settings-content${tab === 'skills' ? ' is-skills' : tab === 'subagents' ? ' is-subagents' : ''}`}
         onFocusCapture={revealFocusedTextField}>
-      {tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
+      {tab === 'model-routing' && bridge ? <ModelRoutingSettings bridge={bridge} language={data.preferences.language}
+        favoriteModels={data.preferences.favoriteModels} onFavorite={changeModelFavorite}
+        location={settingsLocation} onReady={setRouteReady} onProviders={() => selectSettingsTab('providers')}/>
+        : tab === 'web-search' && bridge ? <WebSearchSettings bridge={bridge} language={data.preferences.language} onAccount={() => selectSettingsTab('account')}/>
         : tab === 'github' && bridge && githubStatus?.installed ? <GitHubSettings bridge={bridge} status={githubStatus}
           language={data.preferences.language} onChanged={refreshGitHubStatus}/>
         : tab === 'git' && bridge ? <GitPreferencesSettings language={data.preferences.language} value={data.preferences.git}
@@ -4251,7 +4326,8 @@ function App() {
             <option value="updated">{t('最新在前', 'Recently updated first')}</option>
           </DisclosureSelect>
         </label>
-        <SessionTitleSetting preferences={data.preferences} providers={settings.providers ?? []} onChange={async patch => {
+        <SessionTitleSetting preferences={data.preferences} providers={settings.providers ?? []}
+          readRoutes={bridge?.modelServicesSettings} openRoutes={() => selectSettingsTab('model-routing', 'routing-title')} onChange={async patch => {
           const preferences = await bridge!.preferences(patch);
           setData(current => ({ ...current, preferences }));
         }}/>
@@ -4262,14 +4338,17 @@ function App() {
         onOpen={async id => { const session = (await bridge.sessions()).find(item => item.id === id); if (!session) throw new Error('Imported session is unavailable'); finishSettingsClose(); await navigateSession(session); }}/>
       : tab === 'about' ? <AboutSettings bridge={bridge} state={appUpdate} preferences={data.preferences} onPreferences={setPreference}/>
       : tab === 'general' ? <>{bridge && <><CompactionSettings bridge={bridge} language={data.preferences.language} models={data.models} model={data.state?.model}/><SpeechSettings bridge={bridge} language={data.preferences.language}/><NetworkSettings bridge={bridge} language={data.preferences.language} busy={anyBusy || busy}/></>}<h3>{t('语言', 'Language')}</h3><label data-settings-anchor="language">{t('语言', 'Language')}<DisclosureSelect aria-label={t('语言', 'Language')} value={data.preferences.language} onChange={e => void setPreference({ language: e.target.value })}><option value="zh">简体中文</option><option value="en">English</option></DisclosureSelect></label><h3>{t('诊断', 'Diagnostics')}</h3><button data-settings-anchor="diagnostics" onClick={() => void run(() => bridge!.diagnostics())}><Download size={15}/>{t('导出脱敏诊断', 'Export diagnostics')}</button></> : !settings ? <p>{t('加载中…', 'Loading…')}</p> : tab === 'providers' ? <ProviderSettings language={data.preferences.language} providers={settings.providers ?? []} pending={data.providerSettingsPending}
-        applyFailed={data.providerApplyFailed} onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}
+        applyFailed={data.providerApplyFailed} providerUpdate={data.providerUpdate} currentRuntimeId={data.runtimeId}
+        onRestartSession={async () => { const next = await bridge!.restart(data.runtimeId); if (next) installSnapshot(next); }}
+        onRetryApply={async () => { const next = await bridge!.retryProviderSettings(); installSnapshot(next); }}
+        onDiscover={(provider, key) => bridge!.discoverProviderModels(provider, key)}
         onTest={(provider, modelId, key) => bridge!.testProvider(provider, modelId, key)}
         onCancelTest={() => bridge!.cancelProviderTest()}
         onCopyDiagnostic={text => bridge!.copyText(text)}
         activeModel={data.state?.model}
         onSave={async (provider, key) => { installSnapshot(await bridge!.saveProvider(provider, key)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}
         onDelete={async id => { installSnapshot(await bridge!.deleteProvider(id)); const next = await bridge!.settings(); setSettings(next); return next.providers ?? []; }}/>
-      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={setKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount(true)} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount(false)}
+      : tab === 'account' ? <><AccountSettings settings={settings} profile={loginProfile} onProfile={chooseLoginProfile} apiKey={key} onKey={editLoginKey} loggingIn={loggingIn} busy={loggingOut} language={data.preferences.language} onLogin={() => changeOfficialAccount('login')} onCancel={() => void run(() => bridge!.cancelLogin())} onLogout={() => changeOfficialAccount('logout')} onSavedChannel={changeOfficialAccount}
         remoteFeedback={accountRemoteFeedback} onOpenRemote={() => openRemote()}
         allowance={<><AccountAllowancePanel bridge={bridge!} account={settings.account} language={data.preferences.language} active={!settingsClosing}/>
           <EstimateRules key={`${settings.account.profile}:${settings.account.userId ?? ''}`} bridge={bridge!} account={settings.account}

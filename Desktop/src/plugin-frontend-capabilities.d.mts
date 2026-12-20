@@ -3,13 +3,15 @@ export const FRONTEND_PERMISSIONS: readonly [
   'account.voices', 'account.models', 'account.usage',
   'model.text', 'model.asr', 'model.tts', 'model.image',
   'agent.message', 'agent.task', 'agent.files', 'agent.context', 'agent.frontend',
+  'appearance.background.apply',
 ];
 export type FrontendPermission = typeof FRONTEND_PERMISSIONS[number];
-export type FrontendCapabilities = { version: 1; permissions: FrontendPermission[] };
+export type StorageScope = 'plugin' | 'workspace' | 'account';
+export type FrontendCapabilities = { version: 1; permissions: FrontendPermission[]; storage?: StorageScope[]; bindings?: true };
 export function frontendPermission(value: unknown): value is FrontendPermission;
 export function parseFrontendCapabilities(value: unknown): FrontendCapabilities | undefined;
 export type FrontendError = 'UNAVAILABLE' | 'UNDECLARED' | 'INVALID_REQUEST' | 'STALE_CONTEXT'
-  | 'DENIED' | 'REPLAY' | 'BUSY' | 'CANCELLED' | 'TIMEOUT' | 'PROVIDER_FAILED';
+  | 'DENIED' | 'REPLAY' | 'BUSY' | 'CANCELLED' | 'TIMEOUT' | 'PROVIDER_FAILED' | 'CONFLICT' | 'QUOTA' | 'INCOMPLETE';
 export type FrontendReply<T = unknown> = { ok: true; value: T } | { ok: false; error: FrontendError };
 export type FrontendRequest = {
   version: 1; id: string; permission: FrontendPermission; input: unknown;
@@ -23,4 +25,6 @@ export type FrontendInstruction = {
   id: string; status: 'open' | 'update' | 'request';
   fields: Record<string, string | number | boolean>;
 };
-export type FrontendEvent = FrontendProgressEvent | FrontendInstruction;
+export type FrontendEvent = FrontendProgressEvent | FrontendInstruction
+  | { id: string; status: 'storage-changed'; scope: StorageScope; revision: string }
+  | { id: string; status: 'bindings-changed' | 'permissions-changed' };

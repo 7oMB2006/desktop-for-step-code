@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, ArrowUpRight, Bot, Check, CircleAlert, Copy, Globe2, Info, Link2, LockKeyhole, Radio, RefreshCw, Server, ShieldCheck, Smartphone, Square, Unlink } from 'lucide-react';
 import { ExternalConnectorPanel } from './ExternalConnectorPanel';
+import { WorkbenchHeading } from './WorkbenchHeading';
+import { ScrollThumb } from './ConversationScrollThumb';
 import { WebRemotePanel } from './WebRemotePanel';
 import type { DesktopBridge } from './contracts';
 import { remoteCommands, remoteWorkspaceLimit, type RemoteAction, type RemoteSnapshot } from './remote';
@@ -30,6 +32,8 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
   const stage = useRef<HTMLHeadingElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const scroll = useRef<HTMLDivElement>(null);
+  useEffect(() => { scroll.current?.scrollTo(0, 0); }, [page, channel]);
   const confirmTrigger = useRef<HTMLButtonElement>(null);
   const disclosure = useAnimatedDisclosure(Boolean(confirmation));
   const id = useId();
@@ -87,12 +91,11 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
   const ask = (value: 'disconnect' | 'unbind', trigger: HTMLButtonElement) => { confirmTrigger.current = trigger; setConfirmation(value); };
   const closeConfirmation = () => { setConfirmation(undefined); confirmTrigger.current?.focus(); };
   const disconnectButton = <button className="remote-text-action" onClick={event => ask('disconnect', event.currentTarget)}><Unlink size={14}/>{t('断开连接', 'Disconnect')}</button>;
-  return <section className="remote-access-view remote-live" aria-label={t('远程访问', 'Remote access')}>
-    <header><button onClick={onBack}><ArrowLeft size={15}/>{focusSessionId ? t('返回插件', 'Back to plugin') : t('返回会话', 'Back to conversation')}</button><span>{t('远程访问', 'Remote access')}</span></header>
-    <div className="remote-scroll"><div className="remote-page">
-      <header className="remote-header"><div className="remote-page-title"><Smartphone size={23}/><h1>{t('远程访问', 'Remote access')}</h1><span className="remote-tag">Beta</span></div>
-        {channel !== 'web' && <span className={`remote-status ${connected ? 'is-online' : ''}`}><i/>{status}</span>}</header>
-      <nav className="remote-tabs text-tabs" role="tablist" aria-label={t('远程访问页面', 'Remote access pages')}>
+  return <section className="remote-access-view remote-live workbench-surface" aria-label={t('远程访问', 'Remote access')}>
+    <WorkbenchHeading title={t('远程访问', 'Remote access')} icon={Smartphone} onBack={onBack}
+      backLabel={focusSessionId ? t('返回插件', 'Back to plugin') : t('返回会话', 'Back to conversation')}
+      badge={<span className="workbench-count">Beta</span>}>
+      <nav className="remote-tabs workbench-filters workbench-segmented" role="tablist" aria-label={t('远程访问页面', 'Remote access pages')}>
         {pages.map((item, index) => <button ref={element => { tabs.current[index] = element; }} key={item.id} role="tab" aria-label={item.label}
           id={`${id}-${item.id}`} aria-controls={`${id}-panel`} aria-selected={page === item.id} tabIndex={page === item.id ? 0 : -1}
           onClick={() => resetPage(item.id)} onKeyDown={event => {
@@ -100,9 +103,11 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
             if (next !== undefined) { event.preventDefault(); resetPage(pages[next].id); tabs.current[next]?.focus(); }
           }}>{item.label}{item.id === 'connections' && authorized && <span>1</span>}</button>)}
       </nav>
+    </WorkbenchHeading>
+    <div className="workbench-scroll-frame">
+    <div className="remote-scroll workbench-scroll" ref={scroll} id={`${id}-scroll`}><div className="remote-page workbench-column">
       <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${page}`} className="remote-tab-content">
         {page === 'channels' && !channel && <section className="remote-channel-overview">
-          <div className="remote-section-heading"><h2>{t('接入渠道', 'Channels')}</h2><span className="remote-section-subtitle">{t('局域网访问 Beta · 仅限 Windows', 'LAN access: Windows-only Beta')}</span></div>
           <div className="remote-channel-options">
             <button className="remote-channel-option" onClick={() => { setChannel('feishu'); setStep(0); }}>{feishu(34)}
               <span className="remote-option-info"><strong>{t('飞书', 'Feishu')}</strong><span>{t('私聊远程访问 · 多会话 Beta', 'Private-chat access · Multi-session Beta')}</span>
@@ -113,8 +118,8 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
               <span className="remote-option-action">{t('管理连接', 'Manage')}<ArrowRight size={15}/></span></button>
             <button className="remote-channel-option" disabled={!lanAvailable} onClick={() => setChannel('web')}><Globe2 size={32}/>
               <span className="remote-option-info"><strong>{t('局域网访问', 'LAN access')}</strong>
-                <span>{lanAvailable ? t('Android App · 浏览器', 'Android app · Browser') : lanUnavailable}</span></span>
-              {lanAvailable && <ArrowRight size={15}/>}</button>
+                <span>{lanAvailable ? t('Android App · 浏览器 · 仅限 Windows', 'Android app · Browser · Windows only') : lanUnavailable}</span></span>
+              {lanAvailable && <span className="remote-option-action">{t('管理设备', 'Manage')}<ArrowRight size={15}/></span>}</button>
           </div>
         </section>}
         {page === 'channels' && channel === 'external' && <div className="remote-channel-flow">
@@ -255,5 +260,8 @@ export function RemoteAccessPanel({ bridge, language, onBack, focusSessionId }: 
         ? t('会话运行时已变化，可重新选择远程会话；私聊授权仍保留。', 'A session runtime changed. Select a remote session again; private-chat authorization is retained.')
         : t('已保存的项目范围不再可用，请重新确认私聊与项目授权。', 'The saved project scope is no longer available. Verify the chat and project access again.')}</p>}
     </div></div>
+    <ScrollThumb scrollRef={scroll} scrollId={`${id}-scroll`} language={language === 'zh' ? 'zh' : 'en'}
+      label={t('远程访问页面滚动', 'Remote access page scroll')} className="workbench-scroll-thumb" contentSelector=".remote-page" messageCount={sessions.length}/>
+    </div>
   </section>;
 }

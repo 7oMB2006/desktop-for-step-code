@@ -83,7 +83,7 @@
   min-height: 38px;
   gap: 11px;
   padding: 8px 12px;
-  margin-bottom: 5px;
+  margin-bottom: 3px;
   text-align: left;
 }
 .settings-dialog .settings-layout > nav .settings-about-tab { margin-top: auto; margin-bottom: 0; }

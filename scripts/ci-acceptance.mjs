@@ -38,6 +38,7 @@ const sharedAcceptanceGroups = {
     'verify-plugin-surfaces-electron.mjs',
     'verify-plugin-frontends.mjs',
     'verify-external-connectors.mjs',
+    'verify-provider-review.mjs',
     // Both source and package rounds exercise their own built browser assets.
     'verify-web-remote.mjs',
     'verify-plugin-input-mcp.mjs',
@@ -70,7 +71,9 @@ const sharedAcceptanceGroups = {
     'verify-archived-sessions.mjs',
     'verify-auth-vault.mjs',
     'verify-account-settings.mjs',
+    'verify-step-plan-retirement.mjs',
     'verify-usage-account.mjs',
+    'verify-device-storage-electron.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',
     'verify-workbench-layout.mjs',
@@ -98,6 +101,7 @@ const sharedAcceptanceGroups = {
     'verify-task-workspaces.mjs',
     'verify-session-navigation.mjs',
     'verify-cold-submission-electron.mjs',
+    'verify-resident-session-isolation.mjs',
     'verify-feedback-electron.mjs',
     'verify-session-reading.mjs',
     'verify-session-startup.mjs',
@@ -126,6 +130,7 @@ const sharedAcceptanceGroups = {
     'verify-task-workspace-hooks.mjs',
     'verify-hooks-upgrade-electron.mjs',
     'verify-plugin-update-electron.mjs',
+    'verify-local-plugin-sources.mjs',
     'verify-plugin-reload-electron.mjs',
     'verify-cron-v018-upgrade.mjs',
     'verify-cron-transcript-electron.mjs',
@@ -139,6 +144,7 @@ const sharedAcceptanceGroups = {
     'verify-performance-runtime.mjs',
     'verify-subagent-status.mjs',
     'verify-subagent-role-models.mjs',
+    'verify-subagent-model-picker.mjs',
     'verify-subagent-team-fixture.mjs',
     'verify-workflow.mjs',
     'verify-chain-runtime.mjs',
@@ -192,6 +198,12 @@ export const localOnly = [
   'verify-cron-management.mjs',
   // Requires an unpacked Windows installer build, not the Windows source runner.
   'verify-v018-process-electron.mjs',
+  // Require the separately replayed task overlays, not the standard v018 payload.
+  // See docs/RUNTIME_TASK_SETTINGS.md for the Windows Job and native Mac inputs.
+  'verify-macos-task-candidate.mjs',
+  'verify-managed-runtime-tasks-ui.mjs',
+  'verify-provider-lifecycle.mjs',
+  'verify-runtime-tasks-ui.mjs',
   // The opt-in resident overlay and its Job helper are intentionally not in
   // the regular candidate. These runners take explicit preview/control paths
   // or the two recorded Windows packages for the daily opt-in and rollback.
@@ -213,6 +225,8 @@ export const localOnly = [
   'verify-plugin-starter.mjs',
   'verify-plugin-center-package.mjs',
   'verify-plugin-center-manual.mjs',
+  // Hidden source Electron with explicit build/evidence paths and targeted lifecycle faults.
+  'verify-plugin-removal-electron.mjs',
   // Large-package timing matrices require a controlled local filesystem baseline.
   // Functional catalog isolation and target verification run in protocol tests.
   'verify-plugin-target-reads.mjs',
@@ -224,8 +238,14 @@ export const localOnly = [
   'verify-managed-stepaudio-webui.mjs',
   // Actual pinned marketplace payloads; verified separately from the broker/unit fixtures.
   'verify-plugin-frontend-capabilities.mjs',
+  // Requires a real local Steam Workshop library and an explicit source build.
+  // CI protocol tests cover offer validation, Range and owned snapshot recovery.
+  'verify-plugin-background.mjs',
   // Independent candidate packages and native menus require isolated CI or approved foreground.
   'verify-plugin-broker-workflows.mjs',
+  // Requires independent StepAudio and Catalyst distributions (docs/MODEL_SERVICES_VERIFICATION.md).
+  // Protocol CI covers model routing, predictions, broker permissions and budgets.
+  'verify-model-services.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',
@@ -345,7 +365,10 @@ export const localOnly = [
 ];
 
 // Platform-specific checks are covered by their native workflow, not Windows.
-export const platformOnly = { macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'] };
+export const platformOnly = {
+  macos: ['verify-macos-package.mjs', 'verify-macos-updater.mjs'],
+  darwinCandidate: ['verify-darwin-resident-admission.mjs'],
+};
 
 // Every script is bounded, including assertion cleanup that never finishes.
 export const defaultAcceptanceTimeout = 300_000;
@@ -386,6 +409,7 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
 // Native macOS terminal behavior is tested separately.
 export const macosExclusions = {
   'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
+  'verify-resident-session-isolation.mjs': 'Requires the Windows x64 v018 resident-runtime package and process/Job checks.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
   'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',

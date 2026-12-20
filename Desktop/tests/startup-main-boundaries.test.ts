@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import { acceptanceContract, desktopAcceptanceMode } from '../electron/acceptance-mode.mjs';
+import { backgroundScheme } from '../electron/plugin-background';
 import { residentCandidateProof } from '../electron/resident-daily-runtime';
 import { MessageRevision } from '../src/message-revision';
 
@@ -35,29 +36,35 @@ function startupLaunches() {
   assert.ok(start >= 0 && end > start);
   const run = new Function('app', 'process', 'join', 'resolve', 'readFileSync', 'realpathSync',
     'residentPreviewProfile', 'homedir', 'installCrashLog', 'createHash', 'residentCandidateProof', 'matchesResidentAsset',
-    'acceptanceContract', 'acceptanceMode',
+    'registerPluginFrontendScheme', 'Menu', 'desktopAcceptanceMode', 'hostname', 'installBackgroundDesktopGuards',
+    'acceptanceContract', 'backgroundScheme', 'existsSync', 'mkdirSync',
     javascript(`${main.text.slice(start, end)}\nreturn runtimeManifest;`));
-  return ({ preview = false, candidate, staged, requested, resident, invalidAsset }: {
+  return ({ preview = false, taskPreview = false, candidate, staged, requested, resident, invalidAsset, platform = 'win32' }: {
+    taskPreview?: boolean;
     preview?: boolean; candidate?: typeof candidateProof; staged?: string; requested?: string;
-    resident?: string; invalidAsset?: string;
+    resident?: string; invalidAsset?: string; platform?: 'win32' | 'darwin';
   }) => {
     const events: string[] = [];
+    const setup: string[] = [];
     const assets = new Map([
       ['resources/runtime/step.js', candidateProof.entrySha256],
       ['resources/runtime/windows-runtime-job.ps1', candidateProof.windowsRuntimeJobSha256],
     ]);
     const result = () => run({
       isPackaged: true, getAppPath: () => 'app', getName: () => 'DFSC', getPath: () => 'daily',
+      setName: (name: string) => setup.push(`name:${name}`),
+      once: (event: string) => setup.push(`app-event:${event}`),
       setPath: (_: string, profile: string) => events.push(`profile:${profile}`),
       setAppUserModelId: (id: string) => events.push(`shell:${id}`),
     }, {
-      platform: 'win32', arch: 'x64', resourcesPath: 'resources',
+      platform, arch: platform === 'win32' ? 'x64' : 'arm64', resourcesPath: 'resources',
       env: { DESKTOP_TEST_USER_DATA: requested, DFSC_RESIDENT_EXECUTOR: resident },
       stderr: { write: (message: string) => events.push(message) },
       exit: (code: number) => { throw new Error(`exit ${code}`); },
     }, (...parts: string[]) => parts.join('/'), (path: string) => path, (path: string) => {
       if (path.endsWith('package.json'))
-        return JSON.stringify({ dfscResidentPreview: preview, dfscResidentCandidate: candidate });
+        return JSON.stringify({ dfscResidentPreview: preview, dfscTaskPreview: taskPreview, dfscResidentCandidate: candidate });
+      setup.push('read manifest');
       if (staged === undefined) throw new Error('manifest missing');
       return Buffer.from(staged);
     }, { native: (path: string) => path }, (profile?: string) => {
@@ -67,8 +74,15 @@ function startupLaunches() {
       events.push('install crash log');
       return { setPhase: (phase: string) => events.push(phase) };
     }, createHash, residentCandidateProof, (path: string, hash: string) => path !== invalidAsset && assets.get(path) === hash,
-    acceptanceContract, desktopAcceptanceMode({ DESKTOP_TEST_USER_DATA: requested }, 'fixture'));
-    return { events, result };
+    (extra: unknown) => {
+      assert.deepEqual(extra, { scheme: backgroundScheme, privileges: { standard: true, secure: true, stream: true } });
+      setup.push('register plugin scheme');
+    }, {
+      buildFromTemplate: (template: unknown) => template,
+      setApplicationMenu: () => setup.push('set menu'),
+    }, desktopAcceptanceMode, () => 'fixture', () => setup.push('install background guards'), acceptanceContract, backgroundScheme,
+    () => false, (path: string) => events.push(`mkdir:${path}`));
+    return { events, result, setup };
   };
 }
 
@@ -89,6 +103,22 @@ test('startup protects preview profiles even with a missing overlay and keeps no
   const stock = launch({});
   assert.throws(stock.result, /manifest missing/);
   assert.deepEqual(stock.events, ['shell:community.stepcode.desktop', 'install crash log', 'reading runtime manifest']);
+});
+
+test('only a marked task preview with its verified overlay can provision a separate interactive profile', () => {
+  const launch = startupLaunches();
+  const staged = JSON.stringify({ evaluationOnly: true, patches: ['desktop-resident-executor-v1', 'desktop-cli-task-jobs-v1'] });
+  const options = { preview: true, taskPreview: true, staged };
+  const interactive = launch(options);
+  interactive.result();
+  assert.deepEqual(interactive.events, ['mkdir:daily/DFSC Runtime Tasks Preview Data',
+    'profile:daily/DFSC Runtime Tasks Preview Data', 'shell:community.stepcode.desktop.runtime-tasks-preview', 'install crash log']);
+  const automated = launch({ ...options, requested: 'test' });
+  automated.result();
+  assert.equal(automated.events[0], 'profile:test');
+  assert.ok(automated.setup.includes('install background guards'));
+  for (const change of [{ preview: false }, { staged: stagedResident }, { requested: 'daily' }, { requested: '' }])
+    assert.throws(launch({ ...options, ...change }).result, /exit 1/);
 });
 
 test('daily candidate validates its overlay and launch mode before setting up any profile', () => {
@@ -117,6 +147,23 @@ test('daily candidate validates its overlay and launch mode before setting up an
   const unmarked = launch({ staged: stagedResident });
   assert.throws(unmarked.result, /exit 1/);
   assert.deepEqual(unmarked.events, ['separate profile required\n']);
+});
+
+test('Darwin refuses resident startup before initializing the app or reading the runtime manifest', () => {
+  const launch = startupLaunches();
+  for (const options of [{ preview: true }, { resident: '1', requested: 'test' }]) {
+    const rejected = launch({ platform: 'darwin', ...options });
+    assert.throws(rejected.result, /exit 1/);
+    assert.deepEqual(rejected.events, ['Darwin resident execution refused: native writer retirement is unconfirmed\n']);
+    assert.deepEqual(rejected.setup, []);
+  }
+  const stock = launch({ platform: 'darwin', staged: '{"patches":[]}' });
+  assert.deepEqual(stock.result(), { patches: [] });
+  assert.deepEqual(stock.setup, ['name:Desktop for Step Code', 'register plugin scheme', 'set menu', 'read manifest']);
+  const isolated = launch({ platform: 'darwin', requested: 'test', staged: '{"patches":[]}' });
+  assert.deepEqual(isolated.result(), { patches: [] });
+  assert.deepEqual(isolated.setup, ['install background guards', 'app-event:will-finish-launching',
+    'name:Desktop for Step Code', 'register plugin scheme', 'set menu', 'read manifest']);
 });
 
 test('background acceptance, Windows previews and the daily candidate skip the system toast probe; normal stock still requests notifications', () => {
@@ -518,7 +565,7 @@ function rendererHandoffFixture() {
     const setNavigationTarget = value => { state.target = value; };
     const setLoading = value => { state.loading = value; };
     const cancelFirstSend = () => { state.sendsCancelled++; };
-    const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUsageOpen = () => {}, setScheduledOpen = () => {};
+    const finishSettingsClose = () => {}, setRemoteOpen = () => {}, setUtilityView = () => {}, setScheduledOpen = () => {};
     const setSitesOpen = value => { state.sitesOpen = value; };
     const setPluginsOpen = () => {}, setFulltextOpen = () => {}, setDetails = () => {}, setExpandedRightPanel = () => {};
     const rememberView = () => { state.remembered++; };

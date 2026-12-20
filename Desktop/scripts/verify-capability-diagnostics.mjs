@@ -10,14 +10,17 @@ import { createInterface } from 'node:readline';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { finalizeCapabilityDiagnostics } from './capability-diagnostics-finalize.mjs';
-import { pollCapabilityDiagnostic as poll, readJsonDuringRefresh } from './capability-diagnostics-fixture.mjs';
+import { pollCapabilityDiagnostic as poll, readJsonDuringRefresh,
+  waitForNewCapabilityDiagnostic } from './capability-diagnostics-fixture.mjs';
 
 const desktop = resolve('.');
 const require = createRequire(join(desktop, 'package.json'));
 const { _electron: electron } = require('playwright');
 const output = resolve(process.env.DESKTOP_DIAGNOSTICS_OUTPUT ?? 'test-results/capability-diagnostics');
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
+const isBackground = !process.env.DESKTOP_ACCEPTANCE_MODE || process.env.DESKTOP_ACCEPTANCE_MODE === 'background';
 const stepAudioPackages = [process.env.DESKTOP_DIAGNOSTICS_STEPAUDIO_031, process.env.DESKTOP_DIAGNOSTICS_STEPAUDIO_032];
 if (stepAudioPackages.some(Boolean))
   assert.ok(process.platform === 'win32' && stepAudioPackages.every(path => path && isAbsolute(path)),
@@ -152,18 +155,24 @@ const waitForUiReady = (control, description) => poll(async () =>
   await control.isVisible() && await control.isEnabled()
     && (await page.locator('.plugin-center .cap-pending').count()) === 0,
   ready => ready, description);
-const readDiagnostic = async (expectedCode, expectedPhase, refusal, gitExitCode) => {
-  let text = refusal;
-  if (!text) {
-    const notices = page.getByRole('button', { name: '插件消息', exact: true });
-    await page.locator('.pc-messages-trigger[data-level=error]').waitFor();
-    await notices.click();
-    const alert = page.getByRole('dialog', { name: '插件消息' }).locator('.cap-error').filter({ hasText: '诊断编号' });
-    await alert.waitFor({ timeout: 30000 });
-    text = await alert.innerText();
-    await page.getByRole('button', { name: '关闭插件消息', exact: true }).click();
-  }
-  const diagnosticId = /(?:诊断编号：|diagnostic:)([a-f0-9]{12})/u.exec(text)?.[1];
+const diagnosticIdOf = text => /(?:诊断编号：|diagnostic:)([a-f0-9]{12})/u.exec(text)?.[1];
+const openPluginMessages = async () => {
+  const dialog = page.getByRole('dialog', { name: '插件消息', exact: true });
+  if (!await dialog.isVisible()) await page.getByRole('button', { name: '插件消息', exact: true }).click();
+  return dialog;
+};
+const screenshot = async name => {
+  const path = join(output, name);
+  if (!isBackground) return page.screenshot({ path });
+  const png = await mainWindow.evaluate(async window => {
+    const image = await window.webContents.capturePage(undefined, { stayHidden: true });
+    if (image.isEmpty()) throw new Error('Capability diagnostics screenshot is empty');
+    return image.toPNG().toString('base64');
+  });
+  await writeFile(path, Buffer.from(png, 'base64'));
+};
+const readDiagnostic = async (expectedCode, expectedPhase, text, gitExitCode) => {
+  const diagnosticId = diagnosticIdOf(text);
   assert.ok(diagnosticId, text);
   const logs = await Promise.all((await readdir(join(profile, 'logs'))).filter(name => name.endsWith('.log'))
     .map(name => readFile(join(profile, 'logs', name), 'utf8')));
@@ -181,6 +190,18 @@ const readDiagnostic = async (expectedCode, expectedPhase, refusal, gitExitCode)
   diagnostics.push({ diagnosticId, text, phase: expectedPhase, ...(gitExitCode !== undefined ? {
     gitExitCode, elapsedMs: Number(/^elapsedMs: (\d+)$/mu.exec(record)[1]),
   } : {}) });
+};
+const expectUiDiagnostic = async (perform, code, gitExitCode) => {
+  const alert = page.locator('.plugin-center .pc-messages-popover .cap-error');
+  const currentId = async () => diagnosticIdOf((await alert.allTextContents())[0] ?? '');
+  const nextId = await waitForNewCapabilityDiagnostic(currentId, perform, `new ${code} diagnostic`);
+  await page.locator('.pc-messages-trigger[data-level=error]').waitFor();
+  const dialog = await openPluginMessages();
+  const nextAlert = dialog.locator('.cap-error').filter({ hasText: nextId });
+  await nextAlert.waitFor({ timeout: 30000 });
+  await readDiagnostic(code, 'mutation', await nextAlert.innerText(), gitExitCode);
+  await dialog.getByRole('button', { name: '关闭插件消息', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
 };
 const expectBackendRefusal = async input => {
   let refusal;
@@ -428,7 +449,7 @@ const verifyStepAudio = async peer => {
   const releaseAndRemove = removalDialog.getByRole('button', { name: '暂停回传并卸载', exact: true });
   await releaseAndRemove.waitFor();
   await removalDialog.getByText('空闲，将暂停远程回传', { exact: true }).waitFor();
-  await page.screenshot({ path: join(output, 'remote-maintenance-confirmation.png') });
+  await screenshot('remote-maintenance-confirmation.png');
   await releaseAndRemove.click();
   await removalDialog.getByText('插件已卸载', { exact: true }).waitFor();
   const removed = await ipc('pluginRemovalOperation', { pluginId: id });
@@ -510,14 +531,17 @@ try {
     api: 'openai-completions', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'fixture-only',
     models: [{ id: 'fixture', name: 'Offline diagnostics', contextWindow: 32768, maxTokens: 1024 }],
   } } }));
-  app = await electron.launch({ executablePath: executablePath ?? require('electron'),
+  app = await launchDesktopAcceptance(electron, { executablePath: executablePath ?? require('electron'),
     args: executablePath ? [] : [desktop], cwd: desktop, env, timeout: 60000 });
   assert.equal(await app.evaluate(({ app }) => app.isPackaged), Boolean(executablePath));
   page = await app.firstWindow();
   mainWindow = await app.browserWindow(page);
   page.on('pageerror', error => errors.push(error.message));
   await mainWindow.evaluate(window => {
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1440, 960);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    }
+    window.setSize(1440, 960);
   });
   await page.waitForURL('**/renderer/index.html');
   await page.waitForFunction(() => Boolean(window.desktop));
@@ -669,7 +693,7 @@ try {
   await page.getByRole('tab', { name: '使用说明', exact: true }).click();
   await page.locator('.pc-document-markdown').getByRole('heading', { name: guideHeading, exact: true }).waitFor();
   await assertRemoteRetained(peer.runtimeId);
-  await page.screenshot({ path: join(output, 'remote-installed-theme-document.png') });
+  await screenshot('remote-installed-theme-document.png');
   await page.getByRole('button', { name: '返回会话', exact: true }).click();
   checks.push('remote-preserved-through-ui-theme-installation-and-document-read');
   const installedManifest = await readFile(join(root, 'plugins/stellar-cruise/step.plugin.json'), 'utf8');
@@ -715,8 +739,7 @@ try {
     await page.getByRole('tab', { name: '市场来源', exact: true }).click();
     const refresh = page.getByRole('button', { name: `更新市场 ${market.name}`, exact: true });
     await waitForUiReady(refresh, 'failing market refresh enabled');
-    await refresh.click();
-    await readDiagnostic('marketplace-source-unavailable', 'mutation', undefined, expectedGitExitCode);
+    await expectUiDiagnostic(() => refresh.click(), 'marketplace-source-unavailable', expectedGitExitCode);
     await waitForUiReady(refresh, 'failed refresh released its worker');
     await assertRemoteRetained(peer.runtimeId);
     checks.push('single-market-git-failure-reaches-localized-ui-with-exit-code-and-elapsed-time');
@@ -729,10 +752,9 @@ try {
     await poll(() => readJsonDuringRefresh(
       join(root, 'marketplaces', healthyMarket.name, '.step-plugin/marketplace.json')),
     value => value?.description === healthyManifest.description, 'healthy source refreshed after another source failed');
-    const notices = page.getByRole('button', { name: '插件消息', exact: true });
     await waitForUiReady(checkUpdates, 'partial update check completed');
-    await notices.click();
-    const warning = page.getByRole('dialog', { name: '插件消息' }).locator('.cap-notes li').filter({ hasText: '诊断编号' });
+    const messages = await openPluginMessages();
+    const warning = messages.locator('.cap-notes li').filter({ hasText: '诊断编号' });
     await warning.waitFor();
     await readDiagnostic('marketplace-source-unavailable', 'mutation', await warning.innerText(), expectedGitExitCode);
     // Git checkout can temporarily remove the manifest; read only after the UI operation settles.
@@ -741,7 +763,7 @@ try {
     healthyManifest.description, 'The healthy source must refresh despite another source failing');
     assert.equal(await readFile(join(root, 'plugins/stellar-cruise/step.plugin.json'), 'utf8'), installedManifest);
     await assertRemoteRetained(peer.runtimeId);
-    await page.screenshot({ path: join(output, 'partial-market-refresh-diagnostic.png') });
+    await screenshot('partial-market-refresh-diagnostic.png');
     await page.getByRole('button', { name: '关闭插件消息' }).click();
     checks.push('partial-update-check-advances-healthy-market-and-keeps-a-localized-correlated-failure');
   } finally {
@@ -907,7 +929,7 @@ try {
   await page.getByRole('tab', { name: '使用说明', exact: true }).click();
   await page.locator('.pc-document-markdown').getByRole('heading', { name: guideHeading, exact: true }).waitFor();
   await assertBusyRemoteRetained(peer.runtimeId);
-  await page.screenshot({ path: join(output, 'busy-peer-plugin.png') });
+  await screenshot('busy-peer-plugin.png');
   await page.getByRole('button', { name: '全部插件', exact: true }).click();
   await page.getByRole('tab', { name: '市场来源', exact: true }).click();
   await waitForUiReady(page.getByRole('button', { name: `移除市场 ${market.name}`, exact: true }),
@@ -918,7 +940,7 @@ try {
   await waitForUiReady(page.getByRole('button', { name: '添加市场', exact: true }),
     'market removal UI settled while peer streams');
   await page.getByRole('button', { name: `移除市场 ${market.name}`, exact: true }).waitFor({ state: 'hidden' });
-  await page.screenshot({ path: join(output, 'busy-peer-marketplace.png') });
+  await screenshot('busy-peer-marketplace.png');
   assert.ok((await catalog()).plugins.some(item => item.id === 'stellar-cruise'));
   await assertBusyRemoteRetained(peer.runtimeId);
   checks.push('streaming-peer-preserved-through-ui-market-refresh-theme-remove-install-and-market-removal');
@@ -970,16 +992,17 @@ try {
   checks.push('idle-remote-preserved-through-receipt-backed-executable-removal-and-revocation');
   if (process.platform === 'win32') {
     await holdDirectory(join(root, 'marketplaces', market.name));
-    await page.getByRole('button', { name: `移除市场 ${market.name}`, exact: true }).click();
-    await confirm();
-    await readDiagnostic('(?:operation-denied|file-in-use|directory-not-empty)', 'mutation');
+    await expectUiDiagnostic(async () => {
+      await page.getByRole('button', { name: `移除市场 ${market.name}`, exact: true }).click();
+      await confirm();
+    }, '(?:operation-denied|file-in-use|directory-not-empty)');
     await waitForUiReady(page.getByRole('button', { name: `移除市场 ${market.name}`, exact: true }),
       'failed market removal UI settled before retry');
     await mainWindow.evaluate(window => window.setSize(560, 780));
     await page.waitForFunction(() => innerWidth <= 740);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.getByRole('button', { name: '插件消息', exact: true }).click();
-    const alertLayout = await page.getByRole('dialog', { name: '插件消息' }).locator('.cap-error').evaluate(element => {
+    const dialog = await openPluginMessages();
+    const alertLayout = await dialog.locator('.cap-error').evaluate(element => {
       const bounds = element.getBoundingClientRect();
       const parent = element.closest('main').getBoundingClientRect();
       const range = document.createRange();
@@ -990,7 +1013,7 @@ try {
       JSON.stringify(alertLayout));
     assert.ok(alertLayout.text.every(rect => rect.left >= alertLayout.bounds.left - 1 && rect.right <= alertLayout.bounds.right + 1),
       JSON.stringify(alertLayout));
-    await page.screenshot({ path: join(output, 'locked-directory-narrow.png') });
+    await screenshot('locked-directory-narrow.png');
     await page.getByRole('button', { name: '关闭插件消息' }).click();
     await releaseDirectory();
     await mainWindow.evaluate(window => window.setSize(1440, 960));
@@ -1016,7 +1039,7 @@ try {
     await readDiagnostic('(?:operation-denied|file-in-use|directory-not-empty)', 'mutation', refusal);
     await waitForUiReady(page.getByRole('button', { name: '卸载插件', exact: true }),
       'failed theme removal UI settled before retry');
-    await page.screenshot({ path: join(output, 'locked-plugin.png') });
+    await screenshot('locked-plugin.png');
     await releaseDirectory();
     // A failed legacy removal can invalidate package references; finish its own retry path.
     assert.deepEqual((await mutate({ action: 'plugin-remove', id: 'stellar-cruise' })).warnings, []);
@@ -1064,7 +1087,7 @@ try {
     realProfileModified: false, realAccountTested: false, profile };
 } catch (error) {
   operationError = error instanceof Error ? error : new Error('Capability diagnostics failed');
-  await page?.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  if (page) await screenshot('failure.png').catch(() => {});
   console.error(await page?.locator('body').innerText().catch(() => ''));
 } finally {
   await finalizeCapabilityDiagnostics(operationError, [

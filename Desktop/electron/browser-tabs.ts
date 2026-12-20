@@ -14,6 +14,7 @@ import type { BrowserAction, BrowserBounds, BrowserEvent, BrowserHandoffMode, Br
 type Tab = { view: WebContentsView; info: BrowserTab; owner: string; navigation: number; faviconRevision: number;
   faviconAbort?: AbortController; faviconPage?: URL; previewOrigin?: string;
   automationScope?: AutomationScope; initialLoad?: Promise<void>; playwright?: PlaywrightPreview; onPlaywrightUserStop?: () => void;
+  onPreviewUserStop?: () => void;
   document: number; attached?: Extract<AutomationScope, { kind: 'attached' }> };
 type TabOptions = { local?: { path: string; origin: string }; activate?: boolean; previewOrigin?: string;
   automationScope?: AutomationScope; publicProxy?: string; profile?: BrowserProfile };
@@ -130,7 +131,7 @@ export class BrowserTabs {
       && tab.automationScope?.kind !== 'public' && tab.info.profile !== 'agent' && tab.info.url === url);
     return existing ? this.select(existing.info.id) : this.create(url);
   }
-  openPreview(owner: string, address: string) {
+  openPreview(owner: string, address: string, onUserStop?: () => void) {
     this.sync();
     if (this.disposed || this.window.isDestroyed()) throw new Error('Browser is closed');
     const url = browserPreviewUrl(address);
@@ -138,6 +139,7 @@ export class BrowserTabs {
     const existing = [...this.tabs.values()].find(tab => tab.owner === owner && tab.automationScope?.kind === 'local'
       && tab.automationScope.origin === origin && tab.info.url === url);
     const tab = existing ?? this.createTab(owner, url, { previewOrigin: origin, automationScope: { kind: 'local', origin } });
+    tab.onPreviewUserStop = onUserStop;
     if (existing) {
       this.conversations.set(owner, { activeId: tab.info.id });
       this.render();
@@ -663,6 +665,7 @@ export class BrowserTabs {
   }
   close(id: string): BrowserSnapshot {
     const tab = this.require(id);
+    tab.onPreviewUserStop?.();
     tab.onPlaywrightUserStop?.();
     if (this.activeTab() === tab) {
       const siblings = [...this.tabs.values()].filter(item => item.owner === tab.owner);
@@ -696,6 +699,8 @@ export class BrowserTabs {
     if (['stopTesting', 'navigate', 'back', 'forward', 'reload', 'stop'].includes(action)
       || (tab.playwright && ['zoomIn', 'zoomOut', 'zoomReset'].includes(action))) {
       this.cancelHandoff(tab);
+      tab.onPreviewUserStop?.();
+      tab.onPreviewUserStop = undefined;
       tab.onPlaywrightUserStop?.();
       tab.playwright?.close();
     }

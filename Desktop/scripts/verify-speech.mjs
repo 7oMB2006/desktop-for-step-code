@@ -10,6 +10,7 @@ import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { sampleMotion } from './sample-motion.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { installRuntimeFixturePreload } from './runtime-transport-fixture.mjs';
+import { waitForSessionFixtureTools } from './session-fixture.mjs';
 
 const evidence = resolve(process.env.DESKTOP_SPEECH_EVIDENCE || 'test-results/speech');
 await mkdir(evidence, { recursive: true });
@@ -19,7 +20,9 @@ await mkdir(root, { recursive: true });
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   language: 'zh', theme: 'original-dark', workspaces: [], autoCheckUpdates: false,
 }));
-await writeFile(join(root, 'config.toml'), 'defaultProvider = "step"\ndefaultModel = "step-5-preview"\n[telemetry]\nenabled = false\n');
+// Dictation uses loopback ASR, not StepPage. An absent bundle path alone does
+// not disable the native macOS managed MCP declaration.
+await writeFile(join(root, 'config.toml'), 'defaultProvider = "step"\ndefaultModel = "step-5"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
 // Loop a voiced PCM fixture so short recordings do not depend on the default
 // fake microphone's timing and actually exercise ASR rather than silent discard.
 const microphone = join(profile, 'microphone.wav');
@@ -54,10 +57,10 @@ const server = createServer(async (request, response) => {
       return;
     }
     if (url.pathname.endsWith('/models')) {
-      response.end(JSON.stringify({ data: [{ id: 'step-5-preview', name: 'Offline fixture' }] })); return;
+      response.end(JSON.stringify({ data: [{ id: 'step-5', name: 'Offline fixture' }] })); return;
     }
     if (url.pathname.includes('/models/')) {
-      response.end(JSON.stringify({ id: 'step-5-preview', enable_reason: false, reasoning_effort_support_list: ['off'] })); return;
+      response.end(JSON.stringify({ id: 'step-5', enable_reason: false, reasoning_effort_support_list: ['off'] })); return;
     }
     if (url.pathname.endsWith('/accounts')) {
       response.end(JSON.stringify({ object: 'account', type: 'prepaid', balance: 12 })); return;
@@ -100,7 +103,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 // The real login below installs the Plan endpoint only after transport isolation.
 await writeFile(join(root, 'models.json'), JSON.stringify({ providers: { step: {
   baseUrl: `${base}/v1`, api: 'openai-completions',
-  models: [{ id: 'step-5-preview', name: 'Offline fixture', contextWindow: 32768, maxTokens: 1024 }],
+  models: [{ id: 'step-5', name: 'Offline fixture', contextWindow: 32768, maxTokens: 1024 }],
 } } }));
 const preload = join(profile, 'loopback.cjs'), entry = join(profile, 'entry.cjs');
 await writeFile(preload, `
@@ -580,15 +583,38 @@ try {
   mode = 'ok';
   // New Session deliberately reuses an unsubmitted draft. Materialize an idle
   // fixture session first, so this exercises a real ownership transition.
-  await page.evaluate(async () => {
+  const materialized = await page.evaluate(async () => {
     const current = await window.desktop.snapshot();
-    await window.desktop.createDraftSession(current.draftId);
+    return window.desktop.createDraftSession(current.draftId);
   });
-  await until(async () => Boolean((await snapshot()).runtimeId), 'Fixture session did not become active');
+  assert.ok(materialized.runtimeId && materialized.state?.sessionId && !materialized.draftId);
+  const ready = await waitForSessionFixtureTools(page, materialized.runtimeId);
+  assert.equal(ready.state?.sessionId, materialized.state.sessionId);
+  assert.ok(ready.state?.desktopStartup?.tools.every(tool => tool.name !== 'steppage__steppage' || tool.status === 'disabled') ?? true,
+    'Dictation navigation must not start the unrelated StepPage service');
   const startup = await app.evaluate(() => globalThis.speechRuntimeDiagnostics);
   assert.ok(startup.some(runtime => runtime.responses.some(response => response.type === 'get_state' && response.success)),
     'Navigation acceptance must observe the real session runtime becoming ready');
   await writeFile(join(evidence, 'runtime-startup.json'), JSON.stringify(startup, null, 2));
+  await page.getByRole('button', { name: '新建会话', exact: true }).click();
+  await until(async () => {
+    const current = await snapshot();
+    return Boolean(current.draftId && current.draftId !== before.draftId) && (await text()).trim() === '';
+  }, 'Navigation fixture did not install an empty intermediate draft');
+  const intermediate = await snapshot();
+  assert.ok(intermediate.draftId && intermediate.draftId !== before.draftId);
+  assert.equal((await text()).trim(), '');
+  await page.locator(`.session-row[data-reorder-id="${materialized.state.sessionId}"] > button`).first().click();
+  await page.waitForFunction(id => {
+    const button = document.querySelector('button[aria-label="语音听写"]');
+    return document.querySelector('.session-row.selected')?.dataset.reorderId === id
+      && !document.querySelector('.composer-tools[data-awaiting-runtime]') && button && !button.disabled;
+  }, materialized.state.sessionId);
+  const returned = await snapshot();
+  assert.equal(returned.state?.sessionId, materialized.state.sessionId);
+  assert.equal(returned.runtimeId, materialized.runtimeId);
+  assert.equal(await text(), keptDraft);
+  assert.equal(calls.length, completed + 2);
   await begin();
   await page.getByRole('button', { name: '新建会话', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('button[aria-label="语音听写"]') && !document.querySelector('.speech-progress'));
@@ -776,6 +802,8 @@ try {
   await page.locator('.speech-progress').getByRole('button', { name: 'Cancel dictation', exact: true }).click();
   await page.locator('.speech-progress').waitFor({ state: 'detached' });
   await emit([{ type: 'desktop_queue', pendingMessages: [] }, { type: 'agent_end' }, { type: 'desktop_history', messages: [] }]);
+  await page.locator('.live-turn-context').waitFor({ state: 'detached' });
+  await page.locator('.queue-trigger').waitFor({ state: 'detached' });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.getByRole('button', { name: 'Voice dictation', exact: true }).click();
   await page.getByRole('button', { name: 'Finish dictation', exact: true }).waitFor();
@@ -822,6 +850,12 @@ try {
     await writeFile(join(evidence, 'failure-diagnostic.json'), JSON.stringify({
       calls, failures, errors, nativeAudioErrors, launches,
       runtimes: await app.evaluate(() => globalThis.speechRuntimeDiagnostics),
+      owner: await page.evaluate(async () => {
+        const current = await window.desktop.snapshot();
+        return { status: current.status, draft: Boolean(current.draftId), runtime: Boolean(current.runtimeId),
+          startup: current.state?.desktopStartup, waiting: Boolean(document.querySelector('.composer-tools[data-awaiting-runtime]')),
+          disabled: document.querySelector('.speech-input button')?.disabled };
+      }).catch(() => undefined),
       audioProcesses: await audioProcesses(), capture: await page.evaluate(() => ({
         ...window.__speechFixtureCaptureSnapshot?.(), tracks: window.__speechFixtureTracks,
       })),

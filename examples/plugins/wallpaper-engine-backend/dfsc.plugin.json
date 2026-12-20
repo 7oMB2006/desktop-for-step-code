@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "categories": ["themes"],
+  "documentation": { "readme": "README.md" },
+  "requirements": {
+    "external": [
+      { "name": "Wallpaper Engine library", "description": "Uses the local Windows Steam library. Does not need a running Wallpaper Engine process." }
+    ]
+  },
+  "webui": {
+    "port": 47661,
+    "path": "/",
+    "guide": "README.md",
+    "auth": "local-ticket-v1",
+    "managedEntry": "dist/wallpaper-webui.mjs",
+    "host": { "version": 1, "permissions": ["appearance.background.apply"] }
+  }
+}

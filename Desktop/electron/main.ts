@@ -7,7 +7,9 @@ import { bundledStepCode } from './app-build-info';
 import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, net, clipboard, ClipboardItem, nativeImage, nativeTheme, Menu, Notification, safeStorage } from 'electron';
 import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { LocalPluginWatch, localPluginDirectory } from './local-plugin-watch';
+import { storageLocations } from '../src/device-storage';
 import { appendFile, mkdir, readFile, writeFile, rename, realpath, rmdir, stat } from 'node:fs/promises';
 import { freemem, homedir, hostname } from 'node:os';
 import { acceptanceContract, desktopAcceptanceMode } from './acceptance-mode.mjs';
@@ -27,12 +29,16 @@ import { GlobalInstructionsStore } from './global-instructions';
 import { inspectProjectInstructions, projectInstructionsMessage } from './project-instructions';
 import { isProjectInstructionsCommand, projectInstructionsInput } from '../src/project-instructions';
 import { hasBackgroundWork } from './background-work';
+import { RuntimeTasks, runtimeBlockers } from './runtime-tasks';
+import { analyzeProviderImpact, isAdditiveModelCatalog, needIdleBeforeProviderSave } from './provider-impact';
+import type { ProviderUpdate, RuntimeBlocker } from '../src/runtime-tasks';
 import { BtwRequests } from './btw';
 import { BtwUsageLedger } from './btw-usage';
 import { questionnaire, serializeAnswers } from '../src/questionnaire';
 import { LaunchControls } from './launch-controls';
 import { draftLaunchChanges, emptyLaunch, type LaunchState } from '../src/launch-state';
 import { reserveReview, reviewPayload } from './completion-review';
+import { reviewActive } from '../src/completion-review';
 import { isChildSession } from './session-visibility';
 import { SessionNavigation } from './session-navigation';
 import { ComposerStore, parseComposerOwner } from './composer-store';
@@ -52,10 +58,19 @@ import { composerKey, type ComposerOwner, type WindowPresentation } from '../src
 import { sessionTranscript } from './session-transcript';
 import { SessionCollaboration } from './session-collaboration';
 import { saveWebSearch, webSearchSettings } from './web-search-config';
+import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
+  type DecisionOutcome } from './model-services';
+import { ReplyCache } from './reply-cache';
+import { textBindingChanges, textChoices } from './plugin-text-resources';
+import { promptSuggestion, ReplyPredictions, suggestionTurn, type PredictionOutcome, type PredictionUsage } from './prompt-suggestions';
+import { MODEL_SERVICES_FIELD, textOptionLabel } from '../src/model-services';
 import { createWebSearch, nativeStepSearch } from './web-search-service';
 import { BvrBridge } from './bvr-bridge';
 import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
+import { PluginPermissions } from './plugin-permissions';
+import { permissionPanel } from './plugin-permission-panel';
+import { bindingProjection, bindingProposal } from './plugin-binding-projection';
 import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, pluginHostAccount, withPluginHostAccount } from './plugin-host-account';
@@ -88,13 +103,18 @@ import { normalizeInterfaceSettings, validateInterfaceSettings } from '../src/in
 import { normalizeAccent, normalizeTheme, resolveTheme, themePreferencePatch, registerPluginThemes } from '../src/theme';
 import { ThemePacks } from './theme-packs';
 import { CustomBackgroundStore } from './custom-background';
-import type { CustomBackgroundState } from '../src/custom-background';
-import { themeBrightnessPatch } from '../src/theme-packs';
+import { validateBackgroundPatch, type CustomBackgroundState } from '../src/custom-background';
+import { resolveThemeBackground, themeBrightnessPatch } from '../src/theme-packs';
+import { backgroundIntent, backgroundPermission, backgroundScheme, PluginBackground, recoverBackgroundSnapshots, snapshotBackground,
+  type BackgroundSource } from './plugin-background';
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections, modelThinkingLevels } from './model-selection';
-import { modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
+import { subagentModelCatalog } from '../src/subagent-role-models';
+import { defaultModelPreference, modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
+import { isStepPreview } from '../src/step-host-catalog';
 import { AuthVault } from './auth-vault';
+import { AccountVault, accountRefresh, type AccountWrite } from './account-session';
 import { RemoteStore } from './remote-store';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
@@ -166,8 +186,8 @@ import type { PluginFrontendAction } from '../src/capabilities';
 import { SiteService, siteId, withSiteMcp } from './site-service';
 import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
-import { browserProfile, profileSite } from './browser-profiles';
-import { browserAutomationTarget } from './browser-policy';
+import { browserProfile, partitions, profileSite } from './browser-profiles';
+import { autoApproveLocalPreview, autoApprovePublicSite, browserAutomationTarget } from './browser-policy';
 import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
 import { artifactFile } from './artifact-files';
@@ -182,6 +202,7 @@ import { UpdateInstaller, InstallerFailure } from './update-installer';
 import { MacUpdateDriver, macUpdateVersion, acknowledgeMacUpdate } from './macos-update-driver';
 import { NativeUpdateDriver } from './native-update-driver';
 import { cleanInstalledUpdate } from './update-cache';
+import { DeviceStorage } from './device-storage';
 import { DesktopTray } from './desktop-tray';
 import { DesktopNotifications } from './desktop-notifications';
 import { TaskbarBadge, completionBadgeText } from './taskbar-badge';
@@ -215,9 +236,21 @@ import { isUserMessage } from '../src/user-message';
 import { visibleInputBlocks } from '../src/ultracode-input';
 import { SessionAttachmentExports } from './session-attachment-exports';
 
+const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
+const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
+const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
+const taskPreview = packageMetadata.dfscTaskPreview === true;
+const refuseResidentPackage = (message: string): never => {
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+};
+// An explicit resident request must not fall back to a dedicated writer.
+if (process.platform === 'darwin' && (packagedResidentPreview || process.env.DFSC_RESIDENT_EXECUTOR === '1'))
+  refuseResidentPackage('Darwin resident execution refused: native writer retirement is unconfirmed');
+
 const acceptanceMode = (() => {
   try { return desktopAcceptanceMode(process.env, hostname()); }
-  catch (error) { process.stderr.write(`${(error as Error).message}\n`); return process.exit(1); }
+  catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 const backgroundAcceptance = acceptanceMode === 'background';
 const legacyNoFocus = (acceptanceMode === 'isolated-ci' || acceptanceMode === 'foreground')
@@ -230,16 +263,13 @@ if (backgroundAcceptance) {
 }
 
 app.setName('Desktop for Step Code');
-registerPluginFrontendScheme();
+registerPluginFrontendScheme({ scheme: backgroundScheme, privileges: { standard: true, secure: true, stream: true } });
 if (process.platform === 'darwin') Menu.setApplicationMenu(Menu.buildFromTemplate([
   { role: 'appMenu' }, { role: 'editMenu' },
   { label: 'View', submenu: [{ role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
     { type: 'separator' }, { role: 'togglefullscreen' }] },
   { role: 'windowMenu' },
 ]));
-const runtimeRoot = app.isPackaged ? join(process.resourcesPath, 'runtime') : resolve('runtime');
-const packageMetadata = app.isPackaged ? JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) : {};
-const packagedResidentPreview = packageMetadata.dfscResidentPreview === true;
 const runtimeSetup = (() => {
   try {
     const bytes = readFileSync(join(runtimeRoot, 'manifest.json'));
@@ -250,10 +280,9 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
-const refuseResidentPackage = (message: string): never => {
-  process.stderr.write(`${message}\n`);
-  process.exit(1);
-};
+if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || !residentPatch
+    || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
+  refuseResidentPackage('The task preview requires its isolated Windows runtime');
 const residentJobVerifier = join(runtimeRoot, 'windows-runtime-job.ps1');
 const residentDaily = (() => {
   try {
@@ -277,14 +306,18 @@ const testUserData = (() => {
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
-    return residentPreviewProfile(requestedProfile, [
+    const automatic = taskPreview && requestedProfile === undefined;
+    const profile = automatic ? join(app.getPath('appData'), 'DFSC Runtime Tasks Preview Data') : requestedProfile;
+    if (automatic && profile && !existsSync(profile)) mkdirSync(profile);
+    return residentPreviewProfile(profile, [
       app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
     ]);
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
 const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
-app.setAppUserModelId(isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
+app.setAppUserModelId(taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
+  : isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 if (testUserData) Object.defineProperty(app, Symbol.for(acceptanceContract), { value: acceptanceMode });
 const crashLog = installCrashLog();
 if (!runtimeSetup.manifest || packagedResidentPreview && !residentPatch) {
@@ -311,7 +344,7 @@ let pluginFrontends: PluginFrontends | undefined;
 let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
 type LocalPreviewRun = {
-  startedAt: number; playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
+  playwrightRevealed: boolean; stoppedByUser?: boolean; publicSite?: string; handoff?: BrowserHandoff;
   handoffAttempted?: boolean;
 };
 const localPreviewRuns = new WeakMap<SessionRuntime, LocalPreviewRun>();
@@ -343,6 +376,12 @@ function maintainUpdateCache() {
     .catch(error => { void crashLog.record('update-cache', error); });
 }
 const macAppTarget = () => resolve(app.getPath('exe'), '../../..');
+const deviceStorage = new DeviceStorage({
+  profileRoot: app.getPath('userData'),
+  installRoot: app.isPackaged ? (process.platform === 'darwin' ? macAppTarget() : dirname(process.execPath)) : undefined,
+  runtimeRoot,
+  browserCache: profile => session.fromPartition(partitions[profile]),
+});
 const installer = new UpdateInstaller(updateVersion, !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
@@ -399,6 +438,9 @@ let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Mode
   isolatedTask?: boolean; taskCandidate?: TaskWorkspace } | undefined = { id: randomUUID() };
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
+const suggestionRequests = new Map<Surface, { id: string; senderId: number; controller: AbortController }>();
+const replyPredictions: { outcome: PredictionOutcome; elapsedMs: number; usage?: PredictionUsage; decision?: DecisionOutcome }[] = [];
+const draftCompletions: typeof replyPredictions = [];
 const miniView: { draft?: typeof sessionDraft; runtimeId?: string; worker?: SessionRuntime } = {};
 const parkedDrafts = new Map<string, { surfaces: Set<Surface>; draft: NonNullable<typeof sessionDraft> }>();
 let miniChat: MiniChatWindow | undefined;
@@ -514,6 +556,7 @@ async function importSelectedAttachments(paths: string[]) {
 }
 const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
+const predictedTurns = new ReplyPredictions(new ReplyCache(join(app.getPath('userData'), 'reply-predictions.enc'), safeStorage));
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
 const residentPlaywrightMcp = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
   'playwright-preview', 'node_modules', '@playwright', 'mcp', 'cli.js');
@@ -672,7 +715,14 @@ const decodeThemeImage = (bytes: Buffer) => {
 };
 const themePacks = new ThemePacks(join(dataRoot, 'plugins'), decodeThemeImage);
 const customBackground = new CustomBackgroundStore(app.getPath('userData'), decodeThemeImage);
+const pluginBackground = new PluginBackground(() => publishCustomBackground());
 let backgroundState: CustomBackgroundState = { ...customBackground.state(), available: false };
+function permitsPluginBackground(kind: 'image' | 'video') {
+  const selected = preferences.theme;
+  const pack = themePacks.packs.find(pack => pack.id === selected);
+  if (kind === 'video') return !pack && !selected?.startsWith('plugin:');
+  return (!selected?.startsWith('plugin:') || Boolean(pack)) && resolveThemeBackground(pack, 'image-v1').overridden;
+}
 async function refreshThemePacks() {
   await themePacks.refresh();
   registerPluginThemes(themePacks.packs);
@@ -681,13 +731,32 @@ async function refreshThemePacks() {
     preferences.accentColor = null;
     await savePreferences();
   }
+  pluginBackground.clear(state => !permitsPluginBackground(state.kind));
+}
+const pendingBindingNotifications = new Map<string, boolean>();
+function flushBindingNotifications() {
+  if (settingsMutation || quitting || quitPending) return;
+  for (const [instance, guest] of pendingBindingNotifications) {
+    pendingBindingNotifications.delete(instance);
+    frontendBroker.changed(instance, 'bindings-changed');
+    if (guest && window && !window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
+  }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
   beforeFrontendReplacement: id => {
+    pluginBackground.clear((_state, owner) => owner.pluginId === id);
     pluginFrontendIpc?.replacement(id);
     pluginFrontends?.invalidate(id);
+    return pluginPolicies.revoke(id);
   },
-  onWebuiExit: (instance, port) => pluginSidebar?.closeWebui(instance, port),
+  onBindingsChanged: (instance, guest) => {
+    pendingBindingNotifications.set(instance, guest || !!pendingBindingNotifications.get(instance));
+    setImmediate(flushBindingNotifications);
+  },
+  onWebuiExit: (instance, port, source) => {
+    if (source) pluginBackground.clear((_state, owner) => owner === source);
+    pluginSidebar?.closeWebui(instance, port);
+  },
   beforeHookPluginChange: id => { hooks.invalidatePlugin(id); hookRuntime.invalidatePlugin(id); },
   afterHookPluginChange: () => { hookRuntime.pluginsChanged(); void hooks.refreshPlugins().catch(() => {}); },
   beforePluginMutation: instance => {
@@ -696,9 +765,10 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
   },
   hostAvailable: () => runtimeManifest.patches?.includes('desktop-plugin-host-launch') === true,
   hostAccountChoice: () => pluginHostProvider.choice(),
+  textChoices: () => textChoices(appliedAuthData),
   hostStep5Status: ticket => pluginHostProvider.step5Status(ticket),
   selectHostAccount: ticket => pluginHostProvider.select(ticket),
-  hostStatus: (descriptor, binding) => pluginHosts.status(descriptor, binding),
+  hostStatus: (descriptor, binding, localOnly) => pluginHosts.status(descriptor, binding, localOnly),
   guardRecovery: (id, recover) => capabilityGate.run(async () => {
     if (quitting || quitPending || updateInstalling) throw new Error('capability:busy');
     if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
@@ -719,7 +789,9 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
   } });
 function publishCustomBackground(issue?: 'storage') {
   const stored = customBackground.state();
+  const plugin = pluginBackground.state();
   const next: CustomBackgroundState = { ...stored, available: true,
+    ...(plugin && { plugin }),
     ...(issue ? { options: { ...stored.options, enabled: false }, issue } : {}) };
   if (JSON.stringify(next) !== JSON.stringify(backgroundState)) {
     backgroundState = next;
@@ -789,14 +861,29 @@ const terminals = new TerminalSessions(nodePath,
   event => { if (window && !window.isDestroyed()) window.webContents.send('terminal-event', event); });
 crashLog.setPhase('runtime staged');
 const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_CACHE: join(dataRoot, 'compile-cache'),
+  ...(testUserData && process.env.DESKTOP_TEST_OFFLINE_STEP_CATALOG === '1'
+    ? { STEP_PROVIDER_API_URL: 'http://127.0.0.1:1/v1' } : {}),
   ...(runtimeManifest.patches?.includes('desktop-usage-ledger') ? {
     STEPCODE_DESKTOP_USAGE_ROOT: join(app.getPath('userData'), 'usage-ledger'),
     STEPCODE_DESKTOP_USAGE_MODULE: join(runtimeRoot, 'usage-ledger.cjs'),
   } : {}),
 };
-const vault = new AuthVault(dataRoot);
+const vault = new AccountVault(new AuthVault(dataRoot), accountRefresh(runtimeRoot,
+  (input, init) => net.fetch(input instanceof URL ? input.href : input, { ...init, credentials: 'omit' })));
+// One-shot, main-process-only acceptance probe. No renderer command or credential export.
+if (!app.isPackaged && testUserData && acceptanceMode === 'foreground'
+    && process.env.DESKTOP_TEST_ACCOUNT_RENEWAL === '1') {
+  const probe = Symbol.for('dfsc-account-renewal-check');
+  Object.defineProperty(app, probe, { configurable: true, value: async () => {
+    Reflect.deleteProperty(app, probe);
+    return !settingsMutation && !officialAccountChanging && await vault.renew(true);
+  } });
+}
 let authData: Record<string, unknown> = {};
 let appliedAuthData: Record<string, unknown> = {};
+const stepPlan = () => statusAccount(appliedAuthData).mode === 'plan'
+  || (appliedAuthData.step as { profile?: string } | undefined)?.profile === 'step';
+const activeDefaultModel = () => defaultModelPreference(preferences.preferredModel, stepPlan());
 let officialAccountChanging = false;
 const usageEstimates = new UsageEstimates(join(app.getPath('userData'), 'usage-estimates'), () => appliedAuthData,
   error => { void crashLog.record('usage-estimates', error); });
@@ -805,8 +892,19 @@ const btwUsageLedger = new BtwUsageLedger(join(app.getPath('userData'), 'btw-usa
 let usageOverviewPending: Promise<import('../src/usage-overview').UsageOverview> | undefined;
 const prepareUsageHistory = () => env.STEPCODE_DESKTOP_USAGE_ROOT
   ? admin.request('prepare_usage', {}, 120000) : Promise.resolve();
-const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
-  (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
+const allowanceFetch: typeof fetch = (input, init) => net.fetch(input instanceof URL ? input.href : input, init);
+const savedAllowance = new AccountAllowanceService(() => {
+  const saved = vault.savedChannel();
+  return saved ? { step: vault.requireSaved(saved.revision) } : {};
+}, allowanceFetch, Date.now, () => performance.now(), 12000, async signal => {
+  const saved = vault.savedChannel();
+  if (!saved) throw new Error('No saved Plan');
+  const credential = vault.requireSaved(saved.revision);
+  const next = await admin.request('refresh_allowance_credential', { credential }, 11000);
+  if (settingsMutation || officialAccountChanging) throw new Error('Account changing');
+  await vault.refreshSavedPlan(saved.revision, next, signal);
+});
+const accountAllowance = new AccountAllowanceService(() => appliedAuthData, allowanceFetch,
   Date.now, () => performance.now(), 12000, async signal => {
     const credential = appliedAuthData.step;
     const next = await admin.request('refresh_allowance_credential', { credential }, 11000);
@@ -824,6 +922,7 @@ const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
       await persistAuth(refreshed);
       appliedAuthData = { ...appliedAuthData, step: next,
         [PLUGIN_HOST_ACCOUNT_FIELD]: refreshed[PLUGIN_HOST_ACCOUNT_FIELD] };
+      predictedTurns.reset(predictionScope(appliedAuthData));
     } finally {
       officialAccountChanging = false;
       settingsMutation = !capabilityService.runtimeAvailable;
@@ -832,15 +931,25 @@ const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
   });
 let providerSettingsPending = false;
 let providerApplyFailed = false;
+let savedProviderVersion = 0, appliedProviderVersion = 0;
+let projectedVersion: number | undefined;
+let additiveRecoveryVersion: number | undefined;
+let providerProjectionUnsafe = false;
+const previousCatalogVersions = new WeakMap<SessionRuntime['rpc'], number>();
+let providerImpact: ProviderUpdate['impact'] = 'none';
+let providerWait: RuntimeBlocker[] = [];
 let providerApplication: Promise<void> | undefined;
-const authEnvironment = () => ({
-  ...network.environment(env),
-  DESKTOP_CRON_STATE: '1',
-  DESKTOP_CRON_SCOPE_DIR: undefined,
-  STEPCODE_DESKTOP_AUTH_PATH: env.STEPCODE_AUTH_PATH,
-  STEPCODE_DESKTOP_AUTH_DATA: JSON.stringify(runtimeAuth(appliedAuthData)),
-  ...keylessEnvironment(appliedAuthData, app.isPackaged ? join(process.resourcesPath, 'runtime-adapters/keyless-fetch.cjs') : join(__dirname, 'keyless-fetch.cjs')),
-});
+const authEnvironment = () => {
+  if (providerProjectionUnsafe) throw new Error('provider:failed');
+  return {
+    ...network.environment(env),
+    DESKTOP_CRON_STATE: '1',
+    DESKTOP_CRON_SCOPE_DIR: undefined,
+    STEPCODE_DESKTOP_AUTH_PATH: env.STEPCODE_AUTH_PATH,
+    STEPCODE_DESKTOP_AUTH_DATA: JSON.stringify(runtimeAuth(appliedAuthData)),
+    ...keylessEnvironment(appliedAuthData, app.isPackaged ? join(process.resourcesPath, 'runtime-adapters/keyless-fetch.cjs') : join(__dirname, 'keyless-fetch.cjs')),
+  };
+};
 const searchWeb = createWebSearch(providerFetch, nativeStepSearch(nodePath, join(runtimeRoot, 'native-step-search.mjs'),
   join(runtimeRoot, 'step/dist/bundle/index.js'), dataRoot, () => ({ ...network.environment(env), DFSC_WEB_SEARCH_ROUTING: undefined })));
 const webSearchRuntimeReady = () => runtimeManifest.patches?.includes('desktop-web-search') === true;
@@ -852,17 +961,18 @@ const movedSessionEnvironment = () => ({
   STEP_PERMISSION_PRESET: 'ask',
   DESKTOP_CRON_SCOPE_DIR: join(app.getPath('userData'), 'cron-bindings'),
 });
-async function persistAuth(next: Record<string, unknown>) {
+async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) {
   speech.cancel();
   bvrBridge.invalidate();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
+    pluginHostProvider.invalidateAccount();
     pluginHosts.invalidateAccount();
     frontendAllowance.cancel();
     frontendBroker.forgetReads();
     frontendBroker.invalidate();
     pluginFrontendIpc?.closeInvalid();
   }
-  try { await vault.save(next); }
+  try { await vault.save(next, login); }
   catch (error) {
     await admin.stop();
     admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
@@ -878,6 +988,17 @@ const emit = (event: unknown) => {
   if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', rendererEvent);
   pluginWindows?.broadcast(message);
 };
+const localPluginWatch = new LocalPluginWatch(dataRoot, async (name, failed, current) => {
+  if (quitting || quitPending) return;
+  try {
+    if (!failed) {
+      while (capabilityGate.active) await capabilityGate.whenIdle();
+      if (!current() || quitting || quitPending || updateInstalling) return;
+      await capabilityGate.run(() => capabilityService.mutate({ action: 'marketplace-local', mode: 'reload', name }));
+    }
+  } catch { failed = true; }
+  if (current() && window && !window.isDestroyed()) window.webContents.send('runtime-event', { type: 'desktop_local_source_changed', name, failed });
+});
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
   (owner, attachment) => pastedText.accepts(owner, attachment));
@@ -944,7 +1065,13 @@ function cancelHistoryReading(owner: string, revision?: number) {
 function watchComposerWindow(view: BrowserWindow) {
   const contents = view.webContents, id = contents.id;
   rendererGenerations.set(id, 0);
+  const cancelSuggestion = () => {
+    for (const request of suggestionRequests.values()) if (request.senderId === id) request.controller.abort();
+  };
+  view.on('hide', cancelSuggestion);
+  view.on('minimize', cancelSuggestion);
   const reset = () => {
+    cancelSuggestion();
     const surface = view === window ? 'main' : 'mini';
     if (coldNavigations.get(surface)?.issuer.startsWith(`${id}:`)) detachColdNavigation(surface);
     if (view === window) { speech.cancel(); filePreviews.selectDropOwner(); }
@@ -967,6 +1094,7 @@ function watchComposerWindow(view: BrowserWindow) {
 const createdDrafts = new Map<string, string>();
 const creatingDrafts = new Set<string>();
 const miniMethods = new Set([
+  'promptSuggestion', 'cancelPromptSuggestion', 'dismissReplyPrediction',
   'snapshot', 'windowControl', 'miniChatState', 'miniChatPin', 'miniChatReturn', 'miniChatMainAction',
   'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore', 'setPasteRecovery',
   'beginSession', 'chooseSessionProject', 'createDraftSession', 'sessionStartup', 'navigateSession', 'sessionReading', 'cancelSessionReading', 'renameSession',
@@ -975,7 +1103,7 @@ const miniMethods = new Set([
   'chooseAttachments', 'importFile', 'importClipboardImage', 'importPastedText', 'discardPastedText', 'imageAction', 'saveDiagramSvg', 'copyText', 'linkPreview',
   'fileOpen', 'fileOpenOptions', 'browserOpenLink', 'artifactFiles', 'conversationImage', 'artifactAction', 'backgroundAgents',
   'updateState', 'summary', 'workflows', 'themeScene', 'themePoster', 'themeImage',
-  'customBackgroundState', 'customBackgroundImage',
+  'customBackgroundState', 'customBackgroundImage', 'pluginBackgroundImage', 'pluginBackgroundFailed', 'pluginBackgroundVisible',
 ]);
 const hookMethods = new Set(['hookSettings', 'hookSaveUser', 'hookPreviewProject', 'hookImportProject', 'hookSetEnabled',
   'hookPluginSettings', 'hookSetPluginEnabled', 'hookProgress', 'hookRuntimeSettings', 'hookRuntimePluginSettings', 'hookRuntimePanel',
@@ -1078,6 +1206,14 @@ function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   const queueWorker = runtimes.workers.get(event.runtimeId);
   if (queueWorker?.mobileProposal) return;
+  if (queueWorker && (event.type === 'agent_start' || event.type === 'desktop_exit'
+    || event.type === 'message_start' && event.message?.role === 'user')) predictedTurns.clear(queueWorker);
+  if (queueWorker?.state?.sessionId && !queueWorker.failed && !queueWorker.interrupted && !queueWorker.stopping
+    && ((event.type === 'agent_end' && !event.desktopRecoveryPending || event.desktopRecoverySettled) && !event.desktopReviewPending
+      || event.type === 'desktop_completion_review' && event.completed === true && !reviewActive(event.review))
+    && suggestionFlags(appliedAuthData).next) {
+    predictedTurns.finish(queueWorker, queueWorker.state.sessionId, suggestionTurn(queueWorker.messages));
+  }
   if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); pluginFrontendIpc?.closeInvalid(); }
   if (queueWorker) frontendAgent.event(queueWorker, event);
   notifications.handle(event);
@@ -1200,9 +1336,13 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   // This is a retention budget, never permission to speculatively start agents.
   idleLimit: () => process.platform === 'win32' && freemem() >= 3 * 1024 ** 3 ? 4 : 2,
   snapshotSettled: recycleSessionRuntimes,
+  stepPlan,
   initializeModel: async (worker, restoring) => {
     const history = restoring ? await worker.rpc.request('get_entries') : undefined;
-    const expected = history ? savedSessionModel(history.entries ?? [], history.leafId ?? null) : preferences.preferredModel;
+    let expected = history ? savedSessionModel(history.entries ?? [], history.leafId ?? null) : activeDefaultModel();
+    const current = worker.state?.model;
+    if (!expected && current && stepPlan() && isStepPreview(current))
+      expected = history ? current : defaultModelPreference(current, true);
     await restoreSelectedModel(worker, expected, preferences.language);
   },
   launch: worker => {
@@ -1411,7 +1551,7 @@ const bvrSettings = new BvrSettings(dataRoot, () => bvrBridge.invalidate());
 function acquirePluginRuntimeMutation() {
   if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
   settingsMutation = true;
-  return () => { settingsMutation = !capabilityService.runtimeAvailable; };
+  return () => { settingsMutation = !capabilityService.runtimeAvailable; flushBindingNotifications(); };
 }
 const remoteMaintenance = {
   maintenanceBlocker: (worker: SessionRuntime) => remote.maintenanceBlocker(worker),
@@ -1441,7 +1581,7 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
   root: dataRoot, pool: runtimes, gate: capabilityGate,
   recordName: 'removal-operation.json', mutationFailureUncertain: true,
   check: input => capabilityService.preflightRemoval(input),
-  mutate: (input, guard, checked) => capabilityService.remove(input, guard, checked),
+  mutate: (input, guard, checked, frontendProgress) => capabilityService.remove(input, guard, checked, frontendProgress),
   assertAvailable: () => {
     if (settingsMutation || speechSaving || undoBusy || transition || updateInstalling || quitting || quitPending
       || providerSettingsPending || providerApplyFailed || miniNavigation.busy) throw new Error('capability:busy');
@@ -1467,27 +1607,103 @@ const frontendAllowance = new AccountAllowanceService(() => appliedAuthData,
 const frontendAgent = new PluginFrontendAgent(runtimes);
 const frontendArtifacts = new PluginFrontendArtifacts(join(app.getPath('userData'), 'plugin-frontend-artifacts'));
 let frontendConsentPending = false;
-const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (binding, permission, description, signal) => {
-  if (!binding.current() || window.isDestroyed() || !window.isVisible()) return false;
+const pluginPolicies = new PluginPermissions(dataRoot, undefined, scope => sharedStepAccount(appliedAuthData, scope)
+  || scope.capability === 'model.text' && textChoices(appliedAuthData).some(({ target }) => target.accountId === scope.accountId
+    && target.channel === scope.channel && target.region === scope.region && target.model === scope.model));
+let backgroundOfferPending = false;
+const backgroundPresentation = (viewId: string) =>
+  !quitting && !quitPending && !settingsMutation && !updateInstalling && !capabilityGate.active
+    && window && !window.isDestroyed() && window.isVisible() && !window.isMinimized()
+    ? pluginSidebar?.visiblePresentation(viewId) : undefined;
+const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (binding, permission, description, signal, scope, advance) => {
+  if (!binding.current() || window.isDestroyed() || !backgroundAcceptance && !window.isVisible()) return false;
+  if (permission === backgroundPermission && !backgroundPresentation(binding.viewId)) throw new FrontendFailure('STALE_CONTEXT');
   if (frontendConsentPending) throw new FrontendFailure('BUSY');
   const zh = preferences.language === 'zh';
   const usage = permission.startsWith('model.')
     ? zh ? '这次调用可能计费；不会自动切换账号或渠道。' : 'This request may incur charges. The account and billing route will not change.'
     : permission.startsWith('account.')
-      ? zh ? '只读授权，不允许调用模型。保持同一安装、账户和工作区时可复用，直到撤销或退出。'
-        : 'Read only; no model calls. Reusable for this installation, account and workspace until revoked or Desktop exits.'
+      ? zh ? '只读授权，不允许调用模型。' : 'Read only; no model calls.'
       : zh ? '仅允许执行下方这一次操作。' : 'Allow only the operation shown below.';
   frontendConsentPending = true;
   try {
+    const remember = scope && (zh
+      ? `来源：${scope.caller === 'agent' ? 'Agent 交接' : '插件前端'}。持续允许覆盖此安装、工作区和账户下相同能力及模型的后续请求，包括页面自动发起的请求。`
+      : `Source: ${scope.caller === 'agent' ? 'Agent handoff' : 'plugin frontend'}. Continuing access includes automatic page requests for this installation, workspace, account, capability and model.`);
     const result = await dialog.showMessageBox(window, {
       type: 'question', title: zh ? '插件前端授权' : 'Plugin frontend permission',
       message: `${binding.label} (${binding.pluginId}/${binding.entry}) · ${permission}`,
-      detail: `${usage}\n\n${description}`,
-      buttons: zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0, signal,
+      detail: `${advance ? zh ? '仅申请权限。后续请求可能消耗额度。' : 'Permission only. Future requests may incur charges.' : usage}\n${remember ?? ''}\n${description}`,
+      buttons: advance ? zh ? ['取消', '本次运行允许', '允许并记住', '禁止'] : ['Cancel', 'Until quit', 'Always allow', 'Block']
+        : scope ? zh ? ['取消', '仅本次', '本次运行允许', '允许并记住', '禁止']
+        : ['Cancel', 'Allow once', 'Until quit', 'Always allow', 'Block']
+        : zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0, signal,
     });
+    if (advance) return (['cancel', 'session', 'allow', 'deny'] as const)[result.response] ?? 'cancel';
+    if (scope) return (['cancel', 'once', 'session', 'allow', 'deny'] as const)[result.response] ?? 'cancel';
     return result.response === 1;
   } finally { frontendConsentPending = false; }
 }, (binding, request) => {
+  if (request.permission === backgroundPermission) {
+    const source = binding.backgroundSource;
+    if (!source || !source.current()) throw new FrontendFailure('UNAVAILABLE');
+    const input = backgroundIntent(request.input);
+    const presentation = backgroundPresentation(binding.viewId);
+    const current = () => presentation && binding.current() && source.current()
+      && backgroundPresentation(binding.viewId) === presentation;
+    if (!current()) throw new FrontendFailure('STALE_CONTEXT');
+    const zh = preferences.language === 'zh';
+    if (input.operation === 'restore') {
+      if (!pluginBackground.owned(input.revision, source)) throw new FrontendFailure('STALE_CONTEXT');
+      return {
+        description: '',
+        prepareDescription: async () => {
+          if (!current() || !pluginBackground.owned(input.revision, source)) throw new FrontendFailure('STALE_CONTEXT');
+          return zh ? '停止此插件背景，恢复个人或主题背景。' : 'Stop this plugin background and restore your personal or theme background.';
+        },
+        invoke: async signal => {
+          signal.throwIfAborted();
+          if (!current() || !pluginBackground.owned(input.revision, source)) throw new FrontendFailure('STALE_CONTEXT');
+          pluginBackground.clear(state => state.revision === input.revision);
+          return { restored: true };
+        },
+      };
+    }
+    const kind = input.format === 'mp4' ? 'video' : 'image';
+    if (!permitsPluginBackground(kind)) throw new FrontendFailure('UNAVAILABLE');
+    if (backgroundOfferPending) throw new FrontendFailure('BUSY');
+    const previous = backgroundState, theme = preferences.theme;
+    const unchanged = () => current() && backgroundState === previous && preferences.theme === theme && permitsPluginBackground(kind);
+    let candidate: Awaited<ReturnType<typeof snapshotBackground>> | undefined;
+    let disposed = false;
+    backgroundOfferPending = true;
+    return {
+      description: '',
+      prepareDescription: signal => pluginBackground.track((async () => {
+        const captured = await snapshotBackground(source.claim(input.offer), input, app.getPath('userData'), decodeThemeImage, signal);
+        if (disposed || signal.aborted || !unchanged()) {
+          await captured.dispose();
+          throw new FrontendFailure('STALE_CONTEXT');
+        }
+        candidate = captured;
+        const details = `${input.title}\n${input.format.toUpperCase()} · ${(captured.size / 1048576).toFixed(2)} MiB`;
+        return zh ? `将以下插件素材暂时设为工作区和 MiniChat 背景？\n${details}\n原有个人背景不会修改。`
+          : `Use this plugin asset as the temporary workspace and MiniChat background?\n${details}\nYour personal background will not be changed.`;
+      })()),
+      invoke: async signal => {
+        signal.throwIfAborted();
+        if (!candidate || !unchanged()) throw new FrontendFailure('STALE_CONTEXT');
+        const accepted = candidate;
+        candidate = undefined;
+        return { revision: pluginBackground.set(source, input.title, accepted, previous.options) };
+      },
+      dispose: () => {
+        disposed = true;
+        backgroundOfferPending = false;
+        if (candidate) pluginBackground.track(candidate.dispose());
+      },
+    };
+  }
   if (request.permission === 'agent.frontend') {
     const result = frontendResult(request.input);
     const respond = frontendBroker.response(binding.viewId, result.job, result.artifact);
@@ -1517,10 +1733,59 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
       return result.canceled ? [] : result.filePaths;
     });
   return frontendAccountOperation(request, pluginHostAccount(appliedAuthData), runtimes.active,
-    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId);
-});
+    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId, () => appliedAuthData);
+}, pluginPolicies, () => emit({ type: 'desktop_plugin_permissions_changed' }));
 
-function frontendAttachment(target: { pluginId: string; instance: string; fingerprint: string },
+async function frontendBindings(binding: FrontendBinding, input: unknown, current: () => boolean):
+  Promise<import('../src/plugin-frontend-capabilities.mjs').FrontendReply> {
+  const ref = binding.ref;
+  const available = () => current() && !quitting && !quitPending && !settingsMutation && !speechSaving
+    && !capabilityGate.active && !updateInstalling && !transition && !undoBusy && !officialAccountChanging;
+  if (!ref || !available()) return { ok: false, error: 'STALE_CONTEXT' };
+  try {
+    const owner = capabilityService.frontendOwner(ref);
+    if (owner.instance !== binding.instance || owner.fingerprint !== binding.fingerprint
+      || owner.pluginId !== binding.pluginId) return { ok: false, error: 'STALE_CONTEXT' };
+    const settings = await capabilityService.hostSettings({ ref }, undefined, true);
+    if (!available()) return { ok: false, error: 'STALE_CONTEXT' };
+    if (input === undefined) return { ok: true, value: bindingProjection(settings) };
+    const proposal = bindingProposal(settings, input);
+    if (frontendConsentPending || window.isDestroyed() || !backgroundAcceptance && !window.isVisible()) return { ok: false, error: 'BUSY' };
+    const zh = preferences.language === 'zh';
+    frontendConsentPending = true;
+    try {
+      const result = await dialog.showMessageBox(window, {
+        type: 'question', message: zh ? '允许插件更改模型来源？' : 'Allow plugin to change model sources?',
+        detail: [`${binding.pluginId} / ${binding.entry}`, proposal.mode,
+          ...(proposal.accountTicket ? [`Step ${settings.account?.channel} · ${settings.account?.region}`] : []),
+          ...Object.entries(proposal.models ?? {}).map(([capability, model]) => {
+            const option = settings.textChoices?.find(c => c.selector === model);
+            return `${capability}: ${option ? textOptionLabel(option, zh) : model}`;
+          }),
+          ...(proposal.independentCapabilities ?? []).map(id => `${id}: ${zh ? '独立配置' : 'Independent'}`),
+          zh ? '可能改变后续数据去向与计费。仅保存配置，不授予权限，不自动重启。'
+            : 'Future data destinations and billing may change. Saves only, without granting access or restarting.'].join('\n'),
+        buttons: zh ? ['取消', '保存配置'] : ['Cancel', 'Save settings'], defaultId: 0, cancelId: 0,
+      });
+      if (result.response !== 1) return { ok: false, error: 'DENIED' };
+    } finally { frontendConsentPending = false; }
+    if (!available()) return { ok: false, error: 'STALE_CONTEXT' };
+    const release = acquirePluginRuntimeMutation();
+    try {
+      await guardIdle({ stopHost: false });
+      if (!current()) return { ok: false, error: 'STALE_CONTEXT' };
+      const saved = await capabilityService.hostSettings({ ref }, proposal, true, current);
+      return current() ? { ok: true, value: bindingProjection(saved) } : { ok: false, error: 'STALE_CONTEXT' };
+    } finally { release(); await pluginHosts.resumeDeferred(); }
+  } catch (error) {
+    const message = String(error);
+    return { ok: false, error: message.includes('stale-configuration') ? 'CONFLICT'
+      : message.includes('invalid') || message.includes('INVALID_REQUEST') ? 'INVALID_REQUEST'
+      : message.includes('incomplete') || message.includes('committed-unverified') ? 'INCOMPLETE' : 'UNAVAILABLE' };
+  }
+}
+
+function frontendAttachment(ref: string, target: { pluginId: string; instance: string; fingerprint: string; backgroundSource?: BackgroundSource },
   entry: string, label: string, declaration: FrontendCapabilities | undefined): FrontendAttachment | undefined {
   const bridge = pluginFrontendIpc;
   if (!bridge || !declaration) return;
@@ -1537,7 +1802,10 @@ function frontendAttachment(target: { pluginId: string; instance: string; finger
     && credential === appliedAuthData.step && (!account || !!pluginHostAccount(appliedAuthData));
   return (id, contents, address) => {
     if (!current()) throw new Error('capability:stale');
-    const binding: FrontendBinding = { ...target, viewId: id, entry, label, declaration, current, emit: () => {},
+    const binding: FrontendBinding = { pluginId: target.pluginId, instance: target.instance, fingerprint: target.fingerprint,
+      backgroundSource: target.backgroundSource, ref, viewId: id, entry, label, declaration, current, emit: () => {},
+      textChoices: () => textChoices(appliedAuthData),
+      workspace: cwd ? pathKey(cwd) : undefined,
       ...(account && { readScope: { accountId: account.binding.id,
         channel: account.binding.channel, region: account.binding.region, workspace: cwd ? pathKey(cwd) : '' } }) };
     bridge.attach(id, contents, address, binding);
@@ -1607,25 +1875,28 @@ async function openFrontendForAgent(source: SessionRuntime, data: Record<string,
   let id: string | undefined;
   if (webui) {
     const target = await capabilityService.webuiOpen(pkg.ref);
-    const attach = frontendAttachment(target, 'webui', label, target.host);
+    const attach = frontendAttachment(pkg.ref, target, 'managed:webui', label, target.host);
     if (!current() || !attach) throw new Error('The managed frontend changed');
     id = (await dock.openWebui(context, target, current, WebContentsView,
       { preload: join(__dirname, 'plugin-frontend-preload.cjs'), attach })).activeId;
   } else {
     const target = await capabilityService.frontendTarget(pkg.ref, data.entry);
-    const attach = frontendAttachment(target, data.entry, label, target.entry.host);
+    const attach = frontendAttachment(pkg.ref, target, `static:${data.entry}`, label, target.entry.host);
     if (!current() || !attach || !pluginFrontends) throw new Error('The package frontend changed');
     await pluginFrontends.open(target, 'sidebar', window, current, dock.sidebar(context), attach);
     id = dock.snapshot().activeId;
   }
   const view = id && frontendBroker.lookup(id);
   if (!id || !current() || !view || view.binding.pluginId !== plugin.id
-    || view.binding.entry !== data.entry || view.binding.instance !== pkg.installationId)
+    || view.binding.entry !== (webui ? 'managed:webui' : `static:${data.entry}`) || view.binding.instance !== pkg.installationId)
     throw new Error('The bound frontend is no longer available');
   emit({ type: 'desktop_plugin_frontend_reveal', owner: dock.snapshot().owner, id });
   return frontendBroker.present(id, { id: randomUUID(), status: data.operation, fields }, signal);
 }
 const pluginHosts = new PluginHostLauncher({ root: dataRoot, pool: runtimes, capabilities: capabilityService,
+  policies: pluginPolicies,
+  background: worker => !!(worker.cronGated || hasScheduledCron(worker.cron) || worker.backgroundActive
+    || worker.remoteAttached || externallyOwned(worker) || worker.launch?.goal?.status === 'active'),
   provider: pluginHostProvider,
   language: () => preferences.language,
   available: () => runtimeManifest.patches?.includes('desktop-plugin-host-launch') === true
@@ -1825,7 +2096,8 @@ async function submitMobileTurn(worker: SessionRuntime, id: string, cwd: string,
         const { models } = await rpc.request('get_available_models', {}, 5000);
         await recheck(); validate(options.expectedPlan);
         if (providerApplyFailed) return 'model-unavailable';
-        const choice = mobileModelSelection(providerModelNames(models, appliedAuthData), options.model);
+        const available = providerModelNames(models, appliedAuthData);
+        const choice = mobileModelSelection(stepPlan() ? available.filter(model => !isStepPreview(model)) : available, options.model);
         if (!choice) return 'model-unavailable';
         if (worker.state?.model?.provider !== choice.model.provider || worker.state.model.id !== choice.model.id)
           bvrBridge.detach(worker);
@@ -1966,7 +2238,7 @@ const webRemote = new WebRemoteServer({
     const options = await admin.request('session_options', { cwd: cwd ?? app.getPath('documents') }, 9500);
     if (auth !== appliedAuthData || providerApplyFailed) throw new Error('Provider configuration changed');
     const models = providerModelNames(options.models, auth);
-    const defaultModel = id ? undefined : preferredModel(models, preferences.preferredModel, options.model);
+    const defaultModel = id ? undefined : preferredModel(models, activeDefaultModel(), options.model);
     const model = models.find(item => item.provider === defaultModel?.provider && item.id === defaultModel.id);
     const current = mobileModelChoice(model, model?.thinkingServiceDefault ? undefined : options.thinkingLevel);
     return resident() ?? { models, current };
@@ -2258,6 +2530,25 @@ const externalConnectors = new ExternalConnectorGateway(externalRoot, {
 function externallyOwned(worker: SessionRuntime) {
   return externalPreparing.has(worker) || externalTasks.retains(worker);
 }
+const runtimeTasks = new RuntimeTasks(runtimes, externallyOwned,
+  () => runtimeManifest.patches?.includes('desktop-background-task-rpc-v1') === true,
+  () => transition || settingsMutation || undoBusy || quitting || quitPending || updateInstalling || capabilityGate.active,
+  () => process.platform === 'win32' && runtimeManifest.patches?.includes('desktop-cli-task-jobs-v1') === true);
+function providerUpdate(): ProviderUpdate {
+  const status = providerApplyFailed ? 'failed' : !providerSettingsPending ? 'applied'
+    : providerApplication ? 'applying' : 'waiting';
+  const blockers: RuntimeBlocker[] = status === 'failed' ? [{ reason: 'failed' }] : [];
+  if (status === 'waiting') {
+    for (const worker of runtimes.workers.values())
+      blockers.push(...runtimeBlockers(runtimes, worker, externallyOwned(worker)));
+    for (const blocker of providerWait) {
+      const worker = blocker.runtimeId && runtimes.workers.get(blocker.runtimeId);
+      if (!blocker.runtimeId || (worker && worker.state?.sessionId === blocker.sessionId)) blockers.push(blocker);
+    }
+    if (!blockers.length) blockers.push({ reason: 'operation' });
+  }
+  return { status, savedVersion: savedProviderVersion, appliedVersion: appliedProviderVersion, projectedVersion, impact: providerImpact, blockers };
+}
 const sessionOwnedCron = runtimeManifest.patches?.includes('desktop-cron-session-ownership-v1') === true;
 const backgroundAgents = new BackgroundAgents(runtimes.workers,
   () => transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending,
@@ -2401,8 +2692,8 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
     throw new Error('The reviewed Cron schedule is no longer available');
   if (settingsMutation) throw new Error('capability:busy');
   // Recovery is explicitly confirmed and starts gated, without changing the viewed chat.
-  const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
-    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, plan.sessionPath);
+  const worker = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
+    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
   const rpc = worker.rpc;
   let activated = false;
   try {
@@ -2550,8 +2841,9 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
   new SessionAttachmentExports(join(app.getPath('userData'), 'cache', 'session-attachment-exports')),
   (worker, url) => {
     if (quitting || !browser) throw new Error('Desktop browser is unavailable');
-    if (sharedTabOnly(localPreviewRuns.get(worker))) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
-    return browser.openPreview(browserOwner(undefined, worker), url);
+    const run = localPreviewRuns.get(worker);
+    if (sharedTabOnly(run)) throw new Error('This turn was authorized for the shared tab only. Do not open a replacement page.');
+    return browser.openPreview(browserOwner(undefined, worker), url, run ? () => { run.stoppedByUser = true; } : undefined);
   }, async (worker, raw, signal) => {
     const owner = browserOwner(undefined, worker);
     const run = localPreviewRuns.get(worker);
@@ -2591,20 +2883,16 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
       await tabs.profilesReady;
       scope.signedIn = tabs.profiles.usesAgentProfile(scope.site);
     }
-    const owned = scope.kind === 'local' && run && !run.stoppedByUser && worker.permissionPreset === 'full-access'
-      && await worker.rpc.ownsPreviewListener?.(Number(new URL(target.url).port || 80), run.startedAt, signal,
-        process.platform === 'darwin' ? join(app.isPackaged ? process.resourcesPath : __dirname, 'macos-runtime/preview-listener') : undefined);
     requireLocalRun();
     const zh = preferences.language === 'zh';
-    if (scope.kind === 'local' && (!owned || run?.stoppedByUser || worker.permissionPreset !== 'full-access')) {
+    if (scope.kind === 'local' && !autoApproveLocalPreview(worker.permissionPreset, run)) {
       const { origin } = scope;
       const approved = await runtimes.confirm(worker, zh ? '允许 Playwright 验收本地预览？' : 'Allow Playwright to test this local preview?',
         zh ? `本轮仅可操作当前会话中 ${origin} 的隔离测试预览，包括填写和提交测试表单。不会读取其他标签的登录状态，也不会切到前台。你可以随时停止。`
           : `This turn may control only an isolated ${origin} test preview in this conversation, including filling and submitting test forms. Other tabs and their sign-ins are not accessible. It will not take foreground focus. You can stop it at any time.`, signal);
       if (!approved) throw new Error('Playwright preview was not approved');
     }
-    if (scope.kind === 'public' && (run?.stoppedByUser || (run?.publicSite !== scope.site
-      && (run?.publicSite || worker.permissionPreset !== 'full-access')))) {
+    if (scope.kind === 'public' && !autoApprovePublicSite(worker.permissionPreset, run, scope)) {
       const approved = await runtimes.confirm(worker, zh ? '允许 Agent 浏览此网站？' : 'Allow the agent to browse this site?',
         scope.signedIn
           ? (zh ? `本轮按站点预设使用 Agent 专用资料查看 ${scope.site}。不会使用「我的浏览器」，也不会代你填写或提交。`
@@ -2629,7 +2917,7 @@ const collaboration: SessionCollaboration = new SessionCollaboration(runtimes, j
     return { content: [{ type: 'text', text: `Playwright connected to the original preview tab at ${new URL(preview.url).origin}. The Browser panel reveals it once per turn in this conversation. Use snapshot before clicking.` }] };
   },
   { ready: webSearchReady, search: (query, signal) => searchWeb(webSearchRuntimeReady() ? authData : {}, query, signal) },
-  localSessionSources, openFrontendForAgent);
+  localSessionSources, openFrontendForAgent, worker => localPreviewRuns.get(worker));
 function recycleSessionRuntimes() {
   if (settingsMutation || transition && !sessionNavigation.busy) return;
   void runtimes.recycle(worker => settingsMutation || sessionNavigation.pending(worker.state?.sessionId))
@@ -2942,8 +3230,11 @@ async function prepareRemoteWorker(sessionId: string | undefined, workspace: str
     // Preparing never activates the worker or consumes the local composer draft.
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
-    const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd,
-      { ...authEnvironment(), ...movedSessionEnvironment() }, sessionPath, undefined, false, undefined, mobileProposal);
+    const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
+    const environment = { ...authEnvironment(), ...movedSessionEnvironment() };
+    const worker = sessionId && sessionPath
+      ? await runtimes.prepareSaved(nodePath, entry, cwd, environment, { id: sessionId, path: sessionPath }, false, mobileProposal)
+      : await runtimes.prepare(nodePath, entry, cwd, environment, undefined, undefined, false, undefined, mobileProposal);
     if ((sessionId && worker.state?.sessionId !== sessionId) || worker.permissionPreset !== 'ask') {
       await runtimes.remove(worker);
       throw new Error('Could not verify the Remote session identity and Ask policy');
@@ -2968,7 +3259,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
   }
   if (draft) worker = undefined;
   if (refresh && worker?.status === 'connected' && !worker.mutating) await runtimes.read(worker);
-  const sessions = refresh ? await listSessions() : cachedSessions();
+  const sessions = refresh && !providerProjectionUnsafe ? await listSessions() : cachedSessions();
   const runtimeSummaries = runtimes.summaries();
   const task = worker?.state?.sessionId ? await taskWorkspaces.find(worker.state.sessionId, worker.cwd).catch(() => undefined) : undefined;
   const projectPath = draft ? draft.workspace : worker
@@ -2982,13 +3273,18 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     firstRun: { required: firstRun.required },
     quitReview: quitReview.state,
     runtimeExecution: surface === 'main' ? runtimeExecution?.snapshot() : undefined,
-    statusAccount: statusAccount(appliedAuthData),
+    statusAccount: statusAccount(appliedAuthData), suggestions: suggestionFlags(appliedAuthData),
+    suggestionRound: worker?.state?.sessionId && !worker.state.isStreaming
+      ? predictedTurns.snapshot(worker, worker.state.sessionId, worker.messages,
+        selectedRuntime(surface) === worker.id && !selectedDraft(surface) && worker.status === 'connected'
+        && !worker.failed && !worker.interrupted && !worker.stopping && !worker.runActive && !worker.busy
+        && !worker.mobileProposal && !worker.state.isCompacting && !reviewActive(worker.launch?.review)) : undefined,
     browserOwner: surface === 'main' ? browserOwner(draft, worker) : undefined,
     startupWorkspaceIssue: surface === 'main' && !draft && !worker ? startupWorkspaceIssue : undefined,
     preferences: { ...preferences, workspace: draft ? draft.workspace : worker?.cwd ?? preferences.workspace }, projectPath, themePacks: themePacks.packs,
     draftTaskWorkspace: surface === 'main' && draft?.workspace ? Boolean(draft.isolatedTask) : undefined,
     taskWorkspace: surface === 'main' && task ? { project: task.project, path: task.path, branch: task.branch } : undefined,
-    customBackground: backgroundState, providerSettingsPending, providerApplyFailed,
+    customBackground: backgroundState, providerSettingsPending, providerApplyFailed, providerUpdate: providerUpdate(),
     status: draft ? 'ready' : worker?.status ?? status, draftId: draft?.id, runtimeId: worker?.id, runtimeStartupTiming: draft ? undefined : worker?.startupTiming, runtimes: runtimeSummaries, unreadSessionIds: [...runtimes.unreadSessionIds],
     state: draft ? { isStreaming: false, ...draftModelState(draft) }
       : worker?.state ? { ...worker.state, desktopStartup: worker.startup, modelAvailabilityIssue: worker.modelUnavailable,
@@ -3007,7 +3303,7 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     independent: !projectPath,
   };
 }
-async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean; previewRemotePause?: boolean } = {}) {
+async function guardIdle(options: { stopHost?: boolean; resources?: boolean; allowWaitingCron?: boolean; stateTimeout?: number; verifyState?: boolean; verifyConnectedState?: boolean; previewRemotePause?: boolean } = {}) {
   if (transition) throw new Error('Workspace operation in progress');
   if ([...runtimes.workers.values()].some(externallyOwned)) throw new Error('Stop external tasks before changing shared settings');
   if (options.verifyState) return runtimes.assertUpdateIdle([]);
@@ -3015,59 +3311,124 @@ async function guardIdle(options: { stopHost?: boolean; resources?: boolean; all
   await runtimes.assertAllIdle({ ...options,
     ...(options.stopHost === false ? { allowRemote: true, resources: true } : {}) });
 }
-function canApplyProviders() {
+function canApplyProviders(retry = false) {
   return !quitting && !quitPending && !updateInstalling && !miniNavigation.busy && !deletingArchived
-    && !speechSaving && capabilityService.available && !capabilityGate.active && !providerApplyFailed && !transition && !undoBusy && !runtimes.running && !admin.hasPendingRequests
+    && !speechSaving && capabilityService.available && !capabilityGate.active && (!providerApplyFailed || retry) && !transition && !undoBusy && !runtimes.running && !admin.hasPendingRequests
+    && !providerTestController && !discoveringProviders && !runtimes.hasUnreleasedTransports
     && [...runtimes.workers.values()].every(worker => worker.status !== 'connecting'
       && !worker.operations && !worker.mutating && !worker.stopping && !worker.remoteAttached && !externallyOwned(worker));
 }
-function applyProviderSettings(): Promise<void> {
+function applyProviderSettings(commitSensitive?: () => Promise<void>, retry = false): Promise<void> {
   if (providerApplication) return providerApplication;
-  if (!providerSettingsPending || !canApplyProviders()) return Promise.resolve();
+  if ((!providerSettingsPending && !commitSensitive) || !canApplyProviders(retry)) return Promise.resolve();
   const alreadyMutating = settingsMutation;
   settingsMutation = true;
-  providerApplication = performProviderSettings().catch(error => {
+  let committed = !commitSensitive;
+  providerApplication = performProviderSettings(commitSensitive && (async () => {
+    await commitSensitive();
+    committed = true;
+  }), retry).catch(error => {
+    if (!committed) throw error;
     providerApplyFailed = true;
     void crashLog.record('provider-settings-apply', error);
     emit({ type: 'desktop_sessions_changed' });
     emit({ type: 'desktop_error', message: preferences.language === 'en'
-      ? 'Provider settings were saved, but could not be applied. Restart the app to retry.'
-      : '供应商配置已保存，但应用失败，请重启软件后重试。' });
+      ? 'Provider settings were saved, but could not be applied. Retry in Background Tasks.'
+      : '供应商配置已保存，但应用失败，请在后台任务中重试。' });
   }).finally(async () => {
     settingsMutation = alreadyMutating || !capabilityService.runtimeAvailable; providerApplication = undefined;
     await pluginHosts.resumeDeferred();
   });
   return providerApplication;
 }
-async function performProviderSettings() {
-  if (!providerSettingsPending || !canApplyProviders()) return;
+async function performProviderSettings(commitSensitive?: () => Promise<void>, retry = false) {
+  if ((!providerSettingsPending && !commitSensitive) || !canApplyProviders(retry)) return;
+  const continuing = !commitSensitive && projectedVersion === savedProviderVersion;
+  const additive = continuing || (!commitSensitive && (additiveRecoveryVersion === savedProviderVersion
+    || isAdditiveModelCatalog(appliedAuthData, authData)));
+  const deferred = new Map<SessionRuntime, RuntimeBlocker>();
+  const hosts = [...runtimes.workers.values()].map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId }));
+  const current = () => hosts.length === runtimes.workers.size && hosts.every(({ worker, rpc, sessionId }) =>
+    runtimes.workers.get(worker.id) === worker && worker.rpc === rpc && worker.state?.sessionId === sessionId);
   // Native state can still report background commands even when Desktop
   // observes an idle turn. A failed preflight leaves the saved change pending.
-  try { await guardIdle({ stateTimeout: 2000 }); }
-  catch { return; }
-  if (!canApplyProviders()) return;
+  try {
+    if (hosts.some(({ worker }) => worker.status === 'connected')
+      && !runtimeManifest.patches?.includes('desktop-background-command-state'))
+      throw new BackgroundCommandStateError('Background command state unavailable');
+    await guardIdle({ stateTimeout: 2000, stopHost: !additive, verifyConnectedState: true });
+    if (additive) {
+      for (const worker of runtimes.workers.values()) {
+        if (continuing && !previousCatalogVersions.has(worker.rpc) && !worker.providerRecoveryPending) continue;
+        try { await runtimes.assertIdle(worker, { stopHost: true, stateTimeout: 2000, verifyState: worker.status === 'connected' }); }
+        catch (error) {
+          if (!(error instanceof BackgroundCommandsRunningError)) throw error;
+          deferred.set(worker, { runtimeId: worker.id, sessionId: worker.state?.sessionId, reason: 'command', count: error.count });
+        }
+      }
+    }
+  }
+  catch (error) {
+    if (commitSensitive) throw new Error('provider:requires-idle');
+    const blocker: RuntimeBlocker = error instanceof BackgroundCommandsRunningError
+      ? { ...error.owner, reason: 'command', count: error.count }
+      : { ...(error instanceof BackgroundCommandStateError ? error.owner : {}), reason: 'unknown' };
+    const changed = JSON.stringify(providerWait) !== JSON.stringify([blocker]);
+    providerWait = [blocker];
+    if (changed) emit({ type: 'desktop_sessions_changed' });
+    return;
+  }
+  if (!current() || !canApplyProviders(retry)) return;
+  const workers = [...runtimes.workers.values()].filter(worker =>
+    !deferred.has(worker) && (!continuing || previousCatalogVersions.has(worker.rpc) || worker.providerRecoveryPending)
+    && (worker.status === 'connected' || worker.modelUnavailable || worker.providerRecoveryPending));
+  if (continuing && !workers.length && deferred.size) {
+    const waiting = [...deferred.values()];
+    if (JSON.stringify(providerWait) !== JSON.stringify(waiting)) {
+      providerWait = waiting;
+      emit({ type: 'desktop_sessions_changed' });
+    }
+    return;
+  }
   await capabilityService.recover();
-  const workers = [...runtimes.workers.values()];
   for (const worker of workers) {
-    if (worker.status !== 'connected' && !worker.modelUnavailable) continue;
     const validation = validateRuntimeWorkspace(worker.cwd, worker.state?.sessionFile, worker.state?.sessionId);
     if (validation) await validation;
   }
-  if (!canApplyProviders()) return;
+  if (!current() || !canApplyProviders(retry)) return;
   const drafts = new Map<string, { surface: Surface; draft: NonNullable<typeof sessionDraft> }>();
-  for (const surface of ['main', 'mini'] as const) {
+  for (const surface of continuing ? [] : ['main', 'mini'] as const) {
     const draft = selectedDraft(surface);
     if (draft && !drafts.has(draft.id)) drafts.set(draft.id, { surface, draft });
   }
+  // Revocations cannot join the deferred queue: commit only after every
+  // preflight, under the same exclusion as projection and host replacement.
+  if (commitSensitive) {
+    try { await guardIdle({ stateTimeout: 2000, verifyConnectedState: true }); }
+    catch { throw new Error('provider:requires-idle'); }
+    if (!current() || !canApplyProviders(retry)) throw new Error('provider:requires-idle');
+    await commitSensitive();
+    providerProjectionUnsafe = true;
+  }
   try {
-  await projectProviders(dataRoot, authData);
-  appliedAuthData = authData;
-  await admin.stop();
-  admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+  if (!continuing) {
+    if (additive) additiveRecoveryVersion = savedProviderVersion;
+    await projectProviders(dataRoot, authData);
+    predictedTurns.reset(predictionScope(authData));
+    appliedAuthData = authData;
+    providerProjectionUnsafe = false;
+    await admin.stop();
+    admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+    for (const worker of deferred.keys()) {
+      if (!previousCatalogVersions.has(worker.rpc))
+        previousCatalogVersions.set(worker.rpc, projectedVersion ?? appliedProviderVersion);
+    }
+  }
   for (const worker of workers) {
-    if (worker.status !== 'connected' && !worker.modelUnavailable) continue;
+    const oldTransport = worker.rpc;
     await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment(),
       { allowUnavailableModel: true });
+    previousCatalogVersions.delete(oldTransport);
     if (worker.pendingModel && !worker.models.some(m => m.provider === worker.pendingModel?.model.provider && m.id === worker.pendingModel?.model.id))
       worker.pendingModel = undefined;
   }
@@ -3086,15 +3447,28 @@ async function performProviderSettings() {
       selectDraft(surface, refreshed);
     }
   }
-  providerSettingsPending = false;
+  for (const worker of workers) worker.providerRecoveryPending = false;
+  additiveRecoveryVersion = undefined;
+  providerApplyFailed = false;
+  providerSettingsPending = deferred.size > 0;
+  providerWait = [...deferred.values()];
+  projectedVersion = deferred.size ? savedProviderVersion : undefined;
+  if (!deferred.size) appliedProviderVersion = savedProviderVersion;
   emit({ type: 'desktop_sessions_changed' });
   } catch (error) {
     // A partial refresh must never leave old and new configurations runnable together.
-    sessionDraft = undefined;
-    miniView.draft = undefined;
-    await runtimes.suspend(workers);
+    for (const { surface, draft } of drafts.values()) selectDraft(surface, draft);
+    for (const worker of workers) {
+      if (runtimes.workers.get(worker.id) !== worker) continue;
+      worker.providerRecoveryPending = true;
+      if (worker.status !== 'connected' || worker.operations || worker.mutating || externallyOwned(worker)) continue;
+      // A late command or an unverifiable host must survive even a failed rollout.
+      try { await runtimes.assertIdle(worker, { stopHost: true, verifyState: true, stateTimeout: 2000 }); }
+      catch { continue; }
+      if (!worker.operations && !worker.mutating && !externallyOwned(worker)) await runtimes.suspend([worker]);
+    }
     await admin.stop();
-    admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
+    if (!providerProjectionUnsafe) admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
     emit({ type: 'desktop_sessions_changed' });
     throw error;
   }
@@ -3145,9 +3519,10 @@ async function sessionReading(id: string, owner: string, revision?: number): Pro
     }, JSON.stringify([file.dev, file.ino, file.size, file.mtimeMs, file.ctimeMs]));
     return historyReadingOwners.get(owner) === token ? value : null;
   }
-  const history = await admin.request('session_history', { sessionId: id, sessionPath: target.path });
+  const history = await admin.request('session_history', { sessionId: id, sessionPath: target.path, cwd: target.cwd });
   if (historyReadingOwners.get(owner) !== token) return null;
   if (!history || history.sessionId !== id) return null;
+  if (history.unavailable) return { sessionId: id, unavailable: history.unavailable };
   const messages = sessionTranscript(history.entries, history.leafId);
   const [decorated, record] = await Promise.all([
     decorateSessionMessages(id, target.cwd, messages), modelSelections.load(id),
@@ -3246,8 +3621,9 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     }
     if (!opening) {
       opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
-        : runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) }, target.path, undefined, true))
+        : runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
+          { id, path: target.path }, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
           return worker;
@@ -3353,7 +3729,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
     if (directory && preferences.workspaceSourceFolders?.[pathKey(selected!)] && pathKey(cwd) !== pathKey(directory))
       throw new WorkspaceDirectoryError(directory, preferences.language);
     const options = await admin.request('session_options', { cwd });
-    options.model = preferredModel(options.models, preferences.preferredModel, options.model);
+    options.model = preferredModel(options.models, activeDefaultModel(), options.model);
     if (!options.model?.thinkingLevels?.includes(options.thinkingLevel))
       options.thinkingLevel = options.model?.thinkingLevels?.[0];
     const next: NonNullable<typeof sessionDraft> = { id: previous?.id ?? randomUUID(), workspace: selected, ...options,
@@ -3364,7 +3740,7 @@ async function beginSession(workspace?: string, surface: Surface = 'main', resum
       next.taskCandidate = previous.taskCandidate;
     }
     const selectedModel = previous?.modelChanged
-      ? preferredModel(options.models, modelPreference(previous.model)) : undefined;
+      ? preferredModel(options.models, defaultModelPreference(modelPreference(previous.model), stepPlan())) : undefined;
     if (selectedModel) {
       Object.assign(next, { model: selectedModel, modelChanged: true });
       if (!selectedModel.thinkingLevels?.includes(next.thinkingLevel!))
@@ -3456,8 +3832,30 @@ async function gitTargetIdle(cwd: string) {
   return !same.some(Boolean);
 }
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
+let routingCatalog: { account: string; models: Model[] } | undefined;
+function currentRoutingModels() {
+  return routingCatalog?.account === pluginHostAccount(authData)?.binding.id ? routingCatalog?.models : undefined;
+}
+async function readRoutingSettings() {
+  const account = pluginHostAccount(authData)?.binding.id;
+  if (!account || officialAccountChanging || account !== pluginHostAccount(appliedAuthData)?.binding.id)
+    return modelServicesSettings(authData);
+  let models = sessionDraft?.models ?? runtimes.active?.models ?? [];
+  if (!models.some(m => m.provider === 'step' && !m.catalogFallback)) {
+    try {
+      const cwd = sessionDraft?.workspace ?? runtimes.active?.cwd ?? app.getPath('documents');
+      models = (await admin.request('session_options', { cwd }, 9500)).models;
+    } catch { /* Keep any catalog already loaded for this account. */ }
+  }
+  if (officialAccountChanging || account !== pluginHostAccount(authData)?.binding.id)
+    throw new Error('model-services:stale');
+  const step = models.filter(m => m.provider === 'step' && !m.catalogFallback);
+  if (step.length) routingCatalog = { account, models: step };
+  return modelServicesSettings(authData, currentRoutingModels());
+}
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
-  { hookAdminCurrent = () => true, configuringTask, cold }: {
+  { hookAdminCurrent = () => true, taskCurrent = () => false, configuringTask, cold }: {
+    taskCurrent?: () => boolean;
     hookAdminCurrent?: () => boolean; configuringTask?: SessionRuntime;
     cold?: { valid: () => boolean; dispatched: () => void };
   } = {}) {
@@ -4325,32 +4723,89 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error('Session changed');
       return result;
     }
+    case 'runtimeTasks': {
+      if (surface !== 'main') throw new Error('task:unavailable');
+      const sessions = await runtimeTasks.sessions();
+      for (const session of sessions) {
+        const worker = runtimes.workers.get(session.runtimeId);
+        if (worker?.status === 'connected' && worker.state?.sessionId === session.sessionId && !providerApplyFailed)
+          session.providerVersion = previousCatalogVersions.get(worker.rpc) ?? projectedVersion ?? appliedProviderVersion;
+      }
+      return { sessions, provider: providerUpdate(), services: capabilityService.managedTasks() };
+    }
+    case 'managedTaskAction': {
+      if (surface !== 'main' || quitting || quitPending || settingsMutation || updateInstalling || capabilityGate.active
+        || args.length !== 2 || typeof args[0] !== 'string' || !/^[0-9a-f-]{36}$/.test(args[0])
+        || !['stop', 'restart'].includes(args[1])) throw new Error('task:unavailable');
+      try { await capabilityService.managedTaskAction(args[0], args[1], taskCurrent); }
+      catch { throw new Error('task:unavailable'); }
+      return;
+    }
+    case 'runtimeTaskAction': {
+      if (surface !== 'main') throw new Error('task:unavailable');
+      return runtimeTasks.act(args[0], args[1], taskCurrent);
+    }
+    case 'retryProviderSettings': {
+      if (surface !== 'main' || settingsMutation || transition || quitting || quitPending || undoBusy || capabilityGate.active)
+        throw new Error('provider:pending');
+      if (providerSettingsPending) {
+        await applyProviderSettings(undefined, true);
+      }
+      return snapshot();
+    }
     case 'clm': {
       const worker = runtimes.require(text(args[0], 80));
+      const rpc = worker.rpc;
       const sessionId = worker.state?.sessionId;
       if (!sessionId || transition || worker.mutating) throw new Error('Session is not ready');
-      const result = await worker.rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
-      if (runtimes.workers.get(worker.id) !== worker || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
+      const result = await rpc.request('get_desktop_clm', { entryId: args[1] === undefined ? undefined : text(args[1], 200) });
+      if (runtimes.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.status !== 'connected'
+        || worker.stopping || worker.state?.sessionId !== sessionId) throw new Error('Session changed');
       return clmSnapshot(result, sessionId);
     }
     case 'clmAction': {
-      if (transition || sessionNavigation.busy || settingsMutation || providerSettingsPending || undoBusy || quitting || quitPending)
+      if (providerApplyFailed) throw new Error('provider:failed');
+      if (providerSettingsPending && args[2] === 'compact') throw new Error('provider:pending');
+      if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending)
         throw new Error('Wait for account and workspace changes to finish');
       const worker = runtimes.require(text(args[0], 80));
       if (externallyOwned(worker)) throw new Error('Stop the external task before changing context');
       const sessionId = text(args[1], 200), action = text(args[2], 20);
       if (!['on', 'off', 'compact'].includes(action) || worker.state?.sessionId !== sessionId) throw new Error('Invalid CLM action or session changed');
-      if (runtimes.isBusy(worker) || hasBackgroundWork(worker) || worker.mutating || worker.queued || worker.launch?.goal?.status === 'active')
-        throw new Error('Wait for this session to become idle');
+      const rpc = worker.rpc;
+      const assertOwner = () => {
+        if (runtimes.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.status !== 'connected'
+          || worker.state?.sessionId !== sessionId || worker.remoteAttached || externallyOwned(worker)
+          || worker.stopping || worker.providerRecoveryPending) throw new Error('Session changed');
+      };
+      const assertReady = (owned: number) => {
+        assertOwner();
+        if (transition || sessionNavigation.busy || settingsMutation || undoBusy || quitting || quitPending || providerApplyFailed
+          || runtimes.isBusy(worker) || hasBackgroundWork(worker) || worker.btwActive || worker.queued
+          || worker.launch?.goal?.status === 'active' || runtimes.hasNonSnapshotOperations(worker, owned)
+          || (action === 'compact' && (providerSettingsPending || worker.pendingModel)))
+          throw new Error('Wait for this session to become idle');
+      };
+      if (worker.mutating) throw new Error('Wait for this session to become idle');
       if (action === 'compact' && worker.pendingModel) throw new Error('Apply the pending model change before organizing context');
+      assertReady(0);
       const guidance = args[3] === undefined ? '' : text(args[3], 4000).trim();
       worker.mutating = true;
       worker.operations++;
       try {
-        const state = await worker.rpc.request('get_state');
-        if (state.sessionId !== sessionId || state.isStreaming || state.isCompacting || state.pendingMessageCount || hasBackgroundWork(worker))
+        const state = await rpc.request('get_state');
+        assertReady(1);
+        if (state?.sessionId !== sessionId || state.isStreaming !== false || state.isCompacting !== false || state.pendingMessageCount !== 0)
           throw new Error('Session changed or is running');
-        await worker.rpc.request('prompt', { message: action === 'compact' ? `/clm-compact${guidance ? ` ${guidance}` : ''}` : `/clm ${action}` }, 600000);
+        await rpc.request('prompt', { message: action === 'compact' ? `/clm-compact${guidance ? ` ${guidance}` : ''}` : `/clm ${action}` }, 600000);
+        assertOwner();
+        if (action !== 'compact') {
+          const result = await rpc.request('get_desktop_clm');
+          assertOwner();
+          if (result?.sessionId !== sessionId || result.enabled !== (action === 'on'))
+            throw new Error('Working context mode did not change');
+          worker.clmOverride = { sessionId, enabled: result.enabled };
+        }
         await runtimes.read(worker);
       } finally { worker.mutating = false; worker.operations--; runtimes.publish(); }
       return;
@@ -4860,8 +5315,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         // Validate a new cwd-bound transport before changing the durable association.
         // Permissions and project trust from the source are not carried into it.
         await capabilityService.recover();
-        prepared = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, path);
+        prepared = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
+          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
         prepared.mutating = true;
         if (prepared.state?.sessionId !== id || prepared.permissionPreset !== 'ask')
           throw new Error('Could not verify the destination conversation and approval policy');
@@ -5038,25 +5493,41 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (source.id !== selectedRuntime(surface) || source.mutating || source.operations) throw new Error('Session operation in progress');
       const entryId = text(args[1], 80);
       transition = true; source.mutating = true;
+      let copyPath: string | undefined;
+      let copyOpened = false;
       try {
         await runtimes.assertIdle(source);
         await runtimes.read(source);
         const selected = source.messages.find(message => message.entryId === entryId);
         if (!selected || selected.role !== (kind === 'fork' ? 'user' : 'assistant')) throw new Error('This message is no longer a branch point');
         if (kind === 'clone' && source.messages.at(-1)?.entryId !== entryId) throw new Error('Only the latest reply can be branched');
-        const sessionPath = source.state?.sessionFile;
-        if (!sessionPath || !existsSync(sessionPath) || !source.leafId) throw new Error('Wait for this session to be saved before branching');
+        const sessionPath = source.state?.sessionFile, sessionId = source.state?.sessionId, leafId = source.leafId;
+        if (!sessionPath || !sessionId || !existsSync(sessionPath) || !leafId) throw new Error('Wait for this session to be saved before branching');
         const stem = `${(source.state?.sessionName || firstUserText(source.messages) || (preferences.language === 'zh' ? '新会话' : 'New session')).slice(0, 180)} · ${preferences.language === 'zh' ? '分支' : 'branch'}`;
         const names = new Set(cachedSessions().map(session => session.name));
         let name = stem;
         for (let number = 2; names.has(name); number++) name = `${stem} ${number}`;
         await capabilityService.recover();
+        const branch = { kind, entryId, leafId, permissionPreset: source.permissionPreset, name } as const;
+        const sourceRpc = source.rpc;
+        const sessionRoot = join(dataRoot, 'sessions');
+        const copySource = sourceRpc.isResident ? await managedSessionFile(sessionRoot, sessionPath) : undefined;
+        const copy = copySource ? await admin.request('copy_selected_session', {
+          sessionPath: copySource, sessionId, cwd: source.cwd, kind, entryId, leafId,
+        }) : null;
+        if (copy) {
+          if (!copy.id || copy.id === sessionId) throw new Error('Runtime did not create a new session');
+          const written = await managedSessionFile(sessionRoot, copy.path);
+          if (pathKey(written) === pathKey(copySource!)) throw new Error('Runtime did not create a new session file');
+          copyPath = written;
+        }
+        if (source.rpc !== sourceRpc || source.status !== 'connected') throw new Error('Source runtime stopped during branching');
         const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, authEnvironment(),
-          sessionPath, { kind, entryId, leafId: source.leafId, permissionPreset: source.permissionPreset,
-            name });
-        await modelSelections.copyHistory(source.state!.sessionId!, worker.state!.sessionId!);
+          copyPath ?? sessionPath, copy ? { kind: 'open-copy', sessionId: copy.id, permissionPreset: branch.permissionPreset, name } : branch);
+        copyOpened = true;
+        await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);
         const copiedHistory = await worker.rpc.request('get_messages');
-        await workflowBindings.copyHistory(source.state!.sessionId!, worker.state!.sessionId!, copiedHistory.messages);
+        await workflowBindings.copyHistory(sessionId, worker.state!.sessionId!, copiedHistory.messages);
         await runtimes.read(worker);
         const project = workerProject(source);
         assignSessionProject(worker.state?.sessionId, project ?? null, worker.cwd);
@@ -5064,6 +5535,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await savePreferences();
         selectRuntime(surface, worker);
         return await viewSnapshot(worker);
+      } catch (error) {
+        if (copyPath && !copyOpened && !runtimes.hasSessionRetirement(undefined, copyPath))
+          await deleteManagedSessionFile(join(dataRoot, 'sessions'), copyPath);
+        throw error;
       } finally { source.mutating = false; transition = false; }
     }
     case 'retryMessage': {
@@ -5074,11 +5549,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const entryId = text(args[0], 80);
       const message = text(args[1]);
       if (/^\s*\/_desktop_(?:retry|goal_input|init)\b/.test(message)) throw new Error('Reserved Desktop command');
+      const rpc = worker.rpc, sessionId = worker.state?.sessionId;
       worker.mutating = true;
       try { await runtimes.retryLatest(worker, entryId, message); }
       finally {
         worker.mutating = false;
-        void pluginHosts.attach(worker).catch(() => {});
+        if (runtimes.workers.get(worker.id) === worker && worker.rpc === rpc && worker.state?.sessionId === sessionId
+          && worker.status === 'connected') void pluginHosts.attach(worker).catch(() => {});
       }
       return null;
     }
@@ -5327,7 +5804,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           return { freshSession: await openFresh() };
         } finally { worker.mutating = false; }
       }
-      const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover'].includes(type);
+      const mutating = projectRules || ['set_permission_preset', 'set_launch_mode', 'goal_action', 'disable_standing_ultracode', 'compact', 'queue_recover', 'clear_queue'].includes(type);
       if (mutating) worker.mutating = true;
       let submitted = false;
       let restoreReview: (() => void) | undefined;
@@ -5389,20 +5866,21 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           externalTasks.event(worker, { type: 'desktop_ui_expired', runtimeId: worker.id });
           return null;
         }
-        const allowed = ['prompt', 'abort', 'clear_queue', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
-        if (type === 'queue_recover') {
+        const allowed = ['prompt', 'abort', 'set_model', 'set_thinking_level', 'set_session_name', 'set_permission_preset', 'get_commands', 'get_available_thinking_levels', 'get_session_stats', 'compact'];
+        const registered = () => runtimes.workers.get(worker.id) === worker;
+        if (type === 'queue_recover' || type === 'clear_queue') {
           if (worker.busy || worker.submissions || worker.stopping || worker.state?.isCompacting || worker.pendingUI.size)
             throw new Error('Wait for this session to stop');
-          await rpc.request('clear_queue');
-          pendingMessages.recover(worker);
+          await pendingMessages.recoverConnected(worker, registered);
           return;
         }
         if (type === 'queue_steer_first') {
-          const first = pendingMessages.list(worker).find(item => !item.sending);
+          const first = pendingMessages.firstSendable(worker);
           if (first) {
             if (worker.state?.sessionId) composers.assertNoPasteRecovery({ sessionId: worker.state.sessionId });
             await pendingMessages.steer(worker, first.id, first.version);
-          }
+          } else if (pendingMessages.list(worker).some(item => !item.sending && item.retry))
+            return { requiresManualResend: true };
           return;
         }
         if (['queue_edit', 'queue_remove', 'queue_steer'].includes(type)) {
@@ -5489,7 +5967,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         if (type === 'compact') await runtimes.assertIdle(worker);
         if (type === 'abort') {
-          worker.stopping = true; worker.interrupted = true; pendingMessages.pause(worker);
+          worker.stopping = true; worker.interrupted = true; worker.stopRevision = (worker.stopRevision ?? 0) + 1;
+          pendingMessages.pause(worker);
           desktopHookBridge.interrupt(worker);
           localPreviewRuns.delete(worker);
           browser?.stopPlaywright(worker.id);
@@ -5518,20 +5997,16 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             }
             if (type === 'prompt' && surface === 'main' && !projectRules
               && !(payload.message as string).trimStart().startsWith('/'))
-              localPreviewRuns.set(worker, { startedAt: Date.now(), playwrightRevealed: false,
+              localPreviewRuns.set(worker, { playwrightRevealed: false,
                 handoff: browser?.reserveHandoff(browserOwner(undefined, worker), worker.id, worker.permissionPreset === 'full-access') });
             const hookLocal = type === 'prompt' && !projectRules && !(payload.message as string).trimStart().startsWith('/')
               && !promptLaunch?.ultracode && !externallyOwned(worker) && declarativeHookWorkspace(worker);
-            const submission = type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
+            // Confirm both commands on the same session and transport before releasing drafts.
+            const submission = type === 'abort' ? pendingMessages.recoverConnected(worker, registered, true, () => externalTasks.locallyStopped(worker))
+              : type === 'prompt' ? runtimes.submitPrompt(worker, payload, true, undefined, preparationCurrent, cold?.dispatched, hookLocal)
               : rpc.request(type, payload, type === 'compact' ? 600000 : 30000);
             response = await submission;
             if (type === 'prompt') { restoreReview = undefined; runtimes.publishLaunch(worker); }
-          }
-          if (type === 'abort') {
-            // Abort waits for idle; clear accepted steers before making them editable.
-            await rpc.request('clear_queue');
-            pendingMessages.recover(worker);
-            externalTasks.locallyStopped(worker);
           }
           if (type === 'prompt' && Array.isArray(data.files)) for (const id of data.files) attachedFiles.delete(id);
           if (type === 'prompt') sessionTitles.accepted(worker, data.message);
@@ -5565,9 +6040,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'btwCancel': return btw.cancel(args[0]);
     case 'btwClear': return btw.clear(args[0]);
-    case 'accountAllowance':
+    case 'accountAllowance': {
       if (args[0] !== undefined && typeof args[0] !== 'boolean') throw new Error('Invalid allowance refresh');
+      if (args[1] !== undefined) {
+        if (surface !== 'main' || officialAccountChanging) throw new Error('Saved channel unavailable');
+        const revision = text(args[1], 64);
+        vault.requireSaved(revision);
+        const result = await savedAllowance.query(args[0] === true);
+        vault.requireSaved(revision);
+        return result;
+      }
+      if (!settingsMutation && !officialAccountChanging) void vault.renew();
       return accountAllowance.query(args[0] === true);
+    }
     case 'estimateSettings': return usageEstimates.settings();
     case 'usageOverview': {
       // Coalesce scans across windows. The admin worker is local-only and bounded.
@@ -5596,7 +6081,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (settingsMutation) throw new Error('Account change in progress');
       return usageEstimates.setRules(args[0], args[1]);
     }
-    case 'cancelAccountAllowance': accountAllowance.cancel(); return null;
+    case 'cancelAccountAllowance':
+      if (args[0] === undefined) accountAllowance.cancel();
+      else if (surface === 'main' && args[0] === vault.savedChannel()?.revision) savedAllowance.cancel();
+      return null;
     case 'stepPageState': {
       return stepPage.snapshot();
     }
@@ -5608,7 +6096,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'compactionSettings': return admin.request('compaction_settings');
     case 'subagentRoleSettings': {
       const available = runtimeManifest.patches?.includes('desktop-subagent-role-models') === true;
-      return { available, values: available ? await subagentRoleStore.read() : {} };
+      const modelOnly = runtimeManifest.patches?.includes('desktop-subagent-model-only') === true;
+      return { available, ...(modelOnly ? { modelOnly } : {}), values: available ? await subagentRoleStore.read() : {} };
     }
     case 'subagentDefinitions': {
       const available = runtimeManifest.patches?.includes('desktop-custom-subagents') === true;
@@ -5616,10 +6105,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const pluginAuthorityAvailable = available && runtimeManifest.patches?.includes('desktop-plugin-subagent-authority') === true;
       return { available, nameMappingAvailable, pluginAuthorityAvailable, roles: available ? await admin.request('subagent_definitions') : [] };
     }
-    case 'saveSubagentDefinition':
+    case 'saveSubagentDefinition': {
+      if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
+      const current = await viewSnapshot(undefined, false);
+      return admin.request('save_subagent_definition', { input: args[0], models: [...subagentModelCatalog(current.models).keys()] });
+    }
     case 'removeSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
-      return admin.request(method === 'saveSubagentDefinition' ? 'save_subagent_definition' : 'remove_subagent_definition', { input: args[0] });
+      return admin.request('remove_subagent_definition', { input: args[0] });
     }
     case 'revokePluginSubagentRole': {
       if (!runtimeManifest.patches?.includes('desktop-plugin-subagent-authority')) throw new Error('Unsupported plugin role authority');
@@ -5642,10 +6135,36 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'saveSubagentRole': {
       if (!runtimeManifest.patches?.includes('desktop-subagent-role-models')) throw new Error('Unsupported subagent role settings');
       const current = await viewSnapshot(undefined, false);
-      return subagentRoleStore.save(args[0], args[1], current.models.map(model => ({ ...model, thinkingLevels: modelThinkingLevels(model) })));
+      return subagentRoleStore.save(args[0], args[1], current.models, runtimeManifest.patches?.includes('desktop-subagent-model-only'));
     }
     case 'saveCompactionSettings': return admin.request('save_compaction_settings', { update: args[0] });
     case 'webSearchSettings': return webSearchSettings(authData);
+    case 'modelServicesSettings': return readRoutingSettings();
+    case 'saveModelServices': {
+      if (transition || undoBusy || quitting || quitPending || updateInstalling || providerSettingsPending
+        || providerApplyFailed || officialAccountChanging || providerApplication) throw new Error('model-services:busy');
+      const next = saveModelServices(authData, args[0], currentRoutingModels());
+      const previousPolicy = modelServicesSettings(authData).policy;
+      const nextPolicy = modelServicesSettings(next).policy;
+      const sharingRemoved = previousPolicy.share.some(source => !nextPolicy.share.includes(source));
+      const changes = textBindingChanges(authData, next);
+      await vault.save(next);
+      sessionTitles.cancelPending();
+      authData = next;
+      for (const request of suggestionRequests.values()) request.controller.abort();
+      appliedAuthData = { ...appliedAuthData, [MODEL_SERVICES_FIELD]: next[MODEL_SERVICES_FIELD] };
+      predictedTurns.reset(predictionScope(appliedAuthData));
+      if (sharingRemoved) {
+        frontendBroker.invalidate();
+        pluginFrontends?.invalidate();
+        pluginHosts.invalidateAccount();
+      } else if (changes.changed) {
+        frontendBroker.textBindingsChanged(changes.lost);
+        pluginHosts.invalidateTextBindings(changes.lost);
+      }
+      emit({ type: 'desktop_suggestions', flags: suggestionFlags(appliedAuthData) });
+      return modelServicesSettings(authData, currentRoutingModels());
+    }
     case 'saveWebSearch': {
       if (transition || undoBusy || quitting || quitPending || updateInstalling) throw new Error('web-search:busy');
       const next = saveWebSearch(authData, args[0], args[1]);
@@ -5695,7 +6214,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'settings': {
       const cwd = sessionDraft ? sessionDraft.workspace && primaryWorkspace(sessionDraft.workspace)
         : runtimes.active?.cwd ?? (preferences.workspace && primaryWorkspace(preferences.workspace));
-      return { ...await admin.request('settings', { cwd: cwd ?? app.getPath('documents') }), providers: providerInfos(authData) };
+      const settings = await admin.request('settings', { cwd: cwd ?? app.getPath('documents') });
+      return { ...settings, account: { ...settings.account, sessionStatus: vault.status(), savedChannel: vault.savedChannel() }, providers: providerInfos(authData) };
     }
     case 'networkSettings': return network.settings();
     case 'testNetwork': return network.probe(args[0]);
@@ -5732,19 +6252,56 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'deleteProvider': {
       const previous = authData;
       const next = method === 'saveProvider' ? saveProviderAuth(previous, args[0], args[1]) : deleteProviderAuth(previous, args[0]);
-      // Keep live credentials and models unchanged until every task and queue drains.
-      await vault.save(next);
-      authData = next;
-      providerSettingsPending = true;
-      providerApplyFailed = false;
+      if (providerApplyFailed) throw new Error('provider:failed');
+      const changes = analyzeProviderImpact(appliedAuthData, next);
+      const sensitive = needIdleBeforeProviderSave(appliedAuthData, next);
+      const impact = sensitive ? 'routing' : changes.some(change => change.kinds.some(kind => kind !== 'display'))
+        ? 'catalog' : changes.length ? 'display' : 'none';
+      const commit = async () => {
+        await vault.save(next);
+        authData = next;
+        savedProviderVersion++;
+        providerImpact = impact;
+        if (impact === 'catalog' || sensitive || projectedVersion === undefined) providerWait = [];
+        providerSettingsPending = true;
+      };
+      if (sensitive) {
+        await applyProviderSettings(commit);
+        if (authData !== next) throw new Error('provider:requires-idle');
+        return snapshot();
+      }
+      await commit();
+      if (impact === 'display' || impact === 'none') {
+        appliedAuthData = next;
+        if (projectedVersion !== undefined) projectedVersion = savedProviderVersion;
+        else {
+          appliedProviderVersion = savedProviderVersion;
+          providerSettingsPending = false;
+        }
+        emit({ type: 'desktop_sessions_changed' });
+        return snapshot();
+      }
       await applyProviderSettings();
       return snapshot();
     }
     case 'cancelLogin': return admin.request('cancel_login');
+    case 'savedChannel':
     case 'login':
     case 'logout': {
-      const login = method === 'login';
-      const credentials = login ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
+      const login = method !== 'logout';
+      const revision = method === 'savedChannel' ? text(args[1], 64) : undefined;
+      if (revision !== undefined) {
+        if (surface !== 'main') throw new Error('Account settings require the main window');
+        vault.requireSaved(revision);
+        if (args[0] === 'forget') {
+          savedAllowance.cancel();
+          await vault.forget(revision);
+          savedAllowance.cached();
+          return { remotePaused: false };
+        }
+        if (args[0] !== 'activate') throw new Error('Invalid channel action');
+      }
+      const credentials = method === 'login' ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
       const targets = [...runtimes.workers.values()].filter(worker => worker.remoteAttached).map(worker => ({
         worker, name: worker.state?.sessionName || basename(worker.cwd),
       }));
@@ -5754,6 +6311,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try {
         remotePaused = await maintenance.requireReselection();
         accountAllowance.cancel();
+        savedAllowance.cancel();
         // Applying pending provider settings can already replace workers and routes.
         enteredAccountChange = providerSettingsPending;
         await applyProviderSettings();
@@ -5761,8 +6319,18 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         enteredAccountChange = true;
         officialAccountChanging = true;
         try {
-          const next = login ? await admin.request('login', credentials, 300000) : await admin.request('logout');
-          await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
+          if (revision !== undefined) {
+            await persistAuth(vault.activation(revision), { activate: revision });
+          } else {
+            const next = login ? await admin.request('login', { ...credentials, includeSession: true }, 300000)
+              : { credentials: await admin.request('logout') };
+            // Older staged helpers return the provider map directly.
+            const providers = next.credentials ?? next;
+            await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, providers)),
+              { session: login && next.credentials ? next.accountSession : undefined, retainOther: login });
+          }
+          routingCatalog = undefined;
+          predictedTurns.reset(predictionScope(authData));
           appliedAuthData = authData;
         } finally { officialAccountChanging = false; }
         await admin.stop();
@@ -5790,6 +6358,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'capabilityCatalog': {
       if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
       const catalog = await capabilityService.catalog();
+      await localPluginWatch.reconcile(catalog.marketplaces);
       return catalog;
     }
     case 'hookSettings': return hooks.settings();
@@ -5926,7 +6495,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (blocked()) throw new Error('capability:busy');
         const current = () => !blocked() && pluginSidebar === dock && !parent.isDestroyed()
           && rendererGenerations.get(parent.webContents.id) === generation;
-        const attach = frontendAttachment(target, 'webui', target.title, target.host);
+        const attach = frontendAttachment(input.ref, target, 'managed:webui', target.title, target.host);
         return await dock.openWebui(context, target, current, WebContentsView,
           attach && { preload: join(__dirname, 'plugin-frontend-preload.cjs'), attach });
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
@@ -5971,7 +6540,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (!current()) throw new Error('capability:stale');
         const sidebar = context === undefined ? undefined : dock!.sidebar(context);
         return await frontends.open(target, input.surface, parent, current, sidebar,
-          frontendAttachment(target, target.entry.id, `${target.plugin} · ${target.entry.title}`, target.entry.host));
+          frontendAttachment(input.ref, target, `static:${target.entry.id}`, `${target.plugin} · ${target.entry.title}`, target.entry.host));
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
     }
     case 'pluginDocument': {
@@ -6029,6 +6598,37 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (result.canceled) return null;
       await capabilityService.configuration(input);
       return result.filePaths[0] ?? null;
+    }
+    case 'pluginPermissions': {
+      const input = args[0];
+      if (surface !== 'main' || typeof input?.ref !== 'string' || !input.ref || input.ref.length > 80)
+        throw new Error('capability:invalid-input');
+      const parent = window, generation = rendererGenerations.get(parent.webContents.id);
+      const auth = appliedAuthData, worker = runtimes.active, cwd = worker?.cwd;
+      const frontendWorkspace = sessionDraft?.workspace ?? cwd ?? preferences.workspace;
+      const current = () => !quitting && !quitPending && !settingsMutation && !updateInstalling
+        && !capabilityGate.active && !parent.isDestroyed() && rendererGenerations.get(parent.webContents.id) === generation
+        && auth === appliedAuthData && worker === runtimes.active && cwd === worker?.cwd
+        && frontendWorkspace === (sessionDraft?.workspace ?? cwd ?? preferences.workspace);
+      if (!current()) throw new Error('capability:busy');
+      try {
+        return await capabilityService.withPermissionTarget(input.ref, input.action !== 'read', (owner, pkg, binding) => {
+          const account = pluginHostAccount(auth)?.binding;
+          return permissionPanel(input, owner, pkg, binding, pluginPolicies, {
+            textChoices: textChoices(auth),
+            current, account: account && { ...account, ...sharedStepRoute(auth, account) },
+            agentWorkspace: cwd, workspace: frontendWorkspace ? pathKey(frontendWorkspace) : '',
+            shared: !!account && sharedStepAccount(auth, { ...account, accountId: account.id }),
+            invalidate: () => pluginFrontendIpc?.replacement(owner.pluginId),
+            clear: () => pluginFrontendIpc!.preferences.clear(owner, current),
+          }).then(result => {
+            if (input.action !== 'read') frontendBroker.changed(owner.instance, 'permissions-changed');
+            return result;
+          });
+        });
+      } catch (error) {
+        throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed');
+      }
     }
     case 'pluginHostSettings':
     case 'pluginSaveHostSettings': {
@@ -6093,6 +6693,22 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'themePoster': return themePacks.poster(args[0]);
     case 'themeImage': return themePacks.image(args[0]);
     case 'customBackgroundState': return backgroundState;
+    case 'pluginBackgroundVisible': {
+      const view = surface === 'mini' ? miniChat?.window : window;
+      return !!view && !view.isDestroyed() && view.isVisible() && !view.isMinimized();
+    }
+    case 'pluginBackgroundImage': {
+      const image = pluginBackground.image(args[0]);
+      if (!image) throw new Error('custom-background:stale-image');
+      return image;
+    }
+    case 'pluginBackgroundFailed':
+      return surface === 'main' && pluginBackground.clear(state => state.revision === args[0]);
+    case 'pluginBackgroundRestore': {
+      if (surface !== 'main') throw new Error('custom-background:invalid-input');
+      pluginBackground.clear(state => state.revision === args[0]);
+      return backgroundState;
+    }
     case 'customBackgroundImage': {
       try { return await customBackground.image(args[0]); }
       catch (error) {
@@ -6113,15 +6729,40 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'customBackgroundSave': {
       const input = args[0];
       if (!input || typeof input !== 'object' || Array.isArray(input)
-        || Object.keys(input).some(key => key !== 'patch')) throw new Error('Invalid background settings');
+        || Object.keys(input).some(key => key !== 'patch' && key !== 'pluginRevision')) throw new Error('Invalid background settings');
+      if (input.pluginRevision !== undefined) {
+        assertCustomBackgroundWritable();
+        const patch = validateBackgroundPatch(input.patch);
+        if (patch.enabled === false) pluginBackground.clear(state => state.revision === input.pluginRevision);
+        else pluginBackground.update(input.pluginRevision, patch);
+        return backgroundState;
+      }
       return changeCustomBackground(() => customBackground.save(input.patch));
     }
     case 'customBackgroundRemove': return changeCustomBackground(() => customBackground.remove());
     case 'capabilityMutate': {
+      let mutation = args[0];
+      if (mutation?.action === 'marketplace-local') {
+        const { mode, name, enabled } = mutation;
+        mutation = { action: 'marketplace-local', mode, name, enabled };
+        if (mode === 'open') {
+          const folder = await localPluginDirectory(dataRoot);
+          if (folder === join(app.getPath('userData'), 'local-plugins')) await mkdir(folder, { recursive: true });
+          if (pathKey(await realpath(folder)) !== pathKey(folder) || !(await stat(folder)).isDirectory())
+            throw new Error('capability:invalid-path');
+          if (await shell.openPath(folder)) throw new Error('capability:operation-failed');
+          return { warnings: [] };
+        }
+        if (mode === 'bind' || mode === 'folder' || mode === 'choose-directory') {
+          const result = await dialog.showOpenDialog(originWindow(), { properties: ['openDirectory'] });
+          if (result.canceled || !result.filePaths[0]) return { warnings: [] };
+          mutation.path = result.filePaths[0];
+        }
+      }
       try { return await capabilityGate.run(async () => {
         markCapabilityPhase?.('idle-check');
         let refreshThemes = false;
-        const result = await capabilityService.mutate(args[0], async policy => {
+        const result = await capabilityService.mutate(mutation, async policy => {
           refreshThemes = policy.scope === 'theme'
             || ['plugin-install', 'plugin-remove', 'plugin-update'].includes(args[0]?.action);
           const release = await capabilityGate.guard(policy, {
@@ -6140,6 +6781,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           markCapabilityPhase?.('mutation');
           return release;
         });
+        if (mutation.action === 'marketplace-local' || mutation.action === 'marketplace-remove')
+          await localPluginWatch.reconcile();
         if (refreshThemes) {
           markCapabilityPhase?.('theme-refresh');
           await refreshThemePacks();
@@ -6275,6 +6918,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       }
       notifications.sync();
       taskbarBadge?.sync();
+      pluginBackground.clear(state => !permitsPluginBackground(state.kind));
       window.setBackgroundColor(resolveTheme(preferences.theme, nativeTheme.shouldUseDarkColors, preferences.accentColor).tokens['--bg']);
       miniChat?.window?.setBackgroundColor(resolveTheme(preferences.theme, nativeTheme.shouldUseDarkColors, preferences.accentColor).tokens['--bg']);
       pluginWindows?.setBackground(resolveTheme(preferences.theme, nativeTheme.shouldUseDarkColors, preferences.accentColor).tokens['--bg']);
@@ -6348,14 +6992,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         });
         if (result.canceled || !result.filePath) return false;
         await writeFile(result.filePath, bytes);
-      } else {
+      } else await deviceStorage.withImagePreviews(async () => {
         // One reusable cache file per format, rather than an unbounded export archive.
         const cacheRoot = join(app.getPath('userData'), 'cache', 'image-previews');
         await mkdir(cacheRoot, { recursive: true });
         const path = join(cacheRoot, imageFileName('image-preview', mimeType));
         await writeFile(path, bytes);
         shell.showItemInFolder(path);
-      }
+      });
       return true;
     }
     case 'openFeedbackFolder': {
@@ -6421,7 +7065,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const result = await dialog.showSaveDialog(window, { defaultPath: 'step-desktop-diagnostics.json' });
       if (result.canceled || !result.filePath) return false;
       const manifest = JSON.parse(await readFile(join(runtimeRoot, 'manifest.json'), 'utf8'));
-      await writeFile(result.filePath, JSON.stringify({ desktop: app.getVersion(), platform: process.platform, arch: process.arch, runtime: manifest, status: runtimes.active?.status ?? status }, null, 2)); return true;
+      await writeFile(result.filePath, JSON.stringify({ desktop: app.getVersion(), platform: process.platform, arch: process.arch,
+        runtime: manifest, status: runtimes.active?.status ?? status, replyPredictions, draftCompletions }, null, 2)); return true;
     }
     default: throw new Error('Unknown desktop operation');
   }
@@ -6471,6 +7116,9 @@ app.on('before-quit', event => {
       advanceQuit('terminals');
       await terminals.stopAll();
       advanceQuit('windows');
+      pluginBackground.clear();
+      frontendBroker.invalidate();
+      await pluginBackground.drain();
       await miniChat?.dispose();
       pluginWindows?.dispose();
       pluginFrontends?.invalidate();
@@ -6538,6 +7186,8 @@ else app.whenReady().then(async () => {
   await pastedText.clearStaging();
   startupCheckpoint('storage');
   await mkdir(join(dataRoot, 'sessions'), { recursive: true });
+  // Recovery can revoke grants before replacing an interrupted plugin update.
+  await pluginPolicies.load().catch(() => crashLog.record('plugin-permissions', new Error('Permission storage unavailable')));
   startupCheckpoint('capability-recovery');
   try { await capabilityService.recover(); }
   catch (error) {
@@ -6546,7 +7196,9 @@ else app.whenReady().then(async () => {
   }
   startupCheckpoint('capabilities');
   await capabilityService.initialize();
+  await localPluginWatch.reconcile();
   startupCheckpoint('custom-background');
+  await recoverBackgroundSnapshots(app.getPath('userData'));
   await syncCustomBackground();
   startupCheckpoint('collaboration');
   await collaboration.start();
@@ -6565,6 +7217,7 @@ else app.whenReady().then(async () => {
     await vault.save(authData);
   }
   startupCheckpoint('usage');
+  await predictedTurns.startup(predictionScope(authData));
   appliedAuthData = authData;
   await usageEstimates.initialize();
   startupCheckpoint('providers');
@@ -6667,7 +7320,13 @@ else app.whenReady().then(async () => {
     if (!runtimeExecution || !current()) throw new Error('Runtime execution setting unavailable');
     return runtimeExecution.save(mode, current);
   });
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'"] } }));
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' ${backgroundScheme}:; connect-src 'self' ws://127.0.0.1:*; object-src 'none'; frame-src 'none'`] } }));
+  session.defaultSession.protocol.handle(backgroundScheme, request => pluginBackground.response(request));
+  session.defaultSession.webRequest.onBeforeRequest({ urls: [`${backgroundScheme}://*/*`] }, (details, reply) => {
+    const trusted = [window, miniChat?.window].some(view => view && !view.isDestroyed()
+      && view.webContents.id === details.webContentsId);
+    reply({ cancel: !trusted || details.resourceType !== 'media' });
+  });
   window = new BrowserWindow({ width: 1320, height: 880, minWidth: 640, minHeight: 540, title: 'Desktop for Step Code', icon: app.isPackaged ? join(process.resourcesPath, process.platform === 'darwin' ? 'icon.png' : 'icon.ico') : resolve(process.platform === 'darwin' ? 'build/icon.png' : 'build/icon.ico'), frame: process.platform === 'darwin', ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 20, y: 19 } } : {}), backgroundColor: resolvedColors().tokens['--bg'], autoHideMenuBar: true, show: false, focusable: !noAcceptanceFocus,
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
@@ -6692,6 +7351,18 @@ else app.whenReady().then(async () => {
       return { project: pathKey(registered), worktree: worker.cwd, sessionId: scope.sessionId };
     },
   });
+  const watchBackgroundVisibility = (view: BrowserWindow) => {
+    const publish = () => {
+      if (!view.isDestroyed() && !view.webContents.isDestroyed()) view.webContents.send('runtime-event', {
+        type: 'desktop_background_visibility', visible: view.isVisible() && !view.isMinimized(),
+      });
+    };
+    view.on('show', publish);
+    view.on('hide', publish);
+    view.on('minimize', publish);
+    view.on('restore', publish);
+  };
+  watchBackgroundVisibility(window);
   miniChat = new MiniChatWindow({
     preload: join(__dirname, 'preload.cjs'), file: join(__dirname, 'renderer/index.html'),
     devUrl: !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
@@ -6701,6 +7372,7 @@ else app.whenReady().then(async () => {
     error: error => { void crashLog.record('mini-chat-window', error); },
     created: view => {
       watchComposerWindow(view);
+      watchBackgroundVisibility(view);
       view.on('focus', () => { notifications.sync(); taskbarBadge?.sync(); });
     },
   });
@@ -6759,7 +7431,12 @@ else app.whenReady().then(async () => {
   pluginFrontends = new PluginFrontends(join(__dirname, 'plugin-frontend-preload.cjs'), () => {
     if (!window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
   }, noAcceptanceFocus, backgroundAcceptance);
-  pluginFrontendIpc = new PluginFrontendIpc(frontendBroker, () => preferences.language);
+  pluginFrontendIpc = new PluginFrontendIpc(frontendBroker, () => preferences.language, dataRoot, frontendBindings, pluginId => {
+    if (quitting || quitPending || window.isDestroyed()) return;
+    if (!backgroundAcceptance) showMainWindow();
+    window.webContents.send('runtime-event', { type: 'desktop_main_action', action: 'plugins',
+      payload: { page: 'plugins', pluginId, detail: 'permissions' } });
+  });
   sitePreview = new SitePreview(window);
   const windowState = () => window.webContents.send('runtime-event', { type: 'desktop_window_state', maximized: window.isMaximized(), fullscreen: window.isFullScreen(), focused: window.isFocused() });
   window.on('maximize', windowState);
@@ -6864,8 +7541,101 @@ else app.whenReady().then(async () => {
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
     const currentRenderer = () => !event.sender.isDestroyed() && rendererGenerations.get(senderId) === generation;
+    if (method === 'deviceStorage' || method === 'clearDeviceStorage' || method === 'openDeviceStorageFolder'
+      || method === 'deviceStorageLocations' || method === 'openStorageLocation') {
+      const assertCurrent = () => {
+        if (surface !== 'main' || generation === undefined || !currentRenderer() || quitting || quitPending)
+          throw new Error('Window unavailable');
+      };
+      assertCurrent();
+      if (method === 'deviceStorageLocations' || method === 'openStorageLocation') {
+        const locations = await deviceStorage.locations(await localPluginDirectory(dataRoot));
+        assertCurrent();
+        if (method === 'deviceStorageLocations' && !args.length) return locations;
+        const id = storageLocations.find(key => key === args[0]);
+        if (method !== 'openStorageLocation' || args.length !== 1 || !id) throw new Error('Invalid location');
+        const location = locations[id];
+        if (!location?.available) return 'unavailable';
+        try { return await shell.openPath(location.path) ? 'failed' : 'opened'; }
+        catch { return 'failed'; }
+      }
+      if (method === 'deviceStorage' && !args.length) return deviceStorage.snapshot();
+      if (args.length !== 1 || method === 'deviceStorage') throw new Error('Invalid device storage request');
+      if (method === 'clearDeviceStorage') return deviceStorage.clear(args[0], assertCurrent);
+      const folder = await deviceStorage.resolveFolder(args[0]);
+      assertCurrent();
+      if (!folder) return 'unavailable';
+      try { return await shell.openPath(folder) ? 'failed' : 'opened'; }
+      catch { return 'failed'; }
+    }
     const coldNav = coldNavigations.get(surface);
     const issuer = `${senderId}:${generation}:${surface}:`;
+    if (method === 'dismissReplyPrediction') {
+      const [owner, round] = args;
+      const worker = runtimes.workers.get(selectedRuntime(surface) ?? '');
+      if (worker && !selectedDraft(surface) && typeof round === 'number' && worker.state?.sessionId === owner
+        && predictedTurns.round(worker, owner, suggestionTurn(worker.messages)) === round)
+        await predictedTurns.dismiss(worker, round);
+      return;
+    }
+    if (method === 'cancelPromptSuggestion') {
+      const pending = suggestionRequests.get(surface);
+      if (pending && pending.id === args[0]) pending.controller.abort();
+      return;
+    }
+    if (method === 'promptSuggestion') {
+      const [owner, prefix, id, round] = args;
+      if (typeof owner !== 'string' || typeof prefix !== 'string' || prefix.length > 512
+        || typeof id !== 'string' || id.length > 80) return;
+      const auth = appliedAuthData, draft = selectedDraft(surface);
+      const worker = draft ? undefined : runtimes.workers.get(selectedRuntime(surface) ?? '');
+      const senderWindow = surface === 'mini' ? miniChat?.window : window;
+      const valid = () => !settingsMutation && !providerSettingsPending && !providerApplyFailed
+        && !officialAccountChanging && !quitting && !quitPending && !updateInstalling && appliedAuthData === auth
+        && (draft ? !!prefix && draft.id === owner : !!worker && runtimes.workers.get(worker.id) === worker
+          && worker.status === 'connected' && !worker.stopping && worker.state?.sessionId === owner
+          && (!!prefix || !worker.state.isStreaming && typeof round === 'number'
+            && predictedTurns.round(worker, owner, suggestionTurn(worker.messages)) === round));
+      const current = () => currentRenderer() && coldNavigations.get(surface) === coldNav
+        && !!senderWindow && !senderWindow.isDestroyed()
+        && (!prefix || !senderWindow.isMinimized() && (senderWindow.isVisible() || backgroundAcceptance && surface === 'main'))
+        && (!coldNav || coldNav.sessionId === owner) && !transition && selectedDraft(surface) === draft
+        && (!worker || selectedRuntime(surface) === worker.id) && valid();
+      if (!current()) return;
+      const models = draft?.models ?? worker?.models;
+      const catalog = models?.some(m => m.provider === 'step' && !m.catalogFallback) ? models : currentRoutingModels();
+      let decision: DecisionOutcome | undefined;
+      const generate = async (cancelled: AbortSignal) => {
+        const signal = AbortSignal.any([cancelled, AbortSignal.timeout(prefix ? 8000 : 15000)]);
+        const started = performance.now();
+        let outcome: PredictionOutcome = 'cancelled';
+        let usage: PredictionUsage | undefined;
+        try {
+          return await promptSuggestion(auth, worker?.messages ?? [], prefix, providerFetch, signal, prefix ? current : valid,
+            value => { outcome = value; }, counts => { usage = counts; }, result => { decision = result; }, catalog);
+        } catch { outcome = 'transport-error'; return; }
+        finally {
+          if (signal.aborted) outcome = signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
+          const records = prefix ? draftCompletions : replyPredictions;
+          records.push({ outcome, elapsedMs: Math.round(performance.now() - started), usage, decision });
+          if (records.length > 20) records.shift();
+        }
+      };
+      if (worker && !prefix) {
+        if (!purposeRoute(auth, 'next', undefined, catalog)) return;
+        const result = await predictedTurns.read(worker, round, generate, () => decision === 'no');
+        return current() ? result : undefined;
+      }
+      suggestionRequests.get(surface)?.controller.abort();
+      const controller = new AbortController();
+      suggestionRequests.set(surface, { id, senderId, controller });
+      try {
+        return await generate(controller.signal);
+      }
+      finally {
+        if (suggestionRequests.get(surface)?.controller === controller) suggestionRequests.delete(surface);
+      }
+    }
     if (method === 'sessionSelectionPreview') {
       const id = text(args[0], 300);
       if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
@@ -7065,7 +7835,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'webRemoteAction',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
@@ -7074,11 +7844,13 @@ else app.whenReady().then(async () => {
         'pluginConnectionState', 'pluginConnectionChooseProfile', 'pluginConnectionForgetProfile',
         'pluginChoosePath', 'themeScene', 'themePoster', 'themeImage', 'customBackgroundState', 'customBackgroundImage',
         'customBackgroundImport', 'customBackgroundSave', 'customBackgroundRemove',
+        'pluginBackgroundImage', 'pluginBackgroundFailed', 'pluginBackgroundVisible', 'pluginBackgroundRestore',
         'bvrConfiguration', 'bvrCheckEnvironment', 'bvrChoosePath'].includes(method);
       // CapabilityService selects its trusted scope after freezing the package.
       // Discovery network work and data-only themes must not block Remote I/O.
       const shared = capabilityMutation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply'].includes(method)
-        || ['login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'prepareStepPage', 'finishFirstRun'].includes(method);
+        || ['login', 'logout', 'savedChannel', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'saveModelServices', 'prepareStepPage', 'finishFirstRun'].includes(method);
+      if (method === 'saveModelServices' && settingsMutation) throw new Error('model-services:busy');
       if ((shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') && speechSaving) throw new Error('Speech settings operation in progress');
       if ((shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') && capabilityGate.active)
         throw new Error('Shared settings operation in progress');
@@ -7092,23 +7864,31 @@ else app.whenReady().then(async () => {
       if (settingsMutation && ['moveSessionToProject', 'prepareStepPage', 'removeWorkspace', 'relocateWorkspace', 'beginSession', 'chooseSessionProject', 'createDraftSession', 'command', 'branchSession', 'cloneSession', 'retryMessage', 'restart', 'workspace', 'chooseWorkspace', 'switchSession', 'navigateSession', 'newIndependentSession', 'deleteSession', 'deleteArchivedSessions', 'login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'discoverProviderModels', 'testProvider', 'testNetwork', 'finishFirstRun'].includes(method)) throw new Error('Shared settings operation in progress');
       const speechOperation = ['speechSettings', 'saveSpeech', 'acknowledgeSpeech', 'beginSpeech', 'transcribeSpeech', 'finishSpeech', 'cancelSpeech'].includes(method);
       if (method === 'beginSiteDraft' && (settingsMutation || undoBusy || providerApplication)) throw new Error('Shared settings operation in progress');
-      if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
+      if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage',
+        'runtimeTasks', 'runtimeTaskAction', 'managedTaskAction', 'retryProviderSettings', 'clm', 'clmAction', 'saveProvider', 'deleteProvider'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
         await applyProviderSettings();
+        if (shared && (settingsMutation || speechSaving || capabilityGate.active || !capabilityService.available))
+          throw new Error(method === 'saveModelServices' ? 'model-services:busy' : 'Shared settings operation in progress');
       }
       if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
       if (surface === 'main' && (shared || ['settings', 'beginSession', 'chooseSessionProject', 'createDraftSession',
         'navigateSession', 'switchSession', 'newIndependentSession', 'workspace', 'chooseWorkspace', 'restart',
         'miniChatOpen', 'miniChatReturn'].includes(method))) speech.cancel();
       if (shared && miniNavigation.busy) throw new Error('MiniChat conversation is opening');
+      if (shared && (settingsMutation || capabilityGate.active || speechSaving || undoBusy || !capabilityService.available))
+        throw new Error('Shared settings operation in progress');
       if (shared) settingsMutation = true;
-      try { return await handle(method, args, surface, markCapabilityPhase); }
+      try { return await handle(method, args, surface, markCapabilityPhase, {
+        taskCurrent: () => !event.sender.isDestroyed() && event.sender === window.webContents
+          && rendererGenerations.get(senderId) === generation && !quitting && !quitPending && !updateInstalling,
+      }); }
       catch (error) {
         const failure = new Error(error instanceof Error ? error.message : 'Desktop operation failed');
         if (method === 'capabilityMutate') Object.assign(failure, { details: capabilityFailureDetails(error) });
         throw failure;
       }
       finally {
-        if (shared) settingsMutation = !capabilityService.runtimeAvailable;
+        if (shared) { settingsMutation = !capabilityService.runtimeAvailable; flushBindingNotifications(); }
         if (shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') await pluginHosts.resumeDeferred();
       }
     }, (error, details) => crashLog.record('capability-operation', error, details));

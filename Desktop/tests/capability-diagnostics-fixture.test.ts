@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-const { pollCapabilityDiagnostic, readJsonDuringRefresh } = await import(
+const { pollCapabilityDiagnostic, readJsonDuringRefresh, waitForNewCapabilityDiagnostic } = await import(
   new URL('../scripts/capability-diagnostics-fixture.mjs', import.meta.url).href);
 
 test('manifest polling survives an actual missing-file replacement interval without accepting old contents', async t => {
@@ -65,6 +65,23 @@ test('polling retains the existing shared-settings wait and propagates unrelated
   const failure = new Error('IPC disconnected');
   await assert.rejects(pollCapabilityDiagnostic(async () => { throw failure; },
     () => true, 'connected'), error => error === failure);
+});
+
+test('the next mutation cannot reuse a visible diagnostic from the preceding action', async () => {
+  const previous = '317626f4474f';
+  const next = 'dcdd0114ab11';
+  const snapshots = [previous, previous, undefined, next];
+  let reads = 0;
+  let submissions = 0;
+  const result = await waitForNewCapabilityDiagnostic(async () => snapshots[reads++], async () => {
+    assert.equal(reads, 1, 'capture the baseline before submitting');
+    submissions++;
+  }, 'locked directory diagnostic');
+  assert.equal(result, next);
+  assert.equal(reads, snapshots.length);
+  assert.equal(submissions, 1);
+  await assert.rejects(waitForNewCapabilityDiagnostic(async () => previous, async () => {},
+    'locked directory diagnostic', 0), /Timed out: locked directory diagnostic/);
 });
 
 test('both in-flight market manifest checks use the narrow refresh reader', async () => {

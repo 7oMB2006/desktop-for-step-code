@@ -39,6 +39,13 @@ force-stop action. Uninstall remains destructive even without runtime owners and
 always requires confirmation. Keep conversation history, unrelated MCP settings
 and production profiles outside removal scope. A failed release blocks deletion;
 an uncertain result offers review instead of an automatic retry.
+If the target has a running managed frontend, show shutdown in that same
+confirmation. Verify the target service stopped before uninstalling. When the
+package is proven intact after a failed removal, show the stopped service and
+offer a fresh removal check without restarting it.
+New catalog issues open the inline Plugin Messages popover without taking focus.
+Dismiss automatic openings five seconds after the latest issue; leave manual
+openings and previously shown messages available without replaying on navigation.
 Reopening a committed update result can show a failed restoration as
 reconnected once the host observes the same conversation fully usable. This
 does not replay the update or rewrite its journal. Unresolved remote forwarding
@@ -148,6 +155,27 @@ width, strength or animation. Keep focus visible during autofocus, scrolling
 and sidebar search disclosure. Toggles, radios, sliders, ordinary action buttons
 and file-drop feedback retain their dedicated indicators.
 
+## Attention Highlight
+
+Use `AttentionHighlight` when progress requires a user decision or an attempted
+action is blocked by an unresolved choice. Highlight the review entry or the
+question, never the destructive answer. Do not use it for ordinary Save buttons,
+recommendations, promotions, errors, loading, or ongoing work.
+
+Wrap one element that forwards `className`. The default `surface` keeps text
+steady (Skills review and provider confirmations). Use `content` for compact
+approval, question and plan controls with an icon and label. Preserve the
+control's semantics, keyboard focus, hit area and position.
+
+Enter in 180 ms, sweep the theme accent every 4.8 s and breathe the background
+and inset border every 3.4 s. Reduced motion keeps a static accent. Disabled
+controls do not pulse. Clear the highlight when the decision is resolved or
+cancelled. Routine renders must not restart it. A repeated blocked attempt may
+replay the message only, without changing the pending target or remounting
+buttons. In provider settings, keep Cancel and Discard beside the highlighted
+message in the fixed footer, with Test connection and Save still available on
+the right. Wrap action groups only when space runs out.
+
 ## Page Loading
 
 The shared [PageLoadingState](Desktop/src/PageLoadingState.tsx) is opt-in, not
@@ -228,6 +256,27 @@ and Remove project only for remembered projects. A directory that blocks
 startup remains recoverable on the initial main view, but ordinary snapshots
 must not reopen the dismissed banner. An explicit retry can surface a new
 failure.
+
+## Desktop Workbenches
+
+Sites, Usage, Schedules, the plugin catalog and Remote access use
+`Desktop/src/WorkbenchHeading.tsx` and `workbench.css`. Use a single heading
+inside `workbench-surface`, not a separate return strip. Pass the actual back
+destination and localized label, a 20px feature icon or detail breadcrumb,
+one h1 and optional `workbench-count`. Detail headings can receive focus.
+Keep filters or a `workbench-segmented` tablist beside the title and put
+commands in `workbench-actions`. Preserve each view's keyboard and focus logic.
+
+Align the heading and body with `workbench-column` (1140px maximum, shared
+container gutters). Reflow filters below the title at 710px and stack actions
+at 380px based on available panel width, not window width. Scroll long content
+independently using `workbench-scroll-frame`, `workbench-scroll` and `ScrollThumb`.
+The shared shell owns the theme background (`--bg`), heading and gutters.
+Do not override it with page-specific wallpaper or transparency. Body layout
+is feature-specific: Remote access keeps channel cards, while dense lists
+can use `workbench-list` and `workbench-item-mark`. Keep status and platform
+restrictions next to the item they describe.
+Check wide and narrow layouts in both languages and themes.
 
 ## Existing Components
 
@@ -604,6 +653,30 @@ heading, with no separate return header. Settings and `/usage` still open it.
 
 Initial Usage loading follows [Page Loading](#page-loading). Refreshing
 existing data keeps the charts in place and reports activity in the toolbar.
+
+Device Storage has its own entry in the Settings rail before Migration Center,
+not in General or the persistent conversation sidebar. Activating the entry
+or its search result closes Settings and opens the secondary view in the main
+window, keeping the current conversation, draft and tools alive. The
+icon-only entry uses the shared tooltip in narrow Settings. Back returns to
+the conversation and focuses the Settings button, or the sidebar toggle if the
+sidebar is closed. Its quiet breakdown
+reports local app and bundled Harness file sizes separately. Partial or
+unavailable measurements are not shown as zero. Cleanup items are already
+included in the breakdown, not added to the total. The cleanup heading shows
+a read-only subtotal from the same scan, not a promise of reclaimable space.
+Do not mix a single cleanup result into that subtotal before a rescan.
+There is no aggregate clear action. Each eligible row exposes its own inline
+confirmation and result. Cancel gets initial focus, and Escape closes that
+confirmation before leaving the page. Browser cleanup touches only HTTP cache
+in the selected profile. Conversation files, attachments, site data, plugins,
+workspaces, runtime compile files and updater downloads are not deleted here.
+Existing, directly mapped folders have a secondary FolderOpen icon with a
+shared tooltip. Open the exact owned folder in the system file manager; do not
+create missing folders or substitute a parent. Browser HTTP caches and mixed
+categories do not offer misleading folder links. Logs open the log directory,
+not a special folder of eligible files. An unpackaged app has no install
+folder and is excluded from the measured total.
 
 Only a scrolled conversation list fades over its top 18px. At scroll origin or
 while a list control has keyboard-visible focus, the list stays fully opaque.
@@ -1040,6 +1113,13 @@ resumes following. The explicit action also follows output arriving during its
 smooth transition. Normal disclosure reflows retain automatic following when
 the reader has not paused it, and nested tool-output scrolling stays native.
 
+Sidebar session lists start with five rows per independent, pinned or ordinary
+group. Show more reveals up to ten additional hidden rows without scrolling to
+the end. Show less restores the initial limit. Keep selected, running and
+approval-waiting sessions visible in their sorted positions beyond the limit,
+without reopening explicitly closed groups. Search and label filters bypass
+these limits without changing them.
+
 ## Conversation Presentation
 
 User and assistant messages do not show role headings. User message copy/edit controls and the timestamp appear below the bubble on hover or keyboard focus, reserving their layout space. The latest editable user message opens its editor in place, with one focus outline around the shell, a quiet Cancel and the shared composer send arrow. Opening and cancelling leave history unchanged; sending retries the edited message with its original images in the same conversation. Existing drafts are not overwritten.
@@ -1227,7 +1307,9 @@ Each tab reserves a fixed icon slot for the website favicon, with a globe fallba
 
 The Desktop Agent tool `desktop_open_preview` opens an explicit loopback HTTP URL in the calling conversation, reusing the same URL when already open there. A background conversation remembers the opened panel without taking focus or replacing the visible conversation's panel. Newly opened preview pages cannot navigate the top-level tab or create popups outside the preview origin unless the user explicitly takes the tab elsewhere; web resource loading remains subject to the usual browser rules. The tool acknowledges a tab and its current load state, not successful rendering or verification. It adds no Playwright runtime dependency, MCP registration, remote debugging endpoint or page automation.
 
-`desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. In Full Access, Desktop skips the confirmation only when it can verify that the listener was started within the current turn by that conversation's runtime. Other permission tiers and unknown or pre-existing local services still require confirmation. A user stop or takeover prevents another automatic connection in that turn. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
+In a local interactive Desktop turn, Full Access permits both `desktop_open_preview` and `desktop_playwright` to open loopback HTTP services without confirmation, regardless of who started the listener or when. Other permission tiers still require confirmation. A user stop or takeover prevents another automatic opening or connection in that turn.
+
+`desktop_playwright` is the default route for Agent verification of local frontends in Desktop. Starting a loopback HTTP test controls a single preview in an in-memory browser partition, separate from manually opened pages. Test forms use synthetic data. The first successful local test connection per turn selects the preview and opens Browser via the existing cubic transition, only in its owning conversation. For a background owner it remembers that panel without switching conversations or taking focus. Closing the panel does not stop testing; subsequent connections and the legacy Show operation do not reopen it in that turn. A connected tab uses the theme accent for its title, separate from the selection underline. While a Playwright operation is in flight, the shared gradient MatrixPulse replaces the globe within the same 12px footprint. Reduced motion retains a static icon. The selected preview exposes a labeled stop button and connection/activity status. Stopping or settling the turn releases the debugger and restores normal chrome and background throttling without reloading the page. During a local test connection, hidden preview pages can animate and temporarily render at their last panel size or at 800 by 600 before first display; visible pages follow existing layout. The packaged Playwright helper does not expose a debugging port, open another browser window, or fall back to foreground input. The separate system-browser action remains an explicit user choice and does not grant control.
 
 Browser and Terminal offer Standard, Wide and Fullscreen widths through native header menus. Standard retains the existing width; Wide uses approximately 60% of the available main view while leaving at least 480 pixels for the conversation when docked. Narrow overlays converge Standard and Wide rather than squeezing the conversation further. Fullscreen/restore retains the previous non-fullscreen width. Their selection survives panel and conversation switches within the renderer lifetime, but is not persisted across relaunch/reload. Width changes use the existing cubic animation, with the native page following the measured viewport. The compact trigger includes its layout icon, label and shared DisclosureChevron in one hit area. Chinese uses an 84-pixel trigger; English retains 126 pixels for its longer labels. An Electron native menu opens above the WebContentsView without hiding or reloading the page.
 
@@ -1260,7 +1342,7 @@ Local HTML uses an ephemeral, credential-free browser partition and a loopback s
 ## Subagent Models
 
 Settings > General uses an unframed row per built-in Step Code role with
-provider-qualified model selection, a supported thinking-level selector and
+provider-qualified model selection, an optional thinking-level override and
 an explicit per-row save. Inherit is the default; an unavailable saved value
 remains visible until repaired or cleared. Keep focus and report save failures
 in place. Saves apply to new ordinary delegations, without switching or
@@ -1277,7 +1359,9 @@ Use a grouped list and one detail inspector; narrow settings show the list or th
 detail, with a return action that restores focus. The detail shows identity, duty,
 model settings, and role definition in that order. Built-in model and effort use
 the shared selects and an inline save; older runtimes retain those controls in
-General. Personal roles share the model layout, but show editable fields only
+General. Both pickers use the same available catalog and keep models selectable
+without a manual effort. A model-only choice uses the child's defaults, not
+the parent's effort. Personal roles keep their model-only definition and show editable fields only
 after Edit. Switching roles keeps drafts; cancel requires an explicit discard
 for changed drafts, and failed writes retain them. Local-file definitions stay
 read-only in Settings. Confirm deletion in a modal.

@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { CustomProvider, ProviderDiagnostic } from '../src/contracts';
 import { providerList, validateProviderCredential } from './custom-providers';
-import { providerBrandFor, sameProviderCredentialScope } from '../src/provider-presets';
+import { isOpenCodeGoEndpoint, providerAnthropicMessagesPath, providerBrandFor, sameProviderCredentialScope } from '../src/provider-presets';
 
 // Diagnostics are isolated HTTP requests, not agent prompts or saved configuration.
 export async function testProvider(auth: Record<string, unknown>, raw: unknown, modelId: unknown, key: unknown, signal?: AbortSignal,
@@ -36,11 +37,15 @@ export async function testProvider(auth: Record<string, unknown>, raw: unknown, 
     validateProviderCredential(p, credential);
     const brand = providerBrandFor(p);
     const route = api === 'openai-completions' ? 'chat/completions' : api === 'openai-responses' ? 'responses' : 'messages';
-    url.pathname = brand === 'anthropic' ? '/v1/messages' : `${url.pathname.replace(/\/$/, '')}/${route}`;
+    url.pathname = api === 'anthropic-messages' ? providerAnthropicMessagesPath(url) : `${url.pathname.replace(/\/$/, '')}/${route}`;
     // Custom path segments may contain secrets; report only the origin and known route.
     endpoint = `${url.origin}/.../${route}`;
     if (credential) endpoint = endpoint.split(credential).join('[redacted]');
     headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+    if (isOpenCodeGoEndpoint(url)) {
+      headers['x-opencode-session'] = randomUUID();
+      headers['User-Agent'] = 'Desktop-for-Step-Code';
+    }
     if (api === 'anthropic-messages') {
       headers['anthropic-version'] = '2023-06-01';
       if (credential) headers['x-api-key'] = credential;

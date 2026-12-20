@@ -85,7 +85,7 @@ export function PluginUpdateRow({ state, name, currentVersion, language, disable
         : failed ? t('更新未完成', 'Update failed')
           : updated ? t('已更新', 'Updated')
             : unavailable ? t('暂不能检查更新', 'Update check unavailable')
-              : t('有新版本', 'Update available');
+              : currentVersion === state.version ? t('本地内容已变更', 'Local contents changed') : t('有新版本', 'Update available');
   const note = state.phase === 'blocked' || state.phase === 'assistance' ? state.summary : failed ? state.error
     : updated ? state.restartRequired ? t('重启会话后生效', 'Restart session to apply') : t('新会话将使用此版本', 'New sessions use this version')
       : unavailable ? state.error
@@ -97,7 +97,8 @@ export function PluginUpdateRow({ state, name, currentVersion, language, disable
         {working ? <LoaderCircle size={13} className="pc-spin"/> : failed || unavailable ? <CircleAlert size={13}/>
           : updated ? <Check size={13}/> : <ArrowUpFromLine size={13}/>}
         <strong>{title}</strong>
-        {!updated && !unavailable && <span className="pc-update-versions">{currentVersion ? `v${currentVersion}` : ''}
+        {!updated && !unavailable && currentVersion === state.version && <span className="pc-update-versions">v{state.version}</span>}
+        {!updated && !unavailable && currentVersion !== state.version && <span className="pc-update-versions">{currentVersion ? `v${currentVersion}` : ''}
           <ArrowRight size={12}/>{`v${state.version}`}</span>}
       </span>
       {note && <span className="pc-update-note">{note}</span>}

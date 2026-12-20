@@ -1,19 +1,29 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, realpath, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { stripVTControlCharacters } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { mkdtemp, removeTestProfile } from './test-profile.mjs';
+import { mkdtemp, removeTestProfile, retainTestProfile } from './test-profile.mjs';
 import { challenge, fixtureMcpDeclaration, fixtureModel, readJson, readOptional, seedFixtureSession, text, wait, within, writeJson } from './resident-executor-fixture.mjs';
 import { sha256File as sha256, sha256Tree } from './verification-artifacts.mjs';
 
-const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const reviewedMcpOnly = args.includes('--reviewed-mcp');
+const subagentsOnly = args.includes('--resident-subagents');
+const imagesOnly = args.includes('--session-images');
+const loadOnly = args.includes('--native-lifecycle');
+const crashOnly = args.includes('--host-crash');
+const [bundleArg, jobArg, evidenceArg, verifierArg, ...unexpected] =
+  args.filter(arg => !['--reviewed-mcp', '--resident-subagents', '--session-images', '--native-lifecycle', '--host-crash'].includes(arg));
 assert.ok(bundleArg && jobArg && evidenceArg && !unexpected.length,
-  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1]');
+  'Usage: <staged node.exe> verify-resident-step-executor.mjs <built step.js> <windows-resident-job.exe> <new evidence dir> [windows-runtime-job.ps1] [--reviewed-mcp | --resident-subagents | --session-images | --native-lifecycle | --host-crash]');
+assert.ok([reviewedMcpOnly, subagentsOnly, imagesOnly, loadOnly, crashOnly].filter(Boolean).length <= 1);
+const oldImageBundle = imagesOnly ? await realpath(process.env.DFSC_VERIFY_V018_BUNDLE ?? '') : undefined;
+if (imagesOnly) assert.equal(basename(oldImageBundle), 'step.js', 'Specify the unchanged v018 packaged step.js');
 assert.equal(process.platform, 'win32', 'The process ownership acceptance requires native Windows');
 const bundle = await realpath(bundleArg);
 const jobExecutable = await realpath(jobArg);
@@ -28,6 +38,9 @@ const hostCwd = join(profile, 'host');
 const tracks = join(profile, 'process-tracks');
 const windows = process.env.SystemRoot ?? 'C:\\Windows';
 const powershell = join(windows, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+const keeperObserver = new URL('./resident-keeper-observer.mjs', import.meta.url).href;
+const faultSource = fileURLToPath(new URL('./windows-keeper-fault-fixture.cs', import.meta.url));
+const faultExecutable = join(profile, 'windows-keeper-fault-fixture.exe');
 const command = promisify(execFile);
 const jobOptions = { windowsHide: true, maxBuffer: 32 * 1024, timeout: 15_000 };
 const checkJob = (...args) => command(powershell, [
@@ -80,6 +93,97 @@ Object.assign(hostEnv, {
 
 let model;
 let host;
+let processObserver;
+
+function observeProcesses() {
+  const child = spawn(faultExecutable, ['observe', process.execPath], { env: hostEnv, windowsHide: true, stdio: 'pipe' });
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const replies = lines[Symbol.asyncIterator]();
+  const watched = new Map();
+  let tail = Promise.resolve();
+  let failure;
+  let stderr = '';
+  child.on('error', error => { failure ??= error; });
+  child.stdin.on('error', error => { failure ??= error; });
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
+  const closed = new Promise(done => child.once('close', (code, signal) => done({ code, signal })));
+  function send(request) {
+    const result = tail.then(async () => {
+      if (failure) throw failure;
+      child.stdin.write(`${request}\n`);
+      const reply = await within(replies.next(), 'native process observer reply').catch(error => {
+        failure ??= error;
+        throw error;
+      });
+      assert.equal(reply.done, false, `Native process observer closed: ${stderr}`);
+      if (reply.value.startsWith('error:')) throw new Error(reply.value.slice(6));
+      return reply.value;
+    });
+    tail = result.catch(() => {});
+    return result;
+  }
+  return {
+    watched,
+    async track(pid) {
+      assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
+      const nativeStarted = await send(`watch ${pid}`);
+      assert.match(nativeStarted, /^[1-9][0-9]*$/);
+      watched.set(pid, { pid, nativeStarted });
+      return nativeStarted;
+    },
+    async exited({ pid, nativeStarted }) {
+      assert.ok(Number.isSafeInteger(pid) && pid > 0);
+      assert.match(nativeStarted, /^[1-9][0-9]*$/);
+      const status = await send(`exited ${pid} ${nativeStarted}`);
+      assert.ok(status === 'live' || status === 'exited');
+      return status === 'exited';
+    },
+    async close() {
+      await tail;
+      child.stdin.end();
+      try {
+        assert.deepEqual(await within(closed, 'native process observer exit'), { code: 0, signal: null }, stderr);
+        if (failure) throw failure;
+      } catch (error) {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+        await within(closed, 'native process observer termination');
+        throw error;
+      } finally { lines.close(); }
+    },
+  };
+}
+
+async function verifyProcessObserver() {
+  const fixture = () => {
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+      env: hostEnv, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const closed = new Promise((resolve, reject) => { child.once('exit', resolve); child.once('error', reject); });
+    return { child, closed };
+  };
+  const [original, replacement] = [fixture(), fixture()];
+  try {
+    const pid = original.child.pid;
+    const nativeStarted = await processObserver.track(pid);
+    const secondPid = replacement.child.pid;
+    assert.notEqual(secondPid, pid);
+    const secondStarted = await processObserver.track(secondPid);
+    assert.equal(await processObserver.exited({ pid, nativeStarted }), false, 'A live fixture is not retired');
+    original.child.stdin.end();
+    assert.equal(await within(original.closed, 'observer control process exit'), 0);
+    assert.equal(await processObserver.exited({ pid, nativeStarted }), true, 'The original native handle must signal');
+    const wrongBirth = (BigInt(secondStarted) + 1n).toString();
+    await assert.rejects(processObserver.exited({ pid: secondPid, nativeStarted: wrongBirth }), /Fixture identity mismatch/);
+    assert.equal(await processObserver.exited({ pid: secondPid, nativeStarted: secondStarted }), false,
+      'A stale marker must not affect a different live fixture');
+    report.processObserverControl = { liveRejected: true, exactExitObserved: true, staleIdentityRejected: true };
+  } finally {
+    original.child.stdin.end();
+    replacement.child.stdin.end();
+    for (const { closed } of [original, replacement]) assert.equal(await within(closed, 'observer control cleanup'), 0);
+  }
+}
+
 class ResidentHost {
   records = [];
   requests = new Map();
@@ -87,12 +191,27 @@ class ResidentHost {
   stderr = '';
   fatal = undefined;
   exit = undefined;
+  expectedCrash = false;
+  keeperReceipts = new Map();
 
-  constructor() {
-    const child = spawn(process.execPath, [bundle, '--desktop-resident-stdio'], {
-      cwd: hostCwd, env: hostEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  constructor(entry = bundle, observeKeepers = false) {
+    const flags = observeKeepers ? ['--import', keeperObserver] : [];
+    const child = spawn(process.execPath, [...flags, entry, '--desktop-resident-stdio'], {
+      cwd: hostCwd, env: hostEnv, stdio: observeKeepers ? ['pipe', 'pipe', 'pipe', 'ipc'] : 'pipe', windowsHide: true,
     });
     this.child = child;
+    if (observeKeepers) child.on('message', ({ job, pid, receipt }) => {
+      try {
+        assert.match(job, jobName);
+        assert.ok(!this.keeperReceipts.has(job), 'Repeated ready receipt for one reserved Job');
+        assert.ok(Number.isSafeInteger(pid) && pid > 0 && pid !== child.pid);
+        assert.equal(receipt?.type, 'ready');
+        assert.equal(receipt.job, job);
+        assert.equal(receipt.pid, pid);
+        assert.match(receipt.started, /^[1-9][0-9]*$/);
+        this.keeperReceipts.set(job, { job, pid, started: receipt.started });
+      } catch (error) { this.fatal ??= error; this.failPending(error); }
+    });
     this.closed = new Promise(done => child.once('close', (code, signal) => {
       this.exit = { code, signal };
       this.failPending(new Error(`Resident host closed (code ${code}, signal ${signal ?? 'none'})`));
@@ -147,20 +266,20 @@ class ResidentHost {
     if (native.type === 'desktop_hook_ticket_cancel') lane.hookTickets.delete(native.ticket);
     if (native.type === 'extension_ui_request' && ['confirm', 'select', 'input', 'editor'].includes(native.method)) {
       assert.equal(native.method, 'confirm', 'Unexpected non-fixture dialog');
-      assert.equal(native.desktopHook?.sessionId, lane.sessionId, 'Approval crossed session owners');
+      assert.equal(native.desktopHook?.parentSessionId ?? native.desktopHook?.sessionId, lane.sessionId, 'Approval crossed session owners');
       assert.ok(lane.heldFiles.has(basename(native.desktopHook.path ?? '')), 'Unexpected non-fixture approval');
     }
   }
 
   hook(lane, message) {
     assert.equal(message.version, 1);
-    assert.equal(message.sessionId, lane.sessionId, 'Hook request crossed session owners');
+    assert.equal(message.parentSessionId ?? message.sessionId, lane.sessionId, 'Hook request crossed session owners');
     assert.match(message.candidateDigest, /^[a-f0-9]{64}$/);
     let decision = { kind: 'continue' };
     if (message.phase === 'commit') {
       const candidate = lane.hookTickets.get(message.ticket);
       assert.ok(candidate, `Unowned Hook commit for generation ${lane.generation}`);
-      for (const field of ['sessionId', 'runId', 'lane', 'callId', 'toolName', 'path', 'candidateDigest'])
+      for (const field of ['sessionId', 'runId', 'parentSessionId', 'parentRunId', 'lane', 'callId', 'toolName', 'path', 'candidateDigest'])
         assert.equal(message[field], candidate[field], `Hook candidate changed ${field}`);
       lane.hookTickets.delete(message.ticket);
     } else {
@@ -233,13 +352,22 @@ class ResidentHost {
     }, label);
   }
 
+  async crash() {
+    this.check();
+    this.closing = true;
+    assert.equal(this.child.kill('SIGKILL'), true, 'Terminate only the spawned resident host');
+    this.expectedCrash = true;
+    await this.shutdown();
+  }
+
   async shutdown() {
     if (!this.closing) {
       this.closing = true;
       this.child.stdin.end();
     }
     try {
-      assert.deepEqual(await within(this.closed, 'resident host exit', 12_000), { code: 0, signal: null });
+      assert.deepEqual(await within(this.closed, 'resident host exit', 12_000),
+        this.expectedCrash ? { code: null, signal: 'SIGKILL' } : { code: 0, signal: null });
     } catch (error) {
       if (!this.exit) this.child.kill();
       await within(this.closed, 'resident host termination');
@@ -260,7 +388,7 @@ async function project(name) {
 
 async function savePlugin({ cwd, name, pluginRoot }, version) {
   await writeJson(join(pluginRoot, 'step.plugin.json'), {
-    id: name, version, mcpServers: { proof: fixtureMcpDeclaration(tracks, name, version, cwd) },
+    id: name, version, mcpServers: { proof: fixtureMcpDeclaration(tracks, name, version, cwd, process.execPath, model.observerUrl) },
   });
 }
 
@@ -271,7 +399,7 @@ async function unsupportedLauncher(directory, { keepNative }) {
   const unsupported = { command: launcher };
   await writeJson(join(directory.pluginRoot, 'step.plugin.json'), {
     id: directory.name, version: '1.0.2', mcpServers: keepNative ? {
-      proof: fixtureMcpDeclaration(tracks, directory.name, '1.0.2', directory.cwd), unsupported,
+      proof: fixtureMcpDeclaration(tracks, directory.name, '1.0.2', directory.cwd, process.execPath, model.observerUrl), unsupported,
     } : { proof: unsupported },
   });
   return marker;
@@ -302,8 +430,9 @@ function advanceGeneration(lane) {
   lane.job = reserveJob();
 }
 
-function openFields({ key, generation, job, cwd, sessionFile }) {
-  return { key, generation, job, cwd, sessionFile, startup: { runtimeId: key, configurationRevision: randomUUID() } };
+function openFields({ key, generation, job, cwd, sessionFile, mcpScope, subagentApproval }) {
+  return { key, generation, job, cwd, sessionFile, mcpScope, subagentApproval,
+    startup: { runtimeId: key, configurationRevision: randomUUID() } };
 }
 
 async function open(lane) {
@@ -430,7 +559,8 @@ async function close(lane) {
 function turn(lane, peer, name, options = {}) {
   const from = host.records.length;
   const plan = model.plan(lane, peer, name, options);
-  const accepted = host.rpc(lane, 'prompt', { message: plan.prompt, desktopHookOrigin: 'local' });
+  const accepted = host.rpc(lane, 'prompt', { message: plan.prompt, desktopHookOrigin: 'local',
+    ...(options.images ? { images: options.images } : {}) });
   void accepted.catch(() => {});
   return { lane, from, plan, accepted };
 }
@@ -516,7 +646,8 @@ async function verifyApprovalDidNotCommit(run, file) {
 
 async function proveDead(member) {
   const members = [validProcess(member), validProcess(member.child)];
-  await wait(() => members.every(row => !alive(row.pid)), 'actual fixture PIDs terminated');
+  await wait(async () => (await Promise.all(members.map(processObserver.exited))).every(Boolean),
+    'the original fixture process handles to signal');
 }
 
 function nativeJobStatus(job) {
@@ -527,60 +658,36 @@ function nativeJobStatus(job) {
   });
 }
 
-async function holdJobThroughKeeperExit(job) {
-  const script = String.raw`
-$ErrorActionPreference = 'Stop'
-$name = $env:DFSC_FIXTURE_JOB
-$exe = $env:DFSC_FIXTURE_JOB_EXE
-$parent = [int]$env:DFSC_FIXTURE_HOST_PID
-$rows = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parent" | Where-Object {
-  $_.ExecutablePath -ieq $exe -and $_.CommandLine -match ('\s+hold\s+"?' + [regex]::Escape($name) + '"?$')
-})
-if ($rows.Count -ne 1) { throw 'Expected exactly one owned keeper for this generation' }
-$keeper = [Diagnostics.Process]::GetProcessById([int]$rows[0].ProcessId)
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class FixtureJobHandle {
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-  public static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
-  [DllImport("kernel32.dll")]
-  public static extern bool CloseHandle(IntPtr handle);
-}
-'@
-$handle = [FixtureJobHandle]::OpenJobObject(4, $false, $name)
-if ($handle -eq [IntPtr]::Zero) { throw 'Could not retain the fixture generation Job' }
-try {
-  # Pin the OS handle used by Kill, and compare at CIM's microsecond precision.
-  $null = $keeper.Handle
-  if ($keeper.MainModule.FileName -ine $exe -or
-      [Math]::Abs(($keeper.StartTime.ToUniversalTime() - $rows[0].CreationDate.ToUniversalTime()).Ticks) -ge 10) {
-    throw 'Fixture keeper identity changed'
+const faultArgs = ({ job, pid, started }, image = jobExecutable) => [job, image, String(pid), started];
+
+async function verifyWrongKeeperIdentity(identity) {
+  const wrongFiletime = (BigInt(identity.started) + 1n).toString();
+  for (const args of [faultArgs({ ...identity, started: wrongFiletime }), faultArgs(identity, process.execPath)]) {
+    await assert.rejects(command(faultExecutable, args, { ...jobOptions, env: hostEnv }), error => {
+      assert.equal(error.code, 3);
+      assert.deepEqual(error.stdout.trim().split(/\r?\n/), ['job-held', 'identity-mismatch']);
+      return true;
+    });
+    assert.equal(await nativeJobStatus(identity.job), 'active', 'Wrong identity interrupted the original generation');
   }
-  $keeper.Kill()
-  if (-not $keeper.WaitForExit(5000)) { throw 'Fixture keeper exit was not observed' }
-  [Console]::WriteLine('retained:' + $keeper.Id)
-  [Console]::Out.Flush()
-  $null = [Console]::ReadLine()
-} finally {
-  $keeper.Dispose()
-  if (-not [FixtureJobHandle]::CloseHandle($handle)) { throw 'Could not release the fixture query handle' }
-}`;
-  const child = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(script, 'utf16le').toString('base64')], {
-    env: { ...hostEnv, DFSC_FIXTURE_JOB: job, DFSC_FIXTURE_JOB_EXE: jobExecutable,
-      DFSC_FIXTURE_HOST_PID: String(host.child.pid) },
-    windowsHide: true, stdio: 'pipe',
-  });
+}
+
+async function holdJobThroughKeeperExit(identity) {
+  const child = spawn(faultExecutable, faultArgs(identity), { env: hostEnv, windowsHide: true, stdio: 'pipe' });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const stages = ['job-held', 'identity-verified', `retained:${identity.pid}`];
+  let next = 0;
   let stderr = '';
   child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
   child.stdin.on('error', () => {});
   const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })));
   const ready = new Promise((resolve, reject) => {
-    lines.once('line', resolve);
+    lines.on('line', line => {
+      if (line !== stages[next]) reject(new Error(`Unexpected Job holder stage: ${line}`));
+      else if (++next === stages.length) resolve();
+    });
     child.once('error', reject);
-    void closed.then(() => reject(new Error(`Fixture Job holder exited before ready: ${stderr}`)));
+    void closed.then(exit => reject(new Error(`Fixture Job holder exited before ready: ${JSON.stringify(exit)}`)));
   });
   const release = async () => {
     child.stdin.end();
@@ -593,13 +700,13 @@ try {
     } finally { lines.close(); }
   };
   try {
-    const receipt = await within(ready, 'exact fixture keeper exit with Job handle retained', 20000);
-    const match = /^retained:([1-9][0-9]*)$/.exec(receipt);
-    assert.ok(match, `Unexpected fixture Job holder response: ${receipt}`);
-    return { keeperPid: Number(match[1]), release };
+    await within(ready, 'exact fixture keeper exit with Job handle retained', 20000);
+    return { release };
   } catch (error) {
-    await release().catch(() => {});
-    throw error;
+    let cleanup;
+    await release().catch(failure => { cleanup = failure.message; });
+    throw new Error(`Fixture keeper fault failed after ${stages[next - 1] ?? 'spawn'}: ${error.message}`
+      + (stderr ? `; stderr: ${stderr.trim()}` : '') + (cleanup ? `; cleanup: ${cleanup}` : ''), { cause: error });
   }
 }
 
@@ -612,7 +719,13 @@ async function verifyKeeperLoss(projectA, projectB) {
   await started(bRun);
 
   const stale = { ...a };
-  const holder = await holdJobThroughKeeperExit(stale.job);
+  const identity = await wait(() => {
+    host.check();
+    return host.keeperReceipts.get(stale.job);
+  }, 'native keeper ready receipt', 20000);
+  await verifyWrongKeeperIdentity(identity);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+  const holder = await holdJobThroughKeeperExit(identity);
   let retainedCloseMs;
   try {
     await proveDead(aProcess);
@@ -658,7 +771,7 @@ async function verifyKeeperLoss(projectA, projectB) {
   await settled(bRun);
   const releaseB = await close(b);
   await proveDead(bProcess);
-  return { keeperPid: holder.keeperPid, retainedCloseMs, retirement, reopened, releaseB, peerContinued: true };
+  return { keeperPid: identity.pid, rejectedWrongIdentity: true, retainedCloseMs, retirement, reopened, releaseB, peerContinued: true };
 }
 
 async function layout(aProject, bProject, extensionFallback, launcherFallback) {
@@ -893,6 +1006,534 @@ async function verifyOpenAndEofRaces(projectA, projectB) {
     eofJobs: [a.job, b.job], eofStreamAndApprovalCancelled: true, eofNewOpenCancelled: true };
 }
 
+async function verifyHostCrash(projectA, projectB) {
+  const [a, b] = await Promise.all([seedSession(projectA, 'host-crash-a'), seedSession(projectB, 'host-crash-b')]);
+  host = new ResidentHost();
+  const original = host;
+  await Promise.all([open(a), open(b)]);
+  const [aProcess, bProcess] = await Promise.all([identify(a, b, 'crash MCP A'), identify(b, a, 'crash MCP B')]);
+  await Promise.all([proveOwned(a, aProcess), proveOwned(b, bProcess)]);
+
+  const committedFile = join(a.cwd, 'committed-before-crash.txt');
+  const heldFile = 'approval-at-crash.txt';
+  b.heldFiles.add(heldFile);
+  const committed = turn(a, b, 'write committed without turn completion', {
+    tool: 'write_file', args: { path: basename(committedFile), content: 'committed before crash' }, hold: true,
+  });
+  const held = turn(b, a, 'approval outstanding at host crash', {
+    tool: 'write_file', args: { path: heldFile, content: 'must not be written' },
+  });
+  await Promise.all([started(committed), ack(held)]);
+  const expiredApproval = await approval(held, heldFile);
+  const originalBytes = await sha256(committedFile);
+  assert.equal(await readFile(committedFile, 'utf8'), 'committed before crash');
+  assert.ok(!original.events(a, committed.from).some(event => event.type === 'agent_settled'));
+  const retired = [a.job, b.job];
+  const staleB = { ...b };
+  await original.crash();
+  await Promise.all([
+    proveDead(aProcess), proveDead(bProcess),
+    ...retired.map(job => wait(async () => await nativeJobStatus(job) === 'missing', 'crashed host Job retirement')),
+    wait(() => committed.plan.closed, 'crash disconnects the held model stream'),
+  ]);
+  await verifyApprovalDidNotCommit(held, heldFile);
+  const historyAfterCrash = await Promise.all([a, b].map(lane => readFile(lane.sessionFile)));
+
+  host = new ResidentHost();
+  for (const lane of [a, b]) {
+    advanceGeneration(lane);
+    lane.hookTickets.clear();
+  }
+  await Promise.all([open(a), open(b)]);
+  confirm(staleB, expiredApproval);
+  assert.equal((await host.rpc(staleB, 'get_state')).value.success, false, 'Old generation is fenced after host replacement');
+  for (const [index, lane] of [a, b].entries()) {
+    const before = historyAfterCrash[index];
+    const after = await readFile(lane.sessionFile);
+    assert.ok(after.subarray(0, before.length).equals(before), 'Reopening must preserve existing history byte for byte');
+    const appended = after.subarray(before.length).toString('utf8').trim().split(/\r?\n/).filter(Boolean)
+      .map(line => JSON.parse(line));
+    // The upstream session_start usage recorder writes one owner-bound capability record, not a turn.
+    assert.ok(appended.length <= 1 && appended.every(entry => entry.type === 'custom'
+      && entry.customType === 'step.activity_capabilities' && entry.data?.version === 1
+      && entry.data.sessionId === lane.sessionId && entry.data.sessionRole === 'user'),
+      `Reopening must not append conversation entries: ${JSON.stringify(appended.map(entry => [entry.type, entry.customType]))}`);
+  }
+  const fresh = turn(b, a, 'new explicit turn after crash');
+  await ack(fresh);
+  await settled(fresh);
+  await Promise.all([close(a), close(b)]);
+  await host.shutdown();
+  assert.equal(committed.plan.requests, 2, 'The committed tool call was not replayed');
+  assert.equal(held.plan.requests, 1, 'The pending approval was not replayed');
+  assert.equal(fresh.plan.requests, 1);
+  assert.equal(await sha256(committedFile), originalBytes);
+  assert.equal(await readOptional(join(b.cwd, heldFile)), undefined);
+  return { forcedHostExit: original.exit, retiredJobs: retired.length, exactDescendantsExited: 4,
+    staleApprovalRejected: true, unknownCompletionNotReplayed: true, explicitRecoverySucceeded: true };
+}
+
+function reviewedScript(revision) {
+  return [
+    'const r = require("node:readline").createInterface({input:process.stdin});',
+    'const send = message => process.stdout.write(JSON.stringify({jsonrpc:"2.0",...message})+"\\n");',
+    `const revision = ${JSON.stringify(revision)};`,
+    'r.on("line", line => {',
+    ' const {id,method,params} = JSON.parse(line); if (id === undefined) return;',
+    ' const reply = result => send({id,result});',
+    ' if (method === "initialize") return reply({protocolVersion:params.protocolVersion,capabilities:{tools:{listChanged:true}},serverInfo:{name:"reviewed-proof",version:"1.0.0"}});',
+    ' if (method === "tools/list") return reply({tools:[{name:"echo",inputSchema:{type:"object",properties:{value:{type:"string"},hold:{type:"boolean"}},required:["value"]}}]});',
+    ' if (method === "tools/call" && params.name === "echo") {',
+    '   const {value,hold} = params.arguments;',
+    '   setTimeout(() => reply({content:[{type:"text",text:JSON.stringify({pid:process.pid,value,revision})}]}), hold ? 1600 : 0);',
+    '   return;',
+    ' }',
+    ' send({id,error:{code:-32601,message:"Method not found"}});',
+    '});',
+  ].join('\n');
+}
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+
+async function reviewedMcpScenario(shared, other) {
+  const pluginRoot = join(stepRoot, 'plugins', 'reviewed-proof');
+  const manifest = join(pluginRoot, 'step.plugin.json');
+  const instance = randomUUID();
+  const source = randomUUID();
+  const first = reviewedScript('first');
+  const second = reviewedScript('second');
+  hostEnv.DFSC_RESIDENT_MCP_REVIEWED = JSON.stringify({ [digest(first)]: ['echo'], [digest(second)]: ['echo'] });
+  await mkdir(pluginRoot);
+  await mkdir(join(stepRoot, 'desktop-plugins'));
+  const publish = async (script, version) => {
+    await writeJson(manifest, { id: 'reviewed-proof', version,
+      mcpServers: { proof: { command: process.execPath, args: ['-e', script], enabled_tools: ['echo'] } } });
+    const bytes = await readFile(manifest);
+    const fingerprint = createHash('sha256').update(JSON.stringify(['step.plugin.json', bytes.length])).update(bytes).digest('hex');
+    await writeJson(join(stepRoot, 'desktop-plugins', 'installations.json'), { version: 1, installations: [{
+      id: 'reviewed-proof', folder: 'reviewed-proof', source, instance, state: 'installed', fingerprint,
+    }] });
+  };
+  await publish(first, '1.0.0');
+  host = new ResidentHost();
+  report.hostPid = host.child.pid;
+  const account = digest('synthetic A');
+  const authorization = digest('synthetic grant');
+  const lane = async (directory, tag, scope = { account, authorization }) => ({
+    ...await seedSession(directory, tag), mcpScope: scope, server: 'reviewed-proof__proof', tool: 'reviewed-proof__proof__echo',
+  });
+  const [a, b, c, d, e] = await Promise.all([
+    lane(shared, 'MCP holder A'), lane(shared, 'MCP holder B'),
+    lane(shared, 'MCP different account', { account: digest('synthetic B'), authorization }),
+    lane(other, 'MCP different project'),
+    lane(shared, 'MCP different grant', { account, authorization: digest('rotated grant') }),
+  ]);
+  await Promise.all([a, b, c, d, e].map(open));
+  const echo = async (target, value) => {
+    const result = await tool(target, target === a ? b : a, value, target.tool, { value });
+    const line = result.split(/\r?\n/).find(row => row.startsWith('{'));
+    assert.ok(line, result);
+    const reply = JSON.parse(line);
+    assert.equal(reply.value, value);
+    assert.ok(alive(reply.pid));
+    return reply;
+  };
+  const [one, two, differentAccount, differentProject, differentGrant] = await Promise.all(
+    [a, b, c, d, e].map((target, index) => echo(target, `private message ${index}`)));
+  assert.equal(one.pid, two.pid, 'Compatible leases must use the same underlying process');
+  assert.equal(new Set([one.pid, differentAccount.pid, differentProject.pid, differentGrant.pid]).size, 4);
+  for (const lane of [a, b]) {
+    await assert.rejects(command(jobExecutable, ['members', lane.job, String(one.pid)], jobOptions),
+      error => Number.isInteger(error.code) && error.code !== 0, 'A shared payload must not belong to a consumer Job');
+  }
+  const stale = await host.exchange({ op: 'revoke-mcp', ...closeFields(a), generation: a.generation + 1 });
+  assert.equal(stale.value.code, 'stale-generation');
+  const reload = target => host.call(target, 'desktop_plugin_reload', {
+    action: 'reload', sessionId: target.sessionId, pluginId: 'reviewed-proof', root: pluginRoot,
+  });
+  assert.equal((await reload(a)).status, 'applied');
+  assert.equal((await echo(a, 'A renewed lease')).pid, one.pid);
+  const inflight = turn(a, b, 'MCP cancellation', { tool: a.tool, args: { value: 'late A only', hold: true } });
+  await ack(inflight);
+  await host.event(a, inflight.from, event => event.type === 'tool_execution_start' && event.toolCallId === inflight.plan.id,
+    'MCP call admitted');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  const revoke = await host.control('revoke-mcp', closeFields(a));
+  assert.deepEqual(revoke, { ...closeFields(a), fenced: true });
+  assert.equal((await echo(b, 'B survives A revoke')).pid, one.pid);
+  await settled(inflight);
+  const ended = host.events(a, inflight.from).find(event => event.type === 'tool_execution_end' && event.toolCallId === inflight.plan.id);
+  assert.ok(!ended || ended.isError, 'A late success escaped the revoked lease');
+  await close(a);
+  assert.equal((await echo(b, 'B survives A close')).pid, one.pid);
+  advanceGeneration(a);
+  a.mcpScope = c.mcpScope;
+  await open(a);
+  assert.equal((await echo(a, 'A switched account')).pid, differentAccount.pid);
+  assert.equal((await echo(b, 'B remains in its own account')).pid, one.pid);
+  await close(a);
+  const lost = turn(b, c, 'unexpected MCP exit', { tool: b.tool, args: { value: 'not replayed', hold: true } });
+  await ack(lost);
+  await host.event(b, lost.from, event => event.type === 'tool_execution_start' && event.toolCallId === lost.plan.id,
+    'MCP call before fault');
+  await new Promise(resolve => setTimeout(resolve, 200));
+  process.kill(one.pid);
+  await settled(lost);
+  const failed = host.events(b, lost.from).find(event => event.type === 'tool_execution_end' && event.toolCallId === lost.plan.id);
+  assert.ok(!failed || failed.isError, 'Unexpected transport exit must not return success');
+  assert.equal((await echo(c, 'Different account survives transport loss')).pid, differentAccount.pid);
+  assert.ok(lost.plan.requests <= 2, 'Lost call was not replayed');
+  await publish(second, '1.0.1');
+  assert.equal((await reload(b)).status, 'applied');
+  await wait(() => !alive(one.pid), 'last original lease retired its separate native process');
+  const replacement = await echo(b, 'new declaration');
+  assert.notEqual(replacement.pid, one.pid);
+  assert.equal(replacement.revision, 'second');
+  await close(b);
+  await wait(() => !alive(replacement.pid), 'last replacement lease retired its native process');
+  await Promise.all([c, d, e].map(close));
+  await wait(() => [differentAccount, differentProject, differentGrant].every(entry => !alive(entry.pid)), 'isolated leases retired');
+  await host.shutdown();
+  return { sameConnection: true, accountGrantAndWorkspaceIsolation: true, staleRevokeRejected: true,
+    independentRevokeAndPeerSurvival: true, sameDeclarationRenewal: true, declarationReplacement: true,
+    accountSwitch: true, faultNoReplay: true, lastLeaseRetired: true };
+}
+
+async function subagentScenario(projectA, projectB) {
+  host = new ResidentHost();
+  const a = await seedSession(projectA, 'subagent-parent-a');
+  const b = await seedSession(projectB, 'subagent-parent-b');
+  a.subagentApproval = true;
+  await Promise.all([open(a), open(b)]);
+  const child = (parent, peer, file, { hold = false, dropAfterTool = false } = {}) => {
+    parent.heldFiles.add(file);
+    return model.plan({ key: parent.key }, peer, file, {
+      prompt: `Synthetic independent task ${file}`,
+      dropAfterTool,
+      ...(hold ? { hold } : { tool: 'write_file', args: { path: file, content: file } }),
+      checkHistory(history, tools) {
+        assert.ok(!history.some(entry => entry.includes(parent.seed)), 'Child saw parent history');
+        for (const name of ['subagent', 'agent_send', 'cron', 'workflow', 'goal'])
+          assert.ok(!tools?.some(tool => tool.function?.name === name), `Child has scheduling tool ${name}`);
+      },
+    });
+  };
+  const start = (parent, peer, plan) => turn(parent, peer, plan.prompt, {
+    tool: 'subagent', args: { agent: 'general', task: plan.prompt },
+  });
+  const approved = child(a, b, 'approved-child.txt');
+  const denied = child(b, a, 'headless-child.txt');
+  const ar = start(a, b, approved);
+  const br = start(b, a, denied);
+  await Promise.all([ack(ar), ack(br)]);
+  const dialog = await approval(ar, approved.args.path);
+  assert.ok(dialog.desktopHook.parentRunId && dialog.desktopHook.runId && dialog.desktopHook.callId);
+  assert.notEqual(dialog.desktopHook.sessionId, a.sessionId);
+  assert.equal(dialog.desktopHook.lane, dialog.desktopHook.sessionId);
+  confirm(b, dialog);
+  await settled(br);
+  await verifyApprovalDidNotCommit(br, denied.args.path);
+  await verifyApprovalDidNotCommit(ar, approved.args.path);
+  assert.equal(denied.requests, 2);
+  assert.ok(!host.events(b, br.from).some(frame => frame.type === 'extension_ui_request' && frame.method === 'confirm'));
+  confirm(a, dialog);
+  await settled(ar);
+  assert.equal(await readFile(join(a.cwd, approved.args.path), 'utf8'), approved.args.content);
+  assert.equal(await readOptional(join(b.cwd, approved.args.path)), undefined);
+  assert.equal(approved.requests, 2);
+  const file = (await readdir(sessionRoot, { recursive: true }))
+    .find(path => path.endsWith(`_${dialog.desktopHook.sessionId}.jsonl`));
+  assert.ok(file);
+  const childFile = join(sessionRoot, file);
+  const entries = (await readFile(childFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(entries[0].parentSessionId, a.sessionId);
+  assert.equal(entries[0].parentToolCallId, ar.plan.id);
+  assert.equal(entries[0].origin, 'subagent');
+  assert.equal(entries.find(entry => entry.type === 'session_info')?.name, approved.prompt);
+  assert.ok(entries.some(entry => entry.type === 'message' && entry.message?.role === 'toolResult'));
+  assert.ok(!entries.some(entry => JSON.stringify(entry).includes(a.seed)));
+  const forged = await host.exchange({ op: 'open', key: randomUUID(), generation: 1, job: reserveJob(),
+    cwd: b.cwd, sessionFile: childFile });
+  assert.equal(forged.value.ok, false);
+
+  const list = owner => host.call(owner, 'desktop_subagents', { action: 'list', sessionId: owner.sessionId });
+  const beginBackground = async (plan) => {
+    const run = turn(a, b, plan.prompt, {
+      tool: 'subagent', args: { agent: 'general', task: plan.prompt, run_in_background: true, subscribe: 'final' },
+    });
+    await ack(run);
+    await wait(() => plan.started && !plan.closed, 'background child model reached');
+    await settled(run);
+    const lane = (await list(a)).lanes.find(lane => lane.results.some(row => row.task === plan.prompt));
+    assert.ok(lane && lane.status === 'running', 'Child status stream is available under its parent');
+    return lane.agentId;
+  };
+  const first = child(a, b, 'stop-only-first', { hold: true });
+  const sibling = child(a, b, 'sibling-survives', { hold: true });
+  const firstId = await beginBackground(first);
+  const secondId = await beginBackground(sibling);
+  assert.notEqual(firstId, secondId);
+  const foreignStop = await host.rpc(b, 'desktop_subagents', { action: 'stop', sessionId: b.sessionId, laneId: firstId });
+  assert.equal(foreignStop.value.success, false);
+  assert.equal(first.closed, undefined);
+  assert.equal((await host.call(a, 'desktop_subagents', {
+    action: 'stop', sessionId: a.sessionId, laneId: firstId,
+  })).requested, true);
+  await wait(() => first.closed, 'selected child model transport retired');
+  assert.equal(sibling.closed, undefined, 'Stopping one child interrupted its sibling');
+  sibling.finish();
+  await wait(async () => (await list(a)).lanes.some(lane => lane.agentId === secondId && lane.status === 'completed'),
+    'unrelated sibling settled successfully');
+  await wait(async () => !(await host.call(a, 'get_state')).isStreaming, 'background notifications settled');
+  assert.equal(first.requests, 1);
+  assert.equal(sibling.requests, 1);
+  const cleared = child(a, b, 'parent-clear', { hold: true });
+  const clearedId = await beginBackground(cleared);
+  await host.call(a, 'clear_queue');
+  await wait(() => cleared.closed, 'parent clear retired its child');
+  const afterClear = (await list(a)).lanes;
+  assert.ok(!afterClear.some(lane => lane.status === 'running'));
+  assert.equal(afterClear.find(lane => lane.agentId === clearedId)?.status, 'aborted');
+  assert.equal(cleared.requests, 1);
+  const resume = model.plan({ key: a.key, seed: sibling.prompt }, { seed: first.prompt }, 'explicit child resume');
+  const oldRequestCount = sibling.requests;
+  const resumed = await host.call(a, 'desktop_subagents', {
+    action: 'reply', sessionId: a.sessionId, laneId: secondId, requestId: randomUUID(), prompt: resume.prompt,
+  });
+  assert.equal(resumed.delivery, 'started');
+  await wait(() => resume.requests === 1, 'explicit reply after child retirement restores only its own history');
+  await wait(async () => (await list(a)).lanes.some(lane => lane.agentId === secondId && lane.status === 'completed'),
+    'resumed child settled without replay');
+  assert.equal(sibling.requests, oldRequestCount);
+  await wait(async () => !(await host.call(a, 'get_state')).isStreaming, 'resume notification settled');
+
+  const lost = child(a, b, 'write-before-lost-receipt.txt', { dropAfterTool: true });
+  const lostRun = start(a, b, lost);
+  await ack(lostRun);
+  confirm(a, await approval(lostRun, lost.args.path));
+  await settled(lostRun);
+  assert.equal(lost.dropped, true);
+  assert.equal(lost.requests, 2, 'Child replayed a request after its tool had already committed');
+  assert.equal(await readFile(join(a.cwd, lost.args.path), 'utf8'), lost.args.content);
+  await close(a);
+  advanceGeneration(a);
+  await open(a);
+  const recovered = turn(a, b, 'explicit fresh turn after prior tool result loss');
+  await ack(recovered);
+  await settled(recovered);
+  assert.equal(lost.requests, 2, 'Reopening the parent repeated a child dispatch');
+  assert.equal(recovered.plan.requests, 1);
+
+  const revoked = child(a, b, 'revoked-child.txt');
+  const rr = start(a, b, revoked);
+  await ack(rr);
+  const stale = await approval(rr, revoked.args.path);
+  const wrong = await host.exchange({ op: 'revoke-subagents', ...closeFields(a), job: b.job });
+  assert.equal(wrong.value.ok, false);
+  assert.equal((await host.control('revoke-subagents', closeFields(a))).fenced, true);
+  confirm(a, stale);
+  await settled(rr);
+  await verifyApprovalDidNotCommit(rr, revoked.args.path);
+  assert.equal(revoked.requests, 1);
+  await Promise.all([close(a), close(b)]);
+  await host.shutdown();
+  return { sameHost: true, scopedApproval: true, noApprovalSurfaceDenied: true, lateRevokeDenied: true,
+    privateChildHistory: true, childTitle: true, siblingStopIsolation: true, parentClear: true,
+    explicitChildResumeIsolation: true, lostProviderReceiptNoReplayAfterReopen: true, scopedStopAndCleanup: true };
+}
+
+async function sessionImageScenario(projectA, projectB) {
+  const upstream = await import(pathToFileURL(join(dirname(bundle), 'index.js')).href);
+  const { readHistorySource } = await import('../electron/session-history.mjs');
+  const { discoverExternalSessions, parseNativeSession } = await import('../electron/session-import-sources.mjs');
+  const a = await seedSession(projectA, 'images-a');
+  const b = await seedSession(projectB, 'images-b');
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/tUAAAAASUVORK5CYII=';
+  const image = { type: 'image', mimeType: 'image/png', data: png };
+  const expectImage = messages => {
+    const actual = messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+      .filter(block => block.type === 'image');
+    assert.ok(actual.some(block => Buffer.from(block.data, 'base64').equals(Buffer.from(png, 'base64'))));
+  };
+  const providerImages = messages => messages.flatMap(message => Array.isArray(message.content) ? message.content : [])
+    .filter(block => block.type === 'image_url').map(block => block.image_url.url);
+  const expectProviderImage = messages => assert.ok(providerImages(messages).includes(`data:image/png;base64,${png}`));
+  const options = lane => ({ root: sessionRoot, file: lane.sessionFile, cwd: lane.cwd, sessionId: lane.sessionId });
+  const readEntries = bytes => bytes.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+  host = new ResidentHost();
+  await Promise.all([open(a), open(b)]);
+  const first = turn(a, b, 'new-image', { images: [image], checkMessages: expectProviderImage });
+  await ack(first);
+  await settled(first);
+  assert.equal(first.plan.requests, 1);
+  const peer = turn(b, a, 'image-isolation', { checkMessages: messages => assert.deepEqual(providerImages(messages), []) });
+  await ack(peer);
+  await settled(peer);
+  await Promise.all([close(a), close(b)]);
+  await host.shutdown();
+  const raw = await readFile(a.sessionFile);
+  const rows = readEntries(raw);
+  const refs = rows.flatMap(entry => Array.isArray(entry.message?.content) ? entry.message.content : [])
+    .filter(block => block.type === 'dfsc_image_ref');
+  assert.equal(refs.length, 1);
+  const [ref] = refs;
+  const blob = join(sessionRoot, '.dfsc-images-v1', ref.scope, ref.sha256);
+  const bytes = await readFile(blob);
+  assert.deepEqual(bytes, Buffer.from(png, 'base64'));
+  assert.equal(ref.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.ok(!raw.includes(png), 'Candidate transcript stored inline image data');
+  const preview = await readHistorySource(upstream, sessionRoot, a.sessionFile, a.sessionId, undefined, true, a.cwd);
+  expectImage(preview.messages);
+  await assert.rejects(readHistorySource(upstream, sessionRoot, a.sessionFile, a.sessionId, undefined, true, b.cwd),
+    /attachment-scope/);
+  assert.throws(() => parseNativeSession('step-code', raw), /verified inline export/);
+
+  const output = join(sessionRoot, 'rollback-copy.jsonl');
+  const exportCopy = () => upstream.exportInlineSessionImages(options(a), output);
+  const moved = `${blob}.preserved`;
+  await rename(blob, moved);
+  try {
+    assert.throws(exportCopy, /attachment-missing/);
+    await assert.rejects(readHistorySource(upstream, sessionRoot, a.sessionFile, a.sessionId), /attachment-missing/);
+    await writeFile(blob, Buffer.alloc(bytes.length), { flag: 'wx' });
+    try { assert.throws(exportCopy, /attachment-corrupt/); }
+    finally { await rename(blob, `${blob}.corrupt-fixture`); }
+    await assert.rejects(stat(output), { code: 'ENOENT' });
+    const redirected = join(sessionRoot, '.dfsc-images-v1', ref.scope);
+    await rename(redirected, `${redirected}.preserved`);
+    try {
+      await symlink(`${redirected}.preserved`, redirected, 'junction');
+      assert.throws(exportCopy, /attachment-scope/);
+    } finally {
+      const { rmdir } = await import('node:fs/promises');
+      await rmdir(redirected);
+      await rename(`${redirected}.preserved`, redirected);
+    }
+  } finally { await rename(moved, blob); }
+  exportCopy();
+  assert.throws(exportCopy, { code: 'EEXIST' });
+  assert.throws(() => upstream.exportInlineSessionImages(options(a), a.sessionFile), { code: 'EEXIST' });
+  assert.deepEqual(await readFile(a.sessionFile), raw);
+  const exported = await readFile(output);
+  const exportedRows = readEntries(exported);
+  assert.deepEqual(exportedRows, rows.map(row => ({ ...row,
+    ...(Array.isArray(row.message?.content) ? { message: { ...row.message,
+      content: row.message.content.map(block => block.type === 'dfsc_image_ref' ? image : block) } } : {}),
+  })));
+  expectImage(parseNativeSession('step-code', exported).entries.map(entry => entry.message));
+  const portable = join(profile, 'portable-inline.jsonl');
+  await writeFile(portable, exported, { flag: 'wx' });
+  const importer = new upstream.SessionImportService({
+    agentDir: hostEnv.STEP_CODING_AGENT_DIR, sessionRoot, discoverExternal: discoverExternalSessions,
+  });
+  try {
+    const scanned = await importer.scan({ selectedSource: 'step-cli', sourcePath: portable });
+    assert.deepEqual(scanned.errors, []);
+    assert.equal(scanned.candidates.length, 1);
+    const item = await importer.preview(scanned.candidates[0].id);
+    const job = await importer.start([{ candidateId: item.id, fingerprint: item.fingerprint, cwd: b.cwd }]);
+    await wait(async () => (await importer.getJob(job.id)).status === 'completed', 'portable import completed');
+    const { results } = await importer.getJob(job.id);
+    assert.equal(results[0]?.status, 'imported');
+    expectImage(upstream.SessionManager.open(results[0].path).buildSessionContext().messages);
+    assert.deepEqual(await readFile(portable), exported);
+  } finally { await importer.close(); }
+
+  // An ordinary, supported branch copies data into its new scoped reference.
+  const prior = { client: process.env.STEP_CLIENT, root: process.env.STEP_CODING_AGENT_SESSION_DIR };
+  process.env.STEP_CLIENT = 'desktop-for-step-code';
+  process.env.STEP_CODING_AGENT_SESSION_DIR = sessionRoot;
+  let branched;
+  try {
+    assert.throws(() => upstream.SessionManager.forkFrom(a.sessionFile, b.cwd, sessionRoot), /attachment-scope/);
+    branched = upstream.SessionManager.forkFrom(a.sessionFile, a.cwd, sessionRoot);
+    expectImage(branched.buildSessionContext().messages);
+    const branchBlob = readEntries(await readFile(branched.getSessionFile()))
+      .flatMap(row => row.message?.content ?? []).find(block => block.type === 'dfsc_image_ref');
+    assert.notEqual(branchBlob.scope, ref.scope);
+    assert.equal(branchBlob.sha256, ref.sha256);
+  } finally {
+    for (const [key, value] of [['STEP_CLIENT', prior.client], ['STEP_CODING_AGENT_SESSION_DIR', prior.root]])
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+
+  host = new ResidentHost();
+  advanceGeneration(a);
+  await open(a);
+  expectImage((await host.call(a, 'get_messages')).messages);
+  const replay = turn(a, b, 'image-after-restart', { checkMessages: expectProviderImage });
+  await ack(replay);
+  await settled(replay);
+  assert.equal(replay.plan.requests, 1);
+  await close(a);
+  await host.shutdown();
+
+  // This is the deployed v018 runtime, not an emulator or parser fixture.
+  host = new ResidentHost(oldImageBundle);
+  advanceGeneration(a);
+  const restored = { ...a, sessionFile: output };
+  await open(restored);
+  expectImage((await host.call(restored, 'get_messages')).messages);
+  const legacy = turn(restored, b, 'v018-replay-export', { checkMessages: expectProviderImage });
+  await ack(legacy);
+  await settled(legacy);
+  assert.equal(legacy.plan.requests, 1);
+  await close(restored);
+  await host.shutdown();
+  return { restart: true, branch: true, rawImportRejected: true, portableImport: true, crossProjectDenied: true,
+    missingCorruptRedirectDenied: true, immutableFailedExport: true, v018Replay: true,
+    v018BundleSha256: await sha256(oldImageBundle), imageSha256: ref.sha256, imageBytes: bytes.length };
+}
+
+async function nativeLifecycles(projectA, projectB) {
+  const groups = [[1, 20], [5, 16], [10, 10], [20, 15]];
+  const result = report.nativeLifecycles = { batches: [], completed: 0 };
+  host = new ResidentHost();
+  report.hostPid = host.child.pid;
+  for (const [concurrency, batches] of groups) {
+    for (let batch = 0; batch < batches; batch++) {
+      const tag = `${concurrency}-${batch + 1}`;
+      result.activeBatch = tag;
+      const began = performance.now();
+      const lanes = await Promise.all(Array.from({ length: concurrency }, (_, i) =>
+        seedSession(i % 2 ? projectB : projectA, `load-${tag}-${i}`)));
+      await Promise.all(lanes.map(open));
+      assert.equal(new Set(lanes.map(lane => lane.job)).size, concurrency, 'Native ownership must be distinct per lane');
+      const runs = lanes.map((lane, i) => turn(lane, concurrency > 1 ? lanes[(i + 1) % concurrency] : {},
+        `load ${tag}`, {
+          hold: true,
+          checkHistory: history => assert.deepEqual(history.filter(item => item.startsWith('SAVED_HISTORY_')), [lane.seed]),
+        }));
+      const ackMs = await Promise.all(runs.map(started));
+      assert.ok(runs.every(run => run.plan.started && !run.plan.closed), 'Every lane must stream concurrently');
+      for (const run of runs) run.plan.finish();
+      await Promise.all(runs.map(settled));
+      assert.ok(runs.every(run => run.plan.requests === 1), 'No provider retry or replay is permitted under load');
+      await Promise.all(lanes.map(async lane => {
+        const receipt = await host.control('close', closeFields(lane));
+        assert.equal(receipt?.job, lane.job);
+        assert.equal(receipt?.active, 0);
+        assert.equal(await nativeJobStatus(lane.job), 'missing', 'A closed generation must release its native Job');
+        host.lanes.delete(lane.key);
+      }));
+      assert.equal(host.requests.size, 0);
+      assert.equal(host.lanes.size, 0);
+      assert.ok(lanes.every(lane => lane.hookTickets.size === 0), 'No pending approvals may survive a closed generation');
+      const stale = await host.rpc(lanes[0], 'get_state');
+      assert.equal(stale.value.success, false, 'A retired lane must reject RPC');
+      host.check();
+      result.completed += concurrency;
+      result.batches.push({ concurrency, batch: batch + 1, ackMs, elapsedMs: performance.now() - began });
+      // All lanes are retired before the next batch; keep fixture memory bounded.
+      host.records.length = 0;
+    }
+    console.log(`Native lifecycle group ${concurrency}: ${batches} batches passed (${result.completed} cumulative)`);
+  }
+  delete result.activeBatch;
+  assert.equal(result.completed, 500);
+  await host.shutdown();
+}
+
 try {
   for (const path of [hostCwd, sessionRoot, tracks, hostEnv.HOME, hostEnv.APPDATA, hostEnv.LOCALAPPDATA,
     hostEnv.TEMP, join(stepRoot, 'plugins'), hostEnv.STEP_CODING_AGENT_DIR])
@@ -903,6 +1544,13 @@ try {
     'defaultProvider = "fixture"', 'defaultModel = "fixture"', 'permissionPreset = "approve-for-me"',
     '[telemetry]', 'enabled = false', '[mcp_servers.steppage__steppage]', 'enabled = false', '',
   ].join('\n'));
+  await command(join(windows, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    ['/nologo', '/target:exe', '/platform:x64', '/optimize+', `/out:${faultExecutable}`, faultSource],
+    { ...jobOptions, timeout: 120_000, env: hostEnv });
+  processObserver = observeProcesses();
+  if (loadOnly) await verifyProcessObserver();
+  model = await fixtureModel(stepRoot, { subagentNotifications: subagentsOnly, imageInput: imagesOnly,
+    observeProcess: pid => processObserver.track(pid) });
   const [projectA, projectB, shared, unsupported, shim] = await Promise.all([
     project('project-a'), project('project-b'), project('shared-project'), unsupportedProject(), project('launch-admission'),
   ]);
@@ -910,15 +1558,21 @@ try {
   const trusted = await Promise.all([projectA, projectB, shared, unsupported, shim].map(({ cwd }) => realpath(cwd)));
   await writeJson(join(hostEnv.STEP_CODING_AGENT_DIR, 'trust.json'), Object.fromEntries(trusted.map(cwd => [cwd, true])));
   const fallback = await seedSession(unsupported, 'fallback');
-  model = await fixtureModel(stepRoot);
-  host = new ResidentHost();
-  report.hostPid = host.child.pid;
-  await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
-  await layout(shared, shared);
-  host.check();
-  report.fallback.legacyControl = await verifyLegacyExtension(fallback);
-  report.keeperLoss = await verifyKeeperLoss(projectA, projectB);
-  report.openAndEofRaces = await verifyOpenAndEofRaces(projectA, projectB);
+  if (imagesOnly) report.sessionImages = await sessionImageScenario(projectA, projectB);
+  else if (reviewedMcpOnly) report.reviewedMcp = await reviewedMcpScenario(shared, projectB);
+  else if (subagentsOnly) report.residentSubagents = await subagentScenario(projectA, projectB);
+  else if (loadOnly) await nativeLifecycles(projectA, projectB);
+  else if (crashOnly) report.hostCrash = await verifyHostCrash(projectA, projectB);
+  else {
+    host = new ResidentHost(bundle, true);
+    report.hostPid = host.child.pid;
+    await layout(projectA, projectB, fallback, await seedSession(shim, 'launcher-fallback'));
+    await layout(shared, shared);
+    host.check();
+    report.fallback.legacyControl = await verifyLegacyExtension(fallback);
+    report.keeperLoss = await verifyKeeperLoss(projectA, projectB);
+    report.openAndEofRaces = await verifyOpenAndEofRaces(projectA, projectB);
+  }
 } catch (error) {
   report.error = error.stack ?? String(error);
   console.error(report.error);
@@ -936,22 +1590,53 @@ try {
   if (runDirs) {
     for (const entry of runDirs.filter(entry => entry.isDirectory())) {
       const folder = join(tracks, entry.name);
-      await cleanup('unblock any still-running fixture', () => writeFile(join(folder, 'release'), ''));
       for (const name of ['mcp.json', 'child.json']) await cleanup(`check ${name} ${entry.name}`, async () => {
         const member = await readJson(join(folder, name));
-        if (member) await wait(() => !alive(validProcess(member).pid), `fixture process ${member.pid} exit`);
+        if (!member) return;
+        validProcess(member);
+        assert.deepEqual({ pid: member.pid, nativeStarted: member.nativeStarted }, processObserver?.watched.get(member.pid),
+          'A fixture marker must match a process observed while live');
       });
     }
   }
-  if (!report.cleanupErrors) await cleanup('remove disposable profile', () => removeTestProfile(profile));
+  if (processObserver) {
+    const pending = new Map(processObserver.watched);
+    await cleanup('verify fixture process exits', async () => {
+      try {
+        await wait(async () => {
+          for (const member of pending.values()) if (await processObserver.exited(member)) pending.delete(member.pid);
+          return pending.size === 0;
+        }, 'registered fixture process handles to signal');
+      } catch (error) {
+        throw new Error(`${error.message}; unconfirmed identities: ${JSON.stringify([...pending.values()])}`);
+      }
+    });
+    report.fixtureProcesses = { observed: processObserver.watched.size, unconfirmed: pending.size };
+    if (pending.size && runDirs) {
+      // Emergency cleanup is not evidence of native retirement.
+      for (const entry of runDirs.filter(entry => entry.isDirectory()))
+        await cleanup('unblock a disposable fixture', () => writeFile(join(tracks, entry.name, 'release'), ''));
+    }
+    await cleanup('close native process observer', () => processObserver.close());
+  }
+  if (report.cleanupErrors) retainTestProfile(profile);
+  else await cleanup('remove disposable profile', () => removeTestProfile(profile));
   const modelErrors = model?.errors ?? [];
   report.hostExit = host?.exit;
   report.modelErrors = modelErrors;
-  report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && report.scenarios.length === 2
+  const verified = imagesOnly ? report.sessionImages?.v018Replay === true
+    : subagentsOnly ? report.residentSubagents?.scopedStopAndCleanup === true
+    : loadOnly ? report.nativeLifecycles?.completed === 500 && report.processObserverControl?.staleIdentityRejected === true
+    && report.fixtureProcesses?.observed >= 502 // One MCP per lane plus the two observer controls.
+    : crashOnly ? report.hostCrash?.unknownCompletionNotReplayed === true
+    && report.hostCrash?.explicitRecoverySucceeded === true
+    : reviewedMcpOnly ? report.reviewedMcp?.lastLeaseRetired === true : report.scenarios.length === 2
     && report.fallback?.legacyControl === true && report.launcherFallback?.sideEffect === false
     && Object.keys(report.transcriptFallback ?? {}).length === 3
     && report.keeperLoss?.peerContinued === true
+    && report.keeperLoss?.rejectedWrongIdentity === true
     && report.openAndEofRaces?.eofNewOpenCancelled === true;
+  report.passed = !report.error && !report.cleanupErrors && !modelErrors.length && verified;
   // Compatibility evidence is local fixture behavior, not model/packaging or
   // click-to-ACK performance acceptance for Desktop.
   if (!report.passed && host?.stderr) report.hostStderr = host.stderr;

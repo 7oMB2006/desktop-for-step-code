@@ -2,11 +2,11 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { ArrowLeft, Bot, ChevronRight, Copy, FileText, Pencil, Plus, Puzzle, RotateCcw, Save, ShieldOff, Trash2 } from 'lucide-react';
 import { AgentRoleIcon, roleFor } from './AgentRole';
 import { DisclosureSelect } from './DisclosureSelect';
-import { RoleRow, SubagentModelSection } from './SubagentRoleSettings';
+import { RoleRow, SubagentModelPicker, SubagentModelSection, subagentEffortLabel } from './SubagentRoleSettings';
 import type { DesktopBridge, Model } from './contracts';
 import { conflictingSubagentNames, type PersonalSubagent, type PluginNameSource,
   type SubagentDefinition, type SubagentDefinitionCatalog, type SubagentDefinitionDraft } from './subagent-definitions';
-import { isSubagentRole, subagentModelLevels, type SubagentRoleSettings } from './subagent-role-models';
+import { isSubagentRole, subagentModelCatalog, subagentModelId, type SubagentRoleSettings } from './subagent-role-models';
 import './subagent-definitions-settings.css';
 
 type Editor = SubagentDefinitionDraft & { revision: string | null };
@@ -17,7 +17,6 @@ const blank: Editor = { slug: '', displayName: '', description: '', prompt: '', 
 const newId = '@new';
 const groups = ['builtin', 'personal', 'plugin', 'file'] as const;
 const labels = (language: Language) => (zh: string, en: string) => language === 'zh' ? zh : en;
-const modelId = (model: Pick<Model, 'provider' | 'id'>) => `${model.provider}/${model.id}`;
 const profileLabels = (t: ReturnType<typeof labels>) => ({
   read: t('读取和搜索', 'Read and search'),
   command: t('读取和命令', 'Read and run commands'),
@@ -25,8 +24,6 @@ const profileLabels = (t: ReturnType<typeof labels>) => ({
 });
 const editable = ({ slug, displayName, description, prompt, model, profile, revision }: PersonalSubagent): Editor =>
   ({ slug, displayName: displayName ?? slug, description, prompt, model, profile, revision });
-const effortLabel = (effort: string, language: Language) =>
-  effort === 'off' ? labels(language)('关闭', 'Off') : effort[0].toUpperCase() + effort.slice(1);
 
 function suggestedSlug(name: string, fallback: string, ids: readonly string[]) {
   const stem = /^[\x20-\x7e]+$/u.test(name)
@@ -70,8 +67,8 @@ function RoleDialog({ title, cancel, children }: { title: string; cancel(): void
   </dialog>;
 }
 
-function PersonalEditor({ initial, language, models, names, roleIds, namesAvailable, onSave, onClose }: {
-  initial: Editor; language: Language; models: Model[];
+function PersonalEditor({ initial, language, modelCatalog, names, roleIds, namesAvailable, onSave, onClose }: {
+  initial: Editor; language: Language; modelCatalog: ReadonlyMap<string, Model>;
   names: string[]; roleIds: string[]; namesAvailable: boolean;
   onSave(value: Editor): Promise<void>; onClose(): void;
 }) {
@@ -88,6 +85,7 @@ function PersonalEditor({ initial, language, models, names, roleIds, namesAvaila
   const validName = !namesAvailable || normalizedName && draft.displayName.length <= 80 && normalizedName.length <= 80
     && !/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\uD800-\uDFFF]/u.test(draft.displayName);
   const valid = /^[a-z0-9][a-z0-9-]{0,47}$/u.test(draft.slug) && validName && draft.description.trim() && draft.prompt.trim();
+  const unavailableModel = draft.model !== null && draft.model !== initial.model && !modelCatalog.has(draft.model);
   const duplicateName = conflictingSubagentNames([draft.displayName], names).length > 0;
   const set = (patch: Partial<Editor>) => { setDraft(current => ({ ...current, ...patch })); setError(''); };
   function cancel() {
@@ -97,7 +95,7 @@ function PersonalEditor({ initial, language, models, names, roleIds, namesAvaila
     else onClose();
   }
   async function save() {
-    if (!valid || busy || discard || (initial.revision && !dirty)) return;
+    if (!valid || unavailableModel || busy || discard || (initial.revision && !dirty)) return;
     setBusy(true);
     setError('');
     try { await onSave(draft); }
@@ -105,7 +103,8 @@ function PersonalEditor({ initial, language, models, names, roleIds, namesAvaila
       setError(String(cause).includes('subagent:conflict')
         ? t('角色已存在或已在别处更改。可换一个标识，或取消后重新加载。',
           'This role already exists or changed elsewhere. Choose another identifier, or cancel and reload.')
-        : t('无法保存角色，编辑内容已保留。', 'Could not save the role. Your draft is preserved.'));
+        : String(cause).includes('subagent:model-unavailable') ? t('所选模型不可用。', 'The selected model is unavailable.')
+          : t('无法保存角色，编辑内容已保留。', 'Could not save the role. Your draft is preserved.'));
     } finally { setBusy(false); }
   }
   return <form className="subagent-definition-form" aria-label={initial.revision ? t('编辑个人角色', 'Edit personal role') : t('新建角色', 'Create role')}
@@ -135,14 +134,8 @@ function PersonalEditor({ initial, language, models, names, roleIds, namesAvaila
           onChange={event => set({ description: event.target.value })}/>
       </label>
       <SubagentModelSection title={t('模型设置', 'Model settings')}>
-        <label>{t('模型', 'Model')}
-          <DisclosureSelect value={draft.model ?? ''} onChange={event => set({ model: event.target.value || null })}>
-            <option value="">{t('继承主会话', 'Inherit conversation')}</option>
-            {draft.model && !models.some(model => modelId(model) === draft.model) &&
-              <option value={draft.model}>{draft.model} ({t('不可用', 'unavailable')})</option>}
-            {models.map(model => <option key={modelId(model)} value={modelId(model)}>{model.name} · {model.providerName ?? model.provider}</option>)}
-          </DisclosureSelect>
-        </label>
+        <SubagentModelPicker language={language} catalog={modelCatalog} value={draft.model}
+          onChange={model => set({ model: model ? subagentModelId(model) : null })}/>
         <ModelValue label={t('思考强度', 'Thinking effort')} value={t('不单独设置', 'Not set separately')}/>
       </SubagentModelSection>
       <RoleDefinition title={t('角色定义', 'Role definition')}>
@@ -155,7 +148,8 @@ function PersonalEditor({ initial, language, models, names, roleIds, namesAvaila
           <textarea value={draft.prompt} maxLength={12000} spellCheck={false} required onChange={event => set({ prompt: event.target.value })}/>
         </label>
       </RoleDefinition>
-      {error && <p className="subagent-definition-error" role="alert">{error}</p>}
+      {(error || unavailableModel) && <p className="subagent-definition-error" role="alert">
+        {error || t('所选模型不可用。', 'The selected model is unavailable.')}</p>}
     </fieldset>
     <footer className="subagent-definition-footer">
       <small className="muted" role="status">{discard ? t('放弃未保存的更改？', 'Discard unsaved changes?') : dirty ? t('未保存', 'Unsaved') : ''}</small>
@@ -164,7 +158,7 @@ function PersonalEditor({ initial, language, models, names, roleIds, namesAvaila
         <button type="button" onClick={onClose}>{t('放弃更改', 'Discard changes')}</button>
       </> : <>
         <button type="button" disabled={busy} onClick={cancel}>{t('取消', 'Cancel')}</button>
-        <button className="primary" type="submit" disabled={busy || !valid || Boolean(initial.revision && !dirty)}>
+        <button className="primary" type="submit" disabled={busy || !valid || unavailableModel || Boolean(initial.revision && !dirty)}>
           <Save size={15}/>{t('保存角色', 'Save role')}</button>
       </>}</div>
     </footer>
@@ -202,9 +196,9 @@ export function SubagentDefinitionsSettings({ bridge, language, models, currentS
   const roles = catalog?.roles ?? [];
   const namesAvailable = catalog?.nameMappingAvailable === true;
   const newDraft = drafts[newId];
-  const editableModels = models.filter(model => subagentModelLevels(model).length);
+  const modelCatalog = subagentModelCatalog(models);
   const inherit = t('继承主会话', 'Inherit conversation');
-  const modelTitle = (id: string | null) => models.find(model => modelId(model) === id)?.name ?? id ?? inherit;
+  const modelTitle = (id: string | null) => id === null ? inherit : modelCatalog.get(id)?.name ?? id;
   const roleTitle = (role: SubagentDefinition) => role.source === 'builtin' ? roleFor(role.id).name[language === 'zh' ? 0 : 1]
     : role.source === 'personal' ? role.displayName || role.slug
     : role.source === 'plugin' ? role.displayName || role.id : role.id;
@@ -384,7 +378,7 @@ export function SubagentDefinitionsSettings({ bridge, language, models, currentS
             {!items.length && !(group === 'personal' && newDraft) && <p className="muted">{t('暂无角色', 'No roles')}</p>}
             {items.map(role => {
               const config = role.source === 'builtin' && isSubagentRole(role.id) ? builtin?.values[role.id] : undefined;
-              const model = modelTitle(config ? modelId(config) : role.model);
+              const model = modelTitle(config ? subagentModelId(config) : role.model);
               const Icon = role.source === 'file' ? FileText : role.source === 'plugin' ? Puzzle : Bot;
               return <button key={role.id} type="button" className="subagent-definition-row" data-role-id={role.id}
                 aria-controls="subagent-inspector" aria-current={selectedId === role.id || undefined} onClick={() => select(role.id)}>
@@ -393,7 +387,7 @@ export function SubagentDefinitionsSettings({ bridge, language, models, currentS
                   {(role.source === 'builtin' || drafts[role.id]) &&
                     <small>{drafts[role.id] ? t('编辑中', 'Editing') : role.id}</small>}</span>
                 <span title={model} className="subagent-definition-row-model">{model}
-                  {config && <small>{effortLabel(config.effort, language)}</small>}</span>
+                  {config && <small>{subagentEffortLabel(config.effort, language)}</small>}</span>
                 <ChevronRight size={14} aria-hidden="true"/>
               </button>;
             })}
@@ -405,7 +399,7 @@ export function SubagentDefinitionsSettings({ bridge, language, models, currentS
           <ArrowLeft size={15}/>{t('返回角色列表', 'Back to roles')}</button>
         {newDraft && <section hidden={selectedId !== newId}>
           <div className="subagent-definition-heading"><h3>{t('新建子代理', 'New subagent')}</h3></div>
-          <PersonalEditor initial={newDraft} language={language} models={models} names={otherNames(newId)}
+          <PersonalEditor initial={newDraft} language={language} modelCatalog={modelCatalog} names={otherNames(newId)}
             roleIds={roles.map(role => role.id)} namesAvailable={namesAvailable}
             onSave={draft => save(newId, draft)} onClose={() => {
             closeDraft(newId);
@@ -435,7 +429,7 @@ export function SubagentDefinitionsSettings({ bridge, language, models, currentS
                 aria-label={t('删除角色', 'Delete role')} data-tooltip={t('删除角色', 'Delete role')}
                 onClick={() => { setError(''); setPendingDelete(role); }}><Trash2 size={15}/></button>}
             </div>
-            {editing ? <PersonalEditor initial={editing} language={language} models={models} names={otherNames(role.id)}
+            {editing ? <PersonalEditor initial={editing} language={language} modelCatalog={modelCatalog} names={otherNames(role.id)}
               roleIds={roles.map(item => item.id)} namesAvailable={namesAvailable}
               onSave={draft => save(role.id, draft)}
               onClose={() => { editFocus.current = role.id; closeDraft(role.id); }}/> : <>
@@ -444,7 +438,7 @@ export function SubagentDefinitionsSettings({ bridge, language, models, currentS
                 {t('以下名称与其他角色重复，调用时需要选择具体角色：', 'These names also identify other roles; choose the intended role when delegating:')}
                 {' '}<code>{conflicts.join('、')}</code>
               </p>}
-              {modelRole && builtin?.available ? <RoleRow role={modelRole} language={language} models={editableModels} detail
+              {modelRole && builtin?.available ? <RoleRow role={modelRole} language={language} catalog={modelCatalog} modelOnly={builtin.modelOnly} detail
                 saved={builtin.values[modelRole]} onSave={async value => {
                   const values = await bridge.saveSubagentRole(modelRole, value);
                   setBuiltin(current => current && { ...current, values });

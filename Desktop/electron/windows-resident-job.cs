@@ -388,6 +388,7 @@ internal static class DfscResidentJob
             return HelperErrorCode;
         int delimiter = 4;
         string reportName = null, invocationName = null;
+        bool reportIdentity = false;
         while (delimiter + 2 < args.Length && args[delimiter] != "--")
         {
             string option = args[delimiter], value = args[delimiter + 1];
@@ -395,6 +396,8 @@ internal static class DfscResidentJob
                 reportName = value;
             else if (option == "--invocation" && invocationName == null && HasGuidSuffix(value, @"Local\DFSC-") && value != name)
                 invocationName = value;
+            else if (option == "--identity" && !reportIdentity && value == "1")
+                reportIdentity = true;
             else return HelperErrorCode;
             delimiter += 2;
         }
@@ -438,7 +441,9 @@ internal static class DfscResidentJob
             finally { Require(ReleaseMutex(gate)); }
             if (report != null)
             {
-                report.WriteLine("{\"type\":\"started\",\"pid\":" + child.Pid + "}");
+                report.WriteLine("{\"type\":\"started\",\"pid\":" + child.Pid
+                    + (reportIdentity ? ",\"created\":\"" + ProcessStarted(child.Process).ToString(CultureInfo.InvariantCulture) + "\"" : "")
+                    + "}");
                 report.Dispose();
                 report = null;
             }

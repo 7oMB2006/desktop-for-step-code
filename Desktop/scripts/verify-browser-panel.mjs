@@ -1,4 +1,5 @@
 import { settleLayout } from './settle-layout.mjs';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { sampleMotion } from './sample-motion.mjs';
 import { waitForBrowserFixtureSnapshot } from './browser-fixture.mjs';
 import { _electron as electron } from 'playwright';
@@ -81,7 +82,8 @@ process.env.PW_CHROMIUM_ATTACH_TO_OTHER = '1';
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 const executablePath = process.env.DESKTOP_VERIFY_EXE;
-const app = await electron.launch({ ...(executablePath ? { executablePath } : {}),
+const geometryOnly = process.argv.includes('--geometry-only');
+const app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : {}),
   args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
   '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 60000 });
 let closed = false;
@@ -112,10 +114,11 @@ try {
   await page.emulateMedia({ reducedMotion: 'no-preference' });
   page.setDefaultTimeout(15000);
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
+  await app.evaluate(({ BrowserWindow }, isolatedCI) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1706, 1066);
-  });
+    if (isolatedCI) { window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); }
+    window.setSize(1706, 1066);
+  }, process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci');
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ state: 'attached', timeout: 60000 });
   const rail = page.locator('.right-tool-rail').getByRole('button', { name: '浏览器', exact: true });
   const panel = page.locator('#browser-panel');
@@ -234,6 +237,14 @@ try {
   const conversationBounds = await page.locator('.composer').boundingBox();
   assert.ok(conversationBounds && conversationBounds.x + conversationBounds.width <= standardPageBounds.x + 1,
     'the standard native browser does not overlap the conversation composer');
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.send('runtime-event',
+    { type: 'desktop_error', message: "Error invoking remote method 'desktop': Error: Shared settings operation in progress" }));
+  const banner = page.locator('.app-error-banner');
+  await banner.getByText('共享设置正在更新，请稍后重试。').waitFor();
+  await settleLayout(page.locator('.app'));
+  assert.equal((await panel.locator('.browser-page').boundingBox()).y, standardPageBounds.y,
+    'a non-overlapping conversation error must not push down the browser');
+  await banner.getByRole('button').click();
   // Native navigation/title events can precede Playwright's target attachment.
   let webPage;
   await assert.doesNotReject(async () => {
@@ -329,6 +340,7 @@ try {
   async function screenshot(name) {
     await page.mouse.move(800, 25);
     await settleLayout(page.locator('.app'));
+    if (geometryOnly) return;
     await panel.locator('.right-panel-header').screenshot({ path: `test-results/browser-header-${name}.png` });
     const shellImage = await page.screenshot({ path: `test-results/browser-shell-${name}.png` });
     // capturePage is the actual native web page, independent of the React shell.
@@ -451,6 +463,20 @@ try {
   let native = (await viewState()).find(view => view.url === url && view.visible);
   const host = await panel.locator('.browser-page').boundingBox();
   assert.ok(Math.abs(native.bounds.x - host.x) < 2 && Math.abs(native.bounds.width - host.width) < 2);
+  const expandedGrip = await page.locator('.right-panel-handle').boundingBox();
+  const gripX = expandedGrip.x + 4, gripY = expandedGrip.y + expandedGrip.height / 2;
+  await page.mouse.move(gripX, gripY);
+  await page.mouse.down();
+  for (const delta of [180, 400, 110, 0]) {
+    await page.mouse.move(gripX + delta, gripY);
+    await page.waitForFunction(width => Math.abs(document.querySelector('.browser-page').getBoundingClientRect().width - width) < 2,
+      host.width - delta);
+    assert.equal(await page.locator('.browser-track').evaluate(el => getComputedStyle(el).transitionDuration), '0s');
+    const live = (await viewState()).find(view => view.url === url && view.visible);
+    assert.ok(live && Math.abs(live.bounds.width - (host.width - delta)) < 2, `Native width follows drag at ${delta}`);
+  }
+  await page.mouse.up();
+  await settleLayout(page.locator('.app'));
   await panel.getByRole('button', { name: '还原侧栏', exact: true }).click();
   await settleLayout(page.locator('.app'));
   assert.equal(await widthControl.getAttribute('data-width'), 'wide');
@@ -736,7 +762,7 @@ try {
     'first creation keeps the native proposal page');
   assert.deepEqual(errors, []);
   await app.close(); closed = true;
-  console.log(JSON.stringify({ profile, isolation, context, permission, screenshots: 'test-results/browser-*.png',
+  console.log(JSON.stringify({ profile, isolation, context, permission, screenshots: geometryOnly ? null : 'test-results/browser-*.png',
     checks: 'navigation, same-directory tab isolation, per-conversation panel and selection restore, live page retention, draft promotion, stale IPC, scoped popup tabs, editable input, image loading, scroll, zoom, reload restore, modal/native layering, cubic expansion, narrow bounds, error/retry, protocol guards, global tab limit and real WebContents cleanup' }, null, 2));
 } catch (error) {
   console.error('Browser fixture failed:', error);
@@ -758,7 +784,7 @@ try {
   };
   const page = app.windows().find(value => !value.isClosed() && value.url().startsWith('file:'));
   diagnostic.tabs = await page?.evaluate(() => window.desktop.browserList()).catch(() => undefined);
-  await page?.screenshot({ path: 'test-results/browser-failure.png' }).catch(() => {});
+  if (!geometryOnly) await page?.screenshot({ path: 'test-results/browser-failure.png' }).catch(() => {});
   console.error('Browser fixture diagnostic:', JSON.stringify(diagnostic));
   await writeFile('test-results/browser-failure.json', JSON.stringify(diagnostic, null, 2) + '\n').catch(() => {});
   throw error;

@@ -9,8 +9,10 @@ import { join, resolve } from 'node:path';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-settings-dialog-')));
+const preferencesFile = join(profile, 'preferences.json');
+const readTitlePreference = async (path = preferencesFile) => JSON.parse(await readFile(path, 'utf8')).autoGenerateSessionTitles;
 await mkdir('test-results', { recursive: true });
-await writeFile(join(profile, 'preferences.json'), JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
+await writeFile(preferencesFile, JSON.stringify({ language: 'zh', theme: 'light', workspaces: [] }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.STEP_API_KEY;
@@ -21,13 +23,45 @@ try {
     env, timeout: 60000,
   });
   page = await app.firstWindow();
-  await app.evaluate(({ ipcMain }) => {
+  await app.evaluate(({ ipcMain }, preferencesFile) => {
+    const fs = process.getBuiltinModule('node:fs/promises');
+    const { syncBuiltinESMExports } = process.getBuiltinModule('node:module');
+    const { readFileSync } = process.getBuiltinModule('node:fs');
+    const rename = fs.rename;
+    // Hold one real replacement in the disposable profile without substituting a write.
+    globalThis.holdTitleCommit = () => {
+      const gate = globalThis.titleCommit = {};
+      gate.entered = new Promise(resolve => { gate.markEntered = resolve; });
+      let resume;
+      const held = new Promise(resolve => { resume = resolve; });
+      const restore = () => {
+        if (fs.rename === holdRename) {
+          fs.rename = rename;
+          syncBuiltinESMExports();
+        }
+      };
+      const holdRename = async (source, target) => {
+        if (source === `${preferencesFile}.tmp` && target === preferencesFile) {
+          restore();
+          gate.markEntered();
+          await held;
+        }
+        return rename(source, target);
+      };
+      gate.release = () => { restore(); resume(); };
+      fs.rename = holdRename;
+      syncBuiltinESMExports();
+    };
     const original = ipcMain._invokeHandlers.get('desktop');
     globalThis.settingsAcceptanceFailures = [];
     ipcMain.removeHandler('desktop');
     ipcMain.handle('desktop', async (event, method, ...args) => {
-      try { return await original(event, method, ...args); }
-      catch (error) {
+      try {
+        const gate = method === 'preferences' && args[0]?.autoGenerateSessionTitles === true ? globalThis.titleCommit : undefined;
+        const result = await original(event, method, ...args);
+        if (gate) gate.valueAtReply = JSON.parse(readFileSync(preferencesFile, 'utf8')).autoGenerateSessionTitles;
+        return result;
+      } catch (error) {
         if (['compactionSettings', 'saveCompactionSettings'].includes(method)) {
           const message = String(error?.message ?? error);
           const reason = /Shared settings operation in progress/.test(message) ? 'shared-settings-busy'
@@ -37,7 +71,7 @@ try {
         throw error;
       }
     });
-  });
+  }, preferencesFile);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const capture = async name => {
@@ -59,10 +93,13 @@ try {
   const navigation = page.getByRole('navigation', { name: '设置分类' });
   const archivedTab = navigation.getByRole('button', { name: '已归档', exact: true });
   const migrationTab = navigation.getByRole('button', { name: '迁移中心', exact: true });
+  const storageEntry = navigation.getByRole('button', { name: '设备存储', exact: true });
   {
-    assert.deepEqual((await navigation.getByRole('button').allTextContents()).slice(-3), ['迁移中心', '已归档', '关于']);
+    assert.deepEqual((await navigation.getByRole('button').allTextContents()).slice(-4), ['设备存储', '迁移中心', '已归档', '关于']);
+    assert.equal(await storageEntry.locator('svg.lucide-hard-drive').count(), 1);
     assert.equal(await migrationTab.locator('svg.lucide-arrow-right-left').count(), 1);
-    assert.equal(await migrationTab.evaluate(element => getComputedStyle(element).marginTop), '22px');
+    assert.equal(await storageEntry.evaluate(element => getComputedStyle(element).marginTop), '22px');
+    assert.equal(await migrationTab.evaluate(element => getComputedStyle(element).marginTop), '0px');
     assert.equal(await archivedTab.evaluate(element => getComputedStyle(element).marginTop), '0px');
   }
   assert.equal(await navigation.getByRole('button', { name: '关于', exact: true }).locator('svg.lucide-info').count(), 1);
@@ -86,7 +123,7 @@ try {
   {
     await navigation.getByRole('button', { name: '通用', exact: true }).click();
     const search = dialog.getByRole('searchbox', { name: '搜索设置' });
-    await search.fill('标题');
+    await search.fill('自动生成会话标题');
     await search.press('Enter');
     const titleSwitch = dialog.getByRole('switch', { name: '自动生成会话标题' });
     const help = dialog.getByRole('button', { name: '自动标题说明' });
@@ -106,15 +143,37 @@ try {
     await help.hover();
     await tooltip.waitFor();
     for (const enabled of [false, true]) {
-      await titleSwitch.setChecked(enabled);
-      // The switch clears its saving state only after the preference IPC finishes writing.
+      if (enabled) await app.evaluate(() => globalThis.holdTitleCommit());
+      try {
+        await titleSwitch.setChecked(enabled);
+        if (enabled) {
+          await app.evaluate(async () => {
+            const signal = AbortSignal.timeout(30000);
+            await Promise.race([
+              globalThis.titleCommit.entered,
+              new Promise((_, reject) => signal.addEventListener('abort',
+                () => reject(new Error('Title preferences did not reach atomic replacement')), { once: true })),
+            ]);
+          });
+          assert.equal(await titleSwitch.isChecked(), true, 'The switch already displays the new value');
+          assert.equal(await titleSwitch.getAttribute('aria-disabled'), 'true', 'The switch stays pending during replacement');
+          assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles), true,
+            'A snapshot can already see the new value');
+          assert.equal(await readTitlePreference(`${preferencesFile}.tmp`), true, 'The new value is staged');
+          assert.equal(await readTitlePreference(), false, 'The old value remains on disk before replacement');
+          assert.equal(await app.evaluate(() => globalThis.titleCommit.valueAtReply), undefined, 'No success reply before replacement');
+        }
+      } finally {
+        if (enabled) await app.evaluate(() => globalThis.titleCommit.release());
+      }
+      // Wait for the renderer to handle the save reply before independently checking memory and disk.
       await page.waitForFunction(expected => {
         const input = document.querySelector('[data-settings-anchor="auto-session-title"] input');
         return input?.checked === expected && !input.hasAttribute('aria-disabled');
       }, enabled);
-      const saved = await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles);
-      assert.equal(saved, enabled);
-      assert.equal(JSON.parse(await readFile(join(profile, 'preferences.json'), 'utf8')).autoGenerateSessionTitles, enabled);
+      assert.equal(await page.evaluate(async () => (await window.desktop.snapshot()).preferences.autoGenerateSessionTitles), enabled);
+      assert.equal(await readTitlePreference(), enabled);
+      if (enabled) assert.equal(await app.evaluate(() => globalThis.titleCommit.valueAtReply), true, 'Success replies only after the file has the new value');
     }
     const threshold = page.getByRole('spinbutton', { name: '触发比例百分比', exact: true });
     await threshold.waitFor();

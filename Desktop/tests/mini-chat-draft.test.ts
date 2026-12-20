@@ -7,8 +7,9 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { ComposerStore } from '../electron/composer-store';
 import { nextHookWorkspaceGenerations } from '../electron/hook-projects';
-import { modelPreference, preferredModel } from '../electron/model-preference';
+import { defaultModelPreference, modelPreference, preferredModel } from '../electron/model-preference';
 import { externalSessionCommandAllowed } from '../electron/external-connector-policy';
+import { statusAccount } from '../electron/status-account';
 import type { SessionRuntime } from '../electron/session-runtimes';
 import { TaskWorkspaces, type TaskWorkspace } from '../electron/task-workspaces';
 import { registeredWorkspace, sessionProject } from '../electron/workspace-management';
@@ -33,6 +34,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
   const source = ts.createSourceFile('main.ts', await readFile(new URL('../electron/main.ts', import.meta.url), 'utf8'),
     ts.ScriptTarget.Latest, true);
   const names = ['handle', 'beginSession', 'connect', 'replaceMiniRuntime', 'performProviderSettings',
+    'stepPlan', 'activeDefaultModel', 'externallyOwned',
     'parkedDrafts', 'draftModelWrites', 'setDraftModel', 'draftModelState',
     'selectedDraft', 'draftHasContent', 'parkDraft', 'selectDraft', 'selectedRuntime', 'selectRuntime',
     'editWorkspaceMembership', 'saveWorkspacePreferences', 'isTaskWorktreePath', 'validateRuntimeWorkspace',
@@ -125,6 +127,11 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     creatingDrafts, createdDrafts, composers, snapshot, transition: false, deletingArchived: false,
     updateInstalling: false, status: 'ready', sessionNavigation: { busy: false }, miniNavigation: { busy: false },
     providerSettingsPending: true, canApplyProviders: () => true, guardIdle: async () => {},
+    predictionScope: () => 'fixture-scope',
+    predictedTurns: { reset: (scope: string) => assert.equal(scope, 'fixture-scope') },
+    savedProviderVersion: 1, appliedProviderVersion: 0, providerWait: undefined, providerApplyFailed: false,
+    projectedVersion: undefined, previousCatalogVersions: new WeakMap(), isAdditiveModelCatalog: () => false,
+    additiveRecoveryVersion: undefined, providerProjectionUnsafe: false, runtimeManifest: { patches: ['desktop-background-command-state'] },
     projectProviders: async () => { providerEffects.push('projectProviders'); }, authData: {}, dataRoot: 'fixture-data',
     text: (value: string) => value, pathKey: (value: string) => value.toLowerCase(),
     workspaceDirectory: async (value: string) => value, projectSourceFolders, registeredWorkspace, sessionProject,
@@ -139,7 +146,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     } },
     app: { getPath: () => 'C:/mini-chat-fixture/documents' },
     randomUUID: () => `new-draft-${++sequence}`,
-    preferredModel, modelPreference,
+    preferredModel, modelPreference, defaultModelPreference, statusAccount,
     emptyLaunch, draftLaunchChanges, emit: () => {}, savePreferences: async () => {},
     workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
     queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},
@@ -160,7 +167,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     rememberModel: async () => {}, promptNeedsQueue: () => false, isProjectTrustInput: () => false,
     sessionTitles: { register() {} },
     pendingMessages: { drain() {} },
-    externalTasks: { retains: (value: SessionRuntime) => externalWorkers.has(value) },
+    externalPreparing: new Set<SessionRuntime>(), externalTasks: { retains: (value: SessionRuntime) => externalWorkers.has(value) },
     externalSessionCommandAllowed,
   };
   api = runInNewContext(javascript + '\n({ handle, selectedDraft, selectedRuntime, selectRuntime, performProviderSettings })', context);

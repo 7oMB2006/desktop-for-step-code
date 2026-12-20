@@ -9,7 +9,7 @@ import type { SessionRuntime, SessionRuntimes } from '../electron/session-runtim
 const credential = (profile = 'step_plan') => ({ type: 'oauth', access: 'fixture-private-key', profile, expires: Number.MAX_SAFE_INTEGER });
 function worker() {
   const source = { id: 'fixture-worker', rpc: { pid: 23456 }, status: 'connected', state: {
-    sessionId: 'fixture-session', model: { provider: 'step', id: 'step-5-preview', input: ['text', 'image'] },
+    sessionId: 'fixture-session', model: { provider: 'step', id: 'step-5', input: ['text', 'image'] },
   } } as unknown as SessionRuntime;
   source.rpc.request = async () => source.state;
   return source;
@@ -54,7 +54,7 @@ test('BVR pairs active credentials with all four official profile endpoints', ()
     assert.equal(selection.channel, channel);
     assert.equal(selection.region, region);
     assert.equal(selection.key, 'fixture-private-key');
-    assert.equal(selection.model, 'step-5-preview');
+    assert.equal(selection.model, 'step-5');
   }
   assert.equal(bvrSelection({ step: credential('step') }, source).channel, 'plan');
 });
@@ -112,7 +112,7 @@ test('BVR context is credential-free; approved completions remain on Plan and se
   for (const call of calls) {
     assert.equal(call.url, 'https://api.stepfun.com/step_plan/v1/chat/completions');
     assert.equal(call.init?.redirect, 'error');
-    assert.equal(JSON.parse(String(call.init?.body)).model, 'step-5-preview');
+    assert.equal(JSON.parse(String(call.init?.body)).model, 'step-5');
     assert.equal(new Headers(call.init?.headers).get('Authorization'), 'Bearer fixture-private-key');
   }
 });
@@ -169,12 +169,12 @@ test('BVR reads the live runtime model, not a stale Desktop snapshot or pending 
   const { context, post, source } = await fixture(t);
   const selected = await context();
   source.pendingModel = { model: { id: 'not-applied', provider: 'step', name: 'pending' } };
-  assert.equal((await context()).model, 'step-5-preview');
+  assert.equal((await context()).model, 'step-5');
   const live = { ...source.state, model: { ...source.state!.model!, id: 'step-3.7-flash' } };
   source.rpc.request = async () => live;
   assert.equal((await post('/complete', { revision: selected.revision, kind: 'text', prompt: 'research' })).status, 409);
   assert.equal((await context()).model, 'step-3.7-flash');
-  assert.equal(source.state!.model!.id, 'step-5-preview');
+  assert.equal(source.state!.model!.id, 'step-5');
 });
 
 test('BVR invalidation aborts an in-flight paid request and never returns its result', async t => {
@@ -253,7 +253,7 @@ for (const [profile, endpoint] of [
       transcription: { model: 'stepaudio-2.5-asr', language: 'zh', enable_itn: true }, format: { type: 'wav' },
     } } });
     assert.equal(calls[1].url, `${endpoint}/chat/completions`);
-    assert.equal(calls[1].body.model, 'step-5-preview');
+    assert.equal(calls[1].body.model, 'step-5');
     for (const call of calls) {
       assert.equal(call.init?.redirect, 'error');
       assert.equal(new Headers(call.init?.headers).get('Authorization'), 'Bearer fixture-private-key');

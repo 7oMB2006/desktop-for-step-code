@@ -178,28 +178,70 @@ test('intermediate agent_end and settled never release ownership or announce com
   } finally { await pool.stopAll(); }
 });
 
-test('queued review choices survive edits and failed dispatch, and cannot become a mid-task steer', async () => {
+test('queued review choices survive edits and preflight rejection, and cannot become a mid-task steer', async () => {
   const host = worker();
-  const calls: any[] = [];
-  let reject = true;
+  const calls: Record<string, unknown>[] = [], admitted: Record<string, unknown>[] = [], failures: unknown[] = [];
+  let rejectPreflight = true;
   host.rpc = { start() {}, respond() {}, async stop() {}, async request(_type, payload) {
-    calls.push(payload); if (reject) throw new Error('preflight failed'); return {};
+    calls.push(payload!); return {};
   } };
-  const queue = new PendingMessages(() => {}, () => {});
+  const queue = new PendingMessages(() => {}, (_host, error) => failures.push(error), undefined, undefined, undefined,
+    async (target, payload, valid, dispatched) => {
+      assert.equal(valid(), true);
+      admitted.push(payload);
+      if (rejectPreflight) throw new Error('preflight failed');
+      dispatched();
+      return target.rpc.request('prompt', payload);
+    });
   const id = queue.enqueue(host, 'task', reviewPayload(host, { message: 'task' }));
   reserveReview(host, reviewPayload(host, { message: 'task' }));
   queue.edit(host, id, 0, 'edited task');
   host.busy = true;
   await assert.rejects(queue.steer(host, id, 1), /in order/);
   assert.equal(calls.length, 0);
+  assert.equal(admitted.length, 0);
   host.busy = false;
   await queue.drain(host);
-  assert.equal(calls[0].completionReview, true);
+  const edited = { message: 'edited task', completionReview: true };
+  assert.deepEqual(admitted, [edited]);
+  assert.deepEqual(calls, [], 'Rejected preflight never issues a prompt RPC');
+  assert.deepEqual(failures, [new Error('preflight failed')]);
   assert.equal(queue.list(host)[0].sending, false);
-  reject = false; queue.resumed(host);
+  assert.equal(queue.list(host)[0].retry, undefined);
+  assert.deepEqual(queue.firstSendable(host), { id, version: 1 });
+  rejectPreflight = false; queue.resumed(host);
   await queue.drain(host);
-  assert.equal(calls[1].completionReview, true);
-  assert.equal(calls[1].message, 'edited task');
-  queue.delivered(host, 'edited task');
+  assert.deepEqual(admitted, [edited, edited]);
+  assert.deepEqual(calls, [edited]);
+  assert.equal(queue.delivered(host, 'edited task'), true);
+  assert.equal(queue.list(host).length, 0);
+});
+
+test('a queued review with a lost prompt receipt cannot replay without an explicit, versioned resend', async () => {
+  const host = worker();
+  const calls: Record<string, unknown>[] = [], failures: unknown[] = [];
+  host.rpc = { start() {}, respond() {}, async stop() {}, async request(_type, payload) {
+    calls.push(payload!);
+    if (calls.length === 1) throw new Error('prompt receipt lost');
+    return {};
+  } };
+  const queue = new PendingMessages(() => {}, (_host, error) => failures.push(error));
+  const payload = reviewPayload(host, { message: 'task' });
+  const id = queue.enqueue(host, 'task', payload);
+  reserveReview(host, payload);
+  await queue.drain(host);
+  assert.deepEqual(calls, [{ message: 'task', completionReview: true }]);
+  assert.deepEqual(failures, [new Error('prompt receipt lost')]);
+  assert.equal(queue.list(host)[0].retry, 'unknown');
+  assert.equal(queue.list(host)[0].version, 1);
+  assert.equal(queue.firstSendable(host), undefined);
+  queue.resumed(host);
+  await queue.drain(host);
+  await assert.rejects(queue.steer(host, id, 0), /has changed/);
+  assert.equal(calls.length, 1);
+  await queue.steer(host, id, 1);
+  assert.deepEqual(calls[1], { message: 'task', completionReview: true, streamingBehavior: 'steer' });
+  assert.equal(queue.delivered(host, 'task'), true);
+  assert.equal(host.launch?.reviewArmed, false);
   assert.equal(queue.list(host).length, 0);
 });

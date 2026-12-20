@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Compass, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
+import { Activity, ArrowLeft, ArrowRight, ArrowUpRight, BarChart3, CalendarClock, Clock3, Compass, Folder, Info, Pause, Pencil, Play, Plug, Plus, RotateCw, Save, Search, ShieldCheck, TextSearch, Trash2, X } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { AppMenu, type AppMenuItem } from './AppMenu';
 import { IconButton } from './IconButton';
+import { WorkbenchHeading } from './WorkbenchHeading';
 import { ScrollThumb } from './ConversationScrollThumb';
 import { WorkbenchSearch } from './WorkbenchSearch';
 import type { CronAssociation, CronAutomaticRecovery, CronHistoryEntry, CronHost, CronRecoveryPreview, CronTask, Session } from './contracts';
@@ -79,16 +80,18 @@ export type ScheduledHistoryEntry = Pick<CronHistoryEntry, 'id' | 'state' | 'upd
   & { sessionId?: string; chat?: { name: string; open: () => void } };
 type ScheduleHost = CronHost & { writable?: boolean };
 
-export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
+export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, runtimeTasksSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onRuntimeTasks, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
   selected: boolean;
   pluginsSelected?: boolean;
   pluginsAttention?: boolean;
   usageSelected?: boolean;
+  runtimeTasksSelected?: boolean;
   sitesSelected?: boolean;
   onNewSession: () => void;
   onScheduledTasks: () => void;
   onPlugins?: () => void;
   onUsage?: () => void;
+  onRuntimeTasks?: () => void;
   onSites?: () => void;
   onSearchChange?: (query: string) => void;
   onFulltextSearch?: (query: string, trigger: HTMLButtonElement) => void;
@@ -138,6 +141,12 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
           aria-label={zh ? '定时任务' : 'Schedules'} data-tooltip={selected ? zh ? '返回会话' : 'Back to conversation' : zh ? '定时任务' : 'Schedules'} onClick={onScheduledTasks}>
           <Clock3 size={15} aria-hidden="true"/>
         </button>
+        {onRuntimeTasks && <button type="button" className="runtime-tasks-entry" disabled={disabled}
+          aria-current={runtimeTasksSelected ? 'page' : undefined} aria-pressed={runtimeTasksSelected}
+          aria-label={zh ? '后台任务' : 'Background tasks'}
+          data-tooltip={runtimeTasksSelected ? zh ? '返回会话' : 'Back to conversation' : zh ? '后台任务' : 'Background tasks'} onClick={onRuntimeTasks}>
+          <Activity size={15} aria-hidden="true"/>
+        </button>}
       </div>
       {onPlugins && <>
         <div id={searchId} className="sidebar-search-field" inert={!searchOpen} aria-hidden={!searchOpen}>
@@ -379,16 +388,11 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
     }
   }}>
     <div key={creating ? 'create' : task ? `task-${task.id}` : 'list'} className={`scheduled-page${leaving ? ' is-leaving' : ''}`} inert={leaving || saving}>
-    <header className="scheduled-heading workbench-heading workbench-column" data-list={list && !remote}>
-      <div className="workbench-title">
-        {!list ? <IconButton title={t('返回任务列表', 'Back to schedules')} onClick={back}><ArrowLeft size={17}/></IconButton>
-          : (remote ? onExit : onReturnToConversation) && <IconButton title={t('返回会话', 'Back to chat')}
-            onClick={remote ? onExit : onReturnToConversation}><ArrowLeft size={17}/></IconButton>}
-        {!remote && list && <CalendarClock size={20} aria-hidden="true"/>}
-        {!remote && task && <span className="workbench-breadcrumb">定时任务</span>}
-        <h1 ref={heading} tabIndex={-1}>{title}</h1>
-        {list && <span className="workbench-count" role="status">{refreshing ? t('刷新中…', 'Refreshing…') : t(`${shown.length} 项任务`, `${shown.length} tasks`)}</span>}
-      </div>
+    <WorkbenchHeading className="scheduled-heading" list={list && !remote} title={title} headingRef={heading}
+      icon={!remote && list ? CalendarClock : undefined} breadcrumb={!remote && task ? t('定时任务', 'Schedules') : undefined}
+      backLabel={!list ? t('返回任务列表', 'Back to schedules') : t('返回会话', 'Back to chat')}
+      onBack={!list ? back : remote ? onExit : onReturnToConversation}
+      badge={list && <span className="workbench-count" role="status">{refreshing ? t('刷新中…', 'Refreshing…') : t(`${shown.length} 项任务`, `${shown.length} tasks`)}</span>}>
       {list && !remote &&
         <div className="scheduled-filters workbench-filters">
           {search}
@@ -401,7 +405,7 @@ export function ScheduledTasks({ jobs, onCreate, onDelete, onUpdate, onDisableAu
             onClick={remote ? () => { setFailure(''); onRefresh(); } : onRefresh}><RotateCw size={15}/></IconButton>}
           {list && onCreate && <button type="button" className="primary" disabled={!canCreate} onClick={create}><Plus size={16}/>{createLabel}</button>}
         </div>}
-    </header>
+    </WorkbenchHeading>
     {(issue || failure) && <div className="workbench-column scheduled-feedback">
       {issue && <div className="scheduled-boundary" role="status"><Info size={15}/><span>{issue}</span></div>}
       {failure && <div className="scheduled-failure" role="alert">{failure}</div>}

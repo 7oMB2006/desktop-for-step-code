@@ -22,6 +22,7 @@ import { isFullAccessRisk } from '../src/full-access-risk';
 import { questionnaire } from '../src/questionnaire';
 import { cronState, hasScheduledCron, type CronState } from './cron-state';
 import { restoreSelectedModel, UnavailableModelError } from './model-preference';
+import { isStepPreview } from '../src/step-host-catalog';
 import { backgroundLaneStates, backgroundState, hasBackgroundWork, type BackgroundLaneState } from './background-work';
 import { taskOutcome } from './task-outcome';
 export { taskOutcome } from './task-outcome';
@@ -176,6 +177,8 @@ export interface SessionRuntime {
   models: Model[];
   pendingModel?: ModelSelection;
   modelUnavailable?: import('../src/contracts').ModelAvailabilityIssue;
+  clmOverride?: { sessionId: string; enabled: boolean };
+  providerRecoveryPending?: boolean;
   stats?: SessionStats;
   pendingUI: Map<string, UIRequest>;
   uiTimers: Map<string, NodeJS.Timeout>;
@@ -188,6 +191,7 @@ export interface SessionRuntime {
   createdAt?: number;
   queued?: boolean;
   stopping?: boolean;
+  stopRevision?: number;
   cron?: CronState;
   backgroundActive?: boolean;
   btwActive?: boolean;
@@ -207,6 +211,7 @@ function workspaceKey(cwd: string) {
   return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 interface RuntimeIdleOptions {
+  verifyConnectedState?: boolean;
   stopHost?: boolean;
   stateTimeout?: number;
   allowStoppingBackgroundCommands?: boolean;
@@ -221,15 +226,18 @@ type TaskWorkspaceStart = ({ candidate: TaskWorkspace; sessionId?: never; worksp
   | { sessionId: string; workspace: TaskWorkspace; candidate?: never })
   & { signal?: AbortSignal };
 export class RuntimeIdleError extends Error {}
-export class BackgroundCommandStateError extends RuntimeIdleError {}
+export class BackgroundCommandStateError extends RuntimeIdleError {
+  owner?: { runtimeId: string; sessionId?: string };
+}
 export class BackgroundCommandsRunningError extends BackgroundCommandStateError {
   constructor(readonly count: number) { super('Stop background commands in this session before changing its runtime'); }
 }
 const backgroundCommandsUnverified = () => new BackgroundCommandStateError(
   'Cannot verify background commands for this session; try again once the session is connected');
 const sessionFileKey = (path?: string) => path ? normalizedWorkspaceKey(resolve(path), process.platform) : undefined;
-type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string; startupFile?: string; pending?: Promise<void> };
-function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
+type TransportRetirement = { worker: SessionRuntime; sessionId?: string; file?: string;
+  startup?: { file: string; sessionId?: string }; pending?: Promise<void> };
+export function backgroundCommandCount(state: unknown, sessionId: string | undefined): number | undefined {
   if (!sessionId || !state || typeof state !== 'object' || !('sessionId' in state) || state.sessionId !== sessionId
     || !('desktopBackgroundCommands' in state)) return;
   const snapshot = state.desktopBackgroundCommands;
@@ -249,7 +257,7 @@ function cronBlocksResourceWrite(state: CronState | undefined, options: RuntimeI
 export class SessionRuntimes {
   private updateLeases = new WeakSet<RuntimeUpdateLease>();
   private drainingTransports = new Map<WorkerTransport, TransportRetirement>();
-  private startupFiles = new WeakMap<WorkerTransport, string>();
+  private startupTargets = new WeakMap<WorkerTransport, { file: string; sessionId?: string }>();
   readonly workers = new Map<string, SessionRuntime>();
   readonly unreadSessionIds = new Set<string>();
   private hookSubmissions = new WeakMap<SessionRuntime, HookSubmission>();
@@ -288,6 +296,7 @@ export class SessionRuntimes {
       event?: (worker: SessionRuntime, event: RuntimeEvent) => RuntimeEvent;
       messages?: (worker: SessionRuntime, messages: Message[]) => Promise<Message[]>;
       initializeModel?: (worker: SessionRuntime, restoring: boolean) => Promise<void>;
+      stepPlan?: () => boolean;
       hasRememberedFullAccess?: (cwd: string, projectTrusted: boolean) => Promise<boolean>;
       pluginsReady?: (worker: SessionRuntime) => Promise<void>;
       pluginsReset?: (worker: SessionRuntime) => void;
@@ -314,7 +323,8 @@ export class SessionRuntimes {
     const file = sessionFileKey(sessionFile);
     for (const entry of this.drainingTransports) {
       const [, retiring] = entry;
-      if (sessionId && retiring.sessionId === sessionId || file && (retiring.file === file || retiring.startupFile === file)) return entry;
+      if (sessionId && (retiring.sessionId === sessionId || retiring.startup?.sessionId === sessionId)
+        || file && (retiring.file === file || retiring.startup?.file === file)) return entry;
     }
   }
   hasSessionRetirement(sessionId?: string, sessionFile?: string) {
@@ -337,7 +347,7 @@ export class SessionRuntimes {
     const previous = this.drainingTransports.get(transport);
     if (previous?.pending) return previous.pending;
     const retiring: TransportRetirement = previous ?? { worker, sessionId: worker.state?.sessionId,
-      file: sessionFileKey(worker.state?.sessionFile), startupFile: this.startupFiles.get(transport) };
+      file: sessionFileKey(worker.state?.sessionFile), startup: this.startupTargets.get(transport) };
     const stop = Promise.resolve().then(stopTransport).then(
       () => { this.drainingTransports.delete(transport); },
       error => { retiring.pending = undefined; throw error; },
@@ -357,7 +367,9 @@ export class SessionRuntimes {
     await this.hooks.beforePrompt?.(worker, message);
   }
   private assertModelAvailable(worker: SessionRuntime) {
-    if (worker.modelUnavailable) throw new Error('STARTUP_NOT_READY: select an available model first');
+    if (worker.providerRecoveryPending) throw new Error('provider:failed');
+    if (worker.modelUnavailable || (this.hooks.stepPlan?.() && isStepPreview(worker.state?.model)))
+      throw new Error('STARTUP_NOT_READY: select an available model first');
   }
   private observeStartup(worker: SessionRuntime, state: RuntimeStartup) {
     const current = worker.startup;
@@ -680,6 +692,7 @@ export class SessionRuntimes {
   }
   require(id = this.activeId) {
     const worker = id && this.workers.get(id);
+    if (worker && worker.providerRecoveryPending) throw new Error('provider:failed');
     if (!worker || worker.status !== 'connected' || worker.cronGated || worker.mobileProposal) throw new Error('This session runtime is not connected');
     this.assertSessionReleased(worker.state?.sessionId, worker.state?.sessionFile);
     return worker;
@@ -721,13 +734,20 @@ export class SessionRuntimes {
     recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
     return this.openWorker(node, entry, cwd, env, sessionPath, branch, false, undefined, recoverModel, task, mobileProposal);
   }
+  prepareSaved(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, target: { id: string; path: string },
+    recoverModel = false, mobileProposal?: true) {
+    return this.openWorker(node, entry, cwd, env, target.path, undefined, false, undefined, recoverModel, undefined, mobileProposal, target.id);
+  }
   private assertStartupOwner(worker: SessionRuntime, transport: WorkerTransport) {
     if (this.workers.get(worker.id) !== worker || worker.rpc !== transport || worker.status === 'disconnected')
       throw new Error('Session runtime stopped during startup');
   }
   private async openWorker(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, sessionPath?: string, branch?: BranchOperation,
-    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true) {
-    const targetSessionId = task?.sessionId ?? existing?.state?.sessionId ?? (branch?.kind === 'open-copy' ? branch.sessionId : undefined);
+    activate = true, existing?: SessionRuntime, recoverModel = false, task?: TaskWorkspaceStart, mobileProposal?: true,
+    savedSessionId?: string) {
+    const copy = branch?.kind === 'open-copy' ? branch : undefined;
+    const expectedSavedId = savedSessionId ?? copy?.sessionId;
+    const targetSessionId = expectedSavedId ?? task?.sessionId ?? existing?.state?.sessionId;
     const assertTargetReleased = () => this.assertSessionReleased(targetSessionId, sessionPath);
     assertTargetReleased();
     const worker: SessionRuntime = existing ?? {
@@ -1013,7 +1033,7 @@ export class SessionRuntimes {
     worker.rpc = transport;
     this.workers.set(worker.id, worker);
     const startupFile = sessionFileKey(sessionPath);
-    if (startupFile) this.startupFiles.set(transport, startupFile);
+    if (startupFile) this.startupTargets.set(transport, { file: startupFile, sessionId: targetSessionId });
     const startedAt = performance.now();
     let phase: RuntimeStartupDiagnostic['phase'] = 'launch', phaseStartedAt = startedAt;
     const progress = (next: RuntimeStartupDiagnostic['phase'], status: RuntimeStartupDiagnostic['status'] = 'starting') => {
@@ -1050,9 +1070,11 @@ export class SessionRuntimes {
       };
       const systemPolicy = desktopSystemPolicy(cwd);
       assertTargetReleased();
-      const bound = !branch && transport.openBound && await transport.openBound({
+      // A prepared copy has its own saved identity. A branch operation on the
+      // source must not open a second resident writer for that source.
+      const bound = (!branch || copy) && transport.openBound && await transport.openBound({
         node, entry, cwd, env: startupEnv, runtimeId: worker.id, sessionFile: sessionPath,
-        sessionId: existing?.state?.sessionId, systemPolicy,
+        sessionId: expectedSavedId ?? existing?.state?.sessionId, systemPolicy,
         remote: launch?.args.some(value => /[\\/]desktop-remote\.mjs$/.test(value)) ?? false,
       });
       this.assertStartupOwner(worker, transport);
@@ -1070,11 +1092,16 @@ export class SessionRuntimes {
       const result = bound || existing && !sessionPath ? { cancelled: false }
         : await request(sessionPath ? 'switch_session' : 'new_session', sessionPath ? { sessionPath, cwdOverride: cwd } : {}, 60000);
       if (result.cancelled) throw new Error('Session operation cancelled');
+      // A path is not proof of the history's identity. Do not bind tools or run
+      // the opened hook on behalf of a substituted history.
+      const assertSavedSession = (state?: RuntimeState) => {
+        if (expectedSavedId !== undefined && state?.sessionId !== expectedSavedId)
+          throw new Error(copy ? 'Copied session identity changed' : 'Session history identity changed');
+      };
+      if (expectedSavedId !== undefined) assertSavedSession(bound ? core : await request('get_state'));
       if (branch) {
-        const sourceState = await request('get_state');
-        if (branch.kind === 'open-copy') {
-          if (sourceState.sessionId !== branch.sessionId) throw new Error('Copied session identity changed');
-        } else {
+        if (branch.kind !== 'open-copy') {
+          const sourceState = await request('get_state');
           const history = await request('get_entries');
           if (history.leafId !== branch.leafId) throw new Error('Session history changed; reopen it and try again');
           const selected = activeHistory(history.entries, history.leafId).find(item => item.id === branch.entryId);
@@ -1098,10 +1125,14 @@ export class SessionRuntimes {
       this.assertStartupOwner(worker, transport);
       const sessionRestoredAt = performance.now();
       progress('snapshot');
+      if (expectedSavedId === undefined) worker.status = 'connected';
+      const state = await request('get_state');
+      assertSavedSession(state);
       worker.status = 'connected';
-      worker.state = await request('get_state');
+      worker.state = state;
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
+      assertSavedSession(worker.state);
       if (verifiedTask) {
         const sessionId = worker.state?.sessionId;
         if (!sessionId || !task?.candidate && sessionId !== expectedTaskSession)
@@ -1192,7 +1223,7 @@ export class SessionRuntimes {
       }
       if (this.workers.get(worker.id) === worker && worker.rpc === transport) this.workers.delete(worker.id);
       throw error;
-    } finally { this.startupFiles.delete(transport); }
+    } finally { this.startupTargets.delete(transport); }
   }
   private async bindStartup(worker: SessionRuntime) {
     const rpc = worker.rpc;
@@ -1222,6 +1253,21 @@ export class SessionRuntimes {
       throw new Error('Desktop startup model restoration failed');
     this.observeStartup(worker, state);
   }
+  private async restoreClm(worker: SessionRuntime, rpc: WorkerTransport, clm: SessionRuntime['clmOverride']) {
+    if (!clm || clm.sessionId !== worker.state?.sessionId) return;
+    const assertCurrent = () => {
+      this.assertStartupOwner(worker, rpc);
+      if (worker.state?.sessionId !== clm.sessionId) throw new Error('Session changed during working context restoration');
+    };
+    assertCurrent();
+    await rpc.request('prompt', { message: clm.enabled ? '/clm on' : '/clm off' });
+    assertCurrent();
+    const restored = await rpc.request('get_desktop_clm');
+    assertCurrent();
+    if (restored?.sessionId !== clm.sessionId || restored.enabled !== clm.enabled)
+      throw new Error('Could not restore working context mode');
+    worker.clmOverride = clm;
+  }
   async recoverModel(worker: SessionRuntime, model: import('./model-preference').ModelPreference) {
     if (!worker.modelUnavailable || worker.mutating || worker.stopping || this.isBusy(worker))
       throw new Error('Session model cannot be changed right now');
@@ -1234,13 +1280,19 @@ export class SessionRuntimes {
       await restoreSelectedModel(worker, model, 'en', true);
       this.assertStartupOwner(worker, rpc);
       await this.modelReady(worker);
+      const issue = worker.modelUnavailable;
       worker.pendingModel = undefined;
       worker.modelUnavailable = undefined;
+      try { await this.restoreClm(worker, rpc, worker.clmOverride); }
+      catch (error) {
+        if (worker.rpc === rpc) worker.modelUnavailable = issue;
+        throw error;
+      }
     } finally { worker.mutating = false; this.publish(); }
     void this.hooks.pluginsReady?.(worker).catch(() => {});
   }
-  hasNonSnapshotOperations(worker: SessionRuntime): boolean {
-    return worker.operations > (this.reads.get(worker)?.size ?? 0);
+  hasNonSnapshotOperations(worker: SessionRuntime, ownedOperations = 0): boolean {
+    return worker.operations > ownedOperations + (this.reads.get(worker)?.size ?? 0);
   }
   read(worker: SessionRuntime): Promise<void> {
     if (worker.status !== 'connected' || this.workers.get(worker.id) !== worker) return Promise.resolve();
@@ -1310,7 +1362,7 @@ export class SessionRuntimes {
       if (state.sessionId) this.feedbackHistories.set(worker, { leafId: worker.leafId, rpc, messages: decorated,
         history: feedbackHistory(history.entries ?? [], history.leafId ?? null, state.sessionId, decorated) });
     }
-    worker.models = models;
+    worker.models = this.hooks.stepPlan?.() ? models.filter((model: Model) => !isStepPreview(model)) : models;
     if (this.statsVersions.get(worker) === statsVersion) worker.stats = stats;
     worker.touched = Date.now();
     if (!worker.backgroundActive && !worker.backgroundLanes && !this.backgroundObservations.has(worker)
@@ -1478,29 +1530,39 @@ export class SessionRuntimes {
     }
   }
   async retryLatest(worker: SessionRuntime, entryId: string, message: string) {
+    const rpc = worker.rpc, sessionId = worker.state?.sessionId, sessionFile = worker.state?.sessionFile;
+    const stopRevision = worker.stopRevision;
+    const current = () => this.workers.get(worker.id) === worker && worker.rpc === rpc
+      && worker.state?.sessionId === sessionId && worker.status === 'connected'
+      && !worker.stopping && worker.stopRevision === stopRevision;
+    const assertCurrent = () => { if (!current()) throw new Error('Session runtime changed while preparing the edit'); };
     await this.assertExecutionReady(worker);
+    assertCurrent();
     await this.assertIdle(worker);
+    assertCurrent();
     await this.read(worker);
+    assertCurrent();
     const latest = [...worker.messages].reverse().find(item => item.role === 'user');
     if (!latest?.entryId || latest.entryId !== entryId) throw new Error('Only the most recent saved message can be edited');
     const images = typeof latest.content === 'string' ? [] : latest.content.filter(block => block.type === 'image');
     if (!message.trim() && !images.length) throw new Error('Message is empty');
-    const rpc = worker.rpc;
     const { commands } = await rpc.request('get_commands');
+    assertCurrent();
     if (!commands?.some((command: { name: string; source: string }) => command.name === '_desktop_retry' && command.source === 'extension')) {
       throw new Error('This runtime does not support editing messages');
     }
     const history = await rpc.request('get_entries');
+    assertCurrent();
     if (history.leafId !== worker.leafId) throw new Error('Session history changed; try again');
     const selected = activeHistory(history.entries, history.leafId).find(item => item.id === entryId);
     if (!selected || selected.type !== 'message' || selected.message?.role !== 'user') throw new Error('Invalid edit point');
-    const sessionId = worker.state?.sessionId;
-    const sessionFile = worker.state?.sessionFile;
     const permissionPreset = worker.permissionPreset;
     this.feedbackHistories.delete(worker);
     await rpc.request('prompt', { message: `/_desktop_retry ${entryId}` }, 60000);
+    assertCurrent();
     await this.read(worker);
-    if (worker.state?.sessionId !== sessionId || (worker.leafId ?? null) !== selected.parentId) {
+    assertCurrent();
+    if ((worker.leafId ?? null) !== selected.parentId) {
       throw new Error('Runtime did not restore the edit point');
     }
     this.emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
@@ -1509,33 +1571,43 @@ export class SessionRuntimes {
     let dispatched = false;
     try {
       await this.preparePrompt(worker, message);
-      await this.submitPrompt(worker, { message: await projectInstructionsMessage(worker.cwd, message, images.length),
-        ...(images.length ? { images } : {}) }, true, undefined, undefined, () => { dispatched = true; });
+      assertCurrent();
+      const input = await projectInstructionsMessage(worker.cwd, message, images.length);
+      assertCurrent();
+      await this.submitPrompt(worker, { message: input,
+        ...(images.length ? { images } : {}) }, true, undefined, current, () => { dispatched = true; });
     } catch (error) {
       // A missing reply cannot prove the edited prompt never ran.
-      if (rpc.isResident && dispatched && !(error instanceof RpcCommandError)) throw error;
-      if (worker.rpc !== rpc || worker.state?.sessionId !== sessionId) throw error;
-      const current = await rpc.request('get_entries');
+      if (dispatched && !(error instanceof RpcCommandError)) throw error;
+      if (!current() || worker.permissionPreset !== permissionPreset) throw error;
+      const observed = await rpc.request('get_entries');
+      if (!current() || worker.permissionPreset !== permissionPreset) throw error;
       // A rejected submission may not append anything. Restore the saved leaf
       // so the original question remains editable instead of stranding its draft.
-      if ((current.leafId ?? null) === selected.parentId && sessionFile) {
+      if ((observed.leafId ?? null) === selected.parentId && sessionFile) {
         this.feedbackHistories.delete(worker);
         if (rpc.isResident) {
           await rpc.request('desktop_restore_retry', { sessionId, expectedLeaf: selected.parentId, leafId: history.leafId });
         } else {
           this.hooks.pluginsReset?.(worker);
           const restored = await rpc.request('switch_session', { sessionPath: sessionFile, cwdOverride: worker.cwd }, 60000);
+          assertCurrent();
           if (restored.cancelled) throw new Error('Submission failed and history restoration was cancelled');
           if (permissionPreset && permissionPreset !== 'full-access') await rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
+          assertCurrent();
           if (worker.startup) await this.bindStartup(worker);
         }
+        assertCurrent();
         await this.read(worker);
-        if (worker.state?.sessionId !== sessionId || worker.leafId !== history.leafId) throw new Error('Submission failed and history could not be restored');
+        assertCurrent();
+        if (worker.leafId !== history.leafId) throw new Error('Submission failed and history could not be restored');
         if (!rpc.isResident) {
           await this.modelReady(worker);
+          assertCurrent();
           if (worker.startup) void this.hooks.pluginsReady?.(worker).catch(() => {});
           else await this.hooks.pluginsReady?.(worker);
         }
+        assertCurrent();
         this.emit({ type: 'desktop_history', runtimeId: worker.id, runtimeRevision: ++worker.revision, sessionId, messages: worker.messages });
       }
       throw error;
@@ -1544,10 +1616,16 @@ export class SessionRuntimes {
   async assertAllIdle(options: RuntimeIdleOptions = {}) {
     const workers = [...this.workers.values()];
     const owners = workers.map(worker => ({ worker, rpc: worker.rpc, sessionId: worker.state?.sessionId,
-      requireConnected: options.allowRemote && worker.remoteAttached }));
+      requireConnected: options.verifyConnectedState && worker.status === 'connected' || options.allowRemote && worker.remoteAttached }));
     for (const worker of workers) {
       if (worker.mutating) throw new Error('Session operation in progress');
-      await this.assertIdle(worker, { ...options, stopHost: options.stopHost !== false });
+      try { await this.assertIdle(worker, { ...options, stopHost: options.stopHost !== false,
+        verifyState: options.verifyState || options.verifyConnectedState && worker.status === 'connected' }); }
+      catch (error) {
+        if (error instanceof BackgroundCommandStateError)
+          error.owner = { runtimeId: worker.id, sessionId: worker.state?.sessionId };
+        throw error;
+      }
     }
     if (workers.length !== this.workers.size || owners.some(({ worker, rpc, sessionId, requireConnected }) => this.workers.get(worker.id) !== worker
       || worker.rpc !== rpc || worker.state?.sessionId !== sessionId
@@ -1562,6 +1640,17 @@ export class SessionRuntimes {
   async refresh(worker: SessionRuntime, node: string, entry: string, env: NodeJS.ProcessEnv,
     options: { allowUnavailableModel?: boolean; manualRestart?: { approval?: RuntimeRestartApproval; validate(): void } } = {}) {
     const restart = options.manualRestart;
+    let clm = worker.clmOverride;
+    const recovering = worker.providerRecoveryPending;
+    if (clm && clm.sessionId === worker.state?.sessionId && worker.status === 'connected' && !recovering && !worker.modelUnavailable) {
+      const rpc = worker.rpc, revision = worker.revision;
+      const mode = await rpc.request('get_desktop_clm', {}, 3000);
+      if (this.workers.get(worker.id) !== worker || worker.rpc !== rpc || worker.revision !== revision
+        || worker.state?.sessionId !== clm.sessionId || worker.status !== 'connected'
+        || mode?.sessionId !== clm.sessionId || typeof mode.enabled !== 'boolean')
+        throw new Error('Session changed before restoring working context mode');
+      worker.clmOverride = clm = { sessionId: clm.sessionId, enabled: mode.enabled };
+    }
     if (restart?.approval) {
       if (restart.approval.worker !== worker) throw new Error('capability:restart-state-changed');
       await this.assertConfirmedRestartIdle(restart.approval);
@@ -1585,6 +1674,8 @@ export class SessionRuntimes {
       await stop;
       await this.openWorker(node, entry, worker.cwd, env, sessionFile, undefined, false, worker);
       if (worker.state?.sessionId !== sessionId) throw new Error('Runtime changed session identity');
+      // Only the replacement transport may issue local setup prompts during recovery.
+      worker.providerRecoveryPending = false;
       try { await restoreSelectedModel(worker, model); }
       catch (error) {
         if (!options.allowUnavailableModel || !(error instanceof UnavailableModelError)) throw error;
@@ -1605,7 +1696,9 @@ export class SessionRuntimes {
       if (permissionPreset && permissionPreset !== 'full-access') await worker.rpc.request('prompt', { message: `/permissions ${permissionPreset}` });
       await this.read(worker);
       await this.modelReady(worker);
+      await this.restoreClm(worker, worker.rpc, clm);
     } catch (error) {
+      worker.providerRecoveryPending = recovering;
       worker.state = previousState;
       await this.suspend([worker]);
       if (error instanceof UnavailableModelError) {

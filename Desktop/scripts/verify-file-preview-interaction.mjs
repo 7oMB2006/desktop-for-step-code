@@ -395,8 +395,7 @@ try {
   const oldGrant = await page.evaluate(() => window.fixtureFileDrop.files[0].id);
   await panel.locator('canvas[data-ready=true]').waitFor();
   assert.equal(await identity.textContent(), 'brief.pdf');
-  assert.equal(await page.evaluate(async grantId => (await window.desktop.fileOpen({ grantId }, 'preview')).destination,
-    oldGrant), 'preview');
+  assert.equal(await page.evaluate(async grantId => (await window.desktop.fileOpen({ grantId }, 'preview')).destination, oldGrant), 'preview');
   const oldPanel = await panel.elementHandle();
   try {
     const newChat = page.locator('.new-chat');

@@ -54,6 +54,7 @@ export function parseFrontends(value) {
       || wanted.includes('floating') !== (floating !== undefined)) invalid();
     ids.add(id);
     const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
+    if (declared?.permissions.includes('appearance.background.apply')) invalid();
     if (host !== undefined && (!declared || floating !== undefined)) invalid();
     if (floating === undefined) return { id, title: title.trim(), entry, surfaces: [...wanted],
       ...(declared && { host: declared }) };

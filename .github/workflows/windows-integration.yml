@@ -24,7 +24,7 @@ jobs:
   acceptance:
     name: Build and acceptance
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.group == 'runtime' && 60 || 45 }}
     outputs:
       group: ${{ steps.acceptance.outputs.group }}
       complete: ${{ steps.acceptance.outputs.complete }}
@@ -316,6 +316,7 @@ jobs:
             Desktop/test-results/ci-${{ inputs.group }}.json
             Desktop/test-results/ci-windows-${{ inputs.group }}-summary.md
             Desktop/test-results/cold-submission/results.json
+            Desktop/test-results/resident-session-isolation/result.json
           if-no-files-found: ignore
           retention-days: 7
 

@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { PluginHostBroker } from '../../electron/plugin-host-broker';
+import { PluginPermissions } from '../../electron/plugin-permissions';
 import { StepPluginHostProvider, type ImageFailureDiagnostic } from '../../electron/plugin-host-step';
 import { PluginHostBindingStore } from '../../electron/plugin-host-contract.mjs';
 import { installationReceipt, packageFingerprint, writeReceipts } from '../../electron/plugin-files.mjs';
 import type { SessionRuntime, SessionRuntimes } from '../../electron/session-runtimes';
-import type { Capability } from '../../../examples/plugins/host-client/protocol.mjs';
+import type { Capability, HostRouting } from '../../../examples/plugins/host-client/protocol.mjs';
 import { pluginHostAccount, withPluginHostAccount } from '../../electron/plugin-host-account';
 import { STEP_ASR_MODEL, STEP_TTS_MODEL } from '../../src/step-host-catalog';
 import type { PluginHostModels } from '../../src/capabilities';
@@ -19,7 +20,9 @@ export const selectFixtureAccount = (ticket: unknown) => ticket === fixtureAccou
 
 export async function hostService(t: Pick<TestContext, 'after'>, options: {
   capabilities?: Capability[]; independentCapabilities?: Capability[]; model?: string;
+  routing?: HostRouting;
   independentTools?: true;
+  policies?: boolean; background?: () => boolean;
   profile?: string; configured?: boolean; settings?: boolean; request?: typeof fetch;
   recordImageFailure?: (details: ImageFailureDiagnostic) => void | Promise<void>;
   packageDirectory?: string;
@@ -42,7 +45,7 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
   await writeFile(join(directory, 'step.plugin.json'), JSON.stringify(manifest));
   await writeFile(join(directory, 'dfsc.host.json'), JSON.stringify({ schemaVersion: 1, hostApiVersion: 1,
     consumer: { kind: 'mcp-stdio', server: 'example' }, capabilities: options.capabilities ?? ['model.text'],
-    independentCapabilities: options.independentCapabilities, independentTools: options.independentTools }));
+    independentCapabilities: options.independentCapabilities, independentTools: options.independentTools, routing: options.routing }));
   if (options.settings) await writeFile(join(directory, 'dfsc.settings.json'), JSON.stringify({
     schemaVersion: 1, consumer: { kind: 'json-file-v1', server: 'example' },
     groups: [{ id: 'connection', title: 'Connection', fields: [
@@ -59,8 +62,8 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
     profile: options.profile ?? 'step_plan', expires: Date.now() + 3600000 } }) as Record<string, any>,
     changing: false, transportAllowed: true, approved: true, confirmations: [] as string[],
     confirm: undefined as ((signal?: AbortSignal) => Promise<boolean>) | undefined };
-  const worker = { id: randomUUID(), status: 'connected', state: { sessionId: randomUUID(),
-    model: { provider: 'step', id: options.model ?? 'step-5-preview', input: ['text', 'image'] } },
+  const worker = { id: randomUUID(), cwd: root, status: 'connected', state: { sessionId: randomUUID(),
+    model: { provider: 'step', id: options.model ?? 'step-3.7-flash', input: ['text', 'image'] } },
     rpc: { request: async () => worker.state } } as unknown as SessionRuntime;
   const pool = { workers: new Map([[worker.id, worker]]), activeId: worker.id,
     confirm: async (_worker: SessionRuntime, _title: string, message: string, signal?: AbortSignal) => {
@@ -75,10 +78,13 @@ export async function hostService(t: Pick<TestContext, 'after'>, options: {
   const store = new PluginHostBindingStore(root);
   const account = pluginHostAccount(state.auth)!.binding;
   const models: PluginHostModels = Object.fromEntries((options.capabilities ?? ['model.text']).map(id =>
-    [id, id === 'model.asr' ? STEP_ASR_MODEL : id === 'model.tts' ? STEP_TTS_MODEL : options.model ?? 'step-5-preview']));
+    [id, id === 'model.asr' ? STEP_ASR_MODEL : id === 'model.tts' ? STEP_TTS_MODEL : options.model ?? 'step-3.7-flash']));
   if (options.configured !== false) await store.select(descriptor, { revision: 'unconfigured', mode: 'follow', account, models });
+  const policies = new PluginPermissions(root);
+  if (options.policies) await policies.load();
   broker = new PluginHostBroker({ root, pool, provider, language: () => 'zh',
+    policies: options.policies ? policies : undefined, background: options.background,
     validateConsumer: async () => state.transportAllowed, budgets: options.budgets });
   await broker.start();
-  return { root, directory, descriptor, receipt, state, worker, pool, provider, store, broker, calls, account, models };
+  return { root, directory, descriptor, receipt, state, worker, pool, provider, store, broker, calls, account, models, policies };
 }

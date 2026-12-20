@@ -27,6 +27,25 @@ function view(broker: PluginFrontendBroker, entry = 'package', instance = 'origi
   return { id, events, leave: () => { active = false; } };
 }
 
+test('a changed pool cancels only affected in-flight frontend requests and ignores late replies', async () => {
+  const ready = defer<void>(), release = defer<string>();
+  let started = 0;
+  const broker = new PluginFrontendBroker(async () => true, (_binding, req) => ({
+    description: 'text', target: { model: String(req.input), reservation: {} },
+    invoke: async () => { if (++started === 2) ready.resolve(); return release.promise; },
+  }));
+  const id = randomUUID();
+  broker.bind(id, { viewId: id, pluginId: 'example', instance: 'one', fingerprint: 'fixture', entry: 'webui',
+    label: 'plugin', declaration: { version: 1, permissions: ['model.text'] }, current: () => true, emit: () => {} });
+  const follow = broker.invoke(id, request('model.text', randomUUID(), 'dfsc-decision'));
+  const pinned = broker.invoke(id, request('model.text', randomUUID(), 'dfsc-decision-member'));
+  await ready.promise;
+  broker.textBindingsChanged(new Set(['dfsc-decision']));
+  release.resolve('reply');
+  assert.deepEqual(await follow, { ok: false, error: 'STALE_CONTEXT' });
+  assert.deepEqual(await pinned, { ok: true, value: 'reply' });
+});
+
 test('versioned declarations are strict; unknown and repeated permissions cannot obtain partial grants', () => {
   assert.deepEqual(parseFrontendCapabilities({ version: 1, permissions: ['account.voices'] }),
     { version: 1, permissions: ['account.voices'] });

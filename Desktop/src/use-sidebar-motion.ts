@@ -1,14 +1,17 @@
 import { useLayoutEffect, useRef } from 'react';
 
-export function useSidebarMotion(layoutKey: string) {
+export function useSidebarMotion(layoutKey: string, pageLimits: ReadonlyMap<string, number>) {
   const tree = useRef<HTMLElement>(null);
   const positions = useRef(new Map<string, DOMRect>());
+  const previousLimits = useRef(pageLimits);
   useLayoutEffect(() => {
     const root = tree.current;
     if (!root) return;
     const rows = [...root.querySelectorAll<HTMLElement>('[data-reorder-id]')];
     const next = new Map<string, DOMRect>();
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const paging = previousLimits.current !== pageLimits;
+    previousLimits.current = pageLimits;
     rows.forEach(row => row.getAnimations().forEach(animation => animation.cancel()));
     const bounds = root.getBoundingClientRect();
     rows.forEach(row => {
@@ -20,6 +23,9 @@ export function useSidebarMotion(layoutKey: string) {
       const id = `${row.dataset.reorderKind}:${row.dataset.reorderId}`;
       const old = positions.current.get(id);
       const rect = next.get(id)!;
+      if (paging && !old && !reduced && row.dataset.reorderKind === 'session') {
+        row.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'cubic-bezier(.65, 0, .35, 1)' });
+      }
       if (!old || reduced || !rect.height) continue;
       const x = old.left - rect.left, y = old.top - rect.top;
       if (Math.abs(x) + Math.abs(y) < 1) continue;
@@ -33,6 +39,6 @@ export function useSidebarMotion(layoutKey: string) {
         { duration: 260, easing: 'cubic-bezier(.22, 1, .36, 1)' });
     }
     positions.current = next;
-  }, [layoutKey]);
+  }, [layoutKey, pageLimits]);
   return tree;
 }

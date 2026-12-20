@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { expandSidebarFixture } from './expand-sidebar-fixture.mjs';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
@@ -61,6 +62,7 @@ try {
   mark('runtime and fixture sessions ready');
   await page.getByText('Step Code \u5df2\u8fde\u63a5', { exact: true }).waitFor({ timeout: 60000 });
   const tree = page.locator('.workspace-tree');
+  await expandSidebarFixture(page, 40);
   await page.waitForFunction(() => {
     const composer = document.querySelector('.composer .composer-input');
     return composer && !composer.disabled &&

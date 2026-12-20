@@ -198,27 +198,40 @@ jobs:
       - name: Require all job outcomes and exact group receipts
         id: outcomes
         run: node scripts/ci-macos-policy.mjs outcomes
-      - uses: actions/download-artifact@v4
+      - name: Download exact group receipts
+        id: receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.outcomes.outputs.docs-only == 'false'
         with:
           artifact-ids: ${{ needs.interface.outputs.receipt-id }},${{ needs.sessions.outputs.receipt-id }},${{ needs.runtime.outputs.receipt-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: receipts
       - name: Verify complete source and package inventories
         if: steps.outcomes.outputs.docs-only == 'false'
-        run: node scripts/ci-macos-policy.mjs conclude receipts
-      - uses: actions/download-artifact@v4
+        env:
+          RECEIPT_DOWNLOAD_PATH: ${{ steps.receipts.outputs.download-path }}
+        run: |
+          : "${RECEIPT_DOWNLOAD_PATH:?Receipt download did not complete}"
+          node scripts/ci-macos-policy.mjs conclude receipts
+      - name: Download exact tested candidate
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.outcomes.outputs.docs-only == 'false'
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact-id }}
           merge-multiple: true
+          digest-mismatch: error
           path: candidate
       - name: Recheck the exact tested archive before promotion
         if: steps.outcomes.outputs.docs-only == 'false'
         env:
+          CANDIDATE_DOWNLOAD_PATH: ${{ steps.download.outputs.download-path }}
           CI_MACOS_COMMIT: ${{ needs.prepare.outputs.commit }}
           CI_MACOS_CANDIDATE_SHA256: ${{ needs.prepare.outputs.sha256 }}
-        run: node scripts/ci-macos-policy.mjs candidate candidate
+        run: |
+          : "${CANDIDATE_DOWNLOAD_PATH:?Candidate download did not complete}"
+          node scripts/ci-macos-policy.mjs candidate candidate
       - name: Upload fully tested preview candidate (not a Release)
         if: steps.outcomes.outputs.docs-only == 'false'
         uses: actions/upload-artifact@v4

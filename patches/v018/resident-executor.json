@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "b68d6d9ceb3abfe0cb984b147b3721921e242ade",
+  "patch": "678dba9e8d9d426e0423e14a8b72b0c173be4db9",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -13,7 +13,7 @@
     "packages/coding-agent/src/core/process-registry.ts": "25bbc0b243014653390656c9958ec72b69d86dda",
     "packages/coding-agent/src/core/resident-admission.ts": "996c3352287611b9bcfaa6b9cf21939cbb5d4b8d",
     "packages/coding-agent/src/core/resolve-config-value.ts": "6564e9f8860e49d00c102da797dce969b0d511f9",
-    "packages/coding-agent/src/core/session-manager.ts": "97eba0ff4e215854746fd59fe35fb85114015f19",
+    "packages/coding-agent/src/core/session-manager.ts": "9b2ed0d8924ca37f2243dfad99fb47c5e4709e56",
     "packages/coding-agent/src/core/tools/bash.ts": "5221c8f0a4618daa03ae5e491618eabde25c0e7f",
     "packages/coding-agent/src/core/tools/find.ts": "f88c9d13d92d6446faa657e461c96c74f6f8520c",
     "packages/coding-agent/src/core/tools/grep.ts": "7a8a50b792d9e65b195a554626b2226d356867c4",
@@ -25,7 +25,7 @@
     "packages/coding-agent/src/features/subagent/execute.ts": "96da330dc9db9c3999b5d237b91cbca1238c6050",
     "packages/coding-agent/src/features/subagent/helpers.ts": "3e12b83543942e8a2b254173f25cae1fbd9ff585",
     "packages/coding-agent/src/features/subagent/plugin-role-worker.ts": "def0d718d11ece51c1a9b3904abfafbfa0eff019",
-    "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "dce184bf4fdc75e1bc7d8dfa2e23f135dd198def",
+    "packages/coding-agent/src/features/subagent/rpc-adapter.ts": "afb9c7ff7457ac19636802240cc76bb72c701ca5",
     "packages/coding-agent/src/features/workflow/runtime.ts": "1bcf797c37175c391835da7cf3227db98ddefdf7",
     "packages/coding-agent/src/index.ts": "1f97df11a52076e9769b073c447e2612b78799f0",
     "packages/coding-agent/src/main.ts": "e1b35b5a31552b256297af5ee8116d99ecbe24bd",

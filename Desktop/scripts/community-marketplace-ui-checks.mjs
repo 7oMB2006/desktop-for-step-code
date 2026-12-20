@@ -21,15 +21,23 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
     await add.waitFor();
     await row.locator('img').evaluate(img => img.decode());
     await add.click();
-    const messages = page.getByRole('button', { name: '插件消息' });
+    const messages = page.getByRole('button', { name: '插件消息', exact: true });
     await page.waitForFunction(() => document.querySelector('.pc-messages-trigger')?.dataset.level === 'error');
-    await messages.click();
-    const feedback = page.getByRole('dialog', { name: '插件消息' });
-    await feedback.locator('.cap-error').waitFor();
-    await feedback.getByRole('button', { name: '关闭插件消息' }).click();
+    const feedback = page.getByRole('dialog', { name: '插件消息', exact: true });
+    const failure = feedback.getByText('市场操作失败，请检查来源、网络和 Git 环境。', { exact: true });
+    const closeFeedback = async () => {
+      await feedback.getByRole('button', { name: '关闭插件消息', exact: true }).click();
+      await feedback.waitFor({ state: 'hidden' });
+    };
+    await failure.waitFor();
+    await closeFeedback();
     await add.click();
     await added.waitFor();
-    assert.notEqual(await messages.getAttribute('data-level'), 'error');
+    assert.equal(await feedback.isVisible(), false, 'A successful retry must not reopen the previous error');
+    assert.equal(await messages.getAttribute('data-level'), 'error', 'The previous error remains available for review');
+    await messages.click();
+    await failure.waitFor();
+    await closeFeedback();
     assert.equal(await sources.getAttribute('aria-selected'), 'true');
     assert.equal(await add.count(), 0);
     await discover.click();
@@ -51,6 +59,26 @@ export async function verifyCommunityMarketplaceUi({ browser, base }) {
     await sources.click();
     await add.waitFor();
     assert.equal(await added.count(), 0, 'A matching market name must not identify the community repository');
+    await page.goto(preview('local'));
+    await sources.click();
+    const local = page.locator('.pc-source-row').filter({ hasText: 'wallpaper-pilot-local' });
+    await local.getByRole('button', { name: '关联目录' }).click();
+    await local.getByRole('checkbox').check();
+    await page.waitForFunction(() => document.querySelector('.pc-local-watch input:checked:not(:disabled)'));
+    for (const language of ['zh', 'en']) {
+      await page.evaluate(detail => dispatchEvent(new CustomEvent('plugin-center-language', { detail })), language);
+      await page.getByRole('button', { name: language === 'zh' ? '从文件夹添加' : 'Add from folder' }).waitFor();
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(value => window.pluginCenterTest.theme(value), theme);
+        for (const width of [390, 760, 1440]) {
+          await page.setViewportSize({ width, height: 820 });
+          assert.equal(await local.getByRole('checkbox').isChecked(), true);
+          const overflow = await page.locator('.pc-local-actions,.pc-source-row,.pc-local-watch,.pc-local-actions button')
+            .evaluateAll(items => items.filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.className));
+          assert.deepEqual(overflow, [], `${language}/${theme}/${width}: local source controls fit`);
+        }
+      }
+    }
     assert.deepEqual(errors, []);
     console.log('Community marketplace UI: preset add and retry, tab retention, discover, removal, and source recognition passed.');
   } finally {

@@ -204,6 +204,27 @@ test('Mac candidate binds preview, updater, manifests, checksums and commit to t
   }
 });
 
+test('Mac partial rerun reuses the prepared identity across earlier and later receipts, but not a short download', async t => {
+  const fixture = candidateFixture(t);
+  const prepared = { commit: identity.commit, sha256: fixture.sha256 };
+  const needs = workflowOutcomes();
+  Object.assign(needs.prepare.outputs, prepared);
+  const receipts = temporary(t);
+  for (const [group, id] of [['interface', '101'], ['sessions', '203'], ['runtime', '204']]) {
+    Object.assign(needs[group].outputs, prepared, { 'receipt-id': id });
+    const value = { ...receipt(group), ...prepared };
+    for (const mode of ['source', 'package']) value[mode].candidateSha256 = prepared.sha256;
+    writeFileSync(join(receipts, `ci-macos-receipt-${group}.json`), JSON.stringify(value));
+  }
+  assert.equal(needs.prepare.outputs['artifact-id'], '100');
+  const expected = validateWorkflowOutcomes(needs, identity.commit);
+  validateReceipts(receipts, expected);
+  assert.deepEqual(await verifyCandidate(fixture.directory, expected.commit, expected.sha256), prepared);
+  const archive = join(fixture.directory, fixture.preview);
+  writeFileSync(archive, readFileSync(archive).subarray(0, 10));
+  await assert.rejects(verifyCandidate(fixture.directory, expected.commit, expected.sha256), /Candidate archive hash mismatch/);
+});
+
 test('Mac CLI cannot grant outcomes or promote receipts without valid evidence', t => {
   const directory = temporary(t);
   for (const command of ['inputs', 'outcomes', 'conclude', 'receipt', 'candidate']) {

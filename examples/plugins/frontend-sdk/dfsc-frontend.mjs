@@ -8,7 +8,7 @@ export class FrontendHostError extends Error {
 
 const codes = new Set([
   'UNAVAILABLE', 'UNDECLARED', 'INVALID_REQUEST', 'STALE_CONTEXT', 'DENIED',
-  'REPLAY', 'BUSY', 'CANCELLED', 'TIMEOUT', 'PROVIDER_FAILED',
+  'REPLAY', 'BUSY', 'CANCELLED', 'TIMEOUT', 'PROVIDER_FAILED', 'CONFLICT', 'QUOTA', 'INCOMPLETE',
 ]);
 
 export async function connectFrontendHost(bridge = globalThis.dfscHost) {
@@ -27,6 +27,17 @@ export async function connectFrontendHost(bridge = globalThis.dfscHost) {
   return Object.freeze({
     version: 1,
     context,
+    ...(typeof bridge.bindings === 'function' && { bindings: Object.freeze({
+      read: () => unwrap(() => bridge.bindings()),
+      request: proposal => unwrap(() => bridge.bindings(proposal)),
+    }) }),
+    ...(typeof bridge.requestPermission === 'function' && {
+      requestPermission: (permission, model = '') => unwrap(() => bridge.requestPermission(permission, model)),
+    }),
+    ...(typeof bridge.storage === 'function' && { storage: Object.freeze({
+      read: scope => unwrap(() => bridge.storage({ scope })),
+      write: (scope, revision, data) => unwrap(() => bridge.storage({ scope, revision, data })),
+    }) }),
     subscribe: listener => bridge.subscribe(listener),
     begin(permission, input = {}) {
       if (!permissions.has(permission)) throw new FrontendHostError('UNDECLARED');

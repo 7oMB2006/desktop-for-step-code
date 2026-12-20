@@ -1,11 +1,12 @@
 import type { ProviderApi, ProviderInfo } from './contracts';
 import { resolveCatalogProvider } from './provider-catalog';
 
-export type ProviderBrandId = 'stepfun' | 'deepseek' | 'kimi' | 'zhipu' | 'bailian' | 'minimax' | 'openai' | 'anthropic' | 'gemini' | 'siliconflow' | 'ark';
-export type ProviderBilling = 'usage' | 'subscription';
+export type ProviderBrandId = 'stepfun' | 'deepseek' | 'kimi' | 'zhipu' | 'bailian' | 'minimax' | 'openai' | 'anthropic' | 'gemini' | 'siliconflow' | 'ark' | 'opencode' | 'command-code';
+export type ProviderBilling = 'usage' | 'subscription' | 'credits';
 export const providerBillingLabels: Record<ProviderBilling, readonly [string, string]> = {
   usage: ['按量', 'Pay as you go'],
   subscription: ['套餐', 'Subscription'],
+  credits: ['额度', 'Credits'],
 };
 type Localized = readonly [zh: string, en: string];
 type Preset = {
@@ -24,6 +25,7 @@ type Preset = {
 };
 
 const miniMaxUrl = 'https://api.minimax.cn/v1';
+const commandCodeUrl = 'https://api.commandcode.ai/provider';
 
 export const providerPresets: readonly Preset[] = [
   {
@@ -106,12 +108,41 @@ export const providerPresets: readonly Preset[] = [
     label: ['北京 · 官方 API Key', 'Beijing · Official API key'], billing: 'usage', officialApiOnly: true,
     baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', api: 'openai-completions',
   },
+  {
+    id: 'opencode-go', brand: 'opencode', name: ['OpenCode Go', 'OpenCode Go'],
+    label: ['Go 订阅 API Key', 'Go subscription API key'], billing: 'subscription', officialApiOnly: true,
+    baseUrl: 'https://opencode.ai/inference/go/openai/v1', api: 'openai-completions',
+  },
+  {
+    id: 'command-code-chat', brand: 'command-code', name: ['Command Code（Chat）', 'Command Code (Chat)'],
+    label: ['Chat Completions', 'Chat Completions'], billing: 'credits', officialApiOnly: true,
+    baseUrl: `${commandCodeUrl}/v1`, api: 'openai-completions',
+  },
+  {
+    id: 'command-code-responses', brand: 'command-code', name: ['Command Code（Responses）', 'Command Code (Responses)'],
+    label: ['OpenAI Responses', 'OpenAI Responses'], billing: 'credits', officialApiOnly: true,
+    baseUrl: `${commandCodeUrl}/v1`, api: 'openai-responses',
+  },
+  {
+    id: 'command-code-messages', brand: 'command-code', name: ['Command Code（Messages）', 'Command Code (Messages)'],
+    label: ['Anthropic Messages', 'Anthropic Messages'], billing: 'credits', officialApiOnly: true,
+    baseUrl: commandCodeUrl, api: 'anthropic-messages',
+  },
 ];
+
+export function isOpenCodeGoEndpoint(url: URL): boolean {
+  return url.origin === 'https://opencode.ai' && /^\/(?:inference|zen)\/go(?:\/|$)/.test(url.pathname);
+}
 
 export function sameProviderEndpoint(left: string, right: string): boolean {
   try {
     return new URL(left).href.replace(/\/+$/, '') === new URL(right).href.replace(/\/+$/, '');
   } catch { return false; }
+}
+
+export function providerAnthropicMessagesPath(baseUrl: URL): string {
+  const versioned = sameProviderEndpoint(baseUrl.href, 'https://api.anthropic.com') || sameProviderEndpoint(baseUrl.href, commandCodeUrl);
+  return `${baseUrl.pathname.replace(/\/+$/, '')}/${versioned ? 'v1/messages' : 'messages'}`;
 }
 
 type PresetRoute = Pick<ProviderInfo, 'baseUrl' | 'api' | 'presetId'>;

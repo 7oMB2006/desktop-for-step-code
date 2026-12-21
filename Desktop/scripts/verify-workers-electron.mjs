@@ -1478,24 +1478,39 @@ async function nativeAcceptance(isolated) {
   // Keep only startup milestones, never terminal payloads or raw child diagnostics.
   await app.evaluate(() => {
     const channel = process.getBuiltinModule('node:diagnostics_channel').channel('child_process');
-    const trace = globalThis.workerTerminalTrace = { stage: 'requested' };
+    const started = Date.now();
+    const trace = globalThis.workerTerminalTrace = {};
+    const detach = [];
     const observe = ({ process: child }) => child.once('spawn', () => {
-      if (!child.spawnargs.some(arg => /windows-runtime-job\.ps1$/i.test(arg))) return;
-      trace.stage = 'job';
-      child.once('exit', code => { trace.exit = code; });
-      child.stderr?.on('data', bytes => {
+      const spec = child.spawnargs.indexOf('-Spec');
+      if (spec < 0 || !child.spawnargs.some(arg => /windows-runtime-job\.ps1$/i.test(arg))) return;
+      if (!JSON.parse(Buffer.from(child.spawnargs[spec + 1], 'base64').toString()).args.includes('--terminal-job')) return;
+      trace.jobMs = Date.now() - started;
+      child.once('exit', code => { trace.exit = code; trace.exitMs = Date.now() - started; });
+      const diagnostic = bytes => {
         const text = bytes.toString();
         trace.error = ['Add-Type', 'UnauthorizedAccess', 'MODULE_NOT_FOUND', 'ENOENT', 'EPERM', 'EACCES',
-          'PathTooLong', 'Cannot find module', 'CS0006', 'CS0016'].find(label => text.includes(label)) ?? trace.error ?? 'other';
-      });
-      child.stdout?.on('data', bytes => {
+          'PathTooLong', 'Cannot find module', 'CS0006', 'CS0016', 'Desktop runtime job failed',
+          'ERR_DLOPEN_FAILED', 'Cannot load native addon'].find(label => text.includes(label)) ?? trace.error ?? 'other';
+      };
+      const milestone = bytes => {
         const text = bytes.toString();
+        trace.firstOutputMs ??= Date.now() - started;
         for (const type of ['dfsc_runtime_job', 'ready', 'failed'])
-          if (text.includes(`"type":"${type}"`)) trace.stage = type;
+          if (text.includes(`"type":"${type}"`)) trace[type] = Date.now() - started;
+      };
+      child.stderr.on('data', diagnostic);
+      child.stdout.on('data', milestone);
+      detach.push(() => {
+        child.stderr.off('data', diagnostic);
+        child.stdout.off('data', milestone);
       });
     });
     channel.subscribe(observe);
-    globalThis.stopTerminalTrace = () => channel.unsubscribe(observe);
+    globalThis.stopTerminalTrace = () => {
+      channel.unsubscribe(observe);
+      for (const off of detach) off();
+    };
   });
   await page.locator('.right-tool-rail').getByRole('button', { name: '终端', exact: true }).click();
   const terminal = page.locator('#worker-terminal-panel');

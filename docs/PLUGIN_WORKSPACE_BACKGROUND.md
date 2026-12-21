@@ -50,3 +50,22 @@ node scripts/stage-wallpaper-marketplace.mjs '<new absolute marketplace director
 
 Add that directory as a local source in a compatible host. This stages only
 the example, not the user's library, and does not publish to the community.
+
+### Gallery preference acceptance
+
+Wallpaper Engine 0.2.0 declares `webui.host.storage: ["plugin"]` and uses the
+frontend SDK to remember the last selected project ID. This restores a preview,
+not a background, grant or restore revision. Old selections were not persisted.
+
+On Windows with a compatible source build, staged runtime and port 47661 free,
+run from `Desktop/` with a trusted original 0.1.0 marketplace staged from the
+previous checkout and a new output directory:
+
+```powershell
+node scripts/verify-wallpaper-storage.mjs '<0.1.0 marketplace>' '<new evidence directory>'
+```
+
+The default run redirects both isolated package copies to a fixture library.
+Append `--real-library` to use unmodified packages with a nonempty local Steam
+gallery. The hidden test checks upgrade, restart, renderer crash, preference
+reset and reinstall. It never approves a background or writes to Steam.

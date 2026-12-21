@@ -121,7 +121,7 @@ export function GitHubPulls(props: GitHubFormProps & {
   const [page, setPage] = useState(1);
   const [showCreate, setShowCreate] = useState(issueNumber !== undefined || Boolean(initialPull && 'create' in initialPull));
   const [selected, setSelected] = useState<PullTarget | undefined>(initialPull && 'number' in initialPull && !issueNumber ? initialPull : undefined);
-  const [number, setNumber] = useState(selected ? `${selected.number}` : '');
+  const [search, setSearch] = useState('');
   const listing = !showCreate && !selected;
   const pane = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
@@ -132,11 +132,16 @@ export function GitHubPulls(props: GitHubFormProps & {
   }, []);
   const split = wide && !!selected;
   const pulls = useQuery(props, props.active && (listing || split) ? { kind: 'pulls', page } : undefined);
+  const term = search.trim().toLowerCase();
+  const number = /^#?\d+$/.test(term) ? Number(term.replace(/^#/, '')) : 0;
+  const lookup = Number.isSafeInteger(number) && number > 0;
+  const matches = pulls.value?.items.filter(pull => lookup ? pull.number === number :
+    [pull.title, `@${pull.author}`, pull.headRef, pull.baseRef, pull.headRepository].some(value => value?.toLowerCase().includes(term))) ?? [];
   const openPull = (number: number) => {
     props.onNavigate();
     setShowCreate(false);
     setSelected({ number });
-    setNumber(String(number));
+    if (lookup) setSearch('');
   };
   const back = <button type="button" className="icon-button" title={t('PR 列表', 'PR list')} aria-label={t('PR 列表', 'PR list')} disabled={disabled}
     onClick={() => { props.onNavigate(); setShowCreate(false); setSelected(undefined); }}><ChevronLeft size={18}/></button>;
@@ -151,19 +156,24 @@ export function GitHubPulls(props: GitHubFormProps & {
           <Plus size={15}/>{!split && t('新建草稿 PR', 'New draft PR')}
         </button>
       </div>
-      <form className="github-row github-grow" onSubmit={event => {
-        event.preventDefault(); if (Number.isSafeInteger(Number(number)) && Number(number) > 0) openPull(Number(number));
+      <form className="github-row github-pr-search" onSubmit={event => {
+        event.preventDefault();
+        if (!disabled && lookup) openPull(number);
+        else if (!disabled && term && matches.length === 1) openPull(matches[0].number);
       }}>
         <label className="github-field github-grow">
-          <input type="number" min={1} step={1} value={number} required aria-label={t('PR 编号', 'PR number')}
-            placeholder={t('PR 编号', 'PR number')} onChange={event => setNumber(event.target.value)}/>
+          <Search size={15}/>
+          <input type="search" value={search} aria-label={t('按编号打开 PR 或筛选本页', 'Open PR by number or filter this page')}
+            placeholder={t('PR 编号或筛选本页', 'PR # or filter this page')} onChange={event => setSearch(event.target.value)}/>
         </label>
-        <button type="submit" className="icon-button" aria-label={t('查询 PR', 'Look up PR')} title={t('查询 PR', 'Look up PR')}><Search size={16}/></button>
+        {lookup && <button type="submit" disabled={disabled} className="icon-button" aria-label={t('查询 PR', 'Look up PR')} title={t(`打开 #${number}`, `Open #${number}`)}><ArrowRight size={16}/></button>}
       </form>
     <ReadFeedback reading={pulls} t={t}/>
-    {pulls.value?.items.length === 0 && <p className="github-muted">{t('此页无 PR。', 'No pull requests on this page.')}</p>}
+    {pulls.value && !matches.length && (lookup
+      ? <button type="button" className="github-button" disabled={disabled} onClick={() => openPull(number)}>{t(`打开 PR #${number}`, `Open PR #${number}`)}</button>
+      : <p className="github-muted" role="status">{term ? t('本页没有匹配的 PR。', 'No matches on this page.') : t('此页无 PR。', 'No pull requests on this page.')}</p>)}
     {pulls.value && <>
-      <ul className="github-item-list">{pulls.value.items.map(pull => <li key={pull.number}>
+      <ul className="github-item-list">{matches.map(pull => <li key={pull.number}>
         <button type="button" className="github-pr-entry" aria-current={selected?.number === pull.number ? 'page' : undefined}
           disabled={disabled} onClick={() => openPull(pull.number)}>
           <GitPullRequest size={16}/><strong>{pull.title}</strong>
@@ -309,13 +319,18 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
         <h4>{t('工作流', 'Workflows')}</h4>
         {detail.value.actionsUnavailable && <p className="github-error">{gitHubError(detail.value.actionsUnavailable, t)}</p>}
         {!detail.value.actionsUnavailable && detail.value.actions.items.length === 0 && <p className="github-muted">{t('此 head 暂无工作流运行。', 'No workflow runs returned for this head.')}</p>}
-        <ul className="github-item-list">{orderedChecks(detail.value.actions.items).map(item => <li key={item.id} className="github-row">
-          <CheckRow check={item} t={t}/>
-          <span className="github-muted">{t(`第 ${item.attempt} 次运行`, `Attempt ${item.attempt}`)}</span>
-          <button type="button" className="github-button" aria-expanded={run?.id === item.id && run.attempt === item.attempt} onClick={() => chooseRun(item)}>{t('查看任务', 'View jobs')}</button>
-        </li>)}</ul>
+        <ul className="github-item-list">{orderedChecks(detail.value.actions.items).map(item => {
+          const expanded = run?.id === item.id && run.attempt === item.attempt;
+          return <li key={`${item.id}:${item.attempt}`} className="github-run">
+            <button type="button" className="github-row github-source" aria-expanded={expanded} onClick={() => chooseRun(item)}>
+              <CheckRow check={item} t={t}/>
+              <span className="github-muted">{t(`第 ${item.attempt} 次运行`, `Attempt ${item.attempt}`)}</span>
+              <DisclosureChevron/>
+            </button>
+            {expanded && <GitHubJobs key={pull.headSha} {...props} pull={pull} run={item}/>}
+          </li>;
+        })}</ul>
         {!detail.value.actions.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部工作流运行', 'See all workflow runs on GitHub')}</GitHubLink>}
-        {run && <GitHubJobs key={`${pull.headSha}:${run.id}:${run.attempt}`} {...props} pull={pull} run={run}/>}
       </section>
       </div>
       {pull.state === 'open' && <GitHubPullActions key={`${pull.number}:${pull.headSha}:${pull.title}:${pull.body}`} {...props}
@@ -324,7 +339,9 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
   </section>;
 }
 
-function checkRank(check: GitHubCheck) {
+type CheckStatus = Omit<GitHubCheck, 'id'>;
+
+function checkRank(check: CheckStatus) {
   const result = check.conclusion || check.status;
   if (['failure', 'error', 'timed_out', 'action_required', 'startup_failure'].includes(result)) return 0;
   return result === 'success' ? 2 : 1;
@@ -334,7 +351,7 @@ function orderedChecks<T extends GitHubCheck>(checks: T[]) {
   return [...checks].sort((a, b) => checkRank(a) - checkRank(b));
 }
 
-function CheckRow({ check, t }: { check: GitHubCheck; t: GitHubTranslate }) {
+function CheckRow({ check, t }: { check: CheckStatus; t: GitHubTranslate }) {
   const labels: Record<string, string> = {
     success: t('通过', 'Passed'), failure: t('失败', 'Failed'), error: t('错误', 'Error'),
     timed_out: t('超时', 'Timed out'), action_required: t('需要处理', 'Action required'),
@@ -374,15 +391,15 @@ function GitHubJobs(props: GitHubFormProps & { pull: GitHubPull; run: GitHubRun 
   const { language, pull, run, disabled, prepare } = props;
   const t = githubTranslate(language);
   const jobs = useQuery(props, { kind: 'jobs', number: pull.number, headSha: pull.headSha, runId: run.id, attempt: run.attempt });
-  return <section className="github-stack github-section" aria-label={t('工作流任务', 'Workflow jobs')}>
+  return <section className="github-stack github-jobs" aria-label={t('工作流任务', 'Workflow jobs')}>
     <ReadFeedback reading={jobs} t={t}/>
-    <ul className="github-item-list">{jobs.value?.items.map(job => <li key={job.id} className="github-stack">
-      <div className="github-row"><span className="github-grow">{job.name} · {job.status}{job.conclusion ? ` · ${job.conclusion}` : ''}</span>
+    <ul className="github-item-list">{orderedChecks(jobs.value?.items ?? []).map(job => <li key={job.id} className="github-stack">
+      <div className="github-row"><CheckRow check={job} t={t}/>
         {job.status === 'completed' && job.conclusion && job.conclusion !== 'success' && <button type="button" className="github-button" disabled={disabled}
           onClick={() => prepare({ kind: 'job-rerun', number: pull.number, headSha: pull.headSha, jobId: job.id, runId: job.runId, attempt: job.attempt })}>{t('预览重跑此任务', 'Preview rerun for this job')}</button>}
       </div>
       {job.steps?.some(step => step.conclusion !== 'success') && <ul className="github-item-list">{job.steps.filter(step => step.conclusion !== 'success').map((step, index) =>
-        <li key={index}>{step.name} · {step.status}{step.conclusion ? ` · ${step.conclusion}` : ''}</li>)}</ul>}
+        <li className="github-row" key={index}><CheckRow check={step} t={t}/></li>)}</ul>}
     </li>)}</ul>
     {jobs.value?.items.length === 0 && <p className="github-muted">{t('此尝试暂无任务。', 'No jobs returned for this attempt.')}</p>}
     {jobs.value && !jobs.value.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看全部任务', 'See all jobs on GitHub')}</GitHubLink>}

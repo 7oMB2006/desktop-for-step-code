@@ -208,7 +208,13 @@ try {
   await workspace.getByRole('button', { name: 'New draft PR', exact: true }).click();
   assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Explicit fixture title');
   await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
-  await workspace.getByLabel('PR number', { exact: true }).fill('8');
+  const search = workspace.getByRole('searchbox', { name: 'Open PR by number or filter this page' });
+  await search.fill('LOCAL-PLUGINS');
+  await workspace.locator('.github-pr-entry').getByText('支持本地插件目录').waitFor();
+  assert.equal(await workspace.locator('.github-pr-entry').count(), 1);
+  await search.fill('no-such-pr');
+  await workspace.getByText('No matches on this page.').waitFor();
+  await search.fill('#8');
   await workspace.getByRole('button', { name: 'Look up PR' }).click();
   const requirements = workspace.getByRole('region', { name: 'Required merge checks' });
   await requirements.getByText('2/3 passed', { exact: true }).waitFor();
@@ -234,6 +240,13 @@ try {
     await page.getByText('暂不能合并：1 项必需检查失败', { exact: true }).waitFor();
     await page.locator('.github-pulls.is-split .github-pr-entry[aria-current]').waitFor();
     await capture('checks-zh');
+    assert.equal(await page.locator('.github-pr-search input').inputValue(), '');
+    const workflow = page.getByRole('button', { name: /Desktop CI/ });
+    await workflow.click();
+    await page.locator('.github-jobs').getByText('Fixture step').waitFor();
+    await capture('jobs-zh');
+    await workflow.click();
+    assert.equal(await page.locator('.github-jobs').count(), 0);
     await page.locator('.github-pr-entry').filter({ hasText: '支持本地插件目录' }).click();
     await page.locator('.github-pr-title').getByText(/支持本地插件目录/).waitFor();
     await page.locator('.github-pr-entry').filter({ hasText: '重启后恢复会话' }).click();
@@ -248,10 +261,11 @@ try {
   assert.equal(await workspace.getByLabel('Base branch', { exact: true }).isVisible(), false);
   await workspace.getByRole('button', { name: 'Review history', exact: true }).click();
   await workspace.getByText('No reviews returned.', { exact: true }).waitFor();
-  assert.equal(await workspace.getByRole('button', { name: 'View jobs' }).count(), 0);
+  assert.equal(await workspace.getByRole('button', { name: /Desktop CI/ }).count(), 0);
   await workspace.getByRole('button', { name: 'Checks and workflows', exact: true }).click();
-  await workspace.getByRole('button', { name: 'View jobs' }).click();
-  await workspace.getByText('Fixture step · completed · failure').waitFor();
+  await workspace.getByRole('button', { name: /Desktop CI/ }).click();
+  await workspace.locator('.github-run').filter({ hasText: 'Desktop CI' }).locator('li.github-row')
+    .filter({ hasText: 'Fixture step' }).getByText('Failed', { exact: true }).waitFor();
   await workspace.getByRole('button', { name: 'Preview rerun for this job' }).click();
   await preview.getByRole('button', { name: 'Return to edit' }).click();
   calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);

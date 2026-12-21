@@ -20,6 +20,9 @@
 .github-pulls.is-split .github-pr-list .github-item-list { gap: 4px; }
 .github-pulls.is-split .github-pr-list .github-item-list > li { border: 0; padding: 0; }
 .github-workspace .github-pr-list h3, .github-workspace .github-pulls > .github-row h3 { font-size: 18px; }
+.github-pr-search .github-field { position: relative; }
+.github-pr-search .github-field > svg { position: absolute; inset: 10px auto auto 10px; color: var(--muted); pointer-events: none; }
+.github-pr-search .github-field input[type=search] { padding-inline-start: 32px; font-size: 14px; }
 .github-pr-list .github-item-list > li { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .github-pr-list .github-item-list > li > a { flex: none; font-size: 12px; }
 .github-pr-list .github-pr-entry {
@@ -134,6 +137,14 @@
 .github-pr-detail .github-required .github-item-list > li { padding-inline-start: 2px; font-size: 15px; }
 .github-pr-detail .github-check-tools .github-source { font-size: 13px; padding-inline: 0; color: var(--ink); }
 .github-pr-detail .github-runs { gap: 4px; }
+.github-runs .github-item-list > .github-run { padding: 0; border: 0; min-width: 0; }
+.github-run > button.github-source {
+  width: 100%; padding: 9px 4px; gap: 8px 12px; text-align: start; color: var(--ink); font-size: 14px;
+}
+.github-run .github-jobs { margin: 2px 0 8px 11px; padding-inline-start: 16px; border-inline-start: 1px solid var(--border); }
+.github-jobs .github-item-list > .github-stack { gap: 4px; padding-block: 8px; }
+.github-jobs .github-stack:last-child { border: 0; }
+.github-jobs .github-stack > ul { padding-inline-start: 20px; }
 .github-pr-detail .github-button { font-size: 14px; min-height: 34px; padding-inline: 12px; }
 .github-pr-detail .github-section > .github-row:first-child { justify-content: flex-end; }
 .github-check-tools { justify-content: space-between; }

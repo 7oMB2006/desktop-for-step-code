@@ -573,6 +573,7 @@ function App() {
   }, [workerBrowserOpen, workerOwner, collaboration?.binding, workerRow?.attemptId, bridge]);
   const [remotePluginSession, setRemotePluginSession] = useState<string>();
   const workersAvailable = !isMini && bridge?.platform === 'win32';
+  const [workerReviewRequest, setWorkerReviewRequest] = useState(0);
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [pluginsVisited, setPluginsVisited] = useState(false);
   const [pluginEntries, setPluginEntries] = useState<PluginDesktopEntry[]>([]);
@@ -3436,7 +3437,11 @@ function App() {
         workerRows={workerIndex.enabled && bridge ? <WorkerSidebar index={workerIndex}
           source={workerSource} onSource={setWorkerSource} language={data.preferences.language}
           selected={workerRow?.taskId} open={taskId => openRemote(undefined, false, taskId)} query={sessionQuery} label={sessionLabelFilter}
-          review={() => openRemote(undefined, true)}/> : undefined}
+          review={() => {
+            // A sidebar request can arrive while the previous management snapshot is still open.
+            setWorkerReviewRequest(value => value + 1);
+            openRemote(undefined, true);
+          }}/> : undefined}
         externalOnly={workerIndex.enabled && workerSource === 'external'}
         activities={sidebarActivities} disclosure={workspaceDisclosure} query={sessionQuery} labelFilter={sessionLabelFilter} highlightQuery={stellarSearchQuery}
         selected={sitesOpen || scheduledOpen || pluginsOpen || remoteOpen || utilityViewOpen || fulltextOpen ? undefined : navigationTarget?.session.id ?? data.state?.sessionId}
@@ -3561,7 +3566,7 @@ function App() {
         language={data.preferences.language} close={() => setRemoteOpen(false)}/>
         : <div className="approval-notice" role="alert"><span>{t('任务或授权已变化', 'Task or access changed')}</span>
           <button onClick={() => setRemoteOpen(false)}>{t('返回', 'Back')}</button></div>
-        : remoteView === 'workers' ? <WorkerWorkbench bridge={bridge} language={data.preferences.language}
+        : remoteView === 'workers' ? <WorkerWorkbench key={workerReviewRequest} bridge={bridge} language={data.preferences.language}
           index={workerIndex} onBack={() => setRemoteOpen(false)}/>
         : <RemoteAccessPanel
         bridge={bridge} language={data.preferences.language} focusSessionId={remotePluginSession}

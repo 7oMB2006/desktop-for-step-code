@@ -75,12 +75,12 @@ try {
       assert.deepEqual(state.clients, []);
       assert.equal(await realpath(state.command), await realpath(join(resources, 'runtime/node/node.exe')));
       assert.equal(await realpath(state.entry), await realpath(join(resources, 'workers/dfsc.cjs')));
-      await page.getByRole('button', { name: '远程访问', exact: true }).click();
-      await page.getByRole('button', { name: /外部 Agent.*管理连接/u }).click();
       await page.getByRole('button', { name: '天工·百工', exact: true }).click();
       const panel = page.locator('.worker-panel');
+      assert.equal(state.firstUse, !restart);
+      if (!restart) await panel.getByRole('button', { name: '开启百工', exact: true }).click();
       await panel.getByText('未登录', { exact: true }).waitFor();
-      if (!restart) await panel.getByRole('switch').click();
+      assert.equal(await panel.getByRole('switch', { name: '允许本机派工' }).isChecked(), true);
       const preset = panel.getByRole('button', { name: 'Codex', exact: true });
       await preset.waitFor();
       assert.equal(await preset.isDisabled(), true);

@@ -977,7 +977,7 @@ async function fullAcceptance(initial) {
   await page.locator('.sidebar-settings').click();
   const settingsDialog = page.locator('.settings-dialog');
   const searchStorage = settingsDialog.getByRole('searchbox', { name: '搜索设置' });
-  await searchStorage.fill('设备存储');
+  await searchStorage.fill('派工账本');
   await searchStorage.press('Enter');
   const storage = settingsDialog.locator('.worker-storage');
   await storage.locator('.worker-storage-usage').waitFor();
@@ -1087,7 +1087,7 @@ async function fullAcceptance(initial) {
   assert.equal((await cli(isolated.connection, 'result', nextKept)).summary, 'third-ok');
   assert.equal((await cli(isolated.connection, 'result', resumed)).accepted, true);
   await page.locator('.sidebar-settings').click();
-  await searchStorage.fill('设备存储');
+  await searchStorage.fill('派工账本');
   await searchStorage.press('Enter');
   await storage.getByRole('button', { name: `查看任务 ${ref.taskId.slice(0, 8)} / ${ref.attemptId.slice(0, 8)}`, exact: true }).click();
   await dialog.getByText('1 / 3 · 历史只读', { exact: true }).waitFor();

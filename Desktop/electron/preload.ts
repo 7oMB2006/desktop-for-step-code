@@ -139,6 +139,7 @@ const bridge: DesktopBridge = {
   githubStatus: scope => github('githubStatus', scope),
   githubSetEnabled: enabled => github('githubSetEnabled', enabled),
   githubConnect: input => github('githubConnect', input),
+  githubAuthor: input => github('githubAuthor', input),
   githubDisconnect: input => github('githubDisconnect', input),
   githubSelect: input => github('githubSelect', input),
   githubRead: input => github('githubRead', input),

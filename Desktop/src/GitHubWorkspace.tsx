@@ -113,11 +113,12 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
         </div>
         <GitHubFacts values={[
           [t('GitHub API 账户', 'GitHub API account'), account ? `@${account.login}` : t('未选择', 'Unselected')],
-          [t('Git 提交作者', 'Git commit author'), [status.author?.name, status.author?.email].filter(Boolean).join(' · ') || t('未配置', 'Unconfigured')],
+          [t('工作台默认署名', 'Workbench default author'), account?.author ? `${account.author.name} · ${account.author.email}`
+            : [status.author?.name, status.author?.email].filter(Boolean).join(' · ') || t('未配置', 'Unconfigured')],
           [t('远端推送身份', 'Remote push identity'), status.repository && push?.pushIdentity === 'ssh'
-            ? t('SSH · 账户由本机 Git 验证', 'SSH · Account resolved by local Git')
+            ? t('SSH · 本机 Git，账户未核实', 'SSH · Local Git, account unverified')
             : status.repository && push?.pushIdentity === 'https'
-              ? t('HTTPS · 账户由 Git 凭据助手验证', 'HTTPS · Account resolved by Git credentials') : t('未确认', 'Unverified')],
+              ? t('HTTPS · 本机 Git，账户未核实', 'HTTPS · Local Git, account unverified') : t('未确认', 'Unverified')],
           [t('API 目标仓库', 'API target repository'), status.repository ?? t('未选择', 'Unselected')],
           ...(push?.pushRepository ? [[t('Git 推送目标', 'Git push destination'), push.pushRepository] as [string, string]] : []),
         ]}/>

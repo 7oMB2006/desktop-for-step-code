@@ -1,4 +1,7 @@
 .github-workspace { container: github / inline-size; font-size: 14px; }
+.github-auth-method { justify-self: start; flex-wrap: wrap; }
+.github-settings .github-button[aria-expanded=true] > svg:last-child { rotate: 180deg; }
+.github-settings .github-grow { overflow-wrap: anywhere; }
 .github-workspace > header { width: 100%; padding: 14px 24px; gap: 10px; min-height: 66px; border-bottom: 1px solid var(--border); }
 .github-workspace .plugin-workspace-identity { flex: none; }
 .github-workspace .github-workspace-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; gap: 0; container-type: size; }

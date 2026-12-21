@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { GitBranch, Minus, Plus, RefreshCw, X } from 'lucide-react';
+import { GitBranch, Minus, Plus, RefreshCw, UserRound, X } from 'lucide-react';
+import type { GitHubScope } from './github-contract';
+import { gitHubError, useGitHubRead } from './github-workspace-ui';
 import type { RepositoryFileDiff, RepositoryStatusEntry, RepositoryStatusGroup, RepositoryWorkbenchStatus } from './contracts';
 import type { GitWorkbenchScope } from './git-workbench-scope';
 import { gitTemplateDefaults, type GitTemplateContext, type GitTemplateValues } from './git-preferences';
@@ -327,10 +329,12 @@ function GitBranches({ status, details, branchName, disabled, execute, language 
 }
 
 export function GitWorkbenchPanel({
+  identityScope, identityRevision, onIdentityChanged, onManageIdentity,
   scope, overlay, busy, language, onClose, preferences, templateContext, guidance, history, github, layout = 'unified', onError, onStatus,
   expanded = false, width = 'standard', onWidthChange, onToggleExpanded,
 }: {
   scope: GitWorkbenchScope; overlay: boolean; busy: boolean; language: Language; onClose: () => void;
+  identityScope?: GitHubScope; identityRevision?: string; onIdentityChanged?(): void; onManageIdentity?(): void;
   preferences?: GitTemplateValues; templateContext?: GitTemplateContext; guidance?: string[];
   history?: (status: GitWorkbenchReadyStatus, refresh: number) => ReactNode;
   github?: (status: GitWorkbenchReadyStatus) => ReactNode; layout?: DiffLayout; onError?: (error: string) => void;
@@ -339,8 +343,21 @@ export function GitWorkbenchPanel({
 }) {
   const [pane, setPane] = useState<GitPane>('workspace');
   const [locationOpen, setLocationOpen] = useState(false);
+  const [identityOpen, setIdentityOpen] = useState(false);
+  const [once, setOnce] = useState<{ key: string; id: string }>();
+  const [selecting, setSelecting] = useState(false);
   const locationId = useId();
   const [refresh, setRefresh] = useState(0);
+  const identityKey = JSON.stringify([identityScope?.workspace, identityScope?.sessionId]);
+  const accounts = useGitHubRead(identityScope ? () => window.desktop!.githubStatus(identityScope) : undefined,
+    JSON.stringify([identityScope, identityRevision, refresh]));
+  const identities = accounts.value;
+  const nextId = once?.key === identityKey ? once.id : undefined;
+  const active = identities?.connections.find(item => item.id === identities.selectedId);
+  const next = nextId ? identities?.connections.find(item => item.id === nextId) : active;
+  const author = next?.author ?? identities?.author;
+  const identityUnavailable = !!identityScope && (accounts.loading || accounts.error !== undefined || !!identities?.storageUnavailable
+    || !!(nextId ?? identities?.selectedId) && !next);
   const [state, setState] = useState<{ result?: RepositoryWorkbenchStatus; details?: GitWorkbenchDetails; pending: boolean }>({ pending: true });
   const [inFlight, setInFlight] = useState(false);
   const [receipt, setReceipt] = useState<GitWorkbenchResult>();
@@ -387,6 +404,16 @@ export function GitWorkbenchPanel({
     setError(value);
     onError?.(value);
   };
+  const selectIdentity = async (target: GitHubScope, id: string) => {
+    setSelecting(true);
+    try {
+      await window.desktop!.githubSelect({ scope: target, connectionId: id || null });
+      setOnce(undefined);
+      accounts.reload();
+      onIdentityChanged?.();
+    } catch (error) { showError(gitHubError(error, t)); }
+    finally { setSelecting(false); }
+  };
   const finishOperation = async (operation: GitWorkbenchOperation, preparedId?: string) => {
     const desktop = window.desktop;
     if (!desktop || executing.current || busy) return;
@@ -396,6 +423,13 @@ export function GitWorkbenchPanel({
     setError('');
     let refreshAfter = true;
     try {
+      if (!preparedId && identityScope && (operation.kind === 'commit' || operation.kind === 'push')) {
+        const connection = operation.kind === 'commit' ? next : active;
+        if (identityUnavailable || selecting || (!connection && identities?.selectedId) || (nextId && operation.kind === 'commit' && !next?.author))
+          throw new Error(t('请先核对 Git 身份。', 'Check the Git identity first.'));
+        if (connection) operation = { ...operation, identity: { scope: identityScope, id: connection.id, revision: connection.revision,
+          once: operation.kind === 'commit' && !!nextId, author: connection.author } };
+      }
       const approval = preparedId === undefined ? await desktop.repositoryGitPrepare(scope, operation) : undefined;
       if (!mounted.current || sessionBusy.current) return;
       if (approval?.commit && approval.operation.kind === 'commit') {
@@ -409,7 +443,7 @@ export function GitWorkbenchPanel({
       const value = await desktop.repositoryGitApply(scope, id);
       if (!mounted.current) return;
       setReceipt(value);
-      if (value.status === 'applied' && operation.kind === 'commit') setDraftMessage(undefined);
+      if (value.status === 'applied' && operation.kind === 'commit') { setDraftMessage(undefined); setOnce(undefined); }
     } catch (value) {
       if (mounted.current) setError(bridgeError(value, t('Git 操作失败。', 'Git operation failed.')));
     } finally {
@@ -424,7 +458,7 @@ export function GitWorkbenchPanel({
   const { details } = state;
   const templates = preferences && gitTemplateDefaults({ defaults: preferences, projects: {} }, undefined,
     { ...templateContext, branch: result ? result.branch : templateContext?.branch });
-  const disabled = busy || inFlight || state.pending;
+  const disabled = busy || inFlight || state.pending || selecting;
   const message = busy ? t('会话忙碌，结束后更新状态。', 'Waiting for this session before refreshing.')
     : state.pending ? t('正在读取仓库状态…', 'Reading repository status…')
     : state.result?.state === 'not-git' ? t('当前目录不属于 Git 仓库。', 'This directory is not in a Git repository.')
@@ -482,13 +516,48 @@ export function GitWorkbenchPanel({
                 `领先 ${result.ahead} · 落后 ${result.behind}`, `Ahead ${result.ahead} · behind ${result.behind}`)}</small>}
             </dd>
           </dl>
+          {identityScope && <div className="git-identity">
+            <button type="button" className="git-workbench-location" aria-expanded={identityOpen} onClick={() => setIdentityOpen(!identityOpen)}>
+              <UserRound size={16}/><strong>{next ? `@${next.login}` : identityUnavailable ? t('核对 Git 身份', 'Check Git identity') : t('本机 Git', 'Local Git')}</strong>
+              <small>{nextId ? t('仅下次提交', 'Next commit') : identities?.sessionConnectionId ? t('当前会话', 'Conversation') : t('当前项目', 'Project')}</small><DisclosureChevron/>
+            </button>
+            {identityOpen && <div className="git-workbench-form">
+              {accounts.error !== undefined && <p role="alert">{gitHubError(accounts.error, t)}</p>}
+              {identities && <>
+                {(['once', 'session', 'project'] as const).map(mode => {
+                  if (mode === 'session' && !identityScope.sessionId) return null;
+                  const id = mode === 'once' ? nextId : mode === 'session' ? identities.sessionConnectionId : identities.projectConnectionId;
+                  return <label key={mode}>{mode === 'once' ? t('仅下次提交署名', 'Next commit author') : mode === 'session' ? t('会话账户', 'Conversation account') : t('项目默认账户', 'Project default account')}
+                    <DisclosureSelect value={id ?? ''} disabled={disabled || identities.storageUnavailable} onChange={event => {
+                      const value = event.currentTarget.value;
+                      if (mode === 'once') setOnce(value ? { key: identityKey, id: value } : undefined);
+                      else void selectIdentity(mode === 'project' ? { workspace: identityScope.workspace } : identityScope, value);
+                    }}>
+                      <option value="">{mode === 'once' ? t('沿用当前身份', 'Use current identity') : mode === 'session' ? t('使用项目默认账户', 'Use project default') : t('未选账户', 'No account selected')}</option>
+                      {id && !identities.connections.some(item => item.id === id) && <option disabled value={id}>{t('账户已断开', 'Disconnected account')}</option>}
+                      {identities.connections.map(item => <option key={item.id} value={item.id} disabled={mode === 'once' && !item.author}>
+                        {item.label} @{item.login}{mode === 'once' && !item.author ? t('（未设署名）', ' (no author)') : ''}
+                      </option>)}
+                    </DisclosureSelect>
+                  </label>;
+                })}
+                <dl className="git-workbench-facts">
+                  <dt>GitHub API</dt><dd>{active ? `@${active.login}` : t('未连接', 'Not connected')}</dd>
+                  <dt>{t('提交署名', 'Author')}</dt><dd>{[author?.name, author?.email].filter(Boolean).join(' · ') || t('未配置', 'Unconfigured')}</dd>
+                  <dt>{t('推送身份', 'Push identity')}</dt><dd>{t('由本机 Git 决定，账户未核实', 'Local Git, account unverified')}</dd>
+                </dl>
+                {next && (!next.author || next.id !== active?.id) && <p className="git-workbench-notice">{t('提交署名与 API 账户可能不同。', 'Commit author and API account may differ.')}</p>}
+              </>}
+              <button type="button" disabled={disabled} onClick={onManageIdentity}>{t('管理 GitHub 身份', 'Manage GitHub identities')}</button>
+            </div>}
+          </div>}
           {pane === 'workspace' && <>
             <GitWorkingFiles status={result} scope={scope} language={language} disabled={disabled} revision={refresh} layout={layout}
               execute={operation => { void finishOperation(operation); }} onError={showError}/>
             {result.totals.conflicts > 0 && <p className="git-workbench-notice">{t('解决并暂存冲突后即可预览提交。', 'Resolve and stage conflicts before previewing the commit.')}</p>}
             {guidance && guidance.length > 0 && <GitGuidance paths={guidance} language={language}/>}
             <GitCommitForm message={draftMessage ?? templates?.commitMessage ?? ''} onMessage={setDraftMessage} language={language}
-              disabled={disabled} canPreview={result.totals.staged > 0 && result.totals.conflicts === 0}
+              disabled={disabled || identityUnavailable} canPreview={result.totals.staged > 0 && result.totals.conflicts === 0}
               execute={operation => { void finishOperation(operation); }}/>
           </>}
           {pane === 'branches' && <>

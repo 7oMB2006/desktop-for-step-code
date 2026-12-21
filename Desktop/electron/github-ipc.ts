@@ -1,4 +1,5 @@
-import { BrowserWindow, dialog, ipcMain, safeStorage } from 'electron';
+import { BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
+import { githubBrowserToken, githubCliToken } from './github-cli-login';
 import { dirname, join } from 'node:path';
 import type { GitHubBridge, GitHubConnection, GitHubPreview, GitHubScope } from '../src/github-contract';
 import { createGitHubWorkspace, errorCode } from './github-workspace';
@@ -133,6 +134,32 @@ export function registerGitHubIpc(options: {
         reconnect ? text('Reconnect', '重新连接') : text('Connect', '连接'));
       return typeof answer === 'string' ? answer : undefined;
     },
+    async authorize(source) {
+      if (source.method === 'gh') {
+        if (!/^[a-zA-Z0-9-]+$/.test(source.login)) return fail('BAD_INPUT');
+        if (!await modal(text('Import GitHub CLI account', '导入 GitHub CLI 账户'), false, `@${source.login}`,
+          text('Copy this login’s token to encrypted storage on this device. Its existing permissions apply.',
+            '将此账户的令牌复制到本机加密存储，沿用其已有权限。'), text('Import', '导入'))) return;
+        return githubCliToken(source.login).catch(() => fail('CLI_LOGIN_FAILED'));
+      }
+      if (!await modal(text('GitHub authorization', 'GitHub 授权'), false, `OAuth App: ${source.clientId}`,
+        text('Only authorize your trusted app. The repo scope includes private repository read and write access.',
+          '仅授权你信任的应用。repo 权限包含私有仓库的读取和写入。'), text('Continue', '继续'))) return;
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      window.once('closed', cancel);
+      try {
+        return await githubBrowserToken({ clientId: source.clientId, signal: controller.signal,
+          async onDeviceCode({ userCode, verificationUri }) {
+            await shell.openExternal(verificationUri);
+            if (!await modal(text('GitHub device code', 'GitHub 设备码'), false, userCode,
+              text('Enter this code on github.com/login/device and authorize before continuing.',
+                '在 github.com/login/device 输入此设备码，完成授权后再继续。'), text('Authorized', '已完成授权'))) cancel();
+          },
+        });
+      } catch { if (!controller.signal.aborted) return fail('BROWSER_LOGIN_FAILED'); }
+      finally { window.off('closed', cancel); }
+    },
     async chooseAsset() {
       const result = await dialog.showOpenDialog(window, {
         title: text('Choose a GitHub release attachment', '选择 GitHub Release 附件'), properties: ['openFile'],
@@ -180,6 +207,7 @@ export function registerGitHubIpc(options: {
         case 'githubStatus': return await service.githubStatus(value);
         case 'githubSetEnabled': return await service.githubSetEnabled(value);
         case 'githubConnect': return await service.githubConnect(value, checkOwner);
+        case 'githubAuthor': return await service.githubAuthor(value);
         case 'githubDisconnect': return await service.githubDisconnect(value, checkOwner);
         case 'githubSelect': return await service.githubSelect(value);
         case 'githubRead': return await service.githubRead(value as Parameters<GitHubBridge['githubRead']>[0]);
@@ -192,4 +220,5 @@ export function registerGitHubIpc(options: {
       }
     } catch (error) { return fail(errorCode(error)); }
   });
+  return service.gitIdentity;
 }

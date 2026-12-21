@@ -29,6 +29,7 @@ const noProtocol = ['-c', 'protocol.allow=never', '-c', 'protocol.ext.allow=neve
 const networkProtocols = ['ssh', 'http', 'https', 'git', 'file'].flatMap(name => ['-c', `protocol.${name}.allow=always`]);
 
 interface GitOptions {
+  author?: import('../src/github-contract').GitHubAuthor;
   input?: string | Buffer;
   index?: string;
   network?: boolean;
@@ -44,6 +45,10 @@ function startGit(
   env.GIT_NO_REPLACE_OBJECTS = '1';
   env.GIT_NO_LAZY_FETCH = '1';
   env.GIT_TERMINAL_PROMPT = '0';
+  if (options.author) {
+    env.GIT_AUTHOR_NAME = env.GIT_COMMITTER_NAME = options.author.name;
+    env.GIT_AUTHOR_EMAIL = env.GIT_COMMITTER_EMAIL = options.author.email;
+  }
   env.GIT_ALLOW_PROTOCOL = options.network ? 'ssh:http:https:git:file' : '';
   if (options.index) env.GIT_INDEX_FILE = options.index;
   if (options.config?.length) {
@@ -75,12 +80,12 @@ export function gitBytes(cwd: string, args: string[], options: GitOptions = {}):
   });
 }
 
-export async function updateDetachedHead(root: string, before: string, next: string, message: string, verify: () => Promise<void>) {
+export async function updateDetachedHead(root: string, before: string, next: string, message: string, verify: () => Promise<void>, author?: GitOptions['author']) {
   let report!: (error: Error | null) => void;
   const finished = new Promise<void>((resolve, reject) => {
     report = error => error ? reject(error) : resolve();
   });
-  const child = startGit(root, ['update-ref', '--stdin', '-m', message], {}, report);
+  const child = startGit(root, ['update-ref', '--stdin', '-m', message], { author }, report);
   let reply = '';
   const prepared = new Promise<void>(resolve => child.stdout?.on('data', (data: Buffer) => {
     reply += data.toString('utf8');

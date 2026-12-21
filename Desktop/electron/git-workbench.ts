@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { GitHubAuthor } from '../src/github-contract';
 import type { RepositoryStatusEntry, RepositoryStatusGroup } from '../src/contracts';
 import type {
   GitWorkbenchApproval, GitWorkbenchDetails, GitWorkbenchDiff, GitWorkbenchOperation, GitWorkbenchResult,
@@ -28,6 +29,8 @@ type FetchMapping = { source: string; destination?: string; force: boolean };
 type IndexInstruction = { candidate: Buffer; fingerprint: string };
 
 type Pending = {
+  binding?: { login: string; author?: GitHubAuthor };
+  resolveBinding?: () => Promise<{ login: string; author?: GitHubAuthor }>;
   approval: GitWorkbenchApproval;
   expires: number;
   repo: string;
@@ -177,9 +180,9 @@ async function indexInstruction(repo: ReadyRepository, operation: IndexOperation
   });
 }
 
-async function identityLine(root: string, variant: 'AUTHOR' | 'COMMITTER'): Promise<string> {
+async function identityLine(root: string, variant: 'AUTHOR' | 'COMMITTER', author?: GitHubAuthor): Promise<string> {
   try {
-    const value = (await git(root, ['var', `GIT_${variant}_IDENT`])).trimEnd();
+    const value = (await git(root, ['var', `GIT_${variant}_IDENT`], { author })).trimEnd();
     const result = /^(.* <[^<>\r\n]+>) \d+ [+-]\d{4}$/.exec(value)?.[1];
     if (result) return result;
   } catch (error) { if (!commandFailed(error)) throw error; }
@@ -211,7 +214,7 @@ async function commitFiles(root: string, base: string, tree: string): Promise<Re
   return files;
 }
 
-async function commitInstruction(repo: ReadyRepository): Promise<CommitInstruction> {
+async function commitInstruction(repo: ReadyRepository, profile?: GitHubAuthor): Promise<CommitInstruction> {
   if (repo.conflicts.length) throw new GitWorkbenchError('Resolve Git conflicts before committing.');
   await assertNoSequencer(repo);
   const index = await currentIndex(repo);
@@ -219,7 +222,7 @@ async function commitInstruction(repo: ReadyRepository): Promise<CommitInstructi
   const [tree, base, author, committer, signed] = await Promise.all([
     temporaryIndex(index, async path => (await git(repo.root, ['write-tree'], { index: path })).trim()),
     repo.head ?? git(repo.root, ['mktree'], { input: '' }).then(result => result.trim()),
-    identityLine(repo.root, 'AUTHOR'), identityLine(repo.root, 'COMMITTER'), signCommit(repo.root),
+    identityLine(repo.root, 'AUTHOR', profile), identityLine(repo.root, 'COMMITTER', profile), signCommit(repo.root),
   ]);
   if (!oidPattern.test(tree) || !oidPattern.test(base)) throw new GitWorkbenchError('Git returned an invalid commit preview.');
   const files = await commitFiles(repo.root, base, tree);
@@ -234,9 +237,9 @@ async function commitInstruction(repo: ReadyRepository): Promise<CommitInstructi
   };
 }
 
-async function hook(root: string, name: string, ...args: string[]) {
+async function hook(root: string, author: GitHubAuthor | undefined, name: string, ...args: string[]) {
   try {
-    await git(root, ['hook', 'run', '--ignore-missing', name, ...(args.length ? ['--', ...args] : [])]);
+    await git(root, ['hook', 'run', '--ignore-missing', name, ...(args.length ? ['--', ...args] : [])], { author });
   } catch (error) {
     if (!commandFailed(error)) throw error;
     throw new GitWorkbenchError(`Git’s ${name} hook stopped this commit. Review the repository hook before retrying.`);
@@ -247,28 +250,28 @@ async function assertCurrentContext(verify?: VerifyContext) {
   if (verify && !await verify()) throw new GitWorkbenchError('The selected project, session, or worktree changed. Open the workbench again.');
 }
 
-async function exactCommit(repo: ReadyRepository, message: string, expected: string, verify?: VerifyContext): Promise<string> {
+async function exactCommit(repo: ReadyRepository, message: string, expected: string, verify?: VerifyContext, author?: GitHubAuthor): Promise<string> {
   const commit = await lockIndex(repo, async () => {
     const live = await readyRepository(repo.root);
-    const prepared = await commitInstruction(live);
+    const prepared = await commitInstruction(live, author);
     if (prepared.fingerprint !== expected) throw new GitWorkbenchError(changed);
     return temporaryIndex(null, async (_index, dir) => {
       const messageFile = join(dir, 'COMMIT_EDITMSG');
       await writeFile(messageFile, message, { mode: 0o600 });
       // The real index is locked while hooks inspect it. A hook that wants to
       // stage new content must run outside this exact-index approval.
-      await hook(live.root, 'pre-commit');
-      await hook(live.root, 'prepare-commit-msg', messageFile, 'message');
-      await hook(live.root, 'commit-msg', messageFile);
+      await hook(live.root, author, 'pre-commit');
+      await hook(live.root, author, 'prepare-commit-msg', messageFile, 'message');
+      await hook(live.root, author, 'commit-msg', messageFile);
       if (!(await readFile(messageFile)).equals(Buffer.from(message))) {
         throw new GitWorkbenchError('A Git hook changed the commit message. Review the repository hook or submit the required message.');
       }
-      const checked = await commitInstruction(await readyRepository(repo.root));
+      const checked = await commitInstruction(await readyRepository(repo.root), author);
       if (checked.fingerprint !== expected) throw new GitWorkbenchError(changed);
       await assertCurrentContext(verify);
       const { tree, head, branch } = checked.approval;
       const args = ['commit-tree', tree, ...(head ? ['-p', head] : []), ...(checked.signed ? ['-S'] : []), '-F', '-'];
-      const next = (await git(repo.root, args, { input: message })).trim();
+      const next = (await git(repo.root, args, { input: message, author })).trim();
       if (!oidPattern.test(next)) throw new GitWorkbenchError('Git returned an invalid commit ID.');
       const description = `commit${head ? '' : ' (initial)'}: ${message.split('\n')[0]}`;
       const verifyRef = async () => {
@@ -278,16 +281,16 @@ async function exactCommit(repo: ReadyRepository, message: string, expected: str
       await assertCurrentContext(verify);
       if (branch) {
         await verifyRef();
-        await git(repo.root, ['update-ref', '--no-deref', '-m', description, `refs/heads/${branch}`, next, head ?? '0'.repeat(next.length)]);
+        await git(repo.root, ['update-ref', '--no-deref', '-m', description, `refs/heads/${branch}`, next, head ?? '0'.repeat(next.length)], { author });
       } else if (head) {
-        await updateDetachedHead(repo.root, head, next, description, verifyRef);
+        await updateDetachedHead(repo.root, head, next, description, verifyRef, author);
       } else {
         throw new GitWorkbenchError('The detached HEAD has no commit to update.');
       }
       return next;
     });
   });
-  try { await hook(repo.root, 'post-commit'); } catch { /* Git ignores post-commit hook failures after updating HEAD. */ }
+  try { await hook(repo.root, author, 'post-commit'); } catch { /* Git ignores post-commit hook failures after updating HEAD. */ }
   return commit;
 }
 
@@ -582,7 +585,7 @@ export class GitWorkbenchService {
     });
   }
 
-  prepare(cwd: string, request: GitWorkbenchOperation): Promise<GitWorkbenchApproval> {
+  prepare(cwd: string, request: GitWorkbenchOperation, resolveBinding?: Pending['resolveBinding']): Promise<GitWorkbenchApproval> {
     return guard(async () => {
       const operation = parseRequest(request);
       const repo = await readyRepository(cwd);
@@ -590,11 +593,19 @@ export class GitWorkbenchService {
       const title = titleFor(operation);
       const approval: GitWorkbenchApproval = { id, operation, title, message: `${title}?`, detail: location(repo) };
       const pending: Pending = { approval, expires: Date.now() + approvalLifetime, repo: identity(repo), fingerprint: '' };
+      if ((request.kind === 'commit' || request.kind === 'push') && request.identity !== undefined) {
+        if (!resolveBinding) throw new GitWorkbenchError(changed);
+        pending.resolveBinding = resolveBinding;
+        pending.binding = await resolveBinding();
+        const label = request.kind === 'commit' && request.identity.once ? 'One-time author profile' : 'GitHub API';
+        approval.detail += `\n${label}: @${pending.binding.login}`;
+      }
+      if (operation.kind === 'push') approval.detail += '\nPush account unverified. Local Git credentials may use a different account.';
       if (indexOperation(operation)) {
         pending.fingerprint = (await indexInstruction(repo, operation)).fingerprint;
         approval.detail += `\n${operation.path}`;
       } else if (operation.kind === 'commit') {
-        const commit = await commitInstruction(repo);
+        const commit = await commitInstruction(repo, pending.binding?.author);
         pending.commit = commit;
         pending.fingerprint = commit.fingerprint;
         approval.commit = commit.approval;
@@ -625,6 +636,11 @@ export class GitWorkbenchService {
       const pending = this.approval(cwd, id);
       // Consume before showing the prompt so concurrent calls cannot reuse it.
       this.pending.delete(id);
+      if (pending.resolveBinding) {
+        const current = verify;
+        const resolve = pending.resolveBinding;
+        verify = async () => (!current || await current()) && JSON.stringify(await resolve()) === JSON.stringify(pending.binding);
+      }
       const repo = await readyRepository(cwd);
       if (identity(repo) !== pending.repo) throw new GitWorkbenchError(changed);
       if (!await confirm(structuredClone(pending.approval))) return { status: 'cancelled' };
@@ -646,7 +662,7 @@ export class GitWorkbenchService {
             await install(next.candidate);
           });
         } else if (operation.kind === 'commit') {
-          commit = await exactCommit(live, operation.message, pending.fingerprint, verify);
+          commit = await exactCommit(live, operation.message, pending.fingerprint, verify, pending.binding?.author);
         } else if (remoteOperation(operation)) {
           await performRemote(live, operation, pending.fingerprint, verify);
         } else {

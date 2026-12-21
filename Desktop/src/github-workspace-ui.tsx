@@ -51,6 +51,8 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
     case 'ACCOUNT_REQUIRED': return t('请为此项目或会话选择一个连接。', 'Select a connection for this project or conversation.');
     case 'ACCOUNT_CHANGED': return t('账户连接已变化，请重新读取后再继续。', 'The account connection changed. Refresh before continuing.');
     case 'FINE_GRAINED_TOKEN_REQUIRED': return t('请输入 GitHub 细粒度个人访问令牌。', 'Enter a GitHub fine-grained personal access token.');
+    case 'CLI_LOGIN_FAILED': return t('无法导入。请确认 gh 已登录此账户且支持 --user 和 --no-refresh。', 'Check the gh login and support for --user and --no-refresh.');
+    case 'BROWSER_LOGIN_FAILED': return t('浏览器授权失败。请核对客户端 ID 和设备授权设置。', 'Sign-in failed. Check the client ID and device flow settings.');
     case 'NOT_VERIFIED': return t('未能验证 GitHub 账户。请在设置中重连。', 'GitHub could not verify the account. Reconnect it in Settings.');
     case 'UNAUTHORIZED': return t('GitHub 未接受此凭据。请在设置中重连。', 'GitHub rejected this credential. Reconnect it in Settings.');
     case 'FORBIDDEN': return t('GitHub 拒绝此访问。请核对仓库权限和组织授权。', 'GitHub denied access. Check repository permissions and organization authorization.');

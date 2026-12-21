@@ -84,6 +84,32 @@ async function fixture(t: TestContext) {
   return { root, controls, options, requests, service, connect };
 }
 
+test('one-time author survives reload without changing API selection and rejects stale profiles', async t => {
+  const f = await fixture(t);
+  const project = await f.connect();
+  f.options.authorize = async () => beta;
+  const service = createGitHubWorkspace(f.options);
+  await assert.rejects(service.githubConnect({ source: { method: 'gh', login: 'alpha' } }), { code: 'ACCOUNT_CHANGED' });
+  const other = await service.githubConnect({ source: { method: 'gh', login: 'beta' } });
+  assert(other);
+  const author = { name: 'Second', email: 'second@example.test' };
+  const choice = { id: other.id, revision: other.revision, scope: sessionScope, once: true, author };
+  await assert.rejects(service.githubAuthor({ ...choice, author: { ...author, name: 'bad\nname' } }), { code: 'BAD_INPUT' });
+  await service.githubAuthor(choice);
+  const reopened = createGitHubWorkspace(f.options);
+  const cwd = '/fixtures/session-worktree';
+  assert.deepEqual(await reopened.gitIdentity(choice, cwd), { login: 'beta', author });
+  assert.equal((await reopened.githubStatus(sessionScope)).selectedId, project.id);
+  await assert.rejects(reopened.gitIdentity(choice, '/other'), { code: 'STALE' });
+  await assert.rejects(reopened.gitIdentity({ ...choice, once: false }, cwd), { code: 'ACCOUNT_CHANGED' });
+  await reopened.githubSelect({ scope: sessionScope, connectionId: other.id });
+  assert.deepEqual(await reopened.gitIdentity({ ...choice, once: false }, cwd), { login: 'beta', author });
+  await reopened.githubAuthor({ ...choice, author: null });
+  await assert.rejects(reopened.gitIdentity(choice, cwd), { code: 'ACCOUNT_CHANGED' });
+  await reopened.githubDisconnect(other);
+  await assert.rejects(reopened.gitIdentity({ ...choice, once: false, author: undefined }, cwd), { code: 'ACCOUNT_CHANGED' });
+});
+
 test('project and session credentials stay isolated, with no fallback on disconnect', async t => {
   const f = await fixture(t);
   const project = await f.connect();

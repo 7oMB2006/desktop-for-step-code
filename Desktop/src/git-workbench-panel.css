@@ -46,6 +46,11 @@
 .git-workbench-location strong { min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
 .git-workbench-location small { margin-inline-start: auto; flex: none; font-size: 12px; color: var(--muted); }
 .git-workbench-location-facts[hidden] { display: none; }
+.git-identity { margin-block: 0 10px; min-width: 0; }
+.git-identity .git-workbench-location { margin: 0; }
+.git-identity .git-workbench-form { padding: 8px; }
+.git-identity .disclosure-select { display: block; min-width: 0; }
+.git-identity .disclosure-select select { padding-inline-end: 30px; text-overflow: ellipsis; }
 .git-workbench-facts {
   display: grid;
   grid-template-columns: minmax(0, max-content) minmax(0, 1fr);

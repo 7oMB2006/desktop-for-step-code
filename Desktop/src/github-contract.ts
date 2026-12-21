@@ -9,6 +9,16 @@ export interface GitHubConnection {
   login: string;
   label: string;
   revision: string;
+  author?: GitHubAuthor;
+}
+export interface GitHubAuthor { name: string; email: string }
+export type GitHubLogin = { method: 'gh'; login: string } | { method: 'browser'; clientId: string };
+export interface GitIdentitySelection {
+  scope: GitHubScope;
+  id: string;
+  revision: string;
+  once: boolean;
+  author?: GitHubAuthor;
 }
 export interface GitHubRemote {
   name: string;
@@ -148,7 +158,8 @@ export interface GitHubOutcome {
 export interface GitHubBridge {
   githubStatus(scope?: GitHubScope): Promise<GitHubStatus>;
   githubSetEnabled(enabled: boolean): Promise<void>;
-  githubConnect(input: { id?: string; revision?: string; label?: string }): Promise<GitHubConnection | null>;
+  githubConnect(input: { id?: string; revision?: string; label?: string; source?: GitHubLogin }): Promise<GitHubConnection | null>;
+  githubAuthor(input: { id: string; revision: string; author: GitHubAuthor | null }): Promise<void>;
   githubDisconnect(input: Pick<GitHubConnection, 'id' | 'revision'>): Promise<boolean>;
   githubSelect(input: { scope: GitHubScope; connectionId: string | null }): Promise<void>;
   githubRead<Q extends GitHubQuery>(input: { scope: GitHubScope; query: Q }): Promise<GitHubReadResult<Q>>;

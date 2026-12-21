@@ -40,6 +40,28 @@ async function fixture(t: TestContext, options: { unborn?: boolean } = {}) {
   return { dir, root, hooks, service: new GitWorkbenchService() };
 }
 
+test('a profile pins author and committer only for the approved commit', async t => {
+  const { root, service } = await fixture(t);
+  await writeFile(join(root, 'file.txt'), 'change\n');
+  await git(root, 'add', 'file.txt');
+  const author = { name: 'Second', email: 'second@example.test' };
+  const identity = { scope: { workspace: root }, id: 'test', revision: 'rev', author, once: true };
+  const op = { kind: 'commit', message: 'Profile', identity } as const;
+  const resolve = async () => ({ login: 'second', author: { ...author } });
+  const stale = await service.prepare(root, op, resolve);
+  const before = await git(root, 'rev-parse', 'HEAD');
+  await assert.rejects(service.apply(root, stale.id, async () => { author.name = 'Changed'; return true; }));
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), before);
+  author.name = 'Second';
+  const approval = await service.prepare(root, op, resolve);
+  assert.equal(approval.commit?.author, 'Second <second@example.test>');
+  assert.match(approval.detail, /One-time author profile: @second/);
+  assert.equal((await service.apply(root, approval.id, confirm)).status, 'applied');
+  assert.equal(await git(root, 'log', '-1', '--format=%an %ae %cn %ce'), 'Second second@example.test Second second@example.test');
+  assert.equal(await git(root, 'config', 'user.name'), 'Fixture Author');
+  assert.equal(await git(root, 'config', 'user.email'), 'fixture@example.invalid');
+});
+
 test('text hunk operations preserve both remaining hunks and unrelated staged content', async t => {
   const { root, service } = await fixture(t);
   const next = [...lines];

@@ -84,6 +84,12 @@ try {
         const account = { id: 'fixture-connection', accountId: 4, login: 'fixture-one', label: input.label ?? 'Fixture account', revision: 'fixture-v1' };
         fixture.accounts = [account]; return account;
       }
+      if (method === 'githubAuthor') {
+        const account = fixture.accounts.find(item => item.id === input.id && item.revision === input.revision);
+        if (!account) throw Error('unexpected author account');
+        account.author = input.author;
+        return;
+      }
       if (method === 'githubSelect') { fixture.selected = input.connectionId; return; }
       if (method === 'githubReceipts') return fixture.receipts;
       if (method === 'githubVerify') {
@@ -148,9 +154,19 @@ try {
     const { enabled, calls } = globalThis.githubWorkspaceFixture;
     return { enabled, writes: calls.filter(call => call.method === 'githubSetEnabled').map(call => call.input) };
   }), { enabled: true, writes: [true] });
+  await settings.getByRole('button', { name: 'Browser', exact: true }).click();
+  await settings.getByLabel(/OAuth App client ID/).fill('fixture-client');
+  await settings.getByRole('button', { name: 'GitHub CLI', exact: true }).click();
+  await settings.getByLabel('GitHub username signed in to gh').fill('fixture-one');
   await settings.getByLabel('Account label (optional)', { exact: true }).fill('Work fixture');
   await settings.getByRole('button', { name: 'Connect GitHub' }).click();
   await settings.getByText('Verified and saved @fixture-one.').waitFor();
+  assert.deepEqual(await app.evaluate(() => globalThis.githubWorkspaceFixture.calls.find(c => c.method === 'githubConnect').input.source),
+    { method: 'gh', login: 'fixture-one' });
+  await settings.getByLabel('Author name', { exact: true }).fill('Second Author');
+  await settings.getByLabel('Author email', { exact: true }).fill('second@example.invalid');
+  await settings.getByRole('button', { name: 'Save author', exact: true }).click();
+  await settings.getByText('Second Author · second@example.invalid', { exact: true }).waitFor();
   assert.equal(await settings.locator('input[type="password"]').count(), 0);
   await settings.getByRole('button', { name: 'Close', exact: true }).click();
   await settings.waitFor({ state: 'hidden' });
@@ -183,8 +199,8 @@ try {
   await workspace.locator('.github-facts').getByText('@fixture-one', { exact: true }).waitFor();
   assert.equal(await accountSelect.inputValue(), 'fixture-connection');
   assert.equal(await app.evaluate(() => globalThis.githubWorkspaceFixture.selected), 'fixture-connection');
-  await workspace.getByText('SSH · Account resolved by local Git', { exact: true }).waitFor();
-  await workspace.getByText('Fixture Git Author · fixture@example.invalid', { exact: true }).waitFor();
+  await workspace.getByText('SSH · Local Git, account unverified', { exact: true }).waitFor();
+  await workspace.getByText('Second Author · second@example.invalid', { exact: true }).waitFor();
   await workspace.locator('.git-workbench-location').click();
 
   phase = 'linked draft PR and native write preview';

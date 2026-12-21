@@ -16,9 +16,9 @@ export interface GitWorkbenchDiff extends RepositoryFileDiff {
 export type GitWorkbenchOperation =
   | { kind: 'stage-file' | 'unstage-file'; path: string }
   | { kind: 'stage-hunk' | 'unstage-hunk'; path: string; hunkId: string }
-  | { kind: 'commit'; message: string }
+  | { kind: 'commit'; message: string; identity?: import('./github-contract').GitIdentitySelection }
   | { kind: 'create-branch' | 'switch-branch'; branch: string }
-  | { kind: 'fetch' | 'pull' | 'push'; remote: string; branch?: string };
+  | { kind: 'fetch' | 'pull' | 'push'; remote: string; branch?: string; identity?: import('./github-contract').GitIdentitySelection };
 
 export interface GitWorkbenchApproval {
   id: string;

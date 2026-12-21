@@ -624,12 +624,13 @@ function App() {
     : railGitScope, [gitProject, railGitScope]);
   const githubWorkbenchScope = useMemo<GitHubScope | undefined>(() => {
     if (!gitScope || !gitTemplateProject) return;
-    const sessionId = gitScope.kind === 'session' ? data.state?.sessionId : undefined;
+    // A conversation may share the primary checkout and still override the project's account.
+    const sessionId = !gitProject && !data.draftId ? data.state?.sessionId : undefined;
     if (gitScope.kind === 'session' && !sessionId) return;
     const remote = githubWorkbenchRemote?.workspace === gitTemplateProject && githubWorkbenchRemote.sessionId === sessionId
       ? githubWorkbenchRemote.remote : undefined;
     return { workspace: gitTemplateProject, sessionId, remote };
-  }, [gitTemplateProject, gitScope, data.state?.sessionId, githubWorkbenchRemote]);
+  }, [gitTemplateProject, gitScope, gitProject, data.draftId, data.state?.sessionId, githubWorkbenchRemote]);
   const updateGitBadge = useCallback((path: string, status: RepositoryWorkbenchStatus) => {
     setGitBadges(current => {
       const next = new Map(current);
@@ -4109,6 +4110,9 @@ function App() {
         ...(gitPath === railGitPath && (current || data.state?.sessionName) ? {
           title: activeTitle, slug: activeTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
         } : {}) } : undefined}
+      identityScope={githubStatus?.enabled ? githubWorkbenchScope : undefined} identityRevision={githubWorkbenchKey}
+      onIdentityChanged={() => setGitHubWorkbenchVersion(value => value + 1)}
+      onManageIdentity={() => { selectSettingsTab('github'); void openSettings(); }}
       github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
         bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} branch={status.branch} language={data.preferences.language}
         onRemote={remote => setGitHubWorkbenchRemote({ ...githubWorkbenchScope, remote })} onOpen={openGitHubWorkspace}/> : undefined}

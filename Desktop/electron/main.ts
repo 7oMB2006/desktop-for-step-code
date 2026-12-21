@@ -501,6 +501,7 @@ const selectDraft = (surface: Surface, draft: typeof sessionDraft) => {
 const selectedRuntime = (surface: Surface) => surface === 'mini' ? miniView.runtimeId : runtimes.activeId;
 const repositoryStatusReads = new Map<string, ReturnType<typeof repositoryStatusForWorkbench>>();
 const gitWorkbench = new GitWorkbenchService();
+let resolveGitIdentity: ReturnType<typeof registerGitHubIpc>;
 const gitApprovalOwners = new Map<string, { owner: string; deadline: number }>();
 let gitTemplateWrites: Promise<unknown> = Promise.resolve();
 function replaceMiniRuntime(worker: SessionRuntime) {
@@ -5008,7 +5009,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           break;
         case 'repositoryGitPrepare': {
           if (!await gitTargetIdle(cwd)) throw new Error('The project is busy. Wait before changing Git state.');
-          const approval = await gitWorkbench.prepare(cwd, args[1]);
+          const approval = await gitWorkbench.prepare(cwd, args[1], () => resolveGitIdentity(args[1].identity, cwd));
           if (!await isCurrent()) throw new Error('Git workbench target changed');
           const now = Date.now();
           for (const [id, entry] of gitApprovalOwners) {
@@ -7472,7 +7473,7 @@ else app.whenReady().then(async () => {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
-  registerGitHubIpc({
+  resolveGitIdentity = registerGitHubIpc({
     window, root: dataRoot, language: () => preferences.language,
     generation: () => rendererGenerations.get(window.webContents.id),
     available: () => !quitting && !quitPending && !updateInstalling,

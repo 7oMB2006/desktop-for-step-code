@@ -389,6 +389,32 @@ try {
   assert.deepEqual(moved, [80, 120, start.top]);
   await initiallySelected.getByText(checkoutHead.slice(0, 8), { exact: true }).waitFor();
   checks.push('overlapping branches pan diagonally without moving the panel or changing the selection');
+  phase = 'one-time author and project GitHub identity';
+  await panel.getByRole('button', { name: 'Workspace', exact: true }).click();
+  await app.evaluate(({ BrowserWindow, ipcMain }) => {
+    const connections = ['primary', 'second'].map(login => ({ id: login, login, label: login, revision: 'fixture',
+      author: { name: login, email: `${login}@example.invalid` } }));
+    let selectedId = 'primary';
+    ipcMain.removeHandler('desktop-github');
+    ipcMain.handle('desktop-github', (_event, method, input) => {
+      if (method === 'githubStatus') return { installed: true, enabled: true, connections, remotes: [], selectedId, projectConnectionId: selectedId };
+      if (method === 'githubSelect' && !input.scope.sessionId) { selectedId = input.connectionId; return; }
+      throw Error('Unexpected identity action');
+    });
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
+  });
+  const identity = panel.locator('.git-identity');
+  await identity.getByRole('button', { name: /@primary/ }).click({ timeout: 15000 });
+  const select = identity.locator('select');
+  await select.first().selectOption('second');
+  await identity.getByRole('button', { name: /@second.*Next commit/ }).waitFor({ timeout: 5000 });
+  await identity.getByText('@primary', { exact: true }).waitFor({ timeout: 5000 });
+  await identity.getByText('second · second@example.invalid', { exact: true }).waitFor({ timeout: 5000 });
+  await select.first().selectOption('');
+  await select.last().selectOption('second');
+  await identity.getByRole('button', { name: /@second.*Project/ }).waitFor({ timeout: 5000 });
+  assert.equal(await select.first().inputValue(), '');
+  checks.push('a one-time author leaves the API identity alone; the project selector changes the default');
   assert.deepEqual(errors, []);
   await writeFile('test-results/git-workbench.json', JSON.stringify({ checks, errors, baseline, head }, null, 2));
   console.log(`Git workbench acceptance: ${checks.length} scenarios passed`);

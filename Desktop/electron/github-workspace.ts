@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, openAsBlob } from 'node:fs';
 import { copyFile, lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import type { GitHubConnection, GitHubFileGrant, GitHubHeadSource, GitHubMutation, GitHubOutcome, GitHubPreview,
+import type { GitHubAuthor, GitHubLogin, GitHubConnection, GitHubFileGrant, GitHubHeadSource, GitHubMutation, GitHubOutcome, GitHubPreview,
   GitHubQuery, GitHubReadResult, GitHubScope, GitHubStatus } from '../src/github-contract';
 import { sameGitHubHeadSource } from '../src/github-branch-match';
 import { createGitHubAccountVault, GitHubAccountError, type GitHubAccount } from './github-account-vault';
@@ -19,7 +19,16 @@ type Receipt = GitHubOutcome & {
   project: string; lock: string; accountKey: string; accountId: number; repositoryId: number;
   startedAt: number; evidence: GitHubEvidence;
 };
-type Saved = { version: 1; enabled: boolean; projects: Record<string, string>; sessions: Record<string, string>; receipts: Receipt[] };
+type Saved = { version: 1; enabled: boolean; projects: Record<string, string>; sessions: Record<string, string>; receipts: Receipt[];
+  authors?: Record<string, GitHubAuthor> };
+
+function validAuthor(value: unknown): value is GitHubAuthor {
+  const a = value as GitHubAuthor | undefined;
+  return !!a && typeof a.name === 'string' && typeof a.email === 'string' && a.name.trim() === a.name
+    && a.name.length > 0 && a.name.length <= 100 && a.email.length <= 254 && /^[^\s@]+@[^\s@]+$/u.test(a.email)
+    && !/[\u0000-\u001f\u007f<>\u202a-\u202e\u2066-\u2069]/u.test(a.name + a.email)
+    && redact(a.name + a.email) === a.name + a.email;
+}
 type Pin = { installation: string; enableGeneration: number; scope: GitHubScope; project: string; worktree: string; commonDir: string; remote: string;
   repository: string; repositoryId: number; account: string; accountId: number; revision: string; branch?: string; headSha?: string;
   headSource?: GitHubHeadSource };
@@ -53,6 +62,8 @@ function validateSaved(value: unknown): value is Saved {
     && Object.entries(choices).length <= sessionLimit
     && Object.entries(choices).every(([key, id]) => validHash.test(key) && typeof id === 'string' && githubUuid.test(id)));
   return saved.version === 1 && typeof saved.enabled === 'boolean' && validChoices(saved.projects) && validChoices(saved.sessions)
+    && (saved.authors === undefined || !!saved.authors && typeof saved.authors === 'object' && !Array.isArray(saved.authors)
+      && Object.entries(saved.authors).every(([key, author]) => githubUuid.test(key) && validAuthor(author)))
     && Array.isArray(saved.receipts) && saved.receipts.length <= receiptLimit * 2
     && saved.receipts.every(receipt => receipt && githubUuid.test(receipt.id) && githubUuid.test(receipt.accountKey)
       && validRepo(receipt.repository) && validHash.test(receipt.project) && validHash.test(receipt.lock)
@@ -128,6 +139,7 @@ export function createGitHubWorkspace(options: {
   installation(): Promise<string | undefined>;
   resolveScope(scope: GitHubScope): Promise<Scope>;
   enterCredential(reconnect: boolean): Promise<string | undefined>;
+  authorize?(source: GitHubLogin): Promise<string | undefined>;
   chooseAsset(): Promise<string | undefined>;
   confirm(preview: GitHubPreview): Promise<boolean>;
   confirmDisconnect?(account: GitHubConnection): Promise<boolean>;
@@ -273,7 +285,9 @@ export function createGitHubWorkspace(options: {
       if (!installation) return base;
       const saved = await state();
       const result = { ...base, enabled: saved.enabled };
-      try { result.connections = (await (await backend()).list()).map(publicAccount); }
+      try { result.connections = (await (await backend()).list()).map(account => ({
+        ...publicAccount(account), author: saved.authors?.[account.accountKey],
+      })); }
       catch { result.storageUnavailable = true; }
       if (value === undefined) return result;
       const scope = readScope(value);
@@ -303,10 +317,15 @@ export function createGitHubWorkspace(options: {
       connecting = true;
       const generation = enableGeneration;
       try {
-        const token = await options.enterCredential(Boolean(accountId));
+        const source = input.source === undefined ? undefined : inputObject(input.source);
+        const login: GitHubLogin | undefined = !source ? undefined
+          : source.method === 'gh' ? { method: 'gh', login: inputString(source.login, 39) }
+          : source.method === 'browser' ? { method: 'browser', clientId: inputString(source.clientId, 80) } : fail('BAD_INPUT');
+        const token = login ? await options.authorize?.(login) : await options.enterCredential(Boolean(accountId));
         if (!token) return null;
         checkOwner();
-        if (!/^github_pat_[A-Za-z0-9_]{20,480}$/u.test(token)) return fail('FINE_GRAINED_TOKEN_REQUIRED');
+        if (!login && !/^github_pat_[A-Za-z0-9_]{20,480}$/u.test(token)) return fail('FINE_GRAINED_TOKEN_REQUIRED');
+        if (login?.method === 'gh' && (await transport.actor(token)).login.toLowerCase() !== login.login.toLowerCase()) return fail('ACCOUNT_CHANGED');
         if (enableGeneration !== generation || await options.installation() !== installation) return fail('STALE');
         const store = await backend();
         const result = accountId
@@ -314,6 +333,35 @@ export function createGitHubWorkspace(options: {
           : await store.connect(token, label);
         return publicAccount(result);
       } finally { connecting = false; }
+    },
+
+    async githubAuthor(value: unknown) {
+      await installed();
+      const input = inputObject(value);
+      const key = inputUuid(input.id);
+      const account = (await (await backend()).list()).find(item => item.accountKey === key);
+      if (!account || account.revision !== input.revision) return fail('ACCOUNT_CHANGED');
+      const author = input.author;
+      if (author !== null && !validAuthor(author)) return fail('BAD_INPUT');
+      await update(saved => {
+        if (author === null) { if (saved.authors) delete saved.authors[key]; }
+        else (saved.authors ??= {})[key] = { name: author.name, email: author.email };
+      });
+    },
+
+    // Resolve only public metadata, never a GitHub credential, for a workbench operation.
+    async gitIdentity(value: unknown, cwd: string) {
+      const input = inputObject(value);
+      const scope = await options.resolveScope(readScope(input.scope));
+      if (scope.worktree !== cwd) return fail('STALE');
+      const { saved } = await installed();
+      const key = inputUuid(input.id);
+      const once = inputBoolean(input.once);
+      if (!once && selections(saved, scope).selectedId !== key) return fail('ACCOUNT_CHANGED');
+      const account = (await (await backend()).list()).find(item => item.accountKey === key);
+      const author = saved.authors?.[key];
+      if (!account || account.revision !== input.revision || (once && !author) || hash(author) !== hash(input.author)) return fail('ACCOUNT_CHANGED');
+      return { login: account.login, author };
     },
 
     async githubDisconnect(value: unknown, checkOwner = () => {}) {
@@ -327,6 +375,7 @@ export function createGitHubWorkspace(options: {
       checkOwner();
       if (await options.installation() !== installation) return fail('STALE');
       await store.disconnect(key, revision);
+      await update(saved => { if (saved.authors) delete saved.authors[key]; });
       // Keep explicit selection ids, so a disconnected session override never falls back.
       for (const [key, item] of pending) if (item.pin.account === account.accountKey) pending.delete(key);
       return true;

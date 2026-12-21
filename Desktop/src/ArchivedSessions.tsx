@@ -1,14 +1,13 @@
 import { normalizedWorkspaceKey } from './workspace-key';
 import { useLayoutEffect, useState } from 'react';
 import { Archive, Bot, Folder, MessageSquare, ArchiveRestore, Search, Trash2 } from 'lucide-react';
-import { WorkerInspector } from './WorkerSidebar';
-import type { WorkerBridge, WorkerIndex } from './worker-management';
+import type { WorkerIndex, WorkerRow } from './worker-management';
 import type { Preferences, RuntimeSummary, Session } from './contracts';
 import { turnTime } from './ConversationNavigation';
 import { DisclosureSelect } from './DisclosureSelect';
 
-export function ArchivedSessions({ sessions, preferences, runtimes, activeId, onOpen, onRestore, onDelete, workerBridge, workerIndex }: {
-  workerBridge?: WorkerBridge; workerIndex?: WorkerIndex;
+export function ArchivedSessions({ sessions, preferences, runtimes, activeId, onOpen, onRestore, onDelete, renderWorker, workerIndex }: {
+  renderWorker?: (row: WorkerRow, close: () => void) => React.ReactNode; workerIndex?: WorkerIndex;
   sessions: Session[]; preferences: Preferences; runtimes: RuntimeSummary[]; activeId?: string;
   onOpen: (id: string) => void; onRestore: (id: string) => Promise<void>; onDelete: (ids: string[]) => Promise<void>;
 }) {
@@ -79,8 +78,7 @@ export function ArchivedSessions({ sessions, preferences, runtimes, activeId, on
       </li>)}</ul>
       {limit < external.length && <button onClick={() => setLimit(limit + 25)}>{t('展开显示', 'Show more')}</button>}
     </section>}
-    {selected && workerBridge && <WorkerInspector binding={workerIndex?.accountBinding} bridge={workerBridge} row={selected}
-      language={preferences.language} close={() => inspect(undefined)}/>}
+    {selected && renderWorker?.(selected, () => inspect(undefined))}
     {[...groups].map(([id, group]) => <section className="archive-project" key={id}>
       <header>{group.independent ? <MessageSquare size={16}/> : <Folder size={16}/>}<h4>{group.title}</h4><span>{t(`${group.sessions.length} 个会话`, `${group.sessions.length} sessions`)}</span></header>
       <ul className="archive-list">{group.sessions.map(session => <li key={session.id} data-archived-session-id={session.id}>

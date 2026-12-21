@@ -108,7 +108,7 @@ import { sessionReference } from './session-reference';
 import { SessionReferenceTitles } from './SessionReferenceLabel';
 import { moveSession, reconcileSessionOrder } from './sidebar-order';
 import { SidebarTree, type SidebarContextMenu, type SidebarPreferences } from './SidebarTree';
-import { useWorkerIndex, WorkerSidebar } from './WorkerSidebar';
+import { useWorkerIndex, WorkerInspector, WorkerSidebar } from './WorkerSidebar';
 import { WorkerConversation } from './WorkerConversation';
 import { localText, useNativeDrafts, useNativeReading } from './WorkerNative';
 import { CodingPanelServices, takeoverServices } from './CodingPanelServices';
@@ -4353,7 +4353,9 @@ function App() {
         </>}
         <AppearanceSettings value={data.preferences.appearance} language={data.preferences.language} onChange={appearance => void setPreference({ appearance })}/>
       </> : tab === 'archived' ? <ArchivedSessions sessions={archivedSessions} preferences={data.preferences}
-        workerIndex={workerIndex} workerBridge={bridge}
+        workerIndex={workerIndex} renderWorker={(row, close) => bridge &&
+          <WorkerInspector binding={workerIndex.accountBinding} bridge={bridge} row={row}
+            language={data.preferences.language} close={close}/>}
         runtimes={data.runtimes ?? []} activeId={data.state?.sessionId}
         onOpen={id => { closeSettings(); const session = data.sessions.find(session => session.id === id); if (session) void navigateSession(session); }}
         onRestore={id => run(() => updateArchive(id, true)).then(() => {})} onDelete={deleteArchived}/> : <>

@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowRightLeft, ChevronDown, FolderOpen, MessageSquare, MoreHorizontal, Settings, SunMoon } from 'lucide-react';
+import { ChevronDown, FolderInput, FolderOpen, MessageSquare, MoreHorizontal, Settings, SunMoon } from 'lucide-react';
 import { SessionMoveDialog } from '../../src/SessionMoveDialog';
 import { useSidebarReorder } from '../../src/use-sidebar-reorder';
 import { normalizedWorkspaceKey } from '../../src/workspace-key';
 import { applyTheme } from '../../src/theme';
 import type { Preferences, Session } from '../../src/contracts';
 import '../../src/style.css';
+import '../../src/layout.css';
 import '../../src/theme.css';
 
 const initialTheme = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
@@ -37,7 +38,7 @@ function Preview() {
     className={`session-row ${selected === session.id ? 'selected' : ''} ${drag?.id === session.id ? 'session-dragging' : ''}`}>
     <button onClick={() => setSelected(session.id)}><MessageSquare size={14}/><span>{session.name}</span></button>
     <button className="icon-button" aria-label={`移动 ${session.name}`} title="移至项目"
-      onClick={() => setMoving({ session })}><ArrowRightLeft size={14}/></button>
+      onClick={() => setMoving({ session })}><FolderInput size={14}/></button>
   </div>;
   return <div className="app move-preview-app">
     <aside className="sidebar move-preview-sidebar">
@@ -60,7 +61,7 @@ function Preview() {
     </aside>
     <main className="move-preview-main">
       <header><span>{current.name}</span><button className="icon-button" aria-label="移至项目" title="移至项目"
-        onClick={() => setMoving({ session: current })}><ArrowRightLeft size={16}/></button></header>
+        onClick={() => setMoving({ session: current })}><FolderInput size={16}/></button></header>
       <div className="move-preview-conversation">
         <div className="move-preview-user">这个想法已经聊清楚了，我们把它做出来吧。</div>
         <div className="move-preview-assistant"><p>我们可以先实现核心流程，再补边界测试。</p><p>已有的讨论会保留，接下来可以在项目目录继续。</p></div>

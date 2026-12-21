@@ -18,7 +18,7 @@ const copiedHelpers = ['admin.mjs', 'windows-runtime-job.ps1', 'capability-admin
   'desktop-sessions.mjs', 'desktop-remote.mjs', 'desktop-web-search.mjs', 'native-step-search.mjs', 'subagent-definitions.mjs',
   'runtime-compile-cache.mjs', 'remote-channel.mjs',
   'remote-channel-core.mjs', 'remote-media-channel.mjs', 'remote-card.mjs', 'remote-form.mjs'];
-const bundledHelpers = ['compaction-configuration.mjs', 'project-instructions.mjs', 'remote-markdown.mjs',
+const bundledHelpers = ['account-refresh.mjs', 'compaction-configuration.mjs', 'project-instructions.mjs', 'remote-markdown.mjs',
   'session-reading-worker.mjs', 'session-import-sources.mjs'];
 const hookJob = 'windows-hook-job.exe';
 const residentJob = 'windows-resident-job.exe';

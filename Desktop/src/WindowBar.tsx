@@ -29,9 +29,14 @@ export function WindowBar({ language, sidebarVisible, toggleSidebar, menus, sess
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { event.preventDefault(); setOpenMenu(null); menuRef.current?.querySelector<HTMLButtonElement>(`[data-menu="${openMenu}"]`)?.focus(); }
     };
+    const dismiss = () => setOpenMenu(null);
+    window.addEventListener('blur', dismiss);
     document.addEventListener('pointerdown', outside);
     document.addEventListener('keydown', escape);
-    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape); };
+    return () => {
+      window.removeEventListener('blur', dismiss);
+      document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape);
+    };
   }, [openMenu]);
   const control = (action: 'minimize' | 'toggleMaximize' | 'close') => {
     setOpenMenu(null);

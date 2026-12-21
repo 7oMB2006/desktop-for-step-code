@@ -3,7 +3,7 @@ import { capabilityFailureCode, capabilityFailureDetails, type CapabilityFailure
 
 const actions = new Set([
   'plugin-install', 'plugin-check-updates', 'plugin-update', 'plugin-remove',
-  'plugin-toggle', 'marketplace-add', 'marketplace-update', 'marketplace-remove',
+  'plugin-toggle', 'marketplace-add', 'marketplace-update', 'marketplace-remove', 'marketplace-local',
   'mcp-toggle', 'skill-create', 'skill-toggle', 'skill-save', 'skill-mode', 'skill-file-save', 'skill-file-remove', 'skill-remove',
 ]);
 export type CapabilityPhase = 'dispatch' | 'idle-check' | 'resource-check' | 'mutation' | 'theme-refresh';

@@ -71,6 +71,7 @@ export const acceptanceGroups = {
     'verify-account-settings.mjs',
     'verify-step-plan-retirement.mjs',
     'verify-usage-account.mjs',
+    'verify-device-storage-electron.mjs',
     'verify-usage-overview-real.mjs',
     'verify-usage-chart-preview.mjs',
     'verify-workbench-layout.mjs',
@@ -128,6 +129,7 @@ export const acceptanceGroups = {
     'verify-task-workspace-hooks.mjs',
     'verify-hooks-upgrade-electron.mjs',
     'verify-plugin-update-electron.mjs',
+    'verify-local-plugin-sources.mjs',
     'verify-plugin-reload-electron.mjs',
     'verify-cron-v018-upgrade.mjs',
     'verify-cron-transcript-electron.mjs',
@@ -231,6 +233,9 @@ export const localOnly = [
   'verify-plugin-background.mjs',
   // Independent candidate packages and native menus require isolated CI or approved foreground.
   'verify-plugin-broker-workflows.mjs',
+  // Requires independent StepAudio and Catalyst distributions (docs/MODEL_SERVICES_VERIFICATION.md).
+  // Protocol CI covers model routing, predictions, broker permissions and budgets.
+  'verify-model-services.mjs',
   // Requires the actual companion source in an explicitly prepared separate checkout.
   'verify-external-connectors-electron.mjs',
   'verify-hermes-fresh-install-electron.mjs',

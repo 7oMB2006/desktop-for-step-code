@@ -52,7 +52,9 @@ test('revoke during native startup waits for exit and never publishes a late wri
   await assert.rejects(tasks.transfer(seed.taskId, seed.attemptId, { generation: row.generation! }, () => true), /stale/);
 });
 
-for (const crash of ['idle', 'streaming', ''] as const) test(crash === 'streaming'
+for (const crash of ['idle', 'streaming', 'refresh', ''] as const) test(crash === 'refresh'
+  ? 'private Step exit during account renewal freezes control without forwarding the event'
+  : crash === 'streaming'
   ? 'private Step exit during a turn never drains the pending message into another runtime'
   : crash
   ? 'unexpected private Step exit freezes control, drains views and stays frozen on restart'
@@ -187,9 +189,11 @@ for (const crash of ['idle', 'streaming', ''] as const) test(crash === 'streamin
   assert.ok(file.startsWith(join(root, 'native-sessions', privateId) + '\\'));
   if (crash !== 'streaming') assert.match(await readFile(file, 'utf8'), /NATIVE-REPLY/);
   if (crash) {
+    if (crash === 'refresh') current = false;
     await writeFile(marker, 'exit');
     for (let i = 0; i < 300 && !invalidated; i++) await delay(50);
-    assert.ok(events.includes('desktop_exit'));
+    current = true;
+    assert.equal(events.includes('desktop_exit'), crash !== 'refresh');
     assert.equal(invalidated, 1);
     assert.equal(viewsClosed, 1);
     assert.equal(tasks.busy(), false);

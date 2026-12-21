@@ -4,6 +4,7 @@ import { sampleMotion } from './sample-motion.mjs';
 import { waitForBrowserFixtureSnapshot } from './browser-fixture.mjs';
 import { _electron as electron } from 'playwright';
 import assert from 'node:assert/strict';
+import { createPatch } from 'diff';
 import { createServer } from 'node:http';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { mkdtemp } from './test-profile.mjs';
@@ -285,6 +286,41 @@ try {
   assert.deepEqual(isolationSettings, { sandbox: true, nodeIntegration: false, contextIsolation: true, preload: '' });
   await webPage.getByRole('textbox', { name: '测试输入' }).fill('网页输入正常');
   assert.equal(await webPage.getByRole('textbox').inputValue(), '网页输入正常');
+  const sendFixture = event => app.evaluate(({ BrowserWindow }, value) =>
+    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', value), event);
+  const path = 'human-loop.html';
+  await sendFixture({ type: 'agent_start' });
+  await sendFixture({ type: 'desktop_history', messages: [
+    { role: 'user', content: 'Edit preview', timestamp: Date.now() },
+    { role: 'assistant', content: [{ type: 'toolCall', name: 'edit_file', id: 'edit', arguments: { path,
+      edits: [{ oldText: 'old', newText: 'new' }] } }], timestamp: Date.now() },
+    { role: 'toolResult', toolCallId: 'edit', toolName: 'edit_file', content: [{ type: 'text', text: 'OK' }],
+      details: { patch: createPatch(path, 'old\n', 'new\n') }, timestamp: Date.now() },
+  ] });
+  const scroll = await webPage.evaluate(() => { window.scrollTo(0, 120); return window.scrollY; });
+  assert.ok(scroll > 0);
+  const assertBesidePage = async selector => {
+    const overlay = page.locator(selector);
+    await overlay.waitFor();
+    await overlay.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+    const box = await overlay.boundingBox();
+    const viewport = await panel.locator('.browser-page').boundingBox();
+    assert.ok(box.x + box.width <= viewport.x, `${selector} is outside the native page`);
+    assert.ok((await viewState()).some(view => view.visible && view.url === url), `${selector} must not hide the native page`);
+  };
+  await page.locator('.live-turn-chip').click();
+  await assertBesidePage('.live-turn-popover:popover-open');
+  await screenshot('live-diff');
+  await page.locator('.live-turn-chip').click();
+  await sendFixture({ type: 'desktop_queue', pendingMessages: [{ id: 'pending', message: 'Queue fixture' }] });
+  await page.locator('.queue-trigger').click();
+  await assertBesidePage('.queue-popover:popover-open');
+  await page.locator('.queue-trigger').click();
+  await sendFixture({ type: 'desktop_queue', pendingMessages: [] });
+  await sendFixture({ type: 'agent_end' });
+  assert.equal(await webPage.evaluate(() => window.scrollY), scroll);
+  assert.equal(await webPage.getByRole('textbox').inputValue(), '网页输入正常');
+  await webPage.evaluate(() => window.scrollTo(0, 0));
   await app.evaluate(({ BrowserWindow }) => {
     const view = BrowserWindow.getAllWindows()[0].contentView.children.find(view => view.webContents?.getURL().startsWith('http:'));
     view.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'L', modifiers: [process.platform === 'darwin' ? 'meta' : 'control'] });
@@ -341,18 +377,24 @@ try {
     await page.mouse.move(800, 25);
     await settleLayout(page.locator('.app'));
     if (geometryOnly) return;
-    await panel.locator('.right-panel-header').screenshot({ path: `test-results/browser-header-${name}.png` });
-    const shellImage = await page.screenshot({ path: `test-results/browser-shell-${name}.png` });
-    // capturePage is the actual native web page, independent of the React shell.
-    const data = await app.evaluate(async ({ BrowserWindow }) => {
+    const header = await panel.locator('.right-panel-header').boundingBox();
+    assert.ok(header && header.width > 0 && header.height > 0);
+    // Capture each WebContents without exposing the background acceptance window.
+    const { shell, title, data } = await app.evaluate(async ({ BrowserWindow }, header) => {
       const window = BrowserWindow.getAllWindows()[0];
       const native = window.contentView.children.find(view => view.webContents?.getURL().startsWith('http:') && view.getVisible());
-      const image = await native.webContents.capturePage();
-      return { image: image.toPNG().toString('base64'), bounds: native.getBounds() };
-    });
+      const capture = async (contents, bounds) => {
+        const image = await contents.capturePage(bounds, { stayHidden: true });
+        if (image.isEmpty()) throw new Error('Empty browser acceptance capture');
+        return image.toPNG().toString('base64');
+      };
+      return { shell: await capture(window.webContents), title: await capture(window.webContents, header),
+        data: { image: await capture(native.webContents), bounds: native.getBounds() } };
+    }, Object.fromEntries(Object.entries(header).map(([key, value]) => [key, Math.round(value)])));
+    await writeFile(`test-results/browser-header-${name}.png`, Buffer.from(title, 'base64'));
+    await writeFile(`test-results/browser-shell-${name}.png`, Buffer.from(shell, 'base64'));
     await writeFile(`test-results/browser-web-${name}.png`, Buffer.from(data.image, 'base64'));
-    // Playwright captures each WebContents separately. Composite those real
-    // captures at the measured native bounds, retaining both originals.
+    // Composite the captures at the measured native bounds, retaining both originals.
     const combined = await page.evaluate(async ({ shellImage, data }) => {
       const load = src => new Promise((resolve, reject) => {
         const image = new Image(); image.onload = () => resolve(image); image.onerror = reject; image.src = src;
@@ -367,7 +409,7 @@ try {
       context.drawImage(web, Math.round(data.bounds.x * scale), Math.round(data.bounds.y * scale),
         Math.round(data.bounds.width * scale), Math.round(data.bounds.height * scale));
       return canvas.toDataURL('image/png').split(',')[1];
-    }, { shellImage: shellImage.toString('base64'), data });
+    }, { shellImage: shell, data });
     await writeFile(`test-results/browser-composite-${name}.png`, Buffer.from(combined, 'base64'));
   }
   await screenshot('light');
@@ -463,6 +505,15 @@ try {
   let native = (await viewState()).find(view => view.url === url && view.visible);
   const host = await panel.locator('.browser-page').boundingBox();
   assert.ok(Math.abs(native.bounds.x - host.x) < 2 && Math.abs(native.bounds.width - host.width) < 2);
+  await page.locator('[data-reorder-id="browser-a"] [data-session-modified]').hover();
+  const sessionTip = page.locator('.session-tip');
+  await sessionTip.locator('time').waitFor();
+  await sessionTip.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
+  const tipBounds = await sessionTip.boundingBox();
+  assert.ok(tipBounds.width > 0 && tipBounds.x + tipBounds.width <= native.bounds.x, 'Session tooltip stays outside fullscreen web content');
+  assert.ok((await viewState()).some(view => view.url === url && view.visible), 'Hover keeps native page visible');
+  await page.mouse.move(10, 10);
+  await sessionTip.waitFor({ state: 'detached' });
   const expandedGrip = await page.locator('.right-panel-handle').boundingBox();
   const gripX = expandedGrip.x + 4, gripY = expandedGrip.y + expandedGrip.height / 2;
   await page.mouse.move(gripX, gripY);
@@ -663,8 +714,31 @@ try {
   });
   assert.ok((await viewState()).some(view => view.visible && view.url === url));
   await page.getByRole('button', { name: process.platform === 'darwin' ? '应用菜单' : '文件', exact: true }).click();
-  await page.waitForTimeout(100);
-  assert.equal((await viewState()).filter(view => view.visible && view.url?.startsWith('http:')).length, 0);
+  const menu = page.locator('.window-menu-popover');
+  await menu.waitFor();
+  if (process.platform === 'win32') await assertBesidePage('.window-menu-popover');
+  const waitForPageVisibility = async visible => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if ((await viewState()).some(view => view.url === url && view.visible === visible)) return;
+      await page.waitForTimeout(25);
+    }
+    assert.fail(`Expected native page visibility ${visible} after menu movement`);
+  };
+  // Move the same open menu without resizing it or reopening the native tab.
+  const moveMenu = async overlap => {
+    await menu.evaluate((node, overlap) => {
+      const page = document.querySelector('.browser-page').getBoundingClientRect();
+      const box = node.getBoundingClientRect();
+      node.style.translate = 'none';
+      const origin = node.getBoundingClientRect();
+      node.style.translate = `${(overlap ? page.left + 5 : page.left - box.width - 5) - origin.left}px ${page.top + 5 - origin.top}px`;
+    }, overlap);
+    await waitForPageVisibility(!overlap);
+  };
+  await moveMenu(true);
+  await moveMenu(false);
+  await moveMenu(true);
   await page.keyboard.press('Escape');
   await page.waitForTimeout(100);
   assert.ok((await viewState()).some(view => view.visible && view.url === url));

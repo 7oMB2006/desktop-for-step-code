@@ -5,12 +5,13 @@ import { ProviderBrand } from './ProviderBrand';
 import { groupModelsByConnection, modelConnectionLabel, modelKey, modelListGroups, normalizeFavoriteModels, type ModelIdentity } from './model-favorites';
 import { providerBillingLabels } from './provider-presets';
 
-export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack, notice, selecting }: {
+export function ModelPickerList({ models, favoriteModels, selected, language, onSelect, onFavorite, onBack, notice, hideNoticeOnSearch, selecting }: {
   models: Model[]; favoriteModels?: ModelIdentity[]; selected?: Model; language: 'zh' | 'en';
   onSelect: (model: Model) => Promise<unknown>;
   onFavorite?: (model: Model, favorite: boolean) => Promise<unknown>;
   onBack: () => void;
   notice?: ReactNode;
+  hideNoticeOnSearch?: boolean;
   selecting?: boolean;
 }) {
   const [query, setQuery] = useState('');
@@ -118,7 +119,7 @@ export function ModelPickerList({ models, favoriteModels, selected, language, on
     </div>
     <div ref={list} id={listId} className="model-effort-list model-picker-list" role="group"
       aria-label={zh ? '模型' : 'Models'} onKeyDown={onListKey}>
-      {notice}
+      {!(hideNoticeOnSearch && searching) && notice}
       {groups.favorites.length > 0 && <div role="group" aria-label={zh ? '已收藏' : 'Favorites'}>
         <div className="model-picker-section" aria-hidden="true">{zh ? '已收藏' : 'Favorites'}</div>
         {groups.favorites.map(model => option(model))}

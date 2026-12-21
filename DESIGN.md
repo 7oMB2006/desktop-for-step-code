@@ -348,6 +348,15 @@ for the thumb and its focus indicator without covering content. The thumb
 appears only when content overflows. Keep native scrolling controls where a
 surface is owned by the OS or an embedded component.
 
+For ordinary vertical lists use `TracklessScroll`, which observes the full
+content wrapper and reserves a 14px hit area for the 4px thumb. Keep the
+scrollbar outside the listbox or radio group. The keyboard focus ring follows
+the thumb, not the full height of its hit area. For horizontal or mixed-axis
+content use the transparent native fallback in `layout.css`. Do not set
+`scrollbar-width: thin` or a non-auto `scrollbar-color` on these surfaces:
+Chromium can then ignore the trackless pseudo-elements. Check both axes,
+empty and filtered lists, keyboard focus and dragging in a narrow window.
+
 MiniChat is a native view of a normal conversation, not BTW or a second agent.
 Reuse the actual conversation/composer/queue/approval components and shared
 tokens; omit unrelated rails and the performance footer. The titlebar entry
@@ -712,6 +721,30 @@ heading, with no separate return header. Settings and `/usage` still open it.
 
 Initial Usage loading follows [Page Loading](#page-loading). Refreshing
 existing data keeps the charts in place and reports activity in the toolbar.
+
+Device Storage has its own entry in the Settings rail before Migration Center,
+not in General or the persistent conversation sidebar. Activating the entry
+or its search result closes Settings and opens the secondary view in the main
+window, keeping the current conversation, draft and tools alive. The
+icon-only entry uses the shared tooltip in narrow Settings. Back returns to
+the conversation and focuses the Settings button, or the sidebar toggle if the
+sidebar is closed. Its quiet breakdown
+reports local app and bundled Harness file sizes separately. Partial or
+unavailable measurements are not shown as zero. Cleanup items are already
+included in the breakdown, not added to the total. The cleanup heading shows
+a read-only subtotal from the same scan, not a promise of reclaimable space.
+Do not mix a single cleanup result into that subtotal before a rescan.
+There is no aggregate clear action. Each eligible row exposes its own inline
+confirmation and result. Cancel gets initial focus, and Escape closes that
+confirmation before leaving the page. Browser cleanup touches only HTTP cache
+in the selected profile. Conversation files, attachments, site data, plugins,
+workspaces, runtime compile files and updater downloads are not deleted here.
+Existing, directly mapped folders have a secondary FolderOpen icon with a
+shared tooltip. Open the exact owned folder in the system file manager; do not
+create missing folders or substitute a parent. Browser HTTP caches and mixed
+categories do not offer misleading folder links. Logs open the log directory,
+not a special folder of eligible files. An unpackaged app has no install
+folder and is excluded from the measured total.
 
 Only a scrolled conversation list fades over its top 18px. At scroll origin or
 while a list control has keyboard-visible focus, the list stays fully opaque.

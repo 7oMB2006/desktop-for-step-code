@@ -1,4 +1,4 @@
-import { CircleAlert } from 'lucide-react';
+import { Info } from 'lucide-react';
 import { formatEstimate, type SessionEstimate } from './usage-estimates';
 
 export function ContextEstimate({ value, custom, language }: { value?: SessionEstimate; custom: boolean; language: string }) {
@@ -29,7 +29,7 @@ export function ContextEstimate({ value, custom, language }: { value?: SessionEs
       {plan && !custom ? t('估算 Credit', 'Estimated Credit') : t('估算费用', 'Estimated cost')}
       <button type="button" className="icon-button context-estimate-info"
         aria-label={t('估算明细', 'Estimate details')} aria-description={details}
-        data-tooltip={details} data-tooltip-side="left"><CircleAlert size={12} aria-hidden="true"/></button>
+        data-tooltip={details} data-tooltip-side="left"><Info size={12} aria-hidden="true"/></button>
     </span>
     <strong>{!custom && group ? formatEstimate(group, language) : '--'}</strong>
   </div>;

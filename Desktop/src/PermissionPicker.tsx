@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Goal, Hand, ShieldAlert, ShieldCheck, Shield, Lightbulb, Network, ScanLine } from 'lucide-react';
+import { Check, Goal, Hand, ShieldAlert, ShieldCheck, Shield, Lightbulb, Network, ScanSearch } from 'lucide-react';
 import type { PermissionPreset } from './contracts';
 import { emptyLaunch, type LaunchMode, type LaunchState } from './launch-state';
 import { AttentionHighlight } from './AttentionHighlight';
@@ -79,7 +79,7 @@ export function PermissionPicker({ preset, language, disabled, supported, prepar
           { id: 'plan', Icon: Lightbulb, zh: '计划模式', en: 'Plan', selected: Boolean(launch.planArmed) },
           { id: 'goal', Icon: Goal, zh: '目标模式', en: 'Goal', selected: launch.goalArmed },
           { id: 'ultracode', Icon: Network, zh: 'Ultracode', en: 'Ultracode', selected: Boolean(launch.ultracodeArmed) },
-          { id: 'review', Icon: ScanLine, zh: '完成后自查', en: 'Review after task', selected: Boolean(launch.reviewArmed) },
+          { id: 'review', Icon: ScanSearch, zh: '完成后自查', en: 'Review after task', selected: Boolean(launch.reviewArmed) },
         ] as const).map(({ id, Icon, selected, ...item }) => <button type="button" role="menuitemcheckbox" aria-checked={selected}
           key={id} className="permission-launch-option" disabled={pending || !launchSupported?.[id]
             || id !== 'review' && launch.reviewArmed

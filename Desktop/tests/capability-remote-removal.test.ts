@@ -31,7 +31,9 @@ class Transport implements WorkerTransport {
 }
 
 async function fixture(t: test.TestContext, nativeMarket = false) {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-remote-removal-')));
+  const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-remote-removal-')));
+  const root = join(profile, 'step-runtime');
+  await mkdir(root);
   const runtime = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
   const service = new CapabilityService({ root, runtime,
     node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
@@ -48,7 +50,7 @@ async function fixture(t: test.TestContext, nativeMarket = false) {
   await saveManifest(manifest);
   await writeFile(join(plugin, 'dfsc.theme.json'), JSON.stringify({ schemaVersion: 1, renderer: 'stellar-v1' }));
   await writeFile(join(plugin, 'scene.json'), '{"fixture":true}');
-  const source = join(root, 'source');
+  const source = join(profile, 'source');
   await mkdir(join(source, '.step-plugin'), { recursive: true });
   await writeFile(join(source, '.step-plugin/marketplace.json'), JSON.stringify({ name: 'fixture', plugins: [] }));
   let market = { name: 'fixture' };
@@ -67,7 +69,7 @@ async function fixture(t: test.TestContext, nativeMarket = false) {
   t.after(async () => {
     await service.stop();
     await pool.stopAll();
-    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
   });
   return { root, plugin, source, manifest, saveManifest, service, pool, transport, worker, market, guard };
 }

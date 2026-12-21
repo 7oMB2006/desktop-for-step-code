@@ -119,6 +119,7 @@ async function fixture() {
       const syncCustomBackground = async () => { state.backgroundSyncs++; };
       const text = value => value;
       const pluginHosts = { invalidate() {}, async resumeDeferred() {} };
+      const flushBindingNotifications = () => {};
       const admin = { request: async type => write(type) };
       const bvrSettings = { save: async () => write('bvr') };
       const dialog = { async showOpenDialog() { return { canceled: false, filePaths: ['fixture-skill'] }; } };

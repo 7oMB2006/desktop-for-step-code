@@ -145,6 +145,9 @@ const windowsWorkerReadSha256 = process.platform === 'win32'
   ? await buildWindowsWorkerRead(join(runtime, 'windows-worker-read.exe')) : undefined;
 const windowsWorkerEditSha256 = process.platform === 'win32'
   ? await buildWindowsWorkerEdit(join(runtime, 'windows-worker-edit.exe')) : undefined;
+const refreshSource = join(upstream, 'packages/providers/src/step-provider/login-refresh.ts');
+if (baseline !== 'v017') await build({ entryPoints: [refreshSource], outfile: join(runtime, 'account-refresh.mjs'),
+  bundle: true, platform: 'node', format: 'esm', target: 'node24' });
 await cp('electron/subagent-definitions.mjs', join(runtime, 'subagent-definitions.mjs'));
 const windowsRuntimeJob = join(runtime, 'windows-runtime-job.ps1');
 await cp('electron/windows-runtime-job.ps1', windowsRuntimeJob);

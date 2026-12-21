@@ -139,6 +139,10 @@ let catalog: CapabilityCatalog = {
     { name: 'dfsc-config-example__notes', source: 'plugin', pluginId: 'dfsc-config-example', transport: 'stdio', enabled: true, configurable: true }],
   skills: [], warnings: [],
 };
+if (communityPreview === 'local') {
+  catalog.marketplaces.push({ name: 'wallpaper-pilot-local', kind: 'local', origin: null },
+    { name: 'local-plugins', kind: 'local', origin: null, localType: 'default', watching: false });
+}
 if (communityPreview === 'existing') {
   catalog.marketplaces.push({ name: 'dfsc-community', kind: 'git', origin: 'git@github.com:7OMB2006/dfsc-community-plugins.git' });
 }
@@ -315,6 +319,14 @@ if (hostPreview) {
 }
 let hostChannel: 'plan' | 'api' = 'plan';
 hostConfiguration.account = { channel: 'plan', region: 'cn', ticket: 'fixture-plan' };
+if (new URLSearchParams(location.search).has('service-only')) {
+  hostConfiguration = { ...hostConfiguration, account: undefined, independent: undefined, mode: 'account',
+    configurationCurrent: true, capabilities: ['model.text'], models: { 'model.text': 'dfsc-first' },
+    source: { channel: 'service', region: 'provider' }, accountMatches: true,
+    routing: { version: 1, groups: [{ id: 'text', required: ['model.text'], optional: [], sources: ['host'] }] },
+    textChoices: [{ selector: 'dfsc-first', model: 'first', label: 'First', selection: 'fixed' },
+      { selector: 'dfsc-auxiliary', model: 'second', label: 'Second', pool: 'auxiliary', selection: 'default' }] };
+}
 const hostConnected = () => {
   const source = hostConfiguration.source ?? { channel: hostChannel, region: 'cn' as const };
   hostConfiguration.runtime = hostConfiguration.mode === 'paused' ? { status: 'source-paused' }
@@ -324,7 +336,7 @@ const hostConnected = () => {
     : { status: 'connected', source, independentCapabilities: hostConfiguration.independentCapabilities,
       capabilities: hostConfiguration.capabilities.filter(id => hostConfiguration.mode !== 'routed' || hostConfiguration.models[id]).map(id => {
       const model = hostConfiguration.models[id];
-      const unavailable = stepHostUnavailable(id, source, model);
+      const unavailable = source.channel === 'service' ? undefined : stepHostUnavailable(id, source, model);
       const available = !unavailable;
       return { id, available, unavailable, ...(available ? { model, ...source } : {}),
         authorization: available ? 'required' as const : 'unavailable' as const };
@@ -482,11 +494,13 @@ const bridge: PluginCenterBridge = {
       hostConfiguration.independent = { ...hostConfiguration.independent, revision: `config-${hostSaves}`, configured: true,
         values: { ...config.values }, hasSecret: { key: config.secrets.key?.action === 'replace' || hostConfiguration.independent.hasSecret.key === true } };
     }
-    const official = input.mode === 'account' || input.mode === 'routed' && Boolean(input.accountTicket);
+    const shared = hostConfiguration.textChoices?.some(choice => choice.selector === input.models?.['model.text']);
+    const official = !shared && (input.mode === 'account' || input.mode === 'routed' && Boolean(input.accountTicket));
     hostConfiguration = { ...hostConfiguration, mode: input.mode, independentCapabilities: input.independentCapabilities,
       models: input.mode === 'account' || input.mode === 'routed' ? input.models ?? {} : hostConfiguration.models,
-      source: official ? { channel: hostChannel, region: 'cn' } : input.mode === 'routed' ? undefined : hostConfiguration.source,
-      accountMatches: official || input.mode !== 'routed' && hostConfiguration.source?.channel === hostChannel,
+      source: shared ? { channel: 'service', region: 'provider' }
+        : official ? { channel: hostChannel, region: 'cn' } : input.mode === 'routed' ? undefined : hostConfiguration.source,
+      accountMatches: shared || official || input.mode !== 'routed' && hostConfiguration.source?.channel === hostChannel,
       revision: `host-${hostSaves}`, configurationCurrent: input.mode !== 'paused',
       runtime: { status: input.mode === 'paused' ? 'source-paused' : 'restart-required' } };
     if (hostAfterCommitFailure) { hostAfterCommitFailure = false; throw new Error('capability:host-selection-incomplete'); }
@@ -505,6 +519,12 @@ const bridge: PluginCenterBridge = {
     return { path: input.path, text, images: {}, links: {} };
   },
   capabilityMutate: async input => {
+    if (input.action === 'marketplace-local' && communityPreview === 'local') {
+      const source = catalog.marketplaces.find(item => item.name === input.name);
+      if (source && input.mode === 'bind') source.localType = 'market';
+      if (source && input.mode === 'watch') source.watching = input.enabled;
+      return { warnings: [] };
+    }
     if (input.action === 'plugin-check-updates') { updateChecks++; return { warnings: [] }; }
     if (input.action === 'plugin-update') {
       legacyUpdates++;

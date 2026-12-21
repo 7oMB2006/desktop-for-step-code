@@ -12,6 +12,43 @@
 产品范围及第三方代码风险见 [插件信任与运行边界](PLUGIN_TRUST_BOUNDARY.md)；
 本协议是受限宿主能力授权，不是任意代码插件框架或恶意本机代码沙箱。
 
+## Model Services 候选扩展
+
+最低联调宿主为包含此扩展的 DFSC 1.0.5 Model Services 预览构建，不能仅按版本号判断；正式最低版本尚未发布。
+用户需升级客户端；使用新声明的作者还需交付新插件包。现有 v1 不带 `routing` 的安装保留旧语义。
+以下字段位于 `dfsc.host.json`，示例适用于已声明 `model.text` 和 `model.image` 且两者均支持独立服务的插件：
+
+```json
+{
+  "routing": {
+    "version": 1,
+    "groups": [
+      { "id": "core", "required": ["model.text"], "optional": ["model.image"],
+        "sources": ["host", "independent"], "sameAccount": true }
+    ]
+  }
+}
+```
+
+每项能力恰好归入一组；同组来源一致，必需项不可省略。宿主按一份绑定选择一个账户，
+不对插件直连的外部账户作身份保证。预设只修改草稿，提交不授权，保存后需重启会话。
+旧选择无法映射时暂停并保留原选择供核对。独立工具可保留自己的设置，宿主不代付。
+
+仅当组允许单独使用文本时，可选择共享文本服务。`models["model.text"]` 使用宿主返回的选择标识，
+不可同时混用 Step 账户票据或其他宿主模型。新客户端上下文中
+该能力的 `channel` 为 `service`、`region` 为 `provider`，`model` 为实际模型名；
+请随包更新 `examples/plugins/host-client`，不要将此来源解释为 Step 计费。实际目标变化
+会使旧租约失效。未共享、未授权、预算不足或服务不可用时不切换来源。
+
+模型池扩展（开发中，最低发布版本待确认）：读取 `bindings.read()` 中 `model.text` 行的
+`textChoices`，不要自行拼接标识。`selection: "default"` 跟随 `pool: "auxiliary" | "decision"`
+的默认文本模型（`dfsc-auxiliary`、`dfsc-decision`），与宿主用途开关和覆盖项无关。
+`member` 固定池内成员，移出即失效；`fixed` 固定共享资源，与池成员关系无关。
+旧版没有这些元数据时不推测池归属。决策池仅提供已共享的普通文本资源，不提供 Jev 或
+结构化决策接口。池不代替供应商共享或逐插件授权；同一调用身份下同一实际目标共用权限和预算。
+绑定变更后重新读取并核对，保存不启动调用，MCP 重新启动后取得新租约。
+详见[前端 SDK 与权限](PLUGIN_FRONTEND_CAPABILITIES.md)和[设计决策](MODEL_SERVICES_ADR.md)。
+
 ## 作者从哪里开始
 
 1. 只做提示、技能或离线工具：沿用原生资源或 `config-starter`，不用申请宿主模型。
@@ -126,6 +163,9 @@ step-runtime/desktop-plugins/
   声明 `independentTools` 的消费者可保存空的独立能力集合；官方账户可已选定但没有模型，
   不签发租约。两边都没有模型时，仅在有效独立配置已启用的情况下启动插件工具。
   当前仍只有一个官方账户槽位，不能同时借用 Step Plan 和开放平台 API。
+  桌面端分别加密保存两个渠道的绑定标识。切走后原绑定不可调用，切回同一份保存的
+  凭据可重新匹配配置，但旧选择票据、快照和租约均失效。重新登录、移除后重加或
+  更换地区需要重新绑定；仅同地区同 UID 的已验证凭据刷新可延续绑定。
   旧宿主不接受 v4 指针；不自动迁移旧选择或复用授权。
 - 启动对象的 v1 `models` 仍只投影 ASR/TTS，所有能力的实际可用模型读取
   `/v1/context`；不可用仍使用 `CAPABILITY_UNAVAILABLE`，旧客户端不需认识新的枚举或字段。

@@ -375,12 +375,13 @@ async function fullAcceptance(initial) {
   await page.getByRole('button', { name: /外部 Agent.*管理连接/ }).click();
   await page.getByRole('heading', { name: '本机外部委托', exact: true }).waitFor();
   await page.getByRole('button', { name: '天工·百工', exact: true }).click();
-  await page.getByRole('heading', { name: '天工·百工', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '天工 · 百工', exact: true }).waitFor();
   assert.equal(await page.locator('.remote-entry').getAttribute('aria-pressed'), 'false');
   assert.equal(await page.locator('.worker-entry').getAttribute('aria-pressed'), 'true');
   assert.equal(await page.locator('.remote-tabs').count(), 0);
   const panel = page.locator('.worker-panel');
   await panel.getByRole('button', { name: '开启百工' }).click();
+  await page.getByRole('heading', { name: '天工·百工', exact: true }).waitFor();
   await panel.locator('[role="switch"][aria-checked="true"]').first().waitFor();
   assert.equal(await panel.getByRole('switch', { name: '允许本机派工' }).isChecked(), true);
   const summaries = panel.getByRole('switch', { name: '日常会话中的外部活动' });

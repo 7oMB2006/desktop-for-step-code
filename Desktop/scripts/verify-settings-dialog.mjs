@@ -93,10 +93,13 @@ try {
   const navigation = page.getByRole('navigation', { name: '设置分类' });
   const archivedTab = navigation.getByRole('button', { name: '已归档', exact: true });
   const migrationTab = navigation.getByRole('button', { name: '迁移中心', exact: true });
+  const storageEntry = navigation.getByRole('button', { name: '设备存储', exact: true });
   {
-    assert.deepEqual((await navigation.getByRole('button').allTextContents()).slice(-3), ['迁移中心', '已归档', '关于']);
+    assert.deepEqual((await navigation.getByRole('button').allTextContents()).slice(-4), ['设备存储', '迁移中心', '已归档', '关于']);
+    assert.equal(await storageEntry.locator('svg.lucide-hard-drive').count(), 1);
     assert.equal(await migrationTab.locator('svg.lucide-arrow-right-left').count(), 1);
-    assert.equal(await migrationTab.evaluate(element => getComputedStyle(element).marginTop), '22px');
+    assert.equal(await storageEntry.evaluate(element => getComputedStyle(element).marginTop), '22px');
+    assert.equal(await migrationTab.evaluate(element => getComputedStyle(element).marginTop), '0px');
     assert.equal(await archivedTab.evaluate(element => getComputedStyle(element).marginTop), '0px');
   }
   assert.equal(await navigation.getByRole('button', { name: '关于', exact: true }).locator('svg.lucide-info').count(), 1);
@@ -120,7 +123,7 @@ try {
   {
     await navigation.getByRole('button', { name: '通用', exact: true }).click();
     const search = dialog.getByRole('searchbox', { name: '搜索设置' });
-    await search.fill('标题');
+    await search.fill('自动生成会话标题');
     await search.press('Enter');
     const titleSwitch = dialog.getByRole('switch', { name: '自动生成会话标题' });
     const help = dialog.getByRole('button', { name: '自动标题说明' });

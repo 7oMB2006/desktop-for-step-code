@@ -21,6 +21,7 @@ export interface Message { desktopImported?: boolean }
 export interface Message { desktopInput?: { version: 1; text: string } }
 export interface Content { historical?: boolean }
 export interface Snapshot { browserOwner?: string }
+export interface Snapshot { suggestionRound?: number; suggestions?: { revision: number; next: boolean; draft: boolean } }
 export interface Snapshot { startupWorkspaceIssue?: string }
 export interface Snapshot { firstRun?: { required: boolean } }
 export type RuntimeExecutionMode = 'legacy' | 'resident';
@@ -106,7 +107,14 @@ export interface Snapshot { draftTaskWorkspace?: boolean; taskWorkspace?: TaskWo
 export interface Snapshot { residentPermissionPresets?: { sessionId: string; preset: PermissionPreset }[] }
 export interface Snapshot { preferences: Preferences; status: string; providerSettingsPending?: boolean; draftId?: string; runtimeId?: string; runtimeRevision?: number; runtimes?: RuntimeSummary[]; unreadSessionIds?: string[]; requests?: UIRequest[]; state?: RuntimeState; modelSelection?: ModelSelection; modelChanges?: ModelChange[]; permissionPreset?: PermissionPreset; launch?: LaunchState; messages: Message[]; models: Model[]; sessions: Session[]; independent?: boolean; stats?: SessionStats; pendingMessages?: PendingMessage[] }
 export interface Profile { id: string; title: string; description: string; credentialSource: string }
-export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string }
+export interface AccountIdentity {
+  userId: string; profile: 'step_plan' | 'step_plan_oversea';
+  nickname?: string; avatarDataUrl?: string;
+}
+export interface Account { loggedIn: boolean; validity: string; profile?: string; account?: string; userId?: string;
+  identity?: AccountIdentity;
+  savedChannel?: { profile: string; revision: string; userId?: string };
+  sessionStatus?: 'missing' | 'present' | 'needs-refresh' }
 export interface McpServer { command?: string; args?: string[]; url?: string; cwd?: string; enabled?: boolean; configuredSecrets?: string[] }
 export type SiteIssue = 'setup' | 'disabled' | 'configuration' | 'authorization' | 'unavailable' | 'invalid-response' | 'not-found' | 'preview';
 export type SiteResult<T> = { ok: true; value: T } | { ok: false; issue: SiteIssue };
@@ -199,6 +207,11 @@ export interface PluginWindowSnapshot {
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
   RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, WorkerBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+  modelServicesSettings(): Promise<import('./model-services').ModelServicesSettings>;
+  promptSuggestion(owner: string, prefix: string, requestId: string, round?: number): Promise<string | undefined>;
+  cancelPromptSuggestion(requestId: string): Promise<void>;
+  dismissReplyPrediction(owner: string, round: number): Promise<void>;
+  saveModelServices(input: import('./model-services').ModelServicesSave): Promise<import('./model-services').ModelServicesSettings>;
   pluginWindowOpen(input: { ref: string }): Promise<void>;
   pluginFrontend?(input: import('./capabilities').PluginFrontendAction): Promise<import('./capabilities').PluginFrontendInstance[]>;
   pluginWebuiOpen?(input: { ref: string; context: number }): Promise<PluginSidebarSnapshot>;
@@ -230,6 +243,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   pluginConfiguration(input: { ref: string }): Promise<import('./capabilities').PluginConfiguration>;
   pluginSaveConfiguration(input: import('./capabilities').PluginConfigurationInput): Promise<import('./capabilities').PluginConfiguration>;
   pluginHostSettings(input: { ref: string }): Promise<import('./capabilities').PluginHostSettings>;
+  pluginPermissions(input: import('./plugin-permissions').PluginPermissionRequest): Promise<import('./plugin-permissions').PluginPermissionSnapshot>;
   pluginHostApprove(input: import('./capabilities').PluginHostApprovalInput): Promise<'approved' | 'declined'>;
   pluginSaveHostSettings(input: import('./capabilities').PluginHostSettingsInput): Promise<import('./capabilities').PluginHostSettings>;
   pluginChoosePath(input: { ref: string; field: string }): Promise<string | null>;
@@ -376,8 +390,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   revokePluginSubagentRole(runtimeId: string, sessionId: string, roleId: string): Promise<void>;
   saveSubagentRole(role: import('./subagent-role-models').SubagentRole, model: import('./subagent-role-models').SubagentRoleModel | null): Promise<import('./subagent-role-models').SubagentRoleModels>;
   saveCompactionSettings(update: import('./compaction-settings').CompactionSettingsUpdate): Promise<import('./compaction-settings').CompactionSettings>;
-  accountAllowance(refresh?: boolean): Promise<import('./account-allowance').AccountAllowance>;
-  cancelAccountAllowance(): Promise<void>;
+  accountAllowance(refresh?: boolean, savedRevision?: string): Promise<import('./account-allowance').AccountAllowance>;
+  cancelAccountAllowance(savedRevision?: string): Promise<void>;
   estimateSettings(): Promise<import('./usage-estimates').EstimateSettings>;
   usageOverview(): Promise<import('./usage-overview').UsageOverview>;
   setEstimateRules(rules: import('./usage-estimates').EstimateRules, accountRef: string): Promise<import('./usage-estimates').EstimateSettings>;
@@ -387,8 +401,14 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   cancelProviderTest(): Promise<void>;
   deleteProvider(id: string): Promise<Snapshot>;
   login(profile: string, key?: string): Promise<import('./account-remote').AccountChangeResult>;
+  savedChannel(action: 'activate' | 'forget', revision: string): Promise<import('./account-remote').AccountChangeResult>;
   cancelLogin(): Promise<void>;
   logout(): Promise<import('./account-remote').AccountChangeResult>;
+  deviceStorage(): Promise<import('./device-storage').DeviceStorageSnapshot>;
+  deviceStorageLocations(): Promise<import('./device-storage').StorageLocations>;
+  openStorageLocation(id: import('./device-storage').StorageLocation): Promise<import('./device-storage').DeviceStorageFolderResult>;
+  clearDeviceStorage(id: import('./device-storage').DeviceStorageCleanupId): Promise<import('./device-storage').DeviceStorageCleanupResult>;
+  openDeviceStorageFolder(id: import('./device-storage').DeviceStorageFolderId): Promise<import('./device-storage').DeviceStorageFolderResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
   preferences(patch: Partial<Preferences> & { modelFavorite?: import('./model-favorites').ModelFavoriteChange }): Promise<Preferences>;
   images(): Promise<Content[]>;

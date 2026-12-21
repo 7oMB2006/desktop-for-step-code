@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Moon, Pencil, Settings, SlidersHorizontal, Sun, SunMoon, X } from 'lucide-react';
+import { Moon, Palette, Settings, SlidersHorizontal, Sun, X } from 'lucide-react';
 import { AppearanceSettings } from '../../src/AppearanceSettings';
 import { InterfaceSettings } from '../../src/InterfaceSettings';
 import { AppTooltip } from '../../src/AppTooltip';
@@ -101,9 +101,9 @@ function Harness() {
         <div className="settings-layout">
           <nav aria-label={t('设置分类', 'Settings categories')}>
             {([
-              ['general', SunMoon, t('通用', 'General')],
+              ['general', Settings, t('通用', 'General')],
               ['interface', SlidersHorizontal, t('界面复杂度', 'Interface complexity')],
-              ['appearance', Pencil, t('外观', 'Appearance')],
+              ['appearance', Palette, t('外观', 'Appearance')],
             ] as const).map(([id, Icon, label]) => <button key={id} className={tab === id ? 'selected' : ''}
               aria-label={label} aria-current={tab === id ? 'page' : undefined}
               onClick={() => setTab(id)}><Icon size={17}/>{label}</button>)}

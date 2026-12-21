@@ -146,7 +146,10 @@ export class WorkerNativeRuntime {
     private closeViews: () => void = () => {}) {
     this.pool = new SessionRuntimes(value => {
       const worker = this.worker;
-      if (!this.current() || !worker || value.runtimeId !== worker.id) return;
+      if (this.closed || !worker || value.runtimeId !== worker.id) return;
+      // Account renewal may temporarily pause access, but never suppress teardown.
+      const admitted = this.authorized();
+      if (!admitted && value.type !== 'desktop_exit') return;
       if (value.type === 'desktop_btw') return this.btw.event(worker, value);
       if (value.type === 'agent_start' && !worker.interrupted) this.previewRun ??= {};
       if (value.type === 'desktop_exit' || value.type === 'agent_settled'
@@ -156,6 +159,7 @@ export class WorkerNativeRuntime {
         this.closed = true;
         void this.preview?.stop();
         this.onUnexpectedExit?.();
+        if (!admitted) return;
       }
       if (value.type === 'message_start' && value.message?.role === 'user')
         this.queue.delivered(worker, submittedInputContent(value.message), value.message.timestamp);

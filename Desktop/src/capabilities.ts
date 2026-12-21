@@ -95,8 +95,8 @@ export interface PluginConfigurationInput {
 }
 export type PluginHostCapability = import('../../examples/plugins/host-client/protocol.mjs').Capability;
 export type PluginHostModels = Partial<Record<PluginHostCapability, string>>;
-export type PluginHostSource = import('./step-host-catalog').StepHostRoute;
-export type PluginHostSourceChoice = PluginHostSource & { ticket: string;
+export type PluginHostSource = import('./step-host-catalog').StepHostRoute | { channel: 'service'; region: 'provider' };
+export type PluginHostSourceChoice = import('./step-host-catalog').StepHostRoute & { ticket: string;
   step5Catalog?: 'listed' | import('./step-host-catalog').Step5CatalogUnavailable };
 export interface PluginHostRuntime {
   status: 'unsupported' | 'no-session' | 'unconfigured' | 'disabled' | 'restart-required' | 'connected' | 'unavailable'
@@ -104,8 +104,8 @@ export interface PluginHostRuntime {
   source?: PluginHostSource;
   approvalRef?: string;
   independentCapabilities?: PluginHostCapability[];
-  capabilities?: { id: PluginHostCapability; available: boolean; model?: string; channel?: 'plan' | 'api';
-    region?: 'cn' | 'oversea'; unavailable?: import('./step-host-catalog').StepHostUnavailable;
+  capabilities?: { id: PluginHostCapability; available: boolean; model?: string; channel?: PluginHostSource['channel'];
+    region?: PluginHostSource['region']; unavailable?: import('./step-host-catalog').StepHostUnavailable;
     authorization: 'required' | 'approved' | 'unavailable' }[];
 }
 export interface PluginHostApprovalInput {
@@ -114,6 +114,10 @@ export interface PluginHostApprovalInput {
   capability: PluginHostCapability;
 }
 export interface PluginHostSettings {
+  textChoices?: (import('./model-services').PluginTextOption & { label: string })[];
+  routing?: import('../../examples/plugins/host-client/protocol.mjs').HostRouting;
+  previousSelection?: { mode: 'follow' | 'routed' | 'independent' | 'paused'; models: PluginHostModels;
+    independentCapabilities?: PluginHostCapability[] };
   ref: string; revision: string; mode: 'account' | 'independent' | 'paused' | 'routed' | null; consumer: string;
   capabilities: PluginHostCapability[]; models: PluginHostModels; configurationCurrent: boolean;
   account?: PluginHostSourceChoice; source?: PluginHostSource; legacyFollow?: boolean; accountMatches?: boolean;
@@ -143,12 +147,15 @@ export interface CapabilityPlugin {
     reason?: 'source' | 'version' | 'conflict' };
 }
 export interface MarketplacePlugin {
+  localSource?: string;
+  localSnapshot?: boolean;
   name: string; marketplace: string; description?: string; installed: boolean; icon?: CapabilityPluginIcon;
   id?: string; displayName?: string; version?: string; repository?: string; installedId?: string;
   blocked?: boolean; runtimePreinstalled?: true; package?: PluginPackage;
 }
 export interface CapabilityMarketplace {
   name: string; kind: 'builtin' | 'git' | 'local'; origin: string | null;
+  localType?: 'market' | 'folder' | 'default'; watching?: boolean;
 }
 export interface CapabilityMcp {
   name: string; source: 'user' | 'plugin'; pluginId?: string; pluginName?: string;
@@ -180,6 +187,7 @@ export type CapabilityMutation =
   | { action: 'plugin-remove'; id: string }
   | { action: 'plugin-toggle'; id: string; enabled: boolean }
   | { action: 'marketplace-add'; source: string }
+  | { action: 'marketplace-local'; mode: 'folder' | 'bind' | 'open' | 'scan' | 'watch' | 'reload' | 'choose-directory' | 'reset-directory'; name?: string; enabled?: boolean }
   | { action: 'marketplace-update' | 'marketplace-remove'; name: string }
   | { action: 'mcp-toggle'; name: string; enabled: boolean }
   | { action: 'skill-create'; name: string; description: string; instructions: string }

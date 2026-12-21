@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, CircleAlert, Copy, Link2, Plus, RefreshCw, ShieldCheck, Unlink, X } from 'lucide-react';
+import { Check, CircleAlert, Copy, Link2, Plus, RefreshCw, ShieldCheck, ShieldOff, Unlink, X } from 'lucide-react';
 import type { DesktopBridge } from './contracts';
 import type { ExternalConnectorAction, ExternalConnectorState } from './external-connectors';
 import { useAnimatedDisclosure } from './useAnimatedDisclosure';
@@ -154,7 +154,9 @@ export function ExternalConnectorPanel({ bridge, language }: { bridge: DesktopBr
         </p>}
         <div className="remote-form-actions"><button ref={cancel} disabled={busy} onClick={close}>{t('取消', 'Cancel')}</button>
           <button className={confirmation?.type === 'pair' || confirmation?.type === 'bind-plugin' ? 'primary' : 'remote-danger'} disabled={busy}
-            onClick={() => void act(confirmation)}><ShieldCheck size={14}/>{confirmation?.type === 'pair'
+            onClick={() => void act(confirmation)}>
+            {confirmation?.type === 'revoke' ? <Unlink size={14}/> : confirmation?.type === 'disable' ? <ShieldOff size={14}/> : <ShieldCheck size={14}/>}
+            {confirmation?.type === 'pair'
               ? t('确认授权', 'Confirm authorization') : confirmation?.type === 'bind-plugin' ? t('确认关联', 'Confirm association')
                 : confirmation?.type === 'revoke' ? t('撤销连接', 'Revoke connection') : t('关闭接入', 'Disable access')}</button>
         </div>

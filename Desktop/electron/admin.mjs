@@ -289,6 +289,7 @@ async function dispatch(message) {
       try {
         let apiKey = message.key;
         let uid;
+        let accountSession;
         if (profile.credentialSource === 'browser') {
           const credential = await upstream.loginStepOAuth({
             signal: login.signal,
@@ -296,11 +297,17 @@ async function dispatch(message) {
             onDeviceCode: () => {}, onPrompt: async () => '', onSelect: async () => undefined,
           }, { apiBaseUrl: profile.baseUrl, authBaseUrl: profile.authBaseUrl, env: process.env });
           apiKey = credential.access; uid = credential.uid;
+          if (desktopAuth && message.includeSession && credential.login && upstream.buildStepLoginState
+            && profile.authBaseUrl === upstream.resolveStepLoginProfiles({}).find(p => p.id === profile.id)?.authBaseUrl) {
+            accountSession = upstream.buildStepLoginState(credential.login, profile.id);
+          }
         }
         if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('API key is required');
         await upstream.writeStepLoginCredential({ authPath, profile: profile.id, apiKey, uid });
         stepModelCache = undefined;
-        return desktopAuth ? upstream.readDesktopAuthData() : null;
+        if (!desktopAuth) return null;
+        const credentials = upstream.readDesktopAuthData();
+        return message.includeSession ? { credentials, accountSession } : credentials;
       } finally { login = undefined; }
     }
     case 'refresh_allowance_credential': {

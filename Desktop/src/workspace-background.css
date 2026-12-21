@@ -50,6 +50,6 @@
 :root[data-custom-background-surfaces=true] :is(main .composer, .summary-track .summary-board)::before {
   backdrop-filter: none;
 }
-:root[data-custom-background-surfaces=true][data-theme-background=image-v1]:not([data-theme-material=stellar])
+:root[data-custom-background-surfaces=true]:is([data-theme-background=image-v1], [data-theme-background=video-v1]):not([data-theme-material=stellar])
   :is(.messages, .new-session) { background: transparent; }
 :root[data-custom-background-surfaces=true] :is(.composer-wrap, .btw-compose)::before { background: none; }

@@ -8,6 +8,8 @@ import { app, BrowserWindow, WebContentsView, dialog, ipcMain, shell, session, n
 import { join, resolve, extname, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { LocalPluginWatch, localPluginDirectory } from './local-plugin-watch';
+import { storageLocations } from '../src/device-storage';
 import { appendFile, mkdir, readFile, writeFile, rename, realpath, rmdir, stat } from 'node:fs/promises';
 import { freemem, homedir, hostname } from 'node:os';
 import { acceptanceContract, desktopAcceptanceMode } from './acceptance-mode.mjs';
@@ -37,6 +39,7 @@ import { questionnaire, serializeAnswers } from '../src/questionnaire';
 import { LaunchControls } from './launch-controls';
 import { draftLaunchChanges, emptyLaunch, type LaunchState } from '../src/launch-state';
 import { reserveReview, reviewPayload } from './completion-review';
+import { reviewActive } from '../src/completion-review';
 import { isChildSession } from './session-visibility';
 import { SessionNavigation } from './session-navigation';
 import { ComposerStore, parseComposerOwner } from './composer-store';
@@ -54,10 +57,19 @@ import { composerKey, type ComposerOwner, type WindowPresentation } from '../src
 import { sessionTranscript } from './session-transcript';
 import { SessionCollaboration } from './session-collaboration';
 import { saveWebSearch, webSearchSettings } from './web-search-config';
+import { modelServicesSettings, predictionScope, purposeRoute, saveModelServices, sharedStepAccount, sharedStepRoute, suggestionFlags,
+  type DecisionOutcome } from './model-services';
+import { ReplyCache } from './reply-cache';
+import { textBindingChanges, textChoices } from './plugin-text-resources';
+import { promptSuggestion, ReplyPredictions, suggestionTurn, type PredictionOutcome, type PredictionUsage } from './prompt-suggestions';
+import { MODEL_SERVICES_FIELD, textOptionLabel } from '../src/model-services';
 import { createWebSearch, nativeStepSearch } from './web-search-service';
 import { BvrBridge } from './bvr-bridge';
 import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
+import { PluginPermissions } from './plugin-permissions';
+import { permissionPanel } from './plugin-permission-panel';
+import { bindingProjection, bindingProposal } from './plugin-binding-projection';
 import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, pluginHostAccount, withPluginHostAccount } from './plugin-host-account';
@@ -102,6 +114,7 @@ import { defaultModelPreference, modelPreference, preferredModel, restoreSelecte
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { isStepPreview } from '../src/step-host-catalog';
 import { AuthVault } from './auth-vault';
+import { AccountVault, accountRefresh, type AccountWrite } from './account-session';
 import { RemoteStore } from './remote-store';
 import { AccountAllowanceService } from './account-allowance';
 import { StepPagePreparer } from './steppage-prepare';
@@ -167,7 +180,7 @@ import type { PluginFrontendAction } from '../src/capabilities';
 import { SiteService, siteId, withSiteMcp } from './site-service';
 import { SitePreview } from './site-preview';
 import { publicBrowserEndpoint } from './public-browser-proxy';
-import { browserProfile, profileSite } from './browser-profiles';
+import { browserProfile, partitions, profileSite } from './browser-profiles';
 import { autoApproveLocalPreview, autoApprovePublicSite, browserAutomationTarget } from './browser-policy';
 import { previewInput } from './playwright-preview';
 import { linkPreview } from './link-preview';
@@ -183,6 +196,7 @@ import { UpdateInstaller, InstallerFailure } from './update-installer';
 import { MacUpdateDriver, macUpdateVersion, acknowledgeMacUpdate } from './macos-update-driver';
 import { NativeUpdateDriver } from './native-update-driver';
 import { cleanInstalledUpdate } from './update-cache';
+import { DeviceStorage } from './device-storage';
 import { DesktopTray } from './desktop-tray';
 import { DesktopNotifications } from './desktop-notifications';
 import { TaskbarBadge, completionBadgeText } from './taskbar-badge';
@@ -373,6 +387,12 @@ function maintainUpdateCache() {
     .catch(error => { void crashLog.record('update-cache', error); });
 }
 const macAppTarget = () => resolve(app.getPath('exe'), '../../..');
+const deviceStorage = new DeviceStorage({
+  profileRoot: app.getPath('userData'),
+  installRoot: app.isPackaged ? (process.platform === 'darwin' ? macAppTarget() : dirname(process.execPath)) : undefined,
+  runtimeRoot,
+  browserCache: profile => session.fromPartition(partitions[profile]),
+});
 const installer = new UpdateInstaller(updateVersion, !residentPreview && !residentDaily && app.isPackaged && (process.platform === 'darwin'
   || process.platform === 'win32' && existsSync(join(app.getPath('exe'), '..', 'Uninstall Desktop for Step Code.exe'))
     && existsSync(join(process.resourcesPath, 'app-update.yml'))),
@@ -429,6 +449,9 @@ let sessionDraft: { id: string; workspace?: string; model?: Model; models?: Mode
   isolatedTask?: boolean; taskCandidate?: TaskWorkspace } | undefined = { id: randomUUID() };
 const draftModelWrites = new WeakMap<NonNullable<typeof sessionDraft>, Promise<DraftModelUpdate>>();
 type Surface = 'main' | 'mini';
+const suggestionRequests = new Map<Surface, { id: string; senderId: number; controller: AbortController }>();
+const replyPredictions: { outcome: PredictionOutcome; elapsedMs: number; usage?: PredictionUsage; decision?: DecisionOutcome }[] = [];
+const draftCompletions: typeof replyPredictions = [];
 const miniView: { draft?: typeof sessionDraft; runtimeId?: string; worker?: SessionRuntime } = {};
 const parkedDrafts = new Map<string, { surfaces: Set<Surface>; draft: NonNullable<typeof sessionDraft> }>();
 let miniChat: MiniChatWindow | undefined;
@@ -540,6 +563,7 @@ async function importSelectedAttachments(paths: string[]) {
 }
 const hookExecutionAvailable = runtimeManifest.patches?.includes('desktop-hooks-bridge') === true && hookHash(runtimeManifest.nodeSha256);
 const dataRoot = join(app.getPath('userData'), 'step-runtime');
+const predictedTurns = new ReplyPredictions(new ReplyCache(join(app.getPath('userData'), 'reply-predictions.enc'), safeStorage));
 const residentJobPath = join(runtimeRoot, 'windows-resident-job.exe');
 const residentPlaywrightMcp = join(app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'dist'),
   'playwright-preview', 'node_modules', '@playwright', 'mcp', 'cli.js');
@@ -745,11 +769,25 @@ async function refreshThemePacks() {
   }
   pluginBackground.clear(state => !permitsPluginBackground(state.kind));
 }
+const pendingBindingNotifications = new Map<string, boolean>();
+function flushBindingNotifications() {
+  if (settingsMutation || quitting || quitPending) return;
+  for (const [instance, guest] of pendingBindingNotifications) {
+    pendingBindingNotifications.delete(instance);
+    frontendBroker.changed(instance, 'bindings-changed');
+    if (guest && window && !window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
+  }
+}
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
   beforeFrontendReplacement: id => {
     pluginBackground.clear((_state, owner) => owner.pluginId === id);
     pluginFrontendIpc?.replacement(id);
     pluginFrontends?.invalidate(id);
+    return pluginPolicies.revoke(id);
+  },
+  onBindingsChanged: (instance, guest) => {
+    pendingBindingNotifications.set(instance, guest || !!pendingBindingNotifications.get(instance));
+    setImmediate(flushBindingNotifications);
   },
   onWebuiExit: (instance, port, source) => {
     if (source) pluginBackground.clear((_state, owner) => owner === source);
@@ -763,9 +801,10 @@ const capabilityService: CapabilityService = new CapabilityService({ root: dataR
   },
   hostAvailable: () => runtimeManifest.patches?.includes('desktop-plugin-host-launch') === true,
   hostAccountChoice: () => pluginHostProvider.choice(),
+  textChoices: () => textChoices(appliedAuthData),
   hostStep5Status: ticket => pluginHostProvider.step5Status(ticket),
   selectHostAccount: ticket => pluginHostProvider.select(ticket),
-  hostStatus: (descriptor, binding) => pluginHosts.status(descriptor, binding),
+  hostStatus: (descriptor, binding, localOnly) => pluginHosts.status(descriptor, binding, localOnly),
   guardRecovery: (id, recover) => capabilityGate.run(async () => {
     if (quitting || quitPending || updateInstalling) throw new Error('capability:busy');
     if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
@@ -865,7 +904,17 @@ const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_
     STEPCODE_DESKTOP_USAGE_MODULE: join(runtimeRoot, 'usage-ledger.cjs'),
   } : {}),
 };
-const vault = new AuthVault(dataRoot);
+const vault = new AccountVault(new AuthVault(dataRoot), accountRefresh(runtimeRoot,
+  (input, init) => net.fetch(input instanceof URL ? input.href : input, { ...init, credentials: 'omit' })));
+// One-shot, main-process-only acceptance probe. No renderer command or credential export.
+if (!app.isPackaged && testUserData && acceptanceMode === 'foreground'
+    && process.env.DESKTOP_TEST_ACCOUNT_RENEWAL === '1') {
+  const probe = Symbol.for('dfsc-account-renewal-check');
+  Object.defineProperty(app, probe, { configurable: true, value: async () => {
+    Reflect.deleteProperty(app, probe);
+    return !settingsMutation && !officialAccountChanging && await vault.renew(true);
+  } });
+}
 let authData: Record<string, unknown> = {};
 let appliedAuthData: Record<string, unknown> = {};
 const stepPlan = () => statusAccount(appliedAuthData).mode === 'plan'
@@ -879,8 +928,19 @@ const btwUsageLedger = new BtwUsageLedger(join(app.getPath('userData'), 'btw-usa
 let usageOverviewPending: Promise<import('../src/usage-overview').UsageOverview> | undefined;
 const prepareUsageHistory = () => env.STEPCODE_DESKTOP_USAGE_ROOT
   ? admin.request('prepare_usage', {}, 120000) : Promise.resolve();
-const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
-  (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
+const allowanceFetch: typeof fetch = (input, init) => net.fetch(input instanceof URL ? input.href : input, init);
+const savedAllowance = new AccountAllowanceService(() => {
+  const saved = vault.savedChannel();
+  return saved ? { step: vault.requireSaved(saved.revision) } : {};
+}, allowanceFetch, Date.now, () => performance.now(), 12000, async signal => {
+  const saved = vault.savedChannel();
+  if (!saved) throw new Error('No saved Plan');
+  const credential = vault.requireSaved(saved.revision);
+  const next = await admin.request('refresh_allowance_credential', { credential }, 11000);
+  if (settingsMutation || officialAccountChanging) throw new Error('Account changing');
+  await vault.refreshSavedPlan(saved.revision, next, signal);
+});
+const accountAllowance = new AccountAllowanceService(() => appliedAuthData, allowanceFetch,
   Date.now, () => performance.now(), 12000, async signal => {
     const credential = appliedAuthData.step;
     const next = await admin.request('refresh_allowance_credential', { credential }, 11000);
@@ -898,6 +958,7 @@ const accountAllowance = new AccountAllowanceService(() => appliedAuthData,
       await persistAuth(refreshed);
       appliedAuthData = { ...appliedAuthData, step: next,
         [PLUGIN_HOST_ACCOUNT_FIELD]: refreshed[PLUGIN_HOST_ACCOUNT_FIELD] };
+      predictedTurns.reset(predictionScope(appliedAuthData));
     } finally {
       officialAccountChanging = false;
       settingsMutation = !capabilityService.runtimeAvailable;
@@ -937,20 +998,21 @@ const movedSessionEnvironment = () => ({
   STEP_PERMISSION_PRESET: 'ask',
   DESKTOP_CRON_SCOPE_DIR: join(app.getPath('userData'), 'cron-bindings'),
 });
-async function persistAuth(next: Record<string, unknown>) {
+async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) {
   speech.cancel();
   bvrBridge.invalidate();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
     const previous = pluginHostAccount(authData), incoming = pluginHostAccount(next);
     if (incoming?.binding.id !== previous?.binding.id || incoming?.account.channel !== previous?.account.channel)
       await workerHost.invalidate();
+    pluginHostProvider.invalidateAccount();
     pluginHosts.invalidateAccount();
     frontendAllowance.cancel();
     frontendBroker.forgetReads();
     frontendBroker.invalidate();
     pluginFrontendIpc?.closeInvalid();
   }
-  try { await vault.save(next); }
+  try { await vault.save(next, login); }
   catch (error) {
     await admin.stop();
     admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
@@ -966,6 +1028,17 @@ const emit = (event: unknown) => {
   if (miniChat?.window && !miniChat.window.isDestroyed() && !miniChat.window.webContents.isDestroyed()) miniChat.window.webContents.send('runtime-event', rendererEvent);
   pluginWindows?.broadcast(message);
 };
+const localPluginWatch = new LocalPluginWatch(dataRoot, async (name, failed, current) => {
+  if (quitting || quitPending) return;
+  try {
+    if (!failed) {
+      while (capabilityGate.active) await capabilityGate.whenIdle();
+      if (!current() || quitting || quitPending || updateInstalling) return;
+      await capabilityGate.run(() => capabilityService.mutate({ action: 'marketplace-local', mode: 'reload', name }));
+    }
+  } catch { failed = true; }
+  if (current() && window && !window.isDestroyed()) window.webContents.send('runtime-event', { type: 'desktop_local_source_changed', name, failed });
+});
 const pastedText = new PastedTextAttachments(app.getPath('userData'), owner => composerKey(composers.owner(owner)));
 const composers: ComposerStore = new ComposerStore(snapshot => emit({ type: 'desktop_composer', snapshot }),
   (owner, attachment) => pastedText.accepts(owner, attachment));
@@ -1032,7 +1105,13 @@ function cancelHistoryReading(owner: string, revision?: number) {
 function watchComposerWindow(view: BrowserWindow) {
   const contents = view.webContents, id = contents.id;
   rendererGenerations.set(id, 0);
+  const cancelSuggestion = () => {
+    for (const request of suggestionRequests.values()) if (request.senderId === id) request.controller.abort();
+  };
+  view.on('hide', cancelSuggestion);
+  view.on('minimize', cancelSuggestion);
   const reset = () => {
+    cancelSuggestion();
     const surface = view === window ? 'main' : 'mini';
     if (coldNavigations.get(surface)?.issuer.startsWith(`${id}:`)) detachColdNavigation(surface);
     if (view === window) { speech.cancel(); filePreviews.selectDropOwner(); }
@@ -1055,6 +1134,7 @@ function watchComposerWindow(view: BrowserWindow) {
 const createdDrafts = new Map<string, string>();
 const creatingDrafts = new Set<string>();
 const miniMethods = new Set([
+  'promptSuggestion', 'cancelPromptSuggestion', 'dismissReplyPrediction',
   'snapshot', 'windowControl', 'miniChatState', 'miniChatPin', 'miniChatReturn', 'miniChatMainAction',
   'windowPresentation', 'composerRead', 'composerWrite', 'composerTake', 'composerRestore', 'setPasteRecovery',
   'beginSession', 'chooseSessionProject', 'createDraftSession', 'sessionStartup', 'navigateSession', 'sessionReading', 'cancelSessionReading', 'renameSession',
@@ -1166,6 +1246,14 @@ function runtimeHookEvent(worker: SessionRuntime, event: DesktopHookRuntimeEvent
 const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   const queueWorker = runtimes.workers.get(event.runtimeId);
   if (queueWorker?.mobileProposal) return;
+  if (queueWorker && (event.type === 'agent_start' || event.type === 'desktop_exit'
+    || event.type === 'message_start' && event.message?.role === 'user')) predictedTurns.clear(queueWorker);
+  if (queueWorker?.state?.sessionId && !queueWorker.failed && !queueWorker.interrupted && !queueWorker.stopping
+    && ((event.type === 'agent_end' && !event.desktopRecoveryPending || event.desktopRecoverySettled) && !event.desktopReviewPending
+      || event.type === 'desktop_completion_review' && event.completed === true && !reviewActive(event.review))
+    && suggestionFlags(appliedAuthData).next) {
+    predictedTurns.finish(queueWorker, queueWorker.state.sessionId, suggestionTurn(queueWorker.messages));
+  }
   if (event.type === 'desktop_runtimes') { browser?.sync(); pluginSidebar?.sync(); pluginFrontendIpc?.closeInvalid(); }
   if (queueWorker) frontendAgent.event(queueWorker, event);
   notifications.handle(event);
@@ -1499,7 +1587,7 @@ const bvrSettings = new BvrSettings(dataRoot, () => bvrBridge.invalidate());
 function acquirePluginRuntimeMutation() {
   if (cronWakeLaunches.busy) throw new Error('capability:scheduled-work');
   settingsMutation = true;
-  return () => { settingsMutation = !capabilityService.runtimeAvailable; };
+  return () => { settingsMutation = !capabilityService.runtimeAvailable; flushBindingNotifications(); };
 }
 const remoteMaintenance = {
   maintenanceBlocker: (worker: SessionRuntime) => remote.maintenanceBlocker(worker),
@@ -1555,30 +1643,40 @@ const frontendAllowance = new AccountAllowanceService(() => appliedAuthData,
 const frontendAgent = new PluginFrontendAgent(runtimes);
 const frontendArtifacts = new PluginFrontendArtifacts(join(app.getPath('userData'), 'plugin-frontend-artifacts'));
 let frontendConsentPending = false;
+const pluginPolicies = new PluginPermissions(dataRoot, undefined, scope => sharedStepAccount(appliedAuthData, scope)
+  || scope.capability === 'model.text' && textChoices(appliedAuthData).some(({ target }) => target.accountId === scope.accountId
+    && target.channel === scope.channel && target.region === scope.region && target.model === scope.model));
 let backgroundOfferPending = false;
 const backgroundPresentation = (viewId: string) =>
   !quitting && !quitPending && !settingsMutation && !updateInstalling && !capabilityGate.active
     && window && !window.isDestroyed() && window.isVisible() && !window.isMinimized()
     ? pluginSidebar?.visiblePresentation(viewId) : undefined;
-const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (binding, permission, description, signal) => {
-  if (!binding.current() || window.isDestroyed() || !window.isVisible()) return false;
+const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (binding, permission, description, signal, scope, advance) => {
+  if (!binding.current() || window.isDestroyed() || !backgroundAcceptance && !window.isVisible()) return false;
   if (permission === backgroundPermission && !backgroundPresentation(binding.viewId)) throw new FrontendFailure('STALE_CONTEXT');
   if (frontendConsentPending) throw new FrontendFailure('BUSY');
   const zh = preferences.language === 'zh';
   const usage = permission.startsWith('model.')
     ? zh ? '这次调用可能计费；不会自动切换账号或渠道。' : 'This request may incur charges. The account and billing route will not change.'
     : permission.startsWith('account.')
-      ? zh ? '只读授权，不允许调用模型。保持同一安装、账户和工作区时可复用，直到撤销或退出。'
-        : 'Read only; no model calls. Reusable for this installation, account and workspace until revoked or Desktop exits.'
+      ? zh ? '只读授权，不允许调用模型。' : 'Read only; no model calls.'
       : zh ? '仅允许执行下方这一次操作。' : 'Allow only the operation shown below.';
   frontendConsentPending = true;
   try {
+    const remember = scope && (zh
+      ? `来源：${scope.caller === 'agent' ? 'Agent 交接' : '插件前端'}。持续允许覆盖此安装、工作区和账户下相同能力及模型的后续请求，包括页面自动发起的请求。`
+      : `Source: ${scope.caller === 'agent' ? 'Agent handoff' : 'plugin frontend'}. Continuing access includes automatic page requests for this installation, workspace, account, capability and model.`);
     const result = await dialog.showMessageBox(window, {
       type: 'question', title: zh ? '插件前端授权' : 'Plugin frontend permission',
       message: `${binding.label} (${binding.pluginId}/${binding.entry}) · ${permission}`,
-      detail: `${usage}\n\n${description}`,
-      buttons: zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0, signal,
+      detail: `${advance ? zh ? '仅申请权限。后续请求可能消耗额度。' : 'Permission only. Future requests may incur charges.' : usage}\n${remember ?? ''}\n${description}`,
+      buttons: advance ? zh ? ['取消', '本次运行允许', '允许并记住', '禁止'] : ['Cancel', 'Until quit', 'Always allow', 'Block']
+        : scope ? zh ? ['取消', '仅本次', '本次运行允许', '允许并记住', '禁止']
+        : ['Cancel', 'Allow once', 'Until quit', 'Always allow', 'Block']
+        : zh ? ['拒绝', '允许'] : ['Deny', 'Allow'], defaultId: 0, cancelId: 0, signal,
     });
+    if (advance) return (['cancel', 'session', 'allow', 'deny'] as const)[result.response] ?? 'cancel';
+    if (scope) return (['cancel', 'once', 'session', 'allow', 'deny'] as const)[result.response] ?? 'cancel';
     return result.response === 1;
   } finally { frontendConsentPending = false; }
 }, (binding, request) => {
@@ -1671,10 +1769,59 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
       return result.canceled ? [] : result.filePaths;
     });
   return frontendAccountOperation(request, pluginHostAccount(appliedAuthData), runtimes.active,
-    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId);
-});
+    pluginHostProvider, frontendAllowance, providerFetch, preferences.language, binding.pluginId, () => appliedAuthData);
+}, pluginPolicies, () => emit({ type: 'desktop_plugin_permissions_changed' }));
 
-function frontendAttachment(target: { pluginId: string; instance: string; fingerprint: string; backgroundSource?: BackgroundSource },
+async function frontendBindings(binding: FrontendBinding, input: unknown, current: () => boolean):
+  Promise<import('../src/plugin-frontend-capabilities.mjs').FrontendReply> {
+  const ref = binding.ref;
+  const available = () => current() && !quitting && !quitPending && !settingsMutation && !speechSaving
+    && !capabilityGate.active && !updateInstalling && !transition && !undoBusy && !officialAccountChanging;
+  if (!ref || !available()) return { ok: false, error: 'STALE_CONTEXT' };
+  try {
+    const owner = capabilityService.frontendOwner(ref);
+    if (owner.instance !== binding.instance || owner.fingerprint !== binding.fingerprint
+      || owner.pluginId !== binding.pluginId) return { ok: false, error: 'STALE_CONTEXT' };
+    const settings = await capabilityService.hostSettings({ ref }, undefined, true);
+    if (!available()) return { ok: false, error: 'STALE_CONTEXT' };
+    if (input === undefined) return { ok: true, value: bindingProjection(settings) };
+    const proposal = bindingProposal(settings, input);
+    if (frontendConsentPending || window.isDestroyed() || !backgroundAcceptance && !window.isVisible()) return { ok: false, error: 'BUSY' };
+    const zh = preferences.language === 'zh';
+    frontendConsentPending = true;
+    try {
+      const result = await dialog.showMessageBox(window, {
+        type: 'question', message: zh ? '允许插件更改模型来源？' : 'Allow plugin to change model sources?',
+        detail: [`${binding.pluginId} / ${binding.entry}`, proposal.mode,
+          ...(proposal.accountTicket ? [`Step ${settings.account?.channel} · ${settings.account?.region}`] : []),
+          ...Object.entries(proposal.models ?? {}).map(([capability, model]) => {
+            const option = settings.textChoices?.find(c => c.selector === model);
+            return `${capability}: ${option ? textOptionLabel(option, zh) : model}`;
+          }),
+          ...(proposal.independentCapabilities ?? []).map(id => `${id}: ${zh ? '独立配置' : 'Independent'}`),
+          zh ? '可能改变后续数据去向与计费。仅保存配置，不授予权限，不自动重启。'
+            : 'Future data destinations and billing may change. Saves only, without granting access or restarting.'].join('\n'),
+        buttons: zh ? ['取消', '保存配置'] : ['Cancel', 'Save settings'], defaultId: 0, cancelId: 0,
+      });
+      if (result.response !== 1) return { ok: false, error: 'DENIED' };
+    } finally { frontendConsentPending = false; }
+    if (!available()) return { ok: false, error: 'STALE_CONTEXT' };
+    const release = acquirePluginRuntimeMutation();
+    try {
+      await guardIdle({ stopHost: false });
+      if (!current()) return { ok: false, error: 'STALE_CONTEXT' };
+      const saved = await capabilityService.hostSettings({ ref }, proposal, true, current);
+      return current() ? { ok: true, value: bindingProjection(saved) } : { ok: false, error: 'STALE_CONTEXT' };
+    } finally { release(); await pluginHosts.resumeDeferred(); }
+  } catch (error) {
+    const message = String(error);
+    return { ok: false, error: message.includes('stale-configuration') ? 'CONFLICT'
+      : message.includes('invalid') || message.includes('INVALID_REQUEST') ? 'INVALID_REQUEST'
+      : message.includes('incomplete') || message.includes('committed-unverified') ? 'INCOMPLETE' : 'UNAVAILABLE' };
+  }
+}
+
+function frontendAttachment(ref: string, target: { pluginId: string; instance: string; fingerprint: string; backgroundSource?: BackgroundSource },
   entry: string, label: string, declaration: FrontendCapabilities | undefined): FrontendAttachment | undefined {
   const bridge = pluginFrontendIpc;
   if (!bridge || !declaration) return;
@@ -1692,7 +1839,9 @@ function frontendAttachment(target: { pluginId: string; instance: string; finger
   return (id, contents, address) => {
     if (!current()) throw new Error('capability:stale');
     const binding: FrontendBinding = { pluginId: target.pluginId, instance: target.instance, fingerprint: target.fingerprint,
-      backgroundSource: target.backgroundSource, viewId: id, entry, label, declaration, current, emit: () => {},
+      backgroundSource: target.backgroundSource, ref, viewId: id, entry, label, declaration, current, emit: () => {},
+      textChoices: () => textChoices(appliedAuthData),
+      workspace: cwd ? pathKey(cwd) : undefined,
       ...(account && { readScope: { accountId: account.binding.id,
         channel: account.binding.channel, region: account.binding.region, workspace: cwd ? pathKey(cwd) : '' } }) };
     bridge.attach(id, contents, address, binding);
@@ -1762,25 +1911,28 @@ async function openFrontendForAgent(source: SessionRuntime, data: Record<string,
   let id: string | undefined;
   if (webui) {
     const target = await capabilityService.webuiOpen(pkg.ref);
-    const attach = frontendAttachment(target, 'webui', label, target.host);
+    const attach = frontendAttachment(pkg.ref, target, 'managed:webui', label, target.host);
     if (!current() || !attach) throw new Error('The managed frontend changed');
     id = (await dock.openWebui(context, target, current, WebContentsView,
       { preload: join(__dirname, 'plugin-frontend-preload.cjs'), attach })).activeId;
   } else {
     const target = await capabilityService.frontendTarget(pkg.ref, data.entry);
-    const attach = frontendAttachment(target, data.entry, label, target.entry.host);
+    const attach = frontendAttachment(pkg.ref, target, `static:${data.entry}`, label, target.entry.host);
     if (!current() || !attach || !pluginFrontends) throw new Error('The package frontend changed');
     await pluginFrontends.open(target, 'sidebar', window, current, dock.sidebar(context), attach);
     id = dock.snapshot().activeId;
   }
   const view = id && frontendBroker.lookup(id);
   if (!id || !current() || !view || view.binding.pluginId !== plugin.id
-    || view.binding.entry !== data.entry || view.binding.instance !== pkg.installationId)
+    || view.binding.entry !== (webui ? 'managed:webui' : `static:${data.entry}`) || view.binding.instance !== pkg.installationId)
     throw new Error('The bound frontend is no longer available');
   emit({ type: 'desktop_plugin_frontend_reveal', owner: dock.snapshot().owner, id });
   return frontendBroker.present(id, { id: randomUUID(), status: data.operation, fields }, signal);
 }
 const pluginHosts = new PluginHostLauncher({ root: dataRoot, pool: runtimes, capabilities: capabilityService,
+  policies: pluginPolicies,
+  background: worker => !!(worker.cronGated || hasScheduledCron(worker.cron) || worker.backgroundActive
+    || worker.remoteAttached || externallyOwned(worker) || worker.launch?.goal?.status === 'active'),
   provider: pluginHostProvider,
   language: () => preferences.language,
   available: () => runtimeManifest.patches?.includes('desktop-plugin-host-launch') === true
@@ -3264,7 +3416,12 @@ async function snapshot(worker = runtimes.active, refresh = true, ignoreDraft = 
     firstRun: { required: firstRun.required },
     quitReview: quitReview.state,
     runtimeExecution: surface === 'main' ? runtimeExecution?.snapshot() : undefined,
-    statusAccount: statusAccount(appliedAuthData),
+    statusAccount: statusAccount(appliedAuthData), suggestions: suggestionFlags(appliedAuthData),
+    suggestionRound: worker?.state?.sessionId && !worker.state.isStreaming
+      ? predictedTurns.snapshot(worker, worker.state.sessionId, worker.messages,
+        selectedRuntime(surface) === worker.id && !selectedDraft(surface) && worker.status === 'connected'
+        && !worker.failed && !worker.interrupted && !worker.stopping && !worker.runActive && !worker.busy
+        && !worker.mobileProposal && !worker.state.isCompacting && !reviewActive(worker.launch?.review)) : undefined,
     browserOwner: surface === 'main' ? browserOwner(draft, worker) : undefined,
     startupWorkspaceIssue: surface === 'main' && !draft && !worker ? startupWorkspaceIssue : undefined,
     preferences: { ...preferences, workspace: draft ? draft.workspace : worker?.cwd ?? preferences.workspace }, projectPath, themePacks: themePacks.packs,
@@ -3400,6 +3557,7 @@ async function performProviderSettings(commitSensitive?: () => Promise<void>, re
   if (!continuing) {
     if (additive) additiveRecoveryVersion = savedProviderVersion;
     await projectProviders(dataRoot, authData);
+    predictedTurns.reset(predictionScope(authData));
     appliedAuthData = authData;
     providerProjectionUnsafe = false;
     await admin.stop();
@@ -3773,6 +3931,27 @@ function sitePreviewKey(value: unknown) {
 }
 const text = (value: unknown, max = 100000): string => { if (typeof value !== 'string' || value.length > max) throw new Error('Invalid text'); return value; };
 let feedbackPreview: { file: FeedbackPreview; leafId: string } | undefined;
+let routingCatalog: { account: string; models: Model[] } | undefined;
+function currentRoutingModels() {
+  return routingCatalog?.account === pluginHostAccount(authData)?.binding.id ? routingCatalog?.models : undefined;
+}
+async function readRoutingSettings() {
+  const account = pluginHostAccount(authData)?.binding.id;
+  if (!account || officialAccountChanging || account !== pluginHostAccount(appliedAuthData)?.binding.id)
+    return modelServicesSettings(authData);
+  let models = sessionDraft?.models ?? runtimes.active?.models ?? [];
+  if (!models.some(m => m.provider === 'step' && !m.catalogFallback)) {
+    try {
+      const cwd = sessionDraft?.workspace ?? runtimes.active?.cwd ?? app.getPath('documents');
+      models = (await admin.request('session_options', { cwd }, 9500)).models;
+    } catch { /* Keep any catalog already loaded for this account. */ }
+  }
+  if (officialAccountChanging || account !== pluginHostAccount(authData)?.binding.id)
+    throw new Error('model-services:stale');
+  const step = models.filter(m => m.provider === 'step' && !m.catalogFallback);
+  if (step.length) routingCatalog = { account, models: step };
+  return modelServicesSettings(authData, currentRoutingModels());
+}
 async function handle(method: string, args: any[], surface: Surface = 'main', markCapabilityPhase?: CapabilityPhaseMarker,
   { hookAdminCurrent = () => true, taskCurrent = () => false, configuringTask, cold }: {
     taskCurrent?: () => boolean;
@@ -5886,9 +6065,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'btwCancel': return btw.cancel(args[0]);
     case 'btwClear': return btw.clear(args[0]);
-    case 'accountAllowance':
+    case 'accountAllowance': {
       if (args[0] !== undefined && typeof args[0] !== 'boolean') throw new Error('Invalid allowance refresh');
+      if (args[1] !== undefined) {
+        if (surface !== 'main' || officialAccountChanging) throw new Error('Saved channel unavailable');
+        const revision = text(args[1], 64);
+        vault.requireSaved(revision);
+        const result = await savedAllowance.query(args[0] === true);
+        vault.requireSaved(revision);
+        return result;
+      }
+      if (!settingsMutation && !officialAccountChanging) void vault.renew();
       return accountAllowance.query(args[0] === true);
+    }
     case 'estimateSettings': return usageEstimates.settings();
     case 'usageOverview': {
       // Coalesce scans across windows. The admin worker is local-only and bounded.
@@ -5917,7 +6106,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (settingsMutation) throw new Error('Account change in progress');
       return usageEstimates.setRules(args[0], args[1]);
     }
-    case 'cancelAccountAllowance': accountAllowance.cancel(); return null;
+    case 'cancelAccountAllowance':
+      if (args[0] === undefined) accountAllowance.cancel();
+      else if (surface === 'main' && args[0] === vault.savedChannel()?.revision) savedAllowance.cancel();
+      return null;
     case 'stepPageState': {
       return stepPage.snapshot();
     }
@@ -5972,6 +6164,32 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'saveCompactionSettings': return admin.request('save_compaction_settings', { update: args[0] });
     case 'webSearchSettings': return webSearchSettings(authData);
+    case 'modelServicesSettings': return readRoutingSettings();
+    case 'saveModelServices': {
+      if (transition || undoBusy || quitting || quitPending || updateInstalling || providerSettingsPending
+        || providerApplyFailed || officialAccountChanging || providerApplication) throw new Error('model-services:busy');
+      const next = saveModelServices(authData, args[0], currentRoutingModels());
+      const previousPolicy = modelServicesSettings(authData).policy;
+      const nextPolicy = modelServicesSettings(next).policy;
+      const sharingRemoved = previousPolicy.share.some(source => !nextPolicy.share.includes(source));
+      const changes = textBindingChanges(authData, next);
+      await vault.save(next);
+      sessionTitles.cancelPending();
+      authData = next;
+      for (const request of suggestionRequests.values()) request.controller.abort();
+      appliedAuthData = { ...appliedAuthData, [MODEL_SERVICES_FIELD]: next[MODEL_SERVICES_FIELD] };
+      predictedTurns.reset(predictionScope(appliedAuthData));
+      if (sharingRemoved) {
+        frontendBroker.invalidate();
+        pluginFrontends?.invalidate();
+        pluginHosts.invalidateAccount();
+      } else if (changes.changed) {
+        frontendBroker.textBindingsChanged(changes.lost);
+        pluginHosts.invalidateTextBindings(changes.lost);
+      }
+      emit({ type: 'desktop_suggestions', flags: suggestionFlags(appliedAuthData) });
+      return modelServicesSettings(authData, currentRoutingModels());
+    }
     case 'saveWebSearch': {
       if (transition || undoBusy || quitting || quitPending || updateInstalling) throw new Error('web-search:busy');
       const next = saveWebSearch(authData, args[0], args[1]);
@@ -6070,7 +6288,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'settings': {
       const cwd = sessionDraft ? sessionDraft.workspace && primaryWorkspace(sessionDraft.workspace)
         : runtimes.active?.cwd ?? (preferences.workspace && primaryWorkspace(preferences.workspace));
-      return { ...await admin.request('settings', { cwd: cwd ?? app.getPath('documents') }), providers: providerInfos(authData) };
+      const settings = await admin.request('settings', { cwd: cwd ?? app.getPath('documents') });
+      return { ...settings, account: { ...settings.account, sessionStatus: vault.status(), savedChannel: vault.savedChannel() }, providers: providerInfos(authData) };
     }
     case 'networkSettings': return network.settings();
     case 'testNetwork': return network.probe(args[0]);
@@ -6140,10 +6359,23 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return snapshot();
     }
     case 'cancelLogin': return admin.request('cancel_login');
+    case 'savedChannel':
     case 'login':
     case 'logout': {
-      const login = method === 'login';
-      const credentials = login ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
+      const login = method !== 'logout';
+      const revision = method === 'savedChannel' ? text(args[1], 64) : undefined;
+      if (revision !== undefined) {
+        if (surface !== 'main') throw new Error('Account settings require the main window');
+        vault.requireSaved(revision);
+        if (args[0] === 'forget') {
+          savedAllowance.cancel();
+          await vault.forget(revision);
+          savedAllowance.cached();
+          return { remotePaused: false };
+        }
+        if (args[0] !== 'activate') throw new Error('Invalid channel action');
+      }
+      const credentials = method === 'login' ? { profile: text(args[0], 40), key: args[1] === undefined ? undefined : text(args[1], 4096) } : undefined;
       const targets = [...runtimes.workers.values()].filter(worker => worker.remoteAttached).map(worker => ({
         worker, name: worker.state?.sessionName || basename(worker.cwd),
       }));
@@ -6153,6 +6385,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       try {
         remotePaused = await maintenance.requireReselection();
         accountAllowance.cancel();
+        savedAllowance.cancel();
         // Applying pending provider settings can already replace workers and routes.
         enteredAccountChange = providerSettingsPending;
         await applyProviderSettings();
@@ -6160,8 +6393,18 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         enteredAccountChange = true;
         officialAccountChanging = true;
         try {
-          const next = login ? await admin.request('login', credentials, 300000) : await admin.request('logout');
-          await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, next)));
+          if (revision !== undefined) {
+            await persistAuth(vault.activation(revision), { activate: revision });
+          } else {
+            const next = login ? await admin.request('login', { ...credentials, includeSession: true }, 300000)
+              : { credentials: await admin.request('logout') };
+            // Older staged helpers return the provider map directly.
+            const providers = next.credentials ?? next;
+            await persistAuth(withPluginHostAccount(mergeRuntimeAuth(authData, providers)),
+              { session: login && next.credentials ? next.accountSession : undefined, retainOther: login });
+          }
+          routingCatalog = undefined;
+          predictedTurns.reset(predictionScope(authData));
           appliedAuthData = authData;
         } finally {
           officialAccountChanging = false;
@@ -6192,6 +6435,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'capabilityCatalog': {
       if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
       const catalog = await capabilityService.catalog();
+      await localPluginWatch.reconcile(catalog.marketplaces);
       return catalog;
     }
     case 'hookSettings': return hooks.settings();
@@ -6328,7 +6572,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (blocked()) throw new Error('capability:busy');
         const current = () => !blocked() && pluginSidebar === dock && !parent.isDestroyed()
           && rendererGenerations.get(parent.webContents.id) === generation;
-        const attach = frontendAttachment(target, 'webui', target.title, target.host);
+        const attach = frontendAttachment(input.ref, target, 'managed:webui', target.title, target.host);
         return await dock.openWebui(context, target, current, WebContentsView,
           attach && { preload: join(__dirname, 'plugin-frontend-preload.cjs'), attach });
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
@@ -6373,7 +6617,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (!current()) throw new Error('capability:stale');
         const sidebar = context === undefined ? undefined : dock!.sidebar(context);
         return await frontends.open(target, input.surface, parent, current, sidebar,
-          frontendAttachment(target, target.entry.id, `${target.plugin} · ${target.entry.title}`, target.entry.host));
+          frontendAttachment(input.ref, target, `static:${target.entry.id}`, `${target.plugin} · ${target.entry.title}`, target.entry.host));
       } catch (error) { throw new Error(`capability:${capabilityFailureCode(error)}`); }
     }
     case 'pluginDocument': {
@@ -6431,6 +6675,37 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (result.canceled) return null;
       await capabilityService.configuration(input);
       return result.filePaths[0] ?? null;
+    }
+    case 'pluginPermissions': {
+      const input = args[0];
+      if (surface !== 'main' || typeof input?.ref !== 'string' || !input.ref || input.ref.length > 80)
+        throw new Error('capability:invalid-input');
+      const parent = window, generation = rendererGenerations.get(parent.webContents.id);
+      const auth = appliedAuthData, worker = runtimes.active, cwd = worker?.cwd;
+      const frontendWorkspace = sessionDraft?.workspace ?? cwd ?? preferences.workspace;
+      const current = () => !quitting && !quitPending && !settingsMutation && !updateInstalling
+        && !capabilityGate.active && !parent.isDestroyed() && rendererGenerations.get(parent.webContents.id) === generation
+        && auth === appliedAuthData && worker === runtimes.active && cwd === worker?.cwd
+        && frontendWorkspace === (sessionDraft?.workspace ?? cwd ?? preferences.workspace);
+      if (!current()) throw new Error('capability:busy');
+      try {
+        return await capabilityService.withPermissionTarget(input.ref, input.action !== 'read', (owner, pkg, binding) => {
+          const account = pluginHostAccount(auth)?.binding;
+          return permissionPanel(input, owner, pkg, binding, pluginPolicies, {
+            textChoices: textChoices(auth),
+            current, account: account && { ...account, ...sharedStepRoute(auth, account) },
+            agentWorkspace: cwd, workspace: frontendWorkspace ? pathKey(frontendWorkspace) : '',
+            shared: !!account && sharedStepAccount(auth, { ...account, accountId: account.id }),
+            invalidate: () => pluginFrontendIpc?.replacement(owner.pluginId),
+            clear: () => pluginFrontendIpc!.preferences.clear(owner, current),
+          }).then(result => {
+            if (input.action !== 'read') frontendBroker.changed(owner.instance, 'permissions-changed');
+            return result;
+          });
+        });
+      } catch (error) {
+        throw new Error(error instanceof Error && /^capability:[a-z-]+$/u.test(error.message) ? error.message : 'capability:operation-failed');
+      }
     }
     case 'pluginHostSettings':
     case 'pluginSaveHostSettings': {
@@ -6543,10 +6818,28 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     }
     case 'customBackgroundRemove': return changeCustomBackground(() => customBackground.remove());
     case 'capabilityMutate': {
+      let mutation = args[0];
+      if (mutation?.action === 'marketplace-local') {
+        const { mode, name, enabled } = mutation;
+        mutation = { action: 'marketplace-local', mode, name, enabled };
+        if (mode === 'open') {
+          const folder = await localPluginDirectory(dataRoot);
+          if (folder === join(app.getPath('userData'), 'local-plugins')) await mkdir(folder, { recursive: true });
+          if (pathKey(await realpath(folder)) !== pathKey(folder) || !(await stat(folder)).isDirectory())
+            throw new Error('capability:invalid-path');
+          if (await shell.openPath(folder)) throw new Error('capability:operation-failed');
+          return { warnings: [] };
+        }
+        if (mode === 'bind' || mode === 'folder' || mode === 'choose-directory') {
+          const result = await dialog.showOpenDialog(originWindow(), { properties: ['openDirectory'] });
+          if (result.canceled || !result.filePaths[0]) return { warnings: [] };
+          mutation.path = result.filePaths[0];
+        }
+      }
       try { return await capabilityGate.run(async () => {
         markCapabilityPhase?.('idle-check');
         let refreshThemes = false;
-        const result = await capabilityService.mutate(args[0], async policy => {
+        const result = await capabilityService.mutate(mutation, async policy => {
           refreshThemes = policy.scope === 'theme'
             || ['plugin-install', 'plugin-remove', 'plugin-update'].includes(args[0]?.action);
           const release = await capabilityGate.guard(policy, {
@@ -6565,6 +6858,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           markCapabilityPhase?.('mutation');
           return release;
         });
+        if (mutation.action === 'marketplace-local' || mutation.action === 'marketplace-remove')
+          await localPluginWatch.reconcile();
         if (refreshThemes) {
           markCapabilityPhase?.('theme-refresh');
           await refreshThemePacks();
@@ -6774,14 +7069,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         });
         if (result.canceled || !result.filePath) return false;
         await writeFile(result.filePath, bytes);
-      } else {
+      } else await deviceStorage.withImagePreviews(async () => {
         // One reusable cache file per format, rather than an unbounded export archive.
         const cacheRoot = join(app.getPath('userData'), 'cache', 'image-previews');
         await mkdir(cacheRoot, { recursive: true });
         const path = join(cacheRoot, imageFileName('image-preview', mimeType));
         await writeFile(path, bytes);
         shell.showItemInFolder(path);
-      }
+      });
       return true;
     }
     case 'openFeedbackFolder': {
@@ -6847,7 +7142,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const result = await dialog.showSaveDialog(window, { defaultPath: 'step-desktop-diagnostics.json' });
       if (result.canceled || !result.filePath) return false;
       const manifest = JSON.parse(await readFile(join(runtimeRoot, 'manifest.json'), 'utf8'));
-      await writeFile(result.filePath, JSON.stringify({ desktop: app.getVersion(), platform: process.platform, arch: process.arch, runtime: manifest, status: runtimes.active?.status ?? status }, null, 2)); return true;
+      await writeFile(result.filePath, JSON.stringify({ desktop: app.getVersion(), platform: process.platform, arch: process.arch,
+        runtime: manifest, status: runtimes.active?.status ?? status, replyPredictions, draftCompletions }, null, 2)); return true;
     }
     default: throw new Error('Unknown desktop operation');
   }
@@ -6992,6 +7288,8 @@ else app.whenReady().then(async () => {
   await pastedText.clearStaging();
   startupCheckpoint('storage');
   await mkdir(join(dataRoot, 'sessions'), { recursive: true });
+  // Recovery can revoke grants before replacing an interrupted plugin update.
+  await pluginPolicies.load().catch(() => crashLog.record('plugin-permissions', new Error('Permission storage unavailable')));
   startupCheckpoint('capability-recovery');
   try { await capabilityService.recover(); }
   catch (error) {
@@ -7000,6 +7298,7 @@ else app.whenReady().then(async () => {
   }
   startupCheckpoint('capabilities');
   await capabilityService.initialize();
+  await localPluginWatch.reconcile();
   startupCheckpoint('custom-background');
   await recoverBackgroundSnapshots(app.getPath('userData'));
   await syncCustomBackground();
@@ -7020,6 +7319,7 @@ else app.whenReady().then(async () => {
     await vault.save(authData);
   }
   startupCheckpoint('usage');
+  await predictedTurns.startup(predictionScope(authData));
   appliedAuthData = authData;
   await usageEstimates.initialize();
   startupCheckpoint('providers');
@@ -7213,7 +7513,12 @@ else app.whenReady().then(async () => {
   pluginFrontends = new PluginFrontends(join(__dirname, 'plugin-frontend-preload.cjs'), () => {
     if (!window.isDestroyed()) window.webContents.send('plugin-frontends-changed');
   }, noAcceptanceFocus, backgroundAcceptance);
-  pluginFrontendIpc = new PluginFrontendIpc(frontendBroker, () => preferences.language);
+  pluginFrontendIpc = new PluginFrontendIpc(frontendBroker, () => preferences.language, dataRoot, frontendBindings, pluginId => {
+    if (quitting || quitPending || window.isDestroyed()) return;
+    if (!backgroundAcceptance) showMainWindow();
+    window.webContents.send('runtime-event', { type: 'desktop_main_action', action: 'plugins',
+      payload: { page: 'plugins', pluginId, detail: 'permissions' } });
+  });
   sitePreview = new SitePreview(window);
   const windowState = () => window.webContents.send('runtime-event', { type: 'desktop_window_state', maximized: window.isMaximized(), fullscreen: window.isFullScreen(), focused: window.isFocused() });
   window.on('maximize', windowState);
@@ -7318,8 +7623,101 @@ else app.whenReady().then(async () => {
     if (surface === 'mini' && !miniMethods.has(method)) throw new Error('Return to the main window for this operation');
     const senderId = event.sender.id, generation = rendererGenerations.get(senderId);
     const currentRenderer = () => !event.sender.isDestroyed() && rendererGenerations.get(senderId) === generation;
+    if (method === 'deviceStorage' || method === 'clearDeviceStorage' || method === 'openDeviceStorageFolder'
+      || method === 'deviceStorageLocations' || method === 'openStorageLocation') {
+      const assertCurrent = () => {
+        if (surface !== 'main' || generation === undefined || !currentRenderer() || quitting || quitPending)
+          throw new Error('Window unavailable');
+      };
+      assertCurrent();
+      if (method === 'deviceStorageLocations' || method === 'openStorageLocation') {
+        const locations = await deviceStorage.locations(await localPluginDirectory(dataRoot));
+        assertCurrent();
+        if (method === 'deviceStorageLocations' && !args.length) return locations;
+        const id = storageLocations.find(key => key === args[0]);
+        if (method !== 'openStorageLocation' || args.length !== 1 || !id) throw new Error('Invalid location');
+        const location = locations[id];
+        if (!location?.available) return 'unavailable';
+        try { return await shell.openPath(location.path) ? 'failed' : 'opened'; }
+        catch { return 'failed'; }
+      }
+      if (method === 'deviceStorage' && !args.length) return deviceStorage.snapshot();
+      if (args.length !== 1 || method === 'deviceStorage') throw new Error('Invalid device storage request');
+      if (method === 'clearDeviceStorage') return deviceStorage.clear(args[0], assertCurrent);
+      const folder = await deviceStorage.resolveFolder(args[0]);
+      assertCurrent();
+      if (!folder) return 'unavailable';
+      try { return await shell.openPath(folder) ? 'failed' : 'opened'; }
+      catch { return 'failed'; }
+    }
     const coldNav = coldNavigations.get(surface);
     const issuer = `${senderId}:${generation}:${surface}:`;
+    if (method === 'dismissReplyPrediction') {
+      const [owner, round] = args;
+      const worker = runtimes.workers.get(selectedRuntime(surface) ?? '');
+      if (worker && !selectedDraft(surface) && typeof round === 'number' && worker.state?.sessionId === owner
+        && predictedTurns.round(worker, owner, suggestionTurn(worker.messages)) === round)
+        await predictedTurns.dismiss(worker, round);
+      return;
+    }
+    if (method === 'cancelPromptSuggestion') {
+      const pending = suggestionRequests.get(surface);
+      if (pending && pending.id === args[0]) pending.controller.abort();
+      return;
+    }
+    if (method === 'promptSuggestion') {
+      const [owner, prefix, id, round] = args;
+      if (typeof owner !== 'string' || typeof prefix !== 'string' || prefix.length > 512
+        || typeof id !== 'string' || id.length > 80) return;
+      const auth = appliedAuthData, draft = selectedDraft(surface);
+      const worker = draft ? undefined : runtimes.workers.get(selectedRuntime(surface) ?? '');
+      const senderWindow = surface === 'mini' ? miniChat?.window : window;
+      const valid = () => !settingsMutation && !providerSettingsPending && !providerApplyFailed
+        && !officialAccountChanging && !quitting && !quitPending && !updateInstalling && appliedAuthData === auth
+        && (draft ? !!prefix && draft.id === owner : !!worker && runtimes.workers.get(worker.id) === worker
+          && worker.status === 'connected' && !worker.stopping && worker.state?.sessionId === owner
+          && (!!prefix || !worker.state.isStreaming && typeof round === 'number'
+            && predictedTurns.round(worker, owner, suggestionTurn(worker.messages)) === round));
+      const current = () => currentRenderer() && coldNavigations.get(surface) === coldNav
+        && !!senderWindow && !senderWindow.isDestroyed()
+        && (!prefix || !senderWindow.isMinimized() && (senderWindow.isVisible() || backgroundAcceptance && surface === 'main'))
+        && (!coldNav || coldNav.sessionId === owner) && !transition && selectedDraft(surface) === draft
+        && (!worker || selectedRuntime(surface) === worker.id) && valid();
+      if (!current()) return;
+      const models = draft?.models ?? worker?.models;
+      const catalog = models?.some(m => m.provider === 'step' && !m.catalogFallback) ? models : currentRoutingModels();
+      let decision: DecisionOutcome | undefined;
+      const generate = async (cancelled: AbortSignal) => {
+        const signal = AbortSignal.any([cancelled, AbortSignal.timeout(prefix ? 8000 : 15000)]);
+        const started = performance.now();
+        let outcome: PredictionOutcome = 'cancelled';
+        let usage: PredictionUsage | undefined;
+        try {
+          return await promptSuggestion(auth, worker?.messages ?? [], prefix, providerFetch, signal, prefix ? current : valid,
+            value => { outcome = value; }, counts => { usage = counts; }, result => { decision = result; }, catalog);
+        } catch { outcome = 'transport-error'; return; }
+        finally {
+          if (signal.aborted) outcome = signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled';
+          const records = prefix ? draftCompletions : replyPredictions;
+          records.push({ outcome, elapsedMs: Math.round(performance.now() - started), usage, decision });
+          if (records.length > 20) records.shift();
+        }
+      };
+      if (worker && !prefix) {
+        if (!purposeRoute(auth, 'next', undefined, catalog)) return;
+        const result = await predictedTurns.read(worker, round, generate, () => decision === 'no');
+        return current() ? result : undefined;
+      }
+      suggestionRequests.get(surface)?.controller.abort();
+      const controller = new AbortController();
+      suggestionRequests.set(surface, { id, senderId, controller });
+      try {
+        return await generate(controller.signal);
+      }
+      finally {
+        if (suggestionRequests.get(surface)?.controller === controller) suggestionRequests.delete(surface);
+      }
+    }
     if (method === 'sessionSelectionPreview') {
       const id = text(args[0], 300);
       if (!coldNav || coldNav.sessionId !== id || coldNav.revision !== args[1] || !coldNav.issuer.startsWith(issuer))
@@ -7519,7 +7917,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'webRemoteAction',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',
@@ -7533,7 +7931,8 @@ else app.whenReady().then(async () => {
       // CapabilityService selects its trusted scope after freezing the package.
       // Discovery network work and data-only themes must not block Remote I/O.
       const shared = capabilityMutation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply'].includes(method)
-        || ['login', 'logout', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'prepareStepPage', 'finishFirstRun'].includes(method);
+        || ['login', 'logout', 'savedChannel', 'saveMcp', 'saveProvider', 'deleteProvider', 'saveNetwork', 'saveWebSearch', 'saveModelServices', 'prepareStepPage', 'finishFirstRun'].includes(method);
+      if (method === 'saveModelServices' && settingsMutation) throw new Error('model-services:busy');
       if ((shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') && speechSaving) throw new Error('Speech settings operation in progress');
       if ((shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') && capabilityGate.active)
         throw new Error('Shared settings operation in progress');
@@ -7550,6 +7949,8 @@ else app.whenReady().then(async () => {
       if (!capabilityRead && !speechOperation && !['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'webSearchSettings', 'saveWebSearch', 'beginSiteDraft', 'stepPageState', 'prepareStepPage',
         'runtimeTasks', 'runtimeTaskAction', 'managedTaskAction', 'retryProviderSettings', 'clm', 'clmAction', 'saveProvider', 'deleteProvider'].includes(method) && !updateInstalling && providerSettingsPending && !settingsMutation && canApplyProviders()) {
         await applyProviderSettings();
+        if (shared && (settingsMutation || speechSaving || capabilityGate.active || !capabilityService.available))
+          throw new Error(method === 'saveModelServices' ? 'model-services:busy' : 'Shared settings operation in progress');
       }
       if (rendererGenerations.get(senderId) !== generation) throw new Error('Window reloaded; retry the current action');
       if (surface === 'main' && (shared || ['settings', 'beginSession', 'chooseSessionProject', 'createDraftSession',
@@ -7569,7 +7970,7 @@ else app.whenReady().then(async () => {
         throw failure;
       }
       finally {
-        if (shared) settingsMutation = !capabilityService.runtimeAvailable;
+        if (shared) { settingsMutation = !capabilityService.runtimeAvailable; flushBindingNotifications(); }
         if (shared || method === 'capabilityMutate' || method === 'pluginUpdateApply' || method === 'pluginRemovalApply') await pluginHosts.resumeDeferred();
       }
     }, (error, details) => crashLog.record('capability-operation', error, details));

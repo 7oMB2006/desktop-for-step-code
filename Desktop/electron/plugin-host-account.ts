@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { stepAccount, stepHostRoute } from './step-model-account';
-import type { PluginHostAccountBinding } from './plugin-host-contract.mjs';
 
 export const PLUGIN_HOST_ACCOUNT_FIELD = 'desktopPluginHostAccount';
 
@@ -20,7 +19,7 @@ export function pluginHostAccount(auth: Record<string, unknown>, now = Date.now(
   if (!id) return;
   try {
     const account = stepAccount(auth, false, now);
-    const binding: PluginHostAccountBinding = { id, ...stepHostRoute(account) };
+    const binding = { id, ...stepHostRoute(account) };
     return { account, binding };
   } catch { return; }
 }
@@ -40,4 +39,10 @@ export function withPluginHostAccount(next: Record<string, unknown>, previous?: 
     credential: fingerprint(next.step),
   };
   return result;
+}
+
+// Only restore a binding from the encrypted vault for the exact saved credential.
+export function savedHostIdentity(step: unknown, stored: unknown, normalized = step) {
+  const id = storedIdentity({ step, [PLUGIN_HOST_ACCOUNT_FIELD]: stored });
+  return { id: id ?? fingerprint(randomUUID()), credential: fingerprint(normalized) };
 }

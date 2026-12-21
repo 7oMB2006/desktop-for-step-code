@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { TracklessScroll } from './ConversationScrollThumb';
 import { AlertCircle, Check, Download, Globe, LoaderCircle, Package, Pencil, Plus, RefreshCw, RotateCcw, Search, Server, Trash2, X } from 'lucide-react';
 import type { DesktopBridge, McpServer, SessionSummary } from './contracts';
 import type { CapabilityCatalog, CapabilityMutation, CapabilityResult, CapabilityPluginIcon } from './capabilities';
@@ -180,7 +181,8 @@ export function CapabilitySettings({ page, bridge, language, busy, runtimeId, se
       placeholder={t('搜索', 'Search')} onChange={event => setQuery(event.target.value)}/>{query && <IconButton title={t('清除搜索', 'Clear search')} onClick={() => setQuery('')}><X size={13}/></IconButton>}</label>
     {pending && <div className="cap-pending" role="status"><LoaderCircle className="cap-spin" size={14}/>{t('正在处理', 'Working')}</div>}
     {error && <div className="cap-error" role="alert"><AlertCircle size={15}/><span>{error}</span></div>}
-    <div className="cap-body" id={`${id}-panel`} role={page === 'plugins' ? 'tabpanel' : undefined}
+    <TracklessScroll language={zh ? 'zh' : 'en'} label={t('配置列表滚动', 'Scroll settings list')}
+      className="cap-body" id={`${id}-panel`} role={page === 'plugins' ? 'tabpanel' : undefined}
       aria-labelledby={page === 'plugins' ? `${id}-${tab}` : undefined}>
       {form === 'market' && <form className="cap-form" onSubmit={event => { event.preventDefault(); void mutate({ action: 'marketplace-add', source }); }}>
         <label>{t('市场来源', 'Marketplace source')}<input autoFocus required value={source} disabled={operationLocked}
@@ -216,10 +218,14 @@ export function CapabilitySettings({ page, bridge, language, busy, runtimeId, se
           {!catalog.available.some(plugin => search(`${plugin.name} ${plugin.description} ${plugin.marketplace}`)) && <div className="cap-empty">{t('没有匹配的插件', 'No matching plugins')}</div>}
         </>}
         {page === 'plugins' && tab === 'sources' && catalog.marketplaces.filter(source => search(`${source.name} ${source.origin}`)).map(source => <div className="cap-row-wrap" key={source.name}>
-          <div className="cap-row"><Globe size={18}/><div><strong>{source.name}</strong><small>{source.origin || t('随运行时提供', 'Provided by runtime')}</small>
+          <div className="cap-row"><Globe size={18}/><div><strong>{source.name}</strong><small>{source.kind === 'local'
+            ? source.localType ? t('已关联本地目录', 'Local folder linked') : t('尚未关联原目录', 'Original folder not linked')
+            : source.origin || t('随运行时提供', 'Provided by runtime')}</small>
             <small>{source.kind === 'builtin' ? t('内置', 'Built-in') : source.kind === 'git' ? 'Git' : t('本地', 'Local')}</small></div>
             {source.kind !== 'builtin' && <>
-              <IconButton title={t(`更新市场 ${source.name}`, `Update marketplace ${source.name}`)} disabled={operationLocked} onClick={() => void mutate({ action: 'marketplace-update', name: source.name })}><RefreshCw size={15}/></IconButton>
+              {source.kind === 'local' && !source.localType
+                ? <button disabled={operationLocked} onClick={() => void mutate({ action: 'marketplace-local', mode: 'bind', name: source.name })}>{t('关联目录', 'Link folder')}</button>
+                : <IconButton title={t(`更新市场 ${source.name}`, `Update marketplace ${source.name}`)} disabled={operationLocked} onClick={() => void mutate({ action: 'marketplace-update', name: source.name })}><RefreshCw size={15}/></IconButton>}
               <IconButton title={t(`移除市场 ${source.name}`, `Remove marketplace ${source.name}`)} disabled={operationLocked} onClick={() => setConfirmation({ key: source.name,
                 label: t(`移除市场 ${source.name}？已安装插件将保留。`, `Remove marketplace ${source.name}? Installed plugins will be kept.`),
                 input: { action: 'marketplace-remove', name: source.name } })}><Trash2 size={15}/></IconButton>
@@ -248,7 +254,7 @@ export function CapabilitySettings({ page, bridge, language, busy, runtimeId, se
         </>}
         <Notes values={catalog.warnings}/>
       </>}
-    </div>
+    </TracklessScroll>
     <footer className="cap-footer"><span>{changed ? t('配置已更改，现有会话尚未应用', 'Configuration changed; existing sessions have not applied it') : t('Desktop 独立配置', 'Desktop profile')}</span>
       <button type="button" disabled={!runtimeId || locked} onClick={() => void restart()}><RotateCcw size={14}/>{t('重启当前会话', 'Restart current session')}</button>
     </footer>

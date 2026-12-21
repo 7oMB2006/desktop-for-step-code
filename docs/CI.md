@@ -169,8 +169,10 @@ without pairing an account or starting a model. These checks run in the ordinary
 sessions gate and are excluded from macOS, where this Windows candidate is unavailable.
 
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
-stops on the first failure and prints named log groups. Every script has a
-five-minute deadline. The Windows job limit is 60 minutes for `runtime`, which
+stops on the first failure and prints named log groups. The default deadline is
+five minutes. `verify-workers-electron.mjs` has twelve minutes for its full
+pairing, restart, collaboration and native handoff sequence in one isolated profile.
+The Windows job limit is 60 minutes for `runtime`, which
 also runs the shared checks, and 45 minutes each for `interface` and `sessions`.
 Timeouts/cancellation terminate only the
 owned test process tree. Logs and the job summary report per-script durations;

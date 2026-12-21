@@ -212,6 +212,7 @@ const attach = async () => {
   await page.waitForFunction(() => document.querySelector('.new-chat')?.disabled === false, undefined, { timeout: 60000 });
 };
 const capture = async name => {
+  console.log(`Workers Electron checkpoint: ${name}`);
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
   const handle = await app.browserWindow(page);
   try {

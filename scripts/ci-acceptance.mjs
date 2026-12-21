@@ -368,6 +368,7 @@ export const defaultAcceptanceTimeout = 300_000;
 
 // Keep explicit per-script limits independently adjustable.
 export const acceptanceTimeouts = {
+  'verify-workers-electron.mjs': 720_000,
   'verify-cron-v018-upgrade.mjs': 300_000,
   'verify-project-trust.mjs': 300_000,
   'verify-question-review.mjs': 300_000,

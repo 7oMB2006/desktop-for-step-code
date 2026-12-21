@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { appendFile, link, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import test from 'node:test';
+import { join } from 'node:path';
+import test, { after, before } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { createHmac } from 'node:crypto';
 import { mkdtemp, removeTestProfile } from '../scripts/test-profile.mjs';
+import { buildWindowsWorkerKey } from '../scripts/build-windows-resident-job.mjs';
 import { WorkerHost } from '../electron/worker-host';
 import { writeWorkerCopy } from '../electron/worker-conversion';
 import { WorkerJournal } from '../electron/worker-journal';
@@ -15,6 +16,18 @@ import { editDigest, editPatch } from '../electron/worker-edit';
 import { unsealConnection } from '../electron/worker-key';
 import { requestWorker } from '../electron/worker-channel';
 import { acpChannel } from '../electron/worker-client';
+
+// Protocol tests run before Desktop is built, so never use a helper left in dist.
+let keyHelper: string;
+if (process.platform === 'win32') {
+  let directory: string;
+  before(async () => {
+    directory = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-journal-key-'));
+    keyHelper = join(directory, 'windows-worker-key.exe');
+    await buildWindowsWorkerKey(keyHelper);
+  });
+  after(async () => { if (directory) await removeTestProfile(directory); });
+}
 
 // Deterministic stand-in; real safeStorage is exercised by the Electron suite.
 const cipher = { encrypt: (text: string) => Buffer.from(text).reverse(),
@@ -999,7 +1012,6 @@ test('paired cleanup policy survives restart and authenticated acceptance can be
   skip: process.platform !== 'win32',
 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-owner-trash-'));
-  const keyHelper = resolve('dist/windows-worker-key.exe');
   const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
     allowed: () => false, request: async () => assert.fail('unexpected model request'),
     account: () => ({ id: 'fixture', channel: 'fixture', endpoint: '', key: '' }) });
@@ -1047,7 +1059,6 @@ test('owner startup tolerates a rejected expiry transaction and retries only aft
   skip: process.platform !== 'win32',
 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-owner-expiry-'));
-  const keyHelper = resolve('dist/windows-worker-key.exe');
   const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
     allowed: () => false, request: async () => assert.fail('unexpected model request'),
     account: () => ({ id: 'fixture', channel: 'fixture', endpoint: '', key: '' }) });
@@ -1159,7 +1170,6 @@ test('dedicated project creation is optional, durable, name-only and scoped to o
   skip: process.platform !== 'win32',
 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-create-'));
-  const keyHelper = resolve('dist/windows-worker-key.exe');
   const open = () => new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
     allowed: () => false, request: async () => assert.fail('unexpected model request'),
     account: () => ({ id: 'fixture', channel: 'fixture', endpoint: '', key: '' }) });
@@ -1198,7 +1208,6 @@ test('pending paths do not probe disk; approval binds the inspected identity and
 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-access-'));
   const cwd = join(root, 'unregistered');
-  const keyHelper = resolve('dist/windows-worker-key.exe');
   let checks = 0;
   const host = new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
     allowed: () => false, eligible(path) { checks++; return path === cwd; },
@@ -1252,7 +1261,7 @@ test('limited pairing uses a fail-closed settings version until the last limited
   skip: process.platform !== 'win32',
 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-worker-limits-'));
-  const open = () => new WorkerHost({ root, keyHelper: resolve('dist/windows-worker-key.exe'), runtime: '',
+  const open = () => new WorkerHost({ root, keyHelper, runtime: '',
     ...cipher, available: () => true, allowed: () => false, request: async () => assert.fail('unexpected request'),
     account: () => ({ id: 'fixture', channel: 'fixture', endpoint: '', key: '' }) });
   let host = open();
@@ -1297,7 +1306,7 @@ test('limited pairing uses a fail-closed settings version until the last limited
   assert.equal(host.snapshot().clients[1].remainingRequests, 96);
   assert.deepEqual(host.snapshot().clients[2].builtins, ['explorer']);
   const rotated = (await host.action({ type: 'rotate', id: restricted.id })).clients[2];
-  const connection = await unsealConnection(resolve('dist/windows-worker-key.exe'), JSON.parse(await readFile(rotated.connection, 'utf8')));
+  const connection = await unsealConnection(keyHelper, JSON.parse(await readFile(rotated.connection, 'utf8')));
   assert.deepEqual((await requestWorker(connection, { method: 'discover' }) as any).workers, ['explorer']);
   assert.equal(await version(), 3);
   await host.action({ type: 'revoke', id: restricted.id });
@@ -1315,7 +1324,6 @@ test('upgrade blocks background launch and existing connections until rollback',
   const root = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-worker-update-'));
   const project = join(root, 'repo');
   await mkdir(project);
-  const keyHelper = resolve('dist/windows-worker-key.exe');
   let channel: 'fixture' | 'api' = 'fixture';
   const host = new WorkerHost({ root, keyHelper, runtime: '', ...cipher, available: () => true,
     allowed: path => path === project, request: async () => assert.fail('unexpected model request'),

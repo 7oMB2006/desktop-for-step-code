@@ -2229,8 +2229,8 @@ function App() {
     ['instructions', FileText, '全局指令', 'Global instructions'], ['general', SettingsIcon, '通用', 'General'],
     ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Palette, '外观', 'Appearance'],
     ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
-    ...(workerIndex.storageBinding ? [['worker-storage', HardDrive, '派工存储', 'Worker storage'] as const] : []),
     ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
+    ...(workerIndex.storageBinding ? [['worker-storage', HardDrive, '派工存储', 'Worker storage'] as const] : []),
     ['archived', Archive, '已归档', 'Archived'],
     ['about', Info, '关于', 'About'],
   ] as const;

@@ -3882,7 +3882,7 @@ function App() {
             } else void send();
           }}/>
           <div className="composer-tools" data-awaiting-runtime={awaitingRuntime || undefined}>
-            {!isMini && !navigationTarget && data.runtimeId && data.state?.sessionId && <SessionInstructions key={data.runtimeId}
+            {!isMini && !navigationTarget && data.runtimeId && data.state?.sessionId && <SessionInstructions key={`instructions-${data.runtimeId}:${data.state.sessionId}`}
               zh={zh} target={{ runtimeId: data.runtimeId, sessionId: data.state.sessionId }}/>}
             <IconButton title={t('添加附件', 'Add attachments')} aria-expanded={referencesOpen && !composerToolsBlocked} disabled={composerToolsBlocked} onClick={() => setReferencesOpen(value => !value)}><Plus size={17}/></IconButton>
             <PermissionPicker preset={navigationTarget ? previewPermission : data.permissionPreset} language={data.preferences.language}

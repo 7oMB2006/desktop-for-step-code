@@ -6423,7 +6423,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await runtimes.stopAll();
         if (draft) await beginSession(draft.workspace);
         else if (current) {
-          const sessionPath = login ? current.state?.sessionFile : undefined;
+          // Empty runtimes advertise a future history path before the first persisted turn.
+          const sessionPath = login && current.state?.sessionFile && existsSync(current.state.sessionFile)
+            ? current.state.sessionFile : undefined;
           if (!sessionPath && isTaskWorktreePath(current.cwd)) await beginSession(preferences.workspace);
           else await connect(current.cwd, sessionPath, false, false, 'main',
             isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined, workerProject(current) ?? null, current.state?.sessionId);

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -16,8 +17,8 @@ import { verifyCodex } from './worker-codex-fixture.mjs';
 const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT || 'test-results/workers-electron');
 await mkdir(output, { recursive: true });
 const root = await mkdtemp(join(output, 'fixture-'));
-const profile = join(root, 'desktop'), repo = join(root, 'repo'), other = join(root, 'other');
-await mkdir(profile);
+const profile = await mkdtemp(join(await realpath(tmpdir()), 'dfsc-workers-'));
+const repo = join(root, 'repo'), other = join(root, 'other');
 await mkdir(repo);
 await mkdir(other);
 await writeFile(join(repo, 'note.txt'), 'worker-local-evidence');
@@ -235,7 +236,7 @@ const close = async () => {
   try {
     await closeDesktopFixtureAndWait(app, 45000);
     assert.equal(child.exitCode, 0);
-  } catch (error) { retainTestProfile(root); throw error; }
+  } catch (error) { retainTestProfile(root); retainTestProfile(profile); throw error; }
   finally { app = undefined; }
 };
 const action = a => page.evaluate(a => window.desktop.workerAction(a), a);
@@ -1474,9 +1475,38 @@ async function nativeAcceptance(isolated) {
     });
     server.listen(0, '127.0.0.1', () => fs.writeFileSync(${JSON.stringify(receipt)},
       JSON.stringify({pid:process.pid, port:server.address().port, cwd:process.cwd()})));`);
+  // Keep only startup milestones, never terminal payloads or raw child diagnostics.
+  await app.evaluate(() => {
+    const channel = process.getBuiltinModule('node:diagnostics_channel').channel('child_process');
+    const trace = globalThis.workerTerminalTrace = { stage: 'requested' };
+    const observe = ({ process: child }) => child.once('spawn', () => {
+      if (!child.spawnargs.some(arg => /windows-runtime-job\.ps1$/i.test(arg))) return;
+      trace.stage = 'job';
+      child.once('exit', code => { trace.exit = code; });
+      child.stderr?.on('data', bytes => {
+        const text = bytes.toString();
+        trace.error = ['Add-Type', 'UnauthorizedAccess', 'MODULE_NOT_FOUND', 'ENOENT', 'EPERM', 'EACCES',
+          'PathTooLong', 'Cannot find module', 'CS0006', 'CS0016'].find(label => text.includes(label)) ?? trace.error ?? 'other';
+      });
+      child.stdout?.on('data', bytes => {
+        const text = bytes.toString();
+        for (const type of ['dfsc_runtime_job', 'ready', 'failed'])
+          if (text.includes(`"type":"${type}"`)) trace.stage = type;
+      });
+    });
+    channel.subscribe(observe);
+    globalThis.stopTerminalTrace = () => channel.unsubscribe(observe);
+  });
   await page.locator('.right-tool-rail').getByRole('button', { name: '终端', exact: true }).click();
   const terminal = page.locator('#worker-terminal-panel');
-  await terminal.getByText('运行中', { exact: true }).waitFor();
+  try {
+    await terminal.getByText('运行中', { exact: true }).waitFor();
+  } finally {
+    console.log('Worker terminal startup:', await app.evaluate(() => {
+      globalThis.stopTerminalTrace();
+      return globalThis.workerTerminalTrace;
+    }));
+  }
   const term = await page.evaluate(async () => {
     const index = await window.desktop.workerIndex();
     const row = index.rows.find(row => row.nativePhase === 'active');

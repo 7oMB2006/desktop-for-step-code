@@ -4,27 +4,34 @@ import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance, requireVisibleDesktop } from './desktop-acceptance.mjs';
 import { queueFixture } from './queue-demo-fixture.mjs';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 
+requireVisibleDesktop('Crashed-renderer quit confirmation');
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-quit-review-')));
 const fixture = await queueFixture(profile, { duration: 500 });
 await mkdir(join(profile, 'step-runtime/agent'), { recursive: true });
 await writeFile(join(profile, 'step-runtime/agent/trust.json'), JSON.stringify({ [fixture.workspace]: true }));
 const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' };
 delete env.ELECTRON_RUN_AS_NODE;
+const executablePath = process.env.DESKTOP_VERIFY_EXE;
+const launch = () => launchDesktopAcceptance(electron, { executablePath,
+  args: executablePath ? [] : [resolve('.')], env, timeout: 60000 });
 let app;
 let exited = false;
 try {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
-    ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launch();
   const page = await app.firstWindow();
   page.setDefaultTimeout(30000);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow, dialog }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci') {
+      window.setOpacity(0); window.setIgnoreMouseEvents(true);
+    }
+    window.showInactive();
     globalThis.nativeQuitCount = 0;
     dialog.showMessageBox = async () => { globalThis.nativeQuitCount++; return { response: 0 }; };
   });
@@ -82,8 +89,7 @@ try {
   // Exercise fixture teardown with both a future review event and an existing
   // pending review. A durable Cron guarantees that shutdown needs approval.
   for (const pending of [false, true]) {
-    app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
-      ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+    app = await launch();
     exited = false;
     const fixturePage = await app.firstWindow();
     await fixturePage.getByText('队列交互示例（本地模拟）', { exact: true }).click({ timeout: 60000 });
@@ -108,13 +114,15 @@ try {
   }
 
   // A crashed renderer cannot show an application-owned modal; verify safe native fallback separately.
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
-    ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launch();
   exited = false;
   const crashPage = await app.firstWindow();
   await app.evaluate(({ BrowserWindow, dialog }) => {
     const main = BrowserWindow.getAllWindows()[0];
-    main.setOpacity(0); main.setIgnoreMouseEvents(true); main.showInactive();
+    if (process.env.DESKTOP_ACCEPTANCE_MODE === 'isolated-ci') {
+      main.setOpacity(0); main.setIgnoreMouseEvents(true);
+    }
+    main.showInactive();
     globalThis.nativeQuitCount = 0;
     globalThis.nativeQuitResponse = 0;
     dialog.showMessageBox = async () => {
@@ -127,15 +135,31 @@ try {
   await crashPage.waitForFunction(() => !document.querySelector('.new-chat')?.disabled);
   await crashPage.evaluate(() => window.desktop.windowControl('quit'));
   await crashPage.locator('.quit-confirmation').waitFor();
-  await app.evaluate(({ BrowserWindow }) => new Promise(resolve => {
-    const main = BrowserWindow.getAllWindows().find(window => !window.webContents.getURL().includes('tray-menu.html'));
-    main.webContents.once('render-process-gone', () => resolve());
-    main.webContents.forcefullyCrashRenderer();
+  console.log('Quit fallback: crashing renderer during pending review.');
+  const crashWindow = await app.browserWindow(crashPage);
+  await crashWindow.evaluate(main => new Promise((resolve, reject) => {
+    const contents = main.webContents;
+    const timer = setTimeout(() => reject(new Error(`No renderer exit event; crashed=${contents.isCrashed()}`)), 15000);
+    contents.once('render-process-gone', () => { clearTimeout(timer); resolve(); });
+    contents.forcefullyCrashRenderer();
   }));
-  await app.evaluate(({ app }) => app.quit());
-  assert.equal(await app.evaluate(() => globalThis.nativeQuitCount), 1, 'Crashed-renderer fallback cancels without exiting');
+  console.log('Quit fallback: renderer gone.');
+  // before-quit awaits the dialog result before it releases the pending quit.
+  const cancelled = await app.evaluate(async ({ app }) => {
+    app.quit();
+    await new Promise(resolve => setImmediate(resolve));
+    return globalThis.nativeQuitCount;
+  });
+  assert.equal(cancelled, 1, 'Crashed-renderer fallback cancels without exiting');
+  console.log('Quit fallback: native cancellation completed.');
   const crashExit = new Promise(resolve => app.process().once('exit', resolve));
-  await app.evaluate(({ app }) => { globalThis.nativeQuitResponse = 1; app.quit(); }).catch(() => {});
+  const confirmed = await app.evaluate(({ app }) => {
+    globalThis.nativeQuitResponse = 1;
+    app.quit();
+    return globalThis.nativeQuitCount;
+  });
+  assert.equal(confirmed, 2, 'Second quit must reach the native confirmation');
+  console.log('Quit fallback: native confirmation received.');
   await Promise.race([crashExit, new Promise((_, reject) => setTimeout(() => reject(new Error('Crash fallback quit timed out')), 15000).unref())]);
   exited = true;
   console.log('Quit acceptance passed: real Cron, reload/cancel, replay protection, themed quit, persistence and crashed-renderer fallback.');

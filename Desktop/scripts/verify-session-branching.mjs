@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { prepareSessionFixture } from './session-fixture.mjs';
 import { closeDesktopFixture } from './close-desktop-fixture.mjs';
 import { createServer } from 'node:http';
@@ -7,6 +8,7 @@ import { mkdtemp } from './test-profile.mjs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 
 const prompts = [];
 const streams = [];
@@ -20,7 +22,8 @@ const server = createServer(async (req, res) => {
   const payload = JSON.parse(body);
   prompts.push(payload.messages);
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  res.write(chunk({ role: 'assistant', content: '分支的新回复。' }));
+  if (JSON.stringify(payload.messages.at(-1)).includes('发现错子')) res.flushHeaders();
+  else res.write(chunk({ role: 'assistant', content: '分支的新回复。' }));
   streams.push(res);
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -72,14 +75,24 @@ const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_F
 delete env.ELECTRON_RUN_AS_NODE;
 let app;
 let page;
+async function capture(name) {
+  const png = await app.evaluate(async ({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    return (await contents.capturePage(undefined, { stayHidden: true })).toPNG();
+  });
+  assert.ok(png.length);
+  await writeFile(`test-results/branch-${name}.png`, png);
+}
 let phase = 'launch';
 const checkpoint = name => {
   phase = name;
   console.log(`Branching acceptance: ${phase}`);
 };
 try {
-  app = await electron.launch({ ...(process.env.DESKTOP_VERIFY_EXE
-    ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
+  const executablePath = process.env.DESKTOP_VERIFY_EXE;
+  app = await launchDesktopAcceptance(electron, { executablePath,
+    args: [...(executablePath ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion'], env, timeout: 60000 });
   page = await app.firstWindow();
   page.setDefaultTimeout(30000);
   page.setDefaultNavigationTimeout(30000);
@@ -87,7 +100,7 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1200, 850);
+    window.setSize(1200, 850);
   });
   await page.getByText('Step Code 已连接', { exact: true }).waitFor({ timeout: 60000 });
   checkpoint('cold sidebar copy');
@@ -103,7 +116,7 @@ try {
   const sidebarBranch = page.getByRole('menuitem', { name: '分支', exact: true });
   assert.equal(await sidebarBranch.isEnabled(), true);
   await page.mouse.move(10, 10);
-  await page.screenshot({ path: 'test-results/branch-sidebar-menu.png' });
+  await capture('sidebar-menu');
   await sidebarBranch.click();
   await page.waitForFunction(() => document.querySelector('.window-session-title')?.textContent === '冷历史会话 · 分支');
   await page.locator('.notice-toast').getByText('已创建分支会话', { exact: true }).waitFor();
@@ -117,7 +130,7 @@ try {
   assert.ok(coldBytes.equals(await readFile(coldFile)));
   assert.ok(!coldClone.runtimes.some(runtime => runtime.sessionId === 'sidebar-cold-source'), 'cold source must not be activated');
   assert.equal(await composer.evaluate(element => element.value), '');
-  await page.screenshot({ path: 'test-results/branch-sidebar-created.png' });
+  await capture('sidebar-created');
   await page.locator(`[data-reorder-kind="session"][data-reorder-id="${initialView.state.sessionId}"]`).locator('button').first().click();
   await page.waitForFunction(() => document.querySelector('.composer > .composer-input')?.value === '保留当前会话的草稿');
   checkpoint('latest reply clone and permission inheritance');
@@ -165,7 +178,7 @@ try {
   assert.equal(cloneHeader.parentSession, sourceFile);
   assert.ok(sourceBytes.equals(await readFile(sourceFile)), 'clone must not rewrite source history');
   await page.locator('.message.assistant').last().hover();
-  await page.screenshot({ path: 'test-results/branch-latest-reply.png' });
+  await capture('latest-reply');
   await originalRow().click();
   await page.waitForFunction(() => document.querySelector('.composer > .composer-input')?.value === '保留原会话草稿');
   assert.equal((await snapshot()).runtimeId, source.runtimeId);
@@ -214,7 +227,7 @@ try {
   await editor.fill('修改后的问题。');
   await page.mouse.move(10, 10);
   await waitForEditRing(true);
-  await page.screenshot({ path: 'test-results/branch-edit-inline.png' });
+  await capture('edit-inline');
   await page.locator('.user-message-editor').getByRole('button', { name: '发送', exact: true }).click();
   await page.getByText('分支的新回复。', { exact: true }).waitFor();
   checkpoint('busy target guards and background isolation');
@@ -272,6 +285,24 @@ try {
   assert.ok(!JSON.stringify(prompts[1]).includes('重复的问题'));
   streams[1].end(chunk({}, 'stop') + 'data: [DONE]\n\n');
   await page.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
+  checkpoint('stop before first token and edit without reopening');
+  const pending = once(server, 'request', { signal: AbortSignal.timeout(30000) });
+  await input.fill('发现错子');
+  await input.press('Enter');
+  await pending;
+  await page.getByText('发现错子', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '停止此轮', exact: true }).click();
+  await page.locator('.message.user').last().hover();
+  await editLatest.click({ timeout: 7000 });
+  assert.equal(await editor.inputValue(), '发现错子');
+  await editor.fill('发现错字');
+  await editor.press('Enter');
+  await page.getByText('发现错字', { exact: true }).waitFor();
+  await page.getByText('分支的新回复。', { exact: true }).nth(1).waitFor();
+  assert.ok(JSON.stringify(prompts.at(-1)).includes('发现错字'));
+  assert.ok(!JSON.stringify(prompts.at(-1)).includes('发现错子'));
+  streams.at(-1).end(chunk({}, 'stop') + 'data: [DONE]\n\n');
+  assert.equal((await snapshot()).runtimeId, firstOnly.runtimeId);
   checkpoint('dark narrow editing');
   await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: '外观', exact: true }).click();
@@ -287,7 +318,7 @@ try {
   await page.waitForFunction(async id => (await window.desktop.snapshot()).state?.sessionId === id, forked.state.sessionId);
   await page.waitForFunction(() => document.querySelector('.new-chat')?.disabled === false);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(640, 880));
-  await page.screenshot({ path: 'test-results/branch-empty-narrow.png' });
+  await capture('empty-narrow');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.locator('.message.user').last().hover();
   await page.getByRole('button', { name: 'Edit and retry', exact: true }).last().click();
@@ -315,7 +346,7 @@ try {
     }
     return true;
   }), true, 'focused edit shell keeps a full outline gutter in the narrow transcript');
-  await page.screenshot({ path: 'test-results/branch-edit-focused-dark-narrow.png' });
+  await capture('edit-focused-dark-narrow');
   const editScroll = page.getByRole('scrollbar', { name: 'Scroll edited message', exact: true });
   await editScroll.waitFor();
   assert.equal(await englishEditor.evaluate(element => getComputedStyle(element).scrollbarWidth), 'none');
@@ -331,12 +362,12 @@ try {
     return input.scrollTop < input.scrollHeight - input.clientHeight;
   });
   await englishEditor.evaluate(element => element.blur());
-  await page.screenshot({ path: 'test-results/branch-edit-dark-narrow.png' });
+  await capture('edit-dark-narrow');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.equal(await englishEditor.evaluate(element => element.clientHeight <= 280), true);
   await englishEditor.press('Escape');
   assert.equal(await englishEditor.count(), 0);
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 4);
   assert.equal((await snapshot()).state.sessionId, forked.state.sessionId);
   checkpoint('reopen after runtime restart');
   await page.evaluate(() => window.desktop.restart());
@@ -349,7 +380,7 @@ try {
     && message.customType === 'ultraloop-discovery' && message.display === false)).length, 4);
   assert.equal(await page.getByRole('button', { name: 'Branch from here', exact: true }).last().isEnabled(), true);
   assert.equal(await page.getByRole('button', { name: 'Edit and retry', exact: true }).last().isEnabled(), true);
-  await page.screenshot({ path: 'test-results/branch-reopened-dark-narrow.png' });
+  await capture('reopened-dark-narrow');
   checkpoint('failed edit draft restoration');
   const restoredSnapshot = await snapshot();
   await app.evaluate(({ ipcMain, BrowserWindow }, saved) => {

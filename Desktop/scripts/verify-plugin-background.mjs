@@ -28,6 +28,27 @@ async function until(check, label, timeout = 25_000) {
   do { const result = await check(); if (result) return result; await delay(150); } while (Date.now() < end);
   throw new Error(`Timed out: ${label}`);
 }
+async function checkReadingSurfaces(page, renderer) {
+  await page.waitForFunction(value => document.documentElement.dataset.themeBackground === value
+    && document.documentElement.dataset.customBackgroundSurfaces === 'true', renderer);
+  const window = await desktop.browserWindow(page);
+  const history = messages => window.evaluate((win, messages) =>
+    win.webContents.send('runtime-event', { type: 'desktop_history', messages }), messages);
+  // Exercise both branches of the conversation without sending a provider request.
+  const colors = {};
+  for (const [selector, messages] of [
+    ['.new-session', []],
+    ['.messages', [{ role: 'user', content: 'Background fixture', timestamp: Date.now() }]],
+  ]) {
+    await history(messages);
+    const surface = page.locator(`#conversation-scroll ${selector}`);
+    await surface.waitFor();
+    colors[selector] = await surface.evaluate(node => getComputedStyle(node).backgroundColor);
+  }
+  await history([]);
+  assert.deepEqual(colors, { '.new-session': 'rgba(0, 0, 0, 0)', '.messages': 'rgba(0, 0, 0, 0)' },
+    `${renderer} must leave the shared reading surface visible`);
+}
 try {
   await mkdir(join(root, 'plugins'), { recursive: true });
   await writeFile(join(root, 'plugins', '.stepcode-preinstalled'), '["steppage"]');
@@ -135,6 +156,7 @@ try {
   assert.equal(image.kind, 'image');
   const decoded = await main.evaluate(revision => window.desktop.pluginBackgroundImage(revision), image.revision);
   assert.ok(decoded.width > 0 && decoded.height > 0 && decoded.dataUrl.startsWith('data:image/png;base64,'));
+  await checkReadingSurfaces(main, 'image-v1');
   await guest.getByRole('button', { name: 'Restore', exact: true }).click();
   await guest.locator('#status').getByText('Original background restored', { exact: true }).waitFor();
   observed.push('Exact native approval mapping, static application and scoped restore');
@@ -170,6 +192,9 @@ try {
     }).catch(() => false);
   }, 'MiniChat decoded moving video');
   assert.equal(await player(main).getAttribute('src'), await player(mini).getAttribute('src'));
+  await checkReadingSurfaces(main, 'video-v1');
+  await checkReadingSurfaces(mini, 'video-v1');
+  observed.push('Transparent new session and transcript over plugin images on Main and MP4 on Main and MiniChat');
   await setVisibility(mini, false);
   await until(() => player(mini).evaluate(video => video.paused), 'hidden MiniChat paused');
   await main.emulateMedia({ reducedMotion: 'reduce' });

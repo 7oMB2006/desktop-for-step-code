@@ -17,9 +17,10 @@ import { remoteNavigationWait, type RemoteNavigationWait } from './remote-naviga
 import { BarChart3, HardDrive, MessageCircleQuestion, Plug, Route, Zap } from 'lucide-react';
 import { ModelRoutingSettings } from './ModelRoutingSettings';
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useNativePanelOverlap } from './native-viewport';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
-import { Plus, Folder, FolderOpen, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Trash2, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, SunMoon, ExternalLink, FileCode2, Archive, GitBranch, MoreHorizontal, ListTree, Layers3, FileText, ZoomIn, ZoomOut, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
+import { Plus, Folder, FolderInput, FolderMinus, FolderOpen, FolderSearch, MessageSquare, CircleHelp, Settings as SettingsIcon, PanelLeft, X, Search, ChevronDown, ChevronRight, Terminal, Copy, Check, RotateCcw, Pencil, Cpu, AlertCircle, TriangleAlert, ShieldAlert, Info, Download, ArrowRightLeft, BookOpen, LogOut, Palette, ExternalLink, FileCode2, Archive, ArchiveRestore, GitBranch, MoreHorizontal, ListOrdered, Layers3, FileText, ZoomIn, ZoomOut, Maximize, Pin, PinOff, ScanLine, FileDiff, Globe, Bot } from 'lucide-react';
 import { McpIcon } from './McpIcon';
 import { WorldSearchIcon } from './WorldSearchIcon';
 import type { Snapshot, Settings, Message, Content, UIRequest, McpServer, Session, ComposerAttachment, RuntimeSummary, RuntimeEvent, Model, DraftModelUpdate, RuntimeExecutionMode, RuntimeExecutionState, SessionSelectionPreview, ColdSubmissionStatus, ColdSubmissionUpdate } from './contracts';
@@ -1946,7 +1947,9 @@ function App() {
         setData(d => ({ ...d, state: d.state ? { ...d.state, isCompacting: event.type.endsWith('_start') } : d.state }));
       if ((event.type === 'agent_end' && !event.desktopRecoveryPending || event.desktopRecoverySettled) && !event.desktopReviewPending
         || event.type === 'desktop_completion_review' && !reviewActive(event.review)) {
-        setBusy(false); stoppingRef.current = false; setStopping(false); void run(refresh);
+        setBusy(false);
+        // A manual stop refreshes after abort and clear_queue have both settled.
+        if (!stoppingRef.current) void run(refresh);
       }
       if (event.type === 'desktop_completion_review' && reviewActive(event.review)) setBusy(true);
       if (event.type === 'desktop_exit') { setBusy(false); stoppingRef.current = false; setStopping(false); setRunMetrics(null); setNotice(null); setData(d => ({ ...d, status: 'disconnected', stats: undefined, permissionPreset: undefined })); setRequests([]); }
@@ -2129,7 +2132,9 @@ function App() {
     document.addEventListener('keydown', escape);
     document.addEventListener('scroll', scroll, true);
     window.addEventListener('resize', dismiss);
+    window.addEventListener('blur', dismiss);
     return () => {
+      window.removeEventListener('blur', dismiss);
       document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape);
       document.removeEventListener('scroll', scroll, true); window.removeEventListener('resize', dismiss);
     };
@@ -2269,8 +2274,8 @@ function App() {
     ['plugins', Plug, '插件', 'Plugins'], ['mcp', McpIcon, 'MCP', 'MCP'], ['skills', BookOpen, 'Skills', 'Skills'],
     ...(!isMini ? [['hooks', Zap, 'Hooks', 'Hooks'] as const] : []),
     ['subagents', Bot, '子代理', 'Subagents'],
-    ['instructions', FileText, '全局指令', 'Global instructions'], ['git', GitBranch, 'Git', 'Git'], ['general', SunMoon, '通用', 'General'],
-    ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Pencil, '外观', 'Appearance'],
+    ['instructions', FileText, '全局指令', 'Global instructions'], ['git', GitBranch, 'Git', 'Git'], ['general', SettingsIcon, '通用', 'General'],
+    ['interface', SlidersHorizontal, '界面复杂度', 'Interface complexity'], ['appearance', Palette, '外观', 'Appearance'],
     ...(!isMini ? [['device-storage', HardDrive, '设备存储', 'Device storage'] as const] : []),
     ['import', ArrowRightLeft, '迁移中心', 'Migration center'],
     ['archived', Archive, '已归档', 'Archived'],
@@ -2459,7 +2464,19 @@ function App() {
     const id = viewId.current;
     await run(async () => {
       try { await bridge!.command('abort', undefined, id); }
-      catch (error) { if (viewId.current === id) { stoppingRef.current = false; setStopping(false); throw error; } }
+      catch (error) { if (viewId.current === id) throw error; }
+      finally {
+        try {
+          // An agent_end snapshot can still be streaming or invalidated by the queue
+          // revision, leaving the live user message without its saved edit point.
+          if (viewId.current === id && !switching.current && !navigationPending.current) await run(refresh);
+        } finally {
+          if (viewId.current === id) {
+            stoppingRef.current = false;
+            setStopping(false);
+          }
+        }
+      }
     });
   };
   const earlyInput = navigationInput && (navigationInput.text.trim() || navigationInput.attachments.length || navigationInput.quotes.length);
@@ -2759,7 +2776,7 @@ function App() {
     });
   };
   const editMessage = async (message: Message, text: string) => {
-    if (!bridge || !message.entryId || !viewId.current || !connected || busy || loading || navigationPending.current) throw new Error(t('会话暂时无法编辑', 'This conversation cannot be edited right now'));
+    if (!bridge || !message.entryId || !viewId.current || !connected || busy || stoppingRef.current || loading || navigationPending.current) throw new Error(t('会话暂时无法编辑', 'This conversation cannot be edited right now'));
     const id = viewId.current;
     setError('');
     await bridge.retryMessage(message.entryId, text, id);
@@ -3130,10 +3147,14 @@ function App() {
   ];
   const railHidden = sitesOpen || scheduledOpen || utilityViewOpen || remoteOpen || pluginsOpen || fulltextOpen;
   const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
+  const floatingPanelOpen = projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || pluginMenuOpen
+    || Boolean(contextMenu) || Boolean(imageMenu);
+  const panelOverlap = useNativePanelOverlap(floatingPanelOpen && !details
+    && (visibleRightPanel === 'browser' || visibleRightPanel === 'plugin-sidebar'));
   const nativePanelBlocked = railConfigOpen || speechConsentOpen || Boolean(quitReview.request) || handleBlocked
-    || projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || feedbackOpen || pluginMenuOpen
+    || panelOverlap || feedbackOpen
     || settingsOpen || Boolean(removeProject) || Boolean(editProject) || Boolean(sessionMove) || Boolean(preview) || renaming
-    || Boolean(contextMenu) || Boolean(imageMenu) || Boolean(githubTarget) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
+    || Boolean(githubTarget) || (approvalOpen && requests.length > 0) || (compactSidebar && compactSidebarOpen);
   const railTool = (id: RightRailBuiltin, title: string, panel: string, icon: React.ReactNode) => ({
     title, panel, icon, pressed: !details && visibleRightPanel === id,
     action: () => { setDetails(''); setRightPanel(!details && visibleRightPanel === id ? null : id); },
@@ -3174,7 +3195,7 @@ function App() {
         else { setSelectedBackgroundLane(undefined); setSubagentView('background'); }
         setDetails(''); setRightPanel('subagent');
       } },
-    turns: railTool('turns', t('会话导航', 'Conversation navigation'), 'conversation-navigation-panel', <ListTree size={18}/>),
+    turns: railTool('turns', t('会话导航', 'Conversation navigation'), 'conversation-navigation-panel', <ListOrdered size={18}/>),
   } satisfies Record<RightRailBuiltin, { title: string; panel: string; icon: React.ReactNode; pressed: boolean; action(): void; disabled?: boolean }>;
   const visibleRail = new Set(railOrder);
   const configItems = [...new Set([...railOrder, ...railLayout.hidden, ...pluginsByRailId.keys()])].flatMap<RightRailCustomizationItem>(id => {
@@ -3453,9 +3474,9 @@ function App() {
           setContextMenu(null); openUtilityView({ project: contextMenu.id, trigger: contextMenu.trigger });
         }}><GitFork size={15}/>{t('工作树', 'Worktrees')}</button>
         <button role="menuitem" onClick={() => { const path = contextMenu.id; setContextMenu(null); void run(() => bridge!.openWorkspaceFolder(path)); }}><FolderOpen size={15}/>{t('在资源管理器中打开', 'Open in Explorer')}</button>
-        <button role="menuitem" disabled={!bridge || loading} onClick={() => { const path = contextMenu.id; setContextMenu(null); void repairProject(path); }}><FolderOpen size={15}/>{t('重新定位目录…', 'Locate folder...')}</button>
+        <button role="menuitem" disabled={!bridge || loading} onClick={() => { const path = contextMenu.id; setContextMenu(null); void repairProject(path); }}><FolderSearch size={15}/>{t('重新定位目录…', 'Locate folder...')}</button>
         <div className="context-separator"/>
-        <button role="menuitem" className="project-remove-menu" disabled={!bridge || loading} onClick={() => { confirmRemoveProject(contextMenu.id); setContextMenu(null); }}><Trash2 size={15}/>{t('移除项目…', 'Remove project...')}</button>
+        <button role="menuitem" className="project-remove-menu" disabled={!bridge || loading} onClick={() => { confirmRemoveProject(contextMenu.id); setContextMenu(null); }}><FolderMinus size={15}/>{t('移除项目…', 'Remove project...')}</button>
     </div>}
     {contextMenu?.type === 'session' && bridge && <SessionLabelContext key={contextMenu.id} x={contextMenu.x} y={contextMenu.y}
       id={contextMenu.id} language={data.preferences.language} state={sessionLabels}
@@ -3473,8 +3494,10 @@ function App() {
           onClick={() => {
             const session = data.sessions.find(session => session.id === contextMenu.id);
             setContextMenu(null); if (session) setSessionMove({ session });
-          }}><ArrowRightLeft size={15}/>{t('移至项目…', 'Move to project...')}</button>
-        <button role="menuitem" onClick={() => void updateArchive(contextMenu.id, archived.has(contextMenu.id))}><Archive size={15}/>{archived.has(contextMenu.id) ? t('恢复会话', 'Restore session') : t('归档会话', 'Archive session')}</button>
+          }}><FolderInput size={15}/>{t('移至项目…', 'Move to project...')}</button>
+        <button role="menuitem" onClick={() => void updateArchive(contextMenu.id, archived.has(contextMenu.id))}>
+          {archived.has(contextMenu.id) ? <><ArchiveRestore size={15}/>{t('恢复会话', 'Restore session')}</> : <><Archive size={15}/>{t('归档会话', 'Archive session')}</>}
+        </button>
         <div className="context-separator"/>
         <button role="menuitem" disabled={!bridge} onClick={() => {
           const id = contextMenu.id;
@@ -3645,7 +3668,7 @@ function App() {
         path={unavailableWorkspace} error={unavailableWorkspace && error ? reviewErrorText(error, zh) : undefined}
         actions={(unavailableProject || navigationTarget?.failed) ? <>
           {unavailableProject && <>
-            <button type="button" disabled={loading} onClick={() => void repairProject(unavailableProject)}><FolderOpen size={14}/>{t('重新定位', 'Locate folder')}</button>
+            <button type="button" disabled={loading} onClick={() => void repairProject(unavailableProject)}><FolderSearch size={14}/>{t('重新定位', 'Locate folder')}</button>
             <button type="button" disabled={loading} onClick={() => confirmRemoveProject(unavailableProject)}>{t('移除项目', 'Remove project')}</button>
           </>}
           {navigationTarget?.failed && <IconButton title={t('重新连接会话', 'Reconnect conversation')}
@@ -3788,7 +3811,7 @@ function App() {
               <ConversationMessages runtimeId={savedReading ? undefined : data.runtimeId} messages={savedReading?.messages ?? data.messages}
                 backgroundActivity={savedReading ? undefined : backgroundActivity} modelChanges={savedReading ? savedReading.modelChanges : data.modelChanges}
                 awaitingToolCalls={savedReading ? undefined : requests.flatMap(request => { const p = permissionApprovalPresentation(request, data.messages, data.preferences.language, data.runtimeId); return p ? [p.callId] : []; })}
-                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !loading}
+                language={data.preferences.language} busy={!savedReading && busy} canEdit={!savedReading && connected && !busy && !stopping && !loading}
                 openImage={openImage} edit={editMessage} branch={branchMessage} onError={setError} onLayoutChange={scheduleFollowLayout}
                 arrivingUser={savedReading ? null : arrivingUser}
                 onOpenSubagent={savedReading ? () => setError(t('请等待会话打开', 'Wait for the conversation to open')) : openSubagent}
@@ -4285,7 +4308,7 @@ function App() {
                 if (!error) closePreview(true);
                 return error;
               } : undefined}/>
-            <IconButton title={t('\u9002\u5e94\u7a97\u53e3', 'Fit to window')} onClick={() => placeDiagramPreview('fit')}><ScanLine size={17}/></IconButton>
+            <IconButton title={t('\u9002\u5e94\u7a97\u53e3', 'Fit to window')} onClick={() => placeDiagramPreview('fit')}><Maximize size={17}/></IconButton>
           </>}
           <IconButton title={t('缩小', 'Zoom out')} tooltip={false}
             disabled={previewZoom <= (preview.kind === 'mermaid' ? diagramMinZoom() : .5)}

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ArrowRightLeft, FolderOpen, Search, ShieldCheck, X } from 'lucide-react';
+import { FolderInput, FolderOpen, Search, ShieldCheck, X } from 'lucide-react';
+import { TracklessScroll } from './ConversationScrollThumb';
 import { normalizedWorkspaceKey } from './workspace-key';
 import { projectSourceFolders } from './project-source-folders';
 import type { Preferences, Session } from './contracts';
@@ -56,7 +57,8 @@ export function SessionMoveDialog({ session, preferences, platform, initialDesti
     {projects.length > 5 && <label className="session-move-search"><Search size={15}/><input
       aria-label={t('搜索目标项目', 'Search destination projects')} value={query} disabled={pending}
       placeholder={t('搜索项目', 'Search projects')} onChange={event => setQuery(event.target.value)}/></label>}
-    <div className="session-move-projects" role="radiogroup" aria-label={t('目标项目', 'Destination project')}>
+    <TracklessScroll compact language={preferences.language} label={t('目标项目滚动', 'Scroll destination projects')}
+      className="session-move-projects" role="radiogroup" aria-label={t('目标项目', 'Destination project')}>
       {filtered.map(path => <label key={path} className={destination === path ? 'is-selected' : ''}>
         <input type="radio" name={group} checked={destination === path} value={path} disabled={pending}
           onChange={() => { setDestination(path); setError(''); }}/><FolderOpen size={16}/>
@@ -65,7 +67,7 @@ export function SessionMoveDialog({ session, preferences, platform, initialDesti
       {!filtered.length && <p className="muted">{projects.length
         ? t('没有匹配的项目', 'No matching projects')
         : t('暂无其他项目', 'No other projects')}</p>}
-    </div>
+    </TracklessScroll>
     {selected && <p className="session-move-destination">{t('后续执行目录：', 'Future working directory: ')}<code>{directory(selected)}</code></p>}
     <p id={description} className="muted">{t(
       '聊天历史保留。原目录中的文件、改动和终端不会搬移；旧对话可能仍引用原目录。',
@@ -83,6 +85,6 @@ export function SessionMoveDialog({ session, preferences, platform, initialDesti
           locked.current = false; setPending(false);
           setError(sessionMoveError(cause, zh));
         }
-      }}><ArrowRightLeft size={15}/>{pending ? t('正在移动…', 'Moving…') : t('确认移动', 'Confirm move')}</button></footer>
+      }}><FolderInput size={15}/>{pending ? t('正在移动…', 'Moving…') : t('确认移动', 'Confirm move')}</button></footer>
   </dialog>;
 }

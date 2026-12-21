@@ -1,6 +1,6 @@
 import { normalizedWorkspaceKey } from './workspace-key';
 import { useState } from 'react';
-import { Archive, Folder, MessageSquare, RotateCcw, Search, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, Folder, MessageSquare, Search, Trash2 } from 'lucide-react';
 import type { Preferences, RuntimeSummary, Session } from './contracts';
 import { turnTime } from './ConversationNavigation';
 import { DisclosureSelect } from './DisclosureSelect';
@@ -69,7 +69,7 @@ export function ArchivedSessions({ sessions, preferences, runtimes, activeId, on
           aria-label={t(`永久删除 ${title(session)}`, `Permanently delete ${title(session)}`)}
           data-tooltip={blocked(session) || t('永久删除', 'Delete permanently')} onClick={() => void perform(() => onDelete([session.id]))}><Trash2 size={15}/></button>
         <button type="button" className="archive-restore" disabled={pending} onClick={() => void perform(() => onRestore(session.id))}>
-          <RotateCcw size={14}/>{t('取消归档', 'Unarchive')}
+          <ArchiveRestore size={14}/>{t('取消归档', 'Unarchive')}
         </button>
       </li>)}</ul>
     </section>)}

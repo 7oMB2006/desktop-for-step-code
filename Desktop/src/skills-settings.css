@@ -44,7 +44,7 @@
 .skills-preview-search input::placeholder { color: var(--muted); opacity: 1; }
 .skills-preview-search input::-webkit-search-cancel-button { appearance: none; }
 .skills-preview-search .icon-button { width: 20px; height: 20px; min-height: 20px; }
-.skills-preview-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; }
+.skills-preview-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .skills-preview-list { padding: 14px 10px 20px 14px; }
 .skills-preview-list section + section { margin-top: 18px; }
 .skills-preview-list h4 { padding: 0 8px 7px; color: var(--muted); font-size: 11px; font-weight: 550; }
@@ -69,7 +69,7 @@
 .skills-preview-list button:is([aria-current], :hover, :focus-visible) svg:last-child { opacity: 1; }
 .skills-preview-list-empty { padding: 8px; font-size: 12px; color: var(--muted); }
 .skills-preview-list-pane { display: flex; flex: 1; min-height: 0; }
-.skills-preview-list-pane .page-loading-scroll { overscroll-behavior: contain; scrollbar-gutter: stable; scrollbar-width: thin; }
+.skills-preview-list-pane .page-loading-scroll { overscroll-behavior: contain; scrollbar-gutter: stable; }
 .skills-preview-list li small, .skills-session-commands li small { display: block; }
 .skills-session-commands { margin-top: 15px; }
 .skills-session-commands li { padding: 5px 8px; overflow-wrap: anywhere; }

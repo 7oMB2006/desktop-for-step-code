@@ -289,6 +289,15 @@ for the thumb and its focus indicator without covering content. The thumb
 appears only when content overflows. Keep native scrolling controls where a
 surface is owned by the OS or an embedded component.
 
+For ordinary vertical lists use `TracklessScroll`, which observes the full
+content wrapper and reserves a 14px hit area for the 4px thumb. Keep the
+scrollbar outside the listbox or radio group. The keyboard focus ring follows
+the thumb, not the full height of its hit area. For horizontal or mixed-axis
+content use the transparent native fallback in `layout.css`. Do not set
+`scrollbar-width: thin` or a non-auto `scrollbar-color` on these surfaces:
+Chromium can then ignore the trackless pseudo-elements. Check both axes,
+empty and filtered lists, keyboard focus and dragging in a narrow window.
+
 MiniChat is a native view of a normal conversation, not BTW or a second agent.
 Reuse the actual conversation/composer/queue/approval components and shared
 tokens; omit unrelated rails and the performance footer. The titlebar entry

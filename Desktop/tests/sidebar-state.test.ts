@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { parseHTML } from 'linkedom';
 import { SidebarTree, type SidebarPreferences } from '../src/SidebarTree';
+import { sessionAge } from '../src/AppTooltip';
 import { createSidebarActivityReader, updateSidebarSessionNames } from '../src/sidebar-state';
 import type { RuntimeSummary, Session } from '../src/contracts';
 
@@ -74,6 +75,31 @@ function render(sessions: Session[], patch: Partial<Parameters<typeof SidebarTre
   }));
   return parseHTML(`<html><body>${markup}</body></html>`).document;
 }
+test('session age uses completed units and never shows an invalid or negative duration', () => {
+  const now = Date.parse('2026-12-20T01:00:00Z');
+  const ago = (seconds: number) => new Date(now - seconds * 1000).toISOString();
+  assert.equal(sessionAge('invalid', true, now), '');
+  assert.equal(sessionAge(ago(-2), false, now), 'Just now');
+  assert.equal(sessionAge(ago(59), true, now), '刚刚');
+  assert.equal(sessionAge(ago(60), false, now), '1 minute ago');
+  assert.equal(sessionAge(ago(3599), true, now), '59 分钟前');
+  assert.equal(sessionAge(ago(3600 * 18), true, now), '18 小时前');
+  assert.equal(sessionAge(ago(86400 * 2), false, now), '2 days ago');
+});
+test('session metadata stays off the visible row, including search and independent results', () => {
+  const a = session('a');
+  const row = render([a]).querySelector('.session-row > button')!;
+  assert.equal(row.textContent, 'a');
+  assert.equal(row.getAttribute('data-session-modified'), a.modified);
+  assert.equal(row.getAttribute('data-session-project'), 'Project');
+  assert.equal(row.getAttribute('data-session-count'), '2');
+  const search = render([a], { query: 'First' }).querySelector('.session-row > button')!;
+  assert.equal(search.getAttribute('data-session-preview'), a.firstMessage);
+  assert.equal(search.getAttribute('data-session-project'), a.cwd);
+  assert.equal(search.querySelector('[title]'), null);
+  assert.equal(render([session('b', { independent: true })]).querySelector('.session-row > button')
+    ?.getAttribute('data-session-project'), 'Independent session');
+});
 test('tree retains ordered, independent, archived and explicitly hidden session boundaries', () => {
   const sessions = [session('a'), session('b', { independent: true }), session('c', { cwd: 'D:\\Missing' }),
     session('hidden', { cwd: 'D:\\Missing', independent: false }), session('archived')];

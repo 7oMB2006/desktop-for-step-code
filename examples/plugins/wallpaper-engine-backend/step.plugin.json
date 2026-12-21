@@ -2,7 +2,7 @@
   "id": "dfsc-wallpaper-engine",
   "name": "Wallpaper Engine",
   "description": "Choose a local Wallpaper Engine image or video for the DFSC workspace.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "skills": [],
   "commands": [],
   "agents": []

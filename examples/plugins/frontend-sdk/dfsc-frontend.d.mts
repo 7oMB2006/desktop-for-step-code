@@ -2,7 +2,8 @@ import type {
   FrontendError, FrontendEvent, FrontendInstruction, FrontendPermission, StorageScope,
 } from '../../../Desktop/src/plugin-frontend-capabilities.mjs';
 import type { Capability, HostRouting, Invocation, Results } from '../host-client/protocol.mjs';
-export type PreferenceData = Record<string, string | number | boolean | null>;
+export type PreferenceValue = string | number | boolean | null | PreferenceValue[] | { [key: string]: PreferenceValue };
+export type PreferenceData = Record<string, PreferenceValue>;
 export type PreferenceSnapshot = { revision: string; data: PreferenceData };
 
 type Model = Exclude<Capability, 'model.video'>;
@@ -46,6 +47,7 @@ export type FrontendHost = {
   storage?: {
     read(scope: StorageScope): Promise<PreferenceSnapshot>;
     write(scope: StorageScope, revision: string, data: PreferenceData): Promise<PreferenceSnapshot>;
+    delete(scope: StorageScope, revision: string): Promise<PreferenceSnapshot>;
   };
   requestPermission?(permission: FrontendPermission, model?: string): Promise<{ granted: true }>;
   bindings?: {

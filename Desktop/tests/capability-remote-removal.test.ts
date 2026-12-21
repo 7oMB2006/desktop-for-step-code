@@ -6,6 +6,9 @@ import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { CapabilityService } from '../electron/capability-service';
+import { webuiStorage } from '../electron/plugin-webui-storage';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { assertPluginUnused } from '../electron/plugin-ownership';
 import { ownershipStartup } from './plugin-ownership-fixture';
 import { isolatedEnvironment } from '../electron/runtime';
@@ -30,12 +33,16 @@ class Transport implements WorkerTransport {
   async stop() { this.stopped = true; }
 }
 
-async function fixture(t: test.TestContext, nativeMarket = false) {
+async function fixture(t: test.TestContext, nativeMarket = false, storage = false) {
   const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-remote-removal-')));
   const root = join(profile, 'step-runtime');
   await mkdir(root);
   const runtime = resolve(process.env.DESKTOP_TEST_RUNTIME ?? 'runtime');
   const service = new CapabilityService({ root, runtime,
+    ...(storage && { clearPluginStorage: async (_id: string, instance: string) => {
+      await webuiStorage(root, instance, 'cache', () => true);
+      await webuiStorage(root, instance, 'data', () => true);
+    } }),
     node: join(runtime, 'node', process.platform === 'win32' ? 'node.exe' : 'node'),
     environment: () => isolatedEnvironment(root) });
   const transport = new Transport();
@@ -74,8 +81,8 @@ async function fixture(t: test.TestContext, nativeMarket = false) {
   return { root, plugin, source, manifest, saveManifest, service, pool, transport, worker, market, guard };
 }
 
-async function installFixture(t: test.TestContext) {
-  const f = await fixture(t, true);
+async function installFixture(t: test.TestContext, storage = false) {
+  const f = await fixture(t, true, storage);
   const marketRoot = join(f.root, 'marketplaces', f.market.name);
   const candidate = join(marketRoot, 'plugins', 'voyager');
   await mkdir(candidate, { recursive: true });
@@ -93,6 +100,56 @@ async function installFixture(t: test.TestContext) {
   };
   return { ...f, candidate, candidateManifest: manifest, input };
 }
+
+test('independent managed package persists across update and isolates retained and erased installations', async t => {
+  const f = await installFixture(t, true);
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const address = probe.address();
+  assert.ok(address && typeof address === 'object');
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  await mkdir(join(f.candidate, 'dist'));
+  await writeFile(join(f.candidate, 'dfsc.plugin.json'), JSON.stringify({ schemaVersion: 1,
+    webui: { port: address.port, guide: 'README.md', auth: 'local-ticket-v1', managedEntry: 'dist/server.mjs', storage: 'directories-v1' } }));
+  await writeFile(join(f.candidate, 'dist/server.mjs'), await readFile(new URL('./fixtures/storage-webui.mjs', import.meta.url)));
+  const installed = async () => (await f.service.catalog()).plugins.find(item => item.id === 'voyager')!;
+  const launch = async () => {
+    const ref = (await installed()).package!.ref;
+    const { instance } = await f.service.webuiOpen(ref);
+    await f.service.webuiControl({ ref, action: 'stop' });
+    return instance;
+  };
+  const remove = async (clear: boolean) => {
+    const input = { id: 'voyager', ref: (await installed()).package!.ref };
+    const check = await f.service.preflightRemoval(input);
+    assert.equal(check.canClearStorage, true);
+    return f.service.remove(input, async (_, recheck) => { await recheck?.(); },
+      { ...check, ...(clear && { clearStorage: true }) });
+  };
+  await f.service.mutate(await f.input());
+  const first = await launch();
+  await writeFile(join(f.candidate, 'step.plugin.json'), JSON.stringify({ ...f.candidateManifest, version: '1.1.0' }));
+  const before = await installed();
+  await f.service.mutate({ action: 'plugin-update', id: before.id, ref: before.package!.ref, candidate: before.update!.ref! });
+  assert.equal(await launch(), first);
+  await remove(false);
+  assert.equal(await webuiStorage(f.root, first, 'data'), 2);
+  await f.service.mutate(await f.input());
+  const second = await launch();
+  assert.notEqual(first, second);
+  assert.equal(await webuiStorage(f.root, second, 'data'), 1);
+  await remove(true);
+  assert.equal(await webuiStorage(f.root, second, 'data'), 0);
+  assert.equal(await webuiStorage(f.root, second, 'cache'), 0);
+  assert.equal(await webuiStorage(f.root, first, 'data'), 2);
+  await f.service.mutate(await f.input());
+  const third = await launch();
+  await symlink(join(f.root, 'desktop-plugins/webui-storage', first, 'data'),
+    join(f.root, 'desktop-plugins/webui-storage', third, 'cache/redirect'), 'junction');
+  assert.ok((await remove(true)).warnings.includes('capability:plugin-storage-incomplete'));
+  assert.equal(await installed(), undefined);
+  assert.equal(await webuiStorage(f.root, first, 'data'), 2);
+});
 
 test('idle Remote installs a referenced data-only theme without restarting its worker', async t => {
   const f = await installFixture(t), input = await f.input();

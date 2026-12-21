@@ -21,6 +21,7 @@ const tickets = new Map(), sessions = new Set(), nonces = new Map();
 const assets = new Map(await Promise.all([
   ['/', 'index.html', 'text/html; charset=utf-8'],
   ['/gallery.mjs', 'gallery.mjs', 'text/javascript; charset=utf-8'],
+  ['/dfsc-frontend.mjs', 'dfsc-frontend.mjs', 'text/javascript; charset=utf-8'],
   ['/gallery.css', 'gallery.css', 'text/css; charset=utf-8'],
 ].map(async ([url, file, mime]) => [url, { mime, bytes: await readFile(new URL(`../page/${file}`, import.meta.url)) }])));
 const formats = new Map([['image/png', 'png'], ['image/jpeg', 'jpeg'], ['video/mp4', 'mp4']]);

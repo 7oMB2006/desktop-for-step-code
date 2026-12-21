@@ -133,6 +133,8 @@ export function pluginUpdateErrorText(error: unknown, zh: boolean) {
 }
 
 export function capabilityWarningText(value: string, zh: boolean) {
+  if (value === 'capability:plugin-storage-incomplete') return zh
+    ? '插件已卸载，但插件存储未完全清除。无需重复卸载。' : 'Plugin uninstalled, but some plugin storage may remain. Do not repeat removal.';
   return /^capability:[a-z-]+(?:; diagnostic:[a-f0-9]{12})?$/u.test(value)
     ? capabilityErrorText(value, zh) : value;
 }

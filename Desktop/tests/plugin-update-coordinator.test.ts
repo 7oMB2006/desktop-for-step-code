@@ -128,6 +128,7 @@ function fixture(config: {
     scope: config.scope ?? 'runtime', status: 'compatible', stamp: 'configuration-stamp',
     identity: 'package-identity', version: '2.0.0', changes: [],
   };
+  const cleanup: boolean[] = [];
   const coordinator = new PluginUpdateCoordinator({
     root: config.root ?? 'C:/unused-coordinator-fixture',
     pool, gate, releaseSupported: config.releaseSupported ?? true, now: config.now,
@@ -174,6 +175,7 @@ function fixture(config: {
       });
       try {
         record('mutation');
+        cleanup.push(proof.clearStorage === true);
         enteredMutation.resolve();
         if (config.pauseMutation) await finishMutation.promise;
         if (proof.frontendRunning) {
@@ -195,11 +197,46 @@ function fixture(config: {
   const state = coordinator as unknown as PrivateState;
   if (!config.realPersistence) state.persist = async () => { record('persist', { phase: state.operation?.phase }); };
   return {
-    coordinator, state, pool, gate, workers, checked, events, restored, released, enteredMutation, finishMutation,
+    coordinator, state, pool, gate, workers, checked, events, restored, released, enteredMutation, finishMutation, cleanup,
     record, locked: () => locked,
     counts: () => ({ queries, mutations, checks, refreshes }),
   };
 }
+
+test('only opted-in removals carry cleanup through the exact confirmation, including idle waits', async () => {
+  for (const busy of [true, false]) for (const clear of [true, false]) {
+    const f = fixture({ removal: true, workers: [{ busy }] });
+    f.checked.canClearStorage = true;
+    const preview = await f.coordinator.preflight(request);
+    assert.equal(preview.canClearStorage, true);
+    const input = { token: preview.token, ...(clear && { clearStorage: true as const }) };
+    if (busy) {
+      const waiting = await f.coordinator.waitForRemoval(input);
+      assert.equal(!!waiting.clearStorage, clear);
+      await assert.rejects(f.coordinator.waitForRemoval({ token: preview.token, ...(!clear && { clearStorage: true }) }), /operation-denied/);
+      assert.deepEqual(f.cleanup, []);
+      f.workers[0].busy = false;
+      await f.coordinator.tickRemovalWait();
+    } else await f.coordinator.apply({ ...input, release: true });
+    assert.deepEqual(f.cleanup, [clear]);
+  }
+  for (const removal of [true, false]) {
+    const f = fixture({ removal });
+    const { token } = await f.coordinator.preflight(request);
+    await assert.rejects(f.coordinator.apply({ token, release: true, clearStorage: true }), /operation-denied|invalid-input/);
+    assert.deepEqual(f.cleanup, []);
+  }
+});
+
+test('incomplete cleanup needs attention without reversing committed removal', async () => {
+  const f = fixture({ removal: true, warnings: ['capability:plugin-storage-incomplete'] });
+  f.checked.canClearStorage = true;
+  const { token } = await f.coordinator.preflight(request);
+  const result = await f.coordinator.apply({ token, release: true, clearStorage: true });
+  assert.equal(result.installation, 'committed');
+  assert.equal(result.phase, 'attention');
+  assert.equal(result.error, undefined);
+});
 
 test('preflight observes idle consumers without writing, stopping, restoring or acquiring a lock', async () => {
   const f = fixture();

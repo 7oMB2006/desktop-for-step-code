@@ -9,7 +9,7 @@
 .github-workspace .git-workbench-tabs { padding: 0; }
 .github-workspace .github-root-tabs { padding-inline: 14px; }
 .github-workspace .github-root-tabs > button { min-height: 44px; font-size: 14px; }
-.github-workspace .github-pulls.is-split { grid-template-columns: minmax(234px, 29%) minmax(0, 1fr); gap: 24px; align-items: start; }
+.github-workspace .github-pulls.is-split { grid-template-columns: clamp(234px, 29%, 320px) minmax(0, 1fr); gap: 24px; align-items: start; }
 .github-pulls.is-split > :is(.github-pr-list, .github-pr-detail) {
   max-height: max(320px, calc(100cqh - 96px));
   overflow: auto;
@@ -35,17 +35,6 @@
 .github-pr-entry:hover { background: var(--surface); }
 .github-pr-entry[aria-current] { background: color-mix(in srgb, var(--primary) 12%, var(--bg)); }
 .github-workspace :is(button, a):focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-@container github (min-width: 1030px) {
-  .github-pulls.is-split > :is(.github-pr-list, .github-pr-detail) { max-height: max(320px, calc(100cqh - 48px)); }
-  .github-workspace .github-repository { grid-template-columns: 164px minmax(0, 1fr); }
-  .github-workspace .github-root-tabs {
-    position: sticky; top: 0; align-self: start; display: grid; padding: 20px 12px;
-    border: 0; border-inline-end: 1px solid var(--border);
-  }
-  .github-workspace .github-root-tabs > button { gap: 10px; min-height: 38px; justify-content: flex-start; }
-  .github-workspace .github-root-tabs > button[aria-current] { background: var(--surface); font-weight: 600; }
-  .github-workspace .github-root-tabs > button[aria-current]::after { display: none; }
-}
 @container github (max-width: 600px) {
   .github-workspace > header { flex-wrap: wrap; padding: 10px 14px; gap: 6px; }
   .github-workspace .plugin-workspace-identity { flex: 1; }

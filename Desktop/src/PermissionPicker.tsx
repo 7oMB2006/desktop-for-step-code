@@ -18,6 +18,7 @@ interface Props {
   supported: boolean;
   preparing?: boolean;
   presetRestrictions?: Partial<Record<PermissionPreset, string>>;
+  descriptions?: Record<PermissionPreset, string>;
   onSelect: (preset: PermissionPreset) => Promise<unknown>;
   onReview?: () => void;
   launch?: LaunchState;
@@ -26,7 +27,7 @@ interface Props {
   onLaunch?: (mode: LaunchMode, enabled: boolean) => Promise<unknown>;
 }
 
-export function PermissionPicker({ preset, language, disabled, supported, preparing, presetRestrictions, onSelect, onReview,
+export function PermissionPicker({ preset, language, disabled, supported, preparing, presetRestrictions, descriptions, onSelect, onReview,
   launch = emptyLaunch(), launchSupported, busy, onLaunch }: Props) {
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
@@ -104,7 +105,7 @@ export function PermissionPicker({ preset, language, disabled, supported, prepar
           try { await onSelect(item.id); } finally { setPending(false); }
         }}>
           <Icon size={17}/>
-          <span className="permission-option"><strong>{zh ? item.zh : item.en}</strong><small>{restriction ?? (zh ? item.descriptionZh : item.descriptionEn)}</small></span>
+          <span className="permission-option"><strong>{zh ? item.zh : item.en}</strong><small>{restriction ?? descriptions?.[item.id] ?? (zh ? item.descriptionZh : item.descriptionEn)}</small></span>
           {item.id === preset && <Check size={15}/>}
         </button>;
       })}

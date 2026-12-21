@@ -7,7 +7,8 @@ import { MAX_GLOBAL_INSTRUCTIONS_LENGTH, type GlobalInstructions } from '../src/
 const CONTEXT_FILES = ['AGENTS.override.md', 'AGENTS.md', 'AGENTS.MD', 'CLAUDE.md', 'CLAUDE.MD'];
 export class GlobalInstructionsStore {
   private writes: Promise<unknown> = Promise.resolve();
-  constructor(private readonly agentDir: string) {}
+  constructor(private readonly agentDir: string, private readonly modules = false) {}
+  private get limit() { return this.modules ? 256_000 : MAX_GLOBAL_INSTRUCTIONS_LENGTH; }
 
   private async load() {
     try {
@@ -16,19 +17,19 @@ export class GlobalInstructionsStore {
     } catch (error: any) {
       if (error.code !== 'ENOENT') throw error;
     }
-    for (const name of CONTEXT_FILES) {
+    for (const name of this.modules ? ['instruction-modules.json'] : CONTEXT_FILES) {
       const path = join(this.agentDir, name);
       let info;
       try { info = await lstat(path); }
       catch (error: any) { if (error.code === 'ENOENT') continue; throw error; }
       if (info.isSymbolicLink() || !info.isFile()) throw new Error('GLOBAL_INSTRUCTIONS_UNAVAILABLE');
-      if (info.size > MAX_GLOBAL_INSTRUCTIONS_LENGTH * 4 + 3) throw new Error('GLOBAL_INSTRUCTIONS_TOO_LARGE');
+      if (info.size > this.limit * 4 + 3) throw new Error('GLOBAL_INSTRUCTIONS_TOO_LARGE');
       const bytes = await readFile(path);
       const content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       const revision = createHash('sha256').update(name).update('\0').update(bytes).digest('hex');
       return { path, content, revision };
     }
-    return { path: join(this.agentDir, 'AGENTS.md'), content: '', revision: 'missing' };
+    return { path: join(this.agentDir, this.modules ? 'instruction-modules.json' : 'AGENTS.md'), content: '', revision: 'missing' };
   }
 
   async read(): Promise<GlobalInstructions> {
@@ -39,7 +40,7 @@ export class GlobalInstructionsStore {
   save(content: unknown, revision: unknown): Promise<GlobalInstructions> {
     if (typeof content !== 'string' || content.includes('\0') || typeof revision !== 'string' || revision.length > 100)
       return Promise.reject(new Error('GLOBAL_INSTRUCTIONS_INVALID'));
-    if (content.length > MAX_GLOBAL_INSTRUCTIONS_LENGTH)
+    if (content.length > this.limit)
       return Promise.reject(new Error('GLOBAL_INSTRUCTIONS_TOO_LARGE'));
     const write = this.writes.catch(() => {}).then(async () => {
       const current = await this.load();

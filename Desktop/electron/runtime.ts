@@ -108,7 +108,7 @@ export class RpcProcess {
   private stderr = '';
   private pending = new Map<string, { resolve: (data: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   get hasPendingRequests() { return this.pending.size > 0; }
-  constructor(private event: (value: any) => void, private maxRecordChars?: number, private containTree = false) {}
+  constructor(private event: (value: any) => void, private maxRecordChars?: number, private containTree: boolean | string = false) {}
   start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args: string[] = []) {
     if (this.child || this.stopping || this.terminationHelper || this.managementStopError) throw new Error('Runtime already started or still stopping');
     this.disconnected = false;
@@ -116,7 +116,8 @@ export class RpcProcess {
     this.stderr = '';
     this.runtimePid = undefined;
     this.job = this.containTree && process.platform === 'win32'
-      ? { name: `Local\\DFSC-${randomUUID()}`, script: resolve(dirname(entry), '../../../windows-runtime-job.ps1') } : undefined;
+      ? { name: `Local\\DFSC-${randomUUID()}`, script: typeof this.containTree === 'string'
+        ? this.containTree : resolve(dirname(entry), '../../../windows-runtime-job.ps1') } : undefined;
     const executable = this.job ? powershell() : node;
     const launchArgs = this.job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', this.job.script, '-Spec', Buffer.from(JSON.stringify({ job: this.job.name, node,
@@ -199,8 +200,11 @@ export class RpcProcess {
     });
   }
   respond(value: Record<string, unknown>) {
+    this.sendRecord({ ...value, type: 'extension_ui_response' });
+  }
+  sendRecord(value: Record<string, unknown>) {
     if (this.disconnected || !this.child?.stdin.writable) throw new Error('Runtime is not connected');
-    this.child.stdin.write(JSON.stringify({ ...value, type: 'extension_ui_response' }) + '\n');
+    this.child.stdin.write(JSON.stringify(value) + '\n');
   }
   hookDecision(id: string, decision: object) {
     if (this.disconnected || !this.child?.stdin.writable) throw new Error('Runtime is not connected');

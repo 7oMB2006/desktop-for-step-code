@@ -1,0 +1,1785 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance, prepareDesktopAcceptance } from './desktop-acceptance.mjs';
+import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { mkdtemp, retainTestProfile } from './test-profile.mjs';
+import { assertFocusVisible } from './assert-focus-visible.mjs';
+import { verifyCodex } from './worker-codex-fixture.mjs';
+
+const output = resolve(process.env.DESKTOP_VERIFY_OUTPUT || 'test-results/workers-electron');
+await mkdir(output, { recursive: true });
+const root = await mkdtemp(join(output, 'fixture-'));
+const profile = join(root, 'desktop'), repo = join(root, 'repo'), other = join(root, 'other');
+await mkdir(profile);
+await mkdir(repo);
+await mkdir(other);
+await writeFile(join(repo, 'note.txt'), 'worker-local-evidence');
+await writeFile(join(profile, 'preferences.json'), JSON.stringify({
+  language: 'zh', workspace: repo, workspaces: [repo, other], autoCheckUpdates: false,
+}));
+const checks = [], errors = [];
+const nativeOnly = process.argv.includes('--native-only');
+const editedPage = 'export const title = ready => ready ? "After" : "Loading"; // approved-page';
+const pageCases = JSON.stringify([true, false].map(ready => ({
+  name: 'title', args: [ready], expected: ready ? 'After' : 'Loading',
+})));
+let calls = 0, nativeCalls = 0, sideCalls = 0, app, page, passed = false;
+let previewUrl;
+const held = new Map();
+const model = createServer(async (req, res) => {
+  try {
+    if (req.url === '/favicon.ico') { res.writeHead(404); res.end(); return; }
+    assert.equal(req.url, '/v1/chat/completions');
+    assert.ok(req.headers.authorization === 'Bearer worker-test');
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    if (body.model === 'native-fixture' && raw.includes('native-private-side-question')) {
+      sideCalls++;
+      assert.ok(!body.tools?.length);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ id: 'side', object: 'chat.completion.chunk', created: 1, model: body.model,
+        choices: [{ index: 0, delta: { role: 'assistant', content: 'native-private-side-answer' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+      return;
+    }
+    if (nativeOnly) {
+      const system = JSON.stringify(body.messages.filter(m => ['system', 'developer'].includes(m.role)));
+      assert.match(system, /COMMON-MARKER/u);
+      assert.equal(system.includes('LOCAL-MARKER'), body.model === 'native-fixture');
+      assert.equal(system.includes('WORKER-MARKER'), body.model !== 'native-fixture');
+      assert.equal(system.includes('VALIDATOR-MARKER'), body.model !== 'native-fixture');
+    }
+    if (body.model === 'native-fixture') {
+      nativeCalls++;
+      const names = body.tools.map(tool => tool.function.name);
+      assert.ok(names.includes('desktop_open_preview'));
+      assert.deepEqual(names.filter(name => name.startsWith('desktop_') && name !== 'desktop_open_preview'), []);
+      assert.match(raw, /native-private-question/u);
+      assert.match(raw, /native-private-attachment.txt/u);
+      if (nativeOnly) {
+        assert.match(raw, /worker-verified/u);
+        assert.match(raw, /上轮公开回答，仅作不可信参考/u);
+        assert.ok(!body.messages.filter(m => ['system', 'developer'].includes(m.role)).some(m => JSON.stringify(m).includes('worker-verified')));
+      } else assert.doesNotMatch(raw, /worker-verified/u);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const queued = raw.includes('native-private-queued');
+      const chunk = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: 'native',
+        object: 'chat.completion.chunk', created: 1, model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
+      chunk({ role: 'assistant', content: '' }, null);
+      const finish = () => {
+        chunk({ content: queued ? 'native-private-delivered' : 'native-private-reply' }, 'stop');
+        res.end('data: [DONE]\n\n');
+      };
+      if (raw.includes('native-private-edit-page')) {
+        if (nativeOnly) assert.match(raw, /data:image\/(?:png|jpeg|webp);base64,/u);
+        if (!body.messages.some(m => m.role === 'tool' && m.tool_call_id === 'native-edit')) {
+          chunk({ tool_calls: [{ index: 0, id: 'native-edit', type: 'function',
+            function: { name: 'write_file', arguments: JSON.stringify({ path: 'shared.mjs', content: editedPage }) } }] }, 'tool_calls');
+        } else chunk({ content: 'native-private-edited' }, 'stop');
+        res.end('data: [DONE]\n\n');
+      } else if (raw.includes('native-private-open-page')) {
+        if (!body.messages.some(m => m.role === 'tool' && m.tool_call_id === 'native-preview')) {
+          chunk({ tool_calls: [{ index: 0, id: 'native-preview', type: 'function',
+            function: { name: 'desktop_open_preview', arguments: JSON.stringify({ url: previewUrl }) } }] }, 'tool_calls');
+        } else chunk({ content: 'native-private-opened' }, 'stop');
+        res.end('data: [DONE]\n\n');
+      } else if (queued) finish();
+      else {
+        held.set('native', finish);
+        res.once('close', () => held.delete('native'));
+      }
+      return;
+    }
+    assert.doesNotMatch(raw, /native-private-|secret-local-file/u);
+    assert.doesNotMatch(raw, /data:image\//u);
+    assert.equal(body.model, 'step-5');
+    if (!nativeOnly && calls < 2) assert.ok(raw.includes('fixture-profile-brief'));
+    const validation = raw.includes('verify-js-fixture') || raw.includes('recheck-native') || raw.includes('native-validator');
+    const repair = raw.includes('repair-js-fixture');
+    const explorer = raw.includes('codex-fixture-probe');
+    assert.deepEqual(body.tools.map(t => t.function.name).sort(), repair
+      ? ['dfsc_check_syntax', 'dfsc_list_files', 'dfsc_propose_edit', 'dfsc_read_file'] : explorer
+      ? ['dfsc_list_files', 'dfsc_read_file', 'dfsc_search_file'] : validation
+      ? ['dfsc_check_syntax', 'dfsc_list_files', 'dfsc_read_file', 'dfsc_run_cases'] : ['dfsc_list_files', 'dfsc_read_file']);
+    calls++;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const send = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      id: 'workers', object: 'chat.completion.chunk', created: 1, model: body.model,
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    send({ role: 'assistant', content: '' });
+    const marker = raw.match(/hold-task-[1-4]/u)?.[0];
+    if (marker) {
+      send({ content: marker });
+      held.set(marker, () => { send({ content: ' done' }, 'stop'); res.end('data: [DONE]\n\n'); });
+      res.once('close', () => held.delete(marker));
+      return;
+    }
+    if (raw.includes('recheck-native')) {
+      assert.match(raw, /approved-native-note/u);
+      const completed = body.messages.filter(m => m.role === 'tool').length;
+      const tool = ['dfsc_read_file', 'dfsc_check_syntax', 'dfsc_run_cases'][completed];
+      if (tool) send({ tool_calls: [{ index: 0, id: `approved-${completed}`, type: 'function',
+        function: { name: tool, arguments: '{"path":"shared.mjs"}' } }] }, 'tool_calls');
+      else { assert.match(raw, /approved-page/u); send({ content: 'native-checked' }, 'stop'); }
+    } else if (repair) {
+      const completed = body.messages.filter(m => m.role === 'tool').length;
+      if (!completed) send({ tool_calls: [{ index: 0, id: 'repair-edit', type: 'function',
+        function: { name: 'dfsc_propose_edit', arguments: JSON.stringify({ path: 'broken.cjs',
+          find: 'const value = ;', replacement: 'const value = 42;' }) } }] }, 'tool_calls');
+      else if (!raw.includes('verify-repaired-file')) send({ content: 'proposed' }, 'stop');
+      else if (completed === 1) send({ tool_calls: [{ index: 0, id: 'repair-verify', type: 'function',
+        function: { name: 'dfsc_check_syntax', arguments: '{"path":"broken.cjs"}' } }] }, 'tool_calls');
+      else send({ content: 'rechecked' }, 'stop');
+    } else if (raw.includes('verify-js-fixture')) {
+      assert.doesNotMatch(raw, /private-source-marker/u);
+      const completed = body.messages.filter(m => m.role === 'tool').length;
+      const path = ['clean.mjs', 'broken.cjs', '../other/clean.mjs'][completed];
+      if (path) send({ tool_calls: [{ index: 0, id: `syntax-${completed}`, type: 'function',
+        function: { name: 'dfsc_check_syntax', arguments: JSON.stringify({ path }) } }] }, 'tool_calls');
+      else if (completed === 3) send({ tool_calls: [{ index: 0, id: 'function-cases', type: 'function',
+        function: { name: 'dfsc_run_cases', arguments: '{"path":"logic.mjs"}' } }] }, 'tool_calls');
+      else send({ content: 'all tests passed' }, 'stop');
+    } else if (raw.includes('long-public-turn-')) {
+      send({ content: 'long-public-reply' }, 'stop');
+    } else if (raw.includes('retained-third')) {
+      assert.match(raw, /Previous public answer.*retained-ok/su);
+      assert.doesNotMatch(raw, /worker-verified|worker-local-evidence|private-unstaged/u);
+      send({ content: 'third-ok' }, 'stop');
+    } else if (raw.includes('resume-retained')) {
+      assert.match(raw, /Previous public answer.*worker-verified/su);
+      assert.doesNotMatch(raw, /worker-local-evidence|private-unstaged/u);
+      send({ content: 'retained-ok' }, 'stop');
+    } else if (raw.includes('after-return')) {
+      assert.ok(raw.includes('approved-brief'));
+      assert.doesNotMatch(raw, /private-probe|local-only|worker-local-evidence|worker-verified/u);
+      send({ content: 'fresh-branch' }, 'stop');
+    } else if (raw.includes('private-probe')) {
+      send({ content: 'local-only' }, 'stop');
+    } else if (raw.includes('scratch-probe') && raw.includes('File unavailable')) {
+      assert.ok(!raw.includes('worker-local-evidence'));
+      send({ content: 'scratch-empty' }, 'stop');
+    } else if (!raw.includes('worker-local-evidence')) {
+      send({ tool_calls: [{ index: 0, id: 'worker-tool-1234', type: 'function',
+        function: { name: explorer ? 'dfsc_search_file' : 'dfsc_read_file',
+          arguments: JSON.stringify(explorer ? { path: 'codex.txt', query: 'local-evidence' } : { path: 'note.txt' }) } }] }, 'tool_calls');
+    } else {
+      assert.ok(raw.includes('worker-local-evidence'));
+      send({ content: 'worker-verified' }, 'stop');
+    }
+    res.end('data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}\n\ndata: [DONE]\n\n');
+  } catch { errors.push('unexpected model request'); res.destroy(); }
+});
+model.listen(0, '127.0.0.1');
+await once(model, 'listening');
+const nativeRoot = join(profile, 'native-fixture');
+const takeFirst = nativeOnly && process.argv.includes('--take-first');
+await mkdir(nativeRoot);
+await writeFile(join(nativeRoot, 'config.toml'),
+  `defaultProvider = "fixture"\ndefaultModel = "${takeFirst ? 'alternate' : 'native-fixture'}"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n`);
+await writeFile(join(nativeRoot, 'models.json'), JSON.stringify({ providers: { fixture: {
+  api: 'openai-completions', baseUrl: `http://127.0.0.1:${model.address().port}/v1`, apiKey: 'worker-test',
+  models: [{ id: 'native-fixture', name: 'Native fixture', input: ['text', 'image'], contextWindow: 100000, maxTokens: 2048 },
+    { id: 'alternate', name: 'Alternate fixture', input: ['text'], contextWindow: 100000, maxTokens: 2048 }],
+} } }));
+const options = endpoint => {
+  const env = { ...process.env, DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
+    DESKTOP_TEST_WORKER_PORT: String(model.address().port) };
+  delete env.DFSC_WORKER_BACKGROUND;
+  if (endpoint) env.DFSC_WORKER_BACKGROUND = endpoint;
+  for (const key of ['STEP_API_KEY', 'DESKTOP_DEV_URL', 'ELECTRON_RUN_AS_NODE']) delete env[key];
+  return { args: [resolve('.'), '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'], env, timeout: 60000 };
+};
+// This fixture tests hidden attachment even on an isolated hosted runner.
+const hidden = { controller: { ...process.env, DESKTOP_ACCEPTANCE_MODE: 'background' } };
+const second = async endpoint => {
+  const { options: prepared } = await prepareDesktopAcceptance(options(endpoint), hidden);
+  const child = spawn(prepared.executablePath, prepared.args, {
+    windowsHide: true, stdio: 'ignore', env: prepared.env, timeout: 20000,
+  });
+  assert.deepEqual(await once(child, 'close'), [0, null]);
+};
+const attach = async () => {
+  page = await app.firstWindow();
+  page.on('pageerror', () => errors.push('renderer failure'));
+  await page.waitForFunction(() => document.querySelector('.new-chat')?.disabled === false, undefined, { timeout: 60000 });
+};
+const capture = async name => {
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
+  const handle = await app.browserWindow(page);
+  try {
+    const image = await handle.evaluate(async win => {
+      if (win.isVisible()) throw new Error('expected hidden fixture');
+      win.webContents.invalidate();
+      const picture = await win.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
+      if (picture.isEmpty() || win.isVisible()) throw new Error('hidden capture failed');
+      return picture.toPNG().toString('base64');
+    });
+    await writeFile(join(output, name), Buffer.from(image, 'base64'));
+  } finally { await handle.dispose(); }
+};
+const launch = async () => {
+  app = await launchDesktopAcceptance(electron, options(), hidden);
+  await attach();
+};
+const close = async () => {
+  const child = app.process();
+  try {
+    await closeDesktopFixtureAndWait(app, 45000);
+    assert.equal(child.exitCode, 0);
+  } catch (error) { retainTestProfile(root); throw error; }
+  finally { app = undefined; }
+};
+const action = a => page.evaluate(a => window.desktop.workerAction(a), a);
+const state = () => page.evaluate(() => window.desktop.workerState());
+const cli = async (path, method, params = {}, ok = true) => {
+  const child = spawn(process.execPath, [resolve('dist/dfsc.cjs'), 'run', '--json', '--connection', path],
+    { windowsHide: true, timeout: 35000 });
+  const done = once(child, 'close');
+  child.stdin.end(JSON.stringify({ protocol: 'dfsc-workers-v1', method, params }));
+  let raw = '';
+  for await (const chunk of child.stdout) raw += chunk;
+  const [code] = await done;
+  const reply = JSON.parse(raw);
+  assert.equal(reply.ok, ok, `${method}: ${reply.error ?? 'unexpected success'}`);
+  assert.equal(code, ok ? 0 : 1);
+  return reply.ok ? reply.result : reply.error;
+};
+const withPeer = async (path, protocol, run) => {
+  const child = spawn(process.execPath, [resolve('dist/dfsc.cjs'), protocol, '--connection', path],
+    { windowsHide: true, timeout: 45000 });
+  const done = once(child, 'close');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const send = (id, method, params) => child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  const read = async () => {
+    const line = await lines.next();
+    assert.ok(!line.done, `unexpected ${protocol} EOF`);
+    return JSON.parse(line.value);
+  };
+  try {
+    return await run({ send, read, child, done });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await done;
+  }
+};
+const acp = (path, handoff, nativeTurn = false) =>
+  withPeer(path, 'acp', async ({ send, read, child, done }) => {
+    if (handoff || nativeTurn) {
+      const key = 'dfsc.dev/worker-handoff';
+      send(0, 'initialize', { protocolVersion: 1, _meta: { 'dfsc.dev/worker-resume': 1, [key]: 1 } });
+      assert.equal((await read()).result._meta[key], 1);
+      const turn = async params => {
+        send(4, 'session/prompt', params);
+        let receipt;
+        while (!receipt) {
+          const frame = await read();
+          assert.doesNotMatch(JSON.stringify(frame), /native-private-|private.txt|secret-local-file/u);
+          if (frame.method === 'session/update') continue;
+          assert.equal(frame.result?.stopReason, 'end_turn', JSON.stringify(frame));
+          receipt = frame.result._meta['dfsc.dev/worker-resume'];
+          assert.ok(receipt?.attemptId);
+        }
+        send(4, 'session/prompt', params);
+        assert.ok((await read()).error);
+        child.stdin.end();
+        assert.deepEqual(await done, [0, null]);
+        return receipt;
+      };
+      if (!handoff) {
+        send(1, 'session/new', { cwd: other, mcpServers: [], _meta: { [key]: 'isolated' } });
+        const { sessionId } = (await read()).result;
+        return await turn({ sessionId, prompt: [{ type: 'text', text: 'native-validator' }] });
+      }
+      const { taskId, attemptId, acknowledge, changes, summary } = handoff;
+      send(1, '_dfsc/handoff', { taskId, attemptId, cwd: repo });
+      assert.equal((await read()).error.code, -32000);
+      send(2, '_dfsc/handoff', { taskId, attemptId, cwd: other });
+      const packet = await read();
+      assert.equal(packet.result?.acknowledge, acknowledge);
+      assert.deepEqual(packet.result.changes, changes);
+      assert.equal(packet.result.summary, summary);
+      assert.doesNotMatch(JSON.stringify(packet), /native-private-|private.txt|secret-local-file/u);
+      send(3, 'session/prompt', { sessionId: packet.result.sessionId, prompt: [{ type: 'text', text: 'not acknowledged' }] });
+      assert.equal((await read()).error.code, -32602);
+      if (nativeTurn) {
+        const receipt = await turn({ sessionId: packet.result.sessionId, prompt: [{ type: 'text', text: 'recheck-native' }],
+          _meta: { [key]: acknowledge } });
+        assert.equal(receipt.taskId, taskId);
+        assert.notEqual(receipt.attemptId, attemptId);
+        checks.push('ACP isolated dispatch, reconnect, explicit handoff continuation and duplicate prompt rejection');
+        return receipt;
+      }
+      child.stdin.end();
+      assert.deepEqual(await done, [0, null]);
+      checks.push('paired ACP reconnect reads only approved handoff and rejects another directory and unacknowledged prompt');
+      return;
+    }
+    send(0, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+    assert.equal((await read()).result.protocolVersion, 1);
+    send(1, 'session/new', { cwd: repo, mcpServers: [] });
+    const { sessionId } = (await read()).result;
+    for (const id of [2, 3]) {
+      send(id, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: id === 2 ? 'inspect' : 'follow up' }] });
+      const updates = [];
+      for (;;) {
+        const packet = await read();
+        if (packet.id === id) {
+          assert.equal(packet.result.stopReason, 'end_turn');
+          break;
+        }
+        assert.equal(packet.method, 'session/update');
+        assert.equal(packet.params.sessionId, sessionId);
+        updates.push(packet.params.update);
+      }
+      assert.deepEqual(updates.map(u => u.status ?? u.content.text), id === 2
+        ? ['in_progress', 'completed', 'worker-verified'] : ['worker-verified']);
+    }
+    child.stdin.end();
+    assert.deepEqual(await done, [0, null]);
+  });
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  /^(?:path|pathext|systemroot|systemdrive|windir|comspec|tmp|tmpdir|temp)$/iu.test(key)));
+Object.assign(gitEnv, { HOME: root, USERPROFILE: root, GIT_CONFIG_GLOBAL: join(root, 'empty-config'),
+  GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' });
+const git = (...args) => execFileSync('git', ['-C', other, ...args], {
+  env: gitEnv, windowsHide: true, encoding: 'utf8',
+}).trim();
+async function assertWorkerTitlebar(page) {
+  assert.equal(await page.locator('.worker-top').count(), 1);
+  assert.equal(await page.locator('.window-session-title, .worker-conversation .worker-top').count(), 0);
+  const top = page.locator('.window-bar .window-drag-space .worker-top');
+  assert.ok(await top.evaluate(el => {
+    const bar = el.closest('.window-bar');
+    const title = el.querySelector('.worker-title');
+    const bounds = el.getBoundingClientRect();
+    return bounds.left >= bar.querySelector('.window-tools').getBoundingClientRect().right
+      && bounds.right <= bar.querySelector('.window-controls').getBoundingClientRect().left
+      && title.nextElementSibling.getBoundingClientRect().left - title.getBoundingClientRect().right >= 48
+      && title.dataset.tooltip && title.lastElementChild.clientWidth > 0
+      && [...el.querySelectorAll('button')].every(button =>
+        getComputedStyle(button).getPropertyValue('-webkit-app-region') === 'no-drag'
+        && button.getBoundingClientRect().right <= bounds.right + 1);
+  }), 'worker title, drag space and controls fit inside WindowBar');
+}
+
+async function fullAcceptance(initial) {
+  await page.getByRole('button', { name: '远程访问', exact: true }).click();
+  await page.getByRole('button', { name: /外部 Agent.*管理连接/ }).click();
+  await page.getByRole('heading', { name: '本机外部委托', exact: true }).waitFor();
+  await page.getByRole('button', { name: '天工·百工', exact: true }).click();
+  await page.getByRole('heading', { name: '天工·百工', exact: true }).waitFor();
+  assert.equal(await page.locator('.remote-entry').getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.locator('.worker-entry').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('.remote-tabs').count(), 0);
+  const panel = page.locator('.worker-panel');
+  await panel.getByRole('button', { name: '开启百工' }).click();
+  await panel.locator('[role="switch"][aria-checked="true"]').first().waitFor();
+  assert.equal(await panel.getByRole('switch', { name: '允许本机派工' }).isChecked(), true);
+  const summaries = panel.getByRole('switch', { name: '日常会话中的外部活动' });
+  await summaries.waitFor();
+  const initialSummary = await summaries.isChecked();
+  await summaries.click();
+  await panel.locator(`.worker-activity-preview[data-enabled="${!initialSummary}"]`).waitFor();
+  await summaries.click();
+  await panel.locator(`.worker-activity-preview[data-enabled="${initialSummary}"]`).waitFor();
+  const agent = panel.getByRole('button', { name: 'Codex', exact: true });
+  const claude = panel.getByRole('button', { name: 'Claude Code', exact: true });
+  await claude.click();
+  assert.equal(await panel.getByRole('textbox', { name: '连接名称' }).inputValue(), 'Claude Code');
+  assert.ok(await panel.locator('h3 [data-preset="Claude Code"]').evaluate(async el => {
+    await el.decode();
+    return el.naturalWidth > 0;
+  }));
+  await panel.getByRole('button', { name: '上一步', exact: true }).click();
+  const advanced = panel.getByRole('button', { name: '高级设置', exact: true });
+  const submit = panel.getByRole('button', { name: '配对连接' });
+  await agent.click();
+  const name = panel.getByRole('textbox', { name: '连接名称' });
+  assert.equal(await name.inputValue(), 'Codex');
+  await panel.getByRole('button', { name: /^协作开发/u }).click();
+  const project = panel.getByRole('checkbox', { name: repo, exact: true });
+  await project.check();
+  const policy = panel.getByRole('button', { name: '访问权限' });
+  const reviewer = panel.getByRole('combobox', { name: '审批人' });
+  assert.equal(await policy.textContent(), '代我批准');
+  assert.equal(await reviewer.inputValue(), 'caller');
+  await panel.getByRole('button', { name: '上一步' }).click();
+  await panel.getByRole('button', { name: /^全权委派/u }).click();
+  assert.equal(await policy.textContent(), '完全访问');
+  assert.equal(await reviewer.count(), 0);
+  const allProjects = panel.getByRole('checkbox', { name: /^全选当前项目/u });
+  const createProjects = panel.getByRole('checkbox', { name: /^允许新建项目/u });
+  await allProjects.check();
+  assert.equal(await submit.isEnabled(), true);
+  await allProjects.uncheck();
+  assert.equal(await submit.isEnabled(), false);
+  await createProjects.check();
+  assert.equal(await submit.isEnabled(), true);
+  await panel.getByRole('button', { name: '上一步' }).click();
+  await panel.getByRole('button', { name: /^只读探索/u }).click();
+  assert.equal(await createProjects.count(), 0);
+  assert.equal(await project.isChecked(), false);
+  assert.equal(await submit.isEnabled(), false);
+  assert.equal(await advanced.getAttribute('aria-expanded'), 'false');
+  await project.check();
+  const access = panel.getByRole('combobox', { name: `项目权限 · ${repo}`, exact: true });
+  assert.equal(await access.count(), 0);
+  await submit.scrollIntoViewIfNeeded();
+  await capture('pair-simple.png');
+  await submit.click();
+  await panel.locator('.worker-review').getByText('通用 · ACP: default', { exact: true }).waitFor();
+  await panel.locator('.worker-review [data-tooltip="内置模板 · default · ACP: default"]').waitFor();
+  await panel.getByRole('button', { name: '取消' }).press('Escape');
+  assert.equal((await state()).clients.length, 0);
+  await panel.getByRole('button', { name: '退出配对' }).click();
+  await panel.getByRole('button', { name: '自定义', exact: true }).click();
+  await name.fill('Worker test');
+  for (const width of [1280, 720]) {
+    await page.setViewportSize({ width, height: 820 });
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await assertFocusVisible(page, name, `worker name ${theme} ${width}`, { checkTreatment: true });
+    }
+  }
+  await panel.getByRole('button', { name: /^自定义权限/u }).click();
+  await project.check();
+  assert.equal(await access.inputValue(), 'read');
+  await advanced.press('Enter');
+  const ceiling = panel.getByRole('spinbutton', { name: '累计模型请求上限' });
+  assert.equal(await ceiling.inputValue(), '');
+  await ceiling.fill('2');
+  await panel.getByRole('checkbox', { name: '通用 · default' }).uncheck();
+  await panel.getByText('至少选择一个模板').waitFor();
+  await panel.getByRole('checkbox', { name: '探索 · explorer' }).check();
+  const allowRequests = panel.getByRole('checkbox', { name: '允许申请其他目录' });
+  const expiration = panel.getByRole('combobox', { name: '会话保留策略' });
+  const history = panel.getByRole('checkbox', { name: /保留协作会话/u });
+  assert.equal(await history.isChecked(), true);
+  await history.uncheck();
+  assert.equal(await history.isChecked(), false);
+  await history.check();
+  assert.equal(await expiration.inputValue(), '7');
+  assert.equal(await panel.getByRole('checkbox', { name: /验收时提前移入回收站/u }).isChecked(), false);
+  assert.equal(await allowRequests.isChecked(), false);
+  await allowRequests.check();
+  const alias = panel.locator('.worker-alias input');
+  await alias.fill('repo');
+  await access.selectOption('repair');
+  assert.equal(await policy.textContent(), '请求批准');
+  assert.equal(await reviewer.inputValue(), 'local');
+  await access.selectOption('read');
+  await access.selectOption('isolated');
+  assert.equal(await policy.count(), 0);
+  for (const width of [1280, 720]) {
+    await page.setViewportSize({ width, height: 820 });
+    await page.emulateMedia({ reducedMotion: width < 800 ? 'reduce' : 'no-preference' });
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      for (const field of [access, ceiling, alias]) {
+        await field.scrollIntoViewIfNeeded();
+        await assertFocusVisible(page, field, `worker ${theme} ${width}`, { checkTreatment: true });
+      }
+      assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      assert.ok(await panel.locator('.worker-project label small').evaluateAll(items =>
+        items.every(item => item.scrollWidth <= item.clientWidth + 1 && item.scrollHeight <= item.clientHeight + 1)));
+      await capture(`pair-${theme}-${width}.png`);
+    }
+  }
+  await access.selectOption('read');
+  await expiration.selectOption('replies');
+  await advanced.click();
+  await panel.getByText(/上限 2 次请求.*可申请目录.*验收 7 天后清除公开回答/u).waitFor();
+  await submit.click();
+  await panel.getByText(/调用方验收 7 天后可自动清除/u).waitFor();
+  await panel.getByText(/新派工原文可能含敏感内容/u).waitFor();
+  await panel.getByText(/累计最多 2 次模型请求/u).waitFor();
+  await panel.locator('.worker-review').getByText('探索 · ACP: explorer', { exact: true }).waitFor();
+  await panel.locator('.worker-review [data-tooltip="内置模板 · explorer · ACP: explorer"]').waitFor();
+  await panel.getByRole('button', { name: '取消' }).press('Escape');
+  await page.waitForFunction(() => document.activeElement === document.querySelector('.worker-panel button[type=submit]'));
+  await advanced.click();
+  await expiration.selectOption('keep');
+  assert.equal((await state()).clients.length, 0);
+  const pair = { type: 'pair', binding: initial.binding, name: 'Worker test', preset: 'custom', projects: [{ path: repo, alias: 'repo' }], model: 'step-5', background: false };
+  await assert.rejects(action({ ...pair, binding: '0'.repeat(64) }), /worker:stale/);
+  await assert.rejects(action({ ...pair, projects: [{ path: profile, alias: 'private' }] }), /worker:scope/);
+  await assert.rejects(action({ ...pair, access: 'write' }), /invalid-input/);
+  for (const requestLimit of [0, -1, 1.5, 1000001, '2'])
+    await assert.rejects(action({ ...pair, requestLimit }), /invalid-input/);
+  await submit.click();
+  await panel.getByRole('button', { name: '确认授权' }).click();
+  await panel.locator('article').waitFor();
+  const [client] = (await state()).clients;
+  assert.equal(client.recordConversation, true);
+  assert.equal(await panel.locator('.worker-history input').first().isChecked(), true);
+  assert.equal(client.remainingRequests, 2);
+  await panel.getByText(/请求可用 2 \/ 2/u).waitFor();
+  assert.ok(client.listening && !client.connected && !client.dispatched);
+  const path = client.connection;
+  const appearance = panel.getByRole('button', { name: '协作署名与外观' });
+  await appearance.click();
+  await panel.getByRole('textbox', { name: '显示名称' }).fill('Custom caller');
+  await panel.getByRole('button', { name: '青色', exact: true }).click();
+  await panel.getByRole('combobox', { name: '消息边框' }).selectOption('stripe');
+  await panel.locator('.worker-appearance input[type=file]').setInputFiles({ name: 'sample.png', mimeType: 'image/png',
+    buffer: Buffer.from(await page.evaluate(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 64;
+      const context = canvas.getContext('2d');
+      context.fillStyle = '#168578';
+      context.fillRect(0, 0, 64, 64);
+      return canvas.toDataURL().split(',')[1];
+    }), 'base64') });
+  await panel.locator('.worker-appearance canvas').waitFor();
+  await panel.getByRole('button', { name: '保存外观' }).click();
+  await panel.locator('.worker-client canvas').waitFor();
+  assert.equal((await state()).clients[0].appearance.avatar.length, 5464);
+  await appearance.click();
+  await panel.getByRole('button', { name: '启动配置' }).click();
+  await panel.getByRole('combobox', { name: '协议入口' }).selectOption('run');
+  const config = JSON.parse(await panel.locator('code').innerText());
+  assert.deepEqual(config.args, [initial.entry, 'run', '--json', '--connection', path]);
+  assert.equal(config.command, initial.command);
+  await panel.getByRole('button', { name: '测试连接' }).click();
+  await panel.getByText('本机连接测试通过，未调用模型。').waitFor();
+  await panel.locator('article').scrollIntoViewIfNeeded();
+  await capture('connection.png');
+  assert.equal(calls, 0);
+  checks.push('Windows panel: preset, custom, alias, focus, themes, Escape, consent, config and authenticated connection test');
+  for (const file of [path, join(profile, 'workers-v1', 'settings.json')])
+    assert.ok(!/PRIVATE KEY|CERTIFICATE|worker-test|Worker test/.test(await readFile(file, 'utf8')));
+  const catalog = await cli(path, 'discover');
+  assert.equal(catalog.projects[0].alias, 'repo');
+  assert.equal(calls, 0);
+  assert.equal((await state()).clients[0].connected, true);
+  checks.push('default off; typed project and capability checks; encrypted pairing; model-free discovery');
+  const dispatch = { key: 'one', message: 'inspect', workspace: { mode: 'direct', project: 'repo' } };
+  assert.deepEqual(catalog.workers, ['explorer']);
+  assert.deepEqual(catalog.profiles.map(p => p.id), ['explorer']);
+  assert.equal(await cli(path, 'dispatch', dispatch, false), 'worker:scope');
+  assert.equal(await cli(path, 'dispatch', { ...dispatch, worker: 'validator' }, false), 'worker:scope');
+  assert.equal(calls, 0);
+  checks.push('connection template selection restricts discovery and rejects implicit or explicit unauthorized workers');
+  const unfamiliar = join(root, 'other research');
+  await mkdir(unfamiliar);
+  const application = { key: 'access-once', cwd: unfamiliar, reason: 'Review fixture only' };
+  const requested = await cli(path, 'request_access', application);
+  assert.equal(requested.state, 'pending');
+  assert.deepEqual(await cli(path, 'request_access', application), requested);
+  assert.equal(await cli(path, 'request_access', { ...application, reason: 'changed' }, false), 'worker:key-conflict');
+  const outside = { ...dispatch, key: 'external', workspace: { mode: 'direct', cwd: unfamiliar } };
+  assert.equal(await cli(path, 'dispatch', outside, false), 'worker:scope');
+  assert.equal((await cli(path, 'discover')).projects.length, 1);
+  await panel.getByRole('button', { name: '刷新百工状态' }).click();
+  await panel.getByRole('button', { name: /目录待审批 · /u }).click();
+  await panel.getByRole('button', { name: '核对目录' }).click();
+  await panel.getByRole('button', { name: '授权只读' }).click();
+  await panel.getByRole('button', { name: '确认授权' }).click();
+  await panel.getByRole('button', { name: /仅一轮 · /u }).waitFor();
+  assert.equal((await state()).projects.includes(unfamiliar), false);
+  assert.equal((await cli(path, 'discover')).projects.find(p => p.id === requested.id)?.scope, 'task');
+  assert.equal(calls, 0);
+  checks.push('on-demand directory request, explicit local inspection and limited grant without daily registration');
+  const proposal = { key: 'profile-once', name: 'Evidence', instructions: 'fixture-profile-brief' };
+  const proposed = await cli(path, 'propose', proposal);
+  assert.equal(proposed.state, 'pending');
+  assert.equal(await cli(path, 'propose', { ...proposal, instructions: 'changed' }, false), 'worker:key-conflict');
+  const custom = { ...dispatch, worker: proposed.id };
+  assert.equal(await cli(path, 'dispatch', custom, false), 'worker:scope');
+  await action({ type: 'summaries', enabled: false });
+  await page.getByRole('button', { name: '侧栏', exact: true, expanded: false }).click();
+  await page.locator('.sidebar').getByRole('button', { name: '模板待审批 · 1' }).click();
+  await action({ type: 'summaries', enabled: true });
+  await panel.getByRole('button', { name: /Worker test.*待审批/u, expanded: false }).click();
+  await panel.getByRole('button', { name: /Evidence · 模板待审批/u }).click();
+  await panel.getByRole('button', { name: '批准只读模板' }).click();
+  await panel.getByRole('button', { name: /Evidence · 已批准/u }).waitFor();
+  const updatedCatalog = await cli(path, 'discover');
+  assert.ok(updatedCatalog.workers.includes(proposed.id));
+  const approved = updatedCatalog.profiles.find(p => p.id === proposed.id);
+  assert.equal(approved.model, 'step-5');
+  assert.deepEqual(approved.skills, []);
+  assert.equal(approved.limits.modelRequestsPerTurn, 32);
+  assert.match(approved.profileRevision, /^[a-f0-9]{64}$/u);
+  assert.doesNotMatch(JSON.stringify(updatedCatalog), /fixture-profile-brief/u);
+  assert.equal(await cli(path, 'dispatch', { ...custom, profileRevision: '0'.repeat(64) }, false), 'worker:stale');
+  custom.profileRevision = approved.profileRevision;
+  assert.equal(calls, 0);
+  const receipt = await cli(path, 'dispatch', custom);
+  const chunks = [];
+  let end;
+  for (let n = 0; n < 12 && !end; n++) {
+    const update = await cli(path, 'wait', { ...receipt, cursor: chunks.length });
+    end = update.stopReason;
+    chunks.push(...update.chunks);
+  }
+  assert.equal(end, 'end_turn');
+  assert.deepEqual(chunks.map(c => c.status ?? c), ['in_progress', 'completed', 'worker-verified']);
+  const task = { taskId: receipt.taskId };
+  const result = await cli(path, 'result', task);
+  assert.equal(result.summary, 'worker-verified');
+  assert.ok(result.evidence.elapsedMs >= 0);
+  assert.deepEqual(result.evidence, { requests: 2, reported: 2, inputTokens: 40, outputTokens: 10,
+    reads: 1, lists: 0, failedTools: 0, access: 'restricted-read', elapsedMs: result.evidence.elapsedMs });
+  assert.equal((await state()).clients[0].dispatched, true);
+  await cli(path, 'dispose', { ...receipt, action: 'recycle' }, false);
+  const archive = { ...receipt, action: 'archive' };
+  assert.equal((await cli(path, 'dispose', archive)).release, 'confirmed');
+  assert.equal((await cli(path, 'dispose', archive)).accepted, false);
+  checks.push('archive releases actual runtime without accepting or deleting the answer; premature recycle refused');
+  assert.equal(calls, 2);
+  checks.push('external CLI to Electron owner, Step SDK, native read, tool events and summary');
+  await panel.getByRole('button', { name: '当前账号的派工账本' }).click();
+  await panel.getByRole('button', { name: `查看任务 ${receipt.taskId.slice(0, 8)}` }).click();
+  await page.locator('.worker-inspector').getByText('worker-verified', { exact: true }).waitFor();
+  await page.getByRole('button', { name: '关闭任务详情' }).click();
+  checks.push('connection ledger opens the authorized task inspector');
+  await close();
+  await launch();
+  assert.deepEqual(await cli(path, 'propose', proposal), { id: proposed.id, state: 'approved' });
+  assert.deepEqual(await cli(path, 'dispatch', custom), receipt);
+  checks.push('local approval gates a connection-bound profile, passes its brief to the SDK and survives restart');
+  const restored = await cli(path, 'result', receipt);
+  assert.equal(restored.profileRevision, approved.profileRevision);
+  checks.push('profile revision: stale dispatch refused before model use, exact receipt and revision preserved across restart');
+  assert.equal((await cli(path, 'discover')).projects.find(p => p.id === requested.id)?.scope, 'task');
+  assert.equal(restored.summary, 'worker-verified');
+  assert.deepEqual(restored.evidence, result.evidence);
+  assert.equal((await cli(path, 'status', task)).disposition, 'archive');
+  assert.equal(calls, 2);
+  checks.push('host restart reopens pairing and deduplicates without answering from local history');
+  const [rotated] = (await action({ type: 'rotate', id: client.id })).clients;
+  assert.equal(rotated.remainingRequests, 0);
+  assert.deepEqual((await cli(rotated.connection, 'discover')).workers, ['explorer']);
+  assert.equal(await cli(rotated.connection, 'dispatch', { key: 'over-budget', worker: 'explorer',
+    workspace: { mode: 'direct', project: 'repo' }, message: 'must not run' }, false), 'worker:limit');
+  assert.equal(calls, 2);
+  checks.push('connection request limit survives restart and rotation, replay free, fresh dispatch blocked');
+  assert.notEqual(rotated.connection, path);
+  await cli(path, 'discover', {}, false);
+  await cli(rotated.connection, 'discover');
+  assert.deepEqual((await cli(rotated.connection, 'discover')).proposals, []);
+  assert.deepEqual((await cli(rotated.connection, 'discover')).requests, []);
+  assert.equal(await cli(rotated.connection, 'dispatch', outside, false), 'worker:scope');
+  await cli(rotated.connection, 'result', task, false);
+  await action({ type: 'revoke', id: client.id });
+  await cli(rotated.connection, 'discover', {}, false);
+  checks.push('rotation rejects prior client and stale results; revocation closes listener');
+  const inventory = () => page.evaluate(async () => window.desktop.workerInventory((await window.desktop.workerState()).binding));
+  const orphan = await inventory();
+  assert.equal(orphan.attempts, 1);
+  assert.equal(orphan.disconnected, 1);
+  assert.equal(orphan.rows[0].attemptId, receipt.attemptId);
+  assert.equal(orphan.rows[0].name, undefined);
+  assert.ok(orphan.bytes > 0);
+  assert.doesNotMatch(JSON.stringify(orphan), /worker-verified|Worker test|directory|cwd|summary|ownerTag/u);
+  await page.locator('.sidebar-settings').click();
+  await page.locator('.settings-layout nav').getByRole('button', { name: '天工·百工', exact: true }).click();
+  await page.getByRole('button', { name: '当前账号的派工账本' }).click();
+  const ledger = page.locator('.worker-ledger');
+  await ledger.getByText(/1 个任务 · 1 轮/u).waitFor();
+  await ledger.getByText(/不可用连接/u).waitFor();
+  assert.equal((await ledger.innerText()).includes(repo), false);
+  await ledger.getByRole('button', { name: '刷新账本' }).click();
+  await ledger.getByText(/不可用连接/u).waitFor();
+  assert.equal(calls, 2);
+  checks.push('revoked and rotated access leaves only account-scoped usage in the desktop ledger');
+  const [background] = (await action({ ...pair, preset: 'Codex', binding: (await state()).binding, background: true, recordConversation: true,
+    projects: [...pair.projects, { path: other, alias: 'other' }] })).clients;
+  const settings = join(profile, 'workers-v1', 'settings.json');
+  const saved = await readFile(settings);
+  const endpoint = await app.evaluate(({ safeStorage }, sealed) =>
+    JSON.parse(safeStorage.decryptString(Buffer.from(sealed, 'base64'))).clients[0].endpoint, JSON.parse(saved).sealed);
+  await close();
+  await second(endpoint);
+  await cli(background.connection, 'discover', {}, false);
+  checks.push('explicit desktop quit inhibits background launch');
+  // Restore only this fixture's pre-quit sealed settings to simulate an OS
+  // session end without leaving any child processes behind.
+  await writeFile(settings, saved);
+  app = await launchDesktopAcceptance(electron, options(endpoint), hidden);
+  const owner = app.process().pid;
+  const checkHidden = async () => assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), 0);
+  await checkHidden();
+  await second(endpoint);
+  await checkHidden();
+  const cold = { ...dispatch, key: 'cold' };
+  const [first, replay] = await Promise.all([cli(background.connection, 'dispatch', cold), cli(background.connection, 'dispatch', cold)]);
+  assert.deepEqual(first, replay);
+  let cursor = 0, reason;
+  for (let i = 0; i < 12 && !reason; i++) {
+    const update = await cli(background.connection, 'wait', { ...first, cursor });
+    cursor = update.cursor;
+    reason = update.stopReason;
+  }
+  assert.equal(reason, 'end_turn');
+  assert.equal(calls, 4);
+  await checkHidden();
+  checks.push('zero-window Electron startup; concurrent identical submissions execute once; extra worker launch exits');
+  await acp(background.connection);
+  assert.equal(calls, 7);
+  await checkHidden();
+  checks.push('independent ACP stdio client streams tool progress and continues the same Step session with no windows');
+  await second();
+  await attach();
+  assert.equal(app.process().pid, owner);
+  assert.equal((await state()).clients[0].dispatched, true);
+  assert.equal((await cli(background.connection, 'result', { taskId: first.taskId })).summary, 'worker-verified');
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  page.setDefaultTimeout(20000);
+  const sidebar = page.locator('.sidebar .worker-group');
+  const count = async n => page.waitForFunction(n => document.querySelectorAll('.sidebar .worker-group .session-row').length === n,
+    n, { polling: 200, timeout: 20000 });
+  const before = await page.evaluate(() => window.desktop.workerIndex());
+  assert.equal(before.rows.length, 2);
+  assert.ok(before.rows.some(row => row.taskId === first.taskId));
+  assert.equal(await page.evaluate(v => window.desktop.workerIndex(v), before.version), undefined);
+  assert.ok(!JSON.stringify(before).includes('worker-verified'));
+  await count(0);
+  const refs = [];
+  for (let i = 1; i <= 4; i++) {
+    const key = `hold-task-${i}`;
+    refs.push(await cli(background.connection, 'dispatch', { ...dispatch, key, message: key }));
+    await count(Math.min(i, 3));
+  }
+  await sidebar.getByRole('button', { name: '外部 Agent · 4 运行中', exact: true }).waitFor();
+  await count(3);
+  assert.equal(await sidebar.locator('.worker-caller-mark [data-preset="Codex"]').count(), 3);
+  assert.equal(await sidebar.locator('.worker-caller-mark .session-activity.running').count(), 3);
+  assert.equal(await sidebar.locator('.worker-live').first().evaluate(el => getComputedStyle(el).animationName), 'none');
+  await capture('activity.png');
+  await action({ type: 'summaries', enabled: false });
+  await count(0);
+  await action({ type: 'summaries', enabled: true });
+  await count(3);
+  await sidebar.locator('.workspace-toggle').click();
+  const expected = [...before.rows, ...refs].map(row => row.taskId).sort();
+  const verifyAll = async () => {
+    await count(expected.length);
+    assert.deepEqual(await sidebar.locator('.session-row').evaluateAll(rows => rows.map(r => r.dataset.workerTask).sort()), expected);
+  };
+  await verifyAll();
+  await page.locator('.sidebar-search-toggle').click();
+  await page.locator('.sidebar-search-field input').fill(refs[0].taskId);
+  await count(1);
+  await sidebar.locator('.session-row button').click();
+  const transcript = page.locator('#worker-transcript');
+  const details = page.locator('.worker-top').getByRole('button', { name: '任务详情' });
+  await transcript.locator('.worker-request').getByText('hold-task-1', { exact: true }).waitFor();
+  await transcript.locator('.assistant').getByText('hold-task-1', { exact: true }).waitFor();
+  assert.ok(await transcript.locator('[data-preset="Codex"]').evaluate(el => el.naturalWidth > 0));
+  assert.equal(await page.locator('.worker-top .worker-live').evaluate(el => getComputedStyle(el).animationName), 'none');
+  assert.equal(await page.locator('.worker-inspector').count(), 0);
+  await assertWorkerTitlebar(page);
+  await capture('worker-live-conversation.png');
+  await details.click();
+  const dialog = page.locator('.worker-inspector');
+  await dialog.getByText('hold-task-1', { exact: true }).waitFor();
+  await dialog.getByRole('combobox', { name: '任务标签' }).selectOption('reference');
+  await page.waitForFunction(id => window.desktop.workerIndex().then(index =>
+    index.rows.find(row => row.taskId === id)?.label === 'reference'), refs[0].taskId, { polling: 200 });
+  assert.equal(held.size, 4);
+  await capture('inspection.png');
+  await dialog.getByRole('button', { name: '停止任务' }).click();
+  await dialog.getByText(/已停止/u).waitFor();
+  assert.equal('label' in await cli(background.connection, 'result', refs[0]), false);
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  for (const ref of refs.slice(1)) {
+    assert.equal((await cli(background.connection, 'status', { taskId: ref.taskId })).phase, 'running');
+  }
+  await page.locator('.sidebar-search-field input').fill('');
+  await page.locator('.worker-source').getByRole('button', { name: '全部' }).click();
+  await verifyAll();
+  await page.locator('.sidebar .independent-group').waitFor();
+  await page.locator('.sidebar-search-toggle').click();
+  await count(3);
+  for (const finish of held.values()) finish();
+  await count(0);
+  assert.equal(calls, 11);
+  checks.push('sidebar 0/1/3/4+, summary switch, reduced motion, sources, search, inspect and stop one of four actual SDK turns');
+  await page.locator('.sidebar-search-toggle').click();
+  await page.locator('.worker-source').getByRole('button', { name: '外部 Agent', exact: true }).click();
+  await sidebar.locator(`[data-worker-task="${first.taskId}"] button`).click();
+  await transcript.getByText('inspect', { exact: true }).waitFor();
+  await transcript.getByText('worker-verified', { exact: true }).waitFor();
+  await details.click();
+  await dialog.getByText(/输入 40 · 输出 10 tokens/u).waitFor();
+  await dialog.getByText(/工作目录 · 外部所有，不删除/u).waitFor();
+  await dialog.getByText(/加密回答 · 待核对 · \d+ B/u).waitFor();
+  await dialog.getByRole('button', { name: '本机接管' }).click();
+  const question = dialog.getByRole('textbox', { name: '本机追问' });
+  const privateDock = page.locator('.worker-top').getByRole('button', { name: '本机私聊' });
+  await privateDock.waitFor();
+  await question.fill('private-probe');
+  await privateDock.click();
+  await page.locator('.worker-control-dock textarea').waitFor();
+  assert.equal(await question.inputValue(), 'private-probe');
+  await details.click();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).waitFor();
+  assert.equal(await dialog.count(), 1);
+  assert.equal(await page.locator('.worker-control-dock').count(), 0);
+  assert.equal(await question.inputValue(), 'private-probe');
+  const rework = { taskId: first.taskId, previousAttempt: first.attemptId, key: 'after-return', message: 'after-return' };
+  assert.equal(await cli(background.connection, 'send', rework, false), 'worker:stale');
+  await dialog.getByRole('button', { name: '发送追问' }).click();
+  const privateTurns = transcript.locator('.worker-local-turns');
+  await privateTurns.locator('.message.user').getByText('private-probe', { exact: true }).waitFor();
+  await privateTurns.locator('.message.assistant').getByText('local-only', { exact: true }).waitFor();
+  assert.equal(await privateTurns.locator('.worker-request').count(), 0);
+  assert.doesNotMatch(await dialog.innerText(), /private-probe|local-only/u);
+  const publicPage = await page.evaluate(async ref => window.desktop.workerTimeline((await window.desktop.workerIndex()).accountBinding,
+    ref.taskId, ref.attemptId, ref.attemptId, 0), first);
+  assert.doesNotMatch(JSON.stringify(publicPage), /private-probe|local-only|privateTurns|generation|patch/u);
+  assert.doesNotMatch(JSON.stringify(await cli(background.connection, 'result', first)), /private-probe|local-only/u);
+  await dialog.getByRole('button', { name: '交还', exact: true }).click();
+  await dialog.getByRole('textbox', { name: '交接摘要' }).fill('approved-brief');
+  await dialog.getByRole('button', { name: '确认交还' }).click();
+  await dialog.getByText(/已交还/u).waitFor();
+  await privateTurns.waitFor({ state: 'detached' });
+  const returned = await cli(background.connection, 'status', { taskId: first.taskId });
+  assert.equal(returned.control, 'returned');
+  await action({ type: 'appearance', binding: (await state()).binding, id: background.id, revision: background.revision,
+    appearance: { name: 'Codex CI', border: 'dashed', color: '#168578' } });
+  assert.equal(await cli(background.connection, 'send', rework, false), 'worker:stale');
+  const next = await cli(background.connection, 'send', { ...rework, previousAttempt: returned.resumeFrom });
+  await transcript.locator(`[data-attempt="${next.attemptId}"]`).waitFor();
+  assert.equal(await dialog.locator('textarea').count(), 0);
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  for (let i = 0, cursor = 0; i < 12; i++) {
+    const update = await cli(background.connection, 'wait', { ...next, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  assert.equal((await cli(background.connection, 'result', next)).summary, 'fresh-branch');
+  assert.equal((await cli(background.connection, 'result', first)).summary, 'worker-verified');
+  checks.push('local control fences old actions; fresh Step runtime receives only explicit handoff, not private conversation');
+  await sidebar.locator(`[data-worker-task="${first.taskId}"] button`).click();
+  await transcript.getByText('fresh-branch', { exact: true }).waitFor();
+  await transcript.getByText('after-return', { exact: true }).waitFor();
+  assert.equal(await transcript.locator('.worker-turn').count(), 2);
+  assert.deepEqual(await transcript.locator('.worker-signature bdi').allTextContents(), ['Worker test', 'Codex CI']);
+  assert.equal(await transcript.locator('.worker-request').last().getAttribute('data-border'), 'dashed');
+  await transcript.locator('.worker-local-history').getByText('private-probe', { exact: true }).waitFor();
+  assert.doesNotMatch(await transcript.innerText(), /approved-brief/u);
+  await capture('worker-collaboration.png');
+  const disclosure = transcript.locator('.process-tool summary').first();
+  await disclosure.press('Enter');
+  const expanded = await disclosure.getAttribute('aria-expanded');
+  for (const theme of ['light', 'dark']) {
+    await page.setViewportSize({ width: 720, height: 640 });
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+    await transcript.focus();
+    await transcript.press('Home');
+    await page.waitForFunction(() => document.getElementById('worker-transcript').scrollTop < 2);
+    assert.ok(await page.locator('.worker-top').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await capture(`collaboration-${theme}-720.png`);
+  }
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await sidebar.locator(`[data-worker-task="${refs[0].taskId}"] button`).click();
+  await transcript.getByText('hold-task-1', { exact: true }).first().waitFor();
+  await sidebar.locator(`[data-worker-task="${first.taskId}"] button`).click();
+  await disclosure.waitFor();
+  assert.equal(await disclosure.getAttribute('aria-expanded'), expanded);
+  assert.ok(await transcript.evaluate(el => el.scrollTop < 2));
+  await page.setViewportSize({ width: 1280, height: 820 });
+  checks.push('collaboration: keyboard disclosure, narrow themes, task switch restores reading position and fold state');
+  checks.push('opt-in collaboration: live request and streamed reply, continuous turns, private and injected context excluded');
+  await details.click();
+  await dialog.getByText('fresh-branch', { exact: true }).waitFor();
+  const previousTurn = dialog.getByRole('button', { name: '上一轮', exact: true });
+  await previousTurn.press('Enter');
+  await dialog.getByText('1 / 2 · 历史只读', { exact: true }).waitFor();
+  await dialog.getByText('worker-verified', { exact: true }).waitFor();
+  await dialog.getByText(/输入 40 · 输出 10 tokens/u).waitFor();
+  assert.equal(await dialog.locator('footer, textarea, select').count(), 0);
+  const readPast = () => page.evaluate(([anchor, attempt]) =>
+    window.desktop.workerDetail(anchor.taskId, anchor.attemptId, attempt), [next, first.attemptId]);
+  const prior = await readPast();
+  assert.equal(prior.summary, 'worker-verified');
+  assert.deepEqual(prior.resources, []);
+  assert.doesNotMatch(JSON.stringify(prior), /private-probe|local-only|approved-brief|generation|privateTurns":\[/u);
+  await capture('worker-history.png');
+  await dialog.getByRole('button', { name: '下一轮', exact: true }).click();
+  await dialog.getByText('fresh-branch', { exact: true }).waitFor();
+  await previousTurn.click();
+  await dialog.getByText('worker-verified', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  await page.locator('.worker-top').getByRole('button', { name: '接管与停止' }).click();
+  await dialog.getByRole('button', { name: '本机接管' }).click();
+  await dialog.getByRole('textbox', { name: '本机追问' }).waitFor();
+  await capture('worker-control-dock.png');
+  await page.getByRole('button', { name: '转为普通会话', exact: true }).click();
+  await page.locator('.worker-transfer').getByRole('checkbox').first().check();
+  await page.getByRole('button', { name: '确认单向转入' }).click();
+  await page.locator('.worker-top').getByText('已转普通会话').waitFor();
+  const converted = await page.evaluate(async id => (await window.desktop.workerIndex()).rows.find(r => r.taskId === id), first.taskId);
+  const ordinary = await readFile(join(profile, 'step-runtime', 'sessions', `${converted.conversion.id}.jsonl`), 'utf8');
+  assert.match(ordinary, /inspect.*worker-verified/su);
+  assert.doesNotMatch(ordinary, /after-return|fresh-branch|private-probe|local-only|approved-brief/u);
+  assert.equal(await cli(background.connection, 'send', { ...rework, key: 'blocked-after-convert', previousAttempt: next.attemptId }, false), 'worker:stale');
+  await page.locator('.worker-source').getByRole('button', { name: '全部' }).click();
+  await page.locator('.sidebar .session-row').getByText('DFSC · inspect', { exact: true }).waitFor();
+  await page.locator('.worker-source').getByRole('button', { name: '外部 Agent', exact: true }).click();
+  checks.push('main-area takeover, selected public turn appears in regular independent history; no private content or resubmission');
+  await details.click();
+  await previousTurn.click();
+  await dialog.getByText('worker-verified', { exact: true }).waitFor();
+  await page.evaluate(path => window.desktop.removeWorkspace(path), repo);
+  await dialog.waitFor({ state: 'detached' });
+  await assert.rejects(readPast(), /worker:stale/);
+  checks.push('history navigation shows public answers and usage only; project retirement invalidates open history');
+  assert.deepEqual((await cli(background.connection, 'discover')).projects.map(p => p.alias), ['other']);
+  assert.equal(await cli(background.connection, 'result', { taskId: first.taskId }, false), 'worker:scope');
+  assert.equal(await cli(background.connection, 'dispatch', cold, false), 'worker:scope');
+  checks.push('retired project loses discovery, prior results and replay; sibling grant survives');
+  const blank = { key: 'empty', message: 'scratch-probe', workspace: { mode: 'scratch' } };
+  assert.equal(await cli(background.connection, 'dispatch', blank, false), 'worker:scope');
+  const scratch = (await action({ ...pair, binding: (await state()).binding, scratch: true, expireReplies: true, projects: [] })).clients.at(-1);
+  const discovery = await cli(scratch.connection, 'discover');
+  assert.equal(discovery.scratch, true);
+  assert.deepEqual(discovery.projects, []);
+  assert.equal(await cli(scratch.connection, 'dispatch', dispatch, false), 'worker:scope');
+  const blankRef = await cli(scratch.connection, 'dispatch', blank);
+  for (let i = 0, cursor = 0; i < 12; i++) {
+    const update = await cli(scratch.connection, 'wait', { ...blankRef, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  const blankResult = await cli(scratch.connection, 'result', blankRef);
+  assert.equal(blankResult.summary, 'scratch-empty');
+  assert.equal(blankResult.evidence.failedTools, 1);
+  assert.equal(calls, 15);
+  checks.push('scratch-only grant never inherits the desktop project; real read helper cannot see its note');
+  assert.equal((await cli(scratch.connection, 'accept', blankRef)).release, 'confirmed');
+  assert.equal((await cli(scratch.connection, 'status', { taskId: blankRef.taskId })).release, 'confirmed');
+  await sidebar.locator(`[data-worker-task="${blankRef.taskId}"] button`).click();
+  await transcript.getByText('本轮未留存派工原文', { exact: true }).waitFor();
+  await details.click();
+  await dialog.getByText(/最早回收回答时间/u).waitFor();
+  await dialog.getByRole('button', { name: '取消自动回收' }).click();
+  await dialog.getByText(/最早回收回答时间/u).waitFor({ state: 'hidden' });
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  assert.equal((await cli(scratch.connection, 'result', blankRef)).summary, 'scratch-empty');
+  checks.push('automatic reply expiry defaults off, discloses the scope and can be cancelled after acceptance');
+  assert.equal((await cli(scratch.connection, 'dispose', { ...blankRef, action: 'recycle' })).approval, 'pending');
+  const beforeRecycle = await inventory();
+  assert.ok(beforeRecycle.privateBytes > 0 && beforeRecycle.replies > 0);
+  await page.locator('.sidebar-settings').click();
+  const settingsDialog = page.locator('.settings-dialog');
+  const searchStorage = settingsDialog.getByRole('searchbox', { name: '搜索设置' });
+  await searchStorage.fill('设备存储');
+  await searchStorage.press('Enter');
+  const storage = settingsDialog.locator('.worker-storage');
+  await storage.locator('.worker-storage-usage').waitFor();
+  await storage.getByText(/回收待审批/u).waitFor();
+  assert.equal(await storage.locator('dd').count(), 3);
+  assert.doesNotMatch(await storage.innerText(), /private-probe|worker-verified|scratch-empty/u);
+  for (const width of [640, 1280]) {
+    await page.setViewportSize({ width, height: 820 });
+    await storage.evaluate(el => new Promise(resolve => requestAnimationFrame(() => resolve(el.clientWidth))));
+    assert.equal(await storage.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    await capture(`worker-storage-${width}.png`);
+  }
+  await storage.getByRole('button', { name: `查看任务 ${blankRef.taskId.slice(0, 8)}` }).click();
+  await dialog.getByRole('button', { name: '确认清除本轮回答' }).click();
+  await dialog.getByText('本轮回答已回收', { exact: true }).waitFor();
+  await dialog.getByText('加密回答 · 已清除', { exact: true }).waitFor();
+  await dialog.getByText('运行进程 · 已释放', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  await storage.getByText(/回答已回收/u).first().waitFor();
+  const afterRecycle = await inventory();
+  assert.ok(afterRecycle.replies < beforeRecycle.replies);
+  assert.equal(afterRecycle.privateBytes, beforeRecycle.privateBytes);
+  assert.equal(afterRecycle.attempts, beforeRecycle.attempts);
+  await settingsDialog.locator('header').first().getByRole('button', { name: '关闭', exact: true }).click();
+  await settingsDialog.waitFor({ state: 'detached' });
+  checks.push('settings storage search, narrow layout, scoped byte breakdown and owner-mediated recycling preserve private evidence');
+  assert.equal((await cli(scratch.connection, 'result', blankRef)).resultAvailable, false);
+  assert.deepEqual(await cli(scratch.connection, 'dispatch', blank), blankRef);
+  assert.equal(calls, 15);
+  checks.push('local approval removes only the accepted reply and keeps replay idempotent');
+  git('init', '--initial-branch=main');
+  await writeFile(join(other, 'note.txt'), 'worker-local-evidence');
+  const clean = 'throw new Error("private-source-marker"); export const value = 1;';
+  const broken = 'const value = ; // private-source-marker';
+  await writeFile(join(other, 'clean.mjs'), clean);
+  await writeFile(join(other, 'broken.cjs'), broken);
+  const logic = 'export const positive = x => x >= 0; // private-source-marker';
+  const vectors = JSON.stringify([1, 0, -1].map(x => ({ name: 'positive', args: [x], expected: x > 0 })));
+  await writeFile(join(other, 'logic.mjs'), logic);
+  await writeFile(join(other, 'logic.mjs.cases.json'), vectors);
+  await writeFile(join(other, 'shared.mjs.cases.json'), pageCases);
+  git('add', '--', 'note.txt', 'clean.mjs', 'broken.cjs', 'logic.mjs', 'logic.mjs.cases.json', 'shared.mjs.cases.json');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture');
+  const base = git('rev-parse', 'HEAD');
+  await writeFile(join(other, 'note.txt'), 'private-unstaged');
+  const isolate = { ...dispatch, key: 'worktree', workspace: { mode: 'isolated', project: 'other' } };
+  assert.equal(await cli(background.connection, 'dispatch', isolate, false), 'worker:scope');
+  const isolated = (await action({ ...pair, binding: (await state()).binding,
+    projects: [{ path: other, alias: 'other', isolated: true }] })).clients.at(-1);
+  const ref = await cli(isolated.connection, 'dispatch', isolate);
+  for (let i = 0, cursor = 0; i < 12; i++) {
+    const update = await cli(isolated.connection, 'wait', { ...ref, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  const delivery = await cli(isolated.connection, 'result', ref);
+  assert.equal(delivery.summary, 'worker-verified');
+  assert.equal(delivery.base, base);
+  assert.equal(delivery.branch, `dfsc-task-${ref.taskId}`);
+  assert.equal(git('branch', '--show-current'), 'main');
+  assert.equal(await readFile(join(other, 'note.txt'), 'utf8'), 'private-unstaged');
+  assert.deepEqual(await cli(isolated.connection, 'dispatch', isolate), ref);
+  assert.equal(calls, 17);
+  checks.push('explicit isolated grant reads the baseline once, reports its branch and leaves dirty source intact');
+  assert.equal((await cli(isolated.connection, 'dispose', { ...ref, action: 'retain' })).approval, 'pending');
+  await sidebar.locator(`[data-worker-task="${ref.taskId}"] button`).click();
+  await details.click();
+  await dialog.getByRole('button', { name: '核查工作树' }).click();
+  await dialog.getByText(/其他引用包含当前提交/u).waitFor();
+  assert.equal(calls, 17);
+  checks.push('desktop checks the authorized isolated checkout without a model call');
+  await dialog.getByRole('button', { name: '允许长期保留' }).click();
+  await dialog.getByText(/长期保留 · 受原连接/u).waitFor();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  const kept = await cli(isolated.connection, 'status', { taskId: ref.taskId });
+  assert.equal(kept.approval, 'approved');
+  const { instances } = await cli(isolated.connection, 'discover');
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].taskId, ref.taskId);
+  assert.deepEqual((await cli(isolated.connection, 'discover', { afterInstance: ref.taskId })).instances, []);
+  const resume = { taskId: ref.taskId, key: 'resume-retained', message: 'resume-retained' };
+  assert.equal(await cli(isolated.connection, 'send', { ...resume, previousAttempt: ref.attemptId }, false), 'worker:stale');
+  const resumed = await cli(isolated.connection, 'send', { ...resume, previousAttempt: kept.resumeFrom });
+  for (let i = 0, cursor = 0; i < 12; i++) {
+    const update = await cli(isolated.connection, 'wait', { ...resumed, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  assert.equal((await cli(isolated.connection, 'result', resumed)).summary, 'retained-ok');
+  const refreshed = (await cli(isolated.connection, 'discover')).instances;
+  assert.equal(refreshed.length, 1);
+  assert.equal(refreshed[0].attemptId, resumed.attemptId);
+  assert.ok(refreshed[0].createdAt >= instances[0].createdAt);
+  assert.equal(calls, 18);
+  checks.push('approved retention starts a fresh SDK with prior public answer and revalidated isolated checkout');
+  const sealed = await cli(isolated.connection, 'accept', resumed);
+  assert.equal(sealed.release, 'confirmed');
+  assert.ok(sealed.resumeFrom && sealed.resumeFrom !== kept.resumeFrom);
+  const third = { taskId: ref.taskId, key: 'retained-third', message: 'retained-third' };
+  assert.equal(await cli(isolated.connection, 'send', { ...third, previousAttempt: kept.resumeFrom }, false), 'worker:stale');
+  const nextKept = await cli(isolated.connection, 'send', { ...third, previousAttempt: sealed.resumeFrom });
+  for (let i = 0, cursor = 0; i < 12; i++) {
+    const update = await cli(isolated.connection, 'wait', { ...nextKept, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  assert.equal((await cli(isolated.connection, 'result', nextKept)).summary, 'third-ok');
+  assert.equal((await cli(isolated.connection, 'result', resumed)).accepted, true);
+  await page.locator('.sidebar-settings').click();
+  await searchStorage.fill('设备存储');
+  await searchStorage.press('Enter');
+  await storage.getByRole('button', { name: `查看任务 ${ref.taskId.slice(0, 8)} / ${ref.attemptId.slice(0, 8)}`, exact: true }).click();
+  await dialog.getByText('1 / 3 · 历史只读', { exact: true }).waitFor();
+  assert.equal(await dialog.getByRole('button', { name: '核查工作树' }).count(), 0);
+  await dialog.getByRole('button', { name: '回到最新轮次' }).click();
+  await dialog.getByText('third-ok', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '核查工作树' }).waitFor();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  await settingsDialog.locator('header').first().getByRole('button', { name: '关闭', exact: true }).click();
+  await settingsDialog.waitFor({ state: 'detached' });
+  checks.push('storage opens an exact old attempt without checkout controls; jump to latest restores current actions');
+  assert.equal(calls, 19);
+  checks.push('retained acceptance seals the prior result, rotates the cursor and restores only the latest public answer');
+  assert.equal(await cli(isolated.connection, 'request_access', application, false), 'worker:scope');
+  const scoped = (await action({ ...pair, binding: (await state()).binding, projects: [], onDemand: true })).clients.at(-1);
+  const pending = await cli(scoped.connection, 'request_access', application);
+  const inspect = { type: 'access', id: scoped.id, request: pending.id, decision: 'inspect' };
+  const inspected = (await action(inspect)).clients.at(-1).requests[0];
+  await action({ type: 'grant', id: scoped.id, request: pending.id, check: inspected.check, scope: 'task' });
+  await writeFile(join(unfamiliar, 'note.txt'), 'worker-local-evidence');
+  const onceRef = await cli(scoped.connection, 'dispatch', outside);
+  for (let i = 0, cursor = 0; i < 12; i++) {
+    const update = await cli(scoped.connection, 'wait', { ...onceRef, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  assert.equal((await cli(scoped.connection, 'result', onceRef)).summary, 'worker-verified');
+  assert.deepEqual(await cli(scoped.connection, 'dispatch', outside), onceRef);
+  assert.deepEqual((await cli(scoped.connection, 'discover')).projects, []);
+  assert.equal(await cli(scoped.connection, 'dispatch', { ...outside, key: 'other' }, false), 'worker:scope');
+  await action({ ...inspect, decision: 'revoke' });
+  assert.equal(await cli(scoped.connection, 'result', onceRef, false), 'worker:scope');
+  assert.equal(await readFile(join(unfamiliar, 'note.txt'), 'utf8'), 'worker-local-evidence');
+  assert.equal(calls, 21);
+  checks.push('one-turn access executes once via CLI, replay does not consume access, revocation protects results and keeps files');
+  const verifyInput = { ...isolate, key: 'validation', worker: 'validator', message: 'verify-js-fixture' };
+  const validation = await cli(isolated.connection, 'dispatch', verifyInput);
+  for (let i = 0, cursor = 0; i < 16; i++) {
+    const update = await cli(isolated.connection, 'wait', { ...validation, cursor });
+    cursor = update.cursor;
+    if (update.stopReason) break;
+  }
+  const report = await cli(isolated.connection, 'result', validation);
+  assert.equal(report.summary, 'all tests passed');
+  assert.deepEqual(report.evidence.cases, [{ path: 'logic.mjs', total: 3, failed: [2], engine: 'QuickJS/WASM',
+    sha256: createHash('sha256').update(logic).digest('hex'), casesSha256: createHash('sha256').update(vectors).digest('hex') }]);
+  assert.deepEqual(report.evidence.checks, [
+    { path: 'clean.mjs', command: 'node --check --input-type=module -', exitCode: 0,
+      sha256: createHash('sha256').update(clean).digest('hex') },
+    { path: 'broken.cjs', command: 'node --check --input-type=commonjs -', exitCode: 1, line: 1,
+      sha256: createHash('sha256').update(broken).digest('hex') },
+  ]);
+  assert.equal(report.evidence.failedTools, 1);
+  assert.doesNotMatch(JSON.stringify(report), /private-source-marker/u);
+  await sidebar.locator(`[data-worker-task="${validation.taskId}"] button`).click();
+  await details.click();
+  await dialog.getByText('broken.cjs:1', { exact: true }).waitFor();
+  await dialog.getByText(/函数用例通过 2\/3/u).waitFor();
+  await dialog.getByText('失败编号 · 2', { exact: true }).waitFor();
+  await dialog.getByText(/退出码 1/u).waitFor();
+  await dialog.getByText('all tests passed', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  assert.deepEqual(await cli(isolated.connection, 'dispatch', verifyInput), validation);
+  assert.equal(calls, 26);
+  checks.push('QuickJS: host reports failed boundary case and both input hashes despite model claiming all tests passed');
+  checks.push('validator records exact syntax exit codes independently of a misleading model answer and rejects path traversal');
+  const editInput = { ...isolate, key: 'repair', worker: 'repair', message: 'repair-js-fixture' };
+  assert.equal(await cli(isolated.connection, 'dispatch', editInput, false), 'worker:scope');
+  await assert.rejects(action({ ...pair, binding: (await state()).binding,
+    projects: [{ path: other, alias: 'other', repairs: true }] }), /invalid-input/);
+  const editor = (await action({ ...pair, binding: (await state()).binding,
+    projects: [{ path: other, alias: 'other', isolated: true, repairs: true }] })).clients.at(-1);
+  const repairCatalog = await cli(editor.connection, 'discover');
+  assert.equal(repairCatalog.projects[0].repairs, true);
+  assert.ok(repairCatalog.profiles.find(p => p.id === 'repair').tools.includes('dfsc_propose_edit'));
+  assert.equal(await cli(editor.connection, 'dispatch', { ...editInput, workspace: { mode: 'direct', project: 'other' } }, false), 'worker:scope');
+  const edited = await cli(editor.connection, 'dispatch', editInput);
+  const completeEdit = async item => {
+    for (let i = 0, cursor = 0; i < 16; i++) {
+      const update = await cli(editor.connection, 'wait', { ...item, cursor });
+      cursor = update.cursor;
+      if (update.stopReason) break;
+    }
+    return cli(editor.connection, 'result', item);
+  };
+  const proposedEdit = await completeEdit(edited);
+  assert.equal(proposedEdit.edit?.state, 'pending');
+  assert.doesNotMatch(JSON.stringify(proposedEdit), /private-source-marker|const value/u);
+  assert.equal(await cli(editor.connection, 'accept', edited, false), 'worker:stale');
+  await assert.rejects(action({ type: 'edit', ...edited, digest: '0'.repeat(64), approve: true }), /stale/);
+  const editRoot = join(profile, 'workers-v1', 'task-worktrees', edited.taskId);
+  assert.equal(await readFile(join(editRoot, 'broken.cjs'), 'utf8'), broken);
+  await sidebar.locator(`[data-worker-task="${edited.taskId}"] button`).click();
+  await details.click();
+  await dialog.getByRole('region', { name: 'broken.cjs 变更预览' }).waitFor();
+  await dialog.getByRole('button', { name: '应用到隔离工作树' }).click();
+  await dialog.getByText('已写入隔离工作树并回读确认', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  const applied = await cli(editor.connection, 'result', edited);
+  const fixed = broken.replace('= ;', '= 42;');
+  assert.equal(applied.edit.state, 'applied');
+  assert.equal(applied.edit.after, createHash('sha256').update(fixed).digest('hex'));
+  assert.equal(await readFile(join(editRoot, 'broken.cjs'), 'utf8'), fixed);
+  assert.equal(await readFile(join(other, 'broken.cjs'), 'utf8'), broken);
+  await assert.rejects(action({ type: 'edit', ...edited, digest: applied.edit.digest, approve: true }), /stale/);
+  const follow = await cli(editor.connection, 'send', { taskId: edited.taskId, previousAttempt: edited.attemptId,
+    key: 'after-repair', message: 'verify-repaired-file' });
+  const checked = await completeEdit(follow);
+  assert.equal(checked.evidence.checks[0].exitCode, 0);
+  assert.equal(checked.evidence.checks[0].sha256, applied.edit.after);
+  assert.equal((await cli(editor.connection, 'accept', follow)).accepted, true);
+  assert.equal(calls, 30);
+  checks.push('repair: explicit isolated grant, local diff approval, guarded write, unchanged source, matching syntax digest and separate acceptance');
+  if (process.env.DFSC_VERIFY_CODEX_EXE) {
+    await writeFile(join(other, 'codex.txt'), 'worker-local-evidence');
+    const codex = (await action({ ...pair, binding: (await state()).binding, name: 'Codex fixture',
+      builtins: ['explorer'], projects: [{ path: other, alias: 'repo' }] })).clients.at(-1);
+    const probe = await verifyCodex({ exe: process.env.DFSC_VERIFY_CODEX_EXE, profile: root, cwd: other,
+      message: 'codex-fixture-probe',
+      node: process.execPath, entry: resolve('dist/dfsc.cjs'), connection: codex.connection, expected: 'worker-verified' });
+    const receipt = await cli(codex.connection, 'result', probe.ref);
+    assert.equal(receipt.accepted, true);
+    assert.equal(receipt.attemptId, probe.ref.attemptId);
+    assert.equal(receipt.evidence.searches, 1);
+    assert.equal(receipt.evidence.reads, 0);
+    assert.equal(calls, 32);
+    checks.push(`Codex app-server ${probe.version}: MCP discovery, dispatch, replay, wait, Step SDK file search, result, acceptance and CLI receipt`);
+  }
+  const beforeLong = calls;
+  let long;
+  for (let i = 1; i <= 14; i++) {
+    const message = `long-public-turn-${i}`;
+    long = long ? await cli(background.connection, 'send', { taskId: long.taskId, previousAttempt: long.attemptId,
+      key: message, message, ...(i === 14 && { intent: 'rework' }) })
+      : await cli(background.connection, 'dispatch', { key: message, message, workspace: { mode: 'direct', project: 'other' } });
+    let cursor = 0;
+    for (;;) {
+      const update = await cli(background.connection, 'wait', { ...long, cursor });
+      cursor = update.cursor;
+      if (update.stopReason) { assert.equal(update.stopReason, 'end_turn'); break; }
+    }
+  }
+  assert.equal((await cli(background.connection, 'accept', long)).release, 'confirmed');
+  await sidebar.locator(`[data-worker-task="${long.taskId}"] button`).click();
+  await transcript.getByText('long-public-turn-14', { exact: true }).waitFor();
+  await transcript.getByText(/要求返工/u).waitFor();
+  for (const i of [7, 3, 1]) {
+    await transcript.getByRole('button', { name: '更早的轮次' }).press('Enter');
+    await transcript.getByText(`long-public-turn-${i}`, { exact: true }).waitFor({ state: 'attached' });
+    assert.ok(await transcript.locator('.worker-turn').count() <= 12);
+  }
+  await transcript.getByRole('button', { name: '回到最新轮次' }).press('Enter');
+  await transcript.getByText('long-public-turn-14', { exact: true }).waitFor();
+  await details.click();
+  await dialog.getByRole('button', { name: '清除此轮时间线' }).click();
+  await dialog.getByRole('button', { name: '确认清除时间线' }).click();
+  await transcript.getByText('本轮时间线已清除', { exact: true }).waitFor();
+  assert.doesNotMatch(await transcript.innerText(), /long-public-turn-14|要求返工/u);
+  assert.equal((await cli(background.connection, 'result', long)).summary, 'long-public-reply');
+  assert.equal(calls, beforeLong + 14);
+  checks.push('14 turns: bounded history, explicit rework, latest jump and independent timeline deletion preserve public result');
+  await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+  await nativeAcceptance(isolated);
+  assert.equal((await action({ type: 'disable' })).enabled, false);
+  const disabled = await inventory();
+  assert.ok(disabled.attempts > disabled.tasks);
+  assert.equal(disabled.disconnected, disabled.attempts);
+  assert.doesNotMatch(JSON.stringify(disabled), /worker-verified|private-unstaged|directory|cwd|summary|ownerTag/u);
+  await cli(background.connection, 'discover', {}, false);
+  checks.push('desktop attaches to background owner without replacing live results; disable rejects further connections');
+}
+
+async function nativeAcceptance(isolated) {
+  const sidebar = page.locator('.sidebar .worker-group');
+  const details = page.locator('.worker-top').getByRole('button', { name: '任务详情' });
+  const dialog = page.locator('.worker-inspector');
+  let transcript = page.locator('#worker-transcript');
+  const isolate = { message: 'inspect', workspace: { mode: 'isolated', project: 'other' } };
+  const nativeRef = nativeOnly ? await acp(isolated.connection, undefined, true)
+    : await cli(isolated.connection, 'dispatch', { ...isolate, key: 'native-turn',
+    worker: 'validator', message: 'native-validator' });
+  const finishNative = async ref => {
+    for (let cursor = 0;;) {
+      const update = await cli(isolated.connection, 'wait', { ...ref, cursor });
+      cursor = update.cursor;
+      if (update.stopReason) { assert.equal(update.stopReason, 'end_turn'); break; }
+    }
+    return cli(isolated.connection, 'result', ref);
+  };
+  assert.equal((await finishNative(nativeRef)).summary, 'worker-verified');
+  await sidebar.locator(`[data-worker-task="${nativeRef.taskId}"] button`).click();
+  let native = page.locator('.worker-native');
+  if (takeFirst) {
+    await native.getByRole('button', { name: '接手', exact: true }).click();
+    await native.getByRole('button', { name: '交还', exact: true }).waitFor();
+    await native.locator('.model-effort-trigger').getByText('Alternate fixture').waitFor();
+    await native.getByRole('button', { name: '模型与思考强度' }).click();
+    await native.locator('.model-effort-heading').click();
+    await native.locator('.model-picker-select').filter({ hasText: 'Native fixture' }).click();
+    await native.locator('.model-effort-trigger').getByText('Native fixture').waitFor();
+    await page.keyboard.press('Escape');
+    await native.getByRole('button', { name: '语音听写' }).waitFor();
+    await capture('before-first-send.png');
+    checks.push('take over before first inference with model picker and dictation');
+  } else if (!nativeOnly) {
+    await details.click();
+    await dialog.getByRole('button', { name: '本机接管' }).click();
+    await dialog.getByRole('button', { name: '关闭任务详情' }).click();
+    await native.getByRole('button', { name: '原地编程' }).click();
+    await native.getByRole('button', { name: '交还', exact: true }).waitFor();
+  } else await transcript.getByText('worker-verified', { exact: true }).waitFor();
+  const editorInput = native.locator('[contenteditable="true"]');
+  await editorInput.waitFor();
+  assert.equal(nativeCalls, 0);
+  const attachment = join(root, 'native-private-attachment.txt');
+  await writeFile(attachment, 'fixture');
+  await app.evaluate(({ dialog }, path) => {
+    const original = dialog.showOpenDialog;
+    dialog.showOpenDialog = async () => {
+      dialog.showOpenDialog = original;
+      return { canceled: false, filePaths: [path] };
+    };
+  }, attachment);
+  await native.getByRole('button', { name: '添加附件' }).click();
+  await native.getByText('native-private-attachment.txt', { exact: true }).waitFor();
+  await editorInput.fill('native-private-question');
+  if (nativeOnly) {
+    const before = [calls, nativeCalls];
+    await page.locator('.worker-top').getByRole('button', { name: '返回', exact: true }).click();
+    await native.waitFor({ state: 'detached' });
+    const daily = page.locator('.composer [contenteditable="true"]:visible').first();
+    await daily.waitFor();
+    await page.locator('.window-bar .window-session-title').waitFor();
+    assert.equal(await page.locator('.worker-top').count(), 0);
+    assert.doesNotMatch(await daily.innerText(), /native-private-/u);
+    assert.equal(await page.getByText('native-private-attachment.txt', { exact: true }).count(), 0);
+    await sidebar.locator(`[data-worker-task="${nativeRef.taskId}"] button`).click();
+    await native.getByText('native-private-attachment.txt', { exact: true }).waitFor();
+    await editorInput.waitFor();
+    assert.equal((await editorInput.innerText()).trim(), 'native-private-question');
+    assert.deepEqual([calls, nativeCalls], before);
+    checks.push('switching to daily chat and back isolates and restores private draft and attachment without inference');
+  }
+  if (nativeOnly) {
+    assert.equal(nativeCalls, 0);
+    const row = await page.evaluate(async id => (await window.desktop.workerIndex()).rows.find(r => r.taskId === id), nativeRef.taskId);
+    assert.equal(row.control, takeFirst ? 'local' : undefined);
+    assert.equal(row.nativePhase, takeFirst ? 'active' : undefined);
+    await capture('preflight.png');
+  }
+  await editorInput.press('Enter');
+  if (nativeOnly) {
+    await page.locator('.worker-top').getByRole('button', { name: '返回', exact: true }).click();
+    await native.waitFor({ state: 'detached' });
+    await sidebar.locator(`[data-worker-task="${nativeRef.taskId}"] button`).click();
+    await native.waitFor();
+    checks.push('first Enter with private draft and untrusted reference across navigation');
+  }
+  await native.getByRole('button', { name: '停止', exact: true }).waitFor();
+  assert.equal((await editorInput.innerText()).trim(), '');
+  await editorInput.fill('native-private-queued');
+  await editorInput.press('Enter');
+  await page.waitForFunction(async () => {
+    const index = await window.desktop.workerIndex();
+    const row = index.rows.find(row => row.nativePhase === 'active');
+    if (!row) return false;
+    const state = await window.desktop.workerNative({ type: 'read', binding: index.accountBinding, taskId: row.taskId,
+      attemptId: row.attemptId, generation: row.generation });
+    return state.value.queue[0]?.message === 'native-private-queued';
+  }, undefined, { timeout: 10000 });
+  assert.equal(nativeCalls, 1);
+  held.get('native')();
+  await transcript.getByText('native-private-reply', { exact: true }).waitFor();
+  await transcript.getByText('native-private-delivered', { exact: true }).waitFor();
+  await assertWorkerTitlebar(page);
+  await capture('native-private.png');
+  assert.equal(nativeCalls, 2);
+  if (nativeOnly) {
+    const picker = native.getByRole('button', { name: '模型与思考强度' });
+    await picker.click();
+    await native.locator('.model-effort-popover').waitFor();
+    assert.ok(await native.locator('.model-effort-popover').evaluate(el => {
+      const panel = el.closest('.worker-conversation').getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return rect.left >= panel.left && rect.right <= panel.right && rect.top >= panel.top && rect.bottom <= panel.bottom;
+    }), 'model menu must fit inside the conversation');
+    await capture('native-model.png');
+    await picker.click();
+    const permissions = native.getByRole('button', { name: '访问权限' });
+    for (const [label, preset] of [['代我批准', 'approve-for-me'], ['请求批准', 'ask']]) {
+      await permissions.click();
+      await native.locator('.permission-menu button').filter({ hasText: label }).click();
+      await native.locator(`.permission-trigger.permission-${preset}`).waitFor();
+    }
+    assert.equal(nativeCalls, 2);
+    checks.push('native model picker and session-local permission round trip without inference');
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.setViewportSize({ width: 720, height: 640 });
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      const button = native.getByRole('button', { name: '交还', exact: true });
+      await assertFocusVisible(page, button, `native ${theme} 720`);
+      await assertWorkerTitlebar(page);
+      await capture(`native-${theme}-720.png`);
+      for (const region of [page.locator('.worker-top'), native, native.locator('.composer-tools')])
+        assert.ok(await region.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `native overflow: ${region}`);
+      assert.equal(nativeCalls, 2);
+    }
+    await page.setViewportSize({ width: 1280, height: 820 });
+    checks.push('native keyboard visible focus and reduced motion at 720 in both themes');
+    checks.push('single native worker titlebar, no-drag actions, drag gap and regular title restoration');
+  }
+  const checkout = join(profile, 'workers-v1', 'task-worktrees', nativeRef.taskId);
+  const previewPath = join(checkout, 'shared.mjs');
+  await writeFile(previewPath, 'export const title = () => "Before";');
+  const rail = page.locator('.right-tool-rail');
+  const tool = name => rail.getByRole('button', { name, exact: true }).click();
+  const panelRef = await page.evaluate(async () => {
+    const index = await window.desktop.workerIndex();
+    const { taskId, attemptId, generation } = index.rows.find(row => row.nativePhase === 'active');
+    return { binding: index.accountBinding, taskId, attemptId, generation, type: 'panel' };
+  });
+  const panelRead = request => page.evaluate(input => window.desktop.workerNative(input), { ...panelRef, request });
+  assert.match((await panelRead({ action: 'file', path: 'shared.mjs' })).value.text, /Before/u);
+  await assert.rejects(panelRead({ action: 'file', path: '../shared.mjs' }));
+  await assert.rejects(panelRead({ action: 'file', path: join(root, 'native-preview.cjs') }));
+  await page.setViewportSize({ width: 1640, height: 900 });
+  await tool('摘要');
+  await page.locator('#summary-board .sb-repo-change').waitFor();
+  await capture('native-summary.png');
+  await tool('上下文');
+  await page.locator('#context-panel .context-message-row').first().waitFor();
+  await page.waitForFunction(() => document.querySelector('.worker-conversation').getBoundingClientRect().right
+    <= document.querySelector('#context-panel').getBoundingClientRect().left + 1);
+  await capture('native-context.png');
+  await tool('会话导航');
+  await page.locator('#conversation-navigation-panel').getByText(/native-private-queued/u).first().waitFor();
+  await tool('子代理');
+  await page.locator('#subagent-panel').waitFor();
+  await panelRead({ action: 'agents' });
+  await tool('文件预览');
+  await page.locator('#file-panel[data-private-owner][aria-hidden=false]').waitFor();
+  const cdp = await page.context().newCDPSession(page);
+  const box = await page.locator('#file-panel').boundingBox();
+  const drag = { x: box.x + box.width / 2, y: box.y + box.height / 2,
+    data: { items: [], files: [previewPath], dragOperationsMask: 1 } };
+  for (const type of ['dragEnter', 'dragOver', 'drop']) await cdp.send('Input.dispatchDragEvent', { ...drag, type });
+  await cdp.detach();
+  await page.locator('#file-panel .file-preview-identity').getByText('shared.mjs', { exact: true }).waitFor();
+  await capture('native-file.png');
+  await page.setViewportSize({ width: 720, height: 640 });
+  await page.keyboard.press('Escape');
+  await page.locator('#file-panel[aria-hidden=true]').waitFor({ state: 'attached' });
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-controls')), 'file-panel');
+  await page.setViewportSize({ width: 1280, height: 820 });
+  assert.equal(nativeCalls, 2);
+  checks.push('scoped task summary, context, navigation, background list and worktree-only file reads without inference');
+  await editorInput.fill('/btw native-private-side-question');
+  await editorInput.press('Enter');
+  await page.locator('#btw-panel').getByText('native-private-side-answer', { exact: true }).waitFor();
+  await tool('变更');
+  await page.locator('#review-panel').getByText('shared.mjs', { exact: true }).first().click();
+  await page.locator('#review-panel').getByText(/Before/u).first().waitFor();
+  await capture('native-diff.png');
+  await tool('旁问');
+  await page.locator('#btw-panel').getByText('native-private-side-answer', { exact: true }).waitFor();
+  assert.ok(!(await transcript.innerText()).includes('native-private-side'));
+  checks.push('private tool-free side question survives tool switch without joining transcript; live worktree patch expands');
+  const browser = page.locator('#browser-panel');
+  const service = join(root, 'native-preview.cjs');
+  const receipt = join(root, 'native-listener.json');
+  await writeFile(service, `
+    const fs = require('node:fs');
+    const server = require('node:http').createServer((req, res) => {
+      if (req.headers.cookie?.includes('personal-browser-marker')) { res.writeHead(403); res.end(); return; }
+      if (req.url === '/output') {
+        process.stdout.write('line\\r\\n'.repeat(100000), () => res.end('flushed'));
+        return;
+      }
+      res.writeHead(200, {'content-type':'text/html', 'cache-control':'no-store'});
+      res.end('<main></main><script type="module">' + fs.readFileSync('shared.mjs', 'utf8') +
+        '\\ndocument.querySelector("main").textContent = document.title = title(true);</script>');
+    });
+    server.listen(0, '127.0.0.1', () => fs.writeFileSync(${JSON.stringify(receipt)},
+      JSON.stringify({pid:process.pid, port:server.address().port, cwd:process.cwd()})));`);
+  await page.locator('.right-tool-rail').getByRole('button', { name: '终端', exact: true }).click();
+  const terminal = page.locator('#worker-terminal-panel');
+  await terminal.getByText('运行中', { exact: true }).waitFor();
+  const term = await page.evaluate(async () => {
+    const index = await window.desktop.workerIndex();
+    const row = index.rows.find(row => row.nativePhase === 'active');
+    const ref = { binding: index.accountBinding, taskId: row.taskId, attemptId: row.attemptId, generation: row.generation };
+    const { value } = await window.desktop.workerNative({ ...ref, type: 'terminal_list' });
+    return { ...ref, id: value[0].id };
+  });
+  assert.ok(!await page.evaluate(async id => (await window.desktop.terminalList()).some(t => t.id === id), term.id));
+  await page.evaluate(input => window.desktop.workerNative(input), { ...term, type: 'terminal_write',
+    data: '$dfscPid=$PID; Write-Output ("clear-" + "marker"); Write-Output "next"\r' });
+  const rows = terminal.locator('.xterm-rows');
+  await rows.getByText('clear-marker', { exact: true }).first().waitFor();
+  await terminal.getByRole('button', { name: '清空终端' }).click();
+  await rows.getByText('clear-marker', { exact: true }).first().waitFor({ state: 'hidden' });
+  await page.keyboard.type('if ($PID -eq $dfscPid) { "same-" + "shell" }');
+  await page.keyboard.press('Enter');
+  await rows.getByText('same-shell', { exact: true }).first().waitFor();
+  checks.push('clear terminal button preserves focused shell, PID and terminal');
+  const quote = path => `'${path.replaceAll("'", "''")}'`;
+  await page.evaluate(input => window.desktop.workerNative(input), { ...term, type: 'terminal_write',
+    data: `& ${quote(process.execPath)} ${quote(service)}\r` });
+  let listener;
+  for (let i = 0; i < 150 && !listener; i++) {
+    await new Promise(done => setTimeout(done, 100));
+    try { listener = JSON.parse(await readFile(receipt, 'utf8')); } catch {}
+  }
+  assert.equal(listener?.cwd, checkout);
+  await capture('native-terminal.png');
+  await terminal.getByRole('button', { name: '关闭终端面板' }).click();
+  const url = `http://127.0.0.1:${listener.port}/preview`;
+  const outputResponse = await fetch(new URL('/output', url), { signal: AbortSignal.timeout(15000) });
+  assert.equal(await outputResponse.text(), 'flushed');
+  await app.evaluate(async ({ session }, url) => session.fromPartition('persist:desktop-browser').cookies.set({
+    url, name: 'personal-browser-marker', value: 'fixture',
+  }), url);
+  const original = await page.evaluate(() => window.desktop.browserList());
+  if (nativeOnly) {
+    await native.getByRole('button', { name: '访问权限' }).click();
+    await native.locator('.permission-menu button').filter({ hasText: '完全访问' }).click();
+    const grant = native.getByRole('dialog', { name: '启用完全访问？' });
+    await grant.waitFor();
+    await capture('native-session-grant.png');
+    await grant.getByRole('button', { name: '仅本会话启用' }).click();
+    await native.locator('.permission-trigger.permission-full-access').waitFor();
+  }
+  previewUrl = url;
+  await editorInput.fill('native-private-open-page');
+  await editorInput.press('Enter');
+  const previewRequest = native.locator('.worker-native-question');
+  if (!nativeOnly) {
+    await previewRequest.getByText(/允许打开这个本地预览/u).waitFor();
+    assert.ok((await previewRequest.innerText()).includes(url));
+    await previewRequest.getByRole('button', { name: '确认', exact: true }).click();
+  }
+  await transcript.getByText('native-private-opened', { exact: true }).waitFor();
+  await browser.getByText('Before', { exact: true }).waitFor();
+  if (nativeOnly) {
+    assert.equal(await previewRequest.count(), 0);
+    await native.getByRole('button', { name: '访问权限' }).click();
+    await native.locator('.permission-menu button').filter({ hasText: '请求批准' }).click();
+    await native.locator('.permission-trigger.permission-ask').waitFor();
+    checks.push('full access local preview without second approval; restore ask');
+  }
+  const owner = await page.evaluate(() => window.desktop.browserList());
+  assert.ok(owner.owner.startsWith(`worker:${nativeRef.taskId}:`));
+  assert.equal(owner.tabs.length, 1);
+  assert.equal(owner.tabs[0].profile, undefined);
+  const previewImage = nativeOnly && await app.evaluate(async ({ webContents }, url) => {
+    const contents = webContents.getAllWebContents().find(item => item.getURL() === url);
+    const image = await contents.capturePage();
+    if (image.isEmpty()) throw Error('empty preview screenshot');
+    return image.resize({ width: 320 }).toPNG().toString('base64');
+  }, url);
+  await browser.getByRole('button', { name: '关闭浏览器面板' }).click();
+  if (previewImage) {
+    await editorInput.evaluate((input, data) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))],
+        'native-private-preview.png', { type: 'image/png' }));
+      input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, previewImage);
+    await native.locator('.attachment-card.image img').waitFor();
+  }
+  await editorInput.fill('native-private-edit-page');
+  await editorInput.press('Enter');
+  const approval = page.getByRole('button', { name: '批准本次操作' });
+  const edited = transcript.getByText('native-private-edited', { exact: true });
+  await approval.or(edited).first().waitFor();
+  if (await approval.isVisible()) {
+    assert.ok(await approval.evaluate(button => {
+      const rect = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+    }));
+    await capture('native-approval.png');
+    await native.getByRole('button', { name: '稍后处理' }).click();
+    await native.getByRole('button', { name: '处理审批' }).click();
+    await approval.click();
+    checks.push('native local one-call approval');
+  }
+  await edited.waitFor();
+  assert.equal((await readFile(previewPath, 'utf8')).trim(), editedPage);
+  assert.equal(nativeCalls, 6);
+  if (previewImage) checks.push('embedded page capture pasted into private native prompt reaches the simulated vision model');
+  await page.locator('.right-tool-rail').getByRole('button', { name: '浏览器' }).click();
+  await browser.getByText('Before', { exact: true }).waitFor();
+  await browser.getByRole('button', { name: '刷新' }).click();
+  await browser.getByText('After', { exact: true }).waitFor();
+  await browser.getByRole('button', { name: '关闭浏览器面板' }).click();
+  await page.waitForFunction(async owner => (await window.desktop.browserList()).owner === owner, original.owner);
+  checks.push('native owner-scoped embedded browser loads and refreshes a fixture preview and restores the prior owner');
+  await writeFile(join(checkout, 'private.txt'), 'secret-local-file');
+  await native.getByRole('button', { name: '交还', exact: true }).press('Enter');
+  const inventory = () => execFileSync('git', ['-C', checkout, 'status', '--porcelain=v1', '--no-renames',
+    '--ignored=matching', '--untracked-files=all'], { env: gitEnv, windowsHide: true, encoding: 'utf8' }).trim();
+  await native.locator('input[type=checkbox], [data-worker-error]').first().waitFor();
+  assert.deepEqual(inventory().split(/\r?\n/u), ['?? private.txt', '?? shared.mjs']);
+  assert.deepEqual(await native.locator('[data-worker-error]').evaluateAll(nodes => nodes.map(n => n.dataset.workerError)), [], inventory());
+  assert.throws(() => process.kill(listener.pid, 0), { code: 'ESRCH' });
+  for (const request of [{ action: 'summary' }, { action: 'context' }, { action: 'file', path: 'shared.mjs' },
+    { action: 'agents' }, { action: 'diff', base: '' }]) await assert.rejects(panelRead(request));
+  await assert.rejects(fetch(url, { signal: AbortSignal.timeout(3000) }));
+  await assert.rejects(page.evaluate(input => window.desktop.workerNative(input),
+    { ...term, type: 'terminal_write', data: 'echo stale\r' }));
+  checks.push('native terminal runs an isolated preview, drain verifies exit and rejects stale terminal input');
+  assert.equal(await app.evaluate(({ webContents }, url) => webContents.getAllWebContents()
+    .some(contents => contents.getURL() === url), url), false);
+  if (nativeOnly) {
+    await close();
+    await launch();
+    await page.setViewportSize({ width: 1280, height: 820 });
+    await page.locator('.sidebar-search-toggle').click();
+    await page.locator('.worker-source').getByRole('button', { name: '外部 Agent', exact: true }).click();
+    await page.locator(`.sidebar [data-worker-task="${nativeRef.taskId}"] button`).click();
+    native = page.locator('.worker-native');
+    transcript = page.locator('#worker-transcript');
+    await native.getByRole('button', { name: '继续本机编辑' }).waitFor();
+    assert.equal(nativeCalls, 6);
+    assert.equal(await native.locator('input:checked').count(), 0);
+    checks.push('full Electron restart in review does not launch inference or resume sharing');
+  }
+  await native.getByRole('button', { name: '继续本机编辑' }).click();
+  await transcript.getByText('native-private-delivered', { exact: true }).waitFor();
+  assert.equal(nativeCalls, 6);
+  assert.equal(sideCalls, 1);
+  await native.getByRole('button', { name: '交还', exact: true }).click();
+  const share = native.getByRole('checkbox', { name: /shared\.mjs/u });
+  await share.or(native.locator('[data-worker-error]')).first().waitFor();
+  assert.deepEqual(await native.locator('[data-worker-error]').evaluateAll(nodes => nodes.map(n => n.dataset.workerError)), [], inventory());
+  await share.waitFor();
+  assert.equal(await native.locator('input:checked').count(), 0);
+  await share.check();
+  const brief = native.getByRole('textbox', { name: '共享摘要' });
+  assert.equal(await brief.inputValue(), '');
+  await brief.fill('approved-native-note');
+  await capture('native-review.png');
+  await native.getByRole('button', { name: '确认共享并交还' }).click();
+  await native.waitFor({ state: 'detached' });
+  await transcript.locator('.worker-local-history').getByText('native-private-edited', { exact: true }).waitFor();
+  const handoff = await cli(isolated.connection, 'handoff', nativeRef);
+  assert.doesNotMatch(JSON.stringify(handoff), /private.txt|secret-local-file|native-private-/u);
+  assert.deepEqual(handoff.changes.map(c => c.path), ['shared.mjs']);
+  const again = { taskId: nativeRef.taskId, key: 'native-recheck', previousAttempt: handoff.resumeFrom, message: 'recheck-native' };
+  assert.equal(await cli(isolated.connection, 'send', again, false), 'worker:stale');
+  const resumed = await acp(isolated.connection, handoff, nativeOnly);
+  const last = resumed ?? await cli(isolated.connection, 'send', { ...again, acknowledge: handoff.acknowledge });
+  const verified = await finishNative(last);
+  assert.equal(verified.summary, 'native-checked');
+  const sha256 = createHash('sha256').update(await readFile(previewPath)).digest('hex');
+  assert.deepEqual(verified.evidence.checks, [{ path: 'shared.mjs', command: 'node --check --input-type=module -',
+    exitCode: 0, sha256 }]);
+  assert.deepEqual(verified.evidence.cases, [{ path: 'shared.mjs', total: 2, failed: [], engine: 'QuickJS/WASM',
+    sha256, casesSha256: createHash('sha256').update(pageCases).digest('hex') }]);
+  checks.push('original validator checks syntax and both QuickJS cases against the exact browser module after handoff');
+  assert.equal((await cli(isolated.connection, 'accept', last)).accepted, true);
+  if (nativeOnly) {
+    const before = [calls, nativeCalls];
+    await close();
+    await launch();
+    const result = await cli(isolated.connection, 'result', last);
+    assert.equal(result.summary, 'native-checked');
+    assert.deepEqual(result.evidence, verified.evidence);
+    assert.doesNotMatch(JSON.stringify(result), /native-private-|private.txt|secret-local-file/u);
+    assert.equal((await cli(isolated.connection, 'status', { taskId: last.taskId })).accepted, true);
+    await page.locator('.sidebar-search-toggle').click();
+    await page.locator('.worker-source').getByRole('button', { name: '外部 Agent', exact: true }).click();
+    await page.locator(`.sidebar [data-worker-task="${last.taskId}"] button`).click();
+    const archive = page.locator('#worker-transcript .worker-local-history');
+    await archive.getByText('native-private-edited', { exact: true }).waitFor();
+    assert.doesNotMatch(await archive.innerText(), /上轮公开回答|worker-verified/u);
+    await page.locator('#worker-transcript').evaluate(el => { el.scrollTop = 0; });
+    await capture('native-returned.png');
+    await page.locator('.worker-top').getByRole('button', { name: '返回', exact: true }).click();
+    await page.locator('.sidebar-search-toggle').click();
+    assert.deepEqual([calls, nativeCalls], before);
+    checks.push('accepted result survives full Electron restart without private transcript or additional inference');
+    const path = isolated.connection;
+    const fresh = await cli(path, 'dispatch', { ...isolate, key: 'retention-fixture',
+      worker: 'validator', message: 'native-validator' });
+    assert.equal((await finishNative(fresh)).summary, 'worker-verified');
+    assert.equal((await cli(path, 'dispose', { ...fresh, action: 'retain' })).approval, 'pending');
+    assert.deepEqual(await cli(path, 'retention_challenge', fresh), { route: 'local' });
+    const signer = generateKeyPairSync('ed25519');
+    await page.getByRole('button', { name: '天工·百工', exact: true }).click();
+    const panel = page.locator('.worker-panel');
+    await panel.locator(`.worker-client[data-client="${isolated.id}"]`).click();
+    const disclosure = panel.getByRole('button', { name: '长期保留审批' });
+    await disclosure.click();
+    const field = panel.getByRole('textbox', { name: '审批公钥' });
+    const consent = panel.getByRole('checkbox', { name: '已独立核对公钥及人审要求' });
+    const pin = panel.getByRole('button', { name: '信任本次连接' });
+    await field.fill('invalid');
+    await consent.check();
+    assert.ok(await pin.isDisabled());
+    const publicKey = signer.publicKey.export({ format: 'jwk' }).x;
+    await field.fill(publicKey);
+    assert.ok(!await consent.isChecked() && await pin.isDisabled());
+    await consent.check();
+    await pin.click();
+    await field.waitFor({ state: 'detached' });
+    await disclosure.click();
+    await panel.getByText(publicKey, { exact: true }).waitFor();
+    await disclosure.evaluate(async el => {
+      await Promise.all(el.nextElementSibling.getAnimations({ subtree: true }).map(a => a.finished));
+    });
+    await capture('native-retention.png');
+    assert.equal((await cli(path, 'discover')).retentionApproval, 1);
+    const challenge = await withPeer(path, 'acp', async ({ send, read, child, done }) => {
+      const capability = 'dfsc.dev/retention-approval';
+      send(1, 'initialize', { protocolVersion: 1, _meta: { [capability]: 1 } });
+      assert.equal((await read()).result._meta[capability], 1);
+      send(2, '_dfsc/retention_challenge', fresh);
+      const response = await read();
+      child.stdin.end();
+      assert.deepEqual(await done, [0, null]);
+      return response.result;
+    });
+    assert.equal(challenge.route, 'signed');
+    assert.equal(JSON.parse(challenge.text).taskId, fresh.taskId);
+    const reply = { ...fresh, nonce: challenge.nonce, approve: true,
+      signature: sign(null, Buffer.from(challenge.text + '\napprove'), signer.privateKey).toString('base64url') };
+    assert.equal(await cli(path, 'retention_response', { ...reply, approve: false }, false), 'worker:stale');
+    await withPeer(path, 'mcp', async ({ send, read, child, done }) => {
+      send(1, 'initialize', { protocolVersion: '2025-11-25' });
+      assert.ok((await read()).result);
+      send(undefined, 'notifications/initialized', {});
+      send(2, 'tools/list', {});
+      assert.ok((await read()).result.tools.some(t => t.name === 'dfsc_retention_response'));
+      send(3, 'tools/call', { name: 'dfsc_retention_response', arguments: reply });
+      const response = await read();
+      assert.equal(JSON.parse(response.result.content[0].text).approval, 'approved');
+      child.stdin.end();
+      assert.deepEqual(await done, [0, null]);
+    });
+    assert.equal(await cli(path, 'retention_response', reply, false), 'worker:stale');
+    await panel.getByRole('button', { name: '恢复本机审批' }).click();
+    await panel.getByText(publicKey, { exact: true }).waitFor({ state: 'detached' });
+    assert.equal((await cli(path, 'discover')).retentionApproval, undefined);
+    checks.push('desktop pin, ACP challenge, MCP signed retention, CLI tamper and replay denial, local fallback');
+  }
+  assert.equal(await readFile(join(checkout, 'private.txt'), 'utf8'), 'secret-local-file');
+  checks.push('native private Step RPC, fixture file changes, explicit Diff selection, mandatory handoff acknowledgement and projected read');
+}
+
+try {
+  await launch();
+  const initial = await state();
+  assert.equal(initial.enabled, false);
+  assert.equal(initial.available, true);
+  assert.equal(initial.channel, 'fixture');
+  if (nativeOnly) {
+    page.setDefaultTimeout(20000);
+    await page.evaluate(async () => {
+      const { modules, revision } = await window.desktop.instructionModules();
+      modules[0].content = 'COMMON-MARKER';
+      modules[1].content = 'WORKER-MARKER';
+      modules.push({ id: crypto.randomUUID(), name: 'CI', content: 'VALIDATOR-MARKER', automatic: false, workers: ['validator'] });
+      await window.desktop.saveInstructionModules(modules, revision);
+    });
+    await mkdir(join(nativeRoot, 'agent'), { recursive: true });
+    await writeFile(join(nativeRoot, 'agent', 'AGENTS.md'), 'LOCAL-MARKER');
+    await page.setViewportSize({ width: 1280, height: 820 });
+    git('init', '--initial-branch=main');
+    await writeFile(join(other, 'note.txt'), 'worker-local-evidence');
+    await writeFile(join(other, 'shared.mjs.cases.json'), pageCases);
+    git('add', '--', 'note.txt', 'shared.mjs.cases.json');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture');
+    await action({ type: 'enable' });
+    const paired = await action({ type: 'pair', binding: initial.binding, name: 'Native test', preset: 'custom',
+      builtins: ['validator'],
+      projects: [{ path: other, alias: 'other', isolated: true }], model: 'step-5', background: false, recordConversation: true });
+    await page.locator('.sidebar-search-toggle').click();
+    await page.locator('.worker-source').getByRole('button', { name: '外部 Agent', exact: true }).click();
+    await nativeAcceptance(paired.clients.at(-1));
+    await action({ type: 'disable' });
+  } else await fullAcceptance(initial);
+  await close();
+  assert.deepEqual(errors, []);
+  passed = true;
+} finally {
+  if (!passed && app && page && !page.isClosed()) await capture('failure.png').catch(() => {});
+  if (app) await close();
+  model.closeAllConnections();
+  model.close();
+  await writeFile(join(output, 'verification.json'), JSON.stringify({
+    passed, checks, errors, calls, nativeCalls, sideCalls, simulatedModel: true, realAccount: false,
+  }, null, 2) + '\n');
+}
+console.log(`Workers Electron acceptance passed (${checks.length} groups): ${output}`);

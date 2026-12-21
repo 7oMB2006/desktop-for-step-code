@@ -5,8 +5,38 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TerminalEvent, TerminalInfo, TerminalSnapshot } from '../src/contracts';
 import { terminalEnvironment, terminalInput, terminalSize } from './terminal-policy';
+import { EventEmitter } from 'node:events';
+import { RpcProcess } from './runtime';
+import type { DirectoryIdentity } from './external-connector-gateway';
 
-type Entry = { info: TerminalInfo; chunks: { seq: number; data: string }[]; bytes: number; seq: number; child?: ChildProcess; cancel?: () => void; closing?: Promise<void> };
+type TerminalJob = { script: string; directory: DirectoryIdentity; home?: string; cache: string };
+
+class JobTerminal extends EventEmitter {
+  connected = true;
+  private rpc: RpcProcess;
+  constructor({ script, home, directory, cache }: TerminalJob, node: string, host: string, cwd: string) {
+    super();
+    if (process.platform !== 'win32' || !script || directory.path !== cwd) throw new Error('Missing terminal containment');
+    this.rpc = new RpcProcess(value => {
+      if (value.type === 'desktop_exit') {
+        this.connected = false;
+        this.emit('exit');
+      } else this.emit('message', value);
+    }, 1024 * 1024, script);
+    const env = terminalEnvironment(process.env);
+    env.PSModuleAnalysisCachePath = join(cache, 'ModuleAnalysisCache');
+    if (home) {
+      for (const key of Object.keys(env))
+        if (/^(HOME|HOMEPATH|HOMEDRIVE|USERPROFILE|APPDATA|LOCALAPPDATA|PSMODULEPATH|TEMP|TMP)$/i.test(key)) delete env[key];
+      Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home });
+    }
+    this.rpc.start(node, host, cwd, env, ['--terminal-job']);
+  }
+  send(value: Record<string, unknown>) { this.rpc.sendRecord(value); }
+  stop() { this.connected = false; return this.rpc.stop(); }
+}
+
+type Entry = { info: TerminalInfo; chunks: { seq: number; data: string }[]; bytes: number; seq: number; child?: ChildProcess | JobTerminal; cancel?: () => void; closing?: Promise<void> };
 const key = (path: string) => normalizedWorkspaceKey(path, process.platform);
 // Concurrent Windows tree enumeration can exceed three seconds on a busy host.
 const terminationTimeout = process.platform === 'win32' ? 10000 : 3000;
@@ -49,7 +79,7 @@ export class TerminalSessions {
   private stopping = false;
   private closing = new Set<Promise<void>>();
   constructor(private node: string, private host: string, private emit: (event: TerminalEvent) => void,
-    private terminate = terminateTerminalHost) {}
+    private terminate = terminateTerminalHost, private job?: TerminalJob) {}
   list(cwd?: string): TerminalSnapshot[] {
     return [...this.entries.values()].filter(entry => cwd === undefined || key(entry.info.cwd) === key(cwd))
       .map(entry => ({ ...entry.info, chunks: [...entry.chunks] }));
@@ -64,9 +94,10 @@ export class TerminalSessions {
     const pwsh = join(process.env.ProgramFiles ?? 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe');
     const shell = process.platform === 'darwin' ? '/bin/zsh' : existsSync(pwsh) ? pwsh : join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const entry: Entry = { info: { id: randomUUID(), cwd, title: `${process.platform === 'darwin' ? 'zsh' : 'PowerShell'} ${number}`, status: 'starting', cols, rows }, chunks: [], bytes: 0, seq: 0 };
-    this.entries.set(entry.info.id, entry);
-    const child = spawn(this.node, [this.host], { cwd, env: terminalEnvironment(process.env),
+    const child = this.job ? new JobTerminal(this.job, this.node, this.host, cwd)
+      : spawn(this.node, [this.host], { cwd, env: terminalEnvironment(process.env),
       windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    this.entries.set(entry.info.id, entry);
     entry.child = child;
     this.emit({ type: 'state', terminal: { ...entry.info } });
     return new Promise((resolve, reject) => {
@@ -96,6 +127,8 @@ export class TerminalSessions {
           while (entry.bytes > 512 * 1024 && entry.chunks.length > 1)
             entry.bytes -= Buffer.byteLength(entry.chunks.shift()!.data);
           this.emit({ type: 'data', id: entry.info.id, seq: message.seq, data: message.data });
+          // A private panel can unmount while its server continues to log.
+          if (child instanceof JobTerminal && child.connected) child.send({ type: 'ack', seq: message.seq });
         } else if (message.type === 'exit') {
           entry.info.status = 'exited'; entry.info.exitCode = Number.isInteger(message.exitCode) ? message.exitCode : undefined;
           this.emit({ type: 'state', terminal: { ...entry.info } });
@@ -106,9 +139,10 @@ export class TerminalSessions {
         if (entry.child !== child) return;
         clearTimeout(timer);
         if (!entry.closing && entry.info.status !== 'exited') fail();
-        entry.child = undefined;
+        // Retain the Job until stop() has independently verified its descendants.
+        if (!(child instanceof JobTerminal)) entry.child = undefined;
       });
-      child.send({ type: 'start', shell, cwd, cols, rows });
+      child.send({ type: 'start', shell, cwd, cols, rows, ...(this.job && { directory: this.job.directory }) });
     });
   }
   private require(id: string) {
@@ -130,7 +164,7 @@ export class TerminalSessions {
   ack(id: string, seq: unknown) {
     const entry = this.require(id);
     if (!Number.isSafeInteger(seq) || (seq as number) < 0 || (seq as number) > entry.seq) throw new Error('Invalid terminal acknowledgement');
-    if (entry.child?.connected) entry.child.send({ type: 'ack', seq });
+    if (!this.job && entry.child?.connected) entry.child.send({ type: 'ack', seq });
   }
   async close(id: string) {
     const entry = this.require(id);
@@ -152,7 +186,8 @@ export class TerminalSessions {
     entry.cancel = undefined;
     const child = entry.child;
     if (!child) return;
-    await this.terminate(child);
+    if (child instanceof JobTerminal) await child.stop();
+    else await this.terminate(child);
     entry.child = undefined;
   }
   async stopAll() {

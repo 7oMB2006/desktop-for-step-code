@@ -7,6 +7,8 @@ export const runtimeExecutionSetting = {
 } as const;
 
 const entries = [
+  ['workers', 'dispatch', '外部 Agent 派工', 'External agent dispatch', '配对 接入 授权 连接 ACP pairing permissions'],
+  ['worker-storage', 'ledger', '派工账本', 'Dispatch ledger', '百工 外部 Agent 设备存储 本机存储 回收 空间 device storage workers replies'],
   ['account', 'usage', '用量统计', 'Usage overview', 'token 用量 消耗'],
   ['web-search', '', '搜索顺序', 'Search order', '阶跃 Tavily Exa Brave 博查 Bocha SearXNG 降级 优先级 fallback'],
   ['browser', 'browser-profiles', '浏览器资料', 'Browser profiles', 'Cookie 登录 站点数据 sign-in storage'],

@@ -26,6 +26,20 @@ const vault = (root: string) => new AuthVault(root, safeStorageMock);
 const marker = 'fixture-only-vault-key';
 const credentials = { step: { type: 'oauth', access: marker, refresh: 'fixture', expires: Number.MAX_SAFE_INTEGER, profile: 'platform_cn' } };
 
+test('background worker reads only an existing vault and never migrates or removes legacy files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auth-vault-worker-'));
+  const store = vault(root);
+  await assert.rejects(store.loadExisting(), /No saved/);
+  await store.save(credentials);
+  assert.deepEqual(await store.loadExisting(), credentials);
+  const before = await readFile(join(root, 'auth.dpapi'));
+  const legacy = join(root, 'auth.json');
+  await writeFile(legacy, '{}');
+  await assert.rejects(store.loadExisting(), /review credentials/);
+  assert.equal(await readFile(legacy, 'utf8'), '{}');
+  assert.deepEqual(await readFile(join(root, 'auth.dpapi')), before);
+});
+
 test('dpapi credentials with an empty plaintext store keep the vault and drop the plaintext', async () => {
   const root = await mkdtemp(join(tmpdir(), 'auth-vault-empty-plain-'));
   await writeFile(join(root, 'auth.dpapi'), safeStorageMock.encryptString(JSON.stringify(credentials)));

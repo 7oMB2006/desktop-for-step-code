@@ -20,6 +20,21 @@ await build({
   } }],
 });
 const { CrashLog } = await import(pathToFileURL(modulePath).href);
+test('a disconnected launcher console is not a fatal IPC error', async () => {
+  const code = `
+    const { installCrashLog } = await import(${JSON.stringify(pathToFileURL(modulePath).href)});
+    installCrashLog();
+    for (const pipe of [process.stdout, process.stderr]) {
+      pipe.emit('error', Object.assign(new Error('broken pipe'), {code:'EPIPE'}));
+      try { pipe.emit('error', Object.assign(new Error('other'), {code:'EIO'})); }
+      catch (e) { if (e.code === 'EIO') continue; }
+      process.exit(2);
+    }
+    console.log('alive');`;
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', code],
+    { cwd: compiledRoot, windowsHide: true });
+  assert.equal(stdout.trim(), 'alive');
+});
 async function fixture(run: (log: any, root: string) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), 'desktop-crash-redaction-'));
   try { await run(new CrashLog(root), root); }

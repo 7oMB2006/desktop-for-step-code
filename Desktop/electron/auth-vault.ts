@@ -76,6 +76,15 @@ export class AuthVault {
     return safeStorage;
   }
 
+  async loadExisting(): Promise<AuthData> {
+    const storage = await this.backend();
+    if (!storage.isEncryptionAvailable() || await optionalFile(this.legacyPath) || await optionalFile(this.retiredPath))
+      throw new Error('Open Desktop to review credentials');
+    const encrypted = await optionalFile(this.path);
+    if (!encrypted) throw new Error('No saved desktop credentials');
+    return parseAuth(storage.decryptString(encrypted));
+  }
+
   async load(): Promise<AuthData> {
     const safeStorage = await this.backend();
     if (!safeStorage.isEncryptionAvailable()) throw new Error('System credential protection is unavailable');

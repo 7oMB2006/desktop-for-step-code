@@ -99,6 +99,7 @@ export const acceptanceGroups = {
     'verify-session-navigation.mjs',
     'verify-cold-submission-electron.mjs',
     'verify-resident-session-isolation.mjs',
+    'verify-worker-package.mjs',
     'verify-feedback-electron.mjs',
     'verify-session-reading.mjs',
     'verify-session-startup.mjs',
@@ -166,6 +167,7 @@ export const acceptanceGroups = {
     'verify-provider-proxy.mjs',
     'verify-crash-log.mjs',
     'verify-steppage-registration.mjs',
+    'verify-workers-electron.mjs',
   ],
 };
 
@@ -393,9 +395,11 @@ export function validateInventory(files, groups = acceptanceGroups, excluded = l
 export const macosExclusions = {
   'verify-cold-submission-electron.mjs': 'Requires an unpacked Windows x64 resident-runtime package and the bundled node.exe.',
   'verify-resident-session-isolation.mjs': 'Requires the Windows x64 v018 resident-runtime package and process/Job checks.',
+  'verify-worker-package.mjs': 'Requires the Windows x64 unpacked Desktop, DPAPI and bundled worker launcher.',
   'verify-windows-commands.mjs': 'Requires Windows executable discovery, Git Bash and PowerShell.',
   'verify-plugin-update-electron.mjs': 'Requires Windows Job Object process-tree release and session restoration; automatic release is not supported on macOS.',
   'verify-task-workspaces.mjs': 'Injects a source Electron entry point and cannot yet exercise the packaged macOS app.',
+  'verify-workers-electron.mjs': 'Requires Windows DPAPI, local named pipes and the NTFS worker helper.',
 };
 // Append moved fixtures after each group's existing work (notably native RPC).
 // Weights are source + packaged seconds from macOS receipts; see docs/CI.md.

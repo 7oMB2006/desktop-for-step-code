@@ -1,4 +1,5 @@
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdir, realpath, readFile, writeFile } from 'node:fs/promises';
@@ -65,12 +66,13 @@ let failed = false;
 let app;
 let page;
 const launch = async () => {
-  app = await electron.launch({ ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { ...(executablePath ? { executablePath } : { args: [resolve('.')] }), env, timeout: 60000 },
+    { controller: { ...process.env, DESKTOP_ACCEPTANCE_MODE: 'background' } });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
   await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
+    if (window.isVisible()) throw new Error('Expected hidden fixture');
   });
   await page.waitForFunction(() => {
     const input = document.querySelector('.composer > .composer-input');
@@ -120,6 +122,9 @@ const assertPrompt = (label, global, project) => {
   assert.equal(request.system.includes('GLOBAL_RULE_BETA'), global === 'beta');
   assert.equal(request.system.includes('PROJECT_RULE_A'), project === 'a');
   assert.equal(request.system.includes('PROJECT_RULE_B'), project === 'b');
+  assert.equal(request.system.includes('SHARED_MODULE'), label !== 'OLD-EMPTY');
+  assert.ok(!request.system.includes('WORKER_ONLY'));
+  assert.equal(request.system.includes('CUSTOM_ONLY_A'), ['A-RESTARTED', 'RELAUNCH-A'].includes(label));
 };
 try {
   await launch();
@@ -164,6 +169,17 @@ try {
   await page.getByRole('button', { name: '重新加载已保存指令', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.instructions-editor textarea')?.value === 'MANUAL_RULE');
   await saveUI(globalA);
+  const picker = page.locator('.instruction-picker select');
+  await picker.selectOption('common');
+  await saveUI('SHARED_MODULE');
+  await picker.selectOption('worker');
+  await saveUI('WORKER_ONLY');
+  await page.getByRole('button', { name: '新增模块' }).click();
+  await page.getByLabel('模块名称').fill('CI');
+  await assertFocusVisible(page, page.getByLabel('模块名称'), 'Custom module name');
+  await saveUI('CUSTOM_ONLY_A');
+  await picker.selectOption('personal');
+  assert.equal(await page.locator('.instructions-editor textarea').inputValue(), globalA);
   await closeSettings();
 
   const a = await page.evaluate(runtimeId => window.desktop.command('new_session', {}, runtimeId), oldEmpty.runtimeId);
@@ -171,6 +187,13 @@ try {
   assert.notEqual(a.runtimeId, oldEmpty.runtimeId, 'New sessions must not reuse empty workers with old instructions');
   await send('OLD-EMPTY', oldEmpty.runtimeId); assertPrompt('OLD-EMPTY', undefined, 'a');
   await send('A-FIRST', a.runtimeId); assertPrompt('A-FIRST', 'alpha', 'a');
+  await page.reload();
+  await page.getByRole('button', { name: '会话指令' }).click();
+  const choices = page.locator('.instruction-dialog');
+  await choices.getByText(/个人.*通用/u).waitFor();
+  await choices.getByRole('checkbox', { name: 'CI' }).click();
+  await choices.locator('input:checked:enabled').waitFor();
+  await choices.getByRole('button', { name: '关闭' }).click();
   await send('HOLD-A', a.runtimeId);
   await page.reload();
   await openInstructions();

@@ -285,7 +285,7 @@ export function BackgroundAgentsView({ open, runtimeId, sessionId, connected, se
     };
     refresh.current = () => { void read(); };
     void read();
-    const unsubscribe = window.desktop?.onEvent?.(event => {
+    const unsubscribe = client !== window.desktop ? undefined : window.desktop?.onEvent?.(event => {
       if (event.runtimeId === runtimeId && (!event.sessionId || event.sessionId === sessionId)
         && ['desktop_background_changed', 'agent_end'].includes(event.type)) void read();
     });

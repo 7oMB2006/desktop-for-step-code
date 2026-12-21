@@ -1,0 +1,801 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import './worker-entrance.css';
+import { ArrowRight, Check, ChevronLeft, ChevronRight, Copy, Cpu, FileSearch, Folder, FolderPlus, Folders, GitBranch, History, Info, KeyRound, Layers, Link2, MessageSquare, Minus, Monitor, Plus, RefreshCw, ShieldAlert, ShieldCheck, SlidersHorizontal, Undo2, Unlink, Unplug } from 'lucide-react';
+import './capability-settings.css';
+import { WorkerInspector } from './WorkerSidebar';
+import { WorkerAppearanceEditor, WorkerMark } from './WorkerIdentity';
+import type { DesktopBridge } from './contracts';
+import { DisclosureSelect } from './DisclosureSelect';
+import { DisclosureChevron } from './DisclosureChevron';
+import { useAnimatedDisclosure } from './useAnimatedDisclosure';
+import { workerBuiltins, workerPresets, type WorkerBuiltin, type WorkerAction, type WorkerIndex, type WorkerInventory, type WorkerManagementState, type WorkerPreset, type WorkerScope } from './worker-management';
+
+type Pair = Extract<WorkerAction, { type: 'pair' }>;
+import { repairDescriptions, workerPermissionNames, workerProjectLimit, workerCreationLimit, type WorkerPolicy } from './worker-management';
+import { PermissionPicker } from './PermissionPicker';
+type PairMode = 'read' | 'collaborate' | 'delegate' | 'custom';
+const defaultProtocol = { Codex: 'mcp', 'Claude Code': 'mcp', Orca: 'acp', Hermes: 'mcp', OpenClaw: 'acp', custom: 'acp' };
+
+function ConnectionDetails({ open, label, children }: { open: boolean; label: string; children: React.ReactNode }) {
+  const disclosure = useAnimatedDisclosure(open);
+  return <details ref={disclosure.details}><summary hidden>{label}</summary>
+    <div ref={disclosure.body} inert={!open}><div className="worker-client-body">{children}</div></div>
+  </details>;
+}
+
+function WorkerTip({ label, text }: { label: string; text: string }) {
+  return <button type="button" className="icon-button worker-tip" aria-label={label} aria-description={text}
+    data-tooltip={text}><Info size={13}/></button>;
+}
+
+function ActivityPreview({ enabled, zh }: { enabled: boolean; zh: boolean }) {
+  return <div className="worker-activity-preview" aria-hidden="true" data-enabled={enabled}>
+    <div><MessageSquare size={13}/>{zh ? '独立会话' : 'Independent chats'}</div>
+    <div><i className="worker-group-mark"/>{zh ? '外部 Agent' : 'External agents'}
+      <span className="worker-counts"><span><i/>{zh ? '1 运行中' : '1 running'}</span>
+        <span className="worker-count-pending"><i/>{zh ? '1 待处理' : '1 pending'}</span></span>
+    </div>
+    <div className="worker-preview-fold"><div>
+      <div><WorkerMark preset="Codex"/>{zh ? '修复测试用例' : 'Fix failing tests'}</div>
+      <div><WorkerMark preset="Claude Code"/><span className="worker-live">{zh ? '检查构建日志' : 'Review build logs'}</span></div>
+    </div></div>
+    <div><Folder size={13}/>Desktop For Step Code</div>
+  </div>;
+}
+
+function LaunchDetails({ label, tip, children }: { label: string; tip?: string; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const disclosure = useAnimatedDisclosure(open);
+  return <div className="worker-setting-group">
+    <div className="worker-setting-title">
+      <button className="permission-approval-disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <DisclosureChevron/>{label}</button>
+      {tip && <WorkerTip label={tip} text={tip}/>}
+    </div>
+    <details ref={disclosure.details}><summary hidden>{label}</summary>
+      <div ref={disclosure.body} inert={!open}><div className="worker-launch">{children}</div></div>
+    </details>
+  </div>;
+}
+
+type LedgerProps = { bridge: DesktopBridge; binding: string; zh: boolean; index?: WorkerIndex };
+
+function RetentionTrust({ zh, pinned, locked, save }: {
+  zh: boolean; pinned?: string; locked: boolean; save(key: string): void;
+}) {
+  const [key, setKey] = useState('');
+  const [confirmed, confirm] = useState(false);
+  return <LaunchDetails label={zh ? '长期保留审批' : 'Retention approval'}
+    tip={zh ? '默认由你在本机审批。添加公钥后，仅此连接可使用独立审批器确认长期保留请求。'
+      : 'Approval is local by default. A public key allows an independent approver to confirm retention for this connection only.'}>
+    <p className="worker-status">{zh ? '审批必须由人确认，派工 Agent 不能持有签名权限。'
+      : 'Approval requires a person. The dispatching agent must not have signing access.'}</p>
+    {pinned ? <>
+      <code>{pinned}</code>
+      <button disabled={locked} onClick={() => save('')}><Unlink size={14}/>{zh ? '恢复本机审批' : 'Return to local approval'}</button>
+    </> : <>
+      <label>{zh ? '审批公钥' : 'Approval public key'}
+        <input autoComplete="off" spellCheck={false} placeholder="Ed25519 · Base64url" value={key}
+          disabled={locked} onChange={e => { setKey(e.target.value.trim()); confirm(false); }}/></label>
+      <label className="checkbox"><input type="checkbox" checked={confirmed} disabled={locked}
+        onChange={e => confirm(e.target.checked)}/>{zh ? '已独立核对公钥及人审要求' : 'Verified key and human review independently'}</label>
+      <button disabled={locked || !confirmed || !/^[a-zA-Z0-9_-]{43}$/u.test(key)}
+        onClick={() => save(key)}><KeyRound size={14}/>{zh ? '信任本次连接' : 'Trust for this connection'}</button>
+    </>}
+  </LaunchDetails>;
+}
+
+function Inventory(props: LedgerProps) {
+  const [open, setOpen] = useState(false);
+  const disclosure = useAnimatedDisclosure(open);
+  return <>
+    <button className="permission-approval-disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <DisclosureChevron/>{props.zh ? '当前账号的派工账本' : 'Dispatch ledger for this account'}</button>
+    <details ref={disclosure.details}><summary hidden>{props.zh ? '派工账本' : 'Dispatch ledger'}</summary>
+      <div ref={disclosure.body} inert={!open}>{open && <WorkerLedger {...props}/>}</div>
+    </details>
+  </>;
+}
+
+export function WorkerLedger({ bridge, binding, zh, index }: LedgerProps) {
+  const [page, setPage] = useState<WorkerInventory>();
+  const [caller, setCaller] = useState('');
+  const [trash, setTrash] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const restore = async (taskId: string, attemptId: string) => {
+    setRestoring(true);
+    try {
+      await bridge.workerAction({ type: 'protect-reply', taskId, attemptId });
+      setCursors([]);
+    } catch { setError(true); }
+    finally { setRestoring(false); }
+  };
+  const [cursors, setCursors] = useState<string[]>([]);
+  const [error, setError] = useState(false);
+  const [inspection, inspect] = useState<{ anchor: string; attempt: string }>();
+  const selected = inspection && index?.rows.find(row => row.attemptId === inspection.anchor);
+  useEffect(() => {
+    let stale = false;
+    setError(false);
+    void bridge.workerInventory(binding, cursors.at(-1), { ...(caller && { caller }), trash }).then(value => {
+      if (!stale) setPage(value);
+    }, () => { if (!stale) { setPage(undefined); setError(true); } });
+    return () => { stale = true; };
+  }, [binding, bridge, cursors, index, caller, trash]);
+  const reasons = { unknown: '状态未确认', active: '使用中', recycled: '回答已回收', retained: '长期保留',
+    private: '本机接管记录', review: '待核对', protected: '受保护' };
+  const bytes = (value: number) => value < 1024 ? `${value} B` : value < 1048576
+    ? `${(value / 1024).toFixed(1)} KiB` : `${(value / 1048576).toFixed(1)} MiB`;
+  const nav = (label: string, icon: React.ReactNode, disabled: boolean, go: () => void) =>
+    <button className="icon-button" aria-label={label} data-tooltip={label} disabled={disabled} onClick={go}>{icon}</button>;
+  return <div className="worker-launch worker-ledger">
+        <div className="worker-ledger-filters">
+          <DisclosureSelect aria-label={zh ? '派工方' : 'Caller'} value={caller}
+            onChange={e => { setCaller(e.target.value); setCursors([]); inspect(undefined); }}>
+            <option value="">{zh ? '全部派工方' : 'All callers'}</option>
+            {page?.callers?.map(c => <option key={c.id} value={c.id}>
+              {c.name ?? (zh ? '已断开' : 'Offline')} · {c.id.slice(0, 8)} · {zh ? `${c.tasks} 个任务` : `${c.tasks} tasks`} · {bytes(c.bytes)}
+            </option>)}
+          </DisclosureSelect>
+          <div className="workbench-segmented">
+            {[false, true].map(bin => <button type="button" key={String(bin)} aria-pressed={trash === bin}
+              onClick={() => { setTrash(bin); setCursors([]); inspect(undefined); }}>
+              {bin ? `${zh ? '回收站' : 'Trash'} · ${page?.trashed ?? 0}` : zh ? '全部' : 'All'}
+            </button>)}
+          </div>
+        </div>
+        <div className="external-connector-row-heading">
+          <strong role="status">{error ? (zh ? '账本不可用' : 'Ledger unavailable') : !page ? (zh ? '读取中' : 'Loading')
+            : zh ? `${page.tasks} 个任务 · ${page.attempts} 轮 · 账本占用 ${bytes(page.bytes)}`
+              : `${page.tasks} tasks · ${page.attempts} turns · Ledger ${bytes(page.bytes)}`}</strong>
+          {nav(zh ? '刷新账本' : 'Refresh ledger', <RefreshCw size={15}/>, !page && !error, () => setCursors([]))}
+          {nav(zh ? '上一页' : 'Previous page', <ChevronLeft size={15}/>, !cursors.length, () => setCursors(cursors.slice(0, -1)))}
+          {nav(zh ? '下一页' : 'Next page', <ChevronRight size={15}/>, !page?.next, () => page?.next && setCursors([...cursors, page.next]))}
+        </div>
+        {page && <p className="worker-status">{zh ? `授权已失效或离线 ${page.disconnected} 轮 · 不含工作目录`
+          : `${page.disconnected} offline or no longer authorized · Excludes working directories`}</p>}
+        {page && <dl className="worker-storage-usage">
+          <dt>{zh ? '公开回答' : 'Public replies'}</dt><dd>{bytes(page.replies)}</dd>
+          <dt>{zh ? '私聊、交接与修复材料' : 'Private turns, handoffs and edits'}</dt><dd>{bytes(page.privateBytes)}</dd>
+          <dt>{zh ? '派工、事件与轮次记录' : 'Requests, events and receipts'}</dt><dd>{bytes(page.bytes - page.privateBytes - page.replies)}</dd>
+        </dl>}
+        {page && <p className="worker-status">{zh ? `计划回收的会话内容 ${bytes(page.scheduledBytes ?? 0)} · 保留任务回执和工程文件`
+          : `${bytes(page.scheduledBytes ?? 0)} of history scheduled for removal · Receipts and files are kept`}</p>}
+        {trash && page && !page.rows.length && <p>{zh ? '回收站为空' : 'Trash is empty'}</p>}
+        {page?.rows.map(row => <div className="worker-ledger-row" key={row.attemptId}>
+          <span>{row.name ?? (zh ? '不可用连接' : 'Unavailable connection')} · {row.caller.slice(0, 8)}
+            {' · '}{zh ? ({ direct: '外部目录', isolated: '隔离工作树', scratch: '临时空间' })[row.mode] : row.mode}
+            {' · '}{bytes(row.bytes)}</span>
+          <span>{new Date(row.lastUsed).toLocaleString()} · {row.taskId.slice(0, 8)} / {row.attemptId.slice(0, 8)}
+            {' · '}{row.purged ? (zh ? '会话已清除' : 'History removed')
+              : row.cleanup && row.connected ? (row.cleanup.purgeAt ? (zh ? '最早清除' : 'Remove after') : (zh ? '移入回收站' : 'Move to trash')) +
+                ` ${new Date(row.cleanup.purgeAt ?? row.cleanup.trashAt).toLocaleString()}`
+              : row.request === 'recycle' ? (zh ? '回收待审批' : 'Removal pending approval')
+              : row.request === 'retain' ? (zh ? '保留待审批' : 'Retention pending approval')
+              : zh ? reasons[row.reason] : row.reason}
+            {row.recycleAfter && ` · ${zh ? '最早回收回答' : 'Earliest reply removal'} ${new Date(row.recycleAfter).toLocaleString()}`}</span>
+          {row.connected && <div className="worker-ledger-actions">
+          {trash && row.cleanup?.purgeAt && <button type="button" disabled={restoring}
+            onClick={() => void restore(row.taskId, row.attemptId)}>
+            <Undo2 size={14}/>{zh ? '恢复并保留' : 'Restore and keep'}</button>}
+          {index?.rows.some(r => r.taskId === row.taskId)
+            && nav(`${zh ? '查看任务' : 'Inspect task'} ${row.taskId.slice(0, 8)}${row.latest ? '' : ` / ${row.attemptId.slice(0, 8)}`}`,
+              <FileSearch size={15}/>, false, () => {
+                const anchor = index.rows.find(r => r.taskId === row.taskId);
+                if (anchor) inspect({ anchor: anchor.attemptId, attempt: row.attemptId });
+              })}
+          </div>}
+        </div>)}
+        {selected && <WorkerInspector binding={binding} bridge={bridge} row={selected} initialAttempt={inspection?.attempt} language={zh ? 'zh' : 'en'}
+          close={() => inspect(undefined)}/>}
+  </div>;
+}
+
+export function WorkerPanel({ bridge, language, index }: { bridge: DesktopBridge; language: string; index?: WorkerIndex }) {
+  const t = (zh: string, en: string) => language === 'zh' ? zh : en;
+  const [state, setState] = useState<WorkerManagementState>();
+  const joint = useRef<HTMLSpanElement>(null);
+  const launch = useRef<DOMRect | null>(null);
+  useLayoutEffect(() => {
+    const from = launch.current;
+    launch.current = null;
+    if (!from || !state?.enabled || !heading.current) return;
+    heading.current.focus({ preventScroll: true });
+    const surface = heading.current.closest('.workbench-surface');
+    const mark = surface?.querySelector<HTMLElement>('.worker-hub-heading .worker-joint');
+    if (!mark || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const to = mark.getBoundingClientRect();
+    if (!to.width) return;
+    const x = from.left - to.left + (from.width - to.width) / 2;
+    const y = from.top - to.top + (from.height - to.height) / 2;
+    const start = `translate(${x}px, ${y}px) scale(${from.width / to.width})`;
+    const flight = mark.animate([{ transform: start }, { transform: start, offset: .36, easing: 'cubic-bezier(.4,0,.16,1)' },
+      { transform: 'none' }], { duration: 740 });
+    const picker = surface?.querySelector('.worker-pick');
+    const reveal = picker?.animate([{ opacity: 0, transform: 'translateY(8px)' },
+      { opacity: 1, transform: 'none' }], { delay: 440, duration: 280, fill: 'backwards', easing: 'ease-out' });
+    const finish = () => { flight.finish(); reveal?.finish(); };
+    picker?.addEventListener('focusin', finish);
+    return () => {
+      picker?.removeEventListener('focusin', finish);
+      flight.cancel(); reveal?.cancel();
+    };
+  }, [state]);
+  const [step, go] = useState<'home' | 'agents' | 'mode' | 'projects'>('home');
+  const [mode, setMode] = useState<PairMode>('read');
+  const [policy, setPolicy] = useState<WorkerPolicy>({ preset: 'ask', reviewer: 'caller' });
+  const policyLabel = (p: WorkerPolicy, caller: string) => workerPermissionNames[p.preset][language === 'zh' ? 0 : 1]
+    + (p.preset === 'full-access' ? '' : ' · ' + (p.reviewer === 'caller' ? t(`${caller} 审批`, `Reviewed by ${caller}`) : t('本机审批', 'Local review')));
+  const policyDetail = (p: WorkerPolicy) => p.preset === 'full-access'
+    ? t('隔离工作树内的修复无需确认。不会自动合并，也不开放任意命令。', 'Isolated repairs run without confirmation. No automatic merge or arbitrary commands.')
+    : p.preset === 'ask' ? t('每次隔离修复都需批准。', 'Every isolated repair requires approval.')
+    : t('源码和测试目录内的常规小改动自动写入，其他修复需批准。', 'Routine small source and test edits apply automatically. Other repairs require approval.');
+  const [expanded, expand] = useState<string>();
+  const [preset, setPreset] = useState<WorkerPreset>('custom');
+  const [name, setName] = useState('');
+  const [model, setModel] = useState('step-5');
+  const [builtins, setBuiltins] = useState<WorkerBuiltin[]>(['default']);
+  const builtinNames = { default: t('通用', 'Default'), explorer: t('探索', 'Explorer'),
+    reviewer: t('审查', 'Reviewer'), validator: t('验证', 'Validator') };
+  const templates = (ids: readonly WorkerBuiltin[] = workerBuiltins) =>
+    `${t('内置模板', 'Built-in workers')} · ${ids.join(', ')} · ACP: ${ids[0]}`;
+  const [projects, setProjects] = useState<Pair['projects']>([]);
+  const [createProjects, setCreateProjects] = useState(false);
+  const [background, setBackground] = useState(false);
+  const [scratch, setScratch] = useState(false);
+  const [retention, setRetention] = useState('7');
+  const [customDays, setCustomDays] = useState('30');
+  const [callerCleanup, setCallerCleanup] = useState(false);
+  const [recordConversation, setRecordConversation] = useState(true);
+  const [requestLimit, setRequestLimit] = useState('');
+  const [onDemand, setOnDemand] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+  const options = useAnimatedDisclosure(advanced);
+  const [scopes, setScopes] = useState<Record<string, WorkerScope>>({});
+  const scopeNames = { task: t('仅一轮', 'One turn'), session: t('仅一个会话', 'One session'),
+    persistent: t('长期授权', 'Persistent'), pending: t('目录待审批', 'Directory pending'),
+    rejected: t('已拒绝', 'Rejected'), revoked: t('已撤销', 'Revoked') };
+  const [protocols, setProtocols] = useState<Record<string, string>>({});
+  const [confirmation, setConfirmation] = useState<WorkerAction>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const generation = useRef(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const stepHeading = useRef<HTMLHeadingElement>(null);
+  const previousStep = useRef(step);
+  useEffect(() => {
+    if (previousStep.current !== step) (stepHeading.current ?? heading.current)?.focus();
+    previousStep.current = step;
+  }, [step]);
+  const resetDraft = (agent: WorkerPreset = 'custom', label = '', access: PairMode = 'read', preserveStorage = false) => {
+    setPolicy({ preset: access === 'delegate' ? 'full-access' : access === 'collaborate' ? 'approve-for-me' : 'ask',
+      reviewer: access === 'custom' ? 'local' : 'caller' });
+    setAdvanced(false); setModel('step-5'); setRequestLimit(''); setBuiltins(['default']);
+    setProjects([]); setCreateProjects(false); setName(label); setBackground(false); setScratch(false); setOnDemand(false);
+    if (!preserveStorage) {
+      setRetention('7'); setCustomDays('30'); setCallerCleanup(false); setRecordConversation(true);
+    }
+    setPreset(agent); setMode(access);
+  };
+  const trigger = useRef<HTMLElement | null>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const disclosure = useAnimatedDisclosure(!!confirmation);
+  const ask = (action: WorkerAction, target: HTMLElement) => {
+    trigger.current = target;
+    setError(''); setNotice(''); setConfirmation(action);
+  };
+  const close = () => {
+    setConfirmation(undefined);
+    requestAnimationFrame(() => {
+      const target = trigger.current;
+      (target?.isConnected && !target.matches(':disabled') ? target : heading.current)?.focus();
+    });
+  };
+  const act = async (action?: WorkerAction) => {
+    const ticket = ++generation.current;
+    setBusy(true); setError(''); setNotice('');
+    try {
+      const next = await (action ? bridge.workerAction(action) : bridge.workerState());
+      if (ticket !== generation.current) return;
+      if (action?.type === 'enable' && next.enabled) launch.current = joint.current?.getBoundingClientRect() ?? null;
+      setState(next);
+      if (action?.type === 'pair' || action?.type === 'disable') {
+        resetDraft(); go('home');
+        const added = next.clients.find(c => !state?.clients.some(old => old.id === c.id));
+        expand(action.type === 'pair' ? added?.id : undefined);
+        if (action.type === 'pair') setNotice(t('已授权。请将启动配置添加到派工方。', 'Authorized. Add the launch configuration to your agent.'));
+      }
+      if (action?.type === 'test') setNotice(t('本机连接测试通过，未调用模型。', 'Local connection verified without a model request.'));
+    } catch (reason) {
+      if (ticket !== generation.current) return;
+      const stale = reason instanceof Error && /worker:(stale|revoked|scope)/u.test(reason.message);
+      setError(stale ? t('账号或项目授权发生变化，请刷新后重新核对。', 'Account or project access changed. Refresh and review.')
+        : t('操作未确认，请刷新状态。', 'Operation unconfirmed. Refresh the status.'));
+    } finally {
+      if (ticket === generation.current) { setBusy(false); if (confirmation) close(); }
+    }
+  };
+  useEffect(() => { void act(); return () => { generation.current++; }; }, [bridge]);
+  useEffect(() => {
+    if (confirmation?.type === 'pair') review.current?.focus();
+    else if (confirmation) cancel.current?.focus();
+  }, [confirmation]);
+  const review = useRef<HTMLDivElement>(null);
+  const locked = busy || !!confirmation;
+  const selected = projects.filter(p => state?.projects.includes(p.path));
+  const repairs = createProjects || selected.some(p => p.repairs);
+  const allSelected = selected.length > 0 && selected.length === state?.projects.length;
+  const projectDraft = (path: string, i: number) => selected.find(p => p.path === path) ?? { path, alias: `project-${i + 1}`,
+    ...((mode === 'collaborate' || mode === 'delegate') && { isolated: true, repairs: true }) };
+  const aliasesValid = selected.length <= workerProjectLimit && new Set(selected.map(p => p.alias)).size === selected.length
+    && selected.every(p => /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/u.test(p.alias));
+  const hasScope = createProjects || scratch || onDemand || selected.length > 0;
+  const limitValid = !requestLimit || (Number.isInteger(Number(requestLimit)) && Number(requestLimit) >= 1 && Number(requestLimit) <= 1000000);
+  const days = Number(retention === 'custom' ? customDays : retention);
+  const daysValid = retention === 'keep' || retention === 'replies' || (Number.isInteger(days) && days >= 1 && days <= 365);
+  const expireReplies = retention === 'replies';
+  const cleanup = retention !== 'keep' && !expireReplies && daysValid ? { days, caller: callerCleanup } : undefined;
+  const valid = builtins.length > 0 && hasScope && aliasesValid && limitValid && daysValid;
+  const summary = [model === 'step-5' ? 'Step 5' : 'Step 3.7 Flash', builtins.map(id => builtinNames[id]).join(' / '),
+    requestLimit ? t(`上限 ${requestLimit} 次请求`, `${requestLimit} requests`) : t('常规配额', 'Standard quotas'),
+    background ? t('可后台启动', 'Background launch') : t('仅运行时', 'While open'),
+    scratch && t('临时空间', 'Scratch'), onDemand && t('可申请目录', 'Directory requests'),
+    recordConversation ? t('保留协作会话', 'Keep collaboration history') : t('不记录协作时间线', 'Timeline off'),
+    cleanup && t(`验收 ${days} 天后移入回收站`, `Trash ${days} days after acceptance`),
+    retention === 'keep' && t('长期保留', 'Keep indefinitely'),
+    expireReplies && t('验收 7 天后清除公开回答', 'Remove accepted replies after 7 days')].filter(Boolean).join(' · ');
+  const allowPair = !locked && state?.enabled && state.available && !!state.binding && state.clients.length < 16;
+  const home = step === 'home';
+  const modes = [
+    { id: 'read', Icon: FileSearch, title: t('只读探索', 'Read only'), detail: t('查代码、做审查。不能修改项目文件。', 'Explore and review code without editing project files.') },
+    { id: 'collaborate', Icon: GitBranch, title: t('协作开发', 'Collaborate'), detail: t(`常规修复自动执行，其余交给 ${name} 审批。`, `Routine repairs run automatically. ${name} reviews the rest.`) },
+    { id: 'delegate', Icon: ShieldCheck, title: t('全权委派', 'Delegate fully'), detail: t(`由 ${name} 指挥修复，隔离工作树内免逐项确认。`, `${name} directs repairs in an isolated worktree without individual approvals.`) },
+    { id: 'custom', Icon: SlidersHorizontal, title: t('自定义权限', 'Custom access'), detail: t('分别为各项目设置只读、隔离接手或修复权限。', 'Set read, takeover or repair access per project.') },
+  ] as const;
+  const agentPicker = <div className="worker-agents">{workerPresets.map(p =>
+    <button type="button" key={p} disabled={!allowPair} onClick={() => {
+      resetDraft(p, p === 'custom' ? '' : p); setNotice(''); go('mode');
+    }}><WorkerMark preset={p}/>{p === 'custom' ? t('自定义', 'Custom') : p}</button>)}</div>;
+  const target = confirmation && 'id' in confirmation ? state?.clients.find(c => c.id === confirmation.id) : undefined;
+  const directory = confirmation && 'request' in confirmation ? target?.requests.find(r => r.id === confirmation.request) : undefined;
+  const channel = state?.channel === 'fixture' ? t('模拟模型', 'Simulated model')
+    : state?.channel === 'api' ? 'Step API' : state?.channel === 'plan' ? 'Step Plan' : t('未登录', 'Not signed in');
+  const button = (label: string, icon: React.ReactNode, onClick: (target: HTMLButtonElement) => void, disabled = locked) =>
+    <button type="button" className="icon-button" aria-label={label} data-tooltip={label} disabled={disabled}
+      onClick={event => onClick(event.currentTarget)}>{icon}</button>;
+  if (home && state?.firstUse && state.available && !state.enabled && !state.expiryFailure && !state.otherBindings) {
+    return <section className="worker-panel worker-welcome" aria-label={t('百工接入', 'Worker access')} aria-busy={busy}>
+      <span ref={joint} className="worker-joint" aria-hidden="true"/>
+      <h2>{t('天工 · 百工', 'Workers')}</h2>
+      <p>{t('让其他 Agent，充分发挥 Step 的能力。', 'Let other agents put Step to work.')}</p>
+      <button type="button" className="primary" disabled={locked} onClick={() => void act({ type: 'enable' })}>
+        {t('开启百工', 'Enable Workers')}<ArrowRight size={16}/>
+      </button>
+      <small>{t('开启本机派工后，只有你授权的 Agent 才能提交任务。', 'Only agents you authorize can submit tasks on this device.')}</small>
+      {error && <div className="remote-stage-error" role="alert">{error}
+        <button disabled={locked} onClick={() => void act()}>{t('刷新状态', 'Refresh status')}</button>
+      </div>}
+    </section>;
+  }
+  return <section className="external-connectors worker-panel" aria-label={t('百工接入', 'Worker access')} aria-busy={busy}>
+    {home && <div className="remote-section-heading worker-heading">
+      <h2 ref={heading} tabIndex={-1}>{t('外部 Agent', 'External agents')}</h2>
+      <span className="external-connector-status">{!state ? t('读取中', 'Loading') : !state.available
+        ? t('运行环境不可用', 'Runtime unavailable') : channel}</span>
+      {button(t('刷新百工状态', 'Refresh workers'), <RefreshCw size={15}/>, () => void act())}
+      <label className="worker-switch">{t('允许本机派工', 'Allow local dispatch')}
+        <button type="button" role="switch" aria-checked={!!state?.enabled} className={`cap-switch${state?.enabled ? ' on' : ''}`}
+          disabled={locked || !state || !state.enabled && !state.available}
+          onClick={event => state?.enabled ? ask({ type: 'disable' }, event.currentTarget) : void act({ type: 'enable' })}><span/></button>
+      </label>
+    </div>}
+    {error && <p className="remote-stage-error" role="alert">{error}</p>}
+    {state?.expiryFailure && <p className="remote-stage-error" role="alert">
+      {t('到期回收未完成，请核对派工账本。', 'Reply expiry did not finish. Check the dispatch ledger.')}</p>}
+    {notice && <p className="worker-status" role="status">{notice}</p>}
+    {home && state?.otherBindings && <div className="remote-section-heading">
+      <span>{t('其他登录或渠道仍占用连接名额', 'Other logins or channels still occupy connection slots')}</span>
+      <button type="button" disabled={locked} onClick={e => ask({ type: 'revoke-other-bindings',
+        confirmation: state.otherBindings! }, e.currentTarget)}>{t('撤销其他连接', 'Revoke other connections')}</button>
+    </div>}
+    {state && !state.enabled && <p className="worker-status">{t('本机派工已关闭，外部 Agent 无法提交任务。', 'Local dispatch is off. External agents cannot submit tasks.')}</p>}
+    {home && state?.enabled && !state.binding && <p className="worker-status">{t('登录 Step 后即可添加 Agent。', 'Sign in to Step to add an agent.')}</p>}
+    {state?.enabled && (step === 'agents' || home && !state.clients.length) && <section className="worker-pick">
+      {step === 'agents' && <button className="remote-text-action" onClick={() => go('home')}><ChevronLeft size={14}/>{t('返回连接', 'Connections')}</button>}
+      <h3 ref={stepHeading} tabIndex={-1}>{t('谁来派工？', 'Who will dispatch tasks?')}</h3>
+      {agentPicker}
+    </section>}
+    {home && state?.enabled && state.clients.length > 0 && <section className="external-connector-list">
+      <div className="remote-section-heading"><h3>{t('已授权连接', 'Authorized connections')} · {state.clients.length} / 16</h3>
+        <button disabled={!allowPair} onClick={() => { setNotice(''); go('agents'); }}><Plus size={14}/>{t('添加 Agent', 'Add agent')}</button></div>
+      {state.clients.map(c => {
+        const protocol = protocols[c.id] ?? defaultProtocol[c.preset];
+        const config = JSON.stringify({ command: state.command, args: [state.entry, protocol,
+          ...(protocol === 'run' ? ['--json'] : []), '--connection', c.connection] }, null, 2);
+        const pending = [...c.requests, ...c.proposals].filter(r => r.state === 'pending').length;
+        const open = expanded === c.id;
+        const status = !c.listening ? t('不可用', 'Offline') : c.connected ? t('已连通', 'Connected') : t('已配置', 'Configured');
+        const roles = c.builtins ?? workerBuiltins;
+        return <article className="external-connector-row" key={c.id}>
+          <button className="worker-client" data-client={c.id} disabled={locked} aria-expanded={open} onClick={() => expand(open ? undefined : c.id)}>
+            <WorkerMark preset={c.preset} avatar={c.appearance?.avatar}/><strong>{c.name}
+              {state.clients.some(other => other.id !== c.id && other.name === c.name) && ` · ${c.id.slice(0, 8)}`}</strong>
+            <span>{t(`${c.projects.length} 个项目`, `${c.projects.length} projects`)}</span>
+            <span className={`remote-status ${pending ? 'is-pending' : !c.listening ? 'is-offline' : c.connected ? 'is-online' : ''}`}>
+              <i/>{pending ? t(`${pending} 项待审批`, `${pending} pending`) : status}</span>
+            <DisclosureChevron/>
+          </button>
+          <ConnectionDetails open={open} label={c.name}>
+          <div className="external-connector-row-heading"><strong>{t('连接信息', 'Connection')} <small>· {c.id.slice(0, 8)}</small></strong>
+            {button(t('测试连接', 'Test connection'), <Unplug size={15}/>, () => void act({ type: 'test', id: c.id }), locked || !c.listening)}
+            {button(t('轮换凭据', 'Rotate credentials'), <KeyRound size={15}/>, el => ask({ type: 'rotate', id: c.id }, el))}
+            {button(t('撤销连接', 'Revoke connection'), <Unlink size={15}/>, el => ask({ type: 'revoke', id: c.id }, el))}
+          </div>
+          <dl className="worker-facts">
+            <div><dt><Cpu size={14}/>{t('执行模型', 'Model')}</dt>
+              <dd>{c.model === 'step-5' ? 'Step 5' : c.model === 'step-3.7-flash' ? 'Step 3.7 Flash' : c.model}</dd></div>
+            <div><dt><ShieldCheck size={14}/>{t('项目权限', 'Project access')}</dt>
+              <dd>{c.createProjects || c.projects.some(p => p.repairs) ? policyLabel(c.policy ?? { preset: 'ask', reviewer: 'local' }, c.name)
+                : c.projects.some(p => p.isolated) ? t('可隔离接手', 'Isolated takeover')
+                : c.projects.length ? t('只读', 'Read only') : t('未授权项目', 'No projects')}</dd></div>
+            <div><dt><Monitor size={14}/>{t('启动方式', 'Launch')}</dt>
+              <dd>{c.background ? t('可后台启动', 'Background allowed') : t('仅应用运行时', 'While app is running')}</dd></div>
+            <div><dt><Layers size={14}/>{t('内置模板', 'Built-in workers')}
+              <WorkerTip label={t('模板说明', 'Worker details')} text={templates(roles)}/></dt>
+              <dd>{roles.map(id => builtinNames[id]).join(' / ')}</dd></div>
+          </dl>
+          <p className="worker-status">{[
+            pending > 0 && status,
+            c.scratch && t('临时空间', 'Scratch'),
+            c.requestLimit && `${t('请求可用', 'Requests available')} ${c.remainingRequests ?? '?'} / ${c.requestLimit}`,
+            c.expireReplies && t('已验收回答保留 7 天', 'Accepted replies kept for 7 days'),
+            c.cleanup && t(`验收 ${c.cleanup.days} 天后移入回收站`, `Trash after ${c.cleanup.days} days`),
+            c.cleanup?.caller && t('派工方可提前回收', 'Caller may trash early'),
+            c.recordConversation && t('保存协作时间线', 'Conversation history enabled'),
+            c.onDemand && t('可申请目录', 'Directory requests allowed'),
+            c.dispatched && (state.channel === 'fixture' ? t('模拟派工完成', 'Simulated task completed') : t('真实派工完成', 'Live task completed')),
+          ].filter(Boolean).join(' · ')}</p>
+          {(c.createProjects || !!c.projects.length) && <section className="worker-grants">
+            <h4>{t('已授权项目', 'Authorized projects')}</h4>
+            {c.createProjects && <p className="worker-status">{t('允许在专属目录新建 Git 项目', 'Can create Git projects in a dedicated directory')}</p>}
+            {c.projects.map(p => <div key={p.id}>
+              <strong>{p.alias}</strong>
+              <span>{p.repairs ? t('隔离修复', 'Isolated repairs')
+                : p.isolated ? t('只读与隔离接手', 'Read and isolated takeover') : t('只读', 'Read only')}</span>
+              <bdi dir="ltr">{p.path}</bdi>
+            </div>)}
+          </section>}
+          {c.requests.map(r => <LaunchDetails key={r.id} label={`${scopeNames[r.state]} · ${r.id.slice(0, 8)}`}>
+            <p className="worker-answer"><bdi dir="ltr">{r.cwd}</bdi></p>
+            <p className="worker-status">{t('调用方说明', 'Caller note')} · <bdi>{r.reason}</bdi></p>
+            {r.state === 'pending' ? <>
+              {r.check && <label>{t('只读范围', 'Read-only duration')}
+                <DisclosureSelect value={scopes[r.id] ?? 'task'} disabled={locked} onChange={e =>
+                  setScopes({ ...scopes, [r.id]: e.target.value as WorkerScope })}>
+                  {(['task', 'session', 'persistent'] as const).map(s => <option key={s} value={s}>{scopeNames[s]}</option>)}
+                </DisclosureSelect></label>}
+              <div className="remote-form-actions">
+                <button disabled={locked} onClick={() => void act({ type: 'access', id: c.id, request: r.id, decision: 'reject' })}>{t('拒绝申请', 'Decline')}</button>
+                <button disabled={locked} onClick={() => void act({ type: 'access', id: c.id, request: r.id, decision: 'inspect' })}>{t('核对目录', 'Check directory')}</button>
+                {r.check && <button disabled={locked} onClick={e => ask({ type: 'grant', id: c.id, request: r.id,
+                  scope: scopes[r.id] ?? 'task', check: r.check! }, e.currentTarget)}>{t('授权只读', 'Grant read access')}</button>}
+              </div>
+            </> : r.state !== 'rejected' && r.state !== 'revoked' && <div className="remote-form-actions">
+              <button disabled={locked} onClick={e => ask({ type: 'access', id: c.id, request: r.id, decision: 'revoke' }, e.currentTarget)}>
+                {t('撤销目录授权', 'Revoke directory')}</button>
+            </div>}
+          </LaunchDetails>)}
+          {c.proposals.map(p => <LaunchDetails key={p.id} label={`${p.name} · ${p.state === 'pending'
+            ? t('模板待审批', 'Profile pending') : p.state === 'approved' ? t('已批准', 'Approved') : t('已拒绝', 'Rejected')}`}>
+            <code>{p.id}</code>
+            <p className="worker-answer">{p.instructions}</p>
+            {p.state === 'pending' && <div className="remote-form-actions">
+              <button disabled={locked} onClick={() => void act({ type: 'profile', id: c.id, proposal: p.id, approve: false })}>{t('拒绝', 'Reject')}</button>
+              <button disabled={locked} onClick={() => void act({ type: 'profile', id: c.id, proposal: p.id, approve: true })}>
+                <Check size={14}/>{t('批准只读模板', 'Approve read-only profile')}</button>
+            </div>}
+          </LaunchDetails>)}
+          <LaunchDetails label={t('启动配置', 'Launch configuration')} tip={t('在派工方配置启动命令。切换协议只改变下方配置，不会更改授权。', 'Configure this command in the dispatching app. Switching protocol changes the configuration below, not access.')}>
+          <label><span>{t('协议入口', 'Protocol')}</span>
+            <DisclosureSelect value={protocol} onChange={e => { setProtocols({ ...protocols, [c.id]: e.target.value }); setNotice(''); }}>
+              <option value="acp">ACP</option><option value="mcp">MCP</option><option value="run">CLI JSON</option>
+            </DisclosureSelect></label>
+          <div className="external-connector-config"><code>{config}</code>
+            {button(t('复制启动配置', 'Copy launch configuration'), <Copy size={14}/>, () => void bridge.copyText(config)
+              .then(() => setNotice(t('已复制启动配置', 'Launch configuration copied')))
+              .catch(() => setError(t('复制失败', 'Copy failed'))))}</div>
+          </LaunchDetails>
+          {state.binding && <LaunchDetails label={t('协作署名与外观', 'Signature and appearance')}
+            tip={t('只改变后续派工消息的署名和样式，不影响历史消息或连接权限。', 'Only changes future message signatures and styling, not history or permissions.')}>
+            <WorkerAppearanceEditor key={c.revision} client={c} zh={language === 'zh'} locked={locked}
+              save={appearance => void act({ type: 'appearance', id: c.id, revision: c.revision, binding: state.binding!, appearance })}/>
+          </LaunchDetails>}
+          {state.binding && c.listening && <RetentionTrust key={`${state.binding}:${c.revision}:${c.retentionKey ?? ''}`}
+            zh={language === 'zh'} pinned={c.retentionKey} locked={locked}
+            save={publicKey => void act({ type: 'retention-trust', id: c.id, revision: c.revision, binding: state.binding!, publicKey })}/>}
+          </ConnectionDetails>
+        </article>;
+      })}
+    </section>}
+    {home && <div className="worker-preferences">
+      {state?.binding && <Inventory key={`${state.binding}:${generation.current}`} bridge={bridge} binding={state.binding} index={index} zh={language === 'zh'}/>}
+      {state?.enabled && <div className="worker-summary-setting">
+        <div>
+          <label className="worker-switch">{t('日常会话中的外部活动', 'External activity in daily chats')}
+            <button type="button" role="switch" aria-checked={state.summaries} disabled={locked}
+              className={`cap-switch${state.summaries ? ' on' : ''}`}
+              onClick={() => void act({ type: 'summaries', enabled: !state.summaries })}><span/></button>
+          </label>
+          <p className="worker-status">{t('左栏最多显示 3 条任务，关闭后仍保留待办提醒。',
+            'Show up to 3 external tasks in the sidebar. Pending alerts stay visible when off.')}</p>
+        </div>
+        <ActivityPreview enabled={state.summaries} zh={language === 'zh'}/>
+      </div>}
+    </div>}
+    {state?.enabled && (step === 'mode' || step === 'projects') && <div className="worker-pick">
+      <div className="remote-section-heading">
+        <button disabled={busy} className="remote-text-action" onClick={() => {
+          if (confirmation) close();
+          else if (step === 'projects') go('mode');
+          else go(state.clients.length ? 'agents' : 'home');
+        }}><ChevronLeft size={14}/>{t('上一步', 'Back')}</button>
+        <span className="worker-status">{confirmation ? '4 / 4' : step === 'mode' ? '2 / 4' : '3 / 4'}</span>
+        <button disabled={busy} className="remote-text-action" onClick={() => { setConfirmation(undefined); resetDraft(); go('home'); }}>{t('退出配对', 'Exit setup')}</button>
+      </div>
+      <h3 tabIndex={-1} ref={stepHeading}><WorkerMark preset={preset}/>{confirmation?.type === 'pair' ? <>
+        {t('核对授权', 'Review access')} · <bdi>{confirmation.name}</bdi>
+        <span className="worker-review-mode">{modes.find(m => m.id === mode)?.title}</span></>
+        : step === 'mode' ? t('选择工作方式', 'Choose a work mode') : `${name} · ${modes.find(m => m.id === mode)?.title}`}</h3>
+      {step === 'mode' && <div className="worker-mode-options">
+        <label><span>{t('连接名称', 'Connection name')}</span><input disabled={!allowPair} maxLength={64} placeholder={t('例如：我的助手', 'e.g. My assistant')}
+          value={name} onChange={e => setName(e.target.value)}/></label>
+        {modes.map(({id, Icon, title, detail}) => <button key={id} disabled={!allowPair || !name.trim()} onClick={() => {
+          if (mode !== id) resetDraft(preset, name, id, true);
+          go('projects');
+        }}><Icon size={19}/><span><strong>{title}</strong><small>{detail}</small></span><ChevronRight size={15}/></button>)}
+      </div>}
+    </div>}
+    {state?.enabled && <form hidden={step !== 'projects' || !!confirmation} className="external-connector-form" onSubmit={event => {
+      event.preventDefault();
+      if (step === 'projects' && allowPair && valid && name.trim() && state.binding) ask({ type: 'pair', preset, name: name.trim(), model,
+        ...(repairs && { policy }),
+        ...(createProjects && { createProjects }),
+        ...(builtins.length !== workerBuiltins.length && { builtins }),
+        ...(requestLimit && { requestLimit: Number(requestLimit) }),
+        projects: selected, background, scratch, onDemand, expireReplies, ...(cleanup && { cleanup }), recordConversation, binding: state.binding }, event.currentTarget.querySelector('button[type=submit]')!);
+    }}>
+      <fieldset className="remote-scope worker-projects" disabled={!allowPair}>
+        <legend>{t('允许访问哪些项目', 'Project access')}</legend>
+        <div className="worker-project-options">
+          {state.projects.length > 0 && <label>
+            <Folders size={20} aria-hidden="true"/>
+            <span><strong>{t('全选当前项目', 'Select all current projects')}</strong>
+              <small>{t(`已选 ${selected.length} / ${state.projects.length} · 不含以后添加的项目`, `${selected.length} / ${state.projects.length} selected · Excludes future projects`)}</small></span>
+            <input type="checkbox" checked={allSelected}
+              ref={node => { if (node) node.indeterminate = !!selected.length && !allSelected; }}
+              onChange={e => setProjects(e.target.checked ? state.projects.map(projectDraft) : [])}/>
+            {allSelected ? <Check size={18} aria-hidden="true"/> : selected.length > 0 && <Minus size={18} aria-hidden="true"/>}
+          </label>}
+          {mode !== 'read' && <label>
+            <FolderPlus size={20} aria-hidden="true"/>
+            <span><strong>{t('允许新建项目', 'Allow project creation')}</strong>
+              <small>{t(`${name} 专属目录 · 最多 ${workerCreationLimit} 个 Git 项目`, `${name} only · Up to ${workerCreationLimit} Git projects in a dedicated folder`)}</small></span>
+            <input type="checkbox" checked={createProjects} onChange={e => setCreateProjects(e.target.checked)}/>
+            {createProjects && <Check size={18} aria-hidden="true"/>}
+          </label>}
+        </div>
+        {!state.projects.length && <p>{t('暂无项目。可在高级设置中选择临时空间或按需申请目录。', 'No projects. Choose scratch space or directory requests in advanced settings.')}</p>}
+        {state.projects.length > 0 && <details className="worker-project-list" open={!allSelected || mode === 'custom' || !aliasesValid}>
+        <summary><DisclosureChevron/>{t('项目清单', 'Project list')}</summary>
+        {state.projects.map((path, i) => {
+          const project = selected.find(p => p.path === path);
+          return <div className="worker-project" key={path}>
+            <label><input type="checkbox" aria-label={path} checked={!!project} onChange={e =>
+              setProjects(e.target.checked ? [...selected, projectDraft(path, i)] : selected.filter(p => p !== project))}/>
+              <span><strong>{path.split(/[\\/]/u).pop() || path}</strong><small><bdi dir="ltr">{path}</bdi></small></span></label>
+            {project && <>
+              {mode === 'custom' && <div className="worker-project-access"><DisclosureSelect aria-label={`${t('项目权限', 'Access')} · ${path}`}
+                value={project.repairs ? 'repair' : project.isolated ? 'isolated' : 'read'}
+                onChange={e => setProjects(selected.map(item => item !== project ? item : { ...item,
+                  isolated: e.target.value !== 'read', repairs: e.target.value === 'repair' }))}>
+                <option value="read">{t('只读分析', 'Read only')}</option>
+                <option value="isolated">{t('允许隔离接手', 'Allow isolated takeover')}</option>
+                <option value="repair">{t('隔离接手与修复提案', 'Takeover and repair proposals')}</option>
+              </DisclosureSelect></div>}
+              {project.isolated && <small>{t('允许创建 Git 分支和工作树。仅在隔离工作树派工时可原生接手。', 'Allows Git branches and worktrees. Native takeover requires dispatch in an isolated worktree.')}</small>}
+            </>}
+          </div>;
+        })}
+        </details>}
+      </fieldset>
+      {(repairs || mode === 'collaborate' || mode === 'delegate') && <fieldset className="remote-scope worker-policy" disabled={!allowPair}>
+        <legend>{t('新会话审批', 'New session approvals')} <WorkerTip label={t('审批范围', 'Approval scope')}
+          text={t('仅适用于修复模板。会话内调整不改变此预设。', 'Only applies to Repair. Session changes do not change this preset.')}/></legend>
+        <div className="worker-fields">
+          <div className="worker-permission"><span>{t('执行权限', 'Permissions')}</span>
+            <PermissionPicker preset={policy.preset} language={language === 'zh' ? 'zh' : 'en'} supported disabled={!allowPair}
+              descriptions={repairDescriptions(language === 'zh', policy.reviewer === 'caller' ? name : t('你', 'you'))}
+              onSelect={async preset => setPolicy({ ...policy, preset })}/></div>
+          {policy.preset !== 'full-access' && <label><span>{t('审批人', 'Reviewer')}</span><DisclosureSelect value={policy.reviewer}
+            onChange={e => setPolicy({ ...policy, reviewer: e.target.value as WorkerPolicy['reviewer'] })}>
+            <option value="caller">{name}</option><option value="local">{t('我自己', 'Me')}</option>
+          </DisclosureSelect></label>}
+        </div>
+        <p className="worker-status">{policyDetail(policy)}</p>
+      </fieldset>}
+      <button type="button" className="permission-approval-disclosure" aria-expanded={advanced} disabled={locked}
+        onClick={() => setAdvanced(!advanced)}><DisclosureChevron/>{t('高级设置', 'Advanced settings')}</button>
+      <p className="worker-status">{summary}</p>
+      <details ref={options.details}><summary hidden>{t('高级设置', 'Advanced settings')}</summary>
+      <div ref={options.body} inert={!advanced}><div className="worker-launch">
+      <div className="worker-fields">
+        <label><span>{t('执行模型', 'Model')}</span><DisclosureSelect value={model} disabled={!allowPair} onChange={e => setModel(e.target.value)}>
+          <option value="step-5">Step 5</option><option value="step-3.7-flash">Step 3.7 Flash</option>
+        </DisclosureSelect></label>
+        <label><span>{t('累计模型请求上限', 'Lifetime model request limit')}</span>
+          <input type="number" min={1} max={1000000} step={1} disabled={!allowPair}
+            placeholder={t('仅按常规配额', 'Standard quotas only')} value={requestLimit}
+            onChange={e => setRequestLimit(e.target.value)}/></label>
+      </div>
+      <fieldset className="remote-scope" disabled={!allowPair}>
+        <legend>{t('内置模板', 'Built-in workers')}</legend>
+        {workerBuiltins.map(id => <label key={id}><input type="checkbox" checked={builtins.includes(id)}
+          onChange={e => setBuiltins(workerBuiltins.filter(key => key === id ? e.target.checked : builtins.includes(key)))}/>
+          <span>{builtinNames[id]} · {id}</span></label>)}
+        <p className="worker-status">{builtins.length ? `ACP: ${builtins[0]}` : t('至少选择一个模板', 'Select at least one worker')}</p>
+      </fieldset>
+      <label className="checkbox"><input type="checkbox" checked={scratch} disabled={!allowPair}
+        onChange={e => setScratch(e.target.checked)}/><span>{t('允许独立临时空间', 'Allow separate scratch spaces')}</span></label>
+      <label className="checkbox"><input type="checkbox" checked={onDemand} disabled={!allowPair}
+        onChange={e => setOnDemand(e.target.checked)}/><span>{t('允许申请其他目录', 'Allow requests for other directories')}</span></label>
+      {selected.map(p => <label className="worker-alias" key={p.path}>
+        <span title={p.path}>{t('项目别名', 'Project alias')} · {p.path.split(/[\\/]/u).pop()}</span>
+        <input disabled={!allowPair} maxLength={64} value={p.alias} onChange={e =>
+          setProjects(selected.map(item => item === p ? { ...p, alias: e.target.value } : item))}/></label>)}
+      <label className="checkbox"><input type="checkbox" checked={background} disabled={!allowPair}
+        onChange={e => setBackground(e.target.checked)}/><span>{t('允许无窗口后台启动', 'Allow windowless launch')}</span></label>
+      <label className="checkbox worker-history"><input type="checkbox" checked={recordConversation} disabled={!allowPair}
+        onChange={e => setRecordConversation(e.target.checked)}/><span>{t('保留协作会话', 'Keep collaboration history')}
+          <small>{t('在本机加密保存派工原文、公开回复和工具状态。', 'Encrypt requests, public replies and tool status on this device.')}</small></span></label>
+      <div className="worker-fields">
+        <label><span>{t('会话保留策略', 'History retention')}</span>
+          <DisclosureSelect disabled={!allowPair} value={retention} onChange={e => setRetention(e.target.value)}>
+            <option value="7">{t('自动回收 · 验收后 7 天', 'Automatic · 7 days after acceptance')}</option>
+            <option value="1">{t('短期保留 · 验收后 24 小时', 'Short · 24 hours after acceptance')}</option>
+            <option value="keep">{t('长期保留', 'Keep indefinitely')}</option>
+            <option value="custom">{t('自定义天数', 'Custom duration')}</option>
+            <option value="replies">{t('仅回收公开回答 · 验收后 7 天', 'Replies only · 7 days after acceptance')}</option>
+          </DisclosureSelect>
+        </label>
+        {retention === 'custom' && <label><span>{t('保留天数', 'Days to keep')}</span>
+          <input type="number" min={1} max={365} required disabled={!allowPair} value={customDays} onChange={e => setCustomDays(e.target.value)}/></label>}
+      </div>
+      {cleanup && <>
+        <p className="worker-status">{t('没有接管、标签或修复记录的已验收会话进入回收站，24 小时内可恢复。工程文件不受影响。',
+          'Accepted tasks without takeovers, labels or edits go to Trash for 24 hours. Files are kept.')}</p>
+        <label className="checkbox"><input type="checkbox" checked={callerCleanup} disabled={!allowPair}
+          onChange={e => setCallerCleanup(e.target.checked)}/><span>{t(`允许 ${name} 在验收时提前移入回收站`, `Allow ${name} to move tasks to Trash at acceptance`)}</span></label>
+      </>}
+      </div></div></details>
+      {!aliasesValid && <p className="remote-stage-error">{t(`最多 ${workerProjectLimit} 个项目。高级设置中的别名需唯一，以英文字母开头，可含数字、短横线和下划线。`,
+        `Up to ${workerProjectLimit} projects. Advanced aliases must be unique, starting with a letter; use letters, numbers, hyphens and underscores.`)}</p>}
+      {!limitValid && <p className="remote-stage-error">{t('高级设置中的请求上限须为 1 至 1000000 的整数。', 'Advanced request limit must be an integer from 1 to 1000000.')}</p>}
+      {!daysValid && <p className="remote-stage-error">{t('保留天数须为 1 至 365 的整数。', 'Enter 1 to 365 whole days.')}</p>}
+      {!advanced && !builtins.length && <p className="remote-stage-error">{t('请在高级设置中选择模板。', 'Choose a worker in advanced settings.')}</p>}
+      <div className="remote-form-actions">
+        <span className="worker-status" role="status">{state.clients.length >= 16 ? t('已达到 16 个连接上限', 'Connection limit reached')
+          : !state.binding ? t('请先登录', 'Sign in first') : !name.trim() ? t('选择派工方或填写连接名称', 'Choose an agent or enter a name')
+          : !hasScope ? t('选择项目，或在高级设置中指定其他范围', 'Choose a project or another scope in advanced settings')
+          : selected.length > workerProjectLimit ? t(`最多选择 ${workerProjectLimit} 个项目`, `Select up to ${workerProjectLimit} projects`)
+          : [selected.length > 0 && t(`已选 ${selected.length} 个项目`, `${selected.length} projects selected`),
+            createProjects && t('允许新建项目', 'Project creation allowed')].filter(Boolean).join(' · ')}</span>
+        <button type="submit" className="primary" disabled={!allowPair || !valid || !name.trim()}>
+        <Link2 size={14}/>{t('配对连接', 'Pair connection')}</button></div>
+    </form>}
+    <details className="remote-confirmation" ref={disclosure.details} onKeyDown={e => {
+      if (e.key === 'Escape' && confirmation && !busy) { e.preventDefault(); close(); }
+    }}>
+      <summary hidden>{t('确认配对操作', 'Confirm pairing change')}</summary>
+      <div ref={disclosure.body} inert={!confirmation}><div className="remote-confirmation-content">
+        {confirmation?.type !== 'pair' && <strong>{confirmation?.type === 'revoke-other-bindings' ? t('撤销其他登录和渠道的全部连接？', 'Revoke all connections for other logins and channels?')
+          : target ? `${target.name} · ${target.id.slice(0, 8)}` : t('关闭百工接入？', 'Disable worker access?')}</strong>}
+        {confirmation?.type === 'grant' ? <>
+          <p>{scopeNames[confirmation.scope]} · {channel}</p>
+          <p><bdi dir="ltr">{directory?.cwd}</bdi></p>
+          <p>{t('允许读取此目录下的文件并向模型服务发送内容，可能产生费用。不加入日常项目。',
+            'Files under this directory may be sent to the model service and incur charges. Not added to daily projects.')}</p>
+        </> : confirmation?.type === 'access' ? <>
+          <p><bdi dir="ltr">{directory?.cwd}</bdi></p>
+          <p>{t('撤销将停止此连接的所有在途任务，不删除目录。', 'Revocation stops all active tasks on this connection without deleting the directory.')}</p>
+        </> : confirmation?.type === 'pair' ? <div className="worker-review" ref={review} tabIndex={-1}>
+          <section>
+            <h4><Folders size={16}/>{t('项目与权限', 'Projects and access')}</h4>
+            <dl>
+              <dt>{t('执行权限', 'Execution')}</dt>
+              <dd>{confirmation.policy ? <>
+                <strong className={confirmation.policy.preset === 'full-access' ? 'worker-review-full' : undefined}>
+                  {confirmation.policy.preset === 'full-access' && <ShieldAlert size={15}/>}
+                  {policyLabel(confirmation.policy, confirmation.name)}</strong>
+                <p>{policyDetail(confirmation.policy)}</p>
+                {confirmation.policy.reviewer === 'caller' && confirmation.policy.preset !== 'full-access' &&
+                  <p>{t('持凭据的派工方可查看差异并自行批准。待审改动也可由你在本机审批。', 'Credential holders can inspect and approve their own patches. You can also review pending changes locally.')}</p>}
+              </> : t('不允许派工方修复代码', 'No repairs by the caller')}</dd>
+              {confirmation.projects.length > 0 && <><dt>{t('已有项目', 'Projects')}</dt><dd>
+            {(['repair', 'takeover', 'read'] as const).map(scope => {
+              const group = confirmation.projects.filter(p => (p.repairs ? 'repair' : p.isolated ? 'takeover' : 'read') === scope);
+              if (!group.length) return null;
+              return <details className="worker-project-list" key={scope} open={confirmation.projects.length <= 3}>
+                <summary><DisclosureChevron/><strong>{scope === 'repair' ? t('隔离修复', 'Isolated repairs') : scope === 'takeover'
+                  ? t('只读与隔离接手', 'Read and isolated takeover') : t('只读', 'Read only')}</strong>
+                  · {t(`${group.length} 个项目`, `${group.length} projects`)}</summary>
+                {group.map(p => <div key={p.path}><bdi dir="ltr">{p.path}</bdi><bdi dir="ltr">{p.alias}</bdi></div>)}
+              </details>;
+            })}
+              {confirmation.projects.some(p => p.isolated) && <p>{t('可在源仓库注册分支和工作树，不自动合并或删除。', 'May register branches and worktrees in the source repo. No automatic merge or removal.')}</p>}
+              </dd></>}
+              <dt>{t('新建项目', 'Creation')}</dt>
+              <dd>{confirmation.createProjects ? <>
+                {t(`最多 ${workerCreationLimit} 个 Git 仓库 · 无需逐次确认`, `Up to ${workerCreationLimit} Git repositories without creation prompts`)}
+                <p>{t('仅限专属目录，可派发隔离修复。断开连接后保留文件。', 'Dedicated directory only. Isolated repairs allowed. Files remain after disconnecting.')}</p>
+              </> : t('不允许', 'Not allowed')}</dd>
+              {confirmation.scratch && <><dt>{t('临时空间', 'Scratch')}</dt><dd>{t('每个任务可创建空白临时目录', 'An empty directory per task')}</dd></>}
+              {confirmation.onDemand && <><dt>{t('其他目录', 'Other folders')}</dt><dd>{t('可申请，每次需本机批准', 'Local approval required for each request')}</dd></>}
+            </dl>
+          </section>
+          <section>
+            <h4><Cpu size={16}/>{t('运行与费用', 'Runtime and costs')}</h4>
+            <dl>
+              <dt>{t('模型', 'Model')}</dt>
+              <dd>{confirmation.model} · {channel}
+                <p>{t('读取的内容会发送给模型服务，可能产生费用。', 'Read content is sent to the model service and may incur charges.')}</p></dd>
+              <dt>{t('内置模板', 'Workers')}<WorkerTip label={t('模板标识', 'Worker IDs')} text={templates(confirmation.builtins)}/></dt>
+              <dd>{(confirmation.builtins ?? workerBuiltins).map(id => builtinNames[id]).join(' / ')} · ACP: {(confirmation.builtins ?? workerBuiltins)[0]}</dd>
+              <dt>{t('后台启动', 'Background')}</dt><dd>{confirmation.background ? t('允许', 'Allowed') : t('不允许', 'Not allowed')}</dd>
+              {confirmation.requestLimit && <><dt>{t('请求上限', 'Request limit')}</dt><dd>
+                {t(`累计最多 ${confirmation.requestLimit} 次模型请求，不限制费用`, `Up to ${confirmation.requestLimit} model requests, not a spending cap`)}
+                <p>{t('含返工和接管追问。轮换凭据不重置，异常退出可能扣除未用预留。', 'Includes rework and private follow-ups. Credential rotation does not reset the limit. Interrupted runs may forfeit unused reservations.')}</p>
+              </dd></>}
+            </dl>
+          </section>
+          <section>
+            <h4><History size={16}/>{t('会话与数据', 'History and data')}</h4>
+            <dl>
+              <dt>{t('协作记录', 'Timeline')}</dt>
+              <dd>{confirmation.recordConversation ? <>
+                {t('本机加密保存派工原文、公开回复和工具状态', 'Requests, public replies and tool status are encrypted locally')}
+                <p>{t('新派工原文可能含敏感内容。首次保存后，旧版无法打开此账本。', 'Requests may contain sensitive data. Older versions cannot open this ledger after the first save.')}</p>
+              </> : t('不记录协作时间线', 'Timeline off')}</dd>
+              <dt>{t('自动回收', 'Retention')}</dt>
+              <dd>{confirmation.cleanup ? <>
+                <div className="worker-review-flow">
+                  <span>{t(`验收 ${confirmation.cleanup.days} 天后`, `${confirmation.cleanup.days} days after acceptance`)}</span><ArrowRight size={13}/>
+                  <span>{t('回收站 24 小时', '24 hours in Trash')}</span><ArrowRight size={13}/>
+                  <span>{t('永久清除', 'Permanent deletion')}</span>
+                </div>
+                {confirmation.cleanup.caller && <p>{t('派工方可在验收时提前移入回收站。', 'The caller may move eligible tasks to Trash at acceptance.')}</p>}
+                <p>{t('仅清除符合条件的派工原文、回答和工具记录。保留回执和工程文件。', 'Only eligible requests, replies and tool events are removed. Receipts and project files remain.')}</p>
+              </> : confirmation.expireReplies ? <>
+                {t('调用方验收 7 天后可自动清除公开回答，不可撤销', 'Public replies may be permanently removed 7 days after caller acceptance')}
+                <p>{t('保留账本记录、私聊和工作目录。', 'Ledger entries, private messages and working directories remain.')}</p>
+              </> : t('长期保留', 'Keep indefinitely')}</dd>
+            </dl>
+          </section>
+          <section>
+            <h4><KeyRound size={16}/>{t('持有凭据的本机进程都能派工并获取结果', 'Any local process with the credentials can dispatch tasks and read results')}</h4>
+            <p>{t('预设不验证软件身份，第三方兼容性尚未验证。', 'Presets do not verify app identity. Third-party compatibility is unverified.')}</p>
+          </section>
+        </div> : confirmation?.type === 'revoke-other-bindings' ? <p>{t('仅保留当前登录和渠道的连接。其他连接的授权、申请与模板将失效，需重新配对。保留历史与工程文件。',
+          'Only connections for this login and channel remain. All other grants, requests and profiles expire and require pairing again. History and project files are kept.')}</p>
+          : confirmation?.type === 'disable' ? <p>{t('关闭本机所有账号和渠道的派工连接，停止相关运行。保留历史和工程文件。',
+          'Disconnect workers for all local accounts and channels and stop their runs. History and project files are kept.')}</p>
+          : <p>{t('旧凭据失效，相关运行会停止。历史保留。', 'Old credentials will stop working. Affected runs will stop. History is retained.')}</p>}
+        <div className="remote-form-actions"><button disabled={busy} ref={cancel} onClick={close}>{t('取消', 'Cancel')}</button>
+          <button disabled={busy || !confirmation} className={confirmation?.type === 'pair' || confirmation?.type === 'grant' ? 'primary' : 'remote-danger'}
+            onClick={() => void act(confirmation)}><Check size={14}/>{confirmation?.type === 'pair' || confirmation?.type === 'grant' ? t('确认授权', 'Authorize')
+              : confirmation?.type === 'rotate' ? t('确认轮换', 'Rotate') : confirmation?.type === 'revoke' || confirmation?.type === 'access' || confirmation?.type === 'revoke-other-bindings'
+                ? t('确认撤销', 'Revoke') : t('确认关闭', 'Disable')}</button></div>
+      </div></div>
+    </details>
+  </section>;
+}

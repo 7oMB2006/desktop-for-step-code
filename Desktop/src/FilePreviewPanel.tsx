@@ -135,7 +135,8 @@ function FilePreviewSurface({ file, tabs, active, open, present, replaced, expan
     sensitive: t('敏感文件不支持预览', 'Sensitive files cannot be previewed'),
     unreadable: t('无法读取为预览', 'Could not read the preview'), context: t('预览已切换，请重试', 'Preview changed. Try again.'),
   }[reason]);
-  return <aside id="file-panel" ref={panelRef} className={`file-preview-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
+  const { privateOwner } = useContext(FileOpeningContext);
+  return <aside id="file-panel" data-private-owner={privateOwner} ref={panelRef} className={`file-preview-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
     style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={t('文件预览', 'File preview')}
     aria-hidden={!open} inert={!open} data-preview-text-zoom={canZoom || undefined} onKeyDownCapture={handleZoom}
     onDragEnter={event => { if (fileDrag(event)) { event.preventDefault(); setDragging(true); } }}
@@ -193,7 +194,7 @@ function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSo
   const [source, setSource] = useState(reading.source);
   const [actualSize, setActualSize] = useState(reading.actualSize);
   const [wrap, setWrap] = useState(reading.wrap);
-  const { openFile } = useContext(FileOpeningContext);
+  const { openFile, privateOwner } = useContext(FileOpeningContext);
   const scroll = useRef<HTMLDivElement>(null);
   const showSource = file?.mode === 'text' || (source && file?.text !== undefined);
   const sourceText = file?.text;
@@ -225,7 +226,7 @@ function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSo
   return <>
         <div className="file-preview-identity"><ModeIcon size={17}/><div><strong title={file.pastedText ? undefined : file.name}>
           {file.pastedText ? pastedTextName(language) : file.name}</strong>{!file.pastedText && <span title={file.path}>{file.path}</span>}</div>
-          {!file.pastedText && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}
+          {!file.pastedText && !privateOwner && <FileOpenButton target={{ grantId: file.id }} language={language} onError={onError}/>}
           {closeSingle}</div>
         {file.mode === 'pdf' ? <Suspense fallback={<div className="file-preview-document-state" role="status">{t('正在读取 PDF…', 'Loading PDF\u2026')}</div>}>
           <FilePreviewPdf bytes={file.bytes} language={language} refresh={refresh} reading={reading.pdf}/>
@@ -269,7 +270,7 @@ function FilePreviewBody({ file, reading, language, t, zoom, wheelZoom, setSvgSo
             : file.mode === 'markdown' && !showSource
             ? <div className="file-preview-markdown message-body"><Markdown skipHtml remarkPlugins={messageRemarkPlugins} rehypePlugins={messageRehypePlugins}
               components={{
-                a: ({ href, children }) => /^https?:\/\//i.test(href ?? '') ? <MessageLink href={href} language={language}>{children}</MessageLink> : <span>{children}</span>,
+                a: ({ href, children }) => !privateOwner && /^https?:\/\//i.test(href ?? '') ? <MessageLink href={href} language={language}>{children}</MessageLink> : <span>{children}</span>,
                 img: ({ alt }) => <span>{alt}</span>,
               }}>{file.text}</Markdown></div>
             : <pre className={`file-preview-source${wrap ? ' is-wrapped' : ''}`}><code

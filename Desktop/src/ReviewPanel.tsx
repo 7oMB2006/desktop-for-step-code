@@ -11,6 +11,7 @@ import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { turnTime } from './ConversationNavigation';
 import './review-panel.css';
+import { usePanelServices } from './CodingPanelServices';
 
 type Source = 'turn' | 'branch';
 type ReviewFile = { file: TurnFile; repository?: RepositoryFile };
@@ -19,6 +20,7 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
   layout: DiffLayout;
 }) {
   const [open, setOpen] = useState(false);
+  const service = usePanelServices();
   const [present, setPresent] = useState(false);
   const [patch, setPatch] = useState<RepositoryFileDiff>();
   const [failed, setFailed] = useState(false);
@@ -30,14 +32,14 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
     return () => clearTimeout(timer);
   }, [open, present]);
   useEffect(() => {
-    if (!open || source !== 'branch' || !runtimeId || !base || !window.desktop) return;
+    if (!open || source !== 'branch' || !runtimeId || !base || !service) return;
     let live = true;
     setFailed(false);
     setPatch(undefined);
-    void window.desktop.repositoryFileDiff(runtimeId, base, file.path).then(value => { if (live) setPatch(value); })
+    void service.repositoryFileDiff(runtimeId, base, file.path).then(value => { if (live) setPatch(value); })
       .catch(() => { if (live) { setPatch(undefined); setFailed(true); } });
     return () => { live = false; };
-  }, [open, source, runtimeId, base, file.path, revision]);
+  }, [open, source, runtimeId, base, file.path, revision, service]);
   const zh = language === 'zh';
   const normalized = file.path.replace(/\\/g, '/');
   const slash = normalized.lastIndexOf('/');
@@ -87,6 +89,7 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   onRepositoryRequestHandled?: (request: number) => void;
   layout?: DiffLayout; onLayoutChange?: (layout: DiffLayout) => void;
 }) {
+  const service = usePanelServices();
   const [source, setSource] = useState<Source>(repositoryRequest ? 'branch' : 'turn');
   useEffect(() => {
     if (!active || repositoryRequest === undefined) return;
@@ -105,15 +108,15 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   useEffect(() => {
-    if (!active || !runtimeId || !window.desktop) return;
+    if (!active || !runtimeId || !service) return;
     let live = true;
     setLoading(true); setFailed(false);
-    void window.desktop.repositoryDiff(runtimeId, base || undefined).then(value => {
+    void service.repositoryDiff(runtimeId, base || undefined).then(value => {
       if (!live) return;
       setRepository(value);
     }).catch(() => { if (live) { setRepository(undefined); setFailed(true); } }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [active, runtimeId, base, revision, busy, toolResults]);
+  }, [active, runtimeId, base, revision, busy, toolResults, service]);
   const files: ReviewFile[] = source === 'turn' ? changes.files.map(file => ({ file })) : (repository?.files ?? []).map(repo => ({
     repository: repo, file: { path: repo.path, added: repo.added, removed: repo.removed, edits: [] },
   }));
@@ -122,10 +125,10 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const partial = source === 'turn' ? changes.incomplete : repository?.truncated || repository?.files.some(file => file.unavailable);
   const time = last?.timestamp ? turnTime(last.timestamp, language) : '';
   const choose = async (kind: 'source' | 'base', button: HTMLButtonElement) => {
-    if (!window.desktop) return;
+    if (!service) return;
     const box = button.getBoundingClientRect();
     try {
-      const value = await window.desktop.reviewMenu(runtimeId, kind, kind === 'source' ? source : base || repository?.base || '',
+      const value = await service.reviewMenu(runtimeId, kind, kind === 'source' ? source : base || repository?.base || '',
         { x: box.left, y: box.bottom });
       if (value === undefined) return;
       if (kind === 'source' && (value === 'turn' || value === 'branch')) setSource(value);

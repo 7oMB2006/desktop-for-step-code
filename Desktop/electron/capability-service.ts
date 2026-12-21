@@ -69,6 +69,7 @@ export class CapabilityService {
     fetchRepository?: typeof globalThis.fetch;
     beforePluginMutation?(instance?: string): void;
     beforeFrontendReplacement?(id: string): void | Promise<void>;
+    clearPluginStorage?(pluginId: string, instance: string): Promise<void>;
     onBindingsChanged?(instance: string, guest: boolean): void;
     onWebuiExit?(instance: string, port: number, background?: BackgroundSource): void;
     beforeHookPluginChange?(pluginId?: string): void;
@@ -448,6 +449,7 @@ export class CapabilityService {
   }
   webuiOpen(ref: string) { return this.enqueue(() => this.controlWebui(ref)); }
   managedTasks() { return this.webuiServices.managedTasks(); }
+  assertWebuiStopped(id: string) { this.webuiServices.assertUnused(id); }
   async managedTaskAction(taskId: string, action: 'stop' | 'restart', current = () => true): Promise<void> {
     if (typeof taskId !== 'string' || !/^[0-9a-f-]{36}$/u.test(taskId) || (action !== 'stop' && action !== 'restart'))
       throw new Error('capability:invalid-input');
@@ -487,6 +489,7 @@ export class CapabilityService {
           : await supportsCatalystSettings(descriptor, webui.managedEntry) ? catalystSettingsProtocol : undefined);
         const identity = protocol ? this.library.referenceSnapshot(ref).descriptor : undefined;
         const target = { id, instance, fingerprint, root, port: webui.port, entry: webui.managedEntry,
+          storage: webui.storage,
           background: webui.host?.permissions.includes(backgroundPermission),
           settings: identity && protocol ? { protocol,
             request: (body: unknown, alive: () => boolean) => this.webuiSettings(identity, protocol, body, alive) } : undefined };
@@ -883,6 +886,8 @@ export class CapabilityService {
       const identity = digest(JSON.stringify([descriptor.root, descriptor.id, descriptor.name,
         instance, descriptor.source, descriptor.marketplace, descriptor.fingerprint]));
       return { status: 'compatible' as const, changes: [], stamp: identity, identity, frontendRunning, descriptor, retry: Boolean(retry),
+        ...(instance && descriptor.provenance === 'recorded' && this.options.clearPluginStorage
+          && { canClearStorage: true as const }),
         version: plugin.version || 'unknown',
         scope: await dataOnlyThemeFingerprint(descriptor.root, input.id) === descriptor.fingerprint
           ? 'theme' as const : 'runtime' as const, expected };
@@ -909,13 +914,13 @@ export class CapabilityService {
             ? [await optionalFile(this.options.root, 'bvr/config.json', 1024 * 1024)] : [])])) };
     }));
   }
-  remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string; frontendRunning?: true },
+  remove(input: PluginRemovalRequest, guard: CapabilityGuard, checked: { stamp: string; identity: string; frontendRunning?: true; clearStorage?: true },
     frontendProgress?: RemovalFrontendProgress) {
     return this.mutate({ action: 'plugin-remove', id: input.id }, guard, { ...checked, removal: { ...input }, frontendProgress });
   }
   mutate(input: CapabilityMutation, guard?: CapabilityGuard,
     checked?: { stamp: string; identity: string; removal?: PluginRemovalRequest; frontendRunning?: true;
-      frontendProgress?: RemovalFrontendProgress }): Promise<CapabilityResult> {
+      frontendProgress?: RemovalFrontendProgress; clearStorage?: true }): Promise<CapabilityResult> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('capability:invalid-input');
     const request = JSON.stringify(input);
     // A 128 KiB UTF-8 document can expand to six JSON characters per byte.
@@ -952,6 +957,7 @@ export class CapabilityService {
       }
       if (input.action === 'plugin-remove' && checked?.removal) {
         removal = await this.removalExpected(checked.removal);
+        if (checked.clearStorage && !removal.canClearStorage) throw new Error('capability:operation-denied');
         if (checked.removal.id !== input.id || removal.identity !== checked.identity || removal.stamp !== checked.stamp)
           throw new Error('capability:stale');
         expected = removal.expected;
@@ -1004,8 +1010,19 @@ export class CapabilityService {
         }
         checked?.frontendProgress?.('writing');
         try {
-          return await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
+          const result: CapabilityResult = await this.request('mutate', { input: { ...input, ...expected, preserveRuntime: policy.scope !== 'runtime' } },
             policy.scope === 'runtime');
+          if (removal && checked?.clearStorage) {
+            // Package removal has committed. A cleanup error must not turn it into an uncertain uninstall.
+            try {
+              const instance = removal.expected.expectedInstance!;
+              this.webuiServices.assertUnused(removal.descriptor.id);
+              if ((await readReceipts(this.options.root)).installations.some(item => item.instance === instance))
+                throw new Error('capability:stale');
+              await this.options.clearPluginStorage!(removal.descriptor.id, instance);
+            } catch { return { ...result, warnings: ['capability:plugin-storage-incomplete', ...result.warnings] }; }
+          }
+          return result;
         } catch (error) {
           if (removal && (checked?.frontendRunning || removal.retry) && await this.removalIntact(removal))
             checked?.frontendProgress?.('intact');

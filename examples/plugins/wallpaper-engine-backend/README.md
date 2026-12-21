@@ -9,6 +9,14 @@ then open its workbench. Select an item and choose Set as background. DFSC
 confirms each change. Use Appearance to adjust or restore the background
 without editing the saved personal image.
 
+Version 0.2.0 uses the structured frontend storage API on supporting clients.
+Opening the gallery restores the last selected project's preview if it is still
+in the library. Only its opaque ID is saved, not the search text, file paths,
+media, approval or restore revision. Opening never applies a background.
+Version 0.1.0 had no durable selection to migrate. Clearing plugin preferences
+resets the selection; reinstalling starts fresh. No backend directories are
+required for this preference.
+
 The managed Node service reads Steam installation metadata and named Workshop
 and local project assets. It publishes a path-free gallery through its
 authenticated loopback listener. It makes no outbound calls, changes no Steam

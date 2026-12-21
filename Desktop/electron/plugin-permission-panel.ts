@@ -12,6 +12,7 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
     account?: import('../src/step-host-catalog').StepHostRoute & { id: string };
     workspace: string; agentWorkspace?: string; shared: boolean; textChoices?: TextChoice[];
     current(): boolean; clear(): Promise<void>; invalidate(): void;
+    clearFiles?(area: 'data' | 'cache'): Promise<void>;
   }): Promise<PluginPermissionSnapshot> {
   const { account, workspace, agentWorkspace, shared, current } = options;
   const targets = new Map<string, PermissionScope>();
@@ -83,6 +84,11 @@ export async function permissionPanel(input: PluginPermissionRequest, owner: Own
     }
     case 'budget': await policies.setLimits(owner, input.limits, valid); break;
     case 'clear': options.invalidate(); await options.clear(); break;
+    case 'clear-data':
+    case 'clear-cache':
+      if (!pkg.webui?.storage || !options.clearFiles) throw new Error('capability:invalid-input');
+      await options.clearFiles(input.action === 'clear-data' ? 'data' : 'cache');
+      break;
     case 'revoke': options.invalidate(); await policies.revoke(owner.pluginId); break;
     default: throw new Error('capability:invalid-input');
   }

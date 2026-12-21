@@ -31,7 +31,7 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
       if (seq === serial.current) setError(capabilityErrorText(e, language === 'zh'));
     } finally { if (seq === serial.current) setPending(false); }
   };
-  const read = () => void run({ ref: pkgRef, action: 'read' });
+  const read = () => void run({ ref: pkgRef, action: 'read', measure: true });
   useEffect(() => { read(); return () => { serial.current++; }; }, [pkgRef]);
   useEffect(() => window.desktop?.onEvent?.(event => {
     if (event.type === 'desktop_plugin_permissions_changed') setRefresh(true);
@@ -40,7 +40,7 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
     if (!refresh || pending || review) return;
     setRefresh(false);
     const seq = ++serial.current;
-    void request({ ref: pkgRef, action: 'read' }).then(next => {
+    void request({ ref: pkgRef, action: 'read', measure: true }).then(next => {
       if (seq !== serial.current) return;
       setState(next);
       setLimits(previous => JSON.stringify(previous) === JSON.stringify(state?.usage.limits) ? next.usage.limits : previous);
@@ -59,6 +59,9 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
   const available = (Object.keys(callers) as PluginCaller[]).filter(key => state?.rows.some(row => row.caller === key));
   const source = caller && available.includes(caller) ? caller : available[0];
   const target = { ref: pkgRef, revision: state?.revision ?? '' };
+  const storage = state?.localStorage;
+  const size = (bytes: number | null) => bytes === null ? t('无法统计', 'Unavailable')
+    : bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1048576).toFixed(1)} MiB`;
   const reviewed = review?.action === 'change' && state?.rows.find(row => row.id === review.id);
   return <div className="pc-host-form">
     <div className="pc-section-title"><h3>{t('模型和账户权限', 'Model and account permissions')}</h3>
@@ -73,6 +76,8 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
         <p>{reviewed ? `${callers[reviewed.caller]} · ${reviewed.entry} · ${reviewed.capability} ${reviewed.destination ?? reviewed.model} · ${t(
           '允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}`
           : review.action === 'clear' ? t('清除所有工作区和账户的插件偏好？此操作无法撤销。', 'Erase preferences across workspaces and accounts? This cannot be undone.')
+          : review.action === 'clear-data' ? t('永久删除此插件的托管数据？偏好、缓存和旧版目录会保留。', 'Permanently delete managed data? Preferences, cache and legacy files will remain.')
+          : review.action === 'clear-cache' ? t('清除此插件的缓存？下次运行可能需要重新下载。', 'Clear this plugin’s cache? Files may need to be downloaded again.')
           : t('撤销所有入口的授权并中止调用？已产生的费用无法撤回。', 'Revoke all access and abort requests? Incurred charges cannot be reversed.')}</p>
         <button onClick={() => setReview(undefined)}>{t('取消', 'Cancel')}</button>
         <button onClick={() => void run(review)}>{review.action === 'change' && review.decision === 'allow'
@@ -114,8 +119,21 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
         </section>
         <div className="pc-check-row">
           <button onClick={() => setReview({ ...target, action: 'revoke' })}>{t('撤销全部授权', 'Revoke all permissions')}</button>
-          {state.storage && <button onClick={() => setReview({ ...target, action: 'clear' })}>{t('清除插件偏好', 'Clear plugin preferences')}</button>}
         </div>
+        {(state.storage || storage) && <section className="pc-form-section">
+          <h3>{t('插件存储', 'Plugin storage')}</h3>
+          {storage?.running && <p className="pc-hint">{t('请先停止前端服务，再清除托管数据或缓存。', 'Stop the frontend service before clearing managed data or cache.')}</p>}
+          {(state.storage || storage?.preferences) ? <div className="pc-check-row">
+            <button onClick={() => setReview({ ...target, action: 'clear' })}>{t('清除插件偏好', 'Clear plugin preferences')}</button>
+            {storage && <span className="pc-hint">{size(storage.preferences)}</span>}
+          </div> : null}
+          {(['data', 'cache'] as const).map(area => storage?.[area] !== undefined && <div key={area} className="pc-check-row">
+            <button disabled={storage.running}
+              onClick={() => setReview({ ...target, action: area === 'data' ? 'clear-data' : 'clear-cache' })}>
+              {area === 'data' ? t('清除托管数据', 'Clear managed data') : t('清除缓存', 'Clear cache')}</button>
+            <span className="pc-hint">{size(storage[area])}</span>
+          </div>)}
+        </section>}
       </fieldset>
     </>}
   </div>;

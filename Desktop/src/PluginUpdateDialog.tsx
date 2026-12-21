@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { ArrowUpRight, Check, CircleAlert, Clock, LoaderCircle, RotateCcw, Trash2, X } from 'lucide-react';
-import { capabilityErrorText, pluginUpdateErrorText } from './capability-errors';
+import { capabilityErrorText, capabilityWarningText, pluginUpdateErrorText } from './capability-errors';
 import { CapabilityDisclosure } from './CapabilitySettings';
 import { PluginInstanceRing, type PluginInstancePhase } from './PluginInstanceRing';
 import { pluginRemovalInProgress, pluginUpdateSessionRecovered, type PluginUpdateOperation, type PluginUpdatePreflight,
@@ -76,14 +76,15 @@ const restorationReasons: Record<PluginUpdateRestorationFailure, [string, string
   unconfirmed: ['运行时恢复未确认', 'Runtime recovery unverified'],
 };
 export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApply, onCheck, onSession, onRemote, onWait, onCancelWait }: {
-  panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(): void; onCheck(): void;
+  panel?: PluginUpdatePanel; open: boolean; language: string; onClose(): void; onApply(clearStorage?: boolean): void; onCheck(): void;
   busy?: boolean;
   onSession?(sessionId: string): void;
   onRemote?(sessionId?: string): void;
-  onWait?(): void;
+  onWait?(clearStorage?: boolean): void;
   onCancelWait?(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const cleanup = useRef<HTMLInputElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const lastPanel = useRef(panel);
   if (panel) lastPanel.current = panel;
@@ -186,8 +187,17 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
         'This plugin’s frontend service is running. It will not stop until the removal conditions are met.')
       : t('卸载前需要关闭此插件的前端服务，已打开的前端面板也会关闭。其他插件的服务不会停止。',
         'This plugin’s frontend service must stop before uninstalling. Its open frontend panels will close. Other plugin services will keep running.')}</p>}
+    {open && removing && preflight?.canClearStorage && !running && (ready || needsRelease || canWait) &&
+      <label className="pc-check-row" key={preflight.token}>
+        <input type="checkbox" ref={cleanup} disabled={busy}/>
+        {t('同时永久删除本次安装的偏好、托管数据和缓存（保留旧版目录）',
+          'Also permanently delete preferences, managed data and cache for this installation. Legacy files are kept.')}
+      </label>}
     {waiting && <p>{t('关闭此窗口仍会继续等待。退出 DFSC 或等待超过 30 分钟将取消自动卸载。',
       'Closing this dialog keeps the request active. Quitting DFSC or waiting more than 30 minutes cancels automatic uninstall.')}</p>}
+    {waiting && <p>{operation.clearStorage
+      ? t('卸载后将清除本次安装的偏好、托管数据和缓存。', 'Preferences, managed data and cache will be cleared after removal.')
+      : t('卸载后保留插件存储。', 'Plugin storage will be retained.')}</p>}
     {!operation && !removing && preflight?.readiness === 'needs-release' && <p>{t(
       '将暂停以下空闲会话，安装新版后恢复原会话。运行时临时状态会重置，已有配置和服务开关保持不变。',
       'These idle sessions will pause, then reopen after installation. Runtime-only state resets; saved settings and service switches are kept.')}</p>}
@@ -207,6 +217,8 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
     {!operation && preflight && !canWait && <ul className="pc-update-reasons">{[...preflight.changes, ...preflight.blockers.map(code => ({ code }))].map((change, index) =>
       <li key={index}>{'field' in change && typeof change.field === 'string' && <code>{change.field}: </code>}{pluginUpdateChangeText(change.code, zh)}</li>)}</ul>}
     {operation?.error && <p role="alert">{(removing ? capabilityErrorText : pluginUpdateErrorText)(operation.error, zh)}</p>}
+    {removing && operation?.warnings.includes('capability:plugin-storage-incomplete') &&
+      <p role="alert">{capabilityWarningText('capability:plugin-storage-incomplete', zh)}</p>}
     {removing && operation?.frontendStopped && operation.installation !== 'committed' && <p>{operation.installation === 'unknown'
       ? t('前端服务已停止，但卸载结果尚未核实。', 'The frontend service stopped, but the removal outcome is unverified.')
       : t('前端服务已停止，但插件未卸载。', 'The frontend service stopped, but the plugin was not uninstalled.')}</p>}
@@ -222,7 +234,7 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
       '远程回传未恢复。请在远程访问中检查对应会话，不必重复插件操作。',
       'Remote forwarding did not resume. Check the affected session in Remote Access; do not repeat the plugin operation.')}</p>}
     <footer><button autoFocus onClick={onClose}>{running || operation ? t('关闭', 'Close') : t('取消', 'Cancel')}</button>
-      {!running && !operation && (needsRelease || ready) && <button className={removing ? 'pc-danger-button' : 'primary'} disabled={busy} onClick={onApply}>
+      {!running && !operation && (needsRelease || ready) && <button className={removing ? 'pc-danger-button' : 'primary'} disabled={busy} onClick={() => onApply(cleanup.current?.checked)}>
         {removing ? <Trash2 size={14}/> : <RotateCcw size={14}/>}{closeFrontend
           ? pauseRemote ? t('关闭服务、暂停回传并卸载', 'Close service, pause forwarding and uninstall')
             : needsRelease ? t('关闭服务、释放占用并卸载', 'Close service, release sessions and uninstall')
@@ -231,7 +243,7 @@ export function PluginUpdateDialog({ panel, open, language, busy, onClose, onApp
           ? removing ? t('暂停回传并卸载', 'Pause forwarding and uninstall') : t('暂停回传并更新', 'Pause forwarding and update')
           : removing ? needsRelease ? t('释放占用并卸载', 'Release sessions and uninstall') : t('卸载插件', 'Uninstall plugin')
           : needsRelease ? t('重启相关会话并更新', 'Restart affected sessions and update') : t('安装更新', 'Install update')}</button>}
-      {!running && !operation && canWait && <button className="pc-danger-button" disabled={busy} onClick={onWait}>
+      {!running && !operation && canWait && <button className="pc-danger-button" disabled={busy} onClick={() => onWait(cleanup.current?.checked)}>
         <Clock size={14}/>{pauseRemote ? t('空闲后暂停回传并卸载', 'Pause forwarding and uninstall when idle')
           : t('空闲后自动卸载', 'Uninstall when idle')}</button>}
       {!running && waiting && onCancelWait && <button disabled={busy} onClick={onCancelWait}>{t('取消卸载', 'Cancel uninstall')}</button>}

@@ -229,6 +229,9 @@ export const localOnly = [
   // Requires a real local Steam Workshop library and an explicit source build.
   // CI protocol tests cover offer validation, Range and owned snapshot recovery.
   'verify-plugin-background.mjs',
+  // Windows Electron requires a separately staged 0.1.0 market and a fresh evidence directory.
+  // Protocol CI exercises independent package upgrades, storage isolation and cleanup.
+  'verify-wallpaper-storage.mjs',
   // Independent candidate packages and native menus require isolated CI or approved foreground.
   'verify-plugin-broker-workflows.mjs',
   // Requires independent StepAudio and Catalyst distributions (docs/MODEL_SERVICES_VERIFICATION.md).

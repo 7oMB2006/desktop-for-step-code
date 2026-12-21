@@ -68,6 +68,7 @@ import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
 import { PluginPermissions } from './plugin-permissions';
 import { permissionPanel } from './plugin-permission-panel';
+import { webuiStorage } from './plugin-webui-storage';
 import { bindingProjection, bindingProposal } from './plugin-binding-projection';
 import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
@@ -730,6 +731,11 @@ function flushBindingNotifications() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
+  clearPluginStorage: async (pluginId, instance) => {
+    await pluginFrontendIpc!.preferences.clear({ pluginId, instance }, () => true);
+    await webuiStorage(dataRoot, instance, 'cache', () => true);
+    await webuiStorage(dataRoot, instance, 'data', () => true);
+  },
   beforeFrontendReplacement: id => {
     pluginBackground.clear((_state, owner) => owner.pluginId === id);
     pluginFrontendIpc?.replacement(id);
@@ -6453,8 +6459,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             shared: !!account && sharedStepAccount(auth, { ...account, accountId: account.id }),
             invalidate: () => pluginFrontendIpc?.replacement(owner.pluginId),
             clear: () => pluginFrontendIpc!.preferences.clear(owner, current),
-          }).then(result => {
+            clearFiles: async area => {
+              capabilityService.assertWebuiStopped(owner.pluginId);
+              await webuiStorage(dataRoot, owner.instance, area, current);
+            },
+          }).then(async result => {
             if (input.action !== 'read') frontendBroker.changed(owner.instance, 'permissions-changed');
+            if ((input.action !== 'read' || input.measure === true) && (pkg.webui?.storage || result.storage)) {
+              const preferences = await pluginFrontendIpc!.preferences.usage(owner).catch(() => null);
+              const running = capabilityService.managedTasks().some(task => task.pluginId === owner.pluginId);
+              const measure = (area: 'data' | 'cache') => webuiStorage(dataRoot, owner.instance, area).catch(() => null);
+              result.localStorage = { preferences, running,
+                ...(pkg.webui?.storage && { data: await measure('data'), cache: await measure('cache') }) };
+            }
             return result;
           });
         });

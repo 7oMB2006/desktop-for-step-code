@@ -2536,6 +2536,11 @@ const workerHost = new WorkerHost({
     terminal: {
       host: terminalHostPath,
       script: residentJobVerifier,
+      helper: () => {
+        const path = join(runtimeRoot, 'windows-hook-job.exe');
+        if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('worker:unconfirmed');
+        return path;
+      },
       home: testUserData || undefined,
       emit: (generation, event) => {
         if (window && !window.isDestroyed() && !window.webContents.isDestroyed())

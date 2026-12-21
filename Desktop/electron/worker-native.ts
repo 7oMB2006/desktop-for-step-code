@@ -83,7 +83,7 @@ export interface NativeLaunch {
   preview?: { path: string; open(owner: string, url: string, onUserStop?: () => void): unknown };
   instructions?(taskId: string): Promise<{ names: string[]; prompt: string }>;
   verifyAssets?(): void;
-  terminal?: { host: string; script: string; home?: string; emit(generation: string, event: TerminalEvent): void };
+  terminal?: { host: string; script: string; helper(): string; home?: string; emit(generation: string, event: TerminalEvent): void };
   language?: () => 'zh' | 'en';
   node: string;
   entry: string;
@@ -104,7 +104,7 @@ export class WorkerNativeRuntime {
     if (!config || !this.history) return stale();
     return this.terminals ??= new TerminalSessions(this.launch.node, config.host, event => {
       if (this.current()) config.emit(generation, event);
-    }, undefined, { script: config.script, home: config.home, directory: this.ticket.directory, cache: this.history.path });
+    }, undefined, { script: config.script, helper: config.helper, home: config.home, directory: this.ticket.directory, cache: this.history.path });
   }
   async createTerminal(generation: string, ready: () => boolean) {
     this.require(generation);

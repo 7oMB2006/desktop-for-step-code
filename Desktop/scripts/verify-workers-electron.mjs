@@ -1475,41 +1475,17 @@ async function nativeAcceptance(isolated) {
     });
     server.listen(0, '127.0.0.1', () => fs.writeFileSync(${JSON.stringify(receipt)},
       JSON.stringify({pid:process.pid, port:server.address().port, cwd:process.cwd()})));`);
-  // Keep only startup milestones, never terminal payloads or raw child diagnostics.
+  // Require the compiled Job launcher, recording no terminal payloads or child diagnostics.
   await app.evaluate(() => {
     const channel = process.getBuiltinModule('node:diagnostics_channel').channel('child_process');
-    const started = Date.now();
-    const trace = globalThis.workerTerminalTrace = {};
-    const detach = [];
+    let launched = false;
     const observe = ({ process: child }) => child.once('spawn', () => {
-      const spec = child.spawnargs.indexOf('-Spec');
-      if (spec < 0 || !child.spawnargs.some(arg => /windows-runtime-job\.ps1$/i.test(arg))) return;
-      if (!JSON.parse(Buffer.from(child.spawnargs[spec + 1], 'base64').toString()).args.includes('--terminal-job')) return;
-      trace.jobMs = Date.now() - started;
-      child.once('exit', code => { trace.exit = code; trace.exitMs = Date.now() - started; });
-      const diagnostic = bytes => {
-        const text = bytes.toString();
-        trace.error = ['Add-Type', 'UnauthorizedAccess', 'MODULE_NOT_FOUND', 'ENOENT', 'EPERM', 'EACCES',
-          'PathTooLong', 'Cannot find module', 'CS0006', 'CS0016', 'Desktop runtime job failed',
-          'ERR_DLOPEN_FAILED', 'Cannot load native addon'].find(label => text.includes(label)) ?? trace.error ?? 'other';
-      };
-      const milestone = bytes => {
-        const text = bytes.toString();
-        trace.firstOutputMs ??= Date.now() - started;
-        for (const type of ['dfsc_runtime_job', 'ready', 'failed'])
-          if (text.includes(`"type":"${type}"`)) trace[type] = Date.now() - started;
-      };
-      child.stderr.on('data', diagnostic);
-      child.stdout.on('data', milestone);
-      detach.push(() => {
-        child.stderr.off('data', diagnostic);
-        child.stdout.off('data', milestone);
-      });
+      if (/windows-hook-job\.exe$/i.test(child.spawnfile)) launched = true;
     });
     channel.subscribe(observe);
     globalThis.stopTerminalTrace = () => {
       channel.unsubscribe(observe);
-      for (const off of detach) off();
+      return launched;
     };
   });
   await page.locator('.right-tool-rail').getByRole('button', { name: '终端', exact: true }).click();
@@ -1517,10 +1493,7 @@ async function nativeAcceptance(isolated) {
   try {
     await terminal.getByText('运行中', { exact: true }).waitFor();
   } finally {
-    console.log('Worker terminal startup:', await app.evaluate(() => {
-      globalThis.stopTerminalTrace();
-      return globalThis.workerTerminalTrace;
-    }));
+    assert.ok(await app.evaluate(() => globalThis.stopTerminalTrace()), 'Private terminal requires the staged Windows Job launcher');
   }
   const term = await page.evaluate(async () => {
     const index = await window.desktop.workerIndex();

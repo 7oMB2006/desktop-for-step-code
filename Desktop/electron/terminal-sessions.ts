@@ -9,12 +9,12 @@ import { EventEmitter } from 'node:events';
 import { RpcProcess } from './runtime';
 import type { DirectoryIdentity } from './external-connector-gateway';
 
-type TerminalJob = { script: string; directory: DirectoryIdentity; home?: string; cache: string };
+type TerminalJob = { script: string; helper: () => string; directory: DirectoryIdentity; home?: string; cache: string };
 
 class JobTerminal extends EventEmitter {
   connected = true;
   private rpc: RpcProcess;
-  constructor({ script, home, directory, cache }: TerminalJob, node: string, host: string, cwd: string) {
+  constructor({ script, helper, home, directory, cache }: TerminalJob, node: string, host: string, cwd: string) {
     super();
     if (process.platform !== 'win32' || !script || directory.path !== cwd) throw new Error('Missing terminal containment');
     this.rpc = new RpcProcess(value => {
@@ -30,7 +30,7 @@ class JobTerminal extends EventEmitter {
         if (/^(HOME|HOMEPATH|HOMEDRIVE|USERPROFILE|APPDATA|LOCALAPPDATA|PSMODULEPATH|TEMP|TMP)$/i.test(key)) delete env[key];
       Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TEMP: home, TMP: home });
     }
-    this.rpc.start(node, host, cwd, env, ['--terminal-job']);
+    this.rpc.start(node, host, cwd, env, ['--terminal-job'], helper());
   }
   send(value: Record<string, unknown>) { this.rpc.sendRecord(value); }
   stop() { this.connected = false; return this.rpc.stop(); }

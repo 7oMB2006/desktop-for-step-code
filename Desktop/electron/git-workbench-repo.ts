@@ -10,7 +10,7 @@ import type { GitWorkbenchDetails, GitWorkbenchDiff } from '../src/git-workbench
 import { renderRepositoryPatch, untrackedText } from './repository-diff';
 import { repositoryStatus, type RepositoryStatus } from './repository-status';
 
-export type ReadyRepository = Extract<RepositoryStatus, { state: 'ready' }>;
+export type ReadyRepository = Extract<RepositoryStatus, { state: 'ready' }> & { identity: string };
 export type Branch = GitWorkbenchDetails['branches'][number];
 type Worktree = GitWorkbenchDetails['worktrees'][number];
 type RemoteInfo = GitWorkbenchDetails['remotes'][number];
@@ -141,7 +141,14 @@ export function digest(...values: (string | Buffer)[]): string {
 
 export async function readyRepository(cwd: string): Promise<ReadyRepository> {
   const repo = await repositoryStatus(cwd);
-  if (repo.state === 'ready') return repo;
+  if (repo.state === 'ready') {
+    const paths = [repo.root, repo.gitDir, repo.commonDir];
+    const directories = await Promise.all(paths.map(path => lstat(path, { bigint: true })));
+    if (!directories.every(directory => directory.isDirectory() && directory.ino !== 0n)) {
+      throw new GitWorkbenchError('The Git worktree directory identity could not be verified.');
+    }
+    return { ...repo, identity: digest(...paths, ...directories.map(directory => `${directory.dev}:${directory.ino}`)) };
+  }
   throw new GitWorkbenchError(repo.state === 'not-git' ? 'The selected folder is not a Git worktree.'
     : repo.state === 'unavailable' ? 'Git is unavailable on this computer.' : 'The Git worktree could not be read.');
 }

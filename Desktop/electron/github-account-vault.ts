@@ -10,6 +10,7 @@ type Storage = {
 type Actor = { id: number; login: string };
 export type GitHubAccount = Readonly<{ accountKey: string; accountId: number; login: string; label: string; revision: string }>;
 type Entry = GitHubAccount & { token: string };
+type BeforeCommit = (actor: Actor) => Promise<void>;
 type Code = 'BAD_INPUT' | 'UNAVAILABLE' | 'NOT_VERIFIED' | 'ACCOUNT_CHANGED' | 'ALREADY_LINKED' | 'ACCOUNT_LIMIT';
 
 export class GitHubAccountError extends Error {
@@ -80,21 +81,23 @@ export function createGitHubAccountVault(options: {
       return parse(storage.decryptString(data));
     } catch { return fail('UNAVAILABLE'); }
   }
-  async function save(entries: Entry[]): Promise<void> {
+  async function save(entries: Entry[], beforeCommit?: () => Promise<void>): Promise<void> {
     const temporary = join(directory, `.github-accounts-${randomUUID()}.tmp`);
     let owned = false;
     try {
-      if (!storage.isEncryptionAvailable()) fail('UNAVAILABLE');
-      const data = storage.encryptString(JSON.stringify(entries));
-      if (data.length === 0 || data.length > bufferLimit) fail('UNAVAILABLE');
-      const output = await open(temporary, 'wx', 0o600);
-      owned = true;
-      try { await output.writeFile(data); await output.sync(); }
-      finally { await output.close(); }
-      await rename(temporary, path);
+      try {
+        if (!storage.isEncryptionAvailable()) fail('UNAVAILABLE');
+        const data = storage.encryptString(JSON.stringify(entries));
+        if (data.length === 0 || data.length > bufferLimit) fail('UNAVAILABLE');
+        const output = await open(temporary, 'wx', 0o600);
+        owned = true;
+        try { await output.writeFile(data); await output.sync(); }
+        finally { await output.close(); }
+      } catch { return fail('UNAVAILABLE'); }
+      await beforeCommit?.();
+      await rename(temporary, path).catch(() => fail('UNAVAILABLE'));
       owned = false;
-    } catch { return fail('UNAVAILABLE'); }
-    finally { if (owned) await unlink(temporary).catch(() => undefined); }
+    } finally { if (owned) await unlink(temporary).catch(() => undefined); }
   }
   async function checkedActor(input: string): Promise<Actor> {
     if (typeof input !== 'string' || !tokenPattern.test(input)) fail('BAD_INPUT');
@@ -114,7 +117,7 @@ export function createGitHubAccountVault(options: {
   }
   return {
     list: () => serial(async () => (await load()).map(metadata)),
-    async connect(token: string, label = '') {
+    async connect(token: string, label = '', beforeCommit?: BeforeCommit) {
       if (!validLabel(label) || label.includes(token) || /(?:github_pat_|gh[pousr]_)[a-z0-9_]{16,}/iu.test(label)) fail('BAD_INPUT');
       const actor = await checkedActor(token);
       return serial(async () => {
@@ -122,11 +125,11 @@ export function createGitHubAccountVault(options: {
         if (entries.some(row => (row.accountId === actor.id && row.label === label) || row.token === token)) fail('ALREADY_LINKED');
         if (entries.length >= accountLimit) fail('ACCOUNT_LIMIT');
         const entry = { accountKey: randomUUID(), revision: randomUUID(), accountId: actor.id, login: actor.login, label, token };
-        await save([...entries, entry]);
+        await save([...entries, entry], beforeCommit && (() => beforeCommit(actor)));
         return metadata(entry);
       });
     },
-    async reconnect(key: string, revision: string, token: string) {
+    async reconnect(key: string, revision: string, token: string, beforeCommit?: BeforeCommit) {
       const actor = await checkedActor(token);
       return serial(async () => {
         const entries = await load();
@@ -136,7 +139,7 @@ export function createGitHubAccountVault(options: {
         if (entries.some((entry, i) => i !== index && entry.token === token)) fail('ALREADY_LINKED');
         const entry = { ...previous, login: actor.login, token, revision: randomUUID() };
         entries[index] = entry;
-        await save(entries);
+        await save(entries, beforeCommit && (() => beforeCommit(actor)));
         return metadata(entry);
       });
     },
@@ -148,7 +151,7 @@ export function createGitHubAccountVault(options: {
     resolveCredential: (key: string) => serial(async () => {
       const entry = (await load()).find(item => item.accountKey === key);
       if (!entry) return undefined;
-      return { accountId: entry.accountId, revision: entry.revision, token: entry.token };
+      return { accountId: entry.accountId, label: entry.label, revision: entry.revision, token: entry.token };
     }),
   };
 }

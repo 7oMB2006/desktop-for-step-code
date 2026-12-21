@@ -22,7 +22,6 @@ type CommitInstruction = {
   base: string;
   fingerprint: string;
   signed: boolean;
-  committer: string;
 };
 type RemoteInstruction = { url: string; trackingRef?: string; ref?: string; mappings: FetchMapping[]; fingerprint: string };
 type FetchMapping = { source: string; destination?: string; force: boolean };
@@ -88,12 +87,8 @@ function parseRequest(value: GitWorkbenchOperation): GitWorkbenchOperation {
   throw new GitWorkbenchError('Invalid Git operation.');
 }
 
-function identity(repo: ReadyRepository): string {
-  return digest(repo.root, repo.gitDir, repo.commonDir);
-}
-
 function fingerprint(repo: ReadyRepository, ...fields: (string | Buffer)[]): string {
-  return digest(identity(repo), repo.head ?? '', repo.branch ?? '', ...fields);
+  return digest(repo.identity, repo.head ?? '', repo.branch ?? '', ...fields);
 }
 
 function validateGitName(value: string) {
@@ -231,8 +226,8 @@ async function commitInstruction(repo: ReadyRepository, profile?: GitHubAuthor):
     ? await Promise.all(['user.signingKey', 'gpg.format', 'gpg.program', 'gpg.openpgp.program', 'gpg.x509.program', 'gpg.ssh.program']
       .map(key => configAll(repo.root, key))) : [];
   return {
-    approval: { tree, head: repo.head, branch: repo.branch, author, files },
-    base, signed, committer,
+    approval: { tree, head: repo.head, branch: repo.branch, author, committer, files },
+    base, signed,
     fingerprint: fingerprint(repo, index, tree, base, author, committer, JSON.stringify(signSettings), String(signed)),
   };
 }
@@ -276,7 +271,7 @@ async function exactCommit(repo: ReadyRepository, message: string, expected: str
       const description = `commit${head ? '' : ' (initial)'}: ${message.split('\n')[0]}`;
       const verifyRef = async () => {
         const current = await readyRepository(repo.root);
-        if (current.head !== head || current.branch !== branch || identity(current) !== identity(live)) throw new GitWorkbenchError(changed);
+        if (current.head !== head || current.branch !== branch || current.identity !== live.identity) throw new GitWorkbenchError(changed);
       };
       await assertCurrentContext(verify);
       if (branch) {
@@ -445,11 +440,17 @@ async function performRemote(repo: ReadyRepository, operation: RemoteOperation, 
     const prepared = await remoteInstruction(current, operation);
     if (prepared.fingerprint !== expected) throw new GitWorkbenchError(changed);
     const options = { network: true, config: pinnedRemoteConfig(operation.remote, prepared.url) };
+    const verifyDispatch = async () => {
+      const live = await readyRepository(repo.root);
+      if ((await remoteInstruction(live, operation)).fingerprint !== expected) throw new GitWorkbenchError(changed);
+      await assertCurrentContext(verify);
+    };
     try {
       if (operation.kind === 'push') {
         const ref = prepared.ref!;
         await assertDirectTrackingRefs(repo.root, mapTrackingRefs(ref, prepared.mappings.filter(mapping => mapping.destination))
           .map(mapping => mapping.ref));
+        await verifyDispatch();
         await gitBytes(repo.root, ['push', '--porcelain', '--no-force', '--no-follow-tags', '--recurse-submodules=no',
           '--receive-pack=git-receive-pack', '--', operation.remote, `${repo.head}:${ref}`], options);
         return;
@@ -465,6 +466,7 @@ async function performRemote(repo: ReadyRepository, operation: RemoteOperation, 
         : heads.flatMap(([, source]) => mapTrackingRefs(source, prepared.mappings).map(mapping => ({ source, target: mapping.ref, force: mapping.force })));
       await assertDirectTrackingRefs(repo.root, updates.map(update => update.target));
       const input = updates.length ? updates.map(update => `${update.force ? '+' : ''}${update.source}:${update.target}`).join('\n') + '\n' : 'HEAD\n';
+      await verifyDispatch();
       await gitBytes(repo.root, ['fetch', ...fetchFlags, '--refmap=', '--stdin', '--upload-pack=git-upload-pack', '--', operation.remote], {
         ...options, input,
       });
@@ -499,6 +501,7 @@ async function performRemote(repo: ReadyRepository, operation: RemoteOperation, 
   ]);
   if (fingerprint(live) !== fingerprint(repo) || tracked !== next) throw new GitWorkbenchError(changed);
   assertCleanForCheckout(live);
+  await assertCurrentContext(verify);
   await git(repo.root, ['-c', 'submodule.recurse=false', 'merge', '--ff-only', '--no-squash', '--no-autostash',
     '--no-edit', '--no-overwrite-ignore', next]);
   if ((await git(repo.root, ['rev-parse', '--verify', 'HEAD'])).trim() !== next) {
@@ -578,7 +581,7 @@ export class GitWorkbenchService {
       const pending = this.approval(cwd, id);
       const repo = await readyRepository(cwd);
       const entry = pending.commit?.approval.files.find(file => file.path === path);
-      if (pending.repo !== identity(repo) || !entry || !pending.commit) {
+      if (pending.repo !== repo.identity || !entry || !pending.commit) {
         throw new GitWorkbenchError('This file is not part of the reviewed commit.');
       }
       return (await treePatch(repo, pending.commit.base, pending.commit.approval.tree, entry)).diff;
@@ -592,7 +595,7 @@ export class GitWorkbenchService {
       const id = randomUUID();
       const title = titleFor(operation);
       const approval: GitWorkbenchApproval = { id, operation, title, message: `${title}?`, detail: location(repo) };
-      const pending: Pending = { approval, expires: Date.now() + approvalLifetime, repo: identity(repo), fingerprint: '' };
+      const pending: Pending = { approval, expires: Date.now() + approvalLifetime, repo: repo.identity, fingerprint: '' };
       if ((request.kind === 'commit' || request.kind === 'push') && request.identity !== undefined) {
         if (!resolveBinding) throw new GitWorkbenchError(changed);
         pending.resolveBinding = resolveBinding;
@@ -609,7 +612,7 @@ export class GitWorkbenchService {
         pending.commit = commit;
         pending.fingerprint = commit.fingerprint;
         approval.commit = commit.approval;
-        approval.detail += `\n${commit.approval.author}\n${commit.approval.files.length} staged file(s)\nTree ${commit.approval.tree}\n\n${operation.message.slice(0, 800)}`;
+        approval.detail += `\nAuthor: ${commit.approval.author}\nCommitter: ${commit.approval.committer}\n${commit.approval.files.length} staged file(s)\nTree ${commit.approval.tree}\n\n${operation.message.slice(0, 800)}`;
       } else if (remoteOperation(operation)) {
         const remote = await remoteInstruction(repo, operation);
         pending.fingerprint = remote.fingerprint;
@@ -639,10 +642,10 @@ export class GitWorkbenchService {
       if (pending.resolveBinding) {
         const current = verify;
         const resolve = pending.resolveBinding;
-        verify = async () => (!current || await current()) && JSON.stringify(await resolve()) === JSON.stringify(pending.binding);
+        verify = async () => JSON.stringify(await resolve()) === JSON.stringify(pending.binding) && (!current || await current());
       }
       const repo = await readyRepository(cwd);
-      if (identity(repo) !== pending.repo) throw new GitWorkbenchError(changed);
+      if (repo.identity !== pending.repo) throw new GitWorkbenchError(changed);
       if (!await confirm(structuredClone(pending.approval))) return { status: 'cancelled' };
       await assertCurrentContext(verify);
       const { operation } = pending.approval;
@@ -651,7 +654,7 @@ export class GitWorkbenchService {
       return this.coordinated(keys, async () => {
         if (pending.expires < Date.now()) throw new GitWorkbenchError('This Git approval expired. Review the operation again.');
         const live = await readyRepository(cwd);
-        if (identity(live) !== pending.repo) throw new GitWorkbenchError(changed);
+        if (live.identity !== pending.repo) throw new GitWorkbenchError(changed);
         let commit: string | undefined;
         if (indexOperation(operation)) {
           await lockIndex(live, async install => {

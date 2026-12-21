@@ -6,9 +6,9 @@
 ## 开始使用
 
 1. 在插件市场的「发现」中，从 `dfsc-community` 安装 GitHub。
-2. 在「设置 → GitHub」打开 GitHub 账户，使用仅授权所需仓库的细粒度 GitHub.com 访问令牌连接。可在这里重连、切换或断开账户。
+2. 在「设置 → GitHub」启用工作区。建议使用仅授权所需仓库的细粒度 GitHub.com 令牌。也可按用户名导入本机 `gh` 凭据，或使用可信 OAuth App 客户端 ID 进行浏览器设备授权（请求 `repo` 权限，含私有仓库读写）。导入会复制现有凭据到本机加密存储，不切换 `gh` 当前账户。
 3. 在项目 Git 工作台查看当前提交关联的 PR 与检查。也可从项目或已保存的项目会话打开「GitHub 工作区」。检查选定的远端、目标仓库和 API 账户。项目默认账户可由当前会话覆盖。
-4. Git 提交作者和 HTTPS／SSH 推送身份来自本地 Git。PR 需要先由本地 Git 推送选定的分支。合并前核对待合并的 head，发版前核对远端现有 tag、目标提交与附件。
+4. 账户可设置工作台提交署名，也可只覆盖下一次提交。HTTPS／SSH 推送仍使用本机 Git 凭据，切换 API 账户不保证切换推送账户。PR 需要先由本地 Git 推送选定的分支。合并前核对待合并的 head，发版前核对远端现有 tag、目标提交、发布类型与附件。
 
 按操作选择 GitHub 仓库权限。只读使用相关仓库的读权限。PR 与评审写入需要 Pull requests 写权限，指定 Actions 重跑需要 Actions 写权限，合并与 Release 写入需要 Contents 写权限。按组织和仓库要求配置其余权限。
 [权限表](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)

@@ -149,7 +149,7 @@ try {
   await open('Workspace Git');
   await group('Untracked').getByRole('button', { name: 'Preview diff untracked.txt', exact: true }).waitFor();
   assert.match(await rail.getAttribute('data-tooltip'), /main.*3 files changed/);
-  const location = panel.locator('.git-workbench-location');
+  const location = panel.locator('.git-workbench-location[aria-controls]');
   const facts = panel.locator('.git-workbench-location-facts');
   assert.equal(await facts.isVisible(), false);
   await location.click();
@@ -194,7 +194,8 @@ try {
   assert.equal(await panel.getByRole('textbox', { name: 'Commit message', exact: true }).inputValue(), 'Git fixture commit');
   const cancelledTree = await git('write-tree');
   await preview();
-  await preparedDialog.getByText('Workbench Fixture <fixture@example.invalid>', { exact: true }).waitFor();
+  await preparedDialog.getByText('Committer', { exact: true }).waitFor();
+  assert.equal(await preparedDialog.getByText('Workbench Fixture <fixture@example.invalid>', { exact: true }).count(), 2);
   await preparedDialog.getByText(cancelledTree, { exact: true }).waitFor();
   await preparedDialog.getByRole('button', { name: /previous\.txt/ }).click();
   await preparedDialog.locator('.turn-diff-table').getByText('pre-existing staged contents', { exact: true }).waitFor();

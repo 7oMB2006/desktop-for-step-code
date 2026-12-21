@@ -31,6 +31,7 @@ export interface GitWorkbenchApproval {
     head: string | null;
     branch: string | null;
     author: string;
+    committer: string;
     files: RepositoryStatusEntry[];
   };
 }

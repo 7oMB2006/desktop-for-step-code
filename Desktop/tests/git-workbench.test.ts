@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,11 +55,31 @@ test('a profile pins author and committer only for the approved commit', async t
   author.name = 'Second';
   const approval = await service.prepare(root, op, resolve);
   assert.equal(approval.commit?.author, 'Second <second@example.test>');
+  assert.equal(approval.commit?.committer, 'Second <second@example.test>');
+  assert.match(approval.detail, /Committer: Second <second@example.test>/);
   assert.match(approval.detail, /One-time author profile: @second/);
   assert.equal((await service.apply(root, approval.id, confirm)).status, 'applied');
   assert.equal(await git(root, 'log', '-1', '--format=%an %ae %cn %ce'), 'Second second@example.test Second second@example.test');
   assert.equal(await git(root, 'config', 'user.name'), 'Fixture Author');
   assert.equal(await git(root, 'config', 'user.email'), 'fixture@example.invalid');
+});
+
+test('the commit approval shows distinct author and committer and rejects a later identity change', async t => {
+  const { root, service } = await fixture(t);
+  await git(root, 'config', 'committer.name', 'Fixture Committer');
+  await git(root, 'config', 'committer.email', 'committer@example.invalid');
+  await writeFile(join(root, 'file.txt'), 'change\n');
+  await git(root, 'add', '--', 'file.txt');
+  const head = await git(root, 'rev-parse', 'HEAD');
+  const approval = await service.prepare(root, { kind: 'commit', message: 'Identity preview' });
+  assert.equal(approval.commit?.author, 'Fixture Author <fixture@example.invalid>');
+  assert.equal(approval.commit?.committer, 'Fixture Committer <committer@example.invalid>');
+  assert.match(approval.detail, /Author: Fixture Author <fixture@example.invalid>\nCommitter: Fixture Committer <committer@example.invalid>/);
+  await assert.rejects(service.apply(root, approval.id, async () => {
+    await git(root, 'config', 'committer.email', 'different@example.invalid');
+    return true;
+  }), /changed/);
+  assert.equal(await git(root, 'rev-parse', 'HEAD'), head);
 });
 
 test('text hunk operations preserve both remaining hunks and unrelated staged content', async t => {
@@ -192,6 +212,22 @@ test('approval cancellation, lock files and post-confirmation index or file chan
   const moved = await service.prepare(root, { kind: 'commit', message: 'Invalid context' });
   await assert.rejects(service.apply(root, moved.id, confirm, () => false), /selected project/);
   assert.equal(await git(root, 'rev-parse', 'HEAD'), initialHead);
+});
+
+test('approval rejects same-path replacement of the checkout or its Git directory', async t => {
+  for (const target of ['checkout', 'Git directory']) await t.test(target, async t => {
+    const { dir, root, service } = await fixture(t);
+    const path = target === 'checkout' ? root : join(root, '.git');
+    const oldPath = join(dir, 'retained');
+    await writeFile(join(root, 'file.txt'), 'pending change\n');
+    const approval = await service.prepare(root, { kind: 'stage-file', path: 'file.txt' });
+    await assert.rejects(service.apply(root, approval.id, async () => {
+      await rename(path, oldPath);
+      await cp(oldPath, path, { recursive: true });
+      return true;
+    }), /changed/);
+    assert.equal(await git(root, 'diff', '--cached', '--name-only'), '');
+  });
 });
 
 test('unborn index can stage, unstage and commit; detached commit never moves a branch', async t => {
@@ -377,7 +413,7 @@ test('fetch, fast-forward pull and normal push update only explicit local-fixtur
   const switched = await service.prepare(root, { kind: 'pull', remote: 'origin', branch: 'main' });
   let checks = 0;
   await assert.rejects(service.apply(root, switched.id, confirm, async () => {
-    if (++checks === 4) await git(root, 'switch', 'same-base');
+    if (++checks === 5) await git(root, 'switch', 'same-base');
     return true;
   }), /changed/);
   assert.equal(await git(root, 'symbolic-ref', '--short', 'HEAD'), 'same-base');
@@ -414,6 +450,26 @@ test('fetch, fast-forward pull and normal push update only explicit local-fixtur
   await assert.rejects(service.apply(root, unsafePush.id, confirm), /tracking ref is symbolic/);
   await assert.rejects(git(root, 'rev-parse', '--verify', 'refs/heads/untargeted'));
   assert.equal(await git(bare, 'rev-parse', `refs/heads/${unsafeBranch}`), remoteHead);
+});
+
+test('fetch and push reject a context invalidated during their remote preflight', async t => {
+  const { dir, root, service } = await fixture(t);
+  const bare = join(dir, 'bare context fixture');
+  await mkdir(bare);
+  await git(bare, 'init', '--bare', '--initial-branch=main');
+  await git(root, 'remote', 'add', 'origin', bare);
+  await git(root, 'push', 'origin', 'main');
+  await git(root, 'update-ref', '-d', 'refs/remotes/origin/main');
+  for (const operation of [
+    { kind: 'fetch', remote: 'origin' },
+    { kind: 'push', remote: 'origin', branch: 'new-remote-branch' },
+  ] as const) {
+    const approval = await service.prepare(root, operation);
+    let checks = 0;
+    await assert.rejects(service.apply(root, approval.id, confirm, () => ++checks < 3), /selected project/);
+  }
+  await assert.rejects(git(root, 'rev-parse', '--verify', 'refs/remotes/origin/main'));
+  await assert.rejects(git(bare, 'rev-parse', '--verify', 'refs/heads/new-remote-branch'));
 });
 
 test('remote approval rechecks URLs and rejects fetch refspecs that target local refs', async t => {

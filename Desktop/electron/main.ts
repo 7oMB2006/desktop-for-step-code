@@ -302,15 +302,7 @@ if (residentDaily && residentRequested)
   refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
 const isolatedPreview = residentPreview || residentRequested;
 const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
-const gitSuitePreview = packageMetadata.dfscGitSuitePreview === true;
 const testUserData = (() => {
-  if (gitSuitePreview && !isolatedPreview && !requestedProfile) {
-    const profile = resolve(dirname(process.execPath), '../../manual-preview-profile');
-    if (!existsSync(profile)) mkdirSync(profile);
-    return residentPreviewProfile(profile, [
-      app.getPath('userData'), join(app.getPath('appData'), app.getName()), join(homedir(), '.stepcode'),
-    ]);
-  }
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
   try {
@@ -323,9 +315,8 @@ const testUserData = (() => {
   } catch (error) { return refuseResidentPackage((error as Error).message); }
 })();
 if (testUserData) app.setPath('userData', testUserData);
-const isolatedWindowsShell = process.platform === 'win32' && (gitSuitePreview || isolatedPreview || residentDaily && Boolean(testUserData));
-app.setAppUserModelId(gitSuitePreview ? 'community.stepcode.desktop.git-suite-preview'
-  : taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
+const isolatedWindowsShell = process.platform === 'win32' && (isolatedPreview || residentDaily && Boolean(testUserData));
+app.setAppUserModelId(taskPreview ? 'community.stepcode.desktop.runtime-tasks-preview'
   : isolatedWindowsShell ? 'community.stepcode.desktop.resident-preview' : 'community.stepcode.desktop');
 if (testUserData) Object.defineProperty(app, Symbol.for(acceptanceContract), { value: acceptanceMode });
 const crashLog = installCrashLog();
@@ -3892,11 +3883,24 @@ async function gitTarget(raw: unknown, surface: Surface) {
   const cwd = worker.cwd;
   const sessionId = worker.state?.sessionId;
   const rpc = worker.rpc;
+  if (!sessionId) throw new Error('Git workbench requires a saved session');
+  const current = () => windowCurrent() && runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
+    && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
+    && worker.cwd === cwd && worker.rpc === rpc && worker.state?.sessionId === sessionId;
+  const linked = preferences.workspaceSessionWorktrees?.[sessionId];
+  const project = workerProject(worker);
   return {
     cwd, owner: JSON.stringify([generation, 'session', runtimeId, sessionId]),
-    isCurrent: () => windowCurrent() && runtimeId === selectedRuntime(surface) && !selectedDraft(surface)
-      && runtimes.workers.get(runtimeId) === worker && worker.status === 'connected'
-      && worker.cwd === cwd && worker.rpc === rpc && worker.state?.sessionId === sessionId,
+    isCurrent: async () => {
+      if (!project || !current() || preferences.workspaceSessionWorktrees?.[sessionId] !== linked) return false;
+      const managed = await verifyTaskSession(sessionId, cwd, true);
+      if (linked && managed) return false;
+      const target = await projectGitDirectory(project);
+      // Ordinary sessions can also request project guidance from the GitHub workspace.
+      if (!await samePath(target.cwd, linked?.project ?? managed?.project ?? cwd)) return false;
+      return await target.isCurrent() && current() && workerProject(worker) === project
+        && preferences.workspaceSessionWorktrees?.[sessionId] === linked;
+    },
   };
 }
 

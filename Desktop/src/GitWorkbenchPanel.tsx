@@ -208,6 +208,7 @@ function GitCommitReview({ approval, message, scope, language, layout, disabled,
       <dl className="git-workbench-facts">
         <dt>{t('分支', 'Branch')}</dt><dd><bdi>{commit.branch ? visibleValue(commit.branch) : t('游离 HEAD', 'Detached HEAD')}</bdi></dd>
         <dt>{t('作者', 'Author')}</dt><dd><bdi>{visibleValue(commit.author)}</bdi></dd>
+        <dt>{t('提交者', 'Committer')}</dt><dd><bdi>{visibleValue(commit.committer)}</bdi></dd>
         <dt>{t('索引树', 'Index tree')}</dt><dd><code>{commit.tree}</code></dd>
       </dl>
       <pre className="git-workbench-commit-message">{message}</pre>

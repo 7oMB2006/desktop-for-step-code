@@ -577,6 +577,7 @@ function GitHubReleaseDetail(props: GitHubFormProps & { release: GitHubRelease; 
       [t('现有远端 tag', 'Existing remote tag'), release.tag],
       [t('tag 目标提交 SHA', 'Tag target SHA'), release.targetSha ? <code>{release.targetSha}</code> : t('未验证', 'Unverified')],
       [t('状态', 'State'), release.draft ? t('草稿', 'Draft') : t('已发布', 'Published')],
+      [t('发布类型', 'Release type'), release.prerelease ? t('预发布', 'Pre-release') : t('正式版', 'Stable')],
     ]}/>
     {release.body && <p className="github-text">{release.body}</p>}
     <h4>{t('附件', 'Assets')}</h4>

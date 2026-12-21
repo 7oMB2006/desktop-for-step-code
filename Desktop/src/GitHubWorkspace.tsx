@@ -44,6 +44,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
   const repository = useGitHubRead(() => bridge.githubStatus(scope), key);
   const status = repository.value;
   const account = status?.connections.find(item => item.id === status.selectedId);
+  const accountName = account && [account.label, `@${account.login}`].filter(Boolean).join(' · ');
   const showIdentity = identityOpen || !account || !status?.repository;
   const push = status?.remotes.find(item => item.name === (remote || (status.remotes.length === 1 ? status.remotes[0].name : '')));
   const disconnected = (connectionId?: string) => connectionId && !status?.connections.some(item => item.id === connectionId);
@@ -68,7 +69,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
         disabled={!account || !status.repository} onClick={() => setIdentityOpen(!identityOpen)}>
         <strong className="github-grow">{status.repository ?? target.workspaceName}</strong>
         <bdi><GitBranch size={13}/> {status.branch ?? status.headSha?.slice(0, 8)}</bdi>
-        <span>{account ? `@${account.login}` : t('未选账户', 'No account selected')}</span>
+        <span>{accountName ?? t('未选账户', 'No account selected')}</span>
         <DisclosureChevron/>
       </button> : null}
       <button type="button" className="icon-button" title={t('刷新', 'Refresh')} onClick={repository.reload} disabled={disabled}><RotateCw size={15}/></button>
@@ -112,7 +113,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
           </label>}
         </div>
         <GitHubFacts values={[
-          [t('GitHub API 账户', 'GitHub API account'), account ? `@${account.login}` : t('未选择', 'Unselected')],
+          [t('GitHub API 账户', 'GitHub API account'), accountName ?? t('未选择', 'Unselected')],
           [t('工作台默认署名', 'Workbench default author'), account?.author ? `${account.author.name} · ${account.author.email}`
             : [status.author?.name, status.author?.email].filter(Boolean).join(' · ') || t('未配置', 'Unconfigured')],
           [t('远端推送身份', 'Remote push identity'), status.repository && push?.pushIdentity === 'ssh'
@@ -210,8 +211,10 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
     {preview ? <section className="github-stack github-section" aria-label={t('写入预览', 'Write preview')}>
       <h3 tabIndex={-1} ref={previewTitle}>{actionText(preview.kind, t)}</h3>
       <GitHubFacts values={[
-        [t('账户', 'Account'), `@${preview.account}`], [t('仓库', 'Repository'), preview.repository],
+        [t('账户', 'Account'), [preview.connectionLabel, `@${preview.account}`].filter(Boolean).join(' · ')], [t('仓库', 'Repository'), preview.repository],
         [t('目标', 'Target'), <code>{preview.target}</code>],
+        ...(preview.releaseChannel ? [[t('发布类型', 'Release type'), preview.releaseChannel === 'prerelease'
+          ? t('预发布', 'Pre-release') : t('正式版', 'Stable')] as [string, string]] : []),
       ]}/>
       {preview.requiredChecks && <GitHubRequiredChecksView requiredChecks={preview.requiredChecks} t={t}/>}
       {!previewAllowed && <p role="alert" className="github-error">{t('无法核实预览中的必需检查。请刷新后重新预览。',

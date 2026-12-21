@@ -99,6 +99,7 @@ const sharedAcceptanceGroups = {
     'verify-hidden-messages.mjs',
     'verify-session-concurrency.mjs',
     'verify-task-workspaces.mjs',
+    'verify-draft-worktrees.mjs',
     'verify-session-navigation.mjs',
     'verify-cold-submission-electron.mjs',
     'verify-resident-session-isolation.mjs',

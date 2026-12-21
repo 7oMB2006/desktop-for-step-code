@@ -36,6 +36,7 @@ test('every acceptance script is assigned exactly once or explicitly remains out
   assert.ok(acceptanceGroups.interface.includes('verify-runtime-startup-status.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-optional-mcp-loop.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-task-workspaces.mjs'));
+  assert.ok(acceptanceGroups.sessions.includes('verify-draft-worktrees.mjs'));
   assert.ok(acceptanceGroups.runtime.includes('verify-task-workspace-hooks.mjs'));
   assert.ok(acceptanceGroups.sessions.includes('verify-conversation-media.mjs'));
   assert.ok(localOnly.includes('verify-tool-status-web.mjs'));

@@ -179,8 +179,10 @@ export function registerGitHubIpc(options: {
         ...checks.checks.map(check => `${check.name}${check.integrationId ? ` · App #${check.integrationId}` : ''} · ${text('Passed', '已通过')}`),
       ] : [];
       const didConfirm = await modal(text(en, cn), false,
-        `@${preview.account} · ${preview.repository} · ${preview.target}`,
-        [...preview.lines, ...checkLines, ...(preview.kind === 'job-rerun' ? [text(
+        `@${preview.account}${preview.connectionLabel ? ` · ${preview.connectionLabel}` : ''} · ${preview.repository} · ${preview.target}`,
+        [...(preview.releaseChannel === 'prerelease' ? [text('Prerelease', '预发布版')]
+          : preview.releaseChannel === 'stable' ? [text('Stable release', '稳定版')] : []),
+        ...preview.lines, ...checkLines, ...(preview.kind === 'job-rerun' ? [text(
           'GitHub also reruns the selected job’s dependent jobs.', 'GitHub 会同时重跑依赖此作业的作业。')] : [])].join('\n\n'), text(en, cn));
       return didConfirm === true;
     },

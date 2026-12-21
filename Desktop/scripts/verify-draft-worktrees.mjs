@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -157,7 +157,7 @@ try {
   const gitRail = page.locator('button[aria-controls="git-panel"]');
   const openWorkbench = async (cwd, ref, sha, expectedFiles = []) => {
     if (await gitRail.getAttribute('aria-pressed') !== 'true') await gitRail.click();
-    const location = panel.locator('.git-workbench-location');
+    const location = panel.locator('.git-workbench-location[aria-controls]');
     await location.getByText(ref, { exact: true }).waitFor();
     if (await location.getAttribute('aria-expanded') !== 'true') await location.click();
     const facts = panel.locator('.git-workbench-location-facts');
@@ -316,6 +316,26 @@ try {
   await assertOwner(restored, existing);
   await reopened.locator('.composer-workspace').waitFor({ state: 'detached' });
   assert.deepEqual(await gitState(), after);
+  phase = 'rejecting a redirected checkout while the original session stays open';
+  const registration = join(existing, '.git');
+  const original = await readFile(registration);
+  const status = () => reopened.evaluate(runtimeId => window.desktop.repositoryStatus({ kind: 'session', runtimeId }), restored.runtimeId);
+  assert.equal((await status()).state, 'ready');
+  // Windows Git marks .git hidden; open the existing file without O_CREAT.
+  const replaceRegistration = async bytes => {
+    const handle = await open(registration, 'r+');
+    try {
+      await handle.truncate(0);
+      await handle.writeFile(bytes);
+    } finally { await handle.close(); }
+  };
+  try {
+    await replaceRegistration(`gitdir: ${join(project, '.git')}\n`);
+    await assert.rejects(status(), /worktree|checkout/i);
+  } finally {
+    await replaceRegistration(original);
+  }
+  assert.equal((await status()).state, 'ready');
   await hidden();
   console.log('Draft worktrees passed: validated choices, existing dirty checkout, explicit alternate base, project ownership, session-scoped Git, hidden isolated model exchange and restart.');
 } catch (error) {

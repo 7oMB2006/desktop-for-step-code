@@ -137,9 +137,11 @@ export type GitHubMutation =
 export interface GitHubFileGrant { id: string; name: string; size: number; sha256: string }
 export interface GitHubPreview {
   requiredChecks?: GitHubRequiredChecks;
+  releaseChannel?: 'prerelease' | 'stable';
   id: string;
   kind: GitHubMutation['kind'];
   account: string;
+  connectionLabel: string;
   repository: string;
   target: string;
   lines: string[];

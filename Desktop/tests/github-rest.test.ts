@@ -201,7 +201,7 @@ test('rechecks the PR after validating the job and rejects an explicitly mismatc
   }
 });
 
-test('an unrelated rerun keeps the approved job receipt unknown', async () => {
+test('even a later attempt with the same job name cannot identify the approved rerun request', async () => {
   const startedAt = Date.parse('2026-12-01T10:00:00Z');
   const jobs = [
     { id: 82, run_id: 51, head_sha: head, name: 'Other job', started_at: '2026-12-01T10:00:03Z' },
@@ -218,8 +218,8 @@ test('an unrelated rerun keeps the approved job receipt unknown', async () => {
     });
     const receipt = await observedMutation(client, {
       kind: 'rerun', number: 7, headSha: head, runId: 51, attempt: 2, jobId: 81, jobName: hash('Selected job'),
-    }, author.id, startedAt);
-    assert.equal(receipt.observed, job.id === 83);
+    }, startedAt);
+    assert.equal(receipt.observed, false);
   }
 });
 

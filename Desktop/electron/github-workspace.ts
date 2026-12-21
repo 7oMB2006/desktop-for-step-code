@@ -32,7 +32,7 @@ function validAuthor(value: unknown): value is GitHubAuthor {
 type Pin = { installation: string; enableGeneration: number; scope: GitHubScope; project: string; worktree: string; commonDir: string; remote: string;
   repository: string; repositoryId: number; account: string; accountId: number; revision: string; branch?: string; headSha?: string;
   headSource?: GitHubHeadSource };
-type File = GitHubFileGrant & { path: string; scope: string; expires: number; owner: string };
+type File = GitHubFileGrant & { path: string; pin: Pin; expires: number; owner: string };
 type Pending = { preview: GitHubPreview; owner: string; pin: Pin; mutation: GitHubMutation;
   operation: Awaited<ReturnType<typeof prepareMutation>>; file?: File; headPin?: { slug: string; repositoryId: number } };
 
@@ -239,13 +239,14 @@ export function createGitHubWorkspace(options: {
     return { scope: resolved, info, remote: info.current };
   }
   async function context(scope: GitHubScope) {
+    const generation = enableGeneration;
     const [{ installation, saved }, { scope: resolved, info, remote }] = await Promise.all([installed(), current(scope)]);
     const key = selections(saved, resolved).selectedId;
     if (!key) return fail('ACCOUNT_REQUIRED');
     const account = await credential(key);
     const access = await api(remote.repository, account);
     const pin: Pin = {
-      installation, enableGeneration, scope, project: resolved.project, worktree: info.root, commonDir: info.commonDir, remote: remote.name,
+      installation, enableGeneration: generation, scope, project: resolved.project, worktree: info.root, commonDir: info.commonDir, remote: remote.name,
       repository: access.client.slug, repositoryId: access.repositoryId, account: key, accountId: account.accountId, revision: account.revision,
       branch: info.branch, headSha: info.headSha, headSource: info.headSource,
     };
@@ -276,7 +277,10 @@ export function createGitHubWorkspace(options: {
   function rejectPending(saved: Saved, lock: string) {
     if (saved.receipts.some(item => item.lock === lock && item.status === 'unknown')) return fail('PENDING_VERIFICATION');
   }
-  const keyForFile = (scope: GitHubScope) => hash([scope.workspace, scope.sessionId, scope.remote]);
+  function checkFile(file: File | undefined, pin: Pin, owner: string): asserts file is File {
+    if (!file || files.get(file.id) !== file || file.expires <= now() || file.owner !== owner
+      || hash(file.pin) !== hash(pin)) return fail('ASSET_CHANGED');
+  }
 
   const service = {
     async githubStatus(value?: unknown): Promise<GitHubStatus> {
@@ -300,22 +304,26 @@ export function createGitHubWorkspace(options: {
     async githubSetEnabled(value: unknown) {
       const enabled = inputBoolean(value);
       const { installation } = await installed(false);
-      await update(saved => { saved.enabled = enabled; });
-      enableGeneration++;
-      pending.clear();
-      files.clear();
+      await update(saved => {
+        saved.enabled = enabled;
+        enableGeneration++;
+        pending.clear();
+        files.clear();
+      });
       if (await options.installation() !== installation) return fail('STALE');
     },
 
     async githubConnect(value: unknown, checkOwner = () => {}) {
-      const { installation } = await installed(false);
+      await stateTail;
+      const generation = enableGeneration;
+      const { installation } = await installed();
       const input = inputObject(value);
       const accountId = input.id === undefined ? undefined : inputUuid(input.id);
       const revision = accountId ? inputUuid(input.revision) : undefined;
       const label = input.label === undefined ? '' : inputString(input.label, 80, false, true).trim();
+      if (/[\u202a-\u202e\u2066-\u2069]/u.test(label)) return fail('BAD_INPUT');
       if (connecting) return fail('BUSY');
       connecting = true;
-      const generation = enableGeneration;
       try {
         const source = input.source === undefined ? undefined : inputObject(input.source);
         const login: GitHubLogin | undefined = !source ? undefined
@@ -325,12 +333,16 @@ export function createGitHubWorkspace(options: {
         if (!token) return null;
         checkOwner();
         if (!login && !/^github_pat_[A-Za-z0-9_]{20,480}$/u.test(token)) return fail('FINE_GRAINED_TOKEN_REQUIRED');
-        if (login?.method === 'gh' && (await transport.actor(token)).login.toLowerCase() !== login.login.toLowerCase()) return fail('ACCOUNT_CHANGED');
-        if (enableGeneration !== generation || await options.installation() !== installation) return fail('STALE');
         const store = await backend();
+        const beforeCommit = async (actor: { login: string }) => {
+          if (login?.method === 'gh' && actor.login.toLowerCase() !== login.login.toLowerCase()) return fail('ACCOUNT_CHANGED');
+          await stateTail;
+          if ((await installed()).installation !== installation || enableGeneration !== generation) return fail('STALE');
+          checkOwner();
+        };
         const result = accountId
-          ? await store.reconnect(accountId, revision!, token)
-          : await store.connect(token, label);
+          ? await store.reconnect(accountId, revision!, token, beforeCommit)
+          : await store.connect(token, label, beforeCommit);
         return publicAccount(result);
       } finally { connecting = false; }
     },
@@ -428,9 +440,13 @@ export function createGitHubWorkspace(options: {
       const blob = await assetBlob(canonical);
       const sha256 = await assetDigest(blob).catch(() => fail('ASSET_CHANGED'));
       await unchanged(ctx.pin);
+      const verified = await context(scope);
+      if (hash(verified.pin) !== hash(ctx.pin)) return fail('ASSET_CHANGED');
+      await unchanged(ctx.pin);
       checkOwner();
+      if (files.size >= 6) return fail('LIMIT');
       const grant = { id: randomUUID(), name, size: blob.size, sha256 };
-      files.set(grant.id, { ...grant, path: canonical, scope: keyForFile(scope), expires: now() + fileWindow, owner });
+      files.set(grant.id, { ...grant, path: canonical, pin: ctx.pin, expires: now() + fileWindow, owner });
       return grant;
     },
 
@@ -442,14 +458,17 @@ export function createGitHubWorkspace(options: {
       const ctx = await context(scope);
       if (redact(JSON.stringify(mutation), ctx.account.token) !== JSON.stringify(mutation)) return fail('BAD_INPUT');
       const file = mutation.kind === 'release-asset' ? files.get(mutation.assetGrant) : undefined;
-      if (mutation.kind === 'release-asset' && (!file || file.owner !== owner || file.scope !== keyForFile(scope))) return fail('ASSET_CHANGED');
+      if (mutation.kind === 'release-asset') checkFile(file, ctx.pin, owner);
       const head = await headContext(ctx, mutation);
       const operation = await prepareMutation(ctx.access.client, mutation, { head: head?.client, file });
       rejectPending(await state(), actionLock(ctx.pin, operation.lock));
       await unchanged(ctx.pin);
+      if (file) checkFile(file, ctx.pin, owner);
       if (operation.lines.some(line => line.length > 70_000)) return fail('REVIEW_TOO_LARGE');
       const preview: GitHubPreview = {
         id: randomUUID(), kind: mutation.kind, repository: ctx.pin.repository, account: ctx.access.actor,
+        connectionLabel: display(redact(ctx.account.label, ctx.account.token)).replace(/[\u202a-\u202e\u2066-\u2069]/gu, ''),
+        releaseChannel: operation.releaseChannel,
         target: display(redact(operation.target, ctx.account.token)),
         lines: operation.lines.map(line => redact(line, ctx.account.token)),
         expiresAt: now() + approvalWindow, requiredChecks: operation.requiredChecks,
@@ -473,12 +492,13 @@ export function createGitHubWorkspace(options: {
       const outcome = { id: preview.id, kind: preview.kind, repository: preview.repository, account: preview.account, target: preview.target };
       try {
         await unchanged(pin);
+        if (file) checkFile(file, pin, owner);
         checkOwner();
         if (!await options.confirm(preview)) return { ...outcome, status: 'cancelled' as const };
         checkOwner();
         if (now() >= preview.expiresAt) return fail('STALE');
         if (file) {
-          if (files.get(file.id) !== file || file.expires <= now()) return fail('ASSET_CHANGED');
+          checkFile(file, pin, owner);
           files.delete(file.id);
           snapshot = await snapshotAsset(file);
         }
@@ -540,6 +560,7 @@ export function createGitHubWorkspace(options: {
     },
 
     async githubVerify(value: unknown, checkOwner: () => void) {
+      const generation = enableGeneration;
       const { saved, installation } = await installed();
       const receipt = saved.receipts.find(item => item.id === inputUuid(inputObject(value).id));
       if (!receipt) return fail('STALE');
@@ -551,10 +572,11 @@ export function createGitHubWorkspace(options: {
         if (account.accountId !== receipt.accountId) return fail('ACCOUNT_CHANGED');
         const access = await api(receipt.repository, account);
         if (access.repositoryId !== receipt.repositoryId) return fail('REPOSITORY_CHANGED');
-        const result = await observedMutation(access.client, receipt.evidence, receipt.accountId, receipt.startedAt);
-        checkOwner();
+        const result = await observedMutation(access.client, receipt.evidence, receipt.startedAt);
         if ((await installed()).installation !== installation
-          || (await credential(receipt.accountKey)).revision !== account.revision) return fail('STALE');
+          || (await credential(receipt.accountKey)).revision !== account.revision
+          || enableGeneration !== generation) return fail('STALE');
+        checkOwner();
         if (result.observed) {
           receipt.status = 'observed';
           receipt.url = result.url;

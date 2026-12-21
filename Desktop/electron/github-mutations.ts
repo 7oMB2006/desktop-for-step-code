@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { GitHubFileGrant, GitHubMutation, GitHubRequiredChecks } from '../src/github-contract';
-import { fail, GitHubError, githubSha, type GitHubRemoteClient, type GitHubRow, id, positive, row, rows, segment, userId } from './github-rest';
+import { fail, GitHubError, githubSha, type GitHubRemoteClient, type GitHubRow, id, positive, row, rows, segment } from './github-rest';
 
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value) ?? 'undefined').digest('hex');
 export const githubUuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -75,6 +75,7 @@ export function parseMutation(value: unknown): GitHubMutation {
 
 type Operation = {
   requiredChecks?: GitHubRequiredChecks;
+  releaseChannel?: 'prerelease' | 'stable';
   target: string;
   lock: string;
   snapshot: string;
@@ -90,15 +91,15 @@ type Evidence =
   | { kind: 'new-issue'; fields: string }
   | { kind: 'comment'; number: number; fields: string }
   | { kind: 'new-pull'; fields: string; headSha: string; headRepository: string; headRef: string; baseRef: string }
-  | { kind: 'update-pull'; number: number; fields: string; headSha: string }
+  | { kind: 'update-pull'; number: number; fields: string; headSha: string; differentBefore?: boolean }
   | { kind: 'ready'; number: number; headSha: string }
   | { kind: 'review'; number: number; headSha: string; fields: string }
   | { kind: 'rerun'; number: number; headSha: string; runId: number; attempt: number; jobId: number; jobName: string }
   | { kind: 'merge'; number: number; headSha: string }
   | { kind: 'new-release'; tag: string; targetSha: string; fields: string }
-  | { kind: 'update-release'; releaseId: number; tag: string; targetSha: string; fields: string }
+  | { kind: 'update-release'; releaseId: number; tag: string; targetSha: string; fields: string; differentBefore?: boolean }
   | { kind: 'asset'; releaseId: number; tag: string; targetSha: string; name: string; size: number; digest: string }
-  | { kind: 'publish'; releaseId: number; tag: string; targetSha: string };
+  | { kind: 'publish'; releaseId: number; tag: string; targetSha: string; prerelease?: boolean };
 export type GitHubEvidence = Evidence;
 
 const noCreateTag = 'refs/heads/.dfsc-requires-existing-tag';
@@ -113,7 +114,6 @@ const tagUnchanged = async (client: GitHubRemoteClient, tag: string, expected: s
 const releaseFields = (value: GitHubRow) => hash([value.name ?? '', value.body ?? '', value.prerelease]);
 const pullFields = (value: GitHubRow) => hash([value.title ?? '', value.body ?? '']);
 const releaseUrl = (client: GitHubRemoteClient, tag: string) => `${client.web}/releases/tag/${encodeURIComponent(tag)}`;
-const person = (value: GitHubRow, key: 'user' | 'author') => value[key] ? userId(value[key]) : 0;
 const details = (value: GitHubRow) => [value.tag_name, value.draft, value.prerelease, value.name, value.body, value.updated_at, value.target_commitish];
 const issueDetail = async (client: GitHubRemoteClient, number: number) => {
   const item = row(await client.get(`/issues/${number}`));
@@ -210,11 +210,13 @@ export async function prepareMutation(client: GitHubRemoteClient, mutation: GitH
     const original = [pull.id, pull.draft, pull.title, pull.body, pull.updated_at, base.ref, base.sha, row(pull.head).ref];
     const snapshot = hash(original);
     switch (mutation.kind) {
-      case 'pull-update':
+      case 'pull-update': {
         if (pull.draft !== true) return fail('STALE');
+        const fields = hash([mutation.title, mutation.body]);
         return { target, lock, snapshot, lines: [...lines, ...content(mutation.title, mutation.body)],
           wire: rest('PATCH', path, { title: mutation.title, body: mutation.body }),
-          evidence: { kind: 'update-pull', number, headSha, fields: hash([mutation.title, mutation.body]) } };
+          evidence: { kind: 'update-pull', number, headSha, fields, differentBefore: pullFields(pull) !== fields } };
+      }
       case 'pull-ready':
         if (pull.draft !== true || typeof pull.node_id !== 'string' || !/^[a-zA-Z0-9_=/+-]{1,200}$/u.test(pull.node_id)) return fail('STALE');
         return { target, lock, snapshot, lines, wire: { type: 'ready', nodeId: pull.node_id }, evidence: { kind: 'ready', number, headSha } };
@@ -271,9 +273,10 @@ export async function prepareMutation(client: GitHubRemoteClient, mutation: GitH
   const snapshot = hash([details(release), ...assets.items.map(asset => [asset.id, asset.name, asset.size, asset.digest, asset.state])]);
   const common = { target, lock, snapshot };
   if (mutation.kind === 'release-update') {
+    const fields = hash([mutation.title, mutation.body, mutation.prerelease]);
     return { ...common, lines: [...lines, ...content(mutation.title, mutation.body), mutation.prerelease ? 'Prerelease' : 'Release'],
       wire: rest('PATCH', path, { tag_name: tag, name: mutation.title, body: mutation.body, prerelease: mutation.prerelease, draft: true, target_commitish: noCreateTag }),
-      evidence: { kind: 'update-release', releaseId, tag, targetSha, fields: hash([mutation.title, mutation.body, mutation.prerelease]) } };
+      evidence: { kind: 'update-release', releaseId, tag, targetSha, fields, differentBefore: releaseFields(release) !== fields } };
   }
   if (mutation.kind === 'release-asset') {
     const file = auxiliary.file;
@@ -284,13 +287,14 @@ export async function prepareMutation(client: GitHubRemoteClient, mutation: GitH
   }
   if (assets.items.some(asset => asset.state !== 'uploaded' || typeof asset.digest !== 'string'
     || !/^sha256:[a-f0-9]{64}$/u.test(asset.digest))) return fail('ASSET_UNVERIFIED');
+  if (typeof release.prerelease !== 'boolean') return fail('RELEASE_UNVERIFIED');
   const protection = await protectedTag(client, tag);
   await tagUnchanged(client, tag, targetSha);
-  return { ...common, snapshot: hash([snapshot, protection]),
+  return { ...common, snapshot: hash([snapshot, protection]), releaseChannel: release.prerelease ? 'prerelease' : 'stable',
     lines: [...lines, `GitHub ruleset #${protection.id} protects this tag from updates and deletion.`, String(release.name ?? ''), String(release.body ?? ''),
     ...assets.items.map(asset => `${String(asset.name)} · ${String(asset.size)} bytes · ${String(asset.digest)}`)],
     wire: rest('PATCH', path, { tag_name: tag, draft: false, target_commitish: noCreateTag }),
-    evidence: { kind: 'publish', releaseId, tag, targetSha } };
+    evidence: { kind: 'publish', releaseId, tag, targetSha, prerelease: release.prerelease } };
 }
 
 const readyMutation = 'mutation($id: ID!) { markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { number isDraft headRefOid } } }';
@@ -338,81 +342,59 @@ export async function sendMutation(operation: Operation, client: GitHubRemoteCli
     case 'publish':
       if (result.tag_name !== evidence.tag || result.draft !== (evidence.kind !== 'publish')) return fail('TAG_CHANGED');
       if ('releaseId' in evidence && result.id !== evidence.releaseId) return fail('BAD_RESPONSE');
+      if (evidence.kind === 'publish' && result.prerelease !== evidence.prerelease) return fail('BAD_RESPONSE');
       await tagUnchanged(client, evidence.tag, evidence.targetSha).catch(() => fail('TAG_UNVERIFIED_AFTER_WRITE'));
       return evidence.kind === 'publish' ? releaseUrl(client, evidence.tag) : undefined;
     default: return fail('BAD_RESPONSE');
   }
 }
 
-export async function observedMutation(client: GitHubRemoteClient, evidence: Evidence, accountId: number, startedAt: number) {
-  const recent = (time: unknown) => typeof time === 'string' && Date.parse(time) >= startedAt - 5000;
+export async function observedMutation(client: GitHubRemoteClient, evidence: Evidence, startedAt: number) {
+  const afterDispatch = (time: unknown) => typeof time === 'string' && Date.parse(time) >= startedAt;
   const exactlyOne = async (path: string, match: (item: GitHubRow) => boolean, query?: Record<string, string>) => {
     const { items, complete } = await client.all(path, item => item, query);
     const matches = items.filter(match);
     return complete && matches.length === 1 ? matches[0] : undefined;
   };
-  const issueRecent = (item: GitHubRow) => person(item, 'user') === accountId && recent(item.created_at);
   const pullLink = (number: number) => `${client.web}/pull/${number}`;
   const unknown = { observed: false } as const;
   const found = (url?: string) => ({ observed: true, url } as const);
   switch (evidence.kind) {
-    case 'new-issue': {
-      const issue = await exactlyOne('/issues', item => !item.pull_request && issueRecent(item) && pullFields(item) === evidence.fields,
-        { state: 'all', since: new Date(startedAt - 5000).toISOString() });
-      return issue ? found(`${client.web}/issues/${id(issue.number)}`) : unknown;
-    }
-    case 'comment': {
-      const comment = await exactlyOne(`/issues/${evidence.number}/comments`, item => issueRecent(item) && hash(item.body ?? '') === evidence.fields,
-        { since: new Date(startedAt - 5000).toISOString() });
-      return comment ? found(`${client.web}/issues/${evidence.number}#issuecomment-${id(comment.id)}`) : unknown;
-    }
-    case 'new-pull': {
-      const pull = await exactlyOne('/pulls', item => issueRecent(item) && pullFields(item) === evidence.fields
-        && row(item.head).sha === evidence.headSha && row(item.base).ref === evidence.baseRef
-        && row(item.head).ref === evidence.headRef && row(row(item.head).repo).full_name === evidence.headRepository,
-      { state: 'all', head: `${evidence.headRepository.split('/')[0]}:${evidence.headRef}`, base: evidence.baseRef });
-      return pull ? found(pullLink(id(pull.number))) : unknown;
-    }
+    // These writes have no request-correlated readable identity. Neither an
+    // author/content match nor a later workflow attempt can clear the lock.
+    case 'new-issue':
+    case 'comment':
+    case 'new-pull':
+    case 'review':
+    case 'rerun':
+      return unknown;
     case 'update-pull':
     case 'ready':
     case 'merge': {
       const pull = await client.rawPull(evidence.number, evidence.headSha);
-      const match = evidence.kind === 'merge' ? pull.merged === true && recent(pull.merged_at)
-        : evidence.kind === 'ready' ? pull.draft === false && recent(pull.updated_at)
-          : pullFields(pull) === evidence.fields && recent(pull.updated_at);
+      const match = evidence.kind === 'merge' ? pull.merged === true && afterDispatch(pull.merged_at)
+        : evidence.kind === 'ready' ? pull.draft === false && afterDispatch(pull.updated_at)
+          : evidence.differentBefore === true && pull.draft === true && pullFields(pull) === evidence.fields
+            && afterDispatch(pull.updated_at);
       return match ? found(pullLink(evidence.number)) : unknown;
-    }
-    case 'review': {
-      const review = await exactlyOne(`/pulls/${evidence.number}/reviews`, item => person(item, 'user') === accountId
-        && recent(item.submitted_at) && item.commit_id === evidence.headSha && hash([item.state, item.body ?? '']) === evidence.fields);
-      return review ? found(`${pullLink(evidence.number)}#pullrequestreview-${id(review.id)}`) : unknown;
-    }
-    case 'rerun': {
-      const run = row(await client.get(`/actions/runs/${evidence.runId}`));
-      if (run.id !== evidence.runId || row(run.repository).full_name !== client.slug
-        || run.head_sha !== evidence.headSha || !positive(run.run_attempt) || run.run_attempt <= evidence.attempt) return unknown;
-      // A changed attempt alone can be an unrelated job's retry. Observe this
-      // job in the next exact attempt before removing the no-repeat barrier.
-      const jobs = await client.attemptJobs(evidence.runId, evidence.attempt + 1, evidence.headSha);
-      const matches = jobs.items.filter(job => job.id !== evidence.jobId && hash(job.name) === evidence.jobName);
-      return jobs.complete && matches.length === 1 && recent(matches[0].started_at)
-        ? found(`${client.web}/actions/runs/${evidence.runId}`) : unknown;
     }
     default: {
       await tagUnchanged(client, evidence.tag, evidence.targetSha);
       if (evidence.kind === 'new-release') {
         const release = await exactlyOne('/releases', item => item.tag_name === evidence.tag && item.draft === true
-          && person(item, 'author') === accountId && recent(item.created_at) && releaseFields(item) === evidence.fields);
+          && afterDispatch(item.created_at) && releaseFields(item) === evidence.fields);
         return release ? found() : unknown;
       }
       const release = await client.rawRelease(evidence.releaseId);
       if (release.tag_name !== evidence.tag) return unknown;
-      if (evidence.kind === 'publish') return release.draft === false && recent(release.published_at)
+      if (evidence.kind === 'publish') return release.draft === false && typeof evidence.prerelease === 'boolean'
+        && release.prerelease === evidence.prerelease && afterDispatch(release.published_at)
         ? found(releaseUrl(client, evidence.tag)) : unknown;
-      if (evidence.kind === 'update-release') return release.draft === true && releaseFields(release) === evidence.fields ? found() : unknown;
+      if (evidence.kind === 'update-release') return evidence.differentBefore === true && release.draft === true
+        && releaseFields(release) === evidence.fields && afterDispatch(release.updated_at) ? found() : unknown;
       const asset = await exactlyOne(`/releases/${evidence.releaseId}/assets`, item => item.name === evidence.name
         && item.size === evidence.size && item.state === 'uploaded' && item.digest === `sha256:${evidence.digest}`
-        && recent(item.created_at));
+        && afterDispatch(item.created_at));
       return asset ? found() : unknown;
     }
   }

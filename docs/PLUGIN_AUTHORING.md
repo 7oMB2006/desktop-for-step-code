@@ -153,7 +153,7 @@ Broker 各自保有原权限。可用的 GitHub 调用仅限工作台实现的�
 安装、启用和账户连接是独立的步骤。断开连接会移除设备中的凭据，
 GitHub 的令牌撤销由账户所有者在 GitHub 设置中完成。
 
-连接使用为此用途创建的 GitHub.com 细粒度个人访问令牌。按项目选择默认连接，
+连接可使用 GitHub.com 细粒度个人访问令牌、导入本机 `gh` 已有凭据，或使用可信 OAuth App 设备授权（请求 `repo` 权限）。按项目选择默认连接，
 必要时给当前会话指定覆盖连接。GitHub API 帐号、实际 Git 提交作者、
 Git 推送目标和 HTTPS／SSH 传输分开显示。仓库和端点按 GitHub 的实际权限返回，
 连接到某个帐号不授予仓库写权限。GitHub 原生 merge 的预期 SHA 与
@@ -167,7 +167,7 @@ GitHub 在执行合并时判定其余分支保护条件。
 
 草稿 PR 创建通过分支名提交，发出前核对远端 head，响应返回后
 再次核对。GitHub 的创建接口没有预期 SHA 参数，若分支在请求期间改变，
-工作台记录待核验结果。可从该记录查询已发出动作的结果。
+工作台记录待核验结果。缺少可靠回执时，仅有标题、分支或时间匹配不能解除防重复写入的锁定。
 [GitHub 令牌权限](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)
 和 [GitHub PR 接口](https://docs.github.com/en/rest/pulls/pulls)。
 

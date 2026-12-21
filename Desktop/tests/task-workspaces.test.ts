@@ -122,6 +122,13 @@ test('choices read local branches and eligible registered worktrees without writ
   git(ordinary, 'switch', '-c', 'ordinary-new-branch');
   await assert.rejects(service.verifyChoice(project, selected), /selected worktree changed/);
   assert.deepEqual((await service.choices(project)).worktrees, [{ ...selected, branch: 'ordinary-new-branch' }]);
+
+  const active = { path: selected.path, identity: selected.identity };
+  git(ordinary, 'switch', '--detach', head);
+  await service.verifyChoice(project, active);
+  await assert.rejects(service.verifyChoice(project, { ...active, branch: 'ordinary-new-branch' }), /selected worktree changed/);
+  assert.deepEqual((await service.choices(project)).worktrees, []);
+  await assert.rejects(service.verifyChoice(project, { ...active, path: detached }), /selected worktree changed/);
 });
 
 test('ordinary worktree choices reject replaced directories and redirected registrations', async t => {

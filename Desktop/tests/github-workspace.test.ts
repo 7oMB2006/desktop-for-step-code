@@ -188,6 +188,7 @@ test('confirmation cancellation, changed head and rotated credential send no mut
   const confirm = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
   f.controls.confirm = async preview => {
     assert.equal(preview.account, 'alpha');
+    assert.equal(preview.connectionLabel, 'repository scoped');
     assert.deepEqual(preview.lines, [issue.title, issue.body]);
     return false;
   };
@@ -206,7 +207,7 @@ test('confirmation cancellation, changed head and rotated credential send no mut
   assert(f.requests.every(request => request.method === 'GET'));
 });
 
-test('journals before a mutation and uses reads to resolve an uncertain result after restart', async t => {
+test('journals before a mutation and never uses matching issue text to unlock an uncertain result', async t => {
   const f = await fixture(t);
   await f.connect();
   let writes = 0;
@@ -220,8 +221,8 @@ test('journals before a mutation and uses reads to resolve an uncertain result a
       assert(!disk.includes(issue.body));
       throw new Error('simulated disconnect after issue was accepted');
     }
-    return Response.json(writes ? [{ number: 9, title: issue.title, body: issue.body,
-      user: { id: 11 }, created_at: new Date(f.controls.timestamp).toISOString() }] : []);
+    return Response.json([{ number: 9, title: issue.title, body: issue.body,
+      user: { id: 11 }, created_at: new Date(f.controls.timestamp - 1000).toISOString() }]);
   };
   const preview = await f.service.githubPrepare({ scope, mutation: issue }, owner);
   assert.equal((await f.service.githubConfirm(preview, owner, checkOwner)).status, 'unknown');
@@ -229,9 +230,90 @@ test('journals before a mutation and uses reads to resolve an uncertain result a
   assert.equal((await restarted.githubReceipts(scope))[0].status, 'unknown');
   await assert.rejects(restarted.githubPrepare({ scope, mutation: issue }, owner), { code: 'PENDING_VERIFICATION' });
   const outcome = await restarted.githubVerify(preview, checkOwner);
-  assert.equal(outcome.status, 'observed');
-  assert.equal(outcome.url, 'https://github.com/octo/test/issues/9');
+  assert.equal(outcome.status, 'unknown');
+  assert.equal(outcome.url, undefined);
+  await assert.rejects(restarted.githubPrepare({ scope, mutation: issue }, owner), { code: 'PENDING_VERIFICATION' });
   assert.equal(writes, 1);
+});
+
+test('a pre-existing matching comment cannot unlock a lost comment response', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const mutation = { kind: 'issue-comment', number: 9, body: 'Same comment' } as const;
+  f.controls.request = async (url, method) => {
+    if (url.pathname === `${prefix}/issues/9`) return Response.json({ id: 77, number: 9, state: 'open', title: issue.title });
+    if (url.pathname === `${prefix}/issues/9/comments`) {
+      if (method === 'POST') throw new Error('simulated lost response');
+      return Response.json([{ id: 89, body: mutation.body, user: { id: 11 },
+        created_at: new Date(f.controls.timestamp - 1000).toISOString() }]);
+    }
+  };
+  const preview = await f.service.githubPrepare({ scope, mutation }, owner);
+  assert.equal((await f.service.githubConfirm(preview, owner, checkOwner)).status, 'unknown');
+  assert.equal((await f.service.githubVerify(preview, checkOwner)).status, 'unknown');
+  await assert.rejects(f.service.githubPrepare({ scope, mutation }, owner), { code: 'PENDING_VERIFICATION' });
+  assert.equal(f.requests.filter(request => request.method === 'POST').length, 1);
+});
+
+test('observes changed fields on the exact draft PR but not a pre-existing match', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const mutation = { kind: 'pull-update', number: 2, headSha: head, title: 'New title', body: 'New body' } as const;
+  let edited = false;
+  f.controls.request = async (url, method) => {
+    if (url.pathname !== `${prefix}/pulls/2`) return;
+    if (method === 'PATCH') {
+      edited = true;
+      throw new Error('simulated lost response');
+    }
+    return Response.json({ id: 71, number: 2, state: 'open', draft: true,
+      title: edited ? mutation.title : 'Old title', body: edited ? mutation.body : 'Old body',
+      updated_at: new Date(f.controls.timestamp + 1000).toISOString(),
+      head: { sha: head, ref: 'feature', repo: { full_name: 'octo/test' } },
+      base: { sha: base, ref: 'main', repo: { full_name: 'octo/test' } } });
+  };
+  const prepare = () => f.service.githubPrepare({ scope, mutation }, owner);
+  const send = (preview: GitHubPreview) => f.service.githubConfirm(preview, owner, checkOwner);
+  const first = await prepare();
+  assert.equal((await send(first)).status, 'unknown');
+  assert.equal((await f.service.githubVerify(first, checkOwner)).status, 'observed');
+  const sameFields = await prepare();
+  assert.equal((await send(sameFields)).status, 'unknown');
+  assert.equal((await f.service.githubVerify(sameFields, checkOwner)).status, 'unknown');
+});
+
+test('credential commit rechecks renderer owner, installation and enable generation after remote verification', async t => {
+  const f = await fixture(t);
+  const account = await f.connect();
+  f.controls.token = alphaNew;
+  let ownerValid = true;
+  f.controls.request = async url => {
+    if (url.pathname === '/user') ownerValid = false;
+    return undefined;
+  };
+  const reconnect = () => f.service.githubConnect({ id: account.id, revision: account.revision }, () => {
+    if (!ownerValid) throw new Error('github:STALE');
+  });
+  await assert.rejects(reconnect(), /github:STALE/u);
+  ownerValid = true;
+  f.controls.request = async url => {
+    if (url.pathname === '/user') f.controls.installation = 'replacement';
+    return undefined;
+  };
+  await assert.rejects(reconnect(), { code: 'STALE' });
+  f.controls.request = async url => {
+    if (url.pathname === '/user') {
+      await f.service.githubSetEnabled(false);
+      await f.service.githubSetEnabled(true);
+    }
+    return undefined;
+  };
+  await assert.rejects(reconnect(), { code: 'STALE' });
+  await f.service.githubSetEnabled(false);
+  const count = f.requests.length;
+  await assert.rejects(reconnect(), { code: 'PLUGIN_DISABLED' });
+  assert.equal(f.requests.length, count);
+  assert.equal((await f.service.githubStatus()).connections[0].revision, account.revision);
 });
 
 function mergePolicyResponse(overrides: Record<string, unknown> = {}) {
@@ -339,6 +421,16 @@ test('checks release asset bytes, tag target and published draft protection at a
     return f.service.githubPrepare({ scope, mutation: { ...publish, kind: 'release-asset', assetGrant: file.id } }, owner);
   };
   await writeFile(f.controls.selectedFile, 'example');
+  const priorFile = await f.service.githubChooseAsset(scope, owner, checkOwner);
+  assert(priorFile);
+  f.controls.token = beta;
+  const other = await f.service.githubConnect({ label: 'other credential' });
+  assert(other);
+  const projectConnectionId = (await f.service.githubStatus(scope)).projectConnectionId;
+  await f.service.githubSelect({ scope, connectionId: other.id });
+  await assert.rejects(f.service.githubPrepare({ scope, mutation: { ...publish, kind: 'release-asset',
+    assetGrant: priorFile.id } }, owner), { code: 'ASSET_CHANGED' });
+  await f.service.githubSelect({ scope, connectionId: projectConnectionId! });
   const selected = await prepareAsset();
   await writeFile(f.controls.selectedFile, 'changed');
   await assert.rejects(confirm(selected), { code: 'ASSET_CHANGED' });
@@ -346,7 +438,10 @@ test('checks release asset bytes, tag target and published draft protection at a
   assert.equal((await confirm(await prepareAsset())).status, 'succeeded');
   f.controls.confirm = async () => { actual = next; return true; };
   await assert.rejects(confirm(await prepare()), { code: 'TAG_CHANGED' });
-  f.controls.confirm = async () => true;
+  f.controls.confirm = async preview => {
+    assert.equal(preview.releaseChannel, 'stable');
+    return true;
+  };
   actual = head;
   const outcome = await confirm(await prepare());
   assert.equal(outcome.status, 'succeeded');

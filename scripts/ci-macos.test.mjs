@@ -33,6 +33,7 @@ test('macOS inherits shared feature coverage with only explicit native exclusion
   assert.deepEqual(macosGroupScripts('runtime').slice(0, runtime.length), runtime);
   assert.ok(!scripts.includes('verify-plugin-update-electron.mjs'));
   assert.ok(!scripts.includes('verify-task-workspaces.mjs'));
+  assert.ok(macosAcceptanceGroups.sessions.includes('verify-draft-worktrees.mjs'));
   assert.ok(macosGroupScripts('runtime').includes('verify-task-workspace-hooks.mjs'));
   for (const script of Object.values(acceptanceGroups).flat()) {
     assert.ok(scripts.includes(script) || script in macosExclusions, script);

@@ -271,7 +271,7 @@ export class TaskWorkspaces {
   }
 
   private async inspectChoice(project: string, repo: Awaited<ReturnType<TaskWorkspaces['choiceRepository']>>,
-    directory: string, expectedPath?: string): Promise<TaskWorkspaceChoice> {
+    directory: string, expectedPath?: string, allowDetached = false): Promise<Omit<TaskWorkspaceChoice, 'branch'> & { branch?: string }> {
     const { common, git, root, registrations } = repo;
     if (!repo.registrationIdentity || !same(dirname(directory), registrations)) throw new Error('Invalid worktree registration');
     const registration = async () => {
@@ -294,11 +294,19 @@ export class TaskWorkspaces {
     const result = await registration();
     await assertLocalConfig(git, root, common, directory);
     await this.verifyCheckoutPath(git, result.path, directory, common);
-    const readBranch = () => git(result.path, 'symbolic-ref', '--quiet', 'HEAD').then(outputPath);
+    const readBranch = () => git(result.path, 'symbolic-ref', '--quiet', 'HEAD').then(outputPath).catch(error => {
+      if (allowDetached && error instanceof GitFailure && error.code === 1) return undefined;
+      throw error;
+    });
     const ref = await readBranch();
-    if (!ref.startsWith('refs/heads/')) throw new Error('The worktree is not on a local branch');
-    const branch = ref.slice('refs/heads/'.length);
-    await checkedBranchCommit(git, project, branch);
+    let branch: string | undefined;
+    if (ref !== undefined) {
+      if (!ref.startsWith('refs/heads/')) throw new Error('The worktree is not on a local branch');
+      branch = ref.slice('refs/heads/'.length);
+      await checkedBranchCommit(git, project, branch);
+    } else if (!commitId.test((await git(result.path, 'rev-parse', '--verify', 'HEAD^{commit}')).trim())) {
+      throw new Error('The detached worktree has no Git commit');
+    }
     if (await readBranch() !== ref || !isDeepStrictEqual(await registration(), result)) throw new Error('Worktree checkout changed');
     return { ...result, branch };
   }
@@ -321,7 +329,10 @@ export class TaskWorkspaces {
         while (next < entries.length) {
           const entry = entries[next++];
           if (!entry.isDirectory()) continue;
-          try { worktrees.push(await this.inspectChoice(project, repo, join(repo.registrations, entry.name))); }
+          try {
+            const inspected = await this.inspectChoice(project, repo, join(repo.registrations, entry.name));
+            if (inspected.branch !== undefined) worktrees.push({ ...inspected, branch: inspected.branch });
+          }
           catch { /* An unavailable or redirected registration is not selectable. */ }
         }
       }));
@@ -337,7 +348,7 @@ export class TaskWorkspaces {
       await directoryIdentity(choice.path);
       const repo = await this.choiceRepository(project);
       const directory = await linkedGitDirectory(choice.path);
-      const actual = await this.inspectChoice(project, repo, directory, choice.path);
+      const actual = await this.inspectChoice(project, repo, directory, choice.path, choice.branch === undefined);
       if (actual.identity !== choice.identity || choice.branch !== undefined && actual.branch !== choice.branch)
         throw new Error('Worktree checkout changed');
     } catch {

@@ -120,6 +120,8 @@ try {
       if (method === 'githubPrepare') {
         const target = input.mutation.kind === 'release-publish' ? release.tag : '#8';
         fixture.staged = { id: `${input.mutation.kind}-fixture`, target, kind: input.mutation.kind, account: 'fixture-one', repository,
+          connectionLabel: fixture.accounts[0].label,
+          ...(input.mutation.kind === 'release-publish' ? { releaseChannel: release.prerelease ? 'prerelease' : 'stable' } : {}),
           lines: [head], expiresAt: Date.now() + 60_000,
           ...(input.mutation.kind === 'pull-merge' && fixture.includeMergeProof ? { requiredChecks: requiredChecks() } : {}) };
         return fixture.staged;
@@ -196,7 +198,7 @@ try {
   const accountSelect = workspace.getByRole('combobox', { name: 'Project default account' });
   await accountSelect.selectOption('fixture-connection');
   await workspace.locator('.git-workbench-location').filter({ hasText: '@fixture-one' }).click();
-  await workspace.locator('.github-facts').getByText('@fixture-one', { exact: true }).waitFor();
+  await workspace.locator('.github-facts').getByText('Work fixture · @fixture-one', { exact: true }).waitFor();
   assert.equal(await accountSelect.inputValue(), 'fixture-connection');
   assert.equal(await app.evaluate(() => globalThis.githubWorkspaceFixture.selected), 'fixture-connection');
   await workspace.getByText('SSH · Local Git, account unverified', { exact: true }).waitFor();
@@ -386,6 +388,8 @@ try {
   await workspace.getByRole('button', { name: 'Releases', exact: true }).click();
   await workspace.getByRole('button', { name: 'Details', exact: true }).click();
   await workspace.getByRole('button', { name: 'Preview publication' }).click();
+  await preview.getByText('Work fixture · @fixture-one', { exact: true }).waitFor();
+  await preview.getByText('Stable', { exact: true }).waitFor();
   await preview.getByRole('button', { name: 'Open confirmation' }).click();
   await workspace.getByText('An outcome needs verification.', { exact: false }).waitFor();
   await workspace.getByRole('button', { name: 'Close GitHub workspace' }).click();

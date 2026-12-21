@@ -287,7 +287,13 @@ export function githubTransport(request = fetch) {
           query.page, { state: 'all' });
         return { ...result, items: result.items.filter((item): item is GitHubIssue => Boolean(item)) };
       }
-      if (query.kind === 'pulls') return page('/pulls', pull, query.page, { state: 'all' });
+      if (query.kind === 'pulls') return page('/pulls', item => {
+        const summary = pull(item);
+        // List rows can omit `merged`. A timestamp is only a display hint, never merge SHA evidence.
+        if (summary.state === 'closed' && item.merged === undefined && typeof item.merged_at === 'string'
+          && Number.isFinite(Date.parse(item.merged_at))) summary.merged = true;
+        return summary;
+      }, query.page, { state: 'all' });
       if (query.kind === 'releases') return page('/releases', release, query.page);
       if (query.kind === 'release') {
         const result = release(await rawRelease(query.releaseId));

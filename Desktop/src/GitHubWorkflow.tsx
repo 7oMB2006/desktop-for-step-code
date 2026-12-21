@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitPullRequest, Plus, RotateCw, Search } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, Plus, RotateCw, Search } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DisclosureSelect } from './DisclosureSelect';
 import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery,
@@ -174,11 +174,11 @@ export function GitHubPulls(props: GitHubFormProps & {
       : <p className="github-muted" role="status">{term ? t('本页没有匹配的 PR。', 'No matches on this page.') : t('此页无 PR。', 'No pull requests on this page.')}</p>)}
     {pulls.value && <>
       <ul className="github-item-list">{matches.map(pull => <li key={pull.number}>
-        <button type="button" className="github-pr-entry" aria-current={selected?.number === pull.number ? 'page' : undefined}
+        <button type="button" className="github-pr-entry" data-pr={pullState(pull)} aria-current={selected?.number === pull.number ? 'page' : undefined}
           disabled={disabled} onClick={() => openPull(pull.number)}>
-          <GitPullRequest size={16}/><strong>{pull.title}</strong>
-          <span>#{pull.number} · {pullState(pull, t)} · @{pull.author}</span>
-          <span className="github-route"><code>{pull.headRepository && pull.headRepository !== props.status.repository && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={13}/><code>{pull.baseRef}</code></span>
+          <strong>{pull.title}</strong>
+          <span>#{pull.number} · {pullLabel(pull, t)} · @{pull.author}</span>
+          <span className="github-route"><PullRoute pull={pull} repository={props.status.repository}/></span>
         </button>
         {!split && <GitHubLink url={pull.url}>{t('在 GitHub 打开', 'Open on GitHub')}</GitHubLink>}
       </li>)}</ul>
@@ -190,8 +190,17 @@ export function GitHubPulls(props: GitHubFormProps & {
   </section>;
 }
 
-function pullState(pull: GitHubPull, t: GitHubTranslate) {
-  return pull.merged ? t('已合并', 'Merged') : pull.state === 'closed' ? t('已关闭', 'Closed') : pull.draft ? t('草稿', 'Draft') : t('开放', 'Open');
+function pullState(pull: GitHubPull) {
+  return pull.merged ? 'merged' : pull.state === 'closed' ? 'closed' : pull.draft ? 'draft' : 'open';
+}
+
+function pullLabel(pull: GitHubPull, t: GitHubTranslate) {
+  return { merged: t('已合并', 'Merged'), closed: t('已关闭', 'Closed'), draft: t('草稿', 'Draft'), open: t('开放', 'Open') }[pullState(pull)];
+}
+
+function PullRoute({ pull, repository }: { pull: GitHubPull; repository?: string }) {
+  const fork = pull.headRepository && pull.headRepository.toLowerCase() !== repository?.toLowerCase();
+  return <><code>{fork && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={14}/><code>{pull.baseRef}</code></>;
 }
 
 function GitHubPullCreate({ status, issueNumber, resolvePullTemplate, language, prepare, disabled }: GitHubFormProps & {
@@ -274,10 +283,11 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
     <ReadFeedback reading={detail} t={t}/>
     {detail.value && pull && <>
       <div className="github-route">
-        <span className="github-pr-state"><GitPullRequest size={15}/> {pullState(pull, t)}</span>
-        <code>{pull.headRepository && pull.headRepository.toLowerCase() !== props.repository?.toLowerCase() && `${pull.headRepository}:`}{pull.headRef}</code><ArrowRight size={15}/><code>{pull.baseRef}</code>
+        <span className="github-pr-state" data-pr={pullState(pull)}>{pullLabel(pull, t)}</span>
+        {pull.author && <strong>@{pull.author}</strong>}
+        <PullRoute pull={pull} repository={props.repository}/>
         <span className="github-muted" title={pull.headSha}><GitCommitHorizontal size={14}/> {pull.headSha.slice(0, 8)}</span>
-        {pull.state === 'open' && !(pull.mergeableState === 'blocked' && requiredChecks?.state === 'failed') && <span className="github-muted" title={pull.mergeableState}>
+        {pull.state === 'open' && !(pull.draft && pull.mergeableState === 'draft') && !(pull.mergeableState === 'blocked' && requiredChecks?.state === 'failed') && <span className="github-muted" title={pull.mergeableState}>
           {mergeLabels[pull.mergeableState || 'unknown'] ?? pull.mergeableState}
         </span>}
       </div>

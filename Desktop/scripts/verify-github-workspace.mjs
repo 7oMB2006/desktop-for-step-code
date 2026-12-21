@@ -41,6 +41,11 @@ try {
     const pull = { ...issue, number: 8, title: '重启后恢复会话的工作树选择', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
       headRef: 'fix/restore-worktree', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
     const other = { ...pull, number: 7, title: '支持本地插件目录', headRef: 'feat/local-plugins', url: `https://github.com/${repository}/pull/7` };
+    const pulls = [pull, other, ...[
+      { number: 6, title: '优化 Git 历史图的拖动体验', headRef: 'feat/git-graph', draft: true, mergeableState: 'draft' },
+      { number: 5, title: '修复分支切换后的文件列表', headRef: 'fix/branch-files', state: 'closed', merged: true },
+      { number: 4, title: '调整工作台默认宽度', headRef: 'ui/workbench-width', state: 'closed' },
+    ].map(item => ({ ...pull, ...item, url: `https://github.com/${repository}/pull/${item.number}` }))];
     const run = { id: 5, name: 'Desktop CI', status: 'completed', conclusion: 'failure', attempt: 3 };
     const job = { id: 7, name: 'Exact fixture job', status: 'completed', conclusion: 'failure', runId: run.id, attempt: run.attempt, headSha: head,
       steps: [{ name: 'Fixture step', status: 'completed', conclusion: 'failure' }] };
@@ -85,10 +90,10 @@ try {
         const query = input.query;
         if (input.scope.workspace !== project || fixture.selected !== 'fixture-connection') throw Error('unexpected repository/account');
         if (query.kind === 'issues') return list([issue]);
-        if (query.kind === 'pulls') return list([pull, other,
-          { ...pull, number: 6, title: '优化 Git 历史图的拖动体验', headRef: 'feat/git-graph', draft: true, url: `https://github.com/${repository}/pull/6` }]);
-        if (query.kind === 'pull' && [pull.number, other.number].includes(query.number)) return {
-          pull: query.number === pull.number ? pull : other, reviews: list([]), checks: list([
+        if (query.kind === 'pulls') return list(pulls);
+        const selected = pulls.find(item => item.number === query.number);
+        if (query.kind === 'pull' && selected) return {
+          pull: selected, reviews: list([]), checks: list([
             ...['TypeScript', 'Plugin compatibility', 'Lint'].map((name, i) => ({ id: i + 3, name, status: 'completed', conclusion: 'success' })),
             { id: 1, name: 'macOS build', status: 'in_progress' },
             { id: 2, name: 'Windows build', status: 'completed', conclusion: 'failure' },
@@ -209,6 +214,15 @@ try {
   assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Explicit fixture title');
   await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
   const search = workspace.getByRole('searchbox', { name: 'Open PR by number or filter this page' });
+  await workspace.locator('.github-pr-entry[data-pr=closed]').waitFor();
+  const states = await workspace.locator('.github-pr-entry').evaluateAll(entries => entries.map(entry => {
+    const icon = getComputedStyle(entry, '::before');
+    return [entry.dataset.pr, icon.color, icon.maskImage];
+  }));
+  assert.deepEqual(states.map(([state]) => state), ['open', 'open', 'draft', 'merged', 'closed']);
+  assert.equal(new Set(states.map(([, color]) => color)).size, 4);
+  assert.equal(new Set(states.map(([, , mask]) => mask)).size, 4);
+  assert.ok(states.every(([, , mask]) => mask !== 'none'));
   await search.fill('LOCAL-PLUGINS');
   await workspace.locator('.github-pr-entry').getByText('支持本地插件目录').waitFor();
   assert.equal(await workspace.locator('.github-pr-entry').count(), 1);
@@ -240,6 +254,10 @@ try {
     await page.getByText('暂不能合并：1 项必需检查失败', { exact: true }).waitFor();
     await page.locator('.github-pulls.is-split .github-pr-entry[aria-current]').waitFor();
     await capture('checks-zh');
+    for (const [state, label] of [['draft', '草稿'], ['merged', '已合并'], ['closed', '已关闭'], ['open', '开放']]) {
+      await page.locator(`.github-pr-entry[data-pr=${state}]`).first().click();
+      await page.locator(`.github-pr-state[data-pr=${state}]`).filter({ hasText: label }).waitFor();
+    }
     assert.equal(await page.locator('.github-pr-search input').inputValue(), '');
     const workflow = page.getByRole('button', { name: /Desktop CI/ });
     await workflow.click();

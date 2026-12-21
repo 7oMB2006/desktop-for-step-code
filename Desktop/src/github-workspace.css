@@ -30,7 +30,16 @@
   gap: 6px 8px; padding: 12px 10px; text-align: start; border: 0; border-radius: 6px;
   color: var(--ink); background: transparent; overflow-wrap: anywhere; font-size: 14px;
 }
-.github-pr-entry > svg { margin-top: 2px; color: var(--primary); }
+.github-workspace [data-pr=open] { --pr-icon: url('./git-pull-request-16.svg'); --pr-color: #1a7f37; --pr-bright: #3fb950; }
+.github-workspace [data-pr=draft] { --pr-icon: url('./git-pull-request-draft-16.svg'); --pr-color: #59636e; --pr-bright: #9198a1; }
+.github-workspace [data-pr=merged] { --pr-icon: url('./git-merge-16.svg'); --pr-color: #8250df; --pr-bright: #ab7df8; }
+.github-workspace [data-pr=closed] { --pr-icon: url('./git-pull-request-closed-16.svg'); --pr-color: #cf222e; --pr-bright: #f85149; }
+.github-workspace [data-pr]::before {
+  content: ''; width: 16px; height: 16px; flex: none;
+  mask: var(--pr-icon) center / contain no-repeat; background: currentColor;
+}
+.github-workspace .github-pr-entry::before { margin-top: 2px; color: light-dark(var(--pr-color), var(--pr-bright)); }
+.github-pr-entry > strong { line-height: 20px; font-weight: 600; }
 .github-pr-entry > span { grid-column: 2; font-size: 12px; color: var(--muted); }
 .github-pr-entry:hover { background: var(--surface); }
 .github-pr-entry[aria-current] { background: color-mix(in srgb, var(--primary) 12%, var(--bg)); }
@@ -102,8 +111,15 @@
 .github-pr-detail h3 a:hover { text-decoration: underline; }
 .github-pr-detail h3 .github-muted { font-weight: 400; }
 .github-pr-detail > .github-route { font-size: 14px; margin-top: -8px; padding-inline-start: 36px; }
-.github-pr-detail .github-pr-state { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; margin-inline-end: 8px; }
-.github-pr-detail > .github-route code { color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+.github-pr-detail .github-pr-state {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 16px;
+  background: var(--pr-color); color: white; font-weight: 600; line-height: 20px;
+}
+.github-pr-detail > .github-route strong { font-weight: 600; overflow-wrap: anywhere; }
+.github-pr-detail > .github-route code {
+  color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, var(--bg));
+  font-size: 13px; overflow-wrap: anywhere; border-radius: 4px; padding: 3px 6px; min-width: 0;
+}
 .github-pr-detail > .github-route .github-muted { font-size: 13px; }
 .github-pr-detail > .github-route svg { vertical-align: middle; }
 .github-workspace .github-pr-sections > button { min-height: 38px; font-size: 14px; }

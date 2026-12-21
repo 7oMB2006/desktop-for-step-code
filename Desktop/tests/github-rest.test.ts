@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { githubTransport, type GitHubRow } from '../electron/github-rest';
 import { hash, observedMutation } from '../electron/github-mutations';
 import { currentBranchPulls, matchesCurrentPull } from '../src/github-branch-match';
-import type { GitHubPage, GitHubPRLabel } from '../src/github-contract';
+import type { GitHubPage, GitHubPRLabel, GitHubPull } from '../src/github-contract';
 
 const slug = 'fixture-org/fixture-repo';
 const api = 'https://api.github.com';
@@ -46,6 +46,14 @@ function check(headSha: string, id = 100) {
 function currentRun() {
   return { id: 51, head_sha: head, run_attempt: 2, name: 'CI', status: 'completed', conclusion: 'failure', repository: repo };
 }
+
+test('list distinguishes merged from closed without treating the timestamp as merge SHA evidence', async () => {
+  const { client } = fixtureRequest(() => ['2026-12-20T10:00:00Z', null, 'invalid'].map((merged_at, index) =>
+    pull({ number: index + 1, state: 'closed', merged: undefined, merged_at, merge_commit_sha: merged })));
+  const { items } = await client.read({ kind: 'pulls' }) as GitHubPage<GitHubPull>;
+  assert.deepEqual(items.map(item => item.merged), [true, false, false]);
+  assert.ok(items.every(item => item.mergeCommitSha === undefined));
+});
 
 test('reads exact-head checks, workflow runs, status and each review commit before rechecking PR', async () => {
   let seenPull = 0;

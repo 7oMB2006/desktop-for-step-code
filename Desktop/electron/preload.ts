@@ -252,6 +252,7 @@ const bridge: DesktopBridge = {
   },
   reviewMenu: (runtimeId, kind, selected, position) => invoke('reviewMenu', runtimeId, kind, selected, position),
   repositoryStatus: scope => invoke('repositoryStatus', scope),
+  repositoryUntrackedChildren: (scope, path, offset) => invoke('repositoryUntrackedChildren', scope, path, offset),
   repositoryGitGuidance: scope => invoke('repositoryGitGuidance', scope),
   repositoryGitDetails: scope => invoke('repositoryGitDetails', scope),
   repositoryGitDiff: (scope, group, path) => invoke('repositoryGitDiff', scope, group, path),

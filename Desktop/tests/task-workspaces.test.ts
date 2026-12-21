@@ -152,6 +152,48 @@ test('ordinary worktree choices reject replaced directories and redirected regis
   assert.deepEqual((await service.choices(project)).worktrees, []);
 });
 
+test('batched choices resolve symbolic local branches and skip unborn or redirected worktrees', async t => {
+  const { git, project, root, service } = await fixture(t);
+  const symbolic = join(root, 'symbolic checkout');
+  const unborn = join(root, 'unborn checkout');
+  const redirected = join(root, 'redirected checkout');
+  git(project, 'worktree', 'add', '-b', 'topic', symbolic);
+  git(project, 'worktree', 'add', '-b', 'unborn', unborn);
+  git(project, 'worktree', 'add', '-b', 'redirected', redirected);
+  git(project, 'symbolic-ref', 'refs/heads/topic-alias', 'refs/heads/topic');
+  git(project, 'symbolic-ref', 'refs/heads/topic-chain', 'refs/heads/topic-alias');
+  git(symbolic, 'symbolic-ref', 'HEAD', 'refs/heads/topic-chain');
+  git(unborn, 'symbolic-ref', 'HEAD', 'refs/heads/not-created');
+  const registration = git(redirected, 'rev-parse', '--absolute-git-dir');
+  await writeFile(join(registration, 'commondir'), `${root}\n`);
+
+  const { worktrees } = await service.choices(project);
+  assert.deepEqual(worktrees.map(({ path, branch }) => ({ path, branch })), [{ path: symbolic, branch: 'topic' }]);
+  await service.verifyChoice(project, worktrees[0]);
+});
+
+test('choices preserve valid checkout-local configuration and avoid unsafe or redirected configs', async t => {
+  const { git, project, profile, root, service } = await fixture(t);
+  const ordinary = join(root, 'ordinary checkout');
+  const configured = join(root, 'configured checkout');
+  const included = join(root, 'included checkout');
+  const redirected = join(root, 'configured redirect');
+  for (const [branch, path] of [['ordinary', ordinary], ['configured', configured], ['included', included], ['redirected', redirected]])
+    git(project, 'worktree', 'add', '-b', branch, path);
+  git(project, 'config', 'extensions.worktreeConfig', 'true');
+  git(configured, 'config', '--worktree', 'core.autocrlf', 'false');
+  git(included, 'config', '--worktree', 'include.path', join(root, 'outside git config'));
+  git(redirected, 'config', '--worktree', 'core.worktree', project);
+
+  const { worktrees } = await service.choices(project);
+  assert.deepEqual(worktrees.map(choice => choice.path), [configured, ordinary]);
+  for (const choice of worktrees) await service.verifyChoice(project, choice);
+  git(ordinary, 'config', '--worktree', 'filter.example.smudge', 'exit 1');
+  await assert.rejects(service.verifyChoice(project, worktrees[1]), /selected worktree changed/);
+  assert.deepEqual((await service.choices(project)).worktrees, [worktrees[0]]);
+  assert.deepEqual(await readdir(profile), []);
+});
+
 test('task creation uses exactly the selected local branch commit and rejects invalid or stale selections', async t => {
   const { git, project, service } = await fixture(t);
   const before = git(project, 'rev-parse', 'HEAD');

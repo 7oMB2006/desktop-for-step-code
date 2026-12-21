@@ -340,6 +340,8 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   onTerminalEvent(callback: (event: TerminalEvent) => void): () => void;
   reviewMenu(runtimeId: string | undefined, kind: 'source' | 'base', selected: string, position: { x: number; y: number }): Promise<string | undefined>;
   repositoryStatus(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<RepositoryWorkbenchStatus>;
+  repositoryUntrackedChildren(scope: import('./git-workbench-scope').GitWorkbenchScope, path: string, offset: number):
+    Promise<{ entries: RepositoryStatusEntry[]; next?: number }>;
   repositoryGitGuidance(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<import('./git-workbench-scope').GitRepositoryGuidance>;
   repositoryGitDetails(scope: import('./git-workbench-scope').GitWorkbenchScope): Promise<import('./git-workbench-contracts').GitWorkbenchDetails>;
   repositoryGitDiff(scope: import('./git-workbench-scope').GitWorkbenchScope, group: RepositoryStatusGroup, path: string): Promise<import('./git-workbench-contracts').GitWorkbenchDiff>;
@@ -555,7 +557,7 @@ export interface RepositoryStatusSnapshot {
 
 export type RepositoryStatusGroup = 'staged' | 'unstaged' | 'untracked' | 'conflicts';
 export type RepositoryWorkbenchStatus =
-  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; changedCount: number; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
+  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; grouped?: boolean; changedCount: number; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
   | { state: 'not-git' | 'unavailable' | 'failed' };
 
 export interface RepositoryDiff {

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
-import { GitBranch, Minus, Plus, RefreshCw, UserRound, X } from 'lucide-react';
+import { Folder, GitBranch, Minus, Plus, RefreshCw, UserRound, X } from 'lucide-react';
 import type { GitHubScope } from './github-contract';
 import { gitHubError, useGitHubRead } from './github-workspace-ui';
 import type { RepositoryFileDiff, RepositoryStatusEntry, RepositoryStatusGroup, RepositoryWorkbenchStatus } from './contracts';
@@ -106,6 +106,48 @@ function GitFileDiff({ selection, scope, revision, disabled, language, layout, e
   return <GitPatch path={path} patch={snapshot.patch} language={language} layout={layout} onError={onError} change={change}/>;
 }
 
+function UntrackedFolder({ path, scope, language, row }: {
+  path: string; scope: GitWorkbenchScope; language: Language; row: (entry: RepositoryStatusEntry) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [entries, setEntries] = useState<RepositoryStatusEntry[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [next, setNext] = useState<number>();
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const zh = language === 'zh';
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    setLoading(true);
+    setFailed(false);
+    void window.desktop!.repositoryUntrackedChildren(scope, path, offset).then(page => {
+      if (!current) return;
+      setEntries(previous => [...new Map([...previous, ...page.entries].map(item => [item.path, item])).values()]);
+      setNext(page.next);
+    }).catch(() => { if (current) setFailed(true); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [open, offset, path, scope]);
+  return <li>
+    <button type="button" className="git-workbench-file-trigger" aria-expanded={open} onClick={() => {
+      setOpen(!open);
+      setOffset(0);
+      setNext(undefined);
+      setEntries([]);
+    }}>
+      <Folder size={15}/><bdi className="git-workbench-path">{visibleValue(path)}</bdi><DisclosureChevron/>
+    </button>
+    {open && <div className="git-folder-children">
+      <ul>{entries.map(row)}</ul>
+      {loading ? <small role="status">{zh ? '正在读取目录…' : 'Reading folder…'}</small>
+        : failed ? <small role="alert">{zh ? '无法读取目录，请刷新重试。' : 'Could not read folder. Refresh to retry.'}</small>
+        : next !== undefined ? <button type="button" onClick={() => setOffset(next)}>{zh ? '加载更多' : 'Load more'}</button>
+        : !entries.length && <small>{zh ? '没有未跟踪文件' : 'No untracked files'}</small>}
+    </div>}
+  </li>;
+}
+
 function GitWorkingFiles({ status, scope, language, disabled, revision, layout, execute, onError }: {
   status: GitWorkbenchReadyStatus; scope: GitWorkbenchScope; language: Language; disabled: boolean; revision: number;
   layout: DiffLayout; execute: Execute; onError: (error: string) => void;
@@ -124,9 +166,9 @@ function GitWorkingFiles({ status, scope, language, disabled, revision, layout, 
     if (group === 'conflicts' && !total) return null;
     const staged = group === 'staged';
     const Icon = staged ? Minus : Plus;
-    return <section key={group} className="git-workbench-list" aria-label={label}>
-      <header><h3>{label} <span>{total}</span></h3>{detail && (group !== 'conflicts' || total > 0) && <small>{detail}</small>}</header>
-      {status[group].length > 0 && <ul>{status[group].map(entry => {
+    const row = (entry: RepositoryStatusEntry): ReactNode => {
+        if (group === 'untracked' && entry.path.endsWith('/'))
+          return <UntrackedFolder key={`${revision}:${entry.path}`} path={entry.path} scope={scope} language={language} row={row}/>;
         const selected = selection?.group === group && selection.path === entry.path;
         const path = visibleValue(entry.path);
         const action = staged ? t('取消暂存', 'Unstage') : t('暂存', 'Stage');
@@ -148,8 +190,11 @@ function GitWorkingFiles({ status, scope, language, disabled, revision, layout, 
               scope={scope} revision={revision} disabled={disabled} language={language} layout={layout} execute={execute} onError={onError}/>
           </div>}
         </li>;
-      })}</ul>}
-      {total > status[group].length && <p>{t(`另有 ${total - status[group].length} 个文件未显示。`, `${total - status[group].length} more files not shown.`)}</p>}
+    };
+    return <section key={group} className="git-workbench-list" aria-label={label}>
+      <header><h3>{label} <span>{total}</span></h3>{detail && (group !== 'conflicts' || total > 0) && <small>{detail}</small>}</header>
+      {status[group].length > 0 && <ul>{status[group].map(row)}</ul>}
+      {total > status[group].length && <p>{t(`另有 ${total - status[group].length} 项未显示。`, `${total - status[group].length} more items not shown.`)}</p>}
     </section>;
   })}</div>;
 }
@@ -234,7 +279,7 @@ function GitCommitReview({ approval, message, scope, language, layout, disabled,
 }
 
 function GitBranches({ status, details, branchName, disabled, execute, language }: {
-  status: GitWorkbenchReadyStatus; details: GitWorkbenchDetails; branchName?: string; disabled: boolean; execute: Execute; language: Language;
+  status?: GitWorkbenchReadyStatus; details: GitWorkbenchDetails; branchName?: string; disabled: boolean; execute: Execute; language: Language;
 }) {
   const t: Translate = (zh, en) => language === 'zh' ? zh : en;
   const [name, setName] = useState<string>();
@@ -245,39 +290,42 @@ function GitBranches({ status, details, branchName, disabled, execute, language 
   const remote = details.remotes.find(item => item.name === (selectedRemote || details.upstream?.remote)) ?? details.remotes[0];
   const upstream = details.upstream;
   const upstreamTarget = upstream && upstream.remote === remote?.name ? upstream.branch.replace(/^refs\/heads\//, '') : undefined;
-  const pushBranch = destination ?? upstreamTarget ?? status.branch ?? '';
+  const pushBranch = destination ?? upstreamTarget ?? status?.branch ?? '';
   const occupied = details.branches.find(item => item.name === switchBranch)?.checkedOutAt;
-  const usableBranches = details.branches.filter(item => item.name !== status.branch);
-  const trackedChanges = status.totals.staged + status.totals.unstaged + status.totals.conflicts > 0;
+  const usableBranches = details.branches.filter(item => item.name !== status?.branch);
+  const missingTrees = details.unavailable?.includes('worktrees');
+  const trackedChanges = status && status.totals.staged + status.totals.unstaged + status.totals.conflicts > 0;
   return <>
     <section className="git-workbench-property-section">
       <h3>{t('本地分支', 'Local branches')}</h3>
-      <form className="git-workbench-form git-workbench-inline-form" onSubmit={event => {
+      {details.unavailable?.includes('branches') ? <p role="status">{t('无法读取本地分支。', 'Could not read local branches.')}</p>
+        : status && <form className="git-workbench-form git-workbench-inline-form" onSubmit={event => {
         event.preventDefault();
         if (!disabled && status.head && branch.trim()) execute({ kind: 'create-branch', branch });
       }}>
         <label>{t('新分支名', 'New branch name')}<input spellCheck={false} value={branch} disabled={disabled}
           onChange={event => setName(event.target.value)}/></label>
         <button type="submit" disabled={disabled || !status.head || !branch.trim()}>{t('创建分支', 'Create branch')}</button>
-      </form>
-      {!status.head && <p>{t('首次提交后即可从该提交创建分支。', 'Create a branch from HEAD after the first commit.')}</p>}
+      </form>}
+      {status && !status.head && <p>{t('首次提交后即可从该提交创建分支。', 'Create a branch from HEAD after the first commit.')}</p>}
       {usableBranches.length > 0 && <form className="git-workbench-form git-workbench-inline-form" onSubmit={event => {
         event.preventDefault();
-        if (!disabled && !occupied && !trackedChanges && switchBranch) execute({ kind: 'switch-branch', branch: switchBranch });
+        if (!disabled && !missingTrees && !occupied && !trackedChanges && switchBranch) execute({ kind: 'switch-branch', branch: switchBranch });
       }}>
         <label>{t('要切换的分支', 'Branch to switch to')}
-          <DisclosureSelect value={switchBranch} onChange={event => setSwitchBranch(event.target.value)} disabled={disabled}>
+          <DisclosureSelect value={switchBranch} onChange={event => setSwitchBranch(event.target.value)} disabled={disabled && !!status}>
             <option value="" disabled>{t('选择分支', 'Select a branch')}</option>
             {usableBranches.map(item => <option key={item.name} value={item.name}>{visibleValue(item.name)}</option>)}
           </DisclosureSelect>
         </label>
-        <button type="submit" disabled={disabled || !switchBranch || Boolean(occupied) || trackedChanges}>{t('切换分支', 'Switch branch')}</button>
+        <button type="submit" disabled={disabled || missingTrees || !switchBranch || Boolean(occupied) || trackedChanges}>{t('切换分支', 'Switch branch')}</button>
       </form>}
       {occupied && <p>{t('该分支已在此工作树中检出', 'This branch is already checked out in')} <bdi>{visibleValue(occupied)}</bdi></p>}
       {trackedChanges && usableBranches.length > 0 && <p>{t('处理已跟踪文件的改动后可切换分支。', 'Resolve tracked changes before switching branches.')}</p>}
     </section>
     <section className="git-workbench-property-section">
-      <h3>{t('工作树', 'Worktrees')} <span>{details.worktrees.length}</span></h3>
+      <h3>{t('工作树', 'Worktrees')} {!missingTrees && <span>{details.worktrees.length}</span>}</h3>
+      {missingTrees && <p role="status">{t('无法核对工作树占用情况，暂不能切换分支。', 'Could not verify worktree occupancy. Branch switching is unavailable.')}</p>}
       <ul className="git-workbench-worktrees">{details.worktrees.map(worktree => <li key={worktree.path}>
         <GitBranch size={13} aria-hidden="true"/>
         <div><strong><bdi>{worktree.branch ? visibleValue(worktree.branch) : t('游离 HEAD', 'Detached HEAD')}</bdi></strong>
@@ -286,9 +334,10 @@ function GitBranches({ status, details, branchName, disabled, execute, language 
         </div>
       </li>)}</ul>
     </section>
-    <section className="git-workbench-property-section">
+    {status && <section className="git-workbench-property-section">
       <h3>{t('远端同步', 'Remote sync')}</h3>
-      {!remote ? <p>{t('此仓库尚未配置远端。', 'This repository has no configured remotes.')}</p> :
+      {details.unavailable?.includes('remotes') ? <p role="status">{t('无法读取远端配置。', 'Could not read remote configuration.')}</p>
+        : !remote ? <p>{t('此仓库尚未配置远端。', 'This repository has no configured remotes.')}</p> :
         <div className="git-workbench-form">
           <label>{t('远端', 'Remote')}
             <DisclosureSelect value={remote.name} disabled={disabled} onChange={event => {
@@ -325,7 +374,7 @@ function GitBranches({ status, details, branchName, disabled, execute, language 
             <button type="submit" disabled={disabled || !status.head || !status.branch || !pushBranch.trim()}>{t('推送', 'Push')}</button>
           </form>
         </div>}
-    </section>
+    </section>}
   </>;
 }
 
@@ -337,7 +386,7 @@ export function GitWorkbenchPanel({
   scope: GitWorkbenchScope; overlay: boolean; busy: boolean; language: Language; onClose: () => void;
   identityScope?: GitHubScope; identityRevision?: string; onIdentityChanged?(): void; onManageIdentity?(): void;
   preferences?: GitTemplateValues; templateContext?: GitTemplateContext; guidance?: string[];
-  history?: (status: GitWorkbenchReadyStatus, refresh: number) => ReactNode;
+  history?: (status: GitWorkbenchReadyStatus | undefined, refresh: number) => ReactNode;
   github?: (status: GitWorkbenchReadyStatus) => ReactNode; layout?: DiffLayout; onError?: (error: string) => void;
   onStatus?: (status: RepositoryWorkbenchStatus) => void;
   expanded?: boolean; width?: 'standard' | 'wide'; onWidthChange?: (value: RightPanelWidth) => void; onToggleExpanded?: () => void;
@@ -359,7 +408,8 @@ export function GitWorkbenchPanel({
   const author = next?.author ?? identities?.author;
   const identityUnavailable = !!identityScope && (accounts.loading || accounts.error !== undefined || !!identities?.storageUnavailable
     || !!(nextId ?? identities?.selectedId) && !next);
-  const [state, setState] = useState<{ result?: RepositoryWorkbenchStatus; details?: GitWorkbenchDetails; pending: boolean }>({ pending: true });
+  const [state, setState] = useState<{ result?: RepositoryWorkbenchStatus; pending: boolean }>({ pending: true });
+  const [details, setDetails] = useState<GitWorkbenchDetails | null>();
   const [inFlight, setInFlight] = useState(false);
   const [receipt, setReceipt] = useState<GitWorkbenchResult>();
   const [error, setError] = useState('');
@@ -388,13 +438,14 @@ export function GitWorkbenchPanel({
     }
     let current = true;
     setState(snapshot => ({ ...snapshot, pending: true }));
-    void desktop.repositoryStatus(scope).then(async result => {
+    setDetails(undefined);
+    void desktop.repositoryGitDetails(scope).then(value => {
+      if (current) setDetails(value);
+    }).catch(() => { if (current) setDetails(null); });
+    void desktop.repositoryStatus(scope).then(result => {
       if (!current) return;
-      const details = result.state === 'ready' ? await desktop.repositoryGitDetails(scope).catch(() => undefined) : undefined;
-      if (current) {
-        setState({ result, details, pending: false });
-        statusCallback.current?.(result);
-      }
+      setState({ result, pending: false });
+      statusCallback.current?.(result);
     }).catch(() => {
       if (current) setState({ result: { state: 'failed' }, pending: false });
     });
@@ -456,7 +507,6 @@ export function GitWorkbenchPanel({
     }
   };
   const result = state.result?.state === 'ready' ? state.result : undefined;
-  const { details } = state;
   const templates = preferences && gitTemplateDefaults({ defaults: preferences, projects: {} }, undefined,
     { ...templateContext, branch: result ? result.branch : templateContext?.branch });
   const disabled = busy || inFlight || state.pending || selecting;
@@ -485,7 +535,7 @@ export function GitWorkbenchPanel({
           }}><RefreshCw size={15}/></button>
         <button type="button" className="icon-button" aria-label={t('关闭 Git', 'Close Git')} onClick={onClose}><X size={16}/></button>
       </header>
-      {result && <nav className="git-workbench-tabs" aria-label={t('Git 页面', 'Git views')}>{sections.map(section =>
+      {(result || details || state.result?.state === 'failed') && <nav className="git-workbench-tabs" aria-label={t('Git 页面', 'Git views')}>{sections.map(section =>
         <button type="button" key={section.id} className="text-tab" aria-current={pane === section.id ? 'page' : undefined}
           aria-controls={contentId} onClick={() => setPane(section.id)}>{section.label}</button>
       )}</nav>}
@@ -501,7 +551,8 @@ export function GitWorkbenchPanel({
             aria-controls={locationId} onClick={() => setLocationOpen(value => !value)}>
             <GitBranch size={17} aria-hidden="true"/>
               <strong><bdi>{result.branch ? visibleValue(result.branch) : t('游离 HEAD', 'Detached HEAD')}</bdi></strong>
-              <small>{t(`${result.changedCount} 个文件有改动`, `${result.changedCount} ${result.changedCount === 1 ? 'file' : 'files'} changed`)}</small>
+              <small>{result.grouped ? t(`${result.changedCount} 项改动`, `${result.changedCount} changes`)
+                : t(`${result.changedCount} 个文件有改动`, `${result.changedCount} ${result.changedCount === 1 ? 'file' : 'files'} changed`)}</small>
               <DisclosureChevron/>
           </button>
           <dl id={locationId} hidden={!locationOpen} className="git-workbench-facts git-workbench-location-facts">
@@ -561,17 +612,17 @@ export function GitWorkbenchPanel({
               disabled={disabled || identityUnavailable} canPreview={result.totals.staged > 0 && result.totals.conflicts === 0}
               execute={operation => { void finishOperation(operation); }}/>
           </>}
+        </>}
           {pane === 'branches' && <>
             {guidance && guidance.length > 0 && <GitGuidance paths={guidance} language={language}/>}
-            {details ? <GitBranches key={`${result.branch ?? ''}|${details.root}`} status={result} details={details}
-              branchName={templates?.branchName} disabled={disabled} language={language} execute={operation => { void finishOperation(operation); }}/>
-              : <p className="git-workbench-notice" role="status">{state.pending
+            {details ? <GitBranches key={details.root} status={result} details={details}
+              branchName={templates?.branchName} disabled={disabled || !result} language={language} execute={operation => { void finishOperation(operation); }}/>
+              : <p className="git-workbench-notice" role="status">{details === undefined
                 ? t('正在读取分支与远端…', 'Reading branches and remotes…')
                 : t('无法读取分支与远端。请刷新重试。', 'Could not read branches and remotes. Try refreshing.')}</p>}
-            {!busy && github?.(result)}
+            {!busy && result && github?.(result)}
           </>}
           {pane === 'history' && !busy && history?.(result, refresh)}
-        </>}
       </div>
       {commitReview && <GitCommitReview {...commitReview} scope={scope} language={language} layout={layout} disabled={disabled}
         onClose={() => setCommitReview(undefined)} onError={showError} onApply={() => {

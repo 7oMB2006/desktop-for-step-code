@@ -197,7 +197,8 @@ export function AppTooltip() {
       {status && <div className="session-tip-details project-tip-git">
         {status.state === 'ready' ? <>
           <div><GitBranch size={14} aria-hidden="true"/><span><bdi>{status.branch ?? (zh ? '游离 HEAD' : 'Detached HEAD')}</bdi></span></div>
-          <span>{status.changedCount ? zh ? `${status.changedCount} 个文件有改动`
+          <span>{status.grouped ? zh ? `${status.changedCount} 项改动` : `${status.changedCount} changes`
+            : status.changedCount ? zh ? `${status.changedCount} 个文件有改动`
             : `${status.changedCount} ${status.changedCount === 1 ? 'file' : 'files'} changed` : zh ? '无改动' : 'No changes'}</span>
         </> : status.state === 'not-git' ? zh ? '非 Git 仓库' : 'Not a Git repository'
           : zh ? 'Git 状态不可用' : 'Git status unavailable'}

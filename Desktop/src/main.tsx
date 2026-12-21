@@ -605,7 +605,7 @@ function App() {
   const panelOwner = composerKey(composerOwner(data));
   const [gitProject, setGitProject] = useState<string>();
   const [gitGuidance, setGitGuidance] = useState<{ key: string; value: GitRepositoryGuidance }>();
-  const [gitBadges, setGitBadges] = useState<Map<string, { branch: string | null; count: number }>>(() => new Map());
+  const [gitBadges, setGitBadges] = useState<Map<string, { branch: string | null; count: number; grouped?: boolean }>>(() => new Map());
   const [gitWidth, setGitWidth] = useState<'standard' | 'wide'>('standard');
   const selectedProject = data.taskWorkspace?.project ?? data.projectPath ?? data.preferences.workspace;
   const activeGitProject = !data.independent && selectedProject
@@ -635,7 +635,7 @@ function App() {
   const updateGitBadge = useCallback((path: string, status: RepositoryWorkbenchStatus) => {
     setGitBadges(current => {
       const next = new Map(current);
-      if (status.state === 'ready') next.set(path, { branch: status.branch, count: status.changedCount });
+      if (status.state === 'ready') next.set(path, { branch: status.branch, count: status.changedCount, grouped: status.grouped });
       else next.delete(path);
       return next;
     });
@@ -3163,7 +3163,8 @@ function App() {
   const composerBadge = railGitPath && railGitScope ? gitBadges.get(railGitPath) : undefined;
   const railBadge = gitOpen && gitPath ? gitBadges.get(gitPath) : composerBadge;
   const gitTitle = t('Git 工作台', 'Git workbench');
-  const gitHint = railBadge ? `${gitTitle} · ${railBadge.branch ?? 'HEAD'} · ${t(`${railBadge.count} 个文件有改动`,
+  const gitHint = railBadge ? `${gitTitle} · ${railBadge.branch ?? 'HEAD'} · ${railBadge.grouped
+    ? t(`${railBadge.count} 项改动`, `${railBadge.count} changes`) : t(`${railBadge.count} 个文件有改动`,
     `${railBadge.count} ${railBadge.count === 1 ? 'file' : 'files'} changed`)}` : gitTitle;
   const railTools = {
     summary: { ...railTool('summary', t('摘要', 'Summary'), 'summary-board', <Layers3 size={18}/>), action: () => {
@@ -4139,8 +4140,8 @@ function App() {
       github={githubWorkbenchScope && githubStatus?.enabled && bridge ? status => <GitHubBranchPanel key={githubWorkbenchKey}
         bridge={bridge} scope={githubWorkbenchScope} headSha={status.head} branch={status.branch} language={data.preferences.language}
         onRemote={remote => setGitHubWorkbenchRemote({ ...githubWorkbenchScope, remote })} onOpen={openGitHubWorkspace}/> : undefined}
-      history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status.head} currentBranch={status.branch}
-        changedCount={status.changedCount} refresh={refresh} layout={panelPreferences.diffLayout}
+      history={(status, refresh) => <GitHistory scope={gitScope} currentHead={status?.head ?? null} currentBranch={status?.branch}
+        changedCount={status?.changedCount} refresh={refresh} layout={panelPreferences.diffLayout}
         language={data.preferences.language} onError={setError}
         commitLabel={bridge && githubWorkbenchScope && githubStatus?.enabled ? commit =>
           <GitHistoryGitHubLabel key={`${commit.sha}:${githubWorkbenchKey}`} bridge={bridge} scope={githubWorkbenchScope} commitSha={commit.sha}/> : undefined}/>}

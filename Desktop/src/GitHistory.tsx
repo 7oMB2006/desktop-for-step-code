@@ -195,7 +195,7 @@ function CommitGraph({ commits, selected, choose, currentHead, currentBranch, ch
     {head && <div className="git-history-node git-history-worktree" style={{ left: columnX(head.column + 1), top: y(worktreeLane) }}>
       <span className="git-history-marker" aria-hidden="true"/>
       <bdi>{worktreeLabel}</bdi>
-      <small>{language === 'zh' ? `${changedCount} 个文件` : `${changedCount} ${changedCount === 1 ? 'file' : 'files'}`}</small>
+      <small>{language === 'zh' ? `${changedCount} 项改动` : `${changedCount} ${changedCount === 1 ? 'change' : 'changes'}`}</small>
     </div>}
   </div>;
 }

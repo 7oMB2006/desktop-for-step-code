@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
-import { parseRepositoryStatus, repositoryStatus, repositoryStatusForWorkbench } from '../electron/repository-status.ts';
+import { parseRepositoryStatus, repositoryStatus, repositoryStatusForWorkbench, untrackedChildren } from '../electron/repository-status.ts';
 
 const exec = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await exec('git', ['-C', cwd, ...args], { windowsHide: true })).stdout.trim();
@@ -131,4 +131,29 @@ test('workbench receives a bounded list and no absolute repository paths', async
   assert.equal(result.untracked.length, 200);
   assert.equal(result.totals.untracked, 201);
   for (const field of ['root', 'gitDir', 'commonDir']) assert.ok(!(field in result));
+});
+
+test('untracked folders are lazy, literal, paged and respect Git ignores', async t => {
+  const { root } = await fixture(t);
+  const folder = 'assets [1]/';
+  await mkdir(join(root, folder, 'deep'), { recursive: true });
+  await writeFile(join(root, folder, 'deep', '中文.txt'), 'test');
+  await writeFile(join(root, folder, 'ignored.txt'), 'ignored');
+  await Promise.all(Array.from({ length: 201 }, (_, i) => writeFile(join(root, folder, `file ${i}`), '')));
+  const status = await repositoryStatusForWorkbench(root);
+  assert.equal(status.state, 'ready');
+  if (status.state !== 'ready') return;
+  assert.equal(status.grouped, true);
+  assert.deepEqual(status.untracked, [{ path: folder, code: '?' }]);
+  const first = await untrackedChildren(root, folder, 0);
+  assert.equal(first.next, 200);
+  const second = await untrackedChildren(root, folder, first.next);
+  assert.equal(second.next, undefined);
+  const paths = new Set([...first.entries, ...second.entries].map(entry => entry.path));
+  assert.equal(paths.size, 202);
+  assert.ok(paths.has(folder + 'deep/'));
+  assert.ok(!paths.has(folder + 'ignored.txt'));
+  assert.deepEqual((await untrackedChildren(root, folder + 'deep/', 0)).entries, [{ path: folder + 'deep/中文.txt', code: '?' }]);
+  for (const invalid of ['../', '.git/', folder + '../', '/', 'file.txt', 'subdir/'])
+    await assert.rejects(untrackedChildren(root, invalid, 0));
 });

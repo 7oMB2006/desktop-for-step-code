@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
+import { lstat, opendir, realpath } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import type { RepositoryStatusSnapshot, RepositoryWorkbenchStatus } from '../src/contracts';
 
 export type RepositoryStatus =
@@ -26,7 +26,7 @@ async function git(cwd: string, args: string[]) {
   env.GIT_NO_REPLACE_OBJECTS = '1';
   env.GIT_NO_LAZY_FETCH = '1';
   env.GIT_ALLOW_PROTOCOL = '';
-  const { stdout } = await exec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
+  const { stdout } = await exec('git', ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
     env, encoding: 'buffer', windowsHide: true, timeout, maxBuffer,
   });
   return stdout;
@@ -125,16 +125,69 @@ export async function repositoryLocation(cwd: string): Promise<RepositoryLocatio
   }
 }
 
-export async function repositoryStatus(cwd: string): Promise<RepositoryStatus> {
+const statusArgs = ['status', '--porcelain=v2', '-z', '--untracked-files=normal', '--renames', '--ignore-submodules=dirty'];
+
+function validRelative(path: string) {
+  return !path.includes('\0') && !(process.platform === 'win32' && /[\\:]/.test(path))
+    && path.split('/').every(part => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
+}
+
+export async function repositoryStatus(cwd: string, selectedFile?: string): Promise<RepositoryStatus> {
   const location = await repositoryLocation(cwd);
   if (location.state !== 'ready') return location;
   try {
-    const status = decodeGit(await git(location.root, ['status', '--porcelain=v2', '-z', '--branch', '--ahead-behind',
-      '--untracked-files=all', '--renames', '--ignore-submodules=dirty']));
-    return { ...location, ...parseRepositoryStatus(status) };
+    const result = parseRepositoryStatus(decodeGit(await git(location.root, [...statusArgs, '--branch', '--ahead-behind'])));
+    // Revalidate a single file inside a collapsed directory without turning the
+    // directory itself into a stageable pathspec.
+    if (selectedFile && validRelative(selectedFile) && result.untracked.some(item =>
+      item.path.endsWith('/') && selectedFile.startsWith(item.path))) {
+      const scoped = parseRepositoryStatus(decodeGit(await git(location.root, [...statusArgs, '--', selectedFile])));
+      const file = scoped.untracked.find(item => item.path === selectedFile);
+      if (file) result.untracked.push(file);
+    }
+    return { ...location, ...result };
   } catch {
     return { state: 'failed' };
   }
+}
+
+export async function untrackedChildren(cwd: string, directory: string, offset: number) {
+  if (!directory.endsWith('/') || !validRelative(directory.slice(0, -1)) || !Number.isSafeInteger(offset) || offset < 0)
+    throw new Error('Invalid untracked directory');
+  const location = await repositoryLocation(cwd);
+  if (location.state !== 'ready') throw new Error('Repository unavailable');
+  const { root } = location;
+  const check = parseRepositoryStatus(decodeGit(await git(root, [...statusArgs, '--', directory])));
+  if (!check.untracked.some(item => item.path === directory)) throw new Error('Directory changed');
+  const path = resolve(root, directory);
+  if (await realpath(path) !== path) throw new Error('Redirected directory');
+  await lstat(resolve(path, '.git')).then(() => { throw new Error('Nested repository'); },
+    error => { if (error.code !== 'ENOENT') throw error; });
+  // Give Git literal child paths so it applies ignore rules but leaves deeper
+  // directories folded. Bound both the IPC page and the Windows command line.
+  const children: string[] = [];
+  let index = 0, more = false;
+  for await (const entry of await opendir(path)) {
+    if (index++ < offset) continue;
+    if (children.length === 200) { more = true; break; }
+    if (entry.name.includes('\uFFFD')) throw new Error('Unsupported Git path encoding');
+    const child = directory + entry.name;
+    if (validRelative(child)) children.push(child);
+  }
+  const entries: RepositoryStatusSnapshot['untracked'] = [];
+  for (let start = 0; start < children.length;) {
+    const batch: string[] = [];
+    let length = 0;
+    do {
+      const child = children[start++];
+      batch.push(child);
+      length += child.length * 2 + 3;
+    } while (start < children.length && length < 16000);
+    const allowed = new Set(batch);
+    const result = parseRepositoryStatus(decodeGit(await git(root, [...statusArgs, '--', ...batch])));
+    entries.push(...result.untracked.filter(item => allowed.has(item.path.replace(/\/$/, ''))));
+  }
+  return { entries, next: more ? index - 1 : undefined };
 }
 
 export async function repositoryStatusForWorkbench(cwd: string): Promise<RepositoryWorkbenchStatus> {
@@ -144,6 +197,7 @@ export async function repositoryStatusForWorkbench(cwd: string): Promise<Reposit
   const limit = 200;
   return {
     ...summary, worktreeName: basename(root), linkedWorktree: gitDir !== commonDir,
+    grouped: untracked.some(entry => entry.path.endsWith('/')),
     changedCount: new Set([...staged, ...unstaged, ...untracked, ...conflicts].map(entry => entry.path)).size,
     staged: staged.slice(0, limit), unstaged: unstaged.slice(0, limit),
     untracked: untracked.slice(0, limit), conflicts: conflicts.slice(0, limit),

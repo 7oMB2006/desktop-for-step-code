@@ -138,7 +138,7 @@ import { installCrashLog } from './crash-log';
 import { isPermissionPreset } from './permission-status';
 import { TurnUndoStore } from './turn-undo';
 import { repositoryDiff, repositoryFileDiff } from './repository-diff';
-import { repositoryStatusForWorkbench } from './repository-status';
+import { repositoryStatusForWorkbench, untrackedChildren } from './repository-status';
 import { GitWorkbenchService } from './git-workbench';
 import { gitHistory, gitHistoryCommit } from './git-history';
 import { readGitGuidance } from './git-guidance';
@@ -4495,6 +4495,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (!target) throw new Error('Invalid workspace selection');
       }
       if (isolated || target) await authorizedTaskProject(draft.workspace);
+      if (target?.kind === 'existing') await taskWorkspaces.verifyChoice(project, target);
       if (!current()) throw new Error('This project draft changed');
       if (draft.workspaceTarget?.kind === 'base' || target?.kind === 'base') {
         if (draft.workspaceTarget?.kind !== 'base' || target?.kind !== 'base'
@@ -4969,6 +4970,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       return summary;
     }
     case 'repositoryStatus':
+    case 'repositoryUntrackedChildren':
     case 'repositoryGitDetails':
     case 'repositoryGitGuidance':
     case 'repositoryGitDiff':
@@ -4997,6 +4999,9 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         case 'repositoryGitGuidance':
           result = await readGitGuidance(cwd);
+          break;
+        case 'repositoryUntrackedChildren':
+          result = await untrackedChildren(cwd, text(args[1], 4096), args[2]);
           break;
         case 'repositoryGitDetails':
           result = await gitWorkbench.details(cwd);

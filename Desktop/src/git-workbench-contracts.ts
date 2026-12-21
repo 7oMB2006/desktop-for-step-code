@@ -3,6 +3,7 @@ import type { RepositoryFileDiff, RepositoryStatusEntry } from './contracts';
 export interface GitWorkbenchDetails {
   root: string;
   commonDir: string;
+  unavailable?: ('branches' | 'worktrees' | 'remotes')[];
   worktrees: { path: string; branch: string | null; head: string | null }[];
   branches: { name: string; sha: string; checkedOutAt?: string }[];
   remotes: { name: string; fetchUrl: string; pushUrl: string; transport: 'https' | 'ssh' | 'local' | 'other' }[];

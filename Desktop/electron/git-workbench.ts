@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { repositoryLocation } from './repository-status';
 import type { GitHubAuthor } from '../src/github-contract';
 import type { RepositoryStatusEntry, RepositoryStatusGroup } from '../src/contracts';
 import type {
@@ -558,20 +559,36 @@ export class GitWorkbenchService {
 
   details(cwd: string): Promise<GitWorkbenchDetails> {
     return guard(async () => {
-      const repo = await readyRepository(cwd);
-      const [trees, names, upstream] = await Promise.all([worktrees(repo.root), remoteNames(repo.root), upstreamTarget(repo)]);
-      const [localBranches, remotes] = await Promise.all([
-        branches(repo.root, trees), Promise.all(names.map(name => describeRemote(repo.root, name))),
+      const repo = await repositoryLocation(cwd);
+      if (repo.state !== 'ready') throw new GitWorkbenchError('The Git worktree could not be read.');
+      const unavailable: NonNullable<GitWorkbenchDetails['unavailable']> = [];
+      const trees = await worktrees(repo.root).catch(() => { unavailable.push('worktrees'); return []; });
+      const branch = trees.find(tree => tree.path === repo.root)?.branch ?? null;
+      const readRemotes = async () => {
+        const [names, tracking] = await Promise.allSettled([remoteNames(repo.root), upstreamTarget({ root: repo.root, branch })]);
+        if (names.status === 'rejected') throw names.reason;
+        if (tracking.status === 'rejected') throw tracking.reason;
+        const upstream = tracking.value;
+        const results = await Promise.allSettled(names.value.map(name => describeRemote(repo.root, name)));
+        const remotes = results.map(result => {
+          if (result.status === 'rejected') throw result.reason;
+          return result.value;
+        });
+        return { remotes, upstream: upstream && { remote: upstream.remote, branch: upstream.branch } };
+      };
+      const [localBranches, remoteInfo] = await Promise.all([
+        branches(repo.root, trees).catch(() => { unavailable.push('branches'); return []; }),
+        readRemotes().catch(() => { unavailable.push('remotes'); return { remotes: [] }; }),
       ]);
-      return { root: repo.root, commonDir: repo.commonDir, worktrees: trees, branches: localBranches, remotes,
-        upstream: upstream && { remote: upstream.remote, branch: upstream.branch } };
+      return { root: repo.root, commonDir: repo.commonDir, worktrees: trees, branches: localBranches,
+        ...remoteInfo, ...(unavailable.length ? { unavailable } : {}) };
     });
   }
 
   diff(cwd: string, group: RepositoryStatusGroup, path: string): Promise<GitWorkbenchDiff> {
     return guard(async () => {
       if (!groups.has(group) || !gitPath(path)) throw new GitWorkbenchError('Select a Git file before viewing its diff.');
-      const repo = await readyRepository(cwd);
+      const repo = await readyRepository(cwd, group === 'untracked' ? path : undefined);
       return (await groupPatch(repo, group, statusEntry(repo, group, path))).diff;
     });
   }
@@ -591,7 +608,7 @@ export class GitWorkbenchService {
   prepare(cwd: string, request: GitWorkbenchOperation, resolveBinding?: Pending['resolveBinding']): Promise<GitWorkbenchApproval> {
     return guard(async () => {
       const operation = parseRequest(request);
-      const repo = await readyRepository(cwd);
+      const repo = await readyRepository(cwd, operation.kind === 'stage-file' ? operation.path : undefined);
       const id = randomUUID();
       const title = titleFor(operation);
       const approval: GitWorkbenchApproval = { id, operation, title, message: `${title}?`, detail: location(repo) };
@@ -658,7 +675,7 @@ export class GitWorkbenchService {
         let commit: string | undefined;
         if (indexOperation(operation)) {
           await lockIndex(live, async install => {
-            const fresh = await readyRepository(cwd);
+            const fresh = await readyRepository(cwd, operation.kind === 'stage-file' ? operation.path : undefined);
             const next = await indexInstruction(fresh, operation);
             if (next.fingerprint !== pending.fingerprint) throw new GitWorkbenchError(changed);
             await assertCurrentContext(verify);

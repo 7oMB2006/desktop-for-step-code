@@ -97,6 +97,9 @@
 }
 .git-workbench-file-trigger:hover, .git-workbench-file-trigger[aria-expanded=true] { background: var(--surface); }
 .git-workbench-file-trigger > svg { align-self: center; color: var(--muted); }
+.git-workbench-file-trigger[aria-expanded=true] > svg:last-child { rotate: 180deg; }
+.git-folder-children { padding-inline-start: 10px; border-inline-start: 1px solid var(--border); }
+.git-folder-children > small { color: var(--muted); }
 .git-workbench-file-action.icon-button { flex: none; width: 28px; height: 28px; min-height: 28px; color: var(--muted); }
 .git-workbench-badge {
   min-width: 2ch;

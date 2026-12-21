@@ -139,8 +139,8 @@ export function digest(...values: (string | Buffer)[]): string {
   return hash.digest('hex');
 }
 
-export async function readyRepository(cwd: string): Promise<ReadyRepository> {
-  const repo = await repositoryStatus(cwd);
+export async function readyRepository(cwd: string, selectedFile?: string): Promise<ReadyRepository> {
+  const repo = await repositoryStatus(cwd, selectedFile);
   if (repo.state === 'ready') {
     const paths = [repo.root, repo.gitDir, repo.commonDir];
     const directories = await Promise.all(paths.map(path => lstat(path, { bigint: true })));
@@ -155,7 +155,7 @@ export async function readyRepository(cwd: string): Promise<ReadyRepository> {
 
 export function statusEntry(repo: ReadyRepository, group: RepositoryStatusGroup, path: string): RepositoryStatusEntry {
   const entry = repo[group].find(file => file.path === path);
-  if (!entry) throw new GitWorkbenchError('The selected Git change has moved. Refresh the workbench and review it again.');
+  if (!entry || path.endsWith('/')) throw new GitWorkbenchError('The selected Git change has moved. Refresh the workbench and review it again.');
   return entry;
 }
 
@@ -224,9 +224,11 @@ export async function remoteUrls(root: string, remote: string, push: boolean): P
 }
 
 export async function describeRemote(root: string, name: string): Promise<RemoteInfo> {
-  const [fetch, push] = await Promise.all([remoteUrls(root, name, false), remoteUrls(root, name, true)]);
+  const [fetch, push] = await Promise.allSettled([remoteUrls(root, name, false), remoteUrls(root, name, true)]);
+  if (fetch.status === 'rejected') throw fetch.reason;
+  if (push.status === 'rejected') throw push.reason;
   function labels(values: string[]) { return values.map(value => remoteDisplay(value).url).join(', '); }
-  return { name, fetchUrl: labels(fetch), pushUrl: labels(push), transport: remoteDisplay(push[0] ?? fetch[0] ?? '').transport };
+  return { name, fetchUrl: labels(fetch.value), pushUrl: labels(push.value), transport: remoteDisplay(push.value[0] ?? fetch.value[0] ?? '').transport };
 }
 
 export function displayRemoteUrl(value: string): string {
@@ -239,7 +241,7 @@ export interface UpstreamTarget {
   trackingRef: string;
 }
 
-export async function upstreamTarget(repo: ReadyRepository): Promise<UpstreamTarget | undefined> {
+export async function upstreamTarget(repo: Pick<ReadyRepository, 'root' | 'branch'>): Promise<UpstreamTarget | undefined> {
   if (!repo.branch) return;
   const ref = `refs/heads/${repo.branch}`;
   const data = await git(repo.root, ['for-each-ref',

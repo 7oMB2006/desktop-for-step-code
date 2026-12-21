@@ -40,6 +40,30 @@ async function fixture(t: TestContext, options: { unborn?: boolean } = {}) {
   return { dir, root, hooks, service: new GitWorkbenchService() };
 }
 
+test('an unreadable remote does not hide local branches and worktrees', async t => {
+  const { root, service } = await fixture(t);
+  await writeFile(join(root, '.git', 'config'), Buffer.from('\n[remote "bad"]\nurl = https://example.invalid/\xff\n', 'latin1'),
+    { flag: 'a' });
+  const details = await service.details(root);
+  assert.deepEqual(details.unavailable, ['remotes']);
+  assert.equal(details.branches[0].name, 'main');
+  assert.equal(details.worktrees[0].branch, 'main');
+});
+
+test('a collapsed folder cannot be staged and its children remain individually reviewable', async t => {
+  const { root, service } = await fixture(t);
+  await mkdir(join(root, 'new folder'));
+  const path = 'new folder/[one].txt';
+  await writeFile(join(root, path), 'selected\n');
+  await writeFile(join(root, 'new folder', 'o.txt'), 'other\n');
+  await assert.rejects(service.prepare(root, { kind: 'stage-file', path: 'new folder/' }));
+  await assert.rejects(service.prepare(root, { kind: 'stage-file', path: 'new folder' }));
+  assert.equal((await service.diff(root, 'untracked', path)).added, 1);
+  const approval = await service.prepare(root, { kind: 'stage-file', path });
+  await service.apply(root, approval.id, confirm);
+  assert.equal(await git(root, 'diff', '--cached', '--name-only'), path);
+});
+
 test('a profile pins author and committer only for the approved commit', async t => {
   const { root, service } = await fixture(t);
   await writeFile(join(root, 'file.txt'), 'change\n');

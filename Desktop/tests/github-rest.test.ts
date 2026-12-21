@@ -47,6 +47,15 @@ function currentRun() {
   return { id: 51, head_sha: head, run_attempt: 2, name: 'CI', status: 'completed', conclusion: 'failure', repository: repo };
 }
 
+test('pull filters apply on the server before pagination', async () => {
+  const { client, requests } = fixtureRequest(() => []);
+  for (const state of ['open', 'closed', 'all'] as const) {
+    await client.read({ kind: 'pulls', state, page: 2 });
+    assert.equal(requests.at(-1)?.searchParams.get('state'), state);
+    assert.equal(requests.at(-1)?.searchParams.get('page'), '2');
+  }
+});
+
 test('list distinguishes merged from closed without treating the timestamp as merge SHA evidence', async () => {
   const { client } = fixtureRequest(() => ['2026-12-20T10:00:00Z', null, 'invalid'].map((merged_at, index) =>
     pull({ number: index + 1, state: 'closed', merged: undefined, merged_at, merge_commit_sha: merged })));
@@ -61,7 +70,7 @@ test('reads exact-head checks, workflow runs, status and each review commit befo
     switch (route(url)) {
       case '/pulls/7': seenPull++; return pull({ body: `Do not display ${token}` });
       case '/pulls/7/reviews': return [
-        { id: 17, user: author, commit_id: oldHead, state: 'APPROVED', body: 'Older review' },
+        { id: 17, user: author, commit_id: oldHead, state: 'APPROVED', body: 'Older review', submitted_at: '2026-12-20T10:00:00Z' },
         { id: 18, user: author, commit_id: head, state: 'COMMENTED', body: 'On the current commit' },
       ];
       case `/commits/${head}/check-runs`: return { total_count: 1, check_runs: [check(head)] };
@@ -80,6 +89,7 @@ test('reads exact-head checks, workflow runs, status and each review commit befo
   assert.equal(value.pull.headSha, head);
   assert.equal(value.pull.body, 'Do not display [redacted]');
   assert.deepEqual(value.reviews.items.map(review => review.commitSha), [oldHead, head]);
+  assert.equal(value.reviews.items[0].submittedAt, Date.parse('2026-12-20T10:00:00Z'));
   assert.equal(value.checks.complete, true);
   assert.equal(value.checks.items[0]?.conclusion, 'success');
   assert.equal(value.actions.items[0]?.attempt, 2);

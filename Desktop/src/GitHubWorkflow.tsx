@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, Plus, RotateCw, Search } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitMerge, MessageSquare, Plus, RotateCw, Search } from 'lucide-react';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DisclosureSelect } from './DisclosureSelect';
-import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery,
+import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery, GitHubRequiredChecks, GitHubReview,
   GitHubReadResult, GitHubRelease, GitHubRun, GitHubScope, GitHubStatus } from './github-contract';
 import { GitHubRequiredChecksView, requiredChecksAllowMerge, requiredChecksForHead } from './GitHubRequiredChecks';
 import type { GitHubPullTemplate, GitHubWorkspaceTarget } from './GitHubWorkspace';
@@ -122,6 +124,7 @@ export function GitHubPulls(props: GitHubFormProps & {
   const [showCreate, setShowCreate] = useState(issueNumber !== undefined || Boolean(initialPull && 'create' in initialPull));
   const [selected, setSelected] = useState<PullTarget | undefined>(initialPull && 'number' in initialPull && !issueNumber ? initialPull : undefined);
   const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<'open' | 'closed' | 'all'>('open');
   const listing = !showCreate && !selected;
   const pane = useRef<HTMLElement>(null);
   const [wide, setWide] = useState(false);
@@ -131,7 +134,7 @@ export function GitHubPulls(props: GitHubFormProps & {
     return () => observer.disconnect();
   }, []);
   const split = wide && !!selected;
-  const pulls = useQuery(props, props.active && (listing || split) ? { kind: 'pulls', page } : undefined);
+  const pulls = useQuery(props, props.active && (listing || split) ? { kind: 'pulls', page, state: filter } : undefined);
   const term = search.trim().toLowerCase();
   const number = /^#?\d+$/.test(term) ? Number(term.replace(/^#/, '')) : 0;
   const lookup = Number.isSafeInteger(number) && number > 0;
@@ -155,6 +158,12 @@ export function GitHubPulls(props: GitHubFormProps & {
           title={t('新建草稿 PR', 'New draft PR')} onClick={() => { props.onNavigate(); setSelected(undefined); setShowCreate(true); }}>
           <Plus size={15}/>{!split && t('新建草稿 PR', 'New draft PR')}
         </button>
+      </div>
+      <div className="workbench-segmented github-pr-filters" role="group" aria-label={t('PR 状态', 'PR status')}>
+        {([['open', t('开放', 'Open')], ['closed', t('已关闭', 'Closed')], ['all', t('全部', 'All')]] as const).map(([state, label]) =>
+          <button type="button" key={state} aria-pressed={filter === state} onClick={() => {
+            if (filter !== state) { setPage(1); setFilter(state); setSearch(''); }
+          }}>{label}</button>)}
       </div>
       <form className="github-row github-pr-search" onSubmit={event => {
         event.preventDefault();
@@ -257,6 +266,37 @@ function GitHubPullCreate({ status, issueNumber, resolvePullTemplate, language, 
   </form>;
 }
 
+function PullMarkdown({ body }: { body: string }) {
+  return <div className="github-markdown"><Markdown skipHtml remarkPlugins={[remarkGfm]} components={{
+    a: ({ href, children }) => <GitHubLink url={href}>{children}</GitHubLink>,
+    img: ({ alt }) => alt ? <span>{alt}</span> : null,
+  }}>{body}</Markdown></div>;
+}
+
+function ReviewTimeline({ reviews, head, t, language }: { reviews: GitHubReview[]; head: string; t: GitHubTranslate; language: GitHubLanguage }) {
+  const states: Record<string, [typeof CircleCheck, string]> = {
+    APPROVED: [CircleCheck, t('已批准', 'Approved')],
+    CHANGES_REQUESTED: [CircleX, t('请求修改', 'Requested changes')],
+    COMMENTED: [MessageSquare, t('发表了评论', 'Commented')],
+    DISMISSED: [CircleDashed, t('评审已撤销', 'Review dismissed')],
+    PENDING: [Clock3, t('待提交', 'Pending')],
+  };
+  const date = new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' });
+  return <ol className="github-reviews">{reviews.map(review => {
+    const [Icon, label] = Object.hasOwn(states, review.state) ? states[review.state] : [MessageSquare, review.state] as const;
+    return <li key={review.id} data-review={review.state}>
+      <div className="github-row">
+        <Icon size={17} aria-hidden="true"/><strong>@{review.author}</strong><b>{label}</b>
+        <span className="github-muted">{review.commitSha === head ? t('当前提交', 'Current commit')
+          : review.commitSha ? t('其他提交', 'Other commit') : t('提交未提供', 'Commit unavailable')}
+          {review.commitSha && <code title={review.commitSha}> {review.commitSha.slice(0, 8)}</code>}</span>
+        {review.submittedAt !== undefined && <time className="github-muted" dateTime={new Date(review.submittedAt).toISOString()}>{date.format(review.submittedAt)}</time>}
+      </div>
+      {review.body && <PullMarkdown body={review.body}/>}
+    </li>;
+  })}</ol>;
+}
+
 function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back: React.ReactNode; repository?: string }) {
   const { language, disabled, selected } = props;
   const t = githubTranslate(language);
@@ -269,7 +309,8 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
   const items = detail.value?.checks.items ?? [];
   const failed = items.filter(item => checkRank(item) === 0).length;
   const running = items.filter(item => !item.conclusion && ['pending', 'queued', 'in_progress'].includes(item.status)).length;
-  const summarize = pull?.state === 'open' && requiredChecks?.state === 'failed' && items.length > 0 && !detail.value?.checksUnavailable;
+  const passed = items.filter(item => checkRank(item) === 2).length;
+  const summarize = items.length > 0 && !detail.value?.checksUnavailable;
   const chooseRun = (next: GitHubRun) => setRun(current => current?.id === next.id && current.attempt === next.attempt ? undefined : next);
   const mergeLabels: Record<string, string> = {
     blocked: t('暂不能合并', 'Merge blocked'), dirty: t('有合并冲突', 'Merge conflicts'),
@@ -297,14 +338,10 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
           ['description', t('说明', 'Description')]] as const).map(([id, label]) =>
           <button type="button" key={id} aria-current={section === id ? 'page' : undefined} onClick={() => setSection(id)}>{label}</button>)}
       </nav>
-      {section === 'description' && <p className="github-text">{pull.body || t('暂无说明。', 'No description.')}</p>}
+      {section === 'description' && <PullMarkdown body={pull.body || t('暂无说明。', 'No description.')}/>}
       {section === 'reviews' && <section className="github-stack" aria-label={t('评审记录', 'Review history')}>
           {detail.value.reviews.items.length === 0 && <p className="github-muted">{t('暂无评审记录。', 'No reviews returned.')}</p>}
-          <ul className="github-item-list">{detail.value.reviews.items.map(review => <li key={review.id}>
-            <p>@{review.author} · {review.state} · {review.commitSha === pull.headSha
-              ? t('当前 head', 'Current head') : review.commitSha ? t('其他提交', 'Other commit') : t('提交未提供', 'Commit unavailable')}</p>
-            {review.body && <p className="github-text">{review.body}</p>}
-          </li>)}</ul>
+          <ReviewTimeline reviews={detail.value.reviews.items} head={pull.headSha} language={language} t={t}/>
           {!detail.value.reviews.complete && <GitHubLink url={pull.url}>{t('在 GitHub 查看完整评审记录', 'See the complete review history on GitHub')}</GitHubLink>}
         </section>}
       <div hidden={section !== 'checks'} className="github-stack">
@@ -312,8 +349,9 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
           {summarize ? <button type="button" className="github-source github-all-checks" aria-expanded={showChecks}
             onClick={() => setShowChecks(!showChecks)}>
             <strong>{t('全部检查', 'Checks for the current head')} ({items.length}{!detail.value.checks.complete && '+'})</strong>
-            {failed > 0 && <span>{t(`${failed} 项失败`, `${failed} failed`)}</span>}
-            {running > 0 && <span>{t(`${running} 项进行中`, `${running} in progress`)}</span>}
+            {failed > 0 && <span data-rank="0"><CircleX size={14}/>{t(`${failed} 项失败`, `${failed} failed`)}</span>}
+            {running > 0 && <span><Clock3 size={14}/>{t(`${running} 项进行中`, `${running} in progress`)}</span>}
+            {passed > 0 && <span data-rank="2"><CircleCheck size={14}/>{t(`${passed} 项通过`, `${passed} passed`)}</span>}
             <DisclosureChevron/>
           </button> : <h4>{t('当前提交的检查', 'Checks for the current head')}</h4>}
           {detail.value.checksUnavailable && <p className="github-error">{gitHubError(detail.value.checksUnavailable, t)}</p>}
@@ -344,7 +382,7 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
       </section>
       </div>
       {pull.state === 'open' && <GitHubPullActions key={`${pull.number}:${pull.headSha}:${pull.title}:${pull.body}`} {...props}
-        pull={pull} requiredChecksPassing={requiredChecksAllowMerge(requiredChecks)} onRefreshChecks={() => { setRun(undefined); detail.reload(); }}/>}
+        pull={pull} checks={requiredChecks} onRefreshChecks={() => { setRun(undefined); detail.reload(); }}/>}
     </>}
   </section>;
 }
@@ -416,8 +454,8 @@ function GitHubJobs(props: GitHubFormProps & { pull: GitHubPull; run: GitHubRun 
   </section>;
 }
 
-function GitHubPullActions({ pull, language, disabled, prepare, requiredChecksPassing, onRefreshChecks }: GitHubFormProps & {
-  pull: GitHubPull; requiredChecksPassing: boolean; onRefreshChecks(): void;
+function GitHubPullActions({ pull, language, disabled, prepare, checks, onRefreshChecks }: GitHubFormProps & {
+  pull: GitHubPull; checks?: GitHubRequiredChecks; onRefreshChecks(): void;
 }) {
   const t = githubTranslate(language);
   const [action, setAction] = useState<'edit' | 'review' | 'merge'>();
@@ -427,12 +465,22 @@ function GitHubPullActions({ pull, language, disabled, prepare, requiredChecksPa
   const [reviewBody, setReviewBody] = useState('');
   const [method, setMethod] = useState<'merge' | 'squash' | 'rebase'>('merge');
   const target = { number: pull.number, headSha: pull.headSha };
+  const blocked = pull.mergeableState === 'dirty' ? t('存在合并冲突', 'Merge conflicts')
+    : checks?.state === 'failed' ? t('必需检查失败', 'Required checks failed')
+    : checks?.state === 'pending' ? t('等待必需检查', 'Waiting for checks')
+    : !requiredChecksAllowMerge(checks) ? t('检查未核实', 'Checks unverified')
+    : pull.mergeableState === 'behind' ? t('分支落后', 'Branch behind')
+    : pull.mergeableState === 'blocked' ? t('仓库限制合并', 'Merge blocked')
+    : undefined;
   return <section className="github-stack github-section" aria-label={t('PR 操作', 'Pull request actions')}>
     <div className="github-row">
       {pull.draft && <button type="button" className="github-button" aria-expanded={action === 'edit'} disabled={disabled} onClick={() => setAction(action === 'edit' ? undefined : 'edit')}>{t('编辑草稿 PR', 'Edit draft PR')}</button>}
       <button type="button" className="github-button" aria-expanded={action === 'review'} disabled={disabled} onClick={() => setAction(action === 'review' ? undefined : 'review')}>{t('提交评审', 'Submit review')}</button>
       {pull.draft ? <button type="button" className="github-button" disabled={disabled} onClick={() => prepare({ kind: 'pull-ready', ...target })}>{t('预览转为待评审', 'Preview marking ready for review')}</button>
-        : <button type="button" className="github-button" aria-expanded={action === 'merge'} disabled={disabled} onClick={() => setAction(action === 'merge' ? undefined : 'merge')}>{t('合并选项', 'Merge options')}</button>}
+        : blocked ? <button type="button" className="github-button" disabled={disabled} onClick={onRefreshChecks}>
+          <RotateCw size={14}/>{t(`刷新：${blocked}`, `Refresh: ${blocked}`)}</button>
+        : <button type="button" className="github-button is-primary" aria-expanded={action === 'merge'} disabled={disabled} onClick={() => setAction(action === 'merge' ? undefined : 'merge')}>
+          <GitMerge size={15}/>{t('合并选项', 'Merge options')}<DisclosureChevron/></button>}
     </div>
     {action === 'edit' && pull.draft && <form className="github-stack" onSubmit={event => {
       event.preventDefault(); prepare({ kind: 'pull-update', ...target, title: title.trim(), body });
@@ -449,20 +497,17 @@ function GitHubPullActions({ pull, language, disabled, prepare, requiredChecksPa
       <label className="github-field">{t('评审正文', 'Review body')}<textarea required={review !== 'APPROVE'} rows={3} value={reviewBody} maxLength={16_000} disabled={disabled} onChange={event => setReviewBody(event.target.value)}/></label>
       <PrepareButton t={t} disabled={disabled || review !== 'APPROVE' && !reviewBody.trim()}/>
     </form>}
-    {action === 'merge' && !pull.draft && <form className="github-stack" onSubmit={event => {
+    {action === 'merge' && !pull.draft && !blocked && <form className="github-stack" onSubmit={event => {
       event.preventDefault();
-      if (requiredChecksPassing) prepare({ kind: 'pull-merge', ...target, method });
+      if (!disabled) prepare({ kind: 'pull-merge', ...target, method });
     }}>
       <label className="github-field">{t('合并方式', 'Merge method')}
         <DisclosureSelect value={method} disabled={disabled} onChange={event => setMethod(event.target.value as typeof method)}>
           <option value="merge">{t('合并提交', 'Merge commit')}</option><option value="squash">Squash</option><option value="rebase">Rebase</option>
         </DisclosureSelect>
       </label>
-      <p className="github-muted">{requiredChecksPassing
-        ? t('合并前会按 GitHub 仓库规则复核评审要求和必需检查。', 'DFSC rechecks the repository’s review requirements and required checks before merging.')
-        : t('必需检查通过，或核实目标分支未配置必需检查后，即可预览合并。', 'Preview the merge after required checks pass or DFSC verifies that the base branch has none.')}</p>
-      {requiredChecksPassing ? <PrepareButton t={t} disabled={disabled}/>
-        : <div className="github-row"><RefreshButton t={t} disabled={disabled} onClick={onRefreshChecks}/></div>}
+      <p className="github-muted">{t('合并前会按 GitHub 仓库规则复核评审要求和必需检查。', 'DFSC rechecks the repository’s review requirements and required checks before merging.')}</p>
+      <PrepareButton t={t} disabled={disabled}/>
     </form>}
   </section>;
 }

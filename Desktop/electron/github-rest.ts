@@ -159,6 +159,7 @@ export function githubTransport(request = fetch) {
     const review = (item: GitHubRow): GitHubReview => ({
       id: id(item.id), author: user(item.user), body: text(item.body, 15_000),
       state: text(item.state, 80), commitSha: item.commit_id ? sha(item.commit_id) : undefined,
+      submittedAt: typeof item.submitted_at === 'string' && Number.isFinite(Date.parse(item.submitted_at)) ? Date.parse(item.submitted_at) : undefined,
     });
     const check = (item: GitHubRow): GitHubCheck => ({
       id: id(item.id), name: text(item.name, 240), status: text(item.status, 80),
@@ -293,7 +294,7 @@ export function githubTransport(request = fetch) {
         if (summary.state === 'closed' && item.merged === undefined && typeof item.merged_at === 'string'
           && Number.isFinite(Date.parse(item.merged_at))) summary.merged = true;
         return summary;
-      }, query.page, { state: 'all' });
+      }, query.page, { state: query.state ?? 'all' });
       if (query.kind === 'releases') return page('/releases', release, query.page);
       if (query.kind === 'release') {
         const result = release(await rawRelease(query.releaseId));

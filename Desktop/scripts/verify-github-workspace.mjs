@@ -40,7 +40,13 @@ try {
     const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
     const pull = { ...issue, number: 8, title: '重启后恢复会话的工作树选择', url: `https://github.com/${repository}/pull/8`, headSha: head, baseSha: base,
       headRef: 'fix/restore-worktree', baseRef: 'main', headRepository: repository, draft: false, merged: false, mergeableState: 'blocked' };
-    const other = { ...pull, number: 7, title: '支持本地插件目录', headRef: 'feat/local-plugins', url: `https://github.com/${repository}/pull/7` };
+    const other = { ...pull, number: 7, title: '支持本地插件目录', headRef: 'feat/local-plugins', url: `https://github.com/${repository}/pull/7`,
+      body: '## 本地插件目录\n\n支持从 **本机目录** 加载插件，保留原有的授权流程。\n\n- [x] 识别 `plugin.json`\n- [ ] 验证目录迁移\n\n| 来源 | 更新方式 |\n| --- | --- |\n| 本地 | 重新加载 |\n| 社区 | 检查更新 |\n\n<script>alert(1)</script>\n\n![](https://example.invalid/image) [外部地址](javascript:alert)' };
+    const reviews = [
+      { id: 1, author: 'lin', state: 'CHANGES_REQUESTED', body: '请补上 **目录不存在** 的情况。', commitSha: base, submittedAt: Date.UTC(2026, 11, 19, 3) },
+      { id: 2, author: 'river', state: 'COMMENTED', body: '已验证 `plugin.json` 缺失时的提示。', commitSha: head, submittedAt: Date.UTC(2026, 11, 19, 6) },
+      { id: 3, author: 'lin', state: 'APPROVED', body: '本地目录和社区来源都验证过了。', commitSha: head, submittedAt: Date.UTC(2026, 11, 19, 7) },
+    ];
     const pulls = [pull, other, ...[
       { number: 6, title: '优化 Git 历史图的拖动体验', headRef: 'feat/git-graph', draft: true, mergeableState: 'draft' },
       { number: 5, title: '修复分支切换后的文件列表', headRef: 'fix/branch-files', state: 'closed', merged: true },
@@ -90,10 +96,11 @@ try {
         const query = input.query;
         if (input.scope.workspace !== project || fixture.selected !== 'fixture-connection') throw Error('unexpected repository/account');
         if (query.kind === 'issues') return list([issue]);
-        if (query.kind === 'pulls') return list(pulls);
+        if (query.kind === 'pulls') return list(pulls.filter(item => query.state === 'all' || item.state === query.state));
         const selected = pulls.find(item => item.number === query.number);
         if (query.kind === 'pull' && selected) return {
-          pull: selected, reviews: list([]), checks: list([
+          pull: selected === pull && ['passing', 'none'].includes(fixture.requiredState) ? { ...selected, mergeableState: 'clean' } : selected,
+          reviews: list(selected === other ? reviews : []), checks: list([
             ...['TypeScript', 'Plugin compatibility', 'Lint'].map((name, i) => ({ id: i + 3, name, status: 'completed', conclusion: 'success' })),
             { id: 1, name: 'macOS build', status: 'in_progress' },
             { id: 2, name: 'Windows build', status: 'completed', conclusion: 'failure' },
@@ -214,6 +221,13 @@ try {
   assert.equal(await workspace.getByLabel('Title', { exact: true }).inputValue(), 'Explicit fixture title');
   await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
   const search = workspace.getByRole('searchbox', { name: 'Open PR by number or filter this page' });
+  const filters = workspace.getByRole('group', { name: 'PR status' });
+  await workspace.locator('.github-pr-entry[data-pr=draft]').waitFor();
+  assert.equal(await workspace.locator('.github-pr-entry').count(), 3);
+  await filters.getByRole('button', { name: 'Closed' }).click();
+  await workspace.locator('.github-pr-entry[data-pr=merged]').waitFor();
+  assert.equal(await workspace.locator('.github-pr-entry').count(), 2);
+  await filters.getByRole('button', { name: 'All' }).click();
   await workspace.locator('.github-pr-entry[data-pr=closed]').waitFor();
   const states = await workspace.locator('.github-pr-entry').evaluateAll(entries => entries.map(entry => {
     const icon = getComputedStyle(entry, '::before');
@@ -237,9 +251,9 @@ try {
   await summary.click();
   const rows = checks.locator(':scope > div .github-item-list > li');
   assert.deepEqual(await rows.locator('.github-grow').allTextContents(), ['Windows build', 'macOS build']);
-  await checks.getByRole('button', { name: '3 passed' }).click();
+  await checks.getByRole('button', { name: '3 passed', exact: true }).click();
   assert.equal(await rows.count(), 5);
-  await checks.getByRole('button', { name: '3 passed' }).click();
+  await checks.getByRole('button', { name: '3 passed', exact: true }).click();
   await summary.click();
   assert.equal(await workspace.getByText('Windows build', { exact: true }).count(), 1);
   await requirements.getByRole('button', { name: '2 passed' }).click();
@@ -267,6 +281,12 @@ try {
     assert.equal(await page.locator('.github-jobs').count(), 0);
     await page.locator('.github-pr-entry').filter({ hasText: '支持本地插件目录' }).click();
     await page.locator('.github-pr-title').getByText(/支持本地插件目录/).waitFor();
+    await page.getByRole('button', { name: '评审记录', exact: true }).click();
+    await page.locator('.github-reviews time').first().waitFor();
+    await capture('reviews-zh');
+    await page.getByRole('button', { name: '说明', exact: true }).click();
+    await page.locator('.github-markdown table').waitFor();
+    await capture('description-zh');
     await page.locator('.github-pr-entry').filter({ hasText: '重启后恢复会话' }).click();
     await page.locator('.github-pr-title').getByText(/重启后恢复会话/).waitFor();
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(930, 800));
@@ -308,7 +328,11 @@ try {
     const sources = requirements.getByRole('button', { name: 'Check sources' });
     if (await sources.getAttribute('aria-expanded') === 'false') await sources.click();
     await requirements.getByText(head, { exact: true }).waitFor();
-    await options.click();
+    if (allowed) await options.click();
+    else {
+      assert.equal(await options.count(), 0);
+      await pr.getByRole('button', { name: /^Refresh: / }).waitFor();
+    }
     assert.equal(await previewMerge.count(), allowed ? 1 : 0);
   }
   await app.evaluate(() => { globalThis.githubWorkspaceFixture.includeMergeProof = false; });
@@ -332,6 +356,16 @@ try {
   assert.equal(calls.filter(row => row.method === 'githubConfirm' && row.input.id === 'pull-merge-fixture').length, 1);
 
   phase = 'unknown release receipt and read-only verification';
+  await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
+  await workspace.locator('.github-pr-entry').filter({ hasText: '支持本地插件目录' }).click();
+  await workspace.getByRole('button', { name: 'Review history', exact: true }).click();
+  await workspace.locator('[data-review=CHANGES_REQUESTED]').getByText(/Other commit/).waitFor();
+  await workspace.locator('[data-review=APPROVED]').getByText(/Current commit/).waitFor();
+  assert.equal(await workspace.locator('.github-reviews time').count(), 3);
+  await workspace.getByRole('button', { name: 'Description', exact: true }).click();
+  await workspace.locator('.github-markdown table').waitFor();
+  assert.equal(await workspace.locator('.github-markdown input:checked').count(), 1);
+  assert.equal(await workspace.locator('.github-markdown :is(img, script, a)').count(), 0);
   await workspace.getByRole('button', { name: 'PR list', exact: true }).click();
   await workspace.getByRole('button', { name: 'Releases', exact: true }).click();
   await workspace.getByRole('button', { name: 'Details', exact: true }).click();

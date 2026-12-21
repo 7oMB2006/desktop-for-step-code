@@ -79,7 +79,9 @@ function readQuery(value: unknown): GitHubQuery {
   };
   switch (query.kind) {
     case 'issues': return { kind: query.kind, page: page() };
-    case 'pulls': return { kind: query.kind, page: page() };
+    case 'pulls':
+      if (query.state !== undefined && query.state !== 'all' && query.state !== 'open' && query.state !== 'closed') return fail('BAD_INPUT');
+      return { kind: query.kind, page: page(), state: query.state };
     case 'releases': return { kind: query.kind, page: page() };
     case 'pull': {
       const headSha = query.headSha === undefined ? undefined : inputSha(query.headSha);

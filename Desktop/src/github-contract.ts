@@ -51,7 +51,7 @@ export interface GitHubPull extends GitHubIssue {
   mergeCommitSha?: string;
   mergeableState?: string;
 }
-export interface GitHubReview { id: number; author: string; body: string; state: string; commitSha?: string }
+export interface GitHubReview { id: number; author: string; body: string; state: string; commitSha?: string; submittedAt?: number }
 export interface GitHubCheck { id: number; name: string; status: string; conclusion?: string }
 export interface GitHubRun extends GitHubCheck { attempt: number }
 export interface GitHubJob extends GitHubCheck {
@@ -96,7 +96,7 @@ export interface GitHubPRLabel {
 }
 export type GitHubQuery =
   | { kind: 'issues'; page?: number }
-  | { kind: 'pulls'; page?: number }
+  | { kind: 'pulls'; page?: number; state?: 'all' | 'open' | 'closed' }
   | { kind: 'pull'; number: number; headSha?: string; headSource?: GitHubHeadSource }
   | { kind: 'jobs'; number: number; headSha: string; runId: number; attempt: number }
   | { kind: 'releases'; page?: number }

@@ -2356,7 +2356,7 @@ index 832727476a9a42a63c70075cfd38e73dfd9a3adb..dce184bf4fdc75e1bc7d8dfa2e23f135
  import {
  	CHILD_MARKER,
  	cloneUsage,
-@@ -313,17 +321,29 @@ export function buildSubagentChildEnv(input: StepSubagentRunInput, pluginToolCat
+@@ -313,19 +321,31 @@ export function buildSubagentChildEnv(input: StepSubagentRunInput, pluginToolCat
  	};
  }
  
@@ -2380,14 +2380,16 @@ index 832727476a9a42a63c70075cfd38e73dfd9a3adb..dce184bf4fdc75e1bc7d8dfa2e23f135
 +	const parentIsCurrent = () => !!parent && !!hooks && desktopHookScopeOwner(parent) === hooks;
 +	const staleParent = () => new Error("Desktop Hook parent session is no longer available for this subagent");
 +	if (desktopHooksEnabled() && !parentIsCurrent()) throw staleParent();
- 	const pluginRuntime = input.agent.source === "plugin" ? input.pluginRoleRuntime : undefined;
- 	if (input.agent.source === "plugin" && !isAuthorizedPluginRole(pluginRuntime, input.agent))
+ 	const policy = input.agent.personalPolicy;
+ 	const hosted = input.agent.source === "plugin" || !!policy;
+ 	const pluginRuntime = hosted ? input.pluginRoleRuntime : undefined;
+ 	if (hosted && !isAuthorizedPluginRole(pluginRuntime, input.agent))
  		throw new Error("Plugin role requires host authorization.");
 +	if (pluginRuntime && processOwner) {
 +		throw new Error("Plugin roles require a dedicated Step Code runtime. Restart this session runtime to use the role.");
 +	}
  	pluginRuntime?.signal.throwIfAborted();
- 	const pluginTools = pluginRuntime ? parsePluginRoleToolCatalog(pluginRuntime.tools) : undefined;
+ 	const pluginTools = pluginRuntime ? parsePluginRoleToolCatalog(pluginRuntime.tools, !!policy) : undefined;
  	const pluginToolJson = pluginTools ? JSON.stringify(pluginTools) : undefined;
 @@ -331,11 +351,19 @@ export async function createSubagentRpcSession(
  		throw new Error("Plugin role tool catalog exceeds the worker limit.");
@@ -3196,9 +3198,9 @@ index 44e6b25c7886c7b0947cc666c4f1b241ca54eedd..c5eb7712b419abde27e4c6859467448a
  					tasks: tasks?.type === "custom" ? tasks.data : null,
 -					mcp: getStepMcpStatuses(),
 +					mcp: getStepMcpStatuses(session.sessionManager),
- 					status: {
- 						trusted: session.settingsManager.isProjectTrusted(),
- 						agents: session.resourceLoader.getAgentsFiles().agentsFiles.map((file) => file.path),
+ 					roleTools: session.getActiveToolNames().flatMap(name => {
+ 						const definition = session.getToolDefinition(name);
+ 						const server = definition && activeRoleServer(definition);
 @@ -1219,16 +1230,19 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntimeHost, options:
  			}
  
@@ -4956,7 +4958,7 @@ index 4c1414d5b095b1ff124791d187a9477c58d963ca..64a97b045104eca917b95731e1d37e41
 +const currentMcpStatuses = new WeakMap<object, StepMcpStatus[]>();
  const currentMcpToolOwners = new WeakMap<object, Map<string, ConnectedServer>>();
  const mcpExecutors = new WeakMap<ToolDefinition, ConnectedServer>();
- 
+ export function activeRoleServer(definition: ToolDefinition) {
 @@ -122,7 +335,7 @@ const pluginReloaders = new WeakMap<object, (request: ReloadRequest) => Promise<
  
  export async function desktopPluginReload(owner: object, sessionId: string, input: ReloadRequest) {

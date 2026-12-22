@@ -72,7 +72,10 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
       {review && <div ref={confirmation} className="pc-reload-review" role="alert">
         <p>{reviewed ? `${callers[reviewed.caller]} · ${reviewed.entry} · ${reviewed.capability} ${reviewed.destination ?? reviewed.model} · ${t(
           '允许后自动请求也可使用此权限，可能消耗额度。', 'Automatic requests can also use this permission. Charges may apply.')}`
-          : review.action === 'clear' ? t('清除所有工作区和账户的插件偏好？此操作无法撤销。', 'Erase preferences across workspaces and accounts? This cannot be undone.')
+          : review.action === 'clear' ? state.backgroundAdjustments
+            ? t('清除此插件的所有偏好和壁纸调节记录？当前壁纸保持不变。此操作无法撤销。',
+              'Erase all preferences and wallpaper adjustments for this plugin? The current wallpaper stays unchanged. This cannot be undone.')
+            : t('清除所有工作区和账户的插件偏好？此操作无法撤销。', 'Erase preferences across workspaces and accounts? This cannot be undone.')
           : t('撤销所有入口的授权并中止调用？已产生的费用无法撤回。', 'Revoke all access and abort requests? Incurred charges cannot be reversed.')}</p>
         <button onClick={() => setReview(undefined)}>{t('取消', 'Cancel')}</button>
         <button onClick={() => void run(review)}>{review.action === 'change' && review.decision === 'allow'
@@ -114,7 +117,7 @@ export function PluginPermissionPanel({ pkgRef, request, language }: {
         </section>
         <div className="pc-check-row">
           <button onClick={() => setReview({ ...target, action: 'revoke' })}>{t('撤销全部授权', 'Revoke all permissions')}</button>
-          {state.storage && <button onClick={() => setReview({ ...target, action: 'clear' })}>{t('清除插件偏好', 'Clear plugin preferences')}</button>}
+          {(state.storage || state.backgroundAdjustments) && <button onClick={() => setReview({ ...target, action: 'clear' })}>{t('清除插件偏好', 'Clear plugin preferences')}</button>}
         </div>
       </fieldset>
     </>}

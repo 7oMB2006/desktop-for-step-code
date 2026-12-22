@@ -34,7 +34,7 @@ try {
   await page.locator('.compaction-advanced summary').click();
   await page.waitForTimeout(280);
   assert.equal(await page.locator('.compaction-advanced > div').getAttribute('inert'), null);
-  await page.getByRole('checkbox', { name: '同时限制 Token 数量', exact: true }).check(); await saved();
+  await page.getByRole('switch', { name: '同时限制 Token 数量', exact: true }).check(); await saved();
   const cap = page.getByRole('spinbutton', { name: '全局 Token 上限', exact: true });
   await cap.fill('64000'); await cap.press('Enter'); await saved();
   await page.getByRole('combobox', { name: 'step/step-5-preview 设置来源', exact: true }).selectOption('custom'); await saved();
@@ -42,13 +42,14 @@ try {
   await override.fill('75'); await override.press('Enter'); await saved();
   await ratio().fill('85'); await ratio().press('Enter'); await saved();
   assert.equal(await override.inputValue(), '75');
-  await page.getByRole('combobox', { name: '添加模型设置', exact: true }).selectOption('step/step-4');
+  await page.getByRole('button', { name: '添加模型设置', exact: true }).click();
+  await page.getByRole('dialog', { name: '添加模型设置', exact: true }).getByText('step-4', { exact: true }).click();
   assert.equal(await page.locator('[data-model="step/step-4"] .compaction-model-inherited').innerText(), '85%');
   await page.getByRole('combobox', { name: '会话排序', exact: true }).selectOption('updated');
   await page.getByRole('button', { name: '恢复上下文整理默认值', exact: true }).click(); await saved();
   assert.equal(await ratio().inputValue(), '85');
   assert.equal(await page.getByRole('combobox', { name: '会话排序', exact: true }).inputValue(), 'updated');
-  assert.equal(await page.getByRole('checkbox', { name: '同时限制 Token 数量', exact: true }).isChecked(), false);
+  assert.equal(await page.getByRole('switch', { name: '同时限制 Token 数量', exact: true }).isChecked(), false);
   await page.getByRole('button', { name: '外观', exact: true }).click();
   await page.getByRole('button', { name: '通用', exact: true }).click();
   await ratio().waitFor();

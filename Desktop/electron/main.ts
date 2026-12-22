@@ -107,7 +107,7 @@ import { backgroundIntent, backgroundPermission, backgroundScheme, PluginBackgro
   type BackgroundSource } from './plugin-background';
 import { ConversationTiming } from './conversation-timing';
 import { ModelSelections, modelThinkingLevels } from './model-selection';
-import { subagentModelCatalog } from '../src/subagent-role-models';
+import { subagentModelCatalog, subagentModelLevels } from '../src/subagent-role-models';
 import { defaultModelPreference, modelPreference, preferredModel, restoreSelectedModel, savedSessionModel, unavailableModel } from './model-preference';
 import { changeFavoriteModel, modelKey, normalizeFavoriteModels } from '../src/model-favorites';
 import { isStepPreview } from '../src/step-host-catalog';
@@ -219,6 +219,8 @@ import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, migrateWorkspaceI
 import { MAX_PROJECT_SOURCE_FOLDERS, projectSourceFolders } from '../src/project-source-folders';
 import { foldersOutsideCwd, isAvailableSourceFolder, otherProjectUsesPrimary, sourceFolderOnDisk, sourceFoldersInput } from './project-source-folders';
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
+import { prepareSessionMove, recoverSessionMove } from './session-move-files';
+import { QuickCommandStore } from './quick-commands';
 import { changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
@@ -271,6 +273,7 @@ const runtimeSetup = (() => {
   } catch (error) { return { error }; }
 })();
 const residentPatch = runtimeSetup.manifest?.patches?.includes('desktop-resident-executor-v1') === true;
+let moveRecoveryBlocked = false;
 if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || !residentPatch
     || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
   refuseResidentPackage('The task preview requires its isolated Windows runtime');
@@ -692,6 +695,7 @@ async function taskRepositoryGit(worker: SessionRuntime) {
   return task ? taskWorkspaces.diffGit(task) : undefined;
 }
 const preferencesFile = join(app.getPath('userData'), 'preferences.json');
+const quickCommands = new QuickCommandStore(join(app.getPath('userData'), 'quick-commands.json'));
 const firstRun = new FirstRun(app.getPath('userData'));
 const nodePath = join(runtimeRoot, 'node', process.platform === 'win32' ? 'node.exe' : 'node');
 const decodeThemeImage = (bytes: Buffer) => {
@@ -702,7 +706,7 @@ const decodeThemeImage = (bytes: Buffer) => {
 };
 const themePacks = new ThemePacks(join(dataRoot, 'plugins'), decodeThemeImage);
 const customBackground = new CustomBackgroundStore(app.getPath('userData'), decodeThemeImage);
-const pluginBackground = new PluginBackground(() => publishCustomBackground());
+const pluginBackground = new PluginBackground(() => publishCustomBackground(), customBackground);
 let backgroundState: CustomBackgroundState = { ...customBackground.state(), available: false };
 function permitsPluginBackground(kind: 'image' | 'video') {
   const selected = preferences.theme;
@@ -1628,7 +1632,8 @@ const frontendBroker: PluginFrontendBroker = new PluginFrontendBroker(async (bin
 }, (binding, request) => {
   if (request.permission === backgroundPermission) {
     const source = binding.backgroundSource;
-    if (!source || !source.current()) throw new FrontendFailure('UNAVAILABLE');
+    if (!source || source.pluginId !== binding.pluginId || source.instance !== binding.instance
+      || !source.current()) throw new FrontendFailure('UNAVAILABLE');
     const input = backgroundIntent(request.input);
     const presentation = backgroundPresentation(binding.viewId);
     const current = () => presentation && binding.current() && source.current()
@@ -3933,6 +3938,21 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
   }
   if (updateInstalling && !['updateState', 'snapshot', 'systemTheme'].includes(method)) throw new Error('Update installation in progress');
   if (method === 'linkPreview') return linkPreview(args[0]);
+  async function personalRoleContext() {
+    if (!runtimeManifest.patches?.includes('desktop-personal-policy')) return undefined;
+    const worker = runtimes.workers.get(selectedRuntime(surface) ?? '');
+    const rpc = worker?.rpc;
+    const sessionId = worker?.state?.sessionId;
+    const live = () => worker && !selectedDraft(surface) && !readingSelections.has(readingOwner())
+      && worker.id === selectedRuntime(surface) && runtimes.workers.get(worker.id) === worker
+      && worker.status === 'connected' && !worker.mutating && !worker.stopping
+      && worker.rpc === rpc && sessionId && worker.state?.sessionId === sessionId;
+    const summary = live() ? await rpc?.request('get_desktop_summary', {}, 5000).catch(() => undefined) : undefined;
+    const project = (await viewSnapshot(undefined, false)).projectPath ?? undefined;
+    const roleTools = live() && summary?.sessionId === sessionId && Array.isArray(summary?.roleTools)
+      ? summary.roleTools.map(({ name, server }: { name: string; server: string }) => ({ name, server })) : [];
+    return { policyAvailable: true, project, roleTools };
+  }
   switch (method) {
     case 'miniChatState': return miniChat!.state();
     case 'miniChatOpen': {
@@ -5083,6 +5103,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       } finally { restartPending = false; }
     }
     case 'moveSessionToProject': {
+      if (moveRecoveryBlocked) throw new Error('attachment-recovery');
       if (transition || deletingArchived || sessionNavigation.busy || quitting || quitPending)
         throw new Error('Wait for the current workspace operation to finish');
       const id = text(args[0], 200), destination = registeredWorkspace(preferences, text(args[1], 4096));
@@ -5092,6 +5113,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (!destination) throw new Error('Unknown destination project');
       transition = true;
       const sources = [...runtimes.workers.values()].filter(worker => worker.state?.sessionId === id);
+      let finishMove: Awaited<ReturnType<typeof prepareSessionMove>>;
       let prepared: typeof runtimes.active;
       let committed = false;
       let locked = false;
@@ -5147,6 +5169,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         // Validate a new cwd-bound transport before changing the durable association.
         // Permissions and project trust from the source are not carried into it.
         await capabilityService.recover();
+        if (residentPatch) {
+          finishMove = await prepareSessionMove(dataRoot, { file: path, sessionId: id, cwd: target.cwd, destination: canonical },
+            input => admin.request('stage_session_move', input, 60000));
+        }
         prepared = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
           { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
         prepared.mutating = true;
@@ -5184,8 +5210,15 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             else await pluginHosts.attach(prepared);
           }
         } finally {
-          if (locked) for (const worker of sources) worker.mutating = false;
-          transition = false;
+          try { await finishMove?.(committed); }
+          catch {
+            moveRecoveryBlocked = true;
+            if (!committed) throw new Error('attachment-recovery');
+          }
+          finally {
+            if (locked) for (const worker of sources) worker.mutating = false;
+            transition = false;
+          }
         }
       }
     }
@@ -5519,6 +5552,15 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         }
         return true;
       } finally { transition = false; }
+    }
+    case 'quickCommands': {
+      const draft = selectedDraft(surface), worker = draft ? undefined : runtimes.active;
+      const task = worker?.state?.sessionId ? await taskWorkspaces.find(worker.state.sessionId, worker.cwd) : undefined;
+      const project = draft ? draft.workspace : worker
+        ? task ? sessionProject(preferences, worker.state?.sessionId, task.project) : workerProject(worker) : undefined;
+      if (args[0] !== project || draft !== selectedDraft(surface) || !draft && worker !== runtimes.active)
+        throw new Error('Project changed');
+      return quickCommands.request(project && pathKey(project), args[1]);
     }
     case 'projectInstructions': {
       const owner = args[0];
@@ -5935,12 +5977,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const available = runtimeManifest.patches?.includes('desktop-custom-subagents') === true;
       const nameMappingAvailable = available && runtimeManifest.patches?.includes('desktop-subagent-display-names') === true;
       const pluginAuthorityAvailable = available && runtimeManifest.patches?.includes('desktop-plugin-subagent-authority') === true;
-      return { available, nameMappingAvailable, pluginAuthorityAvailable, roles: available ? await admin.request('subagent_definitions') : [] };
+      const personal = available && runtimeManifest.patches?.includes('desktop-personal-policy') ? await personalRoleContext() : undefined;
+      return { available, nameMappingAvailable, pluginAuthorityAvailable, ...personal,
+        roles: available ? await admin.request('subagent_definitions') : [] };
     }
     case 'saveSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
       const current = await viewSnapshot(undefined, false);
-      return admin.request('save_subagent_definition', { input: args[0], models: [...subagentModelCatalog(current.models).keys()] });
+      const models = subagentModelCatalog(current.models);
+      const model = models.get(args[0]?.model);
+      const context = args[0]?.profile === 'selected' ? await personalRoleContext() : undefined;
+      if (args[0]?.profile === 'selected' && !context) throw new Error('Unsupported personal role policy');
+      return admin.request('save_subagent_definition', { input: args[0], models: [...models.keys()],
+        context: context && { ...context, levels: model ? subagentModelLevels(model) : [] } });
     }
     case 'removeSubagentDefinition': {
       if (!runtimeManifest.patches?.includes('desktop-custom-subagents')) throw new Error('Unsupported subagent definitions');
@@ -6453,6 +6502,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             shared: !!account && sharedStepAccount(auth, { ...account, accountId: account.id }),
             invalidate: () => pluginFrontendIpc?.replacement(owner.pluginId),
             clear: () => pluginFrontendIpc!.preferences.clear(owner, current),
+            clearBackground: () => pluginBackground.track(customBackground.clearPluginAdjustments(owner, current)),
           }).then(result => {
             if (input.action !== 'read') frontendBroker.changed(owner.instance, 'permissions-changed');
             return result;
@@ -6566,7 +6616,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         assertCustomBackgroundWritable();
         const patch = validateBackgroundPatch(input.patch);
         if (patch.enabled === false) pluginBackground.clear(state => state.revision === input.pluginRevision);
-        else pluginBackground.update(input.pluginRevision, patch);
+        else await pluginBackground.update(input.pluginRevision, patch);
         return backgroundState;
       }
       return changeCustomBackground(() => customBackground.save(input.patch));
@@ -7055,6 +7105,8 @@ else app.whenReady().then(async () => {
     hookWorkspaceGenerations = restoreHookWorkspaceGenerations(storedGenerations, next.workspaces);
     preferences = next;
   } catch {}
+  try { await recoverSessionMove(dataRoot, preferences.workspaceSessionRedirects); }
+  catch { moveRecoveryBlocked = true; }
   preferences.sessionLabels = normalizeSessionLabels(preferences.sessionLabels);
   startupCheckpoint('network');
   preferences.autoGenerateSessionTitles = preferences.autoGenerateSessionTitles !== false;

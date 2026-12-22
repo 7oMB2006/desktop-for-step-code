@@ -607,8 +607,8 @@ test('actual frontend launcher rechecks replacement, renderer, and conversation 
     const target = { pluginId: 'sample', instance: 'installation', fingerprint: 'verified',
       plugin: 'Sample', entry: { id: request.entry, title: 'Workbench' } };
     const pluginBackground = new PluginBackground(() => {});
-    pluginBackground.set({ pluginId: target.pluginId, current: () => true, claim: () => assert.fail('Unexpected offer claim') },
-      'Sample background', { size: 1, async dispose() {} }, DEFAULT_BACKGROUND_OPTIONS);
+    pluginBackground.set({ pluginId: target.pluginId, instance: target.instance, current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, digest: 'a'.repeat(64), async dispose() {} }, DEFAULT_BACKGROUND_OPTIONS);
     let release!: (value: typeof target) => void;
     const verified = new Promise<typeof target>(resolve => { release = resolve; });
     const window = { webContents: { id: 1 }, isDestroyed: () => false }, sidebar = {};
@@ -1179,8 +1179,8 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     const backgroundCleanupStarted = new Promise<void>(resolve => { startBackground = resolve; });
     const backgroundCleanup = new Promise<void>(resolve => { finishBackground = resolve; });
     const pluginBackground = new PluginBackground(() => {});
-    pluginBackground.set({ pluginId: 'sample', current: () => true, claim: () => assert.fail('Unexpected offer claim') },
-      'Sample background', { size: 1, async dispose() {
+    pluginBackground.set({ pluginId: 'sample', instance: 'installation', current: () => true, claim: () => assert.fail('Unexpected offer claim') },
+      'Sample background', { size: 1, digest: 'a'.repeat(64), async dispose() {
         events.push('background-cleanup-started');
         startBackground();
         await backgroundCleanup;

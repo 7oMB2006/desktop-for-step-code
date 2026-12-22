@@ -407,6 +407,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   openDeviceStorageFolder(id: import('./device-storage').DeviceStorageFolderId): Promise<import('./device-storage').DeviceStorageFolderResult>;
   saveMcp(name: string, config: McpServer | null, secrets?: Record<string, string>): Promise<void>;
   preferences(patch: Partial<Preferences> & { modelFavorite?: import('./model-favorites').ModelFavoriteChange }): Promise<Preferences>;
+  quickCommands(project?: string, update?: import('./quick-commands').QuickList): Promise<import('./quick-commands').QuickList>;
   images(): Promise<Content[]>;
   chooseAttachments(): Promise<ComposerAttachment[]>;
   importFile(file: File): Promise<ComposerAttachment>;

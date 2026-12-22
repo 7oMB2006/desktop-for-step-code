@@ -858,6 +858,23 @@ Settings use one centered, fixed-size secondary window: 1060 by 740 pixels, boun
 
 Adding a provider opens an in-place picker beside the saved providers. Brand tiles use local marks and collapse to one column as the available content width narrows. A brand with multiple connections stays in place and unfolds full-width connection rows beneath its tile row. Show the credential source and distinguish pay-as-you-go access from subscriptions. Height, opacity and the shared chevron use the same 240ms cubic transition, with an instant reduced-motion fallback. Choosing a preset opens an unsaved draft in the existing provider form, with an empty key and unchanged model selection. Creating a custom provider remains available in the picker. Returning restores the relevant brand or the Add provider button; unsaved edits still require explicit discard.
 
+Use switches for one or a few independent on/off settings, such as enabling a
+role. Reserve checkboxes for selecting items from a set, such as allowed tools.
+Reuse `SettingsModelPicker` for model selection and the `ModelEffortPicker`
+slider for reasoning effort instead of generic dropdowns.
+
+In the settings model picker, place routing policies first, then dedicated
+services, then the shared `ModelPickerList` groups. Omit the policy heading
+for a single choice. Separate the special groups with spacing, not rules,
+and hide them during model search. Preserve the shared list's favorites,
+provider dividers, selected-row background and keyboard navigation.
+
+Only the leading icons carry policy colors: use `--primary` for following
+the default or inheriting the conversation model, `--danger` for Off and
+`--muted` for keeping previous settings or choosing a dedicated service.
+Keep labels neutral. The trailing check always uses `--primary` to indicate
+selection, including when Off is selected.
+
 Migration Center keeps the Settings rail and opens with the source picker.
 Sources reuse the provider tiles and single-column breakpoint. A source opens
 its scan and review in the same pane under a breadcrumb; returning restores

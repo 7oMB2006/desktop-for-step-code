@@ -133,8 +133,8 @@ function fixture(flags: Flags = {}, enabled = false) {
 test('actual main applies plugin Appearance edits in memory without changing the saved background', async () => {
   const f = fixture({}, true);
   const before = f.stored();
-  const revision = f.pluginBackground.set({ pluginId: 'fixture', current: () => true, claim: () => { throw new Error('unexpected'); } },
-    'Plugin background', { size: 1, dispose: async () => {} }, DEFAULT_BACKGROUND_OPTIONS);
+  const revision = f.pluginBackground.set({ pluginId: 'fixture', instance: 'one', current: () => true, claim: () => { throw new Error('unexpected'); } },
+    'Plugin background', { size: 1, digest: 'a'.repeat(64), dispose: async () => {} }, DEFAULT_BACKGROUND_OPTIONS);
   const changed = await f.invoke('customBackgroundSave', { pluginRevision: revision, patch: { zoom: 125 } });
   assert.equal(changed.plugin.options.zoom, 125);
   assert.deepEqual(f.stored(), before);

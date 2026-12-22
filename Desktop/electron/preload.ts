@@ -110,6 +110,7 @@ const bridge: DesktopBridge = {
   externalConnectorState: () => invoke('externalConnectorState'),
   externalConnectorAction: action => invoke('externalConnectorAction', action),
   projectInstructions: owner => invoke('projectInstructions', owner),
+  quickCommands: (project, update) => invoke('quickCommands', project, update),
   finishFirstRun: outcome => invoke('finishFirstRun', outcome),
   btwAsk: input => invoke('btwAsk', input),
   btwCancel: input => invoke('btwCancel', input),

@@ -131,7 +131,9 @@ try {
   await page.waitForTimeout(450);
   assert.ok(still.equals(await canvasPixels(canvas)), 'Motion-off must remain stable');
   await foreground.evaluate(e => e.remove());
-  await page.getByRole('button', { name: '账户设置', exact: true }).click();
+  const sidebar = page.getByRole('button', { name: '侧栏', exact: true });
+  if (await sidebar.getAttribute('aria-expanded') === 'false') await sidebar.click();
+  await page.locator('.sidebar-settings').click();
   await page.getByRole('button', { name: '外观', exact: true }).click();
   await page.getByLabel('星海动态背景').check();
   await page.locator('.settings-dialog > header').getByRole('button', { name: /^(?:Close|\u5173\u95ed)$/u }).click();

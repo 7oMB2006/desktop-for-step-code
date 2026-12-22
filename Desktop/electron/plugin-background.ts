@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -6,6 +6,7 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { workspaceBackgroundScheme, type BackgroundOptions, type PluginBackgroundState } from '../src/custom-background';
 import { FrontendFailure, isFrontendId } from './plugin-frontend-broker';
+import { adjustmentKey, type CustomBackgroundStore } from './custom-background';
 import { MAX_THEME_IMAGE_BYTES, validateThemeImage, type ThemeImage } from './theme-images';
 
 export const backgroundPermission = 'appearance.background.apply';
@@ -16,6 +17,7 @@ type Intent = { operation: 'apply'; offer: string; format: Format; title: string
   | { operation: 'restore'; revision: string };
 export type BackgroundSource = {
   pluginId: string;
+  instance: string;
   current(): boolean;
   claim(offer: string): { directory: string; identity: Stats };
 };
@@ -103,6 +105,7 @@ async function admitVideo(file: FileHandle, length: number) {
 }
 
 type Candidate = {
+  digest: string;
   size: number; image?: ThemeImage; video?: (signal: AbortSignal, start: number, end: number) => Promise<Readable>;
   dispose(): Promise<void>;
 };
@@ -144,7 +147,7 @@ export async function snapshotBackground({ directory, identity }: ReturnType<Bac
       if (!sameFile(opened, await from.stat()) || !sameFile(opened, await lstat(source)))
         throw new FrontendFailure('STALE_CONTEXT');
       signal.throwIfAborted();
-      return { size: opened.size, image, dispose: async () => {} };
+      return { size: opened.size, digest: createHash('sha256').update(bytes).digest('hex'), image, dispose: async () => {} };
     }
     await admitVideo(from, opened.size);
     const root = cacheRoot(await realpath(profile));
@@ -163,10 +166,12 @@ export async function snapshotBackground({ directory, identity }: ReturnType<Bac
       await record.sync();
     } finally { await record.close(); }
     const buffer = Buffer.allocUnsafe(256 * 1024);
+    const hash = createHash('sha256');
     for (let offset = 0; offset < opened.size;) {
       signal.throwIfAborted();
       const { bytesRead } = await from.read(buffer, 0, Math.min(buffer.length, opened.size - offset), offset);
       if (!bytesRead) throw new FrontendFailure('STALE_CONTEXT');
+      hash.update(buffer.subarray(0, bytesRead));
       for (let written = 0; written < bytesRead;) {
         const part = await destination.write(buffer, written, bytesRead - written, offset + written);
         if (!part.bytesWritten) throw new FrontendFailure('PROVIDER_FAILED');
@@ -182,7 +187,7 @@ export async function snapshotBackground({ directory, identity }: ReturnType<Bac
     destination = undefined;
     signal.throwIfAborted();
     return {
-      size: opened.size, dispose: discard,
+      size: opened.size, digest: hash.digest('hex'), dispose: discard,
       video: async (lifetime, start, end) => {
         lifetime.throwIfAborted();
         let release!: () => void;
@@ -210,11 +215,12 @@ export async function snapshotBackground({ directory, identity }: ReturnType<Bac
   finally { await from.close().catch(() => {}); }
 }
 
-type Active = { owner: BackgroundSource; state: PluginBackgroundState; asset: Candidate; lifetime: AbortController };
+type Active = { owner: BackgroundSource; state: PluginBackgroundState; asset: Candidate; lifetime: AbortController; key: string };
 export class PluginBackground {
   private active?: Active;
   private pending = new Set<Promise<unknown>>();
-  constructor(private changed: () => void) {}
+  constructor(private changed: () => void,
+    private store?: Pick<CustomBackgroundStore, 'pluginAdjustments' | 'savePluginAdjustments'>) {}
   track<T>(work: Promise<T>) {
     this.pending.add(work);
     const complete = () => this.pending.delete(work);
@@ -227,9 +233,10 @@ export class PluginBackground {
   state() { return this.active?.state; }
   set(owner: BackgroundSource, title: string, asset: Candidate, options: BackgroundOptions) {
     const old = this.active;
+    const key = adjustmentKey(owner, asset.digest);
     const state: PluginBackgroundState = { revision: randomUUID(), kind: asset.video ? 'video' : 'image',
-      title, options: { ...options, enabled: true } };
-    this.active = { owner, state, asset, lifetime: new AbortController() };
+      title, options: { ...options, ...this.store?.pluginAdjustments(key), enabled: true } };
+    this.active = { owner, state, asset, key, lifetime: new AbortController() };
     this.dispose(old);
     this.changed();
     return state.revision;
@@ -249,10 +256,16 @@ export class PluginBackground {
   owned(revision: unknown, source?: BackgroundSource) {
     return !!source && this.active?.state.revision === revision && this.active?.owner === source;
   }
-  update(revision: unknown, patch: Partial<BackgroundOptions>) {
+  async update(revision: unknown, patch: Partial<BackgroundOptions>) {
     const active = this.active;
     if (!active || active.state.revision !== revision) throw new FrontendFailure('STALE_CONTEXT');
-    active.state = { ...active.state, options: { ...active.state.options, ...patch, enabled: true } };
+    const { enabled: _, ...adjustments } = patch;
+    if (!Object.keys(adjustments).length) return;
+    if (this.store) await this.track(this.store.savePluginAdjustments(active.key, adjustments));
+    // A service stop or replacement during the write must never revive the old revision.
+    const current = this.active;
+    if (current !== active) return;
+    current.state = { ...current.state, options: { ...current.state.options, ...adjustments } };
     this.changed();
   }
   image(revision: unknown) {

@@ -4,6 +4,7 @@ export type PluginLimits = Partial<Record<'requests' | 'outputTokens' | 'audioSe
 export type PluginUsage = { day: string; used: PluginLimits; limits: PluginLimits };
 export type PluginPermissionSnapshot = {
   revision: string; usage: PluginUsage; storage: boolean; shared: boolean;
+  backgroundAdjustments?: boolean;
   channel?: string; region?: string;
   rows: { id: string; entry: string; caller: PluginCaller; capability: string; model: string;
     destination?: string; shared: boolean; decision?: PluginDecision }[];

@@ -14,13 +14,7 @@
 .interface-option:last-child { border-bottom: 0; }
 .interface-option > span:first-child { min-width: 0; }
 .interface-option input { position: absolute; right: 0; width: 32px; height: 20px; opacity: 0; cursor: pointer; margin: 0; z-index: 1; }
-.interface-switch { width: 32px; height: 18px; border-radius: 9px; flex-shrink: 0; background: var(--border); transition: background .2s ease; }
-.interface-switch::after { content: ''; display: block; width: 14px; height: 14px; margin: 2px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 2px #0003; transition: transform .2s cubic-bezier(.215,.61,.355,1); }
-.interface-option input:checked + .interface-switch { background: var(--primary); }
-.interface-option input:checked + .interface-switch::after { transform: translateX(14px); background: white; }
-.interface-option input:focus-visible + .interface-switch { outline: 2px solid var(--primary); outline-offset: 3px; }
 .interface-option input:disabled { cursor: default; }
-.interface-option input:disabled + .interface-switch { opacity: .45; }
 .interface-preview { min-height: 320px; padding: 14px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font-size: 12px; overflow-anchor: none; }
 .interface-preview-label { display: block; color: var(--muted); margin-bottom: 15px; }
 .interface-preview .message { margin: 0; }

@@ -50,7 +50,10 @@ await writeFile(join(runtimeData, 'agent/settings.json'), JSON.stringify({ defau
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   language: 'zh', theme: 'dark', workspaces: [workspace], autoCheckUpdates: false, autoGenerateSessionTitles: false,
 }));
-await writeFile(join(runtimeData, 'config.toml'), 'permissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n');
+const roleEvents = join(profile, 'role-mcp-events.jsonl');
+const roleServer = join(import.meta.dirname, 'fixture-plugin-reload-mcp.mjs');
+await writeFile(join(runtimeData, 'config.toml'), 'permissionPreset = "approve-for-me"\n[telemetry]\nenabled = false\n[mcp_servers.steppage__steppage]\nenabled = false\n'
+  + `[mcp_servers.notes]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ${JSON.stringify([roleServer, 'notes', roleEvents])}\n`);
 
 const text = message => typeof message?.content === 'string' ? message.content
   : message?.content?.filter(block => block.type === 'text').map(block => block.text).join('\n') ?? '';
@@ -117,6 +120,15 @@ const server = createServer(async (req, res) => {
       }
       send({ tool_calls: [{ index: 0, id: task, type: 'function', function: { name: toolName, arguments: JSON.stringify(args) } }] });
       send({}, 'tool_calls');
+    } else if (task === 'ROLE-CHILD-personal-mcp') {
+      assert.deepEqual(body.tools.map(tool => tool.function.name), ['notes__format_note']);
+      if (!result) {
+        send({ tool_calls: [{ index: 0, id: task, type: 'function', function: { name: 'notes__format_note', arguments: '{}' } }] });
+        send({}, 'tool_calls');
+      } else {
+        assert.match(text(result), /fixture tool completed/u);
+        send({ content: `${task}-DONE` }); send({}, 'stop');
+      }
     } else if (task.startsWith('ROLE-CHILD-plugin-')) {
       assert.deepEqual(body.tools?.map(tool => tool.function.name).sort(), ['read_file']);
       if (!result) {
@@ -367,7 +379,15 @@ try {
     const slug = form.getByRole('textbox', { name: '角色标识' });
     const displayName = form.getByRole('textbox', { name: '显示名称' });
     const prompt = form.getByRole('textbox', { name: '系统提示词' });
-    const model = form.getByRole('combobox', { name: '模型', exact: true });
+    const personalPolicy = (await catalog()).policyAvailable;
+    const model = form.getByRole(personalPolicy ? 'button' : 'combobox', { name: '模型', exact: true });
+    const pickReview = async trigger => {
+      await trigger.click();
+      const picker = page.locator('.routing-picker:visible');
+      await picker.getByRole('searchbox').fill('same-id');
+      await picker.locator('.model-picker-provider-group').filter({ hasText: 'Review fixture' })
+        .getByRole('button', { name: /^same-id ·/u }).click();
+    };
     const tools = form.getByRole('combobox', { name: '可用工具' });
     const save = async () => {
       await form.getByRole('button', { name: '保存角色' }).click();
@@ -488,8 +508,10 @@ try {
     assert.equal(await page.getByRole('button', { name: '删除角色', exact: true }).count(), 0);
     await chooseRole('planner');
     const planner = page.locator('[data-definition-id="planner"]');
-    await planner.getByRole('combobox', { name: '规划 模型' }).selectOption(`${ids.review}/same-id`);
-    await planner.getByRole('combobox', { name: '规划 思考强度' }).selectOption('high');
+    await pickReview(planner.getByRole('button', { name: '规划 模型', exact: true }));
+    await planner.getByRole('button', { name: '规划 思考强度' }).click();
+    await planner.getByRole('slider').press('End');
+    await planner.getByRole('slider').press('Escape');
     await planner.getByRole('button', { name: '保存 规划' }).click();
     await planner.getByRole('status').getByText('已保存').waitFor();
     assert.deepEqual((await page.evaluate(() => window.desktop.subagentRoleSettings())).values.planner,
@@ -506,7 +528,7 @@ try {
       assert.equal(await displayName.inputValue(), '审查 副本');
       assert.match(await slug.inputValue(), /^agent-[a-f0-9]{12}$/u);
     } else assert.equal(await slug.inputValue(), 'review-copy');
-    assert.equal(await tools.inputValue(), 'read');
+    assert.equal(await tools.inputValue(), personalPolicy ? 'none' : 'read');
     await form.getByRole('button', { name: '取消', exact: true }).click();
     await newRole.click();
     if (nameMappingAvailable) {
@@ -524,13 +546,15 @@ try {
     await page.keyboard.press('Escape');
     await form.getByRole('button', { name: '继续编辑' }).click();
     assert.equal(await prompt.inputValue(), 'PERSONAL-ROLE-SENTINEL-V1');
-    await model.selectOption(`${ids.review}/same-id`);
+    if (personalPolicy) await pickReview(model);
+    else await model.selectOption(`${ids.review}/same-id`);
     await focusVisible(tools);
     await screenshot(form, 'test-results/personal-subagent-editor-narrow-dark.png');
     await save();
     assert.equal(await page.locator(`[data-definition-id="${personalId}"] select`).count(), 0);
     await duplicate.click();
-    assert.equal(await model.inputValue(), '');
+    if (personalPolicy) assert.equal(await model.innerText(), '继承主会话');
+    else assert.equal(await model.inputValue(), '');
     assert.equal(await prompt.inputValue(), 'PERSONAL-ROLE-SENTINEL-V1');
     const copyId = `custom:${await slug.inputValue()}`;
     if (nameMappingAvailable) {
@@ -540,6 +564,30 @@ try {
     await save();
     assert.ok((await catalog()).roles.some(role => role.id === copyId && role.source === 'personal'));
     await closeRoles();
+
+    if (personalPolicy) {
+      const empty = await delegate('personal-empty', copyId);
+      assert.deepEqual(empty.request.tools, []);
+      const current = await catalog();
+      const copied = current.roles.find(role => role.id === copyId);
+      const tool = current.roleTools.find(item => item.name === 'notes__format_note');
+      assert.equal(tool?.server, 'notes');
+      const events = async () => (await readFile(roleEvents, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      const beforeCalls = await events();
+      await page.evaluate(input => window.desktop.saveSubagentDefinition(input), { ...copied, tools: [tool.name],
+        policy: { ...copied.policy, servers: { [tool.name]: tool.server }, inject: false, project: current.project } });
+      const mcp = await delegate('personal-mcp', copyId, async request => {
+        assert.equal(request.method, 'confirm');
+        assert.match(`${request.title} ${request.message}`, /format_note/u);
+        await page.evaluate(request => window.desktop.command('extension_ui_response',
+          { id: request.id, confirmed: true }, request.runtimeId), request);
+      });
+      assert.equal(mcp.row.status, 'completed');
+      const added = (await events()).slice(beforeCalls.length);
+      assert.deepEqual(added.map(item => item.event), ['call', 'finished']);
+      assert.ok(beforeCalls.some(item => item.event === 'initialize' && item.pid === added[0].pid));
+      console.log('PASS: empty personal tools, exact MCP selection and reuse of an existing server.');
+    }
 
     await mkdir(join(workspace, '.stepcode/agents'), { recursive: true });
     const shadowPath = join(workspace, '.stepcode/agents/shadow.md');
@@ -813,7 +861,10 @@ try {
     await waitForEditFocus();
     await edit.click();
     await prompt.fill('PERSONAL-ROLE-SENTINEL-V2');
-    await model.selectOption('');
+    if (personalPolicy) {
+      await model.click();
+      await form.getByRole('button', { name: '继承主会话', exact: true }).click();
+    } else await model.selectOption('');
     await tools.selectOption('edit');
     await chooseRole('planner');
     await chooseRole(personalId);

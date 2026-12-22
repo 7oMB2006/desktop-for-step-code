@@ -3,11 +3,13 @@ import { _electron as electron } from 'playwright';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp } from './test-profile.mjs';
 import { queueFixture } from './queue-demo-fixture.mjs';
 import { captureAccount as captureWindow } from './account-capture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
+import { waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-quick-')));
 const fixture = await queueFixture(profile);
@@ -26,14 +28,21 @@ try {
     args: [...(process.env.DESKTOP_VERIFY_EXE ? [] : [resolve('.')]), '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding'], timeout: 60000,
     env: { ...process.env, DESKTOP_TEST_USER_DATA: profile } });
-  const page = await app.firstWindow();
+  let page;
+  const deadline = AbortSignal.timeout(60000);
+  while (!page) {
+    page = app.windows().find(candidate => candidate.url().endsWith('/renderer/index.html'));
+    if (!page) await delay(50, undefined, { signal: deadline });
+  }
   page.setDefaultTimeout(10000);
-  await page.waitForURL('**/renderer/index.html');
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.evaluate(() => window.desktop.finishFirstRun('skipped'));
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  await page.reload();
+  await waitForNewSessionButton(page);
+  await page.locator('.new-chat').click();
+  await waitForSessionFixtureSnapshot(page, value => value.draftId && value.preferences.workspace === fixture.workspace,
+    'the project draft');
   const home = page.locator('.quick-home');
   const more = home.getByRole('button', { name: '查看全部快捷指令', exact: true });
   const dialog = page.locator('.quick-dialog');
@@ -44,7 +53,7 @@ try {
   await resize(1180);
   assert.equal(await home.locator('[draggable=true]').count(), 3);
   assert.doesNotMatch(await page.locator('.new-session').innerText(), /账户设置|独立工作区/);
-  assert.equal(await page.getByRole('checkbox', { name: '独立工作区' }).count(), 0);
+  await page.getByRole('switch', { name: '独立工作区', exact: true }).waitFor();
   assert.equal(await page.locator('.composer-tools [aria-label="快捷指令"]').count(), 0);
   const greeting = () => page.waitForFunction(() => {
     const heading = document.querySelector('.new-session h1');

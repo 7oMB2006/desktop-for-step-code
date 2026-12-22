@@ -292,7 +292,7 @@ try {
   await page.locator('.new-chat').click();
   const draft = await waitForSessionFixtureSnapshot(page, value => value.draftId && value.preferences.workspace === project,
     'a new draft under the registered project');
-  const checkbox = page.getByRole('checkbox', { name: 'Isolated worktree', exact: true });
+  const checkbox = page.getByRole('switch', { name: 'Isolated worktree', exact: true });
   await checkbox.and(page.locator('input:enabled:not(:checked)')).waitFor();
   await checkbox.click();
   await waitForSessionFixtureSnapshot(page, value => value.draftId === draft.draftId && value.draftTaskWorkspace === true,

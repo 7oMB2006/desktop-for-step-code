@@ -722,6 +722,12 @@ details[open] > summary > .disclosure-chevron { transform: rotate(0); }
   padding: 8px var(--conversation-gutter) 8px;
   transition: max-width .32s cubic-bezier(.25, .46, .45, .94);
 }
+.composer-worktree {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
+  padding: 5px; color: var(--muted); font-size: 12px; line-height: 1.5;
+}
+.composer-worktree label { display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
+.composer-worktree span { flex: 1 1 280px; }
 .composer-wrap::before, .btw-compose::before {
   content: ''; position: absolute; left: 0; right: 0; top: -72px; height: 72px;
   background: linear-gradient(to bottom, transparent, var(--bg)); pointer-events: none;

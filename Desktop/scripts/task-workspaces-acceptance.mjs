@@ -282,7 +282,7 @@ const wait = async (condition, label) => {
   assert.fail(`Timed out waiting for ${label}`);
 };
 const state = (page, predicate, label) => waitForSessionFixtureSnapshot(page, predicate, label);
-const checkbox = page => page.getByRole('checkbox', { name: '独立工作区', exact: true });
+const checkbox = page => page.locator('.composer-wrap').getByRole('switch', { name: '独立工作区', exact: true });
 // A host snapshot can reflect the selection before its IPC response is painted.
 const worktreeChoice = (page, checked) => checkbox(page)
   .and(page.locator(`input:enabled${checked ? ':checked' : ':not(:checked)'}`)).waitFor({ timeout: 30000 });

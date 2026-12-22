@@ -2979,6 +2979,7 @@ function App() {
     setRightPanel('review');
   };
   const taskWorkspaceSessionId = data.state?.sessionId;
+  const taskWorkspaceDraftId = data.draftId;
   const openProject = () => { setRemoteOpen(false); setPluginsOpen(false); setUtilityView(null); setScheduledOpen(false); return applySnapshot(() => bridge!.chooseSessionProject()); };
   const repairProject = async (path: string) => {
     if (loading) return;
@@ -3772,6 +3773,20 @@ function App() {
           {navigationTarget && Boolean(navigationInput?.quotes.length || navigationInput?.attachments.length) && <span>
             {t(`此草稿包含 ${navigationInput?.quotes.length ?? 0} 条引用及 ${navigationInput?.attachments.length ?? 0} 个附件`,
               `Draft includes ${navigationInput?.quotes.length ?? 0} quotes and ${navigationInput?.attachments.length ?? 0} attachments`)}</span>}
+        </div>}
+        {!navigationTarget && !savedReading && !isMini && bridge && taskWorkspaceDraftId &&
+          data.draftTaskWorkspace !== undefined && <div className="composer-worktree">
+          <label><input type="checkbox" role="switch" checked={data.draftTaskWorkspace}
+            disabled={loading || preparingFirstSend}
+            aria-describedby={data.draftTaskWorkspace ? 'composer-worktree-note' : undefined}
+            onChange={event => {
+              const isolated = event.currentTarget.checked;
+              void applySnapshot(() => bridge.setDraftTaskWorkspace(taskWorkspaceDraftId, isolated));
+            }}/>{t('独立工作区', 'Isolated worktree')}</label>
+          {data.draftTaskWorkspace && <span id="composer-worktree-note" role="status">
+            {t('发送时从当前提交创建独立工作区，未提交的改动不会带入。工具访问权限不变。',
+              'Sending creates a worktree from the current commit without uncommitted changes. Tool permissions stay the same.')}
+          </span>}
         </div>}
         {!navigationTarget && <ComposerContextBar queued={queuedMessages.length > 0}>
         <span className="composer-prepare-announcement" role="status">{preparingFirstSend ? preparationLabel : ''}</span>

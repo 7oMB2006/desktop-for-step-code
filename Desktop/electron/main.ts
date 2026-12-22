@@ -146,8 +146,8 @@ import { repositoryStatusForWorkbench, untrackedChildren } from './repository-st
 import { GitWorkbenchService } from './git-workbench';
 import { gitHistory, gitHistoryCommit } from './git-history';
 import { readGitGuidance } from './git-guidance';
-import { gitTemplatesFor, normalizeGitPreferences, parseGitTemplates } from '../src/git-preferences';
-import { gitTemplateToolEnvironment } from './git-template-tool';
+import { normalizeGitPreferences, parseGitTemplates } from '../src/git-preferences';
+import { sessionGitTemplates } from './git-template-tool';
 import { sessionSummary } from './session-summary';
 import { submittedInputContent } from '../src/template-input';
 import { clmSnapshot } from './clm';
@@ -1016,6 +1016,10 @@ const authEnvironment = () => {
     ...keylessEnvironment(appliedAuthData, app.isPackaged ? join(process.resourcesPath, 'runtime-adapters/keyless-fetch.cjs') : join(__dirname, 'keyless-fetch.cjs')),
   };
 };
+// New worktrees receive a session ID only after launch. Use the verified owner at the call site.
+const sessionEnvironment = (cwd: string, owner?: string | null) => ({
+  ...authEnvironment(), ...sessionGitTemplates(preferences, cwd, owner),
+});
 const searchWeb = createWebSearch(providerFetch, nativeStepSearch(nodePath, join(runtimeRoot, 'native-step-search.mjs'),
   join(runtimeRoot, 'step/dist/bundle/index.js'), dataRoot, () => ({ ...network.environment(env), DFSC_WEB_SEARCH_ROUTING: undefined })));
 const webSearchRuntimeReady = () => runtimeManifest.patches?.includes('desktop-web-search') === true;
@@ -1420,12 +1424,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
     if (preparingExternal) externalPreparing.add(worker);
     usageEstimates.attach(worker);
     const launch = collaboration.attach(worker);
-    const gitProject = pathKey(worker.cwd);
-    const templates = gitTemplateToolEnvironment({
-      templates: gitTemplatesFor(preferences.git, gitProject),
-      project: preferences.workspaceNames?.[gitProject] ?? basename(worker.cwd),
-    });
-    return { ...launch, env: { ...launch.env, ...templates,
+    return { ...launch, env: { ...launch.env,
       DFSC_WEB_SEARCH_ROUTING: '1',
       DESKTOP_WEB_SEARCH_READY: webSearchReady() ? '1' : '0',
       DFSC_HOOK_BRIDGE_V1: hookExecutionAvailable ? '1' : '0',
@@ -1640,7 +1639,7 @@ const pluginUpdates = new PluginUpdateCoordinator({
   external: worker => externallyOwned(worker),
   remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
-  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
+  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(lease.worker.cwd, workerProject(lease.worker))),
   refreshed: async () => {
     await refreshThemePacks();
     emit({ type: 'desktop_plugin_catalog_changed' });
@@ -1661,7 +1660,7 @@ const pluginRemovals = new PluginUpdateCoordinator<PluginRemovalRequest>({
   external: worker => externallyOwned(worker),
   remote: remoteMaintenance,
   canRestore: () => capabilityService.runtimeAvailable,
-  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment()),
+  restore: lease => runtimes.restoreAfterUpdate(lease, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(lease.worker.cwd, workerProject(lease.worker))),
   refreshed: async () => {
     await refreshThemePacks();
     emit({ type: 'desktop_plugin_catalog_changed' });
@@ -2875,7 +2874,7 @@ const launchCronRecovery = async (plan: CronRecoveryPlan, authorized: () => bool
   if (settingsMutation) throw new Error('capability:busy');
   // Recovery is explicitly confirmed and starts gated, without changing the viewed chat.
   const worker = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), plan.workspace,
-    { ...authEnvironment(), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
+    { ...sessionEnvironment(plan.workspace, sessionProject(preferences, plan.sessionId, plan.workspace)), DESKTOP_CRON_RECOVERY: '1', STEP_PERMISSION_PRESET: 'ask' }, { id: plan.sessionId, path: plan.sessionPath });
   const rpc = worker.rpc;
   let activated = false;
   try {
@@ -3454,7 +3453,7 @@ async function prepareRemoteWorker(sessionId: string | undefined, workspace: str
     // Cold/new remote hosts start in Ask; project trust remains a separate local decision.
     // Preserve the exact granted spelling after verifying its canonical identity.
     const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
-    const environment = { ...authEnvironment(), ...movedSessionEnvironment() };
+    const environment = { ...sessionEnvironment(cwd, sessionProject(preferences, sessionId, saved?.workspacePath ?? cwd)), ...movedSessionEnvironment() };
     const worker = sessionId && sessionPath
       ? await runtimes.prepareSaved(nodePath, entry, cwd, environment, { id: sessionId, path: sessionPath }, false, mobileProposal)
       : await runtimes.prepare(nodePath, entry, cwd, environment, undefined, undefined, false, undefined, mobileProposal);
@@ -3650,7 +3649,7 @@ async function performProviderSettings(commitSensitive?: () => Promise<void>, re
   }
   for (const worker of workers) {
     const oldTransport = worker.rpc;
-    await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), authEnvironment(),
+    await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), sessionEnvironment(worker.cwd, workerProject(worker)),
       { allowUnavailableModel: true });
     previousCatalogVersions.delete(oldTransport);
     if (worker.pendingModel && !worker.models.some(m => m.provider === worker.pendingModel?.model.provider && m.id === worker.pendingModel?.model.id))
@@ -3785,7 +3784,7 @@ async function startTaskWorker(task: TaskWorkspace, history?: { id: string; file
   // identity check would turn a rejected directory into a new valid cwd.
   signal?.throwIfAborted();
   const worker = await runtimes.prepare(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), task.path,
-    authEnvironment(), history?.file, undefined, true, history ? { sessionId: history.id, workspace: task, signal } : { candidate: task, signal });
+    sessionEnvironment(task.path, project), history?.file, undefined, true, history ? { sessionId: history.id, workspace: task, signal } : { candidate: task, signal });
   try {
     if (!worker.state?.sessionId || history && (worker.state.sessionId !== history.id || !taskHookWorkspaces.current(worker))
       || pathKey(worker.cwd) !== pathKey(task.path))
@@ -3846,7 +3845,7 @@ async function prepareSession(id: string, signal: AbortSignal): ReturnType<typeo
     if (!opening) {
       opening = (task ? startTaskWorker(task, { id, file: target.path }, signal)
         : runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
+          { ...sessionEnvironment(canonical, sessionProject(preferences, id, target.workspacePath ?? canonical)), ...(preferences.workspaceSessionRedirects?.[id] ? movedSessionEnvironment() : {}) },
           { id, path: target.path }, true))
         .then(async worker => {
           if (worker.state?.sessionId !== id) { await runtimes.remove(worker); throw new Error('Session history identity changed'); }
@@ -3891,7 +3890,7 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
     status = 'connecting';
     if (!task) await capabilityService.recover();
     const entry = join(runtimeRoot, 'step/dist/bundle/step.js');
-    const environment = { ...authEnvironment(), ...(resetPermission ? movedSessionEnvironment() : {}) };
+    const environment = { ...sessionEnvironment(canonical, project), ...(resetPermission ? movedSessionEnvironment() : {}) };
     if (linked) {
       if (!project || sessionPath || surface !== 'main' || isPrivateSourceFolder(canonical) || pathKey(canonical) !== pathKey(linked.path))
         throw new Error('Invalid worktree selection');
@@ -5585,7 +5584,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
               const validatePaused = () => { validate(true, true); runtimes.assertUpdateRestorable(worker); };
               validatePaused();
               await runtimes.refresh(worker, nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), {
-                ...authEnvironment(), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
+                ...sessionEnvironment(worker.cwd, workerProject(worker)), ...(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId] ? movedSessionEnvironment() : {}),
               }, { manualRestart: { approval, validate: validatePaused } });
               restored = true;
             } finally {
@@ -5671,7 +5670,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         // Permissions and project trust from the source are not carried into it.
         await capabilityService.recover();
         prepared = await runtimes.prepareSaved(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), canonical,
-          { ...authEnvironment(), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
+          { ...sessionEnvironment(canonical, destination), ...movedSessionEnvironment(), DESKTOP_DEFER_MODEL_READY: '1' }, { id, path });
         prepared.mutating = true;
         if (prepared.state?.sessionId !== id || prepared.permissionPreset !== 'ask')
           throw new Error('Could not verify the destination conversation and approval policy');
@@ -5820,7 +5819,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         copyPath = await managedSessionFile(join(dataRoot, 'sessions'), copy.path);
         if (!copy.id || copy.id === target.id || source?.leafId && copy.sourceLeafId !== source.leafId) throw new Error('Session history changed; try again');
         await capabilityService.recover();
-        const worker = await runtimes.open(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd, authEnvironment(),
+        const worker = await runtimes.open(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), cwd, sessionEnvironment(cwd, target.workspacePath),
           copyPath, { kind: 'open-copy', sessionId: copy.id, permissionPreset: source?.permissionPreset, name });
         copyOpened = true;
         await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);
@@ -5877,7 +5876,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           copyPath = written;
         }
         if (source.rpc !== sourceRpc || source.status !== 'connected') throw new Error('Source runtime stopped during branching');
-        const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, authEnvironment(),
+        const worker = await (surface === 'mini' ? runtimes.prepare.bind(runtimes) : runtimes.open.bind(runtimes))(nodePath, join(runtimeRoot, 'step/dist/bundle/step.js'), source.cwd, sessionEnvironment(source.cwd, workerProject(source)),
           copyPath ?? sessionPath, copy ? { kind: 'open-copy', sessionId: copy.id, permissionPreset: branch.permissionPreset, name } : branch);
         copyOpened = true;
         await modelSelections.copyHistory(sessionId, worker.state!.sessionId!);

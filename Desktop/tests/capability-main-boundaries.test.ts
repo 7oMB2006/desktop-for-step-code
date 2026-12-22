@@ -451,15 +451,16 @@ test('opening a legacy workspace alias normalizes registration while configured 
     const samePath = async (a, b) => await realpath(a) === await realpath(b);
     const isTaskWorktreePath = () => false, isIndependentPath = () => false, text = value => value;
     let generations = new Map([[pathKey(alias), 'original-generation']]), transition = false, status;
-    const runtimes = { open: async (_node, _entry, cwd) => ({ cwd, state: { sessionId: 'new' } }), recycle: async () => {} };
+    const runtimes = { open: async (_node, _entry, cwd, env) => ({ cwd, env, state: { sessionId: 'new' } }), recycle: async () => {} };
     const capabilityService = { recover: async () => {} }, selectRuntime = () => {}, savePreferences = async () => {};
     const editWorkspaceMembership = action => action();
     const saveWorkspacePreferences = async (update, change) => {
       preferences = update(preferences);
       generations = nextHookWorkspaceGenerations(generations, preferences.workspaces, change);
     };
-    const authEnvironment = () => ({}), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
+    const sessionEnvironment = (cwd, owner) => ({ cwd, owner }), join = () => '', nodePath = '', runtimeRoot = '', crashLog = { setPhase() {} };
     const snapshot = async worker => ({
+      launch: worker.env,
       preferences: { ...preferences, workspace: worker.cwd },
       projectPath: sessionProject(preferences, worker.state.sessionId, worker.cwd),
       generations,
@@ -490,6 +491,7 @@ test('opening a legacy workspace alias normalizes registration while configured 
   assert.deepEqual(withSources.preferences.workspaceSourceFolders, configured.workspaceSourceFolders);
   assert.equal(withSources.preferences.workspace, canonical);
   assert.equal(withSources.projectPath, alias);
+  assert.deepEqual(withSources.launch, { cwd: canonical, owner: alias });
   assert.equal(withSources.generations.get(alias), 'original-generation');
 });
 

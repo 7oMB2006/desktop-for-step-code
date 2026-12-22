@@ -12,7 +12,7 @@ diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github
 +  };
 +  assert.ok(!baseline.includes(id), 'Expected a clean profile without the marketplace package');
 +  await assertWorkspace(false, 'The built-in workspace starts disabled without the marketplace package');
-
+ 
    const origin = httpsRevision ? canonicalOrigin : pathToFileURL(localMarket).href;
 @@ -205,12 +211,11 @@
      await confirmation.getByRole('button', { name: '关闭', exact: true }).click();
@@ -25,7 +25,7 @@ diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github
 -    assert.equal((await status()).installed, false, 'Identical package bytes from an unrecognized market do not grant the host capability');
 +    await assertWorkspace(false, 'Installing from an unrecognized market does not enable the built-in workspace');
      await uninstall();
-
+ 
 -    // Exercise the positive provenance gate without external transport in fixture mode.
 +    // Continue with the canonical origin while using a local clone in fixture mode.
      git(checkout, 'remote', 'set-url', 'origin', canonicalOrigin);

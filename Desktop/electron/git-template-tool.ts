@@ -1,11 +1,22 @@
 import { redactDiffText } from '../src/review-source';
-import { gitTemplateDefaults, gitTemplateFields, parseGitTemplates, type GitTemplateContext, type GitTemplateValues } from '../src/git-preferences';
+import { basename } from 'node:path';
+import type { Preferences } from '../src/contracts';
+import { normalizedWorkspaceKey } from '../src/workspace-key';
+import { gitTemplateDefaults, gitTemplateFields, gitTemplatesFor, parseGitTemplates, type GitTemplateContext, type GitTemplateValues } from '../src/git-preferences';
 
 export interface GitTemplateToolState {
   templates: GitTemplateValues;
   project: string;
 }
 const templateToolVariable = 'DFSC_GIT_TEMPLATE_DEFAULTS';
+
+export function sessionGitTemplates(settings: Pick<Preferences, 'git' | 'workspaceNames'>, cwd: string, owner?: string | null) {
+  const key = owner ? normalizedWorkspaceKey(owner, process.platform) : undefined;
+  return gitTemplateToolEnvironment({
+    templates: gitTemplatesFor(settings.git, key),
+    project: (key && settings.workspaceNames?.[key]) || basename(owner ?? cwd),
+  });
+}
 
 export function gitTemplateToolEnvironment(state: GitTemplateToolState): Record<string, string> {
   if (!Object.keys(state.templates).length) return { [templateToolVariable]: '' };

@@ -138,6 +138,7 @@ try {
   app = await launch();
   const page = await app.firstWindow();
   page.setDefaultTimeout(30000);
+  await page.locator('nav.right-tool-rail').waitFor({ state: 'attached', timeout: 60000 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.evaluate(() => { HTMLMediaElement.prototype.play = () => Promise.resolve(); });
   await app.evaluate(({ BrowserWindow }) => {
@@ -307,6 +308,7 @@ try {
   app = await launch();
   const reopened = await app.firstWindow();
   await hidden();
+  await reopened.locator('nav.right-tool-rail').waitFor({ state: 'attached', timeout: 60000 });
   const id = ordinary.state.sessionId;
   await waitForSessionFixtureSnapshot(reopened, value => value.sessions.some(session => session.id === id), 'restored catalog', 60000);
   await reopened.locator(`.session-row[data-reorder-id="${id}"] > button`).first().click();

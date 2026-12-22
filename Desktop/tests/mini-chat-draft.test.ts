@@ -153,7 +153,7 @@ async function fixture(verifyTaskSession?: (id: string, cwd: string) => Promise<
     workspaceMembershipWrites: Promise.resolve(), hookWorkspaceGenerations: new Map(), nextHookWorkspaceGenerations,
     queuePreferenceWrite: (write: () => Promise<void>) => write(), persistPreferences: async () => {},
     nodePath: 'fixture-node', runtimeRoot: 'fixture-runtime', independentRoot: 'fixture-independent', join,
-    authEnvironment: () => ({}), movedSessionEnvironment: () => ({}), crashLog: { setPhase() {} },
+    authEnvironment: () => ({}), sessionEnvironment: () => ({}), movedSessionEnvironment: () => ({}), crashLog: { setPhase() {} },
     capabilityService: { recover: async () => {} },
     bvrBridge: { detach() {} }, appliedAuthData: {},
     providerModelNames: (models: Model[]) => models,

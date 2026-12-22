@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { gitHistory, gitHistoryCommit } from '../electron/git-history.ts';
-import { gitTemplateTool, gitTemplateToolEnvironment } from '../electron/git-template-tool.ts';
+import { gitTemplateTool, gitTemplateToolEnvironment, sessionGitTemplates } from '../electron/git-template-tool.ts';
 import { readGitGuidance } from '../electron/git-guidance.ts';
 import { layoutGitHistory } from '../src/git-history.ts';
 import { gitTemplateDefaults, normalizeGitPreferences, parseGitTemplates } from '../src/git-preferences.ts';
@@ -171,6 +171,17 @@ test('repo guidance takes the standard GitHub PR template from the selected work
     documents: ['AGENTS.md'], pullTemplate: { path: '.github/pull_request_template.md', body: '## Verification\n' },
   });
   assert.deepEqual(await readGitGuidance(join(root, 'unrelated')), { documents: [] });
+});
+
+test('agent templates follow the registered owner, not the selected source or worktree', async () => {
+  const settings = { workspaceNames: { repo: 'Desktop' },
+    git: normalizeGitPreferences({ projects: { repo: { prTitle: 'Review {{project}}' }, linked: { prTitle: 'Wrong project' } } }) };
+  for (const cwd of ['primary', 'isolated', 'linked']) {
+    const tool = gitTemplateTool(sessionGitTemplates(settings, cwd, 'repo'));
+    const result = await tool?.execute('fixture', {});
+    assert.deepEqual(JSON.parse(result!.content[0].text), { prTitle: 'Review Desktop' });
+  }
+  assert.equal(gitTemplateTool(sessionGitTemplates(settings, 'linked', null)), undefined);
 });
 
 test('agent Git templates are read-only and use the same rendering as the workbench', async () => {

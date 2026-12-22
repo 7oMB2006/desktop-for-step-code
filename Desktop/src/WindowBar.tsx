@@ -5,7 +5,7 @@ import { SessionTitleText } from './SessionTitleText';
 
 export type WindowMenu = { id: string; label: string; items: { label: string; action: () => void; disabled?: boolean; shortcut?: string }[] };
 
-export function WindowBar({ language, sidebarVisible, toggleSidebar, menus, sessionTitle, sessionId, automaticTitle, onMenuOpenChange, miniChat, pluginActions, showSidebarToggle = true, inert = false }: { language: 'zh' | 'en'; sidebarVisible: boolean; toggleSidebar: () => void; menus: WindowMenu[]; sessionTitle?: string; sessionId?: string; automaticTitle?: string; onMenuOpenChange?: (open: boolean) => void; miniChat?: { open: boolean; disabled?: boolean; onOpen: () => void }; pluginActions?: ReactNode; showSidebarToggle?: boolean; inert?: boolean }) {
+export function WindowBar({ language, sidebarVisible, toggleSidebar, menus, sessionSlot, sessionTitle, sessionId, automaticTitle, onMenuOpenChange, miniChat, pluginActions, showSidebarToggle = true, inert = false }: { language: 'zh' | 'en'; sidebarVisible: boolean; toggleSidebar: () => void; menus: WindowMenu[]; sessionSlot?: ReactNode; sessionTitle?: string; sessionId?: string; automaticTitle?: string; onMenuOpenChange?: (open: boolean) => void; miniChat?: { open: boolean; disabled?: boolean; onOpen: () => void }; pluginActions?: ReactNode; showSidebarToggle?: boolean; inert?: boolean }) {
   const [maximized, setMaximized] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [focused, setFocused] = useState(true);
@@ -60,8 +60,8 @@ export function WindowBar({ language, sidebarVisible, toggleSidebar, menus, sess
         </div>)}
       </nav>}
     </div>
-    <div className="window-drag-space">{sessionTitle && <SessionTitleText className="window-session-title"
-      sessionId={sessionId} title={sessionTitle} automaticTitle={automaticTitle} tooltip={sessionTitle}/>}</div>
+    <div className="window-drag-space">{sessionSlot ?? (sessionTitle && <SessionTitleText className="window-session-title"
+      sessionId={sessionId} title={sessionTitle} automaticTitle={automaticTitle} tooltip={sessionTitle}/>)}</div>
     {pluginActions}
     {mac && miniChat && <div className="window-controls">
       <button type="button" data-tooltip="MiniChat" aria-label="MiniChat" aria-pressed={miniChat.open} disabled={miniChat.disabled}

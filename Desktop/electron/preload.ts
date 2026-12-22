@@ -49,7 +49,7 @@ const bridge: DesktopBridge = {
   saveWebSearch: (revision, edit) => invoke('saveWebSearch', revision, edit),
   saveSpeech: (config, revision, key) => invoke('saveSpeech', config, revision, key),
   acknowledgeSpeech: revision => invoke('acknowledgeSpeech', revision),
-  beginSpeech: () => invoke('beginSpeech'),
+  beginSpeech: owner => owner === undefined ? invoke('beginSpeech') : invoke('beginSpeech', owner),
   transcribeSpeech: (id, audio, sequence) => invoke('transcribeSpeech', id, audio, sequence),
   finishSpeech: id => invoke('finishSpeech', id),
   cancelSpeech: id => invoke('cancelSpeech', id),
@@ -92,6 +92,9 @@ const bridge: DesktopBridge = {
   hookRuntimeRemoveResource: (id, revision) => invoke('hookRuntimeRemoveResource', id, revision),
   hookRuntimePanel: (ref, projectRef) => invoke('hookRuntimePanel', ref, projectRef),
   globalInstructions: () => invoke('globalInstructions'),
+  instructionModules: () => invoke('instructionModules'),
+  saveInstructionModules: (modules, revision) => invoke('saveInstructionModules', modules, revision),
+  sessionInstructions: (target, update) => invoke('sessionInstructions', target, update),
   saveGlobalInstructions: (content, revision) => invoke('saveGlobalInstructions', content, revision),
   miniChatOpen: () => invoke('miniChatOpen'),
   miniChatState: () => invoke('miniChatState'),
@@ -108,6 +111,26 @@ const bridge: DesktopBridge = {
   webRemoteState: () => invoke('webRemoteState'),
   webRemoteAction: action => invoke('webRemoteAction', action),
   externalConnectorState: () => invoke('externalConnectorState'),
+  workerState: () => invoke('workerState'),
+  workerIndex: version => invoke('workerIndex', version),
+  onWorkerInvalidated: callback => {
+    const handler = (_: unknown, task?: string) => callback(task);
+    ipcRenderer.on('worker-invalidated', handler);
+    return () => ipcRenderer.removeListener('worker-invalidated', handler);
+  },
+  workerDetail: (taskId, attemptId, viewAttempt) => invoke('workerDetail', taskId, attemptId, viewAttempt),
+  workerNative: operation => invoke('workerNative', operation),
+  onWorkerDrop: (owner, callback) => {
+    const listener = (key: string, paths: string[]) => { if (key === owner) callback(paths); };
+    workerDrops.add(listener);
+    return () => { workerDrops.delete(listener); };
+  },
+  workerLocalHistory: (binding, task, attempt, view) => invoke('workerLocalHistory', binding, task, attempt, view),
+  workerTimeline: (binding, taskId, attemptId, viewAttempt, cursor) =>
+    invoke('workerTimeline', binding, taskId, attemptId, viewAttempt, cursor),
+  workerCheckout: (taskId, attemptId) => invoke('workerCheckout', taskId, attemptId),
+  workerInventory: (binding, before, filter) => invoke('workerInventory', binding, before, filter),
+  workerAction: action => invoke('workerAction', action),
   externalConnectorAction: action => invoke('externalConnectorAction', action),
   projectInstructions: owner => invoke('projectInstructions', owner),
   finishFirstRun: outcome => invoke('finishFirstRun', outcome),
@@ -226,6 +249,20 @@ const bridge: DesktopBridge = {
     return () => ipcRenderer.removeListener('browser-event', listener);
   },
   terminalList: runtimeId => invoke('terminalList', runtimeId),
+  onWorkerBtw: (generation, callback) => {
+    const listener = (_: unknown, owner: string, event: import('../src/btw').BtwEvent) => {
+      if (owner === generation) callback(event);
+    };
+    ipcRenderer.on('worker-btw-event', listener);
+    return () => ipcRenderer.removeListener('worker-btw-event', listener);
+  },
+  onWorkerTerminal: (generation, callback) => {
+    const listener = (_: unknown, owner: string, event: import('../src/contracts').TerminalEvent) => {
+      if (owner === generation) callback(event);
+    };
+    ipcRenderer.on('worker-terminal-event', listener);
+    return () => ipcRenderer.removeListener('worker-terminal-event', listener);
+  },
   terminalCreate: runtimeId => invoke('terminalCreate', runtimeId),
   terminalWrite: (id, data) => invoke('terminalWrite', id, data),
   terminalResize: (id, cols, rows) => invoke('terminalResize', id, cols, rows),
@@ -343,6 +380,7 @@ const bridge: DesktopBridge = {
   copyText: text => invoke('copyText', text),
   onEvent: callback => { const handler = (_: unknown, event: any) => callback(event); ipcRenderer.on('runtime-event', handler); return () => ipcRenderer.removeListener('runtime-event', handler); },
 };
+const workerDrops = new Set<(key: string, paths: string[]) => void>();
 contextBridge.exposeInMainWorld('desktop', bridge);
 if (bridge.surface === 'main' && process.isMainFrame) {
   const panel = (target: EventTarget | null) => target instanceof Element
@@ -350,6 +388,13 @@ if (bridge.surface === 'main' && process.isMainFrame) {
   window.addEventListener('drop', event => {
     if (!event.isTrusted || !panel(event.target) || !event.dataTransfer?.types.includes('Files')) return;
     event.preventDefault();
+    const privateOwner = panel(event.target)?.getAttribute('data-private-owner');
+    if (privateOwner) {
+      const paths = Array.from(event.dataTransfer.files).slice(0, MAX_FILE_PREVIEW_TABS)
+        .map(file => webUtils.getPathForFile(file)).filter(Boolean);
+      for (const listener of workerDrops) listener(privateOwner, paths);
+      return;
+    }
     const listeners = [...previewDropListeners];
     if (!listeners.length) return;
     const id = ++previewDropId;

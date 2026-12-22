@@ -657,7 +657,7 @@ try {
   await page.mouse.move(0, 0);
   await tooltip.waitFor({ state: 'hidden' });
   const controlOrder = await composerTools.evaluate(element => [...element.children].map(child => child.getAttribute('aria-label') ?? child.className));
-  assert.deepEqual(controlOrder, ['添加附件', 'permission-picker', 'spacer', '上下文用量', 'speech-input', 'model-effort', '发送']);
+  assert.deepEqual(controlOrder, ['添加附件', 'permission-picker', '会话指令', 'spacer', '上下文用量', 'speech-input', 'model-effort', '发送']);
   assert.equal(await composerTools.getByRole('button', { name: '语音听写', exact: true }).locator('svg.lucide-mic').count(), 1);
   const permissionTrigger = composerTools.getByRole('button', { name: '访问权限' });
   assert.equal(await permissionTrigger.locator('svg.lucide-hand').count(), 1);

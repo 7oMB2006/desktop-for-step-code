@@ -11,6 +11,15 @@ const categories: readonly SettingsCategory[] = [
   ['about', '关于', 'About'],
 ];
 
+test('worker storage search follows availability and only indexes the ledger label', () => {
+  const available: SettingsCategory[] = [...categories, ['worker-storage', '派工存储', 'Worker storage']];
+  assert.deepEqual(searchSettings('设备存储', categories, 'zh').map(hit => hit.category), ['device-storage']);
+  const results = searchSettings('设备存储', available, 'zh');
+  assert.equal(results[0]?.category, 'device-storage');
+  assert.deepEqual(results.filter(hit => hit.category === 'worker-storage').map(hit => hit.anchor), ['ledger']);
+  assert.equal(searchSettings('dispatch ledger', available, 'en')[0]?.category, 'worker-storage');
+});
+
 test('finds settings across languages and ranks exact labels ahead of aliases', () => {
   assert.equal(searchSettings('声音', categories, 'zh')[0]?.anchor, 'completionSound');
   assert.equal(searchSettings('ＧＥＮＥＲＡＬ  SOUND', categories, 'zh')[0]?.label, '完成提示音');

@@ -10,6 +10,7 @@
   --inspector-width: max(620px, min(calc((100vw - var(--sidebar-track) - 44px) * .6), calc(100vw - var(--sidebar-track) - 44px - 480px)));
 }
 .terminal-track.is-wide.is-open:not(.is-overlay) { flex-basis: var(--inspector-width); }
+.terminal-track.is-open:not(.is-overlay):has(#worker-terminal-panel) { flex-basis: calc(var(--inspector-width) + 44px); }
 .terminal-track.is-replaced { flex-basis: 0 !important; transition: none; }
 .terminal-panel {
   position: fixed; z-index: 12; top: var(--window-bar-height); right: 44px; bottom: 0;

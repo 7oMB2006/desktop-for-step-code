@@ -218,7 +218,40 @@ export class TaskWorkspaces {
     return gitIn(root);
   }
 
-  async create(project: string): Promise<TaskWorkspace> {
+  async initializeWorkerProject(project: string, authorize: () => Promise<void>) {
+    const git = await this.controls((await this.root(true, project))!);
+    await authorize();
+    if ((await readdir(project)).length) throw new Error('Project directory is not empty');
+    await git(project, 'init', '--template=', '--initial-branch=main', '.');
+    await authorize();
+    const readme = await open(join(project, 'README.md'), 'wx', 0o600);
+    try { await readme.writeFile('# Project\n'); } finally { await readme.close(); }
+    await authorize();
+    await git(project, 'add', '--', 'README.md');
+    await authorize();
+    await git(project, '-c', 'user.name=DFSC', '-c', 'user.email=worker@localhost', 'commit', '--no-gpg-sign', '-m', 'Initialize project');
+    await authorize();
+    await this.projectRevision(project);
+  }
+
+  async projectRevision(project: string) {
+    await directoryIdentity(project);
+    const common = join(project, '.git');
+    if (!await existingPath(common)) return 'directory';
+    const identity = await directoryIdentity(common);
+    if (await existingPath(join(common, 'commondir'))) throw new Error('External Git metadata');
+    const root = (await this.root(true, project))!;
+    const git = await this.controls(root);
+    await assertLocalConfig(git, root, common);
+    await assertLocalGitData(project, common);
+    const branch = (await git(project, 'symbolic-ref', '--quiet', 'HEAD')).trim();
+    const base = (await git(project, 'rev-parse', '--verify', 'HEAD^{commit}')).trim();
+    if (!branch.startsWith('refs/heads/') || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(base)
+      || await directoryIdentity(common) !== identity) throw new Error('Project repository changed');
+    return JSON.stringify([identity, branch, base]);
+  }
+
+  async create(project: string, intent?: { id: string; authorize(): Promise<void>; record(base: string): Promise<void> }): Promise<TaskWorkspace> {
     await directoryIdentity(project);
     const common = join(project, '.git');
     const projectGitIdentity = await directoryIdentity(common);
@@ -237,11 +270,14 @@ export class TaskWorkspaces {
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(base)) throw new Error('Task workspaces require a Git commit');
     if (await directoryIdentity(common) !== projectGitIdentity) throw new Error('Project repository changed');
 
-    const id = randomUUID();
+    const id = intent?.id ?? randomUUID();
+    if (!taskBranch.test(`dfsc-task-${id}`)) throw new Error('Invalid workspace intent');
     const path = join(root, id);
     const branch = `dfsc-task-${id}`;
     if (await existingPath(path)) throw new Error('Task workspace name is already in use');
     try {
+      await intent?.record(base);
+      await intent?.authorize();
       await git(project, 'worktree', 'add', '--no-checkout', '--no-guess-remote', '--no-track', '-b', branch, path, base);
       const taskGitDirectory = await linkedGitDirectory(path);
       if (!same(dirname(taskGitDirectory), join(common, 'worktrees'))) throw new Error('Invalid task workspace registration');
@@ -250,6 +286,7 @@ export class TaskWorkspaces {
       await this.verifyAt(root, workspace, git);
       const index = await existingPath(join(taskGitDirectory, 'index'));
       if (index || (await readdir(path)).some(name => name !== '.git')) throw new Error('New task workspace contains unexpected files');
+      await intent?.authorize();
       await git(path, 'read-tree', '-m', '-u', '--no-sparse-checkout', '--no-recurse-submodules', base);
       await this.verifyAt(root, workspace, git);
       if ((await git(path, 'rev-parse', '--verify', 'HEAD^{commit}')).trim() !== base) throw new Error('New task branch changed');
@@ -358,6 +395,46 @@ export class TaskWorkspaces {
     if (!root) return new Map();
     await this.writing.catch(() => {});
     return new Map((await this.read(root)).map(binding => [binding.sessionId, Object.freeze(binding.workspace)]));
+  }
+
+  // Negative proof only. Never run worktree prune, modify refs or forget the binding.
+  async confirmCheckoutGone(id: string, project: string, path: string, identity: string, current: () => boolean) {
+    const workspace = await this.find(id);
+    if (!workspace || workspace.branch !== `dfsc-task-${id}` || workspace.project !== project
+      || workspace.path !== path || workspace.directoryIdentity !== identity || !current()) return false;
+    const root = await this.root();
+    if (!root) return false;
+    const common = join(project, '.git');
+    const absent = async () => {
+      if (!current() || await directoryIdentity(common) !== workspace.projectGitIdentity
+        || await existingPath(join(common, 'commondir')) || await existingPath(path)) return false;
+      await assertCanonicalGitWriteDirectories(common);
+      // A loose ref (even a dangling link) or an unsupported ref backend
+      // is not negative evidence. Do not follow redirected packed refs.
+      if (await existingPath(join(common, 'refs', 'heads', workspace.branch))
+        || await existingPath(join(common, 'reftable'))) return false;
+      const packed = await existingPath(join(common, 'packed-refs'));
+      if (packed && (!packed.isFile() || packed.nlink !== 1)) return false;
+      return !await existingPath(workspace.gitDirectory) && current();
+    };
+    if (!await absent()) return false;
+    await regularFile(join(root, disabledOptions), 0);
+    const git = gitIn(root, 65536, 3000);
+    await assertLocalConfig(git, root, common);
+    await assertLocalGitData(project, common);
+    if (!await absent()) return false;
+    // --exists distinguishes a missing ref (2) from a lookup failure (1).
+    // Older Git versions reject the option and must keep the reservation.
+    const refAbsent = async () => {
+      try {
+        await git(project, `--git-dir=${common}`, 'show-ref', '--exists', `refs/heads/${workspace.branch}`);
+        return false;
+      } catch (error) {
+        return error instanceof GitFailure && error.code === 2 && current();
+      }
+    };
+    return await refAbsent() && isDeepStrictEqual(workspace, await this.find(id)) && await absent()
+      && await refAbsent() && await absent();
   }
 
   async find(sessionId: string, cwd?: string): Promise<TaskWorkspace | undefined> {

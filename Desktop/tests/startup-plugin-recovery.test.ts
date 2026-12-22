@@ -52,7 +52,7 @@ type FixtureOptions = {
 function mainFixture(options: FixtureOptions = {}) {
   const state = {
     ...options, stages: [] as string[], failures: [] as StartupFailure[], logs: [] as unknown[][],
-    dialogs: [] as string[], recoveryCalls: 0, frontendInvalidations: 0, lanStops: 0, finish: () => {},
+    dialogs: [] as string[], recoveryCalls: 0, frontendInvalidations: 0, lanStops: 0, workerStops: 0, finish: () => {},
   };
   const quit = new Promise<void>(resolve => { state.finish = resolve; });
   const create = new Function('state', 'capabilityFailureCode', 'startupPluginUpdateRecoveryNotice', javascript(`
@@ -76,6 +76,7 @@ function mainFixture(options: FixtureOptions = {}) {
     const pluginFrontends = state.frontendStarted ? { invalidate() { state.frontendInvalidations++; } } : undefined;
     const pluginReloads = closed, historyReaders = closed, sessionImports = closed, pluginHosts = closed;
     const remote = shutdown, externalConnectors = shutdown, admin = stopped, collaboration = stopped;
+    const workerHost = { async shutdown() { state.workerStops++; } };
     const webRemote = { async stop() { state.lanStops++; } };
     const runtimes = { async stopAll() {} }, terminals = runtimes, hookRuntime = { async dispose() {} };
     const app = { quit() { state.finish(); } };
@@ -134,12 +135,14 @@ test('the native fallback uses the same safe notice and retains headless shutdow
     assert.deepEqual(f.state.dialogs, mode.background || mode.legacyNoFocus ? [] : [startupPluginUpdateRecoveryNotice]);
     assert.equal(f.state.logs[0][1], error);
     assert.equal(f.state.lanStops, 1);
+    assert.equal(f.state.workerStops, 1);
   }
   const other = mainFixture({ failAt: 'capabilities', error: new Error('other startup failure'), window: false, frontendStarted: true });
   await other.run();
   await other.quit;
   assert.deepEqual(other.state.dialogs, ['Error: other startup failure']);
   assert.equal(other.state.frontendInvalidations, 1);
+  assert.equal(other.state.workerStops, 1);
 });
 
 const renderer = ts.createSourceFile('StartupRecovery.tsx',

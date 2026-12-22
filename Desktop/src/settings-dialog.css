@@ -80,10 +80,10 @@
 }
 .settings-dialog .settings-layout > nav button {
   flex-shrink: 0;
-  min-height: 38px;
+  min-height: 36px;
   gap: 11px;
-  padding: 8px 12px;
-  margin-bottom: 3px;
+  padding: 7px 12px;
+  margin-bottom: 2px;
   text-align: left;
 }
 .settings-dialog .settings-layout > nav .settings-about-tab { margin-top: auto; margin-bottom: 0; }

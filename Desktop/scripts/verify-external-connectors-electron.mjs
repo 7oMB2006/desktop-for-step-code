@@ -7,6 +7,7 @@ import { mkdtemp } from './test-profile.mjs';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { _electron as electron } from 'playwright';
+import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { installationReceipt, packageFingerprint, writeReceipts } from '../electron/plugin-files.mjs';
 
@@ -47,7 +48,10 @@ const model = createServer(async (request, response) => {
     let raw = '';
     for await (const chunk of request) { raw += chunk; assert.ok(raw.length < 8 * 1024 * 1024); }
     const body = JSON.parse(raw);
+    // Step can append runtime reminders in user-role messages after the actual input.
     const input = content(body.messages.findLast(message => message.role === 'user'
+      && !content(message).startsWith('<system-reminder>')
+      && !content(message).startsWith('Current task state (read-only runtime metadata;')
       && !content(message).startsWith('<collaboration_mode>')
       && !content(message).includes('This is runtime state, not an additional user message.')));
     requests.push(input);
@@ -136,14 +140,34 @@ const rpc = async (method, params = {}) => new Promise((accept, reject) => {
   socket.on('data', chunk => { data += chunk; });
   socket.on('end', () => { try { accept(JSON.parse(data)); } catch (error) { reject(error); } });
 });
+const capture = async name => {
+  const path = join(output, name);
+  const win = await app.browserWindow(page);
+  try {
+    const png = await win.evaluate(async window => {
+      if (window.isVisible()) return null;
+      const image = await window.webContents.capturePage(undefined, { stayHidden: true });
+      if (image.isEmpty()) throw new Error('Empty connector screenshot');
+      return image.toPNG().toString('base64');
+    });
+    if (png) await writeFile(path, Buffer.from(png, 'base64'));
+    else await page.screenshot({ path });
+  } finally { await win.dispose(); }
+};
 const launch = async () => {
-  app = await electron.launch({ args: [resolve('.')], env, timeout: 60000 });
+  app = await launchDesktopAcceptance(electron, { args: [resolve('.')], env, timeout: 60000 });
   child = app.process();
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
-  await app.evaluate(({ BrowserWindow }) => {
+  await app.evaluate(({ BrowserWindow, clipboard }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive(); window.setSize(1360, 900);
+    if (process.env.DESKTOP_ACCEPTANCE_MODE === 'background') {
+      if (window.isVisible() || window.isFocused()) throw new Error('Expected hidden connector fixture');
+      let copied = '';
+      clipboard.writeText = text => { copied = text; };
+      clipboard.readText = () => copied;
+    }
+    window.setSize(1360, 900);
   });
   await app.evaluate(({ dialog }) => {
     globalThis.riskFixture = { prompts: [], answers: [] };
@@ -206,7 +230,7 @@ try {
   assert.ok(!JSON.stringify(paired).includes(descriptor.token));
   await panel.getByRole('button', { name: '复制 Hermes 验收 配置路径', exact: true }).click();
   assert.equal(await app.evaluate(({ clipboard }) => clipboard.readText()), config);
-  await page.screenshot({ path: join(output, 'paired-light.png') });
+  await capture('paired-light.png');
   checks.push('default off; real main/preload UI pairing, project scope and non-secret config export');
   assert.equal(connection.plugin.id, 'hermes-engineering-bridge');
   const policyAction = { type: 'policy', agentId: connection.agentId, cwd: workspace, days: 7,
@@ -351,7 +375,7 @@ try {
     await row.getByRole('button', { name: '撤销审批委托', exact: true }).waitFor();
     if (decision === 'ALLOW') {
       await row.scrollIntoViewIfNeeded();
-      await page.screenshot({ path: join(output, 'delegation-native-light.png') });
+      await capture('delegation-native-light.png');
     }
     const listed = await client('approval.list', { taskId: delegated.id });
     assert.equal(listed.requests.length, 1);
@@ -518,12 +542,12 @@ try {
 
   await page.getByRole('button', { name: '远程访问', exact: true }).click();
   await page.getByRole('button', { name: /外部 Agent.*管理连接/ }).click();
-  await page.screenshot({ path: join(output, 'disabled-light.png') });
+  await capture('disabled-light.png');
   assert.deepEqual(errors, []);
   passed = true;
 } catch (error) {
   errors.push(error.message);
-  await page?.screenshot({ path: join(output, 'failure.png') }).catch(() => {});
+  if (page) await capture('failure.png').catch(() => {});
   console.error(error);
   process.exitCode = 1;
 } finally {

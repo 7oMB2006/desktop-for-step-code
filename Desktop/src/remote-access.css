@@ -22,7 +22,7 @@
 :root[data-theme=dark] .remote-preview .sidebar-wordmark .wordmark-dark { display: block; }
 .remote-preview-utilities { display: flex; gap: 4px; align-items: center; padding: 4px; }
 .remote-preview-utilities .icon-button { width: 34px; height: 34px; min-height: 34px; }
-.remote-entry[aria-pressed=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 9%, var(--side)); }
+.remote-entry[aria-pressed=true], .worker-entry[aria-pressed=true] { color: var(--primary); background: color-mix(in srgb, var(--primary) 9%, var(--side)); }
 .remote-preview-status { justify-content: space-between; gap: 8px; }
 .remote-preview-status > span:first-child { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .remote-preview-version { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }

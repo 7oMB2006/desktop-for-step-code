@@ -18,7 +18,7 @@ import type { BackgroundLaneActivity, Message, Model, ModelSelection, Permission
 import { backgroundAgentsSnapshot } from './background-agents';
 import type { BackgroundAgentSnapshot } from '../src/background-agents';
 import { backgroundSubagentStates, toolPresentation } from '../src/conversation-presentation';
-import { isFullAccessRisk } from '../src/full-access-risk';
+import { isFullAccessRisk, isSessionAccessRisk } from '../src/full-access-risk';
 import { questionnaire } from '../src/questionnaire';
 import { cronState, hasScheduledCron, type CronState } from './cron-state';
 import { restoreSelectedModel, UnavailableModelError } from './model-preference';
@@ -157,6 +157,7 @@ export interface RuntimeStartupDiagnostic {
   phaseMs: number;
 }
 export interface SessionRuntime {
+  instructionNames?: string[];
   id: string;
   cwd: string;
   rpc: WorkerTransport;
@@ -276,7 +277,7 @@ export class SessionRuntimes {
   private confirmations = new Map<string, { worker: SessionRuntime; resolve: (approved: boolean) => void }>();
   private nativeUIOwners = new WeakMap<UIRequest, WorkerTransport>();
   private restoringUpdates = new WeakSet<SessionRuntime>();
-  private mobilePermissionPrompts = new WeakMap<SessionRuntime, { rpc: WorkerTransport; receive(request: UIRequest): void }>();
+  private mobilePermissionPrompts = new WeakMap<SessionRuntime, { rpc: WorkerTransport; sessionOnly?: boolean; receive(request: UIRequest): void }>();
   private backgroundVersions = new WeakMap<SessionRuntime, number>();
   private backgroundObservations = new WeakMap<SessionRuntime, { rpc: WorkerTransport; sessionId: string;
     version: number; activity: BackgroundLaneActivity }>();
@@ -289,6 +290,7 @@ export class SessionRuntimes {
     private create: (receive: (event: RuntimeEvent) => void) => WorkerTransport = receive =>
       new RpcProcess(receive, 256 * 1024 * 1024, true),
     private hooks: { launch?: (worker: SessionRuntime) => { env: Record<string, string>; args: string[] }; dispose?: (worker: SessionRuntime) => void;
+      instructions?: (sessionId?: string) => Promise<{ names: string[]; prompt: string }>;
       canReuseEmpty?: (worker: SessionRuntime) => boolean;
       validateWorkspace?: (cwd: string, sessionPath: string | undefined, sessionId: string | undefined,
         candidate?: TaskWorkspace) => Promise<TaskWorkspace | void> | undefined;
@@ -993,8 +995,8 @@ export class SessionRuntimes {
           }
           const request = { ...event, runtimeId: worker.id } as UIRequest;
           const risk = isFullAccessRisk(request);
-          const mobile = risk && this.mobilePermissionPrompts.get(worker);
-          if (mobile && mobile.rpc === transport) {
+          const mobile = this.mobilePermissionPrompts.get(worker);
+          if (mobile && mobile.rpc === transport && (risk || mobile.sessionOnly && isSessionAccessRisk(request))) {
             mobile.receive(request);
             return;
           }
@@ -1068,7 +1070,9 @@ export class SessionRuntimes {
         DFSC_RUNTIME_ID: worker.id, DFSC_CONFIGURATION_REVISION: worker.startupConfigurationRevision,
         STEPCODE_DESKTOP_BRANCH_SOURCE: branch && branch.kind !== 'open-copy' && sessionPath ? resolve(sessionPath) : undefined,
       };
-      const systemPolicy = desktopSystemPolicy(cwd);
+      const modules = this.hooks.instructions && await this.hooks.instructions(branch && !copy ? undefined : targetSessionId);
+      this.assertStartupOwner(worker, transport);
+      const systemPolicy = desktopSystemPolicy(cwd) + (modules?.prompt ? `\n\n# Local instructions\n${modules.prompt}` : '');
       assertTargetReleased();
       // A prepared copy has its own saved identity. A branch operation on the
       // source must not open a second resident writer for that source.
@@ -1133,6 +1137,7 @@ export class SessionRuntimes {
       await this.read(worker);
       this.assertStartupOwner(worker, transport);
       assertSavedSession(worker.state);
+      worker.instructionNames = modules?.names;
       if (verifiedTask) {
         const sessionId = worker.state?.sessionId;
         if (!sessionId || !task?.candidate && sessionId !== expectedTaskSession)
@@ -1976,6 +1981,7 @@ export class SessionRuntimes {
     this.publish();
   }
   async setPermissionPreset(worker: SessionRuntime, preset: PermissionPreset, mobile?: {
+    sessionOnly?: boolean;
     consent?: MobilePermissionInteraction;
     recheck(): Promise<void>;
   }) {
@@ -1998,7 +2004,7 @@ export class SessionRuntimes {
     let cancelled = false, requestId: string | undefined;
     if (mobile && preset === 'full-access') {
       const consent = mobile.consent;
-      this.mobilePermissionPrompts.set(worker, { rpc, receive: request => {
+      this.mobilePermissionPrompts.set(worker, { rpc, sessionOnly: mobile.sessionOnly, receive: request => {
         if (request.id === requestId) return;
         const alreadyRequested = requestId !== undefined;
         requestId ??= request.id;
@@ -2014,14 +2020,15 @@ export class SessionRuntimes {
               }
             }
           } catch { choice = 'cancel'; }
+          if (mobile.sessionOnly && choice !== 'session') choice = 'cancel';
           if (choice === 'cancel') cancelled = true;
           if (current() && !lifetime.signal.aborted)
-            rpc.respond({ id: request.id, value: request.options![choice === 'session' ? 0 : choice === 'remember' ? 1 : 2] });
+            rpc.respond({ id: request.id, value: choice === 'cancel' ? request.options!.at(-1) : request.options![choice === 'session' ? 0 : 1] });
         })().catch(() => {});
       } });
     }
     try {
-      await rpc.request('prompt', { message: `/permissions ${preset}` }, 125000);
+      await rpc.request('prompt', { message: `/permissions ${preset}${mobile?.sessionOnly ? ' --session' : ''}` }, 125000);
       if (preset === 'full-access' && (cancelled || (worker.fullAccessCancellationRevision ?? 0) !== cancellationRevision))
         return { cancelled: true as const };
       if (!current() || worker.permissionPreset !== preset)

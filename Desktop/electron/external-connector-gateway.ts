@@ -29,15 +29,15 @@ const sameFile = (a: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }
   b: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint }) =>
   a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs;
 
-type DirectoryIdentity = { path: string; dev: string; ino: string };
-async function directoryIdentity(path: string): Promise<DirectoryIdentity> {
+export type DirectoryIdentity = { path: string; dev: string; ino: string };
+export async function directoryIdentity(path: string): Promise<DirectoryIdentity> {
   if (!localPath(path)) throw failure('invalid-scope');
   const canonical = await realpath(path);
   const info = await lstat(path, { bigint: true });
   if (!info.isDirectory() || info.isSymbolicLink() || key(canonical) !== key(path)) throw failure('invalid-scope');
   return { path: canonical, dev: String(info.dev), ino: String(info.ino) };
 }
-async function assertDirectory(identity: DirectoryIdentity) {
+export async function assertDirectory(identity: DirectoryIdentity) {
   const now = await directoryIdentity(identity.path).catch(() => { throw failure('invalid-scope'); });
   if (now.dev !== identity.dev || now.ino !== identity.ino) throw failure('scope-changed');
 }

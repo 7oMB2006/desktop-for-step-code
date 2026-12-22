@@ -47,7 +47,7 @@ export function windowsRecipeFits(executable: string, args: readonly string[], c
   return command + 1 <= 32_767 && cwd.length + 1 <= 32_767;
 }
 
-function windowsHookFrame(job: string, executable: string, args: string[], cwd: string): Buffer {
+export function windowsHookFrame(job: string, executable: string, args: string[], cwd: string): Buffer {
   if (args.length > 24 || !windowsRecipeFits(executable, args, cwd)) throw new HookRunnerError('invalid-input');
   const fields = [job, executable, cwd, ...args].map(value => Buffer.from(value, 'utf16le'));
   const size = fields.reduce((bytes, field) => bytes + 2 + field.length, 3);

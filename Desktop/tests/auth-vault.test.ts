@@ -32,9 +32,38 @@ const envelopeOf = (record: Record<string, unknown>) =>
 const marker = 'fixture-only-vault-key';
 const credentials = { step: { type: 'oauth', access: marker, refresh: 'fixture', expires: Number.MAX_SAFE_INTEGER, profile: 'platform_cn' } };
 
+test('background worker reads only an existing vault and never migrates or removes legacy files', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'auth-vault-worker-'));
+  const store = vault(root);
+  await assert.rejects(store.loadExisting(), /No saved/);
+  await store.save(credentials);
+  assert.deepEqual(await store.loadExisting(), credentials);
+  const before = await readFile(join(root, 'auth.dpapi'));
+  const legacy = join(root, 'auth.json');
+  await writeFile(legacy, '{}');
+  await assert.rejects(store.loadExisting(), /review credentials/);
+  assert.equal(await readFile(legacy, 'utf8'), '{}');
+  assert.deepEqual(await readFile(join(root, 'auth.dpapi')), before);
+});
+
 const plan = { step: { ...credentials.step, uid: 'A', profile: 'step_plan' } };
 const session = { version: 1, profile: 'step_plan', accessToken: 'session-only', refreshToken: 'refresh-only',
   appId: 'app', deviceId: 'device', accessExpiresAt: 1 };
+
+test('worker startup strips saved channels and session material without migrating the vault', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'worker-session-'));
+  const store = vault(root);
+  const active = withPluginHostAccount(plan);
+  await store.save({ ...active, [PLUGIN_HOST_ACCOUNT_FIELD]: { ...active[PLUGIN_HOST_ACCOUNT_FIELD] as object,
+    [SESSION_FIELD]: { spare: credentials.step, state: session } } });
+  const accounts = new AccountVault(store, async () => null);
+  const before = await readFile(join(root, 'auth.dpapi'));
+  assert.deepEqual(await accounts.loadExisting(), active);
+  await writeFile(join(root, 'auth.json'), '{}');
+  await assert.rejects(accounts.loadExisting(), /review credentials/);
+  assert.deepEqual(await readFile(join(root, 'auth.dpapi')), before);
+  assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), '{}');
+});
 
 test('account session is encrypted, never projected or migrated from plaintext, and independent of model credentials', async () => {
   const root = await mkdtemp(join(tmpdir(), 'session-vault-'));

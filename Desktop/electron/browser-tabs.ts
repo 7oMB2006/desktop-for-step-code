@@ -391,9 +391,12 @@ export class BrowserTabs {
     if (this.tabs.size >= MAX_BROWSER_TABS) throw new Error('Browser tab limit reached');
     const url = browserUrl(address);
     const id = randomUUID();
-    profile ??= automationScope || local ? undefined : 'personal';
+    const native = owner.startsWith('worker:');
+    if (native && profile) throw new Error('Private previews cannot use a saved browser profile');
+    profile ??= automationScope || local || native ? undefined : 'personal';
     const view = new WebContentsView({ webPreferences: {
-      partition: profile ? partitions[profile] : automationScope ? `browser-automation:${id}` : `local-preview:${id}`,
+      partition: profile ? partitions[profile] : automationScope ? `browser-automation:${id}`
+        : native && !local ? `preview:${owner}` : `local-preview:${id}`,
       nodeIntegration: false, nodeIntegrationInSubFrames: false,
       contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false,
       navigateOnDragDrop: false,
@@ -408,6 +411,12 @@ export class BrowserTabs {
     view.setVisible(false);
     this.window.contentView.addChildView(view);
     const contents = view.webContents;
+    if (native && !local && !automationScope && !contents.session.listenerCount('will-download')) {
+      contents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+      contents.session.setPermissionCheckHandler(() => false);
+      contents.session.setDevicePermissionHandler(() => false);
+      contents.session.on('will-download', (_event, item) => item.cancel());
+    }
     if ((local || automationScope) && !profile) {
       contents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
       contents.session.setPermissionCheckHandler(() => false);

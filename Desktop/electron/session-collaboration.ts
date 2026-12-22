@@ -22,6 +22,16 @@ export function publicMessages(messages: Message[], limit: number) {
 // This endpoint belongs to one app instance. Tokens are per worker and never
 // enter renderer state, session history, or tool results.
 export class SessionCollaboration {
+  private previewOnly?: (worker: SessionRuntime) => boolean;
+  static localPreview(pool: SessionRuntimes, path: string, language: () => 'zh' | 'en',
+    current: (worker: SessionRuntime) => boolean, open: (url: string) => unknown,
+    run?: (worker: SessionRuntime) => { stoppedByUser?: boolean } | undefined) {
+    const server = new SessionCollaboration(pool, path, language, () => { throw new Error('Unavailable'); },
+      undefined, undefined, (_, url) => open(url));
+    server.previewOnly = current;
+    server.previewRun = run;
+    return server;
+  }
   private server?: Server;
   private url?: string;
   private tokens = new Map<string, SessionRuntime>();
@@ -76,10 +86,14 @@ export class SessionCollaboration {
     this.url = `http://127.0.0.1:${address.port}/sessions`;
   }
 
-  attach(worker: SessionRuntime) {
+  attach(worker: SessionRuntime): { env: Record<string, string>; args: string[] } {
     if (!this.url) throw new Error('Session endpoint unavailable');
     const token = randomBytes(32).toString('hex');
     this.tokens.set(token, worker);
+    if (this.previewOnly) return {
+      env: { DESKTOP_SESSION_URL: this.url, DESKTOP_SESSION_TOKEN: token, DESKTOP_PREVIEW_ONLY: '1' },
+      args: ['--no-skills', '--extension', this.extensionPath, '--tool-override', 'desktop_open_preview=allow'],
+    };
     return {
       env: { DESKTOP_SESSION_URL: this.url, DESKTOP_SESSION_TOKEN: token, DESKTOP_CRON_STATE: '1',
         ...(this.projectSources ? { DESKTOP_PROJECT_SOURCE_FOLDERS: '1' } : {}),
@@ -106,13 +120,16 @@ export class SessionCollaboration {
   }
 
   async dispatch(source: SessionRuntime, request: unknown, signal?: AbortSignal, isAuthorized = () => true) {
+    const revision = source.stopRevision;
     const requireSource = () => {
-      if (signal?.aborted || !isAuthorized() || this.pool.require(source.id) !== source)
+      if (signal?.aborted || !isAuthorized() || this.pool.require(source.id) !== source
+        || this.previewOnly && (!this.previewOnly(source) || source.stopRevision !== revision || source.interrupted))
         throw new Error('Source session connection expired');
     };
     requireSource();
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid session request');
     const data = request as Record<string, unknown>;
+    if (this.previewOnly && data.action !== 'open-preview') throw new Error('Only local preview is available');
     if (data.action === 'plugin-frontend' && this.frontend)
       return this.frontend(source, data, signal, isAuthorized);
     if (data.action === 'project-source-folders') {
@@ -155,7 +172,8 @@ export class SessionCollaboration {
         throw new Error('Expected only a local preview URL');
       const url = browserPreviewUrl(data.url);
       const zh = this.language() === 'zh';
-      if (!autoApproveLocalPreview(source.permissionPreset, this.previewRun?.(source))
+      const run = this.previewRun?.(source);
+      if (!autoApproveLocalPreview(source.permissionPreset, run)
         && !await this.pool.confirm(source, zh ? '允许打开这个本地预览？' : 'Allow this local preview?',
         zh ? `将在隔离标签页访问以下地址：
 
@@ -164,6 +182,7 @@ ${url}` : `Open this exact address in an isolated tab:
 ${url}`, signal))
         throw new Error('Desktop preview was not approved');
       requireInteractiveSource();
+      if (this.previewOnly && this.previewRun?.(source) !== run) throw new Error('Preview turn changed');
       return this.openPreview(source, url);
     }
     if (this.webSearch && data.action === 'web-search-status') return { ready: this.webSearch.ready() };

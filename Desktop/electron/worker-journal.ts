@@ -1,0 +1,357 @@
+import { lstat, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ConnectorJsonStore, directoryIdentity } from './external-connector-gateway';
+import type { Attempt, WorkerTaskStore } from './worker-tasks';
+import type { WorkerEdit } from './worker-edit';
+import type { WorkerTimelineEvent, WorkerUsage } from '../src/worker-management';
+import { workerLimits } from './worker-protocol';
+
+type Cipher = { encrypt(text: string): Buffer; decrypt(value: Buffer): string };
+const reservationBytes = 512 * 1024;
+type TimelineKind = WorkerTimelineEvent['kind'];
+export type TimelineRecord = Pick<WorkerTimelineEvent, 'kind' | 'text' | 'identity'>;
+const timelineBytes = `(SELECT coalesce(sum(length(t.payload)+64),0) FROM worker_timeline t WHERE t.attempt=a.id)`;
+const logicalUsage = `SELECT a.id, json_extract(a.metadata,'$.worker') AS profile,
+    coalesce(length(a.answer),0) + ${timelineBytes} AS history,
+    length(CAST(a.metadata AS BLOB))
+      + (SELECT coalesce(sum(length(t.payload)+64),0) FROM worker_timeline t WHERE t.attempt=a.id AND t.kind!='reply') AS records,
+    coalesce(length(a.answer),0)
+      + (SELECT coalesce(sum(length(t.payload)+64),0) FROM worker_timeline t WHERE t.attempt=a.id AND t.kind='reply') AS replies,
+    length(CAST(a.metadata AS BLOB)) + coalesce(length(a.answer),0) + ${timelineBytes}
+      + coalesce(length(local.payload),0) + coalesce(length(handoff.payload),0) + coalesce(length(edit.payload),0)
+      + coalesce(length(checkpoint.payload),0) AS bytes
+  FROM attempts a
+  LEFT JOIN private_context edit ON edit.id='edit:' || a.id
+  LEFT JOIN private_context local ON local.id='local:' || a.id
+  LEFT JOIN private_context checkpoint ON checkpoint.id='native:' || coalesce(
+    json_extract(a.metadata,'$.native.id'), json_extract(a.metadata,'$.nativeArchive'))
+  LEFT JOIN private_context handoff ON handoff.id='handoff:' || json_extract(a.metadata,'$.generation')`;
+
+// Keep the retry index independent of the encrypted result payload. A missing
+// payload must never make the corresponding dispatch key reusable.
+export class WorkerJournal implements WorkerTaskStore {
+  private constructor(private db: DatabaseSync, private cipher: Cipher) {}
+
+  static async open(root: string, cipher: Cipher) {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    await directoryIdentity(root);
+    const path = join(root, 'tasks.sqlite');
+    for (const suffix of ['', '-journal', '-wal', '-shm']) {
+      const stat = await lstat(path + suffix).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)) throw new Error('worker:storage');
+    }
+    const db = new DatabaseSync(path, { allowExtension: false });
+    try {
+      db.exec(`PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA max_page_count=32768;
+        CREATE TABLE IF NOT EXISTS request_budget (
+          id TEXT PRIMARY KEY, caller TEXT NOT NULL, worker TEXT NOT NULL,
+          started INTEGER NOT NULL, requests INTEGER NOT NULL CHECK(requests BETWEEN 0 AND 32)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS connection_limits (
+          caller TEXT PRIMARY KEY, ceiling INTEGER NOT NULL CHECK(ceiling BETWEEN 1 AND 1000000),
+          remaining INTEGER NOT NULL CHECK(remaining BETWEEN 0 AND ceiling)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS private_context (
+          id TEXT PRIMARY KEY, payload BLOB NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS worker_timeline (
+          attempt TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+          payload BLOB NOT NULL, PRIMARY KEY(attempt,seq)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS attempts (
+          id TEXT PRIMARY KEY, caller TEXT NOT NULL, request TEXT NOT NULL, metadata TEXT NOT NULL,
+          answer BLOB, UNIQUE(caller,request)
+        ) STRICT;`);
+      const journal = new WorkerJournal(db, cipher);
+      const version = db.prepare('PRAGMA user_version').get()?.user_version;
+      if (version === 0) {
+        const legacy = await new ConnectorJsonStore(root, 'tasks.json').load();
+        db.exec('BEGIN IMMEDIATE');
+        if (legacy !== undefined) {
+          if (!legacy || typeof legacy !== 'object' || !('version' in legacy) || legacy.version !== 1
+            || !('attempts' in legacy) || !Array.isArray(legacy.attempts) || legacy.attempts.length > 500)
+            throw new Error('worker:storage');
+          for (const a of legacy.attempts) journal.write(a, undefined, true);
+        }
+        db.exec('PRAGMA user_version=1; COMMIT');
+      } else if (version !== 1 && version !== 2 && version !== 3) throw new Error('worker:storage');
+      return journal;
+    } catch (error) { db.close(); throw error; }
+  }
+
+  async load() {
+    const rows = this.db.prepare('SELECT id,caller,request,metadata FROM attempts ORDER BY rowid LIMIT 20001').all();
+    return { version: 1, attempts: rows.map(row => {
+      const a = JSON.parse(String(row.metadata));
+      if (a.attemptId !== row.id || a.caller !== row.caller || a.keyHash !== row.request) throw new Error('worker:storage');
+      return a;
+    }) };
+  }
+
+  capacity(reservations: number) {
+    const pages = Number(this.db.prepare('PRAGMA page_count').get()?.page_count);
+    const reusable = Number(this.db.prepare('PRAGMA freelist_count').get()?.freelist_count);
+    const ceiling = Number(this.db.prepare('PRAGMA max_page_count').get()?.max_page_count);
+    const pageSize = Number(this.db.prepare('PRAGMA page_size').get()?.page_size);
+    // Recycled payloads release database pages without shrinking the file.
+    // Include room for the largest encrypted private branch and journal metadata.
+    return (Math.min(ceiling, 32768) - pages + reusable) * pageSize >= (reservations + 1) * reservationBytes;
+  }
+
+  // Scoped admission counts logical bytes, not SQLite pages or repository
+  // contents. Never decrypt private turns or reassign them after key rotation.
+  scopedCapacity(caller: string, worker: string, callerSlots: number, workerSlots: number) {
+    const usage = this.db.prepare(`WITH owned AS (${logicalUsage} WHERE a.caller=?)
+      SELECT sum(bytes) AS total, sum(bytes) FILTER (WHERE profile=?) AS scoped FROM owned`).get(caller, worker)!;
+    return Number(usage.total) + (callerSlots + 1) * reservationBytes <= 64 * 1024 * 1024
+      && Number(usage.scoped) + (workerSlots + 1) * reservationBytes <= workerLimits.ledgerBytesPerProfile;
+  }
+
+  createLimit(caller: string, ceiling: number) {
+    this.db.prepare('INSERT INTO connection_limits VALUES(?,?,?)').run(caller, ceiling, ceiling);
+  }
+
+  remaining(caller: string, ceiling: number) {
+    const row = this.db.prepare('SELECT remaining FROM connection_limits WHERE caller=? AND ceiling=?').get(caller, ceiling);
+    if (!row) throw new Error('worker:storage');
+    return Number(row.remaining);
+  }
+
+  reserveLimit(caller: string, ceiling: number) {
+    const count = Math.min(workerLimits.modelRequestsPerTurn, this.remaining(caller, ceiling));
+    if (!count || this.db.prepare(`UPDATE connection_limits SET remaining=remaining-?
+      WHERE caller=? AND ceiling=? AND remaining>=?`).run(count, caller, ceiling, count).changes !== 1)
+      throw new Error('worker:limit');
+    // An interrupted turn forfeits unused credits, even after the hourly window.
+    let settled = false;
+    return { count, finish: (used: number) => {
+      if (settled || !Number.isInteger(used) || used < 0 || used > count) throw new Error('worker:storage');
+      settled = true;
+      if (this.db.prepare(`UPDATE connection_limits SET remaining=remaining+?
+        WHERE caller=? AND ceiling=?`).run(count - used, caller, ceiling).changes !== 1) throw new Error('worker:storage');
+    } };
+  }
+
+  reserveBudget(id: string, caller: string, worker: string) {
+    const now = Date.now();
+    // Orphan reservations retain their full weight until the rolling window
+    // expires. This table is not the retry index or the billing record.
+    const cutoff = now - 3600000;
+    this.db.prepare('DELETE FROM request_budget WHERE started < ?').run(cutoff);
+    const usage = this.db.prepare(`SELECT sum(requests) AS total,
+      sum(requests) FILTER (WHERE caller=?) AS scoped,
+      sum(requests) FILTER (WHERE caller=? AND worker=?) AS profile FROM request_budget`).get(caller, caller, worker)!;
+    const reserved = workerLimits.modelRequestsPerTurn;
+    if (Number(usage.total) + reserved > 1024 || Number(usage.scoped) + reserved > 512
+      || Number(usage.profile) + reserved > workerLimits.hourlyRequestsPerProfile)
+      throw new Error('worker:limit');
+    this.db.prepare('INSERT INTO request_budget VALUES(?,?,?,?,?)').run(id, caller, worker, now, reserved);
+    return (requests: number) => {
+      if (requests === 0) this.db.prepare('DELETE FROM request_budget WHERE id=?').run(id);
+      else this.db.prepare('UPDATE request_budget SET requests=? WHERE id=?').run(requests, id);
+    };
+  }
+
+  private write(a: Attempt, answer?: string, importing = false) {
+    const sealed = answer === undefined ? null : this.cipher.encrypt(JSON.stringify([a.attemptId, answer]));
+    this.db.prepare(`INSERT INTO attempts(id,caller,request,metadata,answer) VALUES(?,?,?,?,?)
+      ${importing ? '' : `ON CONFLICT(id) DO UPDATE SET metadata=excluded.metadata,
+        answer=coalesce(excluded.answer,attempts.answer)`}`)
+      .run(a.attemptId, a.caller, a.keyHash, JSON.stringify(a), sealed);
+  }
+
+  async save(_state: unknown, changed: Attempt, answer?: string, material?: WorkerEdit | string,
+    events: readonly TimelineRecord[] = []) {
+    if (material === undefined && !events.length && !changed.recorded && !changed.native) return this.write(changed, answer);
+    // The usage ledger joins material to its owner. Neither may commit alone.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (typeof material === 'string') {
+        if (changed.control !== 'returning' || !changed.generation) throw new Error('worker:stale');
+        this.savePrivate(`handoff:${changed.generation}`, material);
+      } else if (material) this.savePrivate(`edit:${changed.attemptId}`, JSON.stringify(material));
+      const old = changed.recorded && this.db.prepare('SELECT metadata FROM attempts WHERE id=?').get(changed.attemptId);
+      // Old hosts cannot recycle timeline copies. Fence downgrade only on first opt-in write.
+      // A v2 host would treat a native reservation as ordinary local chat.
+      if (changed.native) this.db.exec('PRAGMA user_version=3');
+      else if (changed.recorded && !old && this.db.prepare('PRAGMA user_version').get()?.user_version === 1)
+        this.db.exec('PRAGMA user_version=2');
+      this.write(changed, answer);
+      for (const event of events) this.appendEvent(changed.attemptId, event);
+      if (old) {
+        const prior: Attempt = JSON.parse(String(old.metadata));
+        const state = (text: string) => this.appendEvent(changed.attemptId, { kind: 'state', text });
+        if (prior.phase !== changed.phase) state(changed.phase);
+        if (changed.policy && prior.policy?.version !== changed.policy.version)
+          state(`policy:${changed.policy.preset}:${changed.policy.reviewer}`);
+        if (changed.reviewedBy && prior.reviewedBy !== changed.reviewedBy) state(`review:${changed.reviewedBy}`);
+        if (changed.edit && prior.edit?.state !== changed.edit.state) state(`edit:${changed.edit.state}`);
+        if (changed.control && prior.control !== changed.control) state(`control:${changed.control}`);
+        if (!prior.accepted && changed.accepted) state('accepted');
+        if (changed.disposition && prior.disposition !== changed.disposition) state(changed.disposition);
+        if (changed.decision && prior.decision !== changed.decision) state(`decision:${changed.decision}`);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  appendEvent(id: string, event: TimelineRecord) {
+    const owner = this.db.prepare(`SELECT json_extract(metadata,'$.decision') AS decision,
+      json_extract(metadata,'$.timelineCleared') AS cleared
+      FROM attempts WHERE id=?`).get(id);
+    if (!owner || owner.cleared || owner.decision === 'approved' && event.kind === 'reply') throw new Error('worker:stale');
+    const row = this.db.prepare(`SELECT coalesce(max(seq),0)+1 AS next,
+      coalesce(sum(length(payload)+64),0) AS used FROM worker_timeline WHERE attempt=?`).get(id)!;
+    const seq = Number(row.next);
+    if ((seq === 1) !== (event.kind === 'request')) throw new Error('worker:stale');
+    const payload = this.cipher.encrypt(JSON.stringify([id, seq, event.kind, Date.now(), event.text,
+      ...(event.kind === 'request' && event.identity ? [event.identity] : [])]));
+    if (Number(row.used) + payload.length + 64 > (event.kind === 'state' ? 480 : 384) * 1024) throw new Error('worker:limit');
+    this.db.prepare('INSERT INTO worker_timeline VALUES(?,?,?,?)').run(id, seq, event.kind, payload);
+  }
+
+  timeline(id: string, after: number) {
+    if (!Number.isSafeInteger(after) || after < 0) throw new Error('worker:invalid-input');
+    return this.db.prepare(`SELECT seq,kind,payload FROM worker_timeline
+      WHERE attempt=? AND seq>? ORDER BY seq LIMIT 64`).all(id, after).map(row => {
+      if (!(row.payload instanceof Uint8Array)) throw new Error('worker:storage');
+      const [bound, seq, kind, time, text, identity] = JSON.parse(this.cipher.decrypt(Buffer.from(row.payload)));
+      if (bound !== id || seq !== row.seq || kind !== row.kind || !Number.isSafeInteger(time)
+        || typeof text !== 'string' || !['request', 'reply', 'tool', 'state'].includes(kind)) throw new Error('worker:storage');
+      return { seq: Number(seq), kind: kind as TimelineKind, time: Number(time), text,
+        ...(kind === 'request' && identity ? { identity } : {}) };
+    });
+  }
+
+  clearTimeline(a: Attempt) {
+    if (!a.timelineCleared || a.recorded) throw new Error('worker:stale');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = this.db.prepare(`UPDATE attempts SET metadata=? WHERE id=? AND caller=? AND request=?
+        AND json_extract(metadata,'$.recorded')=1 AND json_extract(metadata,'$.release')='confirmed'`)
+        .run(JSON.stringify(a), a.attemptId, a.caller, a.keyHash);
+      if (result.changes !== 1) throw new Error('worker:stale');
+      this.db.prepare('DELETE FROM worker_timeline WHERE attempt=?').run(a.attemptId);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  purgeHistory(changes: { before: Attempt; after: Attempt }[]) {
+    const last = changes.at(-1)?.before;
+    if (!last?.cleanup?.purgeAt || last.cleanup.purgeAt > Date.now() || !last.accepted
+      || last.release !== 'confirmed' || !last.ownerTag) throw new Error('worker:stale');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // Compare the entire consent snapshot, not just the task id: a late label,
+      // cancellation or handoff must invalidate all turns in the transaction.
+      const update = this.db.prepare(`UPDATE attempts SET metadata=?,answer=NULL
+        WHERE id=? AND caller=? AND request=? AND metadata=?`);
+      const remove = this.db.prepare('DELETE FROM worker_timeline WHERE attempt=?');
+      for (const { before, after } of changes) {
+        if (before.taskId !== last.taskId || before.ownerTag !== last.ownerTag || before.caller !== last.caller
+          || before.revision !== last.revision || before.control || before.label || before.retained || before.edit
+          || before.disposition || before.phase !== 'end_turn' || !after.purged || after.recorded
+          || update.run(JSON.stringify(after), before.attemptId, before.caller, before.keyHash,
+            JSON.stringify(before)).changes !== 1) throw new Error('worker:stale');
+        remove.run(before.attemptId);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  recycle(a: Attempt, due?: number) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.recycleAnswer(a, due);
+      const last = this.db.prepare('SELECT max(seq) AS seq FROM worker_timeline WHERE attempt=?').get(a.attemptId);
+      this.db.prepare("DELETE FROM worker_timeline WHERE attempt=? AND kind='reply'").run(a.attemptId);
+      if (last?.seq) {
+        const seq = Number(last.seq) + 1;
+        const payload = this.cipher.encrypt(JSON.stringify([a.attemptId, seq, 'state', Date.now(), 'recycled']));
+        this.db.prepare("INSERT INTO worker_timeline VALUES(?,?,'state',?)").run(a.attemptId, seq, payload);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private recycleAnswer(a: Attempt, due?: number) {
+    const result = this.db.prepare(`UPDATE attempts SET metadata=?,answer=NULL
+      WHERE id=? AND caller=? AND request=? AND answer IS NOT NULL
+      AND ${due === undefined ? "json_extract(metadata,'$.disposition')='recycle'" : `json_extract(metadata,'$.disposition') IS NULL
+        AND json_extract(metadata,'$.recycleAfter')=? AND json_extract(metadata,'$.ownerTag')=?
+        AND json_extract(metadata,'$.phase')='end_turn' AND json_extract(metadata,'$.control') IS NULL
+        AND json_extract(metadata,'$.label') IS NULL AND coalesce(json_extract(metadata,'$.retained'),0)=0`}
+      AND json_extract(metadata,'$.release')='confirmed'
+      AND json_extract(metadata,'$.accepted')=1 AND json_extract(metadata,'$.decision') IS NULL`)
+      .run(JSON.stringify(a), a.attemptId, a.caller, a.keyHash, ...due === undefined ? [] : [due, a.ownerTag!]);
+    if (result.changes !== 1) throw new Error('worker:stale');
+  }
+
+  savePrivate(id: string, text: string) {
+    if (text.length > 96000) throw new Error('worker:limit');
+    const payload = this.cipher.encrypt(JSON.stringify([id, text]));
+    this.db.prepare('INSERT OR REPLACE INTO private_context(id,payload) VALUES(?,?)').run(id, payload);
+  }
+
+  readPrivate(id: string): string | undefined {
+    const bytes = this.db.prepare('SELECT payload FROM private_context WHERE id=?').get(id)?.payload;
+    if (bytes === undefined) return;
+    if (!(bytes instanceof Uint8Array)) throw new Error('worker:storage');
+    const [bound, text] = JSON.parse(this.cipher.decrypt(Buffer.from(bytes)));
+    if (bound !== id || typeof text !== 'string' || text.length > 96000) throw new Error('worker:storage');
+    return text;
+  }
+
+  answer(id: string): string | undefined {
+    const bytes = this.db.prepare('SELECT answer FROM attempts WHERE id=?').get(id)?.answer;
+    if (!(bytes instanceof Uint8Array)) return;
+    try {
+      const [bound, text] = JSON.parse(this.cipher.decrypt(Buffer.from(bytes)));
+      if (bound === id && typeof text === 'string' && text.length <= 16000) return text;
+    } catch { /* No inference from later answers when the key is unavailable. */ }
+  }
+
+  answerBytes(id: string) {
+    const size = this.db.prepare('SELECT length(answer) AS size FROM attempts WHERE id=?').get(id)?.size;
+    return typeof size === 'number' ? size : undefined;
+  }
+
+  privateBytes(id: string) {
+    const size = this.db.prepare('SELECT length(payload) AS size FROM private_context WHERE id=?').get(id)?.size;
+    return typeof size === 'number' ? size : undefined;
+  }
+
+  private measured?: { version: string; sizes: ReadonlyMap<string, WorkerUsage> };
+  inventoryBytes() {
+    // Reuse only sizes between pages, never account filtering or permissions.
+    const local = this.db.prepare('SELECT total_changes() AS n').get()!.n;
+    const external = this.db.prepare('PRAGMA data_version').get()!.data_version;
+    const version = `${local}:${external}`;
+    if (this.measured?.version !== version) {
+      const sizes = new Map<string, WorkerUsage>();
+      for (const row of this.db.prepare(logicalUsage).iterate()) {
+        const bytes = Number(row.bytes), replies = Number(row.replies);
+        sizes.set(String(row.id), { bytes, replies, history: Number(row.history), privateBytes: bytes - replies - Number(row.records) });
+      }
+      this.measured = { version, sizes };
+    }
+    return this.measured.sizes;
+  }
+
+  close() { this.db.close(); }
+}

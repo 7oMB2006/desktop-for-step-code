@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { usePanelServices } from './CodingPanelServices';
 import type { CSSProperties, ReactNode, RefObject } from 'react';
 import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowUpRight, Check, Copy, RefreshCw, X } from 'lucide-react';
@@ -200,7 +201,8 @@ function ContextMessageList({ rows, scroll, expanded, filter, language, timeForm
   </div>;
 }
 
-export function ContextPanel({ stats, state, estimate, title, language, busy, connected, expanded: fullView, onToggleExpanded, onClose, onRefresh, onError, snapshot, view = 'context', onView, runtimeRevision = 0, width = 'standard', onWidthChange }: {
+export function ContextPanel({ stats, state, estimate, title, language, busy, connected, expanded: fullView, onToggleExpanded, onClose, onRefresh, onError, snapshot, view = 'context', onView, runtimeRevision = 0, width = 'standard', onWidthChange, owner }: {
+  owner?: string;
   snapshot?: Snapshot; view?: 'status' | 'context' | 'clm'; onView?: (view: 'status' | 'context' | 'clm') => void;
   runtimeRevision?: number;
   stats?: SessionStats; state?: RuntimeState; title: string; language: 'zh' | 'en'; busy: boolean; connected: boolean;
@@ -214,9 +216,9 @@ export function ContextPanel({ stats, state, estimate, title, language, busy, co
   const [refreshing, setRefreshing] = useState(false);
   const [statusRevision, setStatusRevision] = useState(0);
   const [context, setContext] = useState<{ runtimeId: string; sessionId: string; messages?: Message[] }>();
-  const runtimeId = snapshot?.runtimeId;
+  const runtimeId = owner ?? snapshot?.runtimeId;
   const sessionId = state?.sessionId;
-  const read = window.desktop?.contextMessages;
+  const read = usePanelServices()?.contextMessages;
   const canRead = connected && !snapshot?.draftId && Boolean(runtimeId && sessionId && read);
   const currentContext = canRead && context?.runtimeId === runtimeId && context?.sessionId === sessionId ? context : undefined;
   const messages = currentContext?.messages ?? emptyMessages;

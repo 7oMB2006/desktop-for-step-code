@@ -1,0 +1,258 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { parseWorkerOperation, workerProtocol, type WorkerOperation, type WorkerProgress } from './worker-protocol';
+
+type RpcId = string | number;
+type Prompt = Extract<WorkerOperation, { method: 'dispatch' | 'send' }>;
+type Result = { taskId: string; attemptId: string; stopReason: 'end_turn' | 'cancelled' | 'max_tokens' };
+export interface AcpHost {
+  accept?(op: Extract<WorkerOperation, { method: 'accept' }>, signal: AbortSignal): Promise<unknown>;
+  createProject?(op: Extract<WorkerOperation, { method: 'create_project' }>, signal: AbortSignal): Promise<unknown>;
+  repair?(op: Extract<WorkerOperation, { method: 'review_edit' | 'status' }>, signal: AbortSignal): Promise<unknown>;
+  retention?(op: Extract<WorkerOperation, { method: 'retention_challenge' | 'retention_response' }>, signal: AbortSignal): Promise<unknown>;
+  isolatedProject?(cwd: string, repair?: boolean): Promise<string>;
+  handoff?(taskId: string, attemptId: string, cwd: string): Promise<{
+    worker: string; resumeFrom: string; acknowledge: string; summary: string; changes: unknown[];
+  }>;
+  restore?(taskId: string, attemptId: string, cwd: string): Promise<{ worker: string; resumeFrom: string }>;
+  checkDirectory(cwd: string): Promise<string>;
+  run(input: Prompt, signal: AbortSignal, emit: (text: string) => void, progress: (event: WorkerProgress) => void,
+    policy?: (value: object) => void): Promise<Result>;
+}
+type Pending = { id: RpcId; controller: AbortController };
+type Session = { id: string; cwd: string; worker: string; previous?: Pick<Result, 'taskId' | 'attemptId'>; resumeFrom?: string; pending?: Pending; uncertain?: boolean;
+  project?: string; acknowledge?: string };
+const resumeKey = 'dfsc.dev/worker-resume';
+const handoffKey = 'dfsc.dev/worker-handoff';
+const approvalKey = 'dfsc.dev/retention-approval';
+const repairKey = 'dfsc.dev/repair-review';
+const creationKey = 'dfsc.dev/create-project';
+const acceptanceKey = 'dfsc.dev/worker-accept';
+const record = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+const only = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
+const error = (id: RpcId | null, code: number, message: string) => ({ jsonrpc: '2.0', id, error: { code, message } });
+
+// One ACP stdio process, one bound session. RPC identifiers never become
+// durable request keys, session file names, or host identities.
+export class WorkerAcp {
+  private initialized = false;
+  private negotiated = false;
+  private handoffs = false;
+  private approvals = false;
+  private repairs = false;
+  private creation = false;
+  private acceptance = false;
+  private opening = false;
+  private session?: Session;
+  private closed = false;
+  private readonly lifetime = new AbortController();
+  private readonly admitted = new Set<string>();
+
+  constructor(private host: AcpHost, private notify: (event: object) => void) {}
+
+  close() {
+    this.closed = true;
+    this.lifetime.abort();
+    this.session?.pending?.controller.abort();
+  }
+
+  async receive(packet: unknown) {
+    if (!record(packet) || packet.jsonrpc !== '2.0' || typeof packet.method !== 'string')
+      return error(null, -32600, 'Invalid request');
+    const { id, method, params } = packet;
+    if (id === undefined) {
+      const session = this.session;
+      if (!this.closed && session?.pending && record(params)
+        && (method === 'session/cancel' && params.sessionId === session.id
+          || method === '$/cancel_request' && params.requestId === session.pending.id))
+        session.pending.controller.abort();
+      return;
+    }
+    if (typeof id !== 'string' && !(typeof id === 'number' && Number.isSafeInteger(id)))
+      return error(null, -32600, 'Invalid request');
+    const result = (value: object) => ({ jsonrpc: '2.0', id, result: value });
+    const invalid = () => error(id, -32602, 'Invalid parameters');
+    const unavailable = () => error(id, -32000, 'Session unavailable');
+    if (this.closed) return unavailable();
+    if (!record(params)) return invalid();
+    if (method === 'initialize') {
+      if (this.initialized || params.protocolVersion !== 1) return invalid();
+      this.initialized = true;
+      this.negotiated = !!this.host.restore && record(params._meta) && params._meta[resumeKey] === 1;
+      this.handoffs = this.negotiated && !!this.host.handoff && !!this.host.isolatedProject
+        && record(params._meta) && params._meta[handoffKey] === 1;
+      this.approvals = !!this.host.retention && record(params._meta) && params._meta[approvalKey] === 1;
+      this.repairs = this.handoffs && !!this.host.repair && record(params._meta) && params._meta[repairKey] === 1;
+      this.creation = !!this.host.createProject && record(params._meta) && params._meta[creationKey] === 1;
+      this.acceptance = this.negotiated && !!this.host.accept && record(params._meta) && params._meta[acceptanceKey] === 1;
+      return result({ protocolVersion: 1, agentCapabilities: { loadSession: false, promptCapabilities: {} }, authMethods: [],
+        ...((this.negotiated || this.approvals || this.creation) && { _meta: { ...(this.negotiated && { [resumeKey]: 1 }),
+          ...(this.creation && { [creationKey]: 1 }),
+          ...(this.acceptance && { [acceptanceKey]: 1 }),
+          ...(this.repairs && { [repairKey]: 1 }), ...(this.handoffs && { [handoffKey]: 1 }), ...(this.approvals && { [approvalKey]: 1 }) } }) });
+    }
+    if (!this.initialized) return unavailable();
+    if (method === '_dfsc/accept') {
+      if (!this.acceptance || !this.host.accept) return error(id, -32601, 'Acceptance not negotiated');
+      const session = this.session;
+      if (this.opening || !session?.previous || session.pending || session.uncertain || session.acknowledge) return unavailable();
+      let op: WorkerOperation;
+      try { op = parseWorkerOperation({ protocol: workerProtocol, method: 'accept', params }); }
+      catch { return invalid(); }
+      if (op.method !== 'accept' || op.taskId !== session.previous.taskId || op.attemptId !== session.previous.attemptId) return invalid();
+      this.opening = true;
+      try {
+        const value = await this.host.accept(op, this.lifetime.signal);
+        return !this.closed && record(value) && value.taskId === op.taskId && value.attemptId === op.attemptId
+          && value.accepted === true ? result(value) : unavailable();
+      } catch { return unavailable(); }
+      finally { this.opening = false; }
+    }
+    if (method === '_dfsc/create_project') {
+      if (!this.creation || !this.host.createProject) return error(id, -32601, 'Project creation not negotiated');
+      if (this.opening || this.session) return unavailable();
+      let op: WorkerOperation;
+      try { op = parseWorkerOperation({ protocol: workerProtocol, method: 'create_project', params }); }
+      catch { return invalid(); }
+      if (op.method !== 'create_project') return invalid();
+      this.opening = true;
+      try {
+        const value = await this.host.createProject(op, this.lifetime.signal);
+        return !this.closed && record(value) ? result(value) : unavailable();
+      } catch { return unavailable(); }
+      finally { this.opening = false; }
+    }
+    if (method === '_dfsc/review_edit' || method === '_dfsc/status') {
+      if (!this.repairs || !this.host.repair) return error(id, -32601, 'Repair review not negotiated');
+      const session = this.session;
+      if (session?.worker !== 'repair' || !session.previous || session.pending || session.uncertain) return unavailable();
+      let op: WorkerOperation;
+      try { op = parseWorkerOperation({ protocol: workerProtocol, method: method.slice(6), params }); }
+      catch { return invalid(); }
+      if (op.method !== 'review_edit' && op.method !== 'status' || op.taskId !== session.previous.taskId
+        || op.method === 'review_edit' && op.attemptId !== session.previous.attemptId) return invalid();
+      try {
+        const value = await this.host.repair(op, this.lifetime.signal);
+        return !this.closed && record(value) && value.attemptId === session.previous.attemptId ? result(value) : unavailable();
+      } catch { return unavailable(); }
+    }
+    if (method === '_dfsc/retention_challenge' || method === '_dfsc/retention_response') {
+      if (!this.approvals || !this.host.retention) return error(id, -32601, 'Use desktop approval');
+      let op: WorkerOperation;
+      try { op = parseWorkerOperation({ protocol: workerProtocol, method: method.slice(6), params }); }
+      catch { return invalid(); }
+      if (op.method !== 'retention_challenge' && op.method !== 'retention_response') return invalid();
+      try {
+        const response = await this.host.retention(op, this.lifetime.signal);
+        return !this.closed && record(response) ? result(response) : unavailable();
+      } catch { return error(id, -32000, 'Check task status and use desktop approval; do not replay'); }
+    }
+    if (method === '_dfsc/resume' || method === '_dfsc/handoff') {
+      if (method === '_dfsc/handoff' && !this.handoffs)
+        return error(id, -32601, 'DFSC handoff not negotiated; no task submitted');
+      if (!this.negotiated || !this.host.restore) return error(id, -32601, 'DFSC resume not negotiated; no task submitted');
+      const { taskId, attemptId, cwd } = params;
+      if (!only(params, ['taskId', 'attemptId', 'cwd']) || typeof taskId !== 'string'
+        || typeof attemptId !== 'string' || typeof cwd !== 'string') return invalid();
+      const original = this.session;
+      if (this.opening || original && (original.pending || original.uncertain || original.cwd !== cwd
+        || original.previous?.taskId !== taskId || original.previous.attemptId !== attemptId)) return unavailable();
+      this.opening = true;
+      try {
+        if (method === '_dfsc/handoff') {
+          const { worker, resumeFrom, acknowledge, summary, changes } = await this.host.handoff!(taskId, attemptId, cwd);
+          if (this.closed || !resumeFrom || !acknowledge || original && original.worker !== worker) return unavailable();
+          const same = original?.resumeFrom === resumeFrom && original.acknowledge === acknowledge;
+          this.session = { id: same ? original.id : randomUUID(), worker, cwd, previous: { taskId, attemptId },
+            resumeFrom, acknowledge };
+          return result({ sessionId: this.session.id, resumeFrom, acknowledge, summary, changes });
+        }
+        const { worker, resumeFrom } = await this.host.restore(taskId, attemptId, cwd);
+        if (this.closed || !resumeFrom || original && original.worker !== worker) return unavailable();
+        if (original?.resumeFrom === resumeFrom) return result({ sessionId: original.id });
+        if (original?.resumeFrom) return unavailable();
+        this.session = { id: randomUUID(), worker, cwd, previous: { taskId, attemptId }, resumeFrom };
+        return result({ sessionId: this.session.id });
+      } catch { return error(id, -32000, 'DFSC resume unavailable; no task submitted'); }
+      finally { this.opening = false; }
+    }
+    if (method === 'session/new') {
+      if (this.session || this.opening) return unavailable();
+      if (!only(params, ['cwd', 'mcpServers', '_meta']) || typeof params.cwd !== 'string'
+        || !Array.isArray(params.mcpServers) || params.mcpServers.length) return invalid();
+      const mode = record(params._meta) ? params._meta[handoffKey] : undefined;
+      const repair = record(params._meta) ? params._meta[repairKey] : undefined;
+      if (repair !== undefined && (repair !== 'repair' || mode !== 'isolated' || !this.repairs)) return invalid();
+      if (mode !== undefined && (!this.handoffs || mode !== 'isolated')) return invalid();
+      this.opening = true;
+      try {
+        const worker = repair ? 'repair' : await this.host.checkDirectory(params.cwd);
+        const project = mode === 'isolated' ? await this.host.isolatedProject!(params.cwd, !!repair) : undefined;
+        if (mode === 'isolated' && !project) return unavailable();
+        if (this.closed) return unavailable();
+        this.session = { id: randomUUID(), cwd: params.cwd, worker, project };
+        return result({ sessionId: this.session.id });
+      } catch { return unavailable(); }
+      finally { this.opening = false; }
+    }
+    if (method !== 'session/prompt') return error(id, -32601, 'Method not found');
+    const session = this.session;
+    if (this.opening || !session || params.sessionId !== session.id || session.pending || session.uncertain) return unavailable();
+    if (!only(params, ['sessionId', 'prompt', '_meta']) || !Array.isArray(params.prompt) || !params.prompt.length
+      || !params.prompt.every(block => record(block) && block.type === 'text' && typeof block.text === 'string')) return invalid();
+    const message = params.prompt.map(block => block.text).join('\n');
+    const acknowledge = record(params._meta) ? params._meta[handoffKey] : undefined;
+    if (acknowledge !== session.acknowledge) return error(id, -32602, 'Check the latest handoff before sending; no task submitted');
+    const key = randomUUID();
+    let input: WorkerOperation;
+    try {
+      input = parseWorkerOperation(session.previous
+        ? { protocol: workerProtocol, method: 'send', params: { key, taskId: session.previous.taskId,
+          previousAttempt: session.resumeFrom ?? session.previous.attemptId, message,
+          ...(typeof acknowledge === 'string' && { acknowledge }) } }
+        : { protocol: workerProtocol, method: 'dispatch', params: { key, worker: session.worker, workspace: session.project
+          ? { mode: 'isolated', project: session.project } : { mode: 'direct', cwd: session.cwd }, message } });
+    } catch { return invalid(); }
+    if (input.method !== 'dispatch' && input.method !== 'send') return invalid();
+    // A transport retry must not turn into a new paid follow-up after previous advances.
+    const fingerprint = createHash('sha256').update(JSON.stringify([session.id, id, message])).digest('hex');
+    if (this.admitted.has(fingerprint) || this.admitted.size >= 4096)
+      return error(id, -32000, 'Duplicate prompt or session limit; check task status; do not replay');
+    this.admitted.add(fingerprint);
+    const pending = session.pending = { id, controller: new AbortController() };
+    try {
+      const end = await this.host.run(input, pending.controller.signal, text => {
+        if (this.closed || session.pending !== pending || pending.controller.signal.aborted || !text) return;
+        this.notify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: session.id,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+      }, event => {
+        if (this.closed || session.pending !== pending || pending.controller.signal.aborted) return;
+        const update = event.status === 'in_progress'
+          ? { sessionUpdate: 'tool_call', toolCallId: event.id,
+            title: event.action === 'propose' ? 'Propose isolated repair' : event.action === 'check' ? 'Check syntax' : event.action === 'search' ? 'Search file'
+              : event.action === 'cases' ? 'Run cases' : event.action === 'read' ? 'Read file' : 'List directory',
+            kind: event.action === 'propose' ? 'edit' : event.action === 'check' || event.action === 'cases' ? 'other' : event.action === 'search' ? 'search' : 'read',
+            status: event.status }
+          : { sessionUpdate: 'tool_call_update', toolCallId: event.id, status: event.status };
+        this.notify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: session.id, update } });
+      }, policy => {
+        if (this.repairs && session.worker === 'repair' && !this.closed && session.pending === pending && !pending.controller.signal.aborted)
+          this.notify({ jsonrpc: '2.0', method: '_dfsc/policy', params: { sessionId: session.id, policy } });
+      });
+      if (!end.taskId || !end.attemptId || session.previous && (end.taskId !== session.previous.taskId
+        || end.attemptId === session.previous.attemptId)) throw new Error('worker:unconfirmed');
+      session.previous = end;
+      delete session.resumeFrom;
+      delete session.acknowledge;
+      return result({ stopReason: end.stopReason, ...(this.negotiated && {
+        _meta: { [resumeKey]: { taskId: end.taskId, attemptId: end.attemptId } },
+      }) });
+    } catch (reason) {
+      if (input.method === 'send' && reason instanceof Error && reason.message === 'worker:resume-required')
+        return error(id, -32000, this.negotiated ? 'Check task status and explicitly resume after handback; do not replay'
+          : 'Original session unavailable; resume not negotiated. Check task status; do not replay');
+      session.uncertain = true;
+      return error(id, -32000, 'Turn outcome unconfirmed');
+    } finally { session.pending = undefined; }
+  }
+}

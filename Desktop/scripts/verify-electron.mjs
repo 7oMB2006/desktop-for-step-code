@@ -910,7 +910,8 @@ try {
   for (const label of railLabels) {
     const button = page.locator('.right-tool-rail').getByRole('button', { name: label, exact: true });
     await button.hover();
-    await tooltip.getByText(label, { exact: true }).waitFor();
+    const tooltipText = label === '代码协作' ? '代码协作 · GitHub / GitLab' : label;
+    await tooltip.getByText(tooltipText, { exact: true }).waitFor();
     await page.waitForFunction(() => {
       const anchor = document.querySelector('.right-tool-rail .icon-button:hover');
       const bubble = document.querySelector('.app-tooltip');

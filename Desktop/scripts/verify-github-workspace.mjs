@@ -36,6 +36,8 @@ try {
   page.on('pageerror', error => errors.push(error.message));
   phase = 'unconfigured built-ins and real local remotes';
   const entry = page.locator('nav.right-tool-rail [aria-controls="git-panel"] + [aria-controls="collaboration-workspace"]');
+  await entry.hover();
+  await page.getByRole('tooltip').getByText('Code collaboration · GitHub / GitLab', { exact: true }).waitFor();
   await entry.click({ timeout: 90000 });
   assert.equal(await page.getByRole('button', { name: 'Code collaboration', exact: true }).count(), 1);
   assert.equal(await entry.getAttribute('aria-pressed'), 'true');

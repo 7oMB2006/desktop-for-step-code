@@ -645,6 +645,20 @@ test('inventory reports staged gitlink changes without comparing submodule workt
   assert.deepEqual(await readFile(index), staged);
 });
 
+test('worktree creation across services waits for the preceding authorization and survives rejection', async t => {
+  const { project, profile, service } = await fixture(t);
+  const events: string[] = [];
+  const first = service.create(project, {
+    id: randomUUID(), record: async () => { events.push('first'); },
+    authorize: async () => { throw new Error('authorization revoked'); },
+  });
+  const second = new TaskWorkspaces(profile).create(project, {
+    id: randomUUID(), record: async () => { events.push('second'); }, authorize: async () => {},
+  });
+  await Promise.all([assert.rejects(first, /authorization revoked/), second]);
+  assert.deepEqual(events, ['first', 'second']);
+});
+
 test('inventory retains unavailable associations and does not recreate missing Git controls', async t => {
   const { git, project, profile, root, service } = await fixture(t);
   const [missing, moved, ready] = await Promise.all([service.create(project), service.create(project), service.create(project)]);

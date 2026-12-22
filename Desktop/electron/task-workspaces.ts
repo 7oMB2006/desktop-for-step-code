@@ -33,6 +33,9 @@ export type TaskWorkspaceInventoryEntry = Readonly<Binding & {
 }>;
 
 export type TaskWorkspaceBaseBranch = Readonly<{ name: string; sha: string }>;
+type CreationSelection = TaskWorkspaceBaseBranch | { id: string; authorize(): Promise<void>; record(base: string): Promise<void> };
+// Session and worker services share the same repository's Git registration files.
+const creating = new Map<string, Promise<TaskWorkspace>>();
 export type TaskWorkspaceChoice = Readonly<{ path: string; branch: string; identity: string }>;
 export type TaskWorkspaceChoices = { branches: TaskWorkspaceBaseBranch[]; worktrees: TaskWorkspaceChoice[] };
 
@@ -422,7 +425,16 @@ export class TaskWorkspaces {
     return JSON.stringify([identity, branch, base]);
   }
 
-  async create(project: string, selection?: TaskWorkspaceBaseBranch | { id: string; authorize(): Promise<void>; record(base: string): Promise<void> }): Promise<TaskWorkspace> {
+  async create(project: string, selection?: CreationSelection): Promise<TaskWorkspace> {
+    const repository = key(project);
+    const previous = creating.get(repository);
+    const current = (previous ?? Promise.resolve()).catch(() => {}).then(() => this.createVerified(project, selection));
+    creating.set(repository, current);
+    try { return await current; }
+    finally { if (creating.get(repository) === current) creating.delete(repository); }
+  }
+
+  private async createVerified(project: string, selection?: CreationSelection): Promise<TaskWorkspace> {
     const intent = selection && 'id' in selection ? selection : undefined;
     const baseBranch = selection && !('id' in selection) ? selection : undefined;
     if (baseBranch && (typeof baseBranch.name !== 'string' || !baseBranch.name || !commitId.test(baseBranch.sha)))

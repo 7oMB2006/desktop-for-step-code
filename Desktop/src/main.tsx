@@ -1096,7 +1096,11 @@ function App() {
   const [contextMenu, setContextMenu] = useState<SidebarContextMenu | null>(null);
   const projectMenu = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (contextMenu?.type === 'workspace') projectMenu.current?.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true });
+    const menu = projectMenu.current;
+    if (!menu || contextMenu?.type !== 'workspace') return;
+    menu.style.left = `${Math.max(8, Math.min(contextMenu.x, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(contextMenu.y, innerHeight - menu.offsetHeight - 8))}px`;
+    menu.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true });
   }, [contextMenu]);
   const closeSessionContext = (restoreFocus: boolean) => {
     const trigger = contextMenu?.trigger;
@@ -3520,7 +3524,7 @@ function App() {
     {imageMenu && <ImageContextMenu target={imageMenu} language={data.preferences.language}
       canAdd={Boolean(bridge) && attachments.length < MAX_ATTACHMENTS}
       onAction={imageAction} onClose={() => setImageMenu(null)}/>}
-    {contextMenu?.type === 'workspace' && <div ref={projectMenu} className="sidebar-context" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }} onPointerDown={e => e.stopPropagation()}
+    {contextMenu?.type === 'workspace' && <div ref={projectMenu} className="sidebar-context project-context" role="menu" onPointerDown={e => e.stopPropagation()}
       onKeyDown={event => {
         if (event.nativeEvent.isComposing) return;
         if (event.key === 'Escape') {

@@ -293,6 +293,7 @@ select:disabled { cursor: not-allowed; opacity: .45; }
   border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
   color: var(--ink); box-shadow: 0 4px 8px oklch(0 0 0 / .16);
 }
+.sidebar-context.project-context { max-height: calc(100vh - 16px); overflow-y: auto; }
 .sidebar-context button { display: flex; width: 100%; min-height: 34px; justify-content: flex-start; padding: 7px 9px; border: 0; background: transparent; font-size: 12px; text-align: left; }
 .workspace-heading > .icon-button, .workspace-tree > .section-label > .icon-button {
   opacity: 0; pointer-events: none; transition: opacity 160ms ease-out;

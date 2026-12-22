@@ -902,7 +902,7 @@ try {
   await page.waitForTimeout(350);
   const rail = page.locator('.right-tool-rail');
   const railButtons = rail.locator('.right-tool-rail-list > .icon-button');
-  const railLabels = ['摘要', '上下文', '旁问', '变更', '终端', '浏览器', '文件预览', '子代理', '会话导航'];
+  const railLabels = ['摘要', '上下文', '旁问', '变更', 'Git 工作台', '代码协作', '终端', '浏览器', '文件预览', '子代理', '会话导航'];
   assert.deepEqual(await railButtons.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))), railLabels);
   await rail.getByRole('button', { name: '配置右栏', exact: true }).waitFor();
   assert.equal(await railButtons.filter({ has: page.locator('.lucide-message-circle-question-mark') }).count(), 1);

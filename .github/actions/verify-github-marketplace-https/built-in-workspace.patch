@@ -53,7 +53,8 @@ diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github
 +  };
 +  const toggle = await openWorkspaceToggle(false);
    await toggle.click();
-   await page.waitForFunction(async () => (await window.desktop.githubStatus()).enabled);
+-  await page.waitForFunction(async () => (await window.desktop.githubStatus()).enabled);
++  await page.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true, checked: true, disabled: false }).waitFor();
    screenshots.githubSettings = await captureScreenshot('github-settings.png');
    await closeDesktopFixtureAndWait(application);
    application = undefined;
@@ -70,7 +71,7 @@ diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github
    assert.deepEqual((await catalog()).plugins.map(plugin => plugin.id).sort(), baseline);
 +  const enabledToggle = await openWorkspaceToggle(true);
 +  await enabledToggle.click();
-+  await page.waitForFunction(async () => (await window.desktop.githubStatus()).enabled === false);
++  await page.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true, checked: false, disabled: false }).waitFor();
 +  await assertWorkspace(false, 'The built-in workspace can be disabled after uninstalling the market package');
    assert.deepEqual(pageErrors, []);
    if (httpsRevision) {

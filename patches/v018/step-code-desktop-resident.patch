@@ -2160,7 +2160,7 @@ index c3c2500a7e01da6e8d054e351e4b12ee6fd3f0f3..a483ebdde7deabef2b8349aea6b848c6
  
  export interface StepSubagentResultRecord extends StepSubagentRunResult {
 diff --git a/packages/coding-agent/src/features/subagent/execute.ts b/packages/coding-agent/src/features/subagent/execute.ts
-index 7edd5c236d5c00a4daafff241a637313cbbc9a6c..96da330dc9db9c3999b5d237b91cbca1238c6050 100644
+index 12160098fc6a3bbd3016c095755d98c7ffd91466..be293fae9c3496afdf574b684d06929e0e077345 100644
 --- a/packages/coding-agent/src/features/subagent/execute.ts
 +++ b/packages/coding-agent/src/features/subagent/execute.ts
 @@ -11,6 +11,7 @@ import path from "node:path";
@@ -2306,7 +2306,7 @@ index c6c9f69b5de2e913c326ced2a6e312a13b33d808..3e12b83543942e8a2b254173f25cae1f
  	};
  }
 diff --git a/packages/coding-agent/src/features/subagent/plugin-role-worker.ts b/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
-index 3cade838668012da38443b92bc93e54384a3aaa5..def0d718d11ece51c1a9b3904abfafbfa0eff019 100644
+index 43592dba693df19efb69daf4a86f43b5ec02847d..ce0451823b08f76a499ff5504ed72132f0048b7e 100644
 --- a/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
 +++ b/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
 @@ -71,9 +71,9 @@ export async function loadPluginRoleWorkerTools(): Promise<ToolDefinition[]> {
@@ -2322,7 +2322,7 @@ index 3cade838668012da38443b92bc93e54384a3aaa5..def0d718d11ece51c1a9b3904abfafbf
  				if (calls++ === 0) process.channel?.ref();
  				try {
 diff --git a/packages/coding-agent/src/features/subagent/rpc-adapter.ts b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
-index 832727476a9a42a63c70075cfd38e73dfd9a3adb..dce184bf4fdc75e1bc7d8dfa2e23f135dd198def 100644
+index 735d9afaa2e3944fcffa4053d4cc95c6f4eb2a29..873f32d72cfc132dde090fbaf018ac41281fc2a9 100644
 --- a/packages/coding-agent/src/features/subagent/rpc-adapter.ts
 +++ b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
 @@ -8,7 +8,7 @@
@@ -2954,7 +2954,7 @@ index 0166e766032cf06271f452a01cab5280536b7c96..e1b35b5a31552b256297af5ee8116d99
  		const timeout = setTimeout(() => controller.abort(), 15_000);
  		void modelRuntime
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index 44e6b25c7886c7b0947cc666c4f1b241ca54eedd..c5eb7712b419abde27e4c6859467448a5415dab7 100644
+index a07b0b495e223a9885abed8765ade967f96af280..61ec6301cc137c39c96cfbe32f02e7d1bfbaed51 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -54,6 +54,7 @@ import { revokePluginRoles } from "../../features/subagent/plugin-role-authority
@@ -4689,7 +4689,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  	const server = await slowServer(40);
  	config.value = { mcp_servers: { slow: { url: server.url } } };
 diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
-index 4c1414d5b095b1ff124791d187a9477c58d963ca..64a97b045104eca917b95731e1d37e4122352dcc 100644
+index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1ba970f7e 100644
 --- a/packages/coding-agent/src/step/mcp.ts
 +++ b/packages/coding-agent/src/step/mcp.ts
 @@ -1,4 +1,5 @@

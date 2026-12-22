@@ -8,6 +8,7 @@ import type { ComposerOwner, WindowConversationBridge, WindowPresentation } from
 import type { RemoteBridge } from './remote';
 import type { WebRemoteBridge } from './web-remote';
 import type { ExternalConnectorBridge } from './external-connectors';
+import type { WorkerBridge } from './worker-management';
 import type { SpeechBridge } from './speech';
 import type { WebSearchBridge } from './web-search';
 import type { PluginRemovalBridge, PluginUpdateBridge } from './plugin-update';
@@ -205,7 +206,7 @@ export interface PluginWindowSnapshot {
   };
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
-  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
+  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, WorkerBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge {
   modelServicesSettings(): Promise<import('./model-services').ModelServicesSettings>;
   promptSuggestion(owner: string, prefix: string, requestId: string, round?: number): Promise<string | undefined>;
   cancelPromptSuggestion(requestId: string): Promise<void>;
@@ -224,6 +225,9 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   pluginWindowState(): Promise<PluginWindowSnapshot>;
   pluginWindowConfigure(): Promise<void>;
   globalInstructions(): Promise<import('./global-instructions').GlobalInstructions>;
+  instructionModules(): Promise<import('./instruction-modules').InstructionDocument>;
+  saveInstructionModules(modules: import('./instruction-modules').InstructionModule[], revision: string): Promise<import('./instruction-modules').InstructionDocument>;
+  sessionInstructions(target: import('./instruction-modules').InstructionTarget, update?: { ids: string[] | null; revision: string }): Promise<import('./instruction-modules').InstructionStatus>;
   saveGlobalInstructions(content: string, revision: string): Promise<import('./global-instructions').GlobalInstructions>;
   projectInstructions(owner: import('./project-instructions').ProjectInstructionsOwner): Promise<import('./project-instructions').ProjectInstructionsStatus>;
   finishFirstRun(outcome: 'completed' | 'skipped'): Promise<Snapshot>;

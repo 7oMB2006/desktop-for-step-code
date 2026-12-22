@@ -13,6 +13,8 @@ await mkdir(join(plugin, 'dist'), { recursive: true });
 await mkdir(join(target, '.step-plugin'));
 for (const name of ['step.plugin.json', 'dfsc.plugin.json', 'README.md', 'page'])
   await cp(join(source, name), join(plugin, name), { recursive: true, force: false, errorOnExist: true });
+await cp(join(source, '../frontend-sdk/dfsc-frontend.mjs'), join(plugin, 'page/dfsc-frontend.mjs'),
+  { force: false, errorOnExist: true });
 for (const name of ['library.mjs', 'local-files.mjs', 'properties.mjs', 'steam.mjs', 'webui.mjs'])
   await cp(join(source, name), join(plugin, 'dist', name === 'webui.mjs' ? 'wallpaper-webui.mjs' : name),
     { force: false, errorOnExist: true });

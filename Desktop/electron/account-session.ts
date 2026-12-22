@@ -69,10 +69,19 @@ export class AccountVault {
   private writes = Promise.resolve();
   private pending?: { session: Session; result: Promise<boolean> };
   private retryAfter = 0;
-  constructor(private store: { load(): Promise<Auth>; save(data: Auth): Promise<void> }, private refresh: Refresh) {}
+  constructor(private store: { load(): Promise<Auth>; loadExisting?(): Promise<Auth>; save(data: Auth): Promise<void> }, private refresh: Refresh) {}
 
   async load() {
-    const { [SESSION_FIELD]: preview, ...auth } = await this.store.load();
+    return this.restore(await this.store.load());
+  }
+
+  async loadExisting() {
+    if (!this.store.loadExisting) throw new Error('Read-only account storage unavailable');
+    return this.restore(await this.store.loadExisting());
+  }
+
+  private restore(record: Auth) {
+    const { [SESSION_FIELD]: preview, ...auth } = record;
     const { [SESSION_FIELD]: nested, ...host } = (auth[HOST] ?? {}) as Auth;
     const raw = nested ?? preview;
     if (nested !== undefined) {

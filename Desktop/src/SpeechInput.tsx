@@ -15,7 +15,8 @@ type Recording = {
 };
 const configured = (settings: SpeechSettings) => settings.source === 'follow' ? settings.followAvailable
   : Boolean(settings.model && settings.endpoint && (settings.source !== 'custom' || settings.hasKey));
-export function SpeechInput({ bridge, language, disabled, statusTarget, onText, onConfigure, onActiveChange, onConsentChange }: {
+export function SpeechInput({ bridge, owner, language, disabled, statusTarget, onText, onConfigure, onActiveChange, onConsentChange }: {
+  owner?: import('./worker-management').NativeRef;
   bridge: SpeechBridge; language: string; disabled: boolean;
   statusTarget: HTMLElement | null;
   onText: (text: string, continuation: boolean) => void; onConfigure: () => void; onActiveChange: (active: boolean) => void;
@@ -156,7 +157,7 @@ export function SpeechInput({ bridge, language, disabled, statusTarget, onText, 
       if (operation.cancelled) return;
       if (!settings.acknowledged) { cancel(); setConsent(settings); return; }
       if (!configured(settings)) { cancel(); latest.current.onConfigure(); return; }
-      const request = await bridge.beginSpeech();
+      const request = await bridge.beginSpeech(owner);
       operation.id = request.id;
       if (operation.cancelled) { await bridge.cancelSpeech(request.id); return; }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });

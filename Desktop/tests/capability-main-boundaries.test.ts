@@ -290,7 +290,7 @@ function hookWorkspaceWriteFixture() {
   const workers = new Map<string, { id: string; cwd: string; project?: string }>([['resident', { id: 'resident', cwd: 'project' }]]);
   const initial = { theme: 'light', workspaces: ['project', 'other-project'],
     hookWorkspaceGenerations: { project: null, 'other-project': null } };
-  const state = { disk: initial, writes: 0, events: [] as unknown[][] };
+  const state = { disk: initial, writes: 0, events: [] as unknown[][], retired: [] as string[][] };
   let pending = '';
   const writeFile = async (path: string, contents: string) => {
     assert.equal(path, 'preferences.json.tmp');
@@ -312,6 +312,7 @@ function hookWorkspaceWriteFixture() {
     const cronWakeLaunches = { hasWorkspace: () => false }, text = value => value, pathKey = value => value;
     const primaryWorkspace = value => value, cachedSessions = () => [];
     const preferencesFile = 'preferences.json', runtimes = { workers };
+    const workerHost = { async retireProject(paths) { state.retired.push(paths); } };
     const samePath = async (left, right) => left === right, externallyOwned = () => false;
     const taskHookWorkspaces = { required: worker => worker.cwd.startsWith('task/'), parent: worker => worker.project };
     const runtimeHookRegistered = worker => preferences.workspaces.includes(worker.project ?? worker.cwd);
@@ -343,6 +344,7 @@ test('actual workspace removal preserves Hook settings and queues regular prefer
   const f = hookWorkspaceWriteFixture();
   const failed = assert.rejects(f.remove('project'), /simulated preference rename failure/);
   await f.renameStarted;
+  assert.deepEqual(f.state.retired, [['project', 'project']]);
   const saved = f.saveTheme('dark');
   assert.equal(f.state.writes, 1);
   assert.deepEqual(f.state.disk, f.initial);
@@ -362,6 +364,7 @@ test('actual workspace removal rebinds a late resident before publishing and rev
   f.workers.set(task.id, task);
   const removed = f.remove('project');
   await f.renameStarted;
+  assert.deepEqual(f.state.retired, [['project', 'project']]);
   task.project = 'project';
   f.workers.set('late', { id: 'late', cwd: 'project' });
   f.workers.set('unrelated', { id: 'unrelated', cwd: 'other-project' });
@@ -1113,6 +1116,7 @@ for (const exitConfirmed of [true, false]) {
     const settled = new Promise<void>(resolve => { settle = resolve; });
     const create = new Function('capabilityService', 'settle', 'pluginBackground', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = false;
+      const workerOnly = false;
       const startupCancelled = false;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
@@ -1122,6 +1126,7 @@ for (const exitConfirmed of [true, false]) {
       const detachColdNavigation = surface => state.detached.push(surface);
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop, network = stop;
+      const workerHost = stop;
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;
       const pluginFrontends = { invalidate() { state.frontendsClosed++; } }, pluginSidebar = undefined;
@@ -1196,12 +1201,14 @@ for (const duringStartup of [false, true]) for (const failExternalShutdown of [f
     const create = new Function('capabilityGate', 'events', 'finished', 'failExternalShutdown', 'startupCancelled',
       'disposeStarted', 'disposal', 'runtimeExecution', 'pluginBackground', javascript(`
       let quitting = false, quitPending = false, restartAfterStartupQuit = true;
+      const workerOnly = false;
       const sessionEnding = false, transition = false, window = undefined;
       const speech = { cancel() {} };
       const detached = [], coldSubmissions = { count: 0 };
       const detachColdNavigation = surface => detached.push(surface);
       const stop = { async stopAll() {}, async stop() {}, async close() {}, async shutdown() {}, async flush() {}, resume() {} };
       const runtimes = stop, terminals = stop, sessionImports = stop, remote = stop, webRemote = stop, admin = stop;
+      const workerHost = stop;
       const network = { async stop() { events.push('network-stopped'); } };
       const historyReaders = stop, collaboration = stop, bvrBridge = stop, pluginHosts = stop, conversationTiming = stop, modelSelections = stop;
       const usageEstimates = stop, workflowBindings = stop, pluginReloads = stop, miniChat = undefined, pluginWindows = undefined, browser = undefined;

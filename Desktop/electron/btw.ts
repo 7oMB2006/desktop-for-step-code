@@ -99,6 +99,13 @@ export class BtwRequests {
     this.emit(event);
     if (['done', 'error', 'cancelled'].includes(raw.kind)) this.finish(pending, event.usage);
   }
+  async shutdown(worker: SessionRuntime) {
+    const pending = this.active.get(worker.id);
+    if (!pending || pending.worker !== worker) return;
+    const { scopeId, requestId } = pending.input;
+    try { await worker.rpc.request('desktop_btw', { action: 'cancel', scopeId, requestId }, 1500); }
+    finally { this.dispose(worker); }
+  }
   dispose(worker: SessionRuntime) {
     const pending = this.active.get(worker.id);
     if (!pending || pending.worker !== worker) return;

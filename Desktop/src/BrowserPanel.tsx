@@ -157,7 +157,7 @@ export function BrowserPanel({ owner, open, replaced, overlay, expanded, blocked
     <aside id="browser-panel" className={`right-webcontent-panel browser-panel right-inspector-surface${expanded ? ' is-expanded' : ''}${open ? '' : ' is-closing'}`}
       style={{ visibility: present && !replaced ? undefined : 'hidden' }} aria-label={t('浏览器', 'Browser')} aria-hidden={!open} inert={!open}>
       <header className="right-panel-header"><h2>{t('浏览器', 'Browser')}</h2>
-        {selected?.canHandoff && context !== undefined && <button className="icon-button"
+        {!owner?.startsWith('worker:') && selected?.canHandoff && context !== undefined && <button className="icon-button"
           aria-pressed={Boolean(selected.handoff)} {...label('交给 Agent', 'Share tab with Agent')}
           onClick={() => void run(() => window.desktop!.browserHandoff(selected.id, context))}><Share2 size={15}/></button>}
         {(selected?.testing || selected?.handoff) && <button className="icon-button" {...(selected.testing

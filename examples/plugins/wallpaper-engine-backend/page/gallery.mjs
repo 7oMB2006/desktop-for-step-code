@@ -1,8 +1,32 @@
+import { connectFrontendHost } from './dfsc-frontend.mjs';
+
 const element = id => document.getElementById(id);
 const permission = 'appearance.background.apply';
 const status = value => { element('status').textContent = value; };
 let session, items = [], selected, preview, busy = false;
 let revision = sessionStorage.getItem('wallpaper-revision');
+let storage, snapshot, pendingSelection, saving = false;
+async function remember(id) {
+  if (!snapshot) return;
+  pendingSelection = id;
+  if (saving) return;
+  saving = true;
+  try {
+    while (pendingSelection) {
+      const selectedId = pendingSelection;
+      pendingSelection = undefined;
+      if (snapshot.data.gallery?.selectedId === selectedId) continue;
+      snapshot = await storage.write('plugin', snapshot.revision, {
+        ...snapshot.data, gallery: { selectedId },
+      });
+    }
+  } catch (error) {
+    pendingSelection = undefined;
+    snapshot = undefined;
+    if (error.code === 'CONFLICT') snapshot = await storage.read('plugin').catch(() => undefined);
+    if (!busy) status('Selection not saved. Reopen the gallery to reload preferences.');
+  } finally { saving = false; }
+}
 const call = async (path, method = 'GET', body) => {
   const response = await fetch(path, { method, headers: { 'x-wallpaper-session': session ?? '',
     ...(body && { 'Content-Type': 'application/json' }) }, ...(body && { body: JSON.stringify(body) }) });
@@ -17,7 +41,7 @@ function draw() {
     button.type = 'button';
     button.textContent = `${item.title} (${item.background?.mode ?? 'preview only'})`;
     button.setAttribute('aria-pressed', String(item === selected));
-    button.onclick = () => { if (!busy) void select(item); };
+    button.onclick = () => { if (!busy) { void select(item); void remember(item.id); } };
     row.append(button);
     return row;
   }));
@@ -44,11 +68,12 @@ async function select(item) {
     }
   } catch { /* A deleted local preview does not invalidate the rest of the listing. */ }
 }
-async function refresh() {
+async function refresh(initialId) {
   const { items: catalog } = await (await call('/api/catalog')).json();
   items = catalog;
-  if (selected) {
-    const matching = items.find(item => item.id === selected.id);
+  const selectedId = selected?.id ?? initialId;
+  if (selectedId) {
+    const matching = items.find(item => item.id === selectedId);
     if (matching) await select(matching);
     else { selected = undefined; element('selection').hidden = true; }
   }
@@ -93,5 +118,9 @@ try {
   history.replaceState(null, '', location.pathname);
   if (!ticket || !globalThis.dfscHost) throw new Error('Open the gallery from DFSC.');
   ({ session } = await (await call('/api/session', 'POST', { ticket })).json());
-  await refresh();
+  try {
+    ({ storage } = await connectFrontendHost());
+    snapshot = await storage?.read('plugin');
+  } catch { /* Browsing and applying do not require saved preferences. */ }
+  await refresh(snapshot?.data.gallery?.selectedId);
 } catch (error) { status(error.message); }

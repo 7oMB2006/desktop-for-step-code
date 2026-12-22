@@ -58,6 +58,47 @@ async function fixture(beforePrompt?: (worker: import('../electron/session-runti
   return { pool, broker, queue, events, transports, a, b, close, approve };
 }
 
+test('native preview cannot reach peer tools or reuse an approval after interruption', async () => {
+  const f = await fixture();
+  const preview = SessionCollaboration.localPreview(f.pool, 'extension.mjs', () => 'en',
+    worker => worker === f.a, () => assert.fail('stopped preview opened'));
+  try {
+    await preview.start();
+    const launch = preview.attach(f.a);
+    assert.ok(launch.args.includes('--no-skills'));
+    assert.equal(launch.env.DESKTOP_CRON_STATE, undefined);
+    f.a.runActive = true;
+    for (const action of ['list', 'read', 'send', 'plugin-frontend', 'attachments', 'playwright-preview'])
+      await assert.rejects(preview.dispatch(f.a, { action }), /Only local preview/);
+    await assert.rejects(preview.dispatch(f.b, { action: 'open-preview' }), /expired/);
+    const result = preview.dispatch(f.a, { action: 'open-preview', url: 'http://127.0.0.1:9000/' });
+    f.a.stopRevision = (f.a.stopRevision ?? 0) + 1;
+    f.approve(true);
+    await assert.rejects(result, /expired/);
+  } finally { f.a.runActive = false; await preview.stop(); await f.close(); }
+});
+
+test('native full access preview respects user stop and never accepts an old turn approval', async () => {
+  const f = await fixture();
+  let run = { stoppedByUser: false }, opened = 0;
+  const preview = SessionCollaboration.localPreview(f.pool, 'extension.mjs', () => 'en',
+    worker => worker === f.a, () => ++opened, () => run);
+  try {
+    await preview.start();
+    preview.attach(f.a);
+    f.a.runActive = true;
+    f.a.permissionPreset = 'full-access';
+    const open = () => preview.dispatch(f.a, { action: 'open-preview', url: 'http://127.0.0.1:9000/' });
+    await open();
+    run.stoppedByUser = true;
+    const pending = open();
+    run = { stoppedByUser: false };
+    f.approve(true);
+    await assert.rejects(pending, /turn changed/);
+    assert.equal(opened, 1);
+  } finally { f.a.runActive = false; await preview.stop(); await f.close(); }
+});
+
 test('project source lookup is scoped to the authenticated conversation and drops revoked responses', async () => {
   let release: (() => void) | undefined, entered: (() => void) | undefined;
   const reading = new Promise<void>(resolve => { entered = resolve; });

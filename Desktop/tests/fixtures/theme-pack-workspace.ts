@@ -368,6 +368,8 @@ const bridge: Partial<DesktopBridge> = {
     { kind: 'context', text: '}', oldLine: 4, newLine: 4 },
   ] }),
   cronList: async () => workbenchPreview ? workbenchCronSample(sessions, previewProjects) : { tasks: [], hosts: [], issues: [] },
+  workerIndex: async () => ({ enabled: false, summaries: true, rows: [], version: 'offline' }),
+  onWorkerInvalidated: () => () => {},
   clm: async () => ({ sessionId: snapshot.state?.sessionId ?? '', leafId: null, enabled: true,
     total: 0, revisions: [], tokens: 4466 }),
   rightPanelWidthMenu: async selected => selected === 'standard' ? 'wide' : 'standard',

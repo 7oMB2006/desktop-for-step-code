@@ -37,6 +37,7 @@ export async function connectFrontendHost(bridge = globalThis.dfscHost) {
     ...(typeof bridge.storage === 'function' && { storage: Object.freeze({
       read: scope => unwrap(() => bridge.storage({ scope })),
       write: (scope, revision, data) => unwrap(() => bridge.storage({ scope, revision, data })),
+      delete: (scope, revision) => unwrap(() => bridge.storage({ scope, revision, delete: true })),
     }) }),
     subscribe: listener => bridge.subscribe(listener),
     begin(permission, input = {}) {

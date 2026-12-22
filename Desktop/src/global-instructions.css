@@ -1,4 +1,10 @@
 .global-instructions { min-width: 0; }
+.instruction-dialog { color: var(--ink); overflow-wrap: anywhere; font-size: 13px; }
+.instruction-dialog::backdrop { background: oklch(0 0 0 / .35); }
+.instruction-picker, .instruction-custom { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 5px; margin: 10px 0; border: 0; min-width: 0; }
+.instruction-picker .disclosure-select { flex: 1; min-width: 0; }
+.instruction-picker select, .instruction-custom > input { width: 100%; scroll-margin: 6px; }
+.instruction-custom .checkbox { display: flex; gap: 6px; align-items: center; margin: 0; }
 .instructions-scope { margin: 18px 0 22px; font-size: 12px; line-height: 1.7; }
 .instructions-scope > div { display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 12px; margin-top: 6px; }
 .instructions-scope dt { color: var(--muted); }

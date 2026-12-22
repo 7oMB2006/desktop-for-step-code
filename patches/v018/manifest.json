@@ -16,7 +16,7 @@
     "step-code-desktop-subagent-display-names.patch": "fd091c0bfc56ac17809865e05c78e2d11999be3a",
     "step-code-desktop-web-takeover.patch": "b5ec30fb8d70f73921b2b38d6076edc186291507",
     "step-code-desktop-subagent-model-only.patch": "7fb0a343862fe2fa2bce950ff69af7085c3ca6ce",
-    "step-code-desktop-personal-policy.patch": "19747cc8bced6490bb690c3316fd01f1b1fde424"
+    "step-code-desktop-personal-policy.patch": "1251a20fcce392b74f35a24679b646984531e213"
   },
   "patchIds": [
     "windows-build",

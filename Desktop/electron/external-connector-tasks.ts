@@ -27,6 +27,7 @@ export interface ExternalGrant {
 export interface ExternalTaskHost {
   validate(cwd: string, roots: string[]): Promise<void>;
   create(cwd: string, valid: () => boolean, preset?: 'ask' | 'approve-for-me'): Promise<SessionRuntime>;
+  ready?(worker: SessionRuntime): Promise<void>;
   submit(worker: SessionRuntime, message: string, accepted: (queueId: string) => void, valid: () => boolean): Promise<void>;
   withdraw(worker: SessionRuntime, queueId: string): boolean;
   stop(worker: SessionRuntime): Promise<void>;
@@ -528,7 +529,9 @@ export class ExternalConnectorTasks {
     if (!(externalConnectorMethods as readonly string[]).includes(method)) fail('unsupported-method');
     // Long polling must never hold the mutation queue needed to answer or revoke.
     if (method === 'events.wait') return this.waitEvents(grant, params, valid);
-    return this.serial(async () => {
+    const preparing = Symbol('preparing');
+    let pending: Attachment | undefined;
+    const perform = () => this.serial(async () => {
       this.valid(valid);
       switch (method) {
         case 'system.capabilities': {
@@ -614,6 +617,8 @@ export class ExternalConnectorTasks {
           await this.authorize(grant, task.cwd, valid); this.mutable(valid);
           const attachment = this.attachment(task);
           if (!this.nativeAllowed(task, attachment.worker)) fail('ask-required');
+          if (pending && pending !== attachment) fail('task-not-ready');
+          if (!pending && this.host.ready) { pending = attachment; return preparing; }
           task.submission = { keyHash, inputHash }; task.phase = 'queued';
           try {
             await this.persist(); this.mutable(valid);
@@ -655,6 +660,13 @@ export class ExternalConnectorTasks {
         default: return fail('unsupported-method');
       }
     });
+    const result = await perform();
+    if (result !== preparing || !pending) return result;
+    // Do not hold the mutation queue during cold startup. Re-enter through
+    // all authorization, owner and idempotency checks before journaling.
+    try { await this.host.ready!(pending.worker); }
+    catch { this.mutable(valid); return fail('task-not-ready'); }
+    return perform();
   }
 
   private async waitEvents(grant: ExternalGrant, params: unknown, valid: () => boolean) {

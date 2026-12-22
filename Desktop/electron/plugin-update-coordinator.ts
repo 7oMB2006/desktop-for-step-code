@@ -12,7 +12,8 @@ import type { CapabilityGuard } from './capability-policy';
 import type { CapabilityGate } from './capability-gate';
 import type { RemoteMaintenanceLease, RemoteManager } from './remote-manager-core';
 
-type Checked = PluginUpdateCompatibility & { stamp: string; identity: string; version: string; scope: 'runtime' | 'theme'; frontendRunning?: true };
+type Checked = PluginUpdateCompatibility & { stamp: string; identity: string; version: string; scope: 'runtime' | 'theme';
+  frontendRunning?: true; canClearStorage?: true; clearStorage?: true };
 export type RemovalFrontendProgress = (phase: 'stopped' | 'writing' | 'intact') => void;
 type Owner = { target: RuntimeUpdateTarget; remote: boolean };
 type Observation = { sessions: PluginUpdateSession[]; affected: RuntimeUpdateTarget[]; owners: Owner[]; blockers: string[] };
@@ -155,6 +156,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       readiness: checked.status !== 'compatible' || observation.blockers.length ? 'blocked'
         : observation.affected.length ? 'needs-release' : 'ready', sessions: observation.sessions, blockers: observation.blockers,
       ...(checked.frontendRunning && { frontendRunning: true }),
+      ...(checked.canClearStorage && { canClearStorage: true }),
       ...(this.canWait(checked, observation) ? { canWaitForIdle: true } : {}) };
   }
   private waitToken(input: { token: string }) {
@@ -162,12 +164,16 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       throw new Error('capability:invalid-input');
     return input.token;
   }
-  private acceptedWait(token: string) {
-    return this.waiting?.operation.id === token ? copy(this.waiting.operation) : undefined;
+  private acceptedWait(token: string, clearStorage?: true) {
+    if (this.waiting?.operation.id !== token) return;
+    if (this.waiting.operation.clearStorage !== clearStorage) throw new Error('capability:operation-denied');
+    return copy(this.waiting.operation);
   }
-  async waitForRemoval(input: { token: string }): Promise<PluginUpdateOperation> {
-    const token = this.waitToken(input);
-    const existing = this.acceptedWait(token);
+  async waitForRemoval(input: { token: string; clearStorage?: true }): Promise<PluginUpdateOperation> {
+    if (!input || input.clearStorage !== undefined && input.clearStorage !== true) throw new Error('capability:invalid-input');
+    const { clearStorage, ...request } = input;
+    const token = this.waitToken(request);
+    const existing = this.acceptedWait(token, clearStorage);
     if (existing) return existing;
     this.options.assertAvailable();
     if (this.waiting) throw new Error('capability:removal-already-waiting');
@@ -175,17 +181,20 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     const preview = this.previews.get(token);
     if (!preview || preview.expires < this.now()) throw new Error('capability:stale');
     if (!this.canWait(preview.checked, preview.observation)) throw new Error('capability:operation-denied');
+    if (clearStorage && !preview.checked.canClearStorage) throw new Error('capability:operation-denied');
     const previous = await this.latest(preview.input.id);
     if (previous?.installation === 'unknown') throw new Error('capability:removal-review-required');
-    const concurrent = this.acceptedWait(token);
+    const concurrent = this.acceptedWait(token, clearStorage);
     if (concurrent) return concurrent;
     this.options.assertAvailable();
     if (this.waiting) throw new Error('capability:removal-already-waiting');
     if (this.running || this.options.gate.active) throw new Error('capability:busy');
     if (this.previews.get(token) !== preview || preview.expires < this.now()) throw new Error('capability:stale');
     this.previews.delete(token);
+    if (clearStorage) preview.checked = { ...preview.checked, clearStorage };
     this.waiting = { preview, expires: this.now() + waitMs, operation: {
       id: token, pluginId: preview.input.id, version: preview.checked.version, phase: 'waiting',
+      ...(clearStorage && { clearStorage }),
       installation: 'unchanged', sessions: preview.observation.sessions.map(item => ({ ...item, restoration: 'pending' })), warnings: [],
     } };
     return copy(this.waiting.operation);
@@ -224,6 +233,7 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
       const checked = await this.options.check(preview.input);
       if (this.waiting !== waiting) return false;
       if (checked.status !== 'compatible' || checked.frontendRunning || checked.identity !== preview.checked.identity
+        || preview.checked.clearStorage && !checked.canClearStorage
         || checked.stamp !== preview.checked.stamp || checked.scope !== preview.checked.scope
         || checked.version !== preview.checked.version) {
         this.finishWaiting(waiting, 'capability:stale'); return false;
@@ -347,8 +357,9 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     const current = waiting() ?? (this.operation?.pluginId === pluginId ? this.operation : undefined);
     return current ? this.present(current) : null;
   }
-  async apply(input: { token: string; release: boolean; closeFrontend?: true }): Promise<PluginUpdateOperation> {
-    if (!input || Object.keys(input).some(key => !['token', 'release', 'closeFrontend'].includes(key)) || typeof input.token !== 'string'
+  async apply(input: { token: string; release: boolean; closeFrontend?: true; clearStorage?: true }): Promise<PluginUpdateOperation> {
+    if (!input || Object.keys(input).some(key => !['token', 'release', 'closeFrontend', 'clearStorage'].includes(key)) || typeof input.token !== 'string'
+      || input.clearStorage !== undefined && (input.clearStorage !== true || this.options.recordName !== 'removal-operation.json')
       || typeof input.release !== 'boolean' || input.closeFrontend !== undefined && input.closeFrontend !== true)
       throw new Error('capability:invalid-input');
     if (this.waiting) throw new Error('capability:removal-already-waiting');
@@ -357,8 +368,10 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
     this.previews.delete(input.token);
     if (!preview || preview.expires < this.now()) throw new Error('capability:stale');
     if (preview.checked.status !== 'compatible' || preview.observation.blockers.length
+      || input.clearStorage && !preview.checked.canClearStorage
       || input.closeFrontend !== preview.checked.frontendRunning
       || preview.observation.affected.length && !input.release) throw new Error('capability:operation-denied');
+    if (input.clearStorage) preview.checked = { ...preview.checked, clearStorage: true };
     if (this.options.recordName === 'removal-operation.json') {
       const previous = await this.latest(preview.input.id);
       if (previous?.installation === 'unknown') throw new Error('capability:removal-review-required');
@@ -491,7 +504,8 @@ export class PluginUpdateCoordinator<Request extends { id: string } = PluginUpda
         item.restoration = worker?.status === 'connected' && worker.state?.sessionId === item.sessionId && !worker.mutating
           ? 'untouched' : 'unknown';
       }
-      this.operation.phase = this.operation.error || this.operation.sessions.some(item => item.restoration !== 'restored' || item.remote === 'not-restored')
+      this.operation.phase = this.operation.error || this.operation.warnings.includes('capability:plugin-storage-incomplete')
+        || this.operation.sessions.some(item => item.restoration !== 'restored' || item.remote === 'not-restored')
         ? 'attention' : 'done';
       // Consent can keep waiting after a race only if no runtime or package was touched.
       if (waiting && !releaseStarted && this.operation.installation === 'unchanged'

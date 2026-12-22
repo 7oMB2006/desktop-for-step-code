@@ -275,7 +275,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     } catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
     finally { operation.current = false; if (alive.current) setPending(false); }
   };
-  const applyRemoval = async () => {
+  const applyRemoval = async (clearStorage = false) => {
     const panel = removalPanel, preflight = panel?.preflight;
     if (!panel || !preflight || preflight.readiness === 'blocked' || operation.current || updateOperation.current
       || !bridge.pluginRemovalApply) return;
@@ -290,6 +290,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     };
     try {
       try { accept(await bridge.pluginRemovalApply({ token: preflight.token, release: preflight.readiness === 'needs-release',
+        ...(clearStorage && { clearStorage: true }),
         ...(preflight.frontendRunning && { closeFrontend: true }) })); }
       catch (error) {
         let result: PluginUpdateOperation | null | undefined;
@@ -313,7 +314,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     } catch (error) { if (alive.current) setError(capabilityErrorText(error, language === 'zh')); }
     finally { operation.current = false; if (alive.current) { setPending(false); setObservationRevision(value => value + 1); } }
   };
-  const waitForRemoval = async () => {
+  const waitForRemoval = async (clearStorage = false) => {
     const panel = removalPanel, preflight = panel?.preflight;
     if (!panel || !preflight?.canWaitForIdle || operation.current || updateOperation.current || !bridge.pluginRemovalWait) return;
     operation.current = true; setPending(true);
@@ -321,7 +322,7 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     const accept = (result: PluginUpdateOperation) => {
       if (alive.current) setRemovalPanel({ ...panel, preflight: undefined, running: false, operation: result, automatic: true });
     };
-    try { accept(await bridge.pluginRemovalWait({ token: preflight.token })); }
+    try { accept(await bridge.pluginRemovalWait({ token: preflight.token, ...(clearStorage && { clearStorage: true }) })); }
     catch (error) {
       try {
         const result = await bridge.pluginRemovalOperation?.({ pluginId: panel.pluginId });
@@ -363,7 +364,9 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
         }
         const review = result.phase === 'attention';
         setPluginNotice({ id: Date.now(), type: review ? 'warning' : 'success',
-          message: review ? t(`${watchPluginName} 的卸载需要检查`, `Review removal of ${watchPluginName}`)
+          message: result.warnings.includes('capability:plugin-storage-incomplete')
+            ? t(`已卸载 ${watchPluginName}，但存储清理未完成`, `${watchPluginName} uninstalled, but storage cleanup is incomplete`)
+            : review ? t(`${watchPluginName} 的卸载需要检查`, `Review removal of ${watchPluginName}`)
             : t(`已卸载 ${watchPluginName}`, `${watchPluginName} uninstalled`),
           ...(review ? { actions: [{ label: t('查看', 'View'), onClick: () => { setPluginNotice(null); setRemovalOpen(true); } }] } : {}),
         });
@@ -921,7 +924,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
       .map(market => ({ market, community: false }))];
   const hooksPackage = entry?.installed?.package;
   const showHooksTab = Boolean(hooksPackage?.hooksAvailable || hooksPackage?.hooksRuntimeAvailable || hooksPackage?.hooksIssue);
-  const showPermissions = Boolean(bridge.pluginPermissions && hasPluginPermissions(configurationPackage));
+  const showPermissions = Boolean(bridge.pluginPermissions && (hasPluginPermissions(configurationPackage)
+    || configurationPackage?.provenance === 'recorded' && configurationPackage.webui?.storage));
   const detailTabs = [['about', t('使用说明', 'Guide')], ['config', t('配置', 'Configuration')],
     ...(!isCustomBackground ? [['capabilities', t('能力', 'Capabilities')]] : []),
     ...(showHooksTab ? [['hooks', 'Hooks']] : []),
@@ -1289,8 +1293,8 @@ export function PluginCenter({ bridge, language, busy, active, runtimeId, curren
     {active && pluginNotice && <div className="pc-reload-notice"><NoticeToast notice={pluginNotice}
       language={language === 'zh' ? 'zh' : 'en'} onDismiss={() => setPluginNotice(null)} onDetails={() => {}}/></div>}
     <PluginUpdateDialog panel={removalPanel} open={active && removalOpen} language={language} busy={pending}
-      onClose={() => setRemovalOpen(false)} onApply={() => void applyRemoval()}
-      onWait={canWaitForRemoval ? () => void waitForRemoval() : undefined}
+      onClose={() => setRemovalOpen(false)} onApply={clear => void applyRemoval(clear)}
+      onWait={canWaitForRemoval ? clear => void waitForRemoval(clear) : undefined}
       onCancelWait={canWaitForRemoval ? () => void cancelRemovalWait() : undefined}
       onRemote={onOpenRemote ? sessionId => navigate(() => { if (!sessionId) setRemovalOpen(false); onOpenRemote(sessionId); }) : undefined}
       onCheck={() => {

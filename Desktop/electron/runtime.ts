@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
+import { windowsHookFrame } from './hook-runner-process';
 import { descendantListenersOwned, previewListenerPids } from './preview-listener';
 
 export class JsonLines {
@@ -108,19 +109,22 @@ export class RpcProcess {
   private stderr = '';
   private pending = new Map<string, { resolve: (data: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   get hasPendingRequests() { return this.pending.size > 0; }
-  constructor(private event: (value: any) => void, private maxRecordChars?: number, private containTree = false) {}
-  start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args: string[] = []) {
+  constructor(private event: (value: any) => void, private maxRecordChars?: number, private containTree: boolean | string = false) {}
+  start(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv, args: string[] = [], jobHelper?: string) {
     if (this.child || this.stopping || this.terminationHelper || this.managementStopError) throw new Error('Runtime already started or still stopping');
     this.disconnected = false;
     this.exitedChild = undefined;
     this.stderr = '';
     this.runtimePid = undefined;
     this.job = this.containTree && process.platform === 'win32'
-      ? { name: `Local\\DFSC-${randomUUID()}`, script: resolve(dirname(entry), '../../../windows-runtime-job.ps1') } : undefined;
-    const executable = this.job ? powershell() : node;
-    const launchArgs = this.job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      ? { name: `Local\\DFSC-${randomUUID()}`, script: typeof this.containTree === 'string'
+        ? this.containTree : resolve(dirname(entry), '../../../windows-runtime-job.ps1') } : undefined;
+    const payload = [entry, '--mode', 'rpc', ...args];
+    const frame = this.job && jobHelper ? windowsHookFrame(this.job.name, node, payload, cwd) : undefined;
+    const executable = this.job ? jobHelper ?? powershell() : node;
+    const launchArgs = frame ? [] : this.job ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', this.job.script, '-Spec', Buffer.from(JSON.stringify({ job: this.job.name, node,
-        args: [entry, '--mode', 'rpc', ...args], cwd }), 'utf8').toString('base64')] : [entry, '--mode', 'rpc', ...args];
+        args: payload, cwd }), 'utf8').toString('base64')] : payload;
     const child = spawn(executable, launchArgs, { cwd, env, windowsHide: true, stdio: 'pipe' });
     this.child = child;
     const decoder = new JsonLines(value => {
@@ -152,6 +156,8 @@ export class RpcProcess {
       this.event({ type: 'desktop_exit', details: { kind: 'rpc-write', message: error.message } });
       void this.stop().catch(() => {});
     });
+    // The compiled Job launcher consumes exactly one frame before handing stdin to the RPC host.
+    if (frame) child.stdin.write(frame);
     child.stdout.on('data', chunk => {
       if (this.child !== child || this.disconnected && this.managementShutdown?.child !== child) return;
       try { decoder.push(chunk); }
@@ -199,8 +205,11 @@ export class RpcProcess {
     });
   }
   respond(value: Record<string, unknown>) {
+    this.sendRecord({ ...value, type: 'extension_ui_response' });
+  }
+  sendRecord(value: Record<string, unknown>) {
     if (this.disconnected || !this.child?.stdin.writable) throw new Error('Runtime is not connected');
-    this.child.stdin.write(JSON.stringify({ ...value, type: 'extension_ui_response' }) + '\n');
+    this.child.stdin.write(JSON.stringify(value) + '\n');
   }
   hookDecision(id: string, decision: object) {
     if (this.disconnected || !this.child?.stdin.writable) throw new Error('Runtime is not connected');

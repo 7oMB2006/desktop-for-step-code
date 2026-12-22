@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/features/step-subagent-agents.ts b/packages/coding-agent/src/features/step-subagent-agents.ts
-index 9958fd8..909d95c 100644
+index 9958fd847caed8bd553146ed5d109d88503c5d9e..909d95c8f62f619f0944230d9ec6b2a52e96fc27 100644
 --- a/packages/coding-agent/src/features/step-subagent-agents.ts
 +++ b/packages/coding-agent/src/features/step-subagent-agents.ts
 @@ -24,6 +24,7 @@ export type StepAgentScope = "user" | "project" | "both";
@@ -89,7 +89,7 @@ index 9958fd8..909d95c 100644
  			path.join(options.desktopStorageRoot, "plugins"),
  			budget,
 diff --git a/packages/coding-agent/src/features/subagent/desktop-role-names.ts b/packages/coding-agent/src/features/subagent/desktop-role-names.ts
-index 23030b1..208fde6 100644
+index 23030b19ee8d5fe0555a675bcf9a085847e7e93a..208fde64c026ec67fdea208be0427a8e114c30a9 100644
 --- a/packages/coding-agent/src/features/subagent/desktop-role-names.ts
 +++ b/packages/coding-agent/src/features/subagent/desktop-role-names.ts
 @@ -69,6 +69,7 @@ export function desktopRoleContinuationFingerprint(agent: StepAgentConfig): stri
@@ -118,7 +118,7 @@ index 23030b1..208fde6 100644
  				agent.pluginRoot,
  				blocked,
 diff --git a/packages/coding-agent/src/features/subagent/execute.ts b/packages/coding-agent/src/features/subagent/execute.ts
-index 7edd5c2..1216009 100644
+index 7edd5c236d5c00a4daafff241a637313cbbc9a6c..12160098fc6a3bbd3016c095755d98c7ffd91466 100644
 --- a/packages/coding-agent/src/features/subagent/execute.ts
 +++ b/packages/coding-agent/src/features/subagent/execute.ts
 @@ -708,7 +708,7 @@ export async function prepareSubagentRun(
@@ -140,7 +140,7 @@ index 7edd5c2..1216009 100644
  				await pluginRoleRuntime.check(signal);
  				childCwd = pluginRoleRuntime.cwd;
 diff --git a/packages/coding-agent/src/features/subagent/plugin-role-authority.ts b/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
-index 115e222..23c2dc5 100644
+index 115e222c189a6506c654bdbf77191aae29e7ed4e..23c2dc5c0382cd4fee73929c4ef36cb1e919689e 100644
 --- a/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
 +++ b/packages/coding-agent/src/features/subagent/plugin-role-authority.ts
 @@ -7,7 +7,7 @@ import {
@@ -241,7 +241,7 @@ index 115e222..23c2dc5 100644
  		const root = agent.pluginRoot;
  		const pluginId = agent.pluginId;
 diff --git a/packages/coding-agent/src/features/subagent/plugin-role-worker.ts b/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
-index 3cade83..43592db 100644
+index 3cade838668012da38443b92bc93e54384a3aaa5..43592dba693df19efb69daf4a86f43b5ec02847d 100644
 --- a/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
 +++ b/packages/coding-agent/src/features/subagent/plugin-role-worker.ts
 @@ -31,10 +31,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
@@ -269,7 +269,7 @@ index 3cade83..43592db 100644
  		if (!process.connected) throw new Error("Plugin role tool host disconnected.");
  		process.send?.(message, (error) => {
 diff --git a/packages/coding-agent/src/features/subagent/rpc-adapter.ts b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
-index 8f30d56..735d9af 100644
+index 8f30d56430671c238a09fd64da5aa829f97174f7..735d9afaa2e3944fcffa4053d4cc95c6f4eb2a29 100644
 --- a/packages/coding-agent/src/features/subagent/rpc-adapter.ts
 +++ b/packages/coding-agent/src/features/subagent/rpc-adapter.ts
 @@ -321,11 +321,13 @@ export async function createSubagentRpcSession(
@@ -319,7 +319,7 @@ index 8f30d56..735d9af 100644
  					) {
  						closeStdin();
 diff --git a/packages/coding-agent/src/modes/rpc/rpc-mode.ts b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
-index 44e6b25..a07b0b4 100644
+index 44e6b25c7886c7b0947cc666c4f1b241ca54eedd..a07b0b495e223a9885abed8765ade967f96af280 100644
 --- a/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 +++ b/packages/coding-agent/src/modes/rpc/rpc-mode.ts
 @@ -59,7 +59,7 @@ import {
@@ -345,7 +345,7 @@ index 44e6b25..a07b0b4 100644
  						trusted: session.settingsManager.isProjectTrusted(),
  						agents: session.resourceLoader.getAgentsFiles().agentsFiles.map((file) => file.path),
 diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
-index 4c1414d..ec36084 100644
+index 4c1414d5b095b1ff124791d187a9477c58d963ca..ec36084a89a9a1f94e81b86874319b3344e0f27b 100644
 --- a/packages/coding-agent/src/step/mcp.ts
 +++ b/packages/coding-agent/src/step/mcp.ts
 @@ -96,6 +96,10 @@ export interface StepMcpStatus {

@@ -9,6 +9,8 @@ import { parseWebui } from '../electron/plugin-library.mjs';
 test('managed WebUI declarations require a packaged entry, fixed auth, and a local path', () => {
   const declaration = { port: 8871, guide: 'docs/webui.md', auth: 'local-ticket-v1', managedEntry: 'dist/webui.mjs' };
   assert.deepEqual(parseWebui(declaration), { ...declaration, path: '/' });
+  assert.equal(parseWebui({ ...declaration, storage: 'directories-v1' }).storage, 'directories-v1');
+  assert.throws(() => parseWebui({ ...declaration, storage: '../' }));
   for (const invalid of [{ path: '//another-host' }, { path: '/a/../b' }, { port: 0 }, { managedEntry: 'dist/../server.mjs' },
     { managedEntry: 'dist/server.mjs\n' }, { auth: undefined }, { hostname: 'localhost' }])
     assert.throws(() => parseWebui({ ...declaration, ...invalid }));

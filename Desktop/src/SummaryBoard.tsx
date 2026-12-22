@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { usePanelServices } from './CodingPanelServices';
 import { ArrowUpRight, Bot, Check, FileDiff, GitBranch, Layers3, ListTodo, Settings2, X } from 'lucide-react';
 import { SummaryMcp } from './SummaryMcp';
 import type { Message, RepositoryDiff, SessionSummary, SummaryPlan, SummaryTask } from './contracts';
@@ -76,6 +77,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
   reading?: 'available' | 'loading' | 'unavailable';
 }) {
   const [model, setModel] = useState<SessionSummary>();
+  const service = usePanelServices();
   const [repository, setRepository] = useState<RepositoryDiff>();
   const [failed, setFailed] = useState(false);
   const [completedOpen, setCompletedOpen] = useState(false);
@@ -94,7 +96,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
     onTasksRequestHandled?.(tasksRequest);
   }, [tasksRequest, onTasksRequestHandled]);
   useEffect(() => {
-    if (!runtimeId || !sessionId || !window.desktop) return;
+    if (!runtimeId || !sessionId || !service) return;
     let live = true;
     let reading = false;
     let queued = false;
@@ -105,7 +107,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
       reading = true;
       clearTimeout(timer);
       try {
-        const value = await window.desktop!.summary(runtimeId);
+        const value = await service.summary(runtimeId);
         if (live && value.sessionId === sessionId) { setModel(value); setFailed(false); }
       } catch { if (live) setFailed(true); }
       reading = false;
@@ -116,24 +118,24 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
       }
     };
     void read();
-    const unsubscribe = window.desktop.onEvent?.(event => {
+    const unsubscribe = service.onEvent?.(event => {
       if (event.runtimeId === runtimeId && (!event.sessionId || event.sessionId === sessionId)
         && ['tool_execution_end', 'agent_end'].includes(event.type)) void read();
     });
     return () => { live = false; clearTimeout(timer); unsubscribe?.(); };
-  }, [runtimeId, sessionId]);
+  }, [runtimeId, sessionId, service]);
   useEffect(() => {
-    if (!runtimeId || !window.desktop) return;
+    if (!runtimeId || !service) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const read = async () => {
-      try { const value = await window.desktop!.repositoryDiff(runtimeId); if (live) setRepository(value); }
+      try { const value = await service.repositoryDiff(runtimeId); if (live) setRepository(value); }
       catch { if (live) setRepository(undefined); }
       if (live) timer = setTimeout(read, 5000);
     };
     void read();
     return () => { live = false; clearTimeout(timer); };
-  }, [runtimeId]);
+  }, [runtimeId, service]);
   useLayoutEffect(() => {
     const key = (task: SummaryTask) => `${model?.plan?.id ?? ''}:${task.id}`;
     const newlyCompleted = tasks.filter(task => {
@@ -220,7 +222,7 @@ export function SummaryBoard({ runtimeId, sessionId, language, onOpenChanges, me
         : reading === 'unavailable' ? t('会话记录暂不可用', 'Conversation history unavailable')
           : t(sessionId ? '本轮暂无代理记录' : '请先打开一个会话', sessionId ? 'No agent records this turn' : 'Open a session first')}</p>}
     </section>
-    {!reading && <><SummaryMcp servers={model?.mcp} language={language} busy={mcpBusy} revision={capabilityRevision}
+    {!reading && service === window.desktop && <><SummaryMcp servers={model?.mcp} language={language} busy={mcpBusy} revision={capabilityRevision}
       onChanged={onMcpChanged} onRestart={onRestart} onManage={onManageMcp}/>
     <section className="sb-skills">
       <Layers3 size={14}/><span>{t('可用 Skills', 'Available Skills')}</span><strong>{model?.skillCount ?? '--'}</strong>

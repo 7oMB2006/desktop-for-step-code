@@ -20,7 +20,7 @@ const account = () => ({ step: { type: 'oauth', profile: 'step_plan', access: 'm
 function fixture(request: typeof fetch = async () => new Response('data: {"type":"transcript.text.done","text":"fixture transcript"}\n\n')) {
   const initial = account(), auth = acknowledgeSpeech(initial, 'unconfigured');
   const state = { visible: true, generation: 1, save: undefined as undefined | (() => Promise<void>),
-    saves: 0, gated: false };
+    saves: 0, gated: false, native: {} as object | undefined };
   const speech = new SpeechService(request);
   const javascript = ts.transpileModule(`
     let authData = initialAuth, appliedAuthData = initialApplied;
@@ -29,6 +29,11 @@ function fixture(request: typeof fetch = async () => new Response('data: {"type"
     let providerSettingsPending = false, providerApplyFailed = false, sessionDraft = { id: 'draft-one' };
     const capabilityGate = { get active() { return state.gated; } };
     const runtimes = { active: undefined };
+    const surface = 'main';
+    const workerHost = { nativeRuntime(...parts) {
+      if (!state.native || parts.join(':') !== 'binding:task:attempt:generation') throw Error('stale');
+      return state.native;
+    } };
     const window = { webContents: { id: 1 }, isVisible: () => state.visible };
     const rendererGenerations = { get: () => state.generation };
     const text = value => { if (typeof value !== 'string') throw new Error('Invalid text'); return value; };
@@ -49,6 +54,21 @@ function fixture(request: typeof fetch = async () => new Response('data: {"type"
 }
 const wav = () => pcmWav(new Float32Array(16000).fill(0.2));
 const follow = { source: 'follow', endpoint: '', model: 'stepaudio-2.5-asr', language: 'zh' };
+
+test('worker dictation cannot borrow a daily draft or deliver after native ownership changes', async () => {
+  const owner = { binding: 'binding', taskId: 'task', attemptId: 'attempt', generation: 'generation' };
+  let finish!: (response: Response) => void;
+  const f = fixture(() => new Promise<Response>(resolve => { finish = resolve; }));
+  for (const field of Object.keys(owner)) await assert.rejects(f.invoke('beginSpeech', { ...owner, [field]: 'stale' }));
+  const operation = await f.invoke('beginSpeech', owner);
+  assert.equal(f.speech.allowMicrophone(), true);
+  const pending = f.invoke('transcribeSpeech', operation.id, wav(), 0);
+  f.state.native = {};
+  finish(new Response('data: {"type":"transcript.text.done","text":"private"}\n\n'));
+  await assert.rejects(pending);
+  f.state.native = undefined;
+  await assert.rejects(f.invoke('beginSpeech', owner));
+});
 
 test('actual native handler uses an applied account before worker creation and only returns an opaque ID', async () => {
   const f = fixture();

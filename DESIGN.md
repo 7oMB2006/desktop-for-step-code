@@ -121,6 +121,65 @@ authorized structured output as text without executing a plugin frontend or
 showing results from another project. Reuse native form controls, the shared
 disclosure motion and chevron, the four-pixel focus gutter and reduced motion.
 
+## Information Hierarchy and Configuration
+
+Design settings around the decisions people make, not the order of fields in
+the configuration object. Before building a complex panel, identify what a
+first-time user needs to choose, what a returning user needs to scan, and
+what needs attention when something goes wrong.
+
+### First Use and Daily Management
+
+- Start an empty view with the first meaningful choice. Once items exist,
+  lead with their identities, current states and pending decisions. Keep Add
+  available without leaving a blank creation form below the list.
+- For dependent choices, ask about intent before implementation details.
+  Name presets by outcome and explain what each permits. Keep simple edits
+  inline; do not turn independent settings into a wizard.
+- Put infrequent overrides behind a shared animated disclosure. Summarize
+  effective choices when collapsed. Keep invalid or blocked settings
+  discoverable and give a direct route to the field that needs attention.
+- Going back to review a choice preserves the draft. When a change invalidates
+  earlier choices, make the reset apparent. Never carry broader permissions
+  silently into a narrower preset.
+
+### Reading Order
+
+- Use spacing to group related fields, subtle dividers between peer sections,
+  and indentation to show ownership. A quiet vertical guide can connect a long
+  expanded section to its parent. Align sibling headings and align their
+  fields one level inward. Avoid a divider per field or a box per level.
+- Give the item's identity and actual values more visual weight than labels,
+  identifiers and explanatory text. Use familiar icons as scanning cues, not
+  as a substitute for ambiguous labels. Keep identifiers and paths readable
+  and selectable when they distinguish otherwise similar items.
+- Keep state next to the item it describes, visible even when collapsed.
+  Pair a short text label with a semantic color and a dot or icon. Distinguish
+  configured from connected, and unknown from failed. Never rely on color alone.
+- Use aligned label/value pairs for independent facts rather than a sentence
+  of dot-separated flags. Collapse columns and reduce indentation in narrow
+  panes before truncating meaningful values or clipping focus rings.
+
+### Help and Decisions
+
+Use a small, separately focusable Info button beside a label for optional
+definitions, examples or protocol details. Reuse the shared `AppTooltip` on
+hover and keyboard focus. Give the button an accessible name and expose the
+explanation to assistive technology. Opening help must not toggle its setting
+or expand its section.
+
+Keep decision-critical information visible at the point of action. For
+example, a tooltip can explain how an independent approver works; the rule
+that the dispatching agent must not hold signing authority belongs beside
+the approval control. An authorization review shows the actual targets,
+permissions and consequences, not just the preset name.
+
+Use [Worker connections](Desktop/src/WorkerPanel.tsx) as a reference. Check
+the empty view, several items, pending work and adjacent expanded sections
+in light and dark themes, at narrow widths and with keyboard navigation.
+Without hovering, can someone tell what is active, which item owns each
+control, and what approving the next action will change?
+
 ## Form Focus Visibility
 
 The #262 softened focus ring is the default for ordinary form fields across
@@ -1495,5 +1554,12 @@ results as a legacy fallback, reconstruct the same projection after reopening
 or reload; canonical runtime records are never cleared or rewritten.
 
 # Product Icon
+
+For named third-party agents, use the verified official product mark across
+pairing, connection management and conversations. Reuse one shared mapping,
+record the source and preserve required notices. If an official asset cannot
+be verified or used, show the name without a mark, not a placeholder initial
+or an imitation. User-selected avatars are cosmetic overrides; neither a logo
+nor an avatar authenticates a caller or grants access.
 
 The canonical product icon is `Desktop/public/StepCode.svg`, copied unchanged from the user's StepCode.svg artwork. Use it for all product identity surfaces. `Desktop/scripts/icons.mjs` generates the Windows ICO from this asset during build/dev. Do not replace it with a terminal glyph or the default Electron icon. The sidebar begins with navigation, without a duplicate brand header.

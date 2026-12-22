@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GlobalInstructionsStore } from '../electron/global-instructions';
+import { InstructionModules } from '../electron/instruction-modules';
+import { randomUUID } from 'node:crypto';
 import { MAX_GLOBAL_INSTRUCTIONS_LENGTH } from '../src/global-instructions';
 
 async function fixture(t: TestContext) {
@@ -12,6 +14,34 @@ async function fixture(t: TestContext) {
   const agentDir = join(directory, 'agent');
   return { directory, agentDir, store: new GlobalInstructionsStore(agentDir) };
 }
+
+test('instruction modules isolate legacy, custom selections and profile scopes across restarts', async t => {
+  const { directory, store } = await fixture(t);
+  await store.save('private legacy', 'missing');
+  const repo = new InstructionModules(directory);
+  const { modules, revision } = await repo.read();
+  assert.equal((await repo.resolve({ worker: 'explorer' })).prompt, '');
+  modules[0].content = 'shared';
+  modules[1].content = 'delegate';
+  const id = randomUUID();
+  modules.push({ id, name: 'CI', content: 'tests', automatic: false, workers: ['validator'] },
+    { id: randomUUID(), name: 'local', content: 'local only', automatic: true, workers: null });
+  const saved = await repo.save(modules, revision);
+  await assert.rejects(repo.save(modules, revision), /CONFLICT/);
+  await repo.select('A', [id], saved.revision);
+  const reopened = new InstructionModules(directory);
+  assert.equal((await reopened.resolve({ local: 'A' })).prompt, 'shared\n\ntests');
+  assert.equal((await reopened.resolve({ local: 'B' })).prompt, 'shared\n\nlocal only');
+  assert.equal((await reopened.resolve({ worker: 'validator' })).prompt, 'shared\n\ndelegate\n\ntests');
+  assert.equal((await reopened.resolve({ worker: id })).prompt, 'shared\n\ndelegate');
+  assert.equal((await store.read()).content, 'private legacy');
+  const current = await reopened.read();
+  await assert.rejects(repo.select('B', ['worker'], current.revision), /INVALID/);
+  modules[2].workers = ['*'];
+  await assert.rejects(repo.save(modules, current.revision), /INVALID/);
+  await writeFile(join(directory, 'instruction-modules.json'), '{}');
+  await assert.rejects(repo.resolve({ worker: 'validator' }), /INVALID/);
+});
 
 test('global instructions default to empty without creating configuration', async t => {
   const { directory, agentDir, store } = await fixture(t);

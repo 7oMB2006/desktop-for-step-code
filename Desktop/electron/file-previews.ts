@@ -53,7 +53,7 @@ function decodePreviewText(bytes: Buffer) {
   return text;
 }
 
-export async function readPreview(path: string): Promise<FilePreviewContent> {
+export async function readPreview(path: string, expected?: Pick<import('node:fs').BigIntStats, 'dev' | 'ino'>): Promise<FilePreviewContent> {
   if (sensitiveDiffPath(path)) throw new Error('Sensitive files are not available for inline preview');
   const mode = fileMode(path);
   if (mode === 'browser' || mode === 'external') throw new Error('This file type has no inline preview');
@@ -62,6 +62,10 @@ export async function readPreview(path: string): Promise<FilePreviewContent> {
   const limitMiB = mode === 'pdf' ? 25 : mode === 'docx' ? 16 : raster ? 10 : 1;
   const handle = await open(path, 'r');
   try {
+    if (expected) {
+      const opened = await handle.stat({ bigint: true });
+      if (opened.dev !== expected.dev || opened.ino !== expected.ino || opened.nlink !== 1n) throw new Error('File changed');
+    }
     const info = await handle.stat();
     if (!info.isFile()) throw new Error('Not a regular file');
     if (info.size > limitMiB * 1024 * 1024) {

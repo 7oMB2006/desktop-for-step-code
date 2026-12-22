@@ -19,6 +19,11 @@ export interface RightRailLayout {
   hidden: RightRailBuiltin[];
 }
 
+export function resetBuiltins(layout: RightRailLayout): RightRailLayout {
+  let index = 0;
+  return { order: layout.order.map(id => isBuiltin(id) ? rightRailBuiltins[index++] : id), hidden: [] };
+}
+
 export const rightRailPluginKey = (installationId: string, entryId: string, managed?: boolean) =>
   managed ? `plugin-webui:${installationId}` : `plugin:${installationId}:${entryId}`;
 

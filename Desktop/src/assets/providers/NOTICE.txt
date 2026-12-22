@@ -1,9 +1,11 @@
 DeepSeek, Kimi, Zhipu, Alibaba Cloud, MiniMax, OpenAI, Claude, Gemini, SiliconFlow and Volcengine provider marks
 StepFun, Tavily, Exa, Brave, Bocha and SearXNG search service marks
+Codex, Hermes Agent and OpenClaw worker preset marks
 Source: lobehub/lobe-icons, @lobehub/icons-static-svg@1.105.0
 These marks identify their respective services and do not imply affiliation.
 
 Command Code provider mark adapted from the Command Code documentation favicon (commandcode.ai/docs/favicon.ico).
+Claude Code worker preset mark: official documentation favicon (https://code.claude.com/docs/en/mcp).
 
 MIT License
 

@@ -6,11 +6,13 @@ import { join } from 'node:path';
 import type { PluginWebuiServiceAction, PluginWebuiServiceState } from '../src/capabilities';
 import { optionalFile, plainFile, writePrivateData } from './plugin-files.mjs';
 import { issuePluginWebuiTicket } from './plugin-webui-launch';
+import { webuiDirectories } from './plugin-webui-storage';
 import { capabilityFailureCode } from './capability-failure.mjs';
 import type { BackgroundSource } from './plugin-background';
 
 type Target = { id: string; instance: string; fingerprint: string; root: string; port: number; entry: string;
   background?: boolean;
+  storage?: 'directories-v1';
   settings?: { protocol: string; request: (body: unknown, alive: () => boolean) => Promise<unknown> } };
 type Service = { target: Target; port: number; key: Buffer; child: ChildProcess; exited: Promise<void>;
   taskId: string; startedAt: number; background?: BackgroundSource };
@@ -119,6 +121,7 @@ export class PluginWebuiServices {
     await mkdir(profile, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error; });
     const info = await lstat(profile);
     if (!info.isDirectory() || info.isSymbolicLink() || await realpath(profile) !== profile) throw fail('invalid-path');
+    const storage = target.storage === 'directories-v1' ? await webuiDirectories(this.root, target.instance) : undefined;
     const allowed = /^(?:systemroot|windir|path|tmp|temp|tmpdir|lang|lc_all|lc_ctype)$/iu;
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.test(name)));
     const key = randomBytes(32);
@@ -188,7 +191,7 @@ export class PluginWebuiServices {
         };
         child.on('message', reply);
         void exited.then(startupError);
-        child.send({ type: 'dfsc-webui-init', instance: target.instance, fingerprint: target.fingerprint,
+        child.send({ type: 'dfsc-webui-init', instance: target.instance, fingerprint: target.fingerprint, ...storage,
           key: key.toString('base64url'), ...(target.settings ? { settings: target.settings.protocol } : {}),
           ...(directory && { backgroundOffers: directory }) },
         error => { if (error) startupError(); });

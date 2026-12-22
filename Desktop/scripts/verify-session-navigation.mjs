@@ -155,6 +155,8 @@ try {
   const modelPlaceholder = async (failed = false) => {
     const placeholder = page.locator('.model-effort[data-selection]');
     await placeholder.waitFor({ state: 'visible' });
+    assert.equal(await page.locator('.composer-tools > button[aria-label="会话指令"]').count(), 0,
+      'Navigation must not leave instruction buttons from previous sessions in the toolbar');
     assert.ok(await placeholder.locator('button').isDisabled());
     const title = await page.locator('.window-session-title').textContent();
     const index = Number(title?.match(/(\d+)$/)?.[1]);

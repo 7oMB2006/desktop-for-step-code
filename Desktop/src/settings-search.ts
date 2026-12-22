@@ -7,6 +7,8 @@ export const runtimeExecutionSetting = {
 } as const;
 
 const entries = [
+  ['workers', 'dispatch', '外部 Agent 派工', 'External agent dispatch', '配对 接入 授权 连接 ACP pairing permissions'],
+  ['worker-storage', 'ledger', '派工账本', 'Dispatch ledger', '百工 外部 Agent 设备存储 本机存储 回收 空间 device storage workers replies'],
   ['model-routing', 'routing-auxiliary', '辅助模型池', 'Auxiliary pool', '默认辅助模型 小模型 utility routing default auxiliary model'],
   ['model-routing', 'routing-title', '会话标题用途', 'Session title routing', '自动生成标题'],
   ['model-routing', 'routing-next', '回复后预测下一句', 'Suggest a follow-up', '下一条建议 prompt suggestions'],

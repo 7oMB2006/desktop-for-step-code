@@ -55,6 +55,7 @@ export interface PluginPackage {
   categories?: string[]; keywords?: string[];
   documentation: { readme?: string; changelog?: string };
   webui?: { port: number; path: string; guide: string; auth: 'local-ticket-v1'; managedEntry: string;
+    storage?: 'directories-v1';
     host?: import('./plugin-frontend-capabilities.mjs').FrontendCapabilities };
   tutorials: { title: string; creator: string; source: string; url: string; kind: 'author' | 'community' }[];
   links: { title: string; url: string }[]; warnings: string[];

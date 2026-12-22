@@ -26,6 +26,7 @@ import { BackgroundCommandsRunningError, BackgroundCommandStateError, SessionRun
 import { SessionTitles } from './session-title';
 import { titleModelIdentity, titleModelProviders } from '../src/session-title-model';
 import { GlobalInstructionsStore } from './global-instructions';
+import { InstructionModules } from './instruction-modules';
 import { inspectProjectInstructions, projectInstructionsMessage } from './project-instructions';
 import { isProjectInstructionsCommand, projectInstructionsInput } from '../src/project-instructions';
 import { hasBackgroundWork } from './background-work';
@@ -71,10 +72,12 @@ import { BvrSettings } from './bvr-settings';
 import { PluginHostLauncher } from './plugin-host-launcher';
 import { PluginPermissions } from './plugin-permissions';
 import { permissionPanel } from './plugin-permission-panel';
+import { webuiStorage } from './plugin-webui-storage';
 import { bindingProjection, bindingProposal } from './plugin-binding-projection';
 import { CAPABILITIES, HostClientError } from '../../examples/plugins/host-client/protocol.mjs';
 import { StepPluginHostProvider } from './plugin-host-step';
 import { PLUGIN_HOST_ACCOUNT_FIELD, pluginHostAccount, withPluginHostAccount } from './plugin-host-account';
+import { WorkerHost } from './worker-host';
 import { SpeechService, SPEECH_FIELD, speechSettings, saveSpeech, acknowledgeSpeech } from './speech';
 import { isProjectTrustInput, trustProject } from './project-trust';
 import { HookProjects, nextHookWorkspaceGenerations, restoreHookWorkspaceGenerations,
@@ -228,7 +231,7 @@ import { canonicalizeWorkspaceAliases, forgetSessionWorkspace, migrateWorkspaceI
 import { MAX_PROJECT_SOURCE_FOLDERS, projectSourceFolders } from '../src/project-source-folders';
 import { foldersOutsideCwd, isAvailableSourceFolder, otherProjectUsesPrimary, sourceFolderOnDisk, sourceFoldersInput } from './project-source-folders';
 import { archivedDeletionTargets, deleteManagedSessionFile, managedSessionFile } from './session-deletion';
-import { changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
+import { allSessionLabels, changeSessionLabel, EMPTY_SESSION_LABELS, forgetSessionLabels, normalizeSessionLabels } from '../src/session-labels';
 import { parseFulltextQuery, projectFulltextResult } from './session-search';
 import { decodeImageUrl, imageFileName, fileReferenceMessage, imageMime, MAX_ATTACHMENTS, MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_IMAGES } from './attachment-utils';
 import { imageBatchTooLarge, MAX_CLIPBOARD_TEXT_LENGTH } from '../src/attachment-limits';
@@ -285,6 +288,13 @@ if (taskPreview && (!packagedResidentPreview || process.platform !== 'win32' || 
     || runtimeSetup.manifest?.evaluationOnly !== true || !runtimeSetup.manifest.patches.includes('desktop-cli-task-jobs-v1')))
   refuseResidentPackage('The task preview requires its isolated Windows runtime');
 const residentJobVerifier = join(runtimeRoot, 'windows-runtime-job.ps1');
+declare const DFSC_NATIVE_JOB_HASH: string;
+declare const DFSC_NATIVE_TERMINAL_HASH: string;
+const terminalHostPath = app.isPackaged ? join(process.resourcesPath, 'terminal-runtime/host.cjs') : resolve('terminal-runtime/host.cjs');
+function verifyNativeAssets() {
+  if (!matchesResidentAsset(residentJobVerifier, DFSC_NATIVE_JOB_HASH)
+    || !matchesResidentAsset(terminalHostPath, DFSC_NATIVE_TERMINAL_HASH)) throw new Error('worker:unconfirmed');
+}
 const residentDaily = (() => {
   try {
     const proof = residentCandidateProof(packageMetadata.dfscResidentCandidate, {
@@ -303,6 +313,12 @@ if (residentDaily && residentRequested)
   refuseResidentPackage('This package selects resident execution in Desktop Settings, not with DFSC_RESIDENT_EXECUTOR');
 const isolatedPreview = residentPreview || residentRequested;
 const requestedProfile = process.env.DESKTOP_TEST_USER_DATA;
+const workerEndpoint = process.platform === 'win32' ? process.env.DFSC_WORKER_BACKGROUND : undefined;
+delete process.env.DFSC_WORKER_BACKGROUND;
+let workerOnly = workerEndpoint !== undefined;
+let attachDesktop!: () => void;
+const desktopRequested = new Promise<void>(resolve => { attachDesktop = resolve; });
+let workerNetworkStarted = false;
 const testUserData = (() => {
   if (!isolatedPreview && !(residentDaily && requestedProfile))
     return requestedProfile ? realpathSync.native(resolve(requestedProfile)) : undefined;
@@ -341,6 +357,11 @@ const modelSelections = new ModelSelections(join(app.getPath('userData'), 'model
 let window: BrowserWindow;
 let startupWindow: StartupWindow | undefined;
 let browser: BrowserTabs | undefined;
+let nativeBrowser: { owner: string; view: string } | undefined;
+function leaveNativeBrowser() {
+  nativeBrowser = undefined;
+  browser?.sync();
+}
 let pluginFrontends: PluginFrontends | undefined;
 let pluginFrontendIpc: PluginFrontendIpc | undefined;
 let pluginSidebar: PluginSidebarDock | undefined;
@@ -574,11 +595,37 @@ const externalPreparing = new Set<SessionRuntime>();
 let preparingExternal = false;
 let externalBootError = false;
 const globalInstructions = new GlobalInstructionsStore(join(dataRoot, 'agent'));
+const instructionModules = new InstructionModules(dataRoot);
+async function codingInstructions(local?: string, store = globalInstructions) {
+  const modules = await instructionModules.resolve({ local });
+  const personal = await store.read().catch(() => undefined);
+  return { prompt: modules.prompt, names: [...(personal?.content.trim() ? ['personal'] : []), ...modules.names] };
+}
 const outdatedInstructions = new WeakSet<SessionRuntime>();
 const independentRoot = join(app.getPath('userData'), 'workspaces', 'independent');
 const taskWorkspaces = new TaskWorkspaces(app.getPath('userData'));
 const taskHookWorkspaces = new TaskHookWorkspaces(taskWorkspaces);
-const isTaskWorktreePath = (path: string) => taskWorkspaces.ownsPath(path);
+const workerRoot = join(app.getPath('userData'), 'workers-v1');
+const workerWorkspaces = new TaskWorkspaces(workerRoot);
+function showReviewMenu(kind: string, selected: string, position: { x: number; y: number }, bases: string[]) {
+  if (!window) throw new Error('Missing window');
+  const options = kind === 'source'
+    ? [{ value: 'turn', label: preferences.language === 'zh' ? '上一轮' : 'Last turn' },
+      { value: 'branch', label: preferences.language === 'zh' ? '分支' : 'Branch' }]
+    : bases.map(value => ({ value, label: value }));
+  if (!options.some(option => option.value === selected)) throw new Error('Invalid review selection');
+  const [width, height] = window.getContentSize();
+  return new Promise<string | undefined>(resolve => {
+    let choice: string | undefined;
+    const menu = Menu.buildFromTemplate(options.map(option => ({
+      label: option.label, type: 'radio' as const, checked: option.value === selected,
+      click: () => { choice = option.value; },
+    })));
+    menu.popup({ window, x: Math.max(0, Math.min(width - 1, Math.round(position.x))),
+      y: Math.max(0, Math.min(height - 1, Math.round(position.y))), callback: () => resolve(choice) });
+  });
+}
+const isTaskWorktreePath = (path: string) => taskWorkspaces.ownsPath(path) || workerWorkspaces.ownsPath(path);
 const pathKey = (path: string) => normalizedWorkspaceKey(resolve(path), process.platform);
 const hookProjects = new HookProjects({
   registered: () => preferences.workspaces,
@@ -611,6 +658,8 @@ async function workspaceDirectory(path: string, signal?: AbortSignal) {
   try {
     signal?.throwIfAborted();
     const canonical = await realpath(path);
+    if (workerWorkspaces.ownsPath(path) || workerWorkspaces.ownsPath(canonical))
+      throw new Error('Managed worker worktree');
     if (!(await stat(canonical)).isDirectory()) throw new Error('Not a directory');
     signal?.throwIfAborted();
     return canonical;
@@ -701,6 +750,7 @@ async function verifyTaskSession(id: string, cwd: string, requireProject = false
   return record;
 }
 function validateRuntimeWorkspace(cwd: string, sessionPath: string | undefined, sessionId: string | undefined, candidate?: TaskWorkspace) {
+  if (workerWorkspaces.ownsPath(cwd)) throw new Error('Open this worktree from its worker task');
   // Only a locally prepared draft can start a worktree without a durable owner.
   if (candidate) {
     if (sessionPath || sessionId || pathKey(candidate.path) !== pathKey(cwd))
@@ -753,6 +803,11 @@ function flushBindingNotifications() {
   }
 }
 const capabilityService: CapabilityService = new CapabilityService({ root: dataRoot, runtime: runtimeRoot, node: nodePath,
+  clearPluginStorage: async (pluginId, instance) => {
+    await pluginFrontendIpc!.preferences.clear({ pluginId, instance }, () => true);
+    await webuiStorage(dataRoot, instance, 'cache', () => true);
+    await webuiStorage(dataRoot, instance, 'data', () => true);
+  },
   beforeFrontendReplacement: id => {
     pluginBackground.clear((_state, owner) => owner.pluginId === id);
     pluginFrontendIpc?.replacement(id);
@@ -867,7 +922,7 @@ const sites = new SiteService(async () => (await stepPage.snapshot()).installed,
   (key, work) => withSiteMcp({ node: nodePath, bundle: stepPage.bundlePath, home: stepPage.homePath, key }, work));
 let sitePreview: SitePreview | undefined;
 const terminals = new TerminalSessions(nodePath,
-  app.isPackaged ? join(process.resourcesPath, 'terminal-runtime/host.cjs') : resolve('terminal-runtime/host.cjs'),
+  terminalHostPath,
   event => { if (window && !window.isDestroyed()) window.webContents.send('terminal-event', event); });
 crashLog.setPhase('runtime staged');
 const env: NodeJS.ProcessEnv = { ...isolatedEnvironment(dataRoot), NODE_COMPILE_CACHE: join(dataRoot, 'compile-cache'),
@@ -936,6 +991,7 @@ const accountAllowance = new AccountAllowanceService(() => appliedAuthData, allo
     } finally {
       officialAccountChanging = false;
       settingsMutation = !capabilityService.runtimeAvailable;
+      await resumeWorkerAccount();
       await pluginHosts.resumeDeferred();
     }
   });
@@ -975,6 +1031,9 @@ async function persistAuth(next: Record<string, unknown>, login?: AccountWrite) 
   speech.cancel();
   bvrBridge.invalidate();
   if (next.step !== authData.step || next[PLUGIN_HOST_ACCOUNT_FIELD] !== authData[PLUGIN_HOST_ACCOUNT_FIELD]) {
+    const previous = pluginHostAccount(authData), incoming = pluginHostAccount(next);
+    if (incoming?.binding.id !== previous?.binding.id || incoming?.account.channel !== previous?.account.channel)
+      await workerHost.invalidate();
     pluginHostProvider.invalidateAccount();
     pluginHosts.invalidateAccount();
     frontendAllowance.cancel();
@@ -1339,6 +1398,7 @@ const runtimes: SessionRuntimes = new SessionRuntimes(event => {
   pluginsReset: worker => pluginHosts.invalidate(worker),
   language: () => preferences.language,
   validateWorkspace: validateRuntimeWorkspace,
+  instructions: id => preparingExternal ? Promise.resolve({ names: [], prompt: '' }) : codingInstructions(id && `coding:${id}`),
   taskWorkspaceRestored: (worker, task, pending) => taskHookWorkspaces.stage(worker, task, pending),
   canReuseEmpty: worker => !isTaskWorktreePath(worker.cwd) && !outdatedInstructions.has(worker)
     && (!worker.state?.sessionId || !composers.hasInput({ sessionId: worker.state.sessionId })),
@@ -2448,6 +2508,117 @@ const webRemote = new WebRemoteServer({
     window.webContents.send('runtime-event', { type: 'desktop_web_remote', state });
 });
 const externalRoot = join(app.getPath('userData'), 'external-connectors');
+function workerDirectoryEligible(path: string) {
+  const root = resolve(path).toLowerCase() + '\\';
+  const privateRoot = resolve(app.getPath('userData')).toLowerCase() + '\\';
+  return root.length > 4 && !privateRoot.startsWith(root) && !root.startsWith(privateRoot);
+}
+const workerHost = new WorkerHost({
+  instructions: worker => instructionModules.resolve({ worker }),
+  files: ids => Promise.all(ids.map(async id => {
+    const path = attachedFiles.get(id);
+    if (!path || await realpath(path) !== path) throw new Error('worker:stale');
+    const info = await stat(path);
+    if (!info.isFile() || info.size > MAX_FILE_BYTES || attachedFiles.get(id) !== path) throw new Error('worker:stale');
+    return path;
+  })),
+  browser: (owner, view, open) => {
+    if (open) {
+      nativeBrowser = { owner, view };
+      browser?.sync();
+    } else if (nativeBrowser?.view === view && nativeBrowser.owner === owner) leaveNativeBrowser();
+  },
+  closeNativeViews: (taskId, generation) => {
+    const owner = `worker:${taskId}:${generation}`;
+    if (nativeBrowser?.owner === owner) leaveNativeBrowser();
+    browser?.discard(owner);
+    if (browser?.hasTabs(owner)) throw new Error('worker:unconfirmed');
+  },
+  drainLocal: async (_taskId, _generation, cwd) => {
+    verifyNativeAssets();
+    const inside = (path: string) => pathKey(path) === pathKey(cwd) || pathKey(path).startsWith(`${pathKey(cwd)}/`);
+    if (terminals.list().some(tab => inside(tab.cwd)) || [...runtimes.workers.values()].some(other => inside(other.cwd)))
+      throw new Error('worker:unconfirmed');
+  },
+  native: {
+    stepPlan,
+    workspaces: workerWorkspaces,
+    safeAgents: runtimeManifest.patches?.includes('desktop-subagent-redaction') === true,
+    menu: (request, bases) => showReviewMenu(request.kind, request.selected, request, bases),
+    pickFile: async defaultPath => {
+      if (!window || window.isDestroyed()) throw new Error('worker:stale');
+      const result = await dialog.showOpenDialog(window, { defaultPath, properties: ['openFile'] });
+      return result.canceled ? undefined : result.filePaths[0];
+    },
+    emitBtw: (generation, event) => {
+      if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+        window.webContents.send('worker-btw-event', generation, event);
+    },
+    preview: { path: join(runtimeRoot, 'desktop-sessions.mjs'), open: (owner, url, onUserStop) => {
+      if (!browser) throw new Error('worker:unconfirmed');
+      return browser.openPreview(owner, url, onUserStop);
+    } },
+    instructions: taskId => codingInstructions(`native:${taskId}`, testUserData
+      ? new GlobalInstructionsStore(join(testUserData, 'native-fixture', 'agent')) : globalInstructions),
+    verifyAssets: verifyNativeAssets,
+    terminal: {
+      host: terminalHostPath,
+      script: residentJobVerifier,
+      helper: () => {
+        const path = join(runtimeRoot, 'windows-hook-job.exe');
+        if (!matchesResidentAsset(path, runtimeManifest.windowsHookJobSha256)) throw new Error('worker:unconfirmed');
+        return path;
+      },
+      home: testUserData || undefined,
+      emit: (generation, event) => {
+        if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+          window.webContents.send('worker-terminal-event', generation, event);
+      },
+    },
+    language: () => preferences.language,
+    node: nodePath, entry: join(runtimeRoot, 'step/dist/bundle/step.js'),
+    environment: () => testUserData ? isolatedEnvironment(join(testUserData, 'native-fixture')) : authEnvironment(),
+  },
+  invalidated: task => {
+    if (nativeBrowser && (!task || nativeBrowser.owner.startsWith(`worker:${task}:`))) leaveNativeBrowser();
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('worker-invalidated', task);
+  },
+  convert: async (copy, ready) => {
+    const { writeWorkerCopy } = await import('./worker-conversion');
+    await writeWorkerCopy(join(dataRoot, 'sessions'), independentRoot, copy, ready);
+  },
+  converted: () => emit({ type: 'desktop_sessions_changed' }),
+  labelAllowed: id => allSessionLabels(preferences.sessionLabels ?? EMPTY_SESSION_LABELS).some(label => label.id === id),
+  root: workerRoot, runtime: runtimeRoot,
+  keyHelper: join(app.isPackaged ? join(process.resourcesPath, 'workers') : __dirname, 'windows-worker-key.exe'),
+  projects: () => preferences.workspaces,
+  available: () => process.platform === 'win32' && safeStorage.isEncryptionAvailable()
+    && matchesResidentAsset(join(runtimeRoot, 'windows-worker-read.exe'), runtimeManifest.windowsWorkerReadSha256)
+    && matchesResidentAsset(join(runtimeRoot, 'windows-worker-edit.exe'), runtimeManifest.windowsWorkerEditSha256)
+    && matchesResidentAsset(join(runtimeRoot, 'worker-cases.cjs'), runtimeManifest.workerCasesSha256)
+    && matchesResidentAsset(join(runtimeRoot, 'worker-restricted.mjs'), runtimeManifest.workerRestrictedSha256),
+  allowed: path => preferences.workspaces.some(p => pathKey(p) === pathKey(path)) && workerDirectoryEligible(path),
+  eligible: path => workerDirectoryEligible(path) && !/(?:^|\\)(?:\.ssh|\.codex|\.stepcode|\.aws|appdata|windows)(?:\\|$)/iu.test(path)
+    && !(resolve(homedir()).toLowerCase() + '\\').startsWith(resolve(path).toLowerCase() + '\\'),
+  encrypt: value => safeStorage.encryptString(value),
+  decrypt: value => safeStorage.decryptString(value),
+  account: () => {
+    if (officialAccountChanging || quitting || quitPending || updateInstalling || providerApplyFailed) return;
+    if (testUserData) {
+      const port = process.env.DESKTOP_TEST_WORKER_PORT;
+      if (app.isPackaged || !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return;
+      return { id: 'fixture', channel: 'fixture', endpoint: `http://127.0.0.1:${port}/v1`, key: 'worker-test' };
+    }
+    const active = pluginHostAccount(appliedAuthData), saved = pluginHostAccount(authData);
+    if (!active || active.binding.id !== saved?.binding.id || active.account.channel !== saved.account.channel) return;
+    return { id: active.binding.id, channel: active.account.channel, endpoint: active.account.endpoint, key: active.account.key };
+  },
+  request: providerFetch,
+});
+let workerReady: Promise<void> = Promise.resolve();
+async function resumeWorkerAccount() {
+  await workerHost.resumeAccount().catch(() => console.warn('Worker listeners could not resume after account change'));
+}
 const pluginConfirmations = new PluginConfirmations(externalRoot, {
   resolve: binding => capabilityService.confirmationSource(binding),
   confirm: async ({ source, notice, summary }) => {
@@ -2469,6 +2640,7 @@ const pluginConfirmations = new PluginConfirmations(externalRoot, {
 });
 const externalTasks: ExternalConnectorTasks = new ExternalConnectorTasks({
   validate: (cwd, roots) => externalConnectors.validate(cwd, roots),
+  ready: worker => runtimes.waitForTools(worker, 6500),
   create: async (cwd, valid, preset = 'ask') => {
     if (!valid() || preparingExternal) throw new Error('connector:unavailable');
     preparingExternal = true;
@@ -3703,7 +3875,7 @@ const sessionNavigation = new SessionNavigation(prepareSession, ({ worker, value
 const miniNavigation = new SessionNavigation(prepareSession,
   ({ worker, value }) => commitSessionNavigation(worker, value, 'mini'), () => {}, { settled: recycleSessionRuntimes });
 async function connect(cwd: string, sessionPath?: string, rememberProject = true, resetPermission = false, surface: Surface = 'main',
-  taskId?: string, projectPath?: string | null, linked?: Extract<DraftWorkspaceTarget, { kind: 'existing' }>) {
+  taskId?: string, projectPath?: string | null, savedId?: string, linked?: Extract<DraftWorkspaceTarget, { kind: 'existing' }>) {
   if (transition) throw new Error('Workspace operation in progress');
   transition = true;
   try {
@@ -3726,6 +3898,7 @@ async function connect(cwd: string, sessionPath?: string, rememberProject = true
       await taskWorkspaces.verifyChoice(await authorizedTaskProject(project), linked);
     }
     const worker = task && taskId && sessionPath ? await startTaskWorker(task, { id: taskId, file: sessionPath })
+      : savedId && sessionPath ? await runtimes.prepareSaved(nodePath, entry, canonical, environment, { id: savedId, path: sessionPath }, true)
       : surface === 'mini' ? await runtimes.prepare(nodePath, entry, canonical, environment, sessionPath, undefined, true)
       : await runtimes.open(nodePath, entry, canonical, environment, sessionPath, undefined, true,
         peer => !linked && (workerProject(peer) ?? null) === project);
@@ -3982,6 +4155,37 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     // The listener and device grants do not depend on the admin session catalog.
     if (webAvailable()) await listSessions(AbortSignal.timeout(5000)).catch(() => {});
     return webRemote.refresh();
+  }
+  if (method === 'workerState' || method === 'workerAction' || method === 'workerIndex' || method === 'workerDetail'
+    || method === 'workerCheckout' || method === 'workerInventory' || method === 'workerTimeline' || method === 'workerNative'
+    || method === 'workerLocalHistory') {
+    if (surface !== 'main' || quitting || quitPending || updateInstalling) throw new Error('worker:unavailable');
+    await workerReady;
+    if (method === 'workerState') return workerHost.snapshot();
+    if (method === 'workerIndex') {
+      const index = workerHost.index();
+      return index.version === args[0] ? undefined : index;
+    }
+    if (method === 'workerTimeline') {
+      if (officialAccountChanging || transition || providerSettingsPending) throw new Error('worker:busy');
+      return workerHost.timeline(args[0], args[1], args[2], args[3], args[4]);
+    }
+    if (method === 'workerDetail') {
+      if (officialAccountChanging) throw new Error('worker:busy');
+      return workerHost.detail(args[0], args[1], args[2]);
+    }
+    if (transition || settingsMutation || providerSettingsPending || officialAccountChanging) throw new Error('worker:busy');
+    if (method === 'workerCheckout') return workerHost.checkout(args[0], args[1]);
+    if (method === 'workerInventory') return workerHost.inventory(args[0], args[1], args[2]);
+    const ready = () => !transition && !settingsMutation && !providerSettingsPending
+      && !officialAccountChanging && !quitting && !quitPending && !updateInstalling;
+    try { return method === 'workerLocalHistory' ? await workerHost.localArchive(args[0], args[1], args[2], args[3], () => ready() && taskCurrent())
+      : method === 'workerNative' ? await workerHost.nativeOperation(args[0], ready)
+      : await workerHost.action(args[0], ready); }
+    catch (error) {
+      if (error instanceof Error && /^worker:[a-z-]+$/u.test(error.message)) throw error;
+      throw new Error('worker:unavailable');
+    }
   }
   if (method === 'externalConnectorState' || method === 'externalConnectorAction') {
     if (surface !== 'main') throw new Error('connector:unavailable');
@@ -4286,11 +4490,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         || [...runtimes.workers.values()].some(worker => runtimes.isBusy(worker) || worker.operations || worker.mutating
           || worker.stopping || worker.queued || worker.status === 'connecting' || pendingMessages.list(worker).length);
       if (updateInstalling) throw new Error('Update installation in progress');
+      if (workerHost.busy()) throw new InstallerFailure('busy');
       updateInstalling = true;
       let success = false;
       try {
         await installer.install(async () => {
           if (busy()) throw new InstallerFailure('busy');
+          await workerHost.prepareUpdate();
           await conversationTiming.flush(); await modelSelections.flush(); await workflowBindings.flush();
           await usageEstimates.flush();
           await terminals.stopAll();
@@ -4305,7 +4511,14 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           await externalTasks.flush().catch(() => crashLog.record('external-connectors', new Error('External task state could not be saved')));
         });
         success = true;
-      } finally { if (!success) { updateInstalling = false; pluginReloads.resume(); } }
+      } finally {
+        if (!success) {
+          updateInstalling = false;
+          pluginReloads.resume();
+          await workerHost.resumeAfterUpdateFailure().catch(() =>
+            crashLog.record('workers', new Error('Worker recovery after update failed')));
+        }
+      }
       return;
     }
     case 'browserOpenLink':
@@ -4622,7 +4835,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         if (candidate) {
           worker = await startTaskWorker(candidate, undefined, undefined, draft.workspace);
         } else {
-          created = await (target?.kind === 'existing' ? connect(target.path, undefined, false, false, surface, undefined, draft.workspace, target)
+          created = await (target?.kind === 'existing' ? connect(target.path, undefined, false, false, surface, undefined, draft.workspace, undefined, target)
             : draft.workspace ? connect(primaryWorkspace(draft.workspace), undefined, true, false, surface, undefined, draft.workspace)
             : newIndependentSession(surface));
           worker = runtimes.require(created.runtimeId);
@@ -4707,6 +4920,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       browser!.assertContext(args[3]);
       return browser!.move(text(args[0], 80), text(args[1], 80), args[2]);
     case 'browserHandoff':
+      if (nativeBrowser) throw new Error('worker:unavailable');
       if (typeof args[1] !== 'number') throw new Error('Invalid browser context');
       return browser!.chooseHandoff(text(args[0], 80), browser!.assertContext(args[1]), () => {
         const worker = runtimes.active;
@@ -4716,6 +4930,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       await browser!.profilesReady;
       return browser!.profiles.snapshot();
     case 'browserProfileOpen': {
+      if (nativeBrowser) throw new Error('worker:unavailable');
       if (typeof args[2] !== 'number') throw new Error('Invalid browser context');
       await browser!.profilesReady;
       browser!.assertContext(args[2]);
@@ -4813,21 +5028,8 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       if (!window || !['source', 'base'].includes(kind) ||
         !Number.isFinite(position?.x) || !Number.isFinite(position?.y)) throw new Error('Invalid review menu');
       const worker = args[0] === undefined ? undefined : runtimes.require(text(args[0], 80));
-      const options = kind === 'source'
-        ? [{ value: 'turn', label: preferences.language === 'zh' ? '上一轮' : 'Last turn' },
-          { value: 'branch', label: preferences.language === 'zh' ? '分支' : 'Branch' }]
-        : worker ? (await repositoryDiff(worker.cwd, undefined, await taskRepositoryGit(worker))).bases.map(value => ({ value, label: value })) : [];
-      if (!options.length || !options.some(option => option.value === selected)) throw new Error('Invalid review selection');
-      const [width, height] = window.getContentSize();
-      return new Promise<string | undefined>(resolve => {
-        let choice: string | undefined;
-        const menu = Menu.buildFromTemplate(options.map(option => ({
-          label: option.label, type: 'radio' as const, checked: option.value === selected,
-          click: () => { choice = option.value; },
-        })));
-        menu.popup({ window, x: Math.max(0, Math.min(width - 1, Math.round(position.x))),
-          y: Math.max(0, Math.min(height - 1, Math.round(position.y))), callback: () => resolve(choice) });
-      });
+      return showReviewMenu(kind, selected, position, kind === 'base' && worker
+        ? (await repositoryDiff(worker.cwd, undefined, await taskRepositoryGit(worker))).bases : []);
     }
     case 'workflows': {
       const worker = runtimes.require(text(args[0], 80));
@@ -5223,6 +5425,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         throw new Error('This project is preparing a scheduled task; try again shortly');
       transition = true;
       try {
+        await workerHost.retireProject([path, primary]);
         await editWorkspaceMembership(() => retireHookWorkspace(primary, current => removeWorkspace(current, path)));
         if (startupWorkspaceIssue && pathKey(startupWorkspaceIssue) === pathKey(primary)) startupWorkspaceIssue = undefined;
         startupError = undefined;
@@ -5263,6 +5466,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         const recoverStartup = !sessionDraft && !runtimes.active && preferences.workspace &&
           pathKey(preferences.workspace) === pathKey(path);
         await assertRelocationIdle();
+        await workerHost.retireProject([path, primary]);
         await editWorkspaceMembership(() => retireHookWorkspace(primary,
           current => relocateWorkspace(current, path, destination, sessions), destination, nextProject));
         for (const worker of new Set([...affected, ...peers()])) await runtimes.remove(worker);
@@ -5396,7 +5600,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         } finally { transition = false; }
         const result = await connect(cwd, savedFile, false,
           Boolean(target.sessionId && preferences.workspaceSessionRedirects?.[target.sessionId]),
-          surface, task ? target.sessionId : undefined, project ?? null);
+          surface, task ? target.sessionId : undefined, project ?? null, target.sessionId);
         if (approval && result.state?.sessionId !== target.sessionId) throw new Error('capability:restart-session-unconfirmed');
         return result;
       } finally { restartPending = false; }
@@ -5581,7 +5785,7 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       const task = await verifyTaskSession(id, target.cwd, true);
       if (openingSessions.has(id) || miniNavigation.pending(id)) throw new Error('Session is opening');
       return connect(target.cwd, target.path, false, Boolean(preferences.workspaceSessionRedirects?.[target.id]), surface,
-        task ? id : undefined, target.workspacePath ?? null);
+        task ? id : undefined, target.workspacePath ?? null, id);
     }
     case 'cloneSession': {
       if (transition || deletingArchived) throw new Error('Workspace operation in progress');
@@ -6339,8 +6543,17 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       } finally { speechSaving = false; }
     }
     case 'beginSpeech': {
-      const currentScope = () => sessionDraft ? `draft:${sessionDraft.id}`
+      const owner = args[0];
+      const currentScope = () => {
+        if (owner !== undefined) {
+          if (surface !== 'main' || !owner || ![owner.binding, owner.taskId, owner.attemptId, owner.generation]
+            .every(v => typeof v === 'string' && v.length)) return undefined;
+          try { return workerHost.nativeRuntime(owner.binding, owner.taskId, owner.attemptId, owner.generation); }
+          catch { return undefined; }
+        }
+        return sessionDraft ? `draft:${sessionDraft.id}`
         : runtimes.active?.state?.sessionId ? `runtime:${runtimes.active.id}:${runtimes.active.state.sessionId}` : undefined;
+      };
       const scope = currentScope();
       const configuration = authData[SPEECH_FIELD], credential = appliedAuthData.step;
       const generation = rendererGenerations.get(window.webContents.id);
@@ -6355,6 +6568,46 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
     case 'finishSpeech': return speech.finish(args[0]);
     case 'cancelSpeech':
       speech.cancel(text(args[0], 80)); return;
+    case 'sessionInstructions': {
+      if (surface !== 'main') throw new Error('Unavailable');
+      const [target, update] = args;
+      let local: string, loaded: string[] | undefined;
+      let current: () => boolean;
+      if (typeof target?.taskId === 'string') {
+        const index = workerHost.index();
+        const row = index.rows.find(r => r.taskId === target.taskId && r.attemptId === target.attemptId);
+        current = () => {
+          const latest = workerHost.index();
+          return !!latest.accountBinding && latest.accountBinding === target.binding && latest.rows.some(r =>
+            r.taskId === target.taskId && r.attemptId === target.attemptId && r.generation === target.generation);
+        };
+        if (!row || !current()) throw new Error('worker:stale');
+        local = `native:${row.taskId}`;
+        loaded = row.nativePhase === 'active' && row.generation
+          ? workerHost.nativeRuntime(target.binding, row.taskId, row.attemptId, row.generation).read(row.generation).instructionNames
+          : workerHost.loadedInstructions(row.taskId);
+      } else {
+        const w = runtimes.active;
+        if (!w || w.id !== target?.runtimeId || !w.state?.sessionId || w.state.sessionId !== target.sessionId)
+          throw new Error('Session changed');
+        local = `coding:${w.state.sessionId}`;
+        current = () => runtimes.active === w && w.state?.sessionId === target.sessionId;
+        loaded = w.instructionNames;
+        if (update) outdatedInstructions.add(w);
+      }
+      if (update) await instructionModules.select(local, update.ids, update.revision, current);
+      const { choices, revision, automatic } = await instructionModules.resolve({ local });
+      if (!current()) throw new Error('Session changed');
+      return { loaded, choices, revision, automatic };
+    }
+    case 'instructionModules':
+    case 'saveInstructionModules': {
+      if (surface !== 'main') throw new Error('Unavailable');
+      if (method === 'instructionModules') return instructionModules.read();
+      const saved = await instructionModules.save(args[0], args[1]);
+      for (const worker of runtimes.workers.values()) outdatedInstructions.add(worker);
+      return saved;
+    }
     case 'globalInstructions': return globalInstructions.read();
     case 'saveGlobalInstructions': {
       const saved = await globalInstructions.save(args[0], args[1]);
@@ -6483,7 +6736,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
           routingCatalog = undefined;
           predictedTurns.reset(predictionScope(authData));
           appliedAuthData = authData;
-        } finally { officialAccountChanging = false; }
+        } finally {
+          officialAccountChanging = false;
+          await resumeWorkerAccount();
+        }
         await admin.stop();
         admin.start(nodePath, join(runtimeRoot, 'admin.mjs'), dataRoot, authEnvironment());
         const current = runtimes.active;
@@ -6491,11 +6747,13 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
         await runtimes.stopAll();
         if (draft) await beginSession(draft.workspace);
         else if (current) {
-          const sessionPath = login ? current.state?.sessionFile : undefined;
+          // Empty runtimes advertise a future history path before the first persisted turn.
+          const sessionPath = login && current.state?.sessionFile && existsSync(current.state.sessionFile)
+            ? current.state.sessionFile : undefined;
           if (!sessionPath && (isTaskWorktreePath(current.cwd) || preferences.workspaceSessionWorktrees?.[current.state?.sessionId ?? '']))
             await beginSession(preferences.workspace);
           else await connect(current.cwd, sessionPath, false, false, 'main',
-            isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined, workerProject(current) ?? null);
+            isTaskWorktreePath(current.cwd) ? current.state?.sessionId : undefined, workerProject(current) ?? null, current.state?.sessionId);
         }
         emit({ type: 'desktop_view_changed', surface: 'mini', restorePresentation: true });
         return { remotePaused };
@@ -6773,8 +7031,19 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
             shared: !!account && sharedStepAccount(auth, { ...account, accountId: account.id }),
             invalidate: () => pluginFrontendIpc?.replacement(owner.pluginId),
             clear: () => pluginFrontendIpc!.preferences.clear(owner, current),
-          }).then(result => {
+            clearFiles: async area => {
+              capabilityService.assertWebuiStopped(owner.pluginId);
+              await webuiStorage(dataRoot, owner.instance, area, current);
+            },
+          }).then(async result => {
             if (input.action !== 'read') frontendBroker.changed(owner.instance, 'permissions-changed');
+            if ((input.action !== 'read' || input.measure === true) && (pkg.webui?.storage || result.storage)) {
+              const preferences = await pluginFrontendIpc!.preferences.usage(owner).catch(() => null);
+              const running = capabilityService.managedTasks().some(task => task.pluginId === owner.pluginId);
+              const measure = (area: 'data' | 'cache') => webuiStorage(dataRoot, owner.instance, area).catch(() => null);
+              result.localStorage = { preferences, running,
+                ...(pkg.webui?.storage && { data: await measure('data'), cache: await measure('cache') }) };
+            }
             return result;
           });
         });
@@ -7235,6 +7504,10 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (quitPending) return;
   quitPending = true;
+  if (workerOnly) {
+    void workerHost.shutdown().then(() => network.stop()).finally(() => { quitting = true; app.quit(); });
+    return;
+  }
   void (async () => {
     let quitStage = 'review';
     const advanceQuit = (stage: string) => {
@@ -7280,6 +7553,7 @@ app.on('before-quit', event => {
       await remote.shutdown();
       await webRemote.stop();
       advanceQuit('external-connectors');
+      await workerHost.shutdown(!sessionEnding);
       await externalConnectors.shutdown();
       advanceQuit('services');
       await pluginReloads.close();
@@ -7317,10 +7591,37 @@ app.on('before-quit', event => {
   })();
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
-app.on('second-instance', showMainWindow);
+app.on('second-instance', (_event, _argv, _cwd, data) => {
+  if (data && typeof data === 'object' && 'workerOnly' in data && data.workerOnly === true) return;
+  if (workerOnly) { workerOnly = false; attachDesktop(); }
+  showMainWindow();
+});
 app.on('activate', showMainWindow);
-if (!app.requestSingleInstanceLock()) { quitting = true; app.quit(); }
+if (!app.requestSingleInstanceLock({ workerOnly })) { quitting = true; app.quit(); }
 else app.whenReady().then(async () => {
+  if (workerOnly && workerEndpoint !== undefined) {
+    try {
+      if (!/^[a-f0-9]{32}$/u.test(workerEndpoint) || !await workerHost.canStart(workerEndpoint))
+        throw new Error('worker:unavailable');
+      authData = appliedAuthData = testUserData ? {} : await vault.loadExisting();
+      const stored = JSON.parse(await readFile(preferencesFile, 'utf8'));
+      if (!Array.isArray(stored.workspaces) || !stored.workspaces.every((p: unknown) => typeof p === 'string'))
+        throw new Error('worker:unavailable');
+      preferences.workspaces = stored.workspaces;
+      await network.start(stored.network ?? { mode: 'system', proxyUrl: '' });
+      workerNetworkStarted = true;
+      await workerHost.initialize(workerEndpoint);
+    } catch {
+      if (workerOnly) { app.quit(); return; }
+    }
+    if (workerOnly) {
+      const idle = setInterval(() => {
+        if (workerOnly && workerHost.idle(60000)) { clearInterval(idle); app.quit(); }
+      }, 5000);
+      await desktopRequested;
+      clearInterval(idle);
+    }
+  }
   if (!noAcceptanceFocus || process.env.DESKTOP_TEST_STARTUP_WINDOW === '1')
     startupWindow = new StartupWindow(noAcceptanceFocus, !app.isPackaged ? process.env.DESKTOP_DEV_URL : undefined,
       { pending: true }, { retry: () => stopStartup(true), close: () => stopStartup(false) });
@@ -7386,7 +7687,7 @@ else app.whenReady().then(async () => {
   startupCheckpoint('network');
   preferences.autoGenerateSessionTitles = preferences.autoGenerateSessionTitles !== false;
   preferences.sessionTitleModel = titleModelIdentity(preferences.sessionTitleModel) ?? null;
-  await network.start(preferences.network ?? { mode: 'system', proxyUrl: '' });
+  if (!workerNetworkStarted) await network.start(preferences.network ?? { mode: 'system', proxyUrl: '' });
   startupCheckpoint('appearance');
   preferences = migrateWorkspaceIdentity(preferences);
   if (preferences.git !== undefined) preferences.git = normalizeGitPreferences(preferences.git);
@@ -7580,7 +7881,8 @@ else app.whenReady().then(async () => {
   crashLog.setPhase('window created');
   browser = new BrowserTabs(window, event => {
     if (!window.isDestroyed()) window.webContents.send('browser-event', event);
-  }, () => preferences.language, () => browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
+  }, () => preferences.language, () => nativeBrowser?.owner ?? browserOwner(sessionDraft, runtimes.active), backgroundAcceptance);
+  window.webContents.on('did-start-loading', leaveNativeBrowser);
   pluginSidebar = new PluginSidebarDock(window, () => browserOwner(sessionDraft, runtimes.active), snapshot => {
     if (!window.isDestroyed()) window.webContents.send('plugin-sidebar-changed', snapshot);
   }, backgroundAcceptance);
@@ -8081,6 +8383,9 @@ else app.whenReady().then(async () => {
       }
     })();
   }
+  workerReady = workerHost.initialize().catch(async () => {
+    await crashLog.record('workers', new Error('Worker startup unavailable'));
+  });
   externalReady = startup.then(async () => {
     if (externalBootError || quitting || quitPending || updateInstalling) return;
     try { await externalConnectors.initialize(); }
@@ -8122,5 +8427,5 @@ else app.whenReady().then(async () => {
   if (!noAcceptanceFocus) dialog.showErrorBox('Desktop for Step Code',
     startupFailure === 'PLUGIN_UPDATE_RECOVERY_REQUIRED' ? startupPluginUpdateRecoveryNotice : String(error));
   pluginFrontends?.invalidate();
-  quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), webRemote.stop(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
+  quitting = true; void pluginReloads.close().then(() => Promise.all([historyReaders.close(), remote.shutdown(), webRemote.stop(), workerHost.shutdown(), externalConnectors.shutdown(), sessionImports.close(), runtimes.stopAll(), admin.stop(), capabilityService.stop(), collaboration.stop(), terminals.stopAll(), pluginHosts.close(), hookRuntime.dispose()])).finally(() => app.quit());
 });

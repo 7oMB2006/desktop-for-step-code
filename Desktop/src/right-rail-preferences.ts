@@ -19,6 +19,15 @@ export interface RightRailLayout {
   hidden: RightRailBuiltin[];
 }
 
+export const workerRailItem = (id: string) => isBuiltin(id) && id !== 'git' && id !== 'collaboration';
+
+export function resetBuiltins(layout: RightRailLayout): RightRailLayout {
+  const tools = rightRailBuiltins.filter(workerRailItem);
+  let index = 0;
+  return { order: layout.order.map(id => workerRailItem(id) ? tools[index++] : id),
+    hidden: layout.hidden.filter(id => !workerRailItem(id)) };
+}
+
 export const rightRailPluginKey = (installationId: string, entryId: string, managed?: boolean) =>
   managed ? `plugin-webui:${installationId}` : `plugin:${installationId}:${entryId}`;
 

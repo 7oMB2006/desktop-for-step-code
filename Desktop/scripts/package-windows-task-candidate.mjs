@@ -20,7 +20,7 @@ const commit = git('rev-parse', 'HEAD');
 const json = async file => JSON.parse(await readFile(file, 'utf8'));
 const { build: config, devDependencies, scripts, dependencies, packageManager, pnpm, ...metadata } =
   await json(join(desktop, 'package.json'));
-assert.equal(metadata.version, '2.0.0-preview.1');
+assert.equal(metadata.version, '2.0.0-preview.2');
 assert.equal(metadata.name, 'desktop-for-step-code');
 assert.equal(config.appId, 'community.stepcode.desktop');
 assert.ok(!metadata.dfscResidentPreview && !metadata.dfscTaskPreview && !metadata.dfscResidentCandidate);

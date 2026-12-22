@@ -2,11 +2,20 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { CapabilityCatalog, PluginPackage } from '../src/capabilities';
 import { moveRightRailItem, normalizeRightRailLayout, rightRailBuiltins, rightRailPluginEntries, rightRailPluginKey,
-  toggleRightRailItem, validateRightRailLayout, visibleRightRailItems } from '../src/right-rail-preferences';
+  resetBuiltins, toggleRightRailItem, validateRightRailLayout, visibleRightRailItems, workerRailItem } from '../src/right-rail-preferences';
 
 const first = '12345678-1234-1234-1234-123456789abc';
 const replacement = '98765432-1234-1234-1234-123456789abc';
 const workbench = rightRailPluginKey(first, 'workbench');
+
+test('resetting takeover tools does not unpin or reorder unrelated plugins', () => {
+  const layout = normalizeRightRailLayout({ order: ['file', workbench, 'browser', 'git'], hidden: ['context', 'git'] });
+  const reset = resetBuiltins(layout);
+  assert.deepEqual(reset.hidden, ['git']);
+  assert.deepEqual(reset.order.slice(3, 5), ['git', 'collaboration']);
+  assert.equal(reset.order[1], workbench);
+  assert.deepEqual(visibleRightRailItems(reset, new Map()).filter(workerRailItem), rightRailBuiltins.filter(workerRailItem));
+});
 
 test('right rail keeps existing defaults and never selects discovered plugin entries by default', () => {
   assert.deepEqual(normalizeRightRailLayout(), { order: rightRailBuiltins, hidden: [] });

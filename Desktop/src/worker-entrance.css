@@ -1,0 +1,64 @@
+.worker-joint {
+  display: inline-block;
+  position: relative;
+  width: 20px;
+  aspect-ratio: 1;
+  flex: none;
+  pointer-events: none;
+}
+.worker-joint::before, .worker-joint::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  mask: url('./assets/baigong.svg') center / contain no-repeat;
+  background: currentColor;
+}
+.worker-joint::before {
+  color: var(--primary);
+  clip-path: polygon(0 0, 65% 0, 65% 40%, 50% 40%, 50% 60%, 35% 60%, 35% 100%, 0 100%);
+}
+.worker-joint::after {
+  color: var(--ink);
+  clip-path: polygon(65% 0, 100% 0, 100% 100%, 35% 100%, 35% 60%, 50% 60%, 50% 40%, 65% 40%);
+}
+.worker-hub-heading .worker-joint { z-index: 2; }
+.worker-hub-heading:has(+ .workbench-scroll-frame .worker-welcome) :is(.worker-joint, h1) {
+  visibility: hidden;
+}
+.remote-page .worker-welcome {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: clamp(28px, 17dvh, 210px) 8px 32px;
+}
+.worker-welcome .worker-joint { width: 92px; margin-bottom: 38px; }
+.remote-page .worker-welcome h2 { font-size: 28px; line-height: 1.3; }
+.remote-page .worker-welcome p { margin: 12px 0 30px; color: var(--muted); font-size: 15px; }
+.remote-page .worker-welcome button.primary { min-height: 40px; padding-inline: 22px; gap: 14px; font-size: 14px; }
+.worker-welcome small { margin-top: 16px; line-height: 1.65; text-wrap: balance; }
+@media (prefers-reduced-motion: no-preference) {
+  .worker-welcome { animation: worker-arrive 420ms ease-out; }
+  .worker-welcome .worker-joint::before, .worker-welcome .worker-joint::after {
+    animation: worker-float 3s ease-in-out infinite alternate;
+  }
+  .worker-joint::before { --direction: -1; }
+  .worker-joint::after { --direction: 1; }
+  .worker-hub-heading:not(:has(+ .workbench-scroll-frame .worker-welcome)) .worker-joint::before,
+  .worker-hub-heading:not(:has(+ .workbench-scroll-frame .worker-welcome)) .worker-joint::after {
+    background: linear-gradient(110deg, currentColor 40%, var(--bg) 50%, currentColor 60%) 100% 0 / 300% 100%;
+    animation: worker-join 400ms cubic-bezier(.2,.75,.2,1);
+  }
+}
+@keyframes worker-arrive {
+  from { opacity: 0; transform: translateY(8px); }
+}
+@keyframes worker-float {
+  from { transform: translate(calc(6% * var(--direction)), calc(5% * var(--direction))); }
+  to { transform: translate(calc(11% * var(--direction)), calc(10% * var(--direction))); }
+}
+@keyframes worker-join {
+  from { transform: translate(calc(9% * var(--direction)), calc(8% * var(--direction))); }
+  58% { transform: none; background-position: 100% 0; }
+  to { background-position: 0 0; }
+}

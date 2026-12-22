@@ -1,0 +1,157 @@
+import { open } from 'node:fs/promises';
+import { workerBuiltins } from '../src/worker-management';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { unsealConnection } from './worker-key';
+import type { AcpHost } from './worker-acp';
+import { requestWorker, type WorkerConnection } from './worker-channel';
+import { workerProtocol } from './worker-protocol';
+import { connectWorker, workerPipe } from './worker-transport';
+
+function invalid(): never { throw new Error('worker:invalid-response'); }
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Explicit, private pairing material only. Never infer a connection from cwd,
+// the most recent desktop project, or a v1 connector descriptor.
+export async function readWorkerConnection(path: string): Promise<WorkerConnection> {
+  if (!isAbsolute(path) || /^[/\\]{2}/u.test(path)) throw new Error('worker:invalid-config');
+  const file = await open(path, 'r');
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 32768) throw new Error('worker:invalid-config');
+    const bytes = Buffer.alloc(info.size + 1);
+    const { bytesRead } = await file.read(bytes);
+    if (bytesRead !== info.size) throw new Error('worker:invalid-config');
+    const config = await unsealConnection(join(__dirname, 'windows-worker-key.exe'), JSON.parse(bytes.toString('utf8', 0, bytesRead)));
+    if (config?.protocol !== workerProtocol || typeof config.endpoint !== 'string'
+      || typeof config.hostCert !== 'string' || typeof config.identity?.cert !== 'string'
+      || typeof config.identity.key !== 'string') throw new Error('worker:invalid-config');
+    workerPipe(config.endpoint);
+    const connection = { endpoint: config.endpoint, hostCert: config.hostCert,
+      identity: { cert: config.identity.cert, key: config.identity.key } };
+    if (config.background === true) await ensureWorkerHost(connection);
+    return connection;
+  } finally { await file.close(); }
+}
+
+async function ensureWorkerHost(connection: WorkerConnection) {
+  const reachable = async () => {
+    try {
+      const socket = await connectWorker(connection.endpoint, connection.hostCert, connection.identity);
+      socket.destroy();
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'worker:offline') return false;
+      throw error;
+    }
+  };
+  if (await reachable()) return;
+  // Only launch the adjacent packaged desktop, never an executable, cwd,
+  // command line or profile supplied by the caller or the pairing file.
+  if (basename(__dirname) !== 'workers' || basename(resolve(__dirname, '..')) !== 'resources')
+    throw new Error('worker:offline');
+  const directory = resolve(__dirname, '../..');
+  const env: NodeJS.ProcessEnv = { DFSC_WORKER_BACKGROUND: connection.endpoint };
+  for (const key of ['SystemRoot', 'WINDIR', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP', 'ProgramData',
+    'HOMEDRIVE', 'HOMEPATH', 'ProgramFiles', 'ProgramFiles(x86)', 'USERNAME', 'USERDOMAIN']) env[key] = process.env[key];
+  const child = spawn(join(directory, 'Desktop for Step Code.exe'), [], {
+    cwd: directory, env, detached: true, windowsHide: true, stdio: 'ignore',
+  });
+  let failed = false;
+  child.once('error', () => { failed = true; });
+  child.unref();
+  for (let attempt = 0; attempt < 60 && !failed; attempt++) {
+    await delay(200);
+    if (await reachable()) return;
+  }
+  throw new Error('worker:unavailable');
+}
+
+export function acpChannel(connection: WorkerConnection): AcpHost {
+  return {
+    createProject: (op, signal) => requestWorker(connection, op, signal),
+    retention: (op, signal) => requestWorker(connection, op, signal),
+    async handoff(taskId, attemptId, cwd) {
+      const item = await requestWorker(connection, { method: 'handoff', taskId, attemptId, cwd });
+      if (!record(item) || item.taskId !== taskId || item.attemptId !== attemptId || typeof item.worker !== 'string'
+        || typeof item.resumeFrom !== 'string' || typeof item.acknowledge !== 'string'
+        || !/^[a-f0-9]{64}$/u.test(item.acknowledge) || typeof item.summary !== 'string' || !Array.isArray(item.changes)) return invalid();
+      return { worker: item.worker, resumeFrom: item.resumeFrom, acknowledge: item.acknowledge,
+        summary: item.summary, changes: item.changes };
+    },
+    repair: (op, signal) => requestWorker(connection, op, signal),
+    accept: (op, signal) => requestWorker(connection, op, signal),
+    async isolatedProject(cwd, repair) {
+      const catalog = await requestWorker(connection, { method: 'discover' });
+      if (!record(catalog) || catalog.nativeHandoff !== 1 || !Array.isArray(catalog.projects)) return invalid();
+      const projects = catalog.projects.filter(p => record(p) && p.cwd === cwd && p.isolated === true);
+      if (projects.length !== 1 || typeof projects[0].id !== 'string') return invalid();
+      if (repair && (catalog.repairReview !== 1 || projects[0].repairs !== true
+        || !Array.isArray(catalog.workers) || !catalog.workers.includes('repair'))) return invalid();
+      return projects[0].id;
+    },
+    async restore(taskId, attemptId, cwd) {
+      const check = await requestWorker(connection, { method: 'resume_check', taskId, attemptId, cwd });
+      if (!record(check) || check.taskId !== taskId || check.attemptId !== attemptId
+        || typeof check.worker !== 'string' || typeof check.resumeFrom !== 'string') return invalid();
+      return { worker: check.worker, resumeFrom: check.resumeFrom };
+    },
+    async checkDirectory(cwd) {
+      const catalog = await requestWorker(connection, { method: 'discover' });
+      if (!record(catalog) || !Array.isArray(catalog.projects)
+        || !catalog.projects.some(p => record(p) && p.cwd === cwd)) throw new Error('worker:scope');
+      const allowed = catalog.workers;
+      const worker = Array.isArray(allowed) && workerBuiltins.find(id => allowed.includes(id));
+      if (!worker) throw new Error('worker:scope');
+      return worker;
+    },
+    async run(input, signal, emit, progress, policy) {
+      const receipt = await requestWorker(connection, { ...input, lease: 'wait' }).catch(reason => {
+        if (input.method === 'send' && reason instanceof Error && reason.message === 'worker:stale')
+          throw new Error('worker:resume-required');
+        throw reason;
+      });
+      if (!record(receipt) || typeof receipt.taskId !== 'string' || typeof receipt.attemptId !== 'string') return invalid();
+      const { taskId, attemptId } = receipt;
+      if (input.method === 'send' && (input.taskId !== taskId || input.previousAttempt === attemptId)) return invalid();
+      let cancelling: Promise<unknown> | undefined;
+      const cancel = () => {
+        cancelling ??= requestWorker(connection, { method: 'cancel', taskId, attemptId });
+        // The wait may still be pending when the cancel request fails.
+        void cancelling.catch(() => {});
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      if (signal.aborted) cancel();
+      let cursor = 0, version = '';
+      try {
+        for (;;) {
+          const update = await requestWorker(connection, { method: 'wait', taskId, attemptId, cursor });
+          if (!record(update) || update.taskId !== taskId || update.attemptId !== attemptId
+            || !Array.isArray(update.chunks)
+            || update.cursor !== cursor + update.chunks.length) return invalid();
+          if (record(update.policy) && typeof update.policy.version === 'string' && version !== update.policy.version) {
+            version = update.policy.version;
+            policy?.(update.policy);
+          }
+          for (const chunk of update.chunks) {
+            if (typeof chunk === 'string') emit(chunk);
+            else if (record(chunk) && typeof chunk.id === 'string' && /^[0-9a-f-]{36}$/u.test(chunk.id)
+              && (chunk.action === 'read' || chunk.action === 'list' || chunk.action === 'check'
+                || chunk.action === 'search' || chunk.action === 'cases' || chunk.action === 'propose')
+              && (chunk.status === 'in_progress' || chunk.status === 'completed' || chunk.status === 'failed'))
+              progress({ id: chunk.id, action: chunk.action, status: chunk.status });
+            else return invalid();
+          }
+          cursor = update.cursor;
+          if (update.stopReason === 'end_turn' || update.stopReason === 'cancelled' || update.stopReason === 'max_tokens')
+            return { taskId, attemptId, stopReason: update.stopReason };
+          if (update.stopReason !== undefined) return invalid();
+          if (cancelling) await cancelling;
+        }
+      } finally { signal.removeEventListener('abort', cancel); }
+    },
+  };
+}

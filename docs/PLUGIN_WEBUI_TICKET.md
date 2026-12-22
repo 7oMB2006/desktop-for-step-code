@@ -39,6 +39,30 @@ listen only on `127.0.0.1` at the supplied port, and respond
 `{type:"dfsc-webui-ready",port}` or `{type:"dfsc-webui-port-in-use"}`.
 Exit on parent disconnect. Do not detach or launch persistent subprocesses.
 
+### Managed storage
+
+Opt in with `"storage": "directories-v1"` inside `webui` (not `webui.host`).
+Only then does `dfsc-webui-init` include `dataDirectory` and `cacheDirectory`.
+On supporting clients the two directory fields are absolute, pre-created,
+installation-scoped directories outside the installed package. The child can
+store durable records in `dataDirectory` and rebuildable files in `cacheDirectory`.
+Never send these paths to a page. They are distinct from MCP launch data,
+the legacy `--profile` and browser storage. No old files are moved. Older
+clients can reject a WebUI with this new manifest key. Require an updated
+client before distributing an opted-in entry. No released minimum is assigned.
+The host supplies directories, not a database or a sandbox. Use transactions
+or file locking: a different-port restart can briefly have two writers.
+
+Updates retain the installation identity. In plugin details under Permissions,
+the owner can inspect file sizes and clear either directory after stopping the
+service. Use regular files and directories only. Measurement stops at 20,000
+entries including the root or 32 levels. Cleanup can still run on larger trees;
+links and nesting beyond 128 levels block it. Uninstall retains storage unless the owner opts into removal
+of managed data, cache and frontend preferences. Legacy profile, port and other
+configuration are outside this cleanup. Reinstalling gets a new identity and
+does not reclaim retained data. A cleanup warning after uninstall does not
+mean the package should be uninstalled again.
+
 Desktop verifies the HTTP listener before showing it. The page uses the existing
 conversation-owned plugin inspector, with no browser tabs or address bar. A
 user can pin it to the right rail; pinning alone never starts the service.

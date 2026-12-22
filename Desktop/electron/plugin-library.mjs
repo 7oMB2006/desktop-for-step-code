@@ -150,18 +150,20 @@ function parseRequirements(value) {
   return requirements;
 }
 export function parseWebui(value) {
-  onlyKeys(value, ['port', 'path', 'guide', 'auth', 'managedEntry', 'host']);
-  const { port, path = '/', guide, auth, managedEntry, host } = value;
+  onlyKeys(value, ['port', 'path', 'guide', 'auth', 'managedEntry', 'host', 'storage']);
+  const { port, path = '/', guide, auth, managedEntry, host, storage } = value;
   if (!Number.isInteger(port) || port < 1 || port > 65535
     || typeof path !== 'string' || path.length > 256 || /[^/a-zA-Z0-9_.~-]/u.test(path)
     || !/^\/(?:[a-zA-Z0-9_.~-]+\/)*[a-zA-Z0-9_.~-]*$/u.test(path)
     || path.split('/').some(segment => segment === '.' || segment === '..')
     || auth !== 'local-ticket-v1' || typeof managedEntry !== 'string'
+    || storage !== undefined && storage !== 'directories-v1'
     || !/^dist\/[a-zA-Z0-9_-]{1,100}\.mjs(?![\s\S])/u.test(managedEntry))
     throw new PluginFileError('invalid-presentation');
   const declared = host === undefined ? undefined : parseFrontendCapabilities(host);
   if (host !== undefined && !declared) throw new PluginFileError('invalid-presentation');
-  return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry, ...(declared && { host: declared }) };
+  return { port, path, guide: markdownPath(bounded(guide, 256)), auth, managedEntry,
+    ...(storage && { storage }), ...(declared && { host: declared }) };
 }
 
 export function parsePresentation(value) {

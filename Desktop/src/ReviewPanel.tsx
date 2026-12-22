@@ -12,6 +12,7 @@ import { RightPanelExpandButton } from './RightPanelExpandButton';
 import { RightPanelWidthControl, type RightPanelWidth } from './RightPanelWidthControl';
 import { turnTime } from './ConversationNavigation';
 import './review-panel.css';
+import { usePanelServices } from './CodingPanelServices';
 
 type Source = 'turn' | 'branch';
 type ReviewFile = { file: TurnFile; repository?: RepositoryFile };
@@ -20,6 +21,7 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
   layout: DiffLayout;
 }) {
   const [open, setOpen] = useState(false);
+  const service = usePanelServices();
   const [present, setPresent] = useState(false);
   const [patch, setPatch] = useState<RepositoryFileDiff>();
   const [failed, setFailed] = useState(false);
@@ -31,14 +33,14 @@ function DiffFile({ file, repository, source, runtimeId, base, revision, languag
     return () => clearTimeout(timer);
   }, [open, present]);
   useEffect(() => {
-    if (!open || source !== 'branch' || !runtimeId || !base || !window.desktop) return;
+    if (!open || source !== 'branch' || !runtimeId || !base || !service) return;
     let live = true;
     setFailed(false);
     setPatch(undefined);
-    void window.desktop.repositoryFileDiff(runtimeId, base, file.path).then(value => { if (live) setPatch(value); })
+    void service.repositoryFileDiff(runtimeId, base, file.path).then(value => { if (live) setPatch(value); })
       .catch(() => { if (live) { setPatch(undefined); setFailed(true); } });
     return () => { live = false; };
-  }, [open, source, runtimeId, base, file.path, revision]);
+  }, [open, source, runtimeId, base, file.path, revision, service]);
   const zh = language === 'zh';
   const normalized = file.path.replace(/\\/g, '/');
   const slash = normalized.lastIndexOf('/');
@@ -88,6 +90,7 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   onRepositoryRequestHandled?: (request: number) => void;
   layout?: DiffLayout; onLayoutChange?: (layout: DiffLayout) => void;
 }) {
+  const service = usePanelServices();
   const [source, setSource] = useState<Source>(repositoryRequest ? 'branch' : 'turn');
   useEffect(() => {
     if (!active || repositoryRequest === undefined) return;
@@ -124,15 +127,15 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const zh = language === 'zh';
   const t = (cn: string, en: string) => zh ? cn : en;
   useEffect(() => {
-    if (!active || !runtimeId || !window.desktop) return;
+    if (!active || !runtimeId || !service) return;
     let live = true;
     setLoading(true); setFailed(false);
-    void window.desktop.repositoryDiff(runtimeId, base || undefined).then(value => {
+    void service.repositoryDiff(runtimeId, base || undefined).then(value => {
       if (!live) return;
       setRepository(value);
     }).catch(() => { if (live) { setRepository(undefined); setFailed(true); } }).finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
-  }, [active, runtimeId, base, revision, busy, toolResults]);
+  }, [active, runtimeId, base, revision, busy, toolResults, service]);
   const files: ReviewFile[] = source === 'turn' ? changes.files.map(file => ({ file })) : (repository?.files ?? []).map(repo => ({
     repository: repo, file: { path: repo.path, added: repo.added, removed: repo.removed, edits: [] },
   }));
@@ -143,12 +146,12 @@ function ReviewContent({ runtimeId, messages, busy, active, language, expanded, 
   const selectedBase = base || repository?.base;
   const openBaseMenu = async () => {
     if (baseOptions || baseRequest.current) { closeBaseMenu(); return; }
-    if (!window.desktop || !runtimeId || !selectedBase) return;
+    if (!service || !runtimeId || !selectedBase) return;
     const request = Symbol();
     baseRequest.current = request;
     try {
       // Refresh ref names on every opening, including branches added outside Desktop.
-      const result = await window.desktop.repositoryDiff(runtimeId, selectedBase);
+      const result = await service.repositoryDiff(runtimeId, selectedBase);
       if (baseRequest.current !== request) return;
       if (result.state !== 'ready' || !result.bases.includes(selectedBase)) throw new Error('Comparison base unavailable');
       closeSourceMenu();

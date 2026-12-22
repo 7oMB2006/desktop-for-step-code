@@ -75,6 +75,13 @@ export class CrashLog {
  */
 export function installCrashLog(): CrashLog {
   const log = new CrashLog(join(app.getPath('userData'), 'logs'));
+  // A desktop launcher can exit while Electron still reports rejected IPC calls.
+  // Handle only broken console pipes here, never errors from RPC or PTY streams.
+  for (const stream of [process.stdout, process.stderr]) {
+    stream?.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') throw error;
+    });
+  }
   process.on('uncaughtException', error => { void log.record('uncaughtException', error).then(() => app.exit(1)); });
   process.on('unhandledRejection', reason => { void log.record('unhandledRejection', reason).then(() => app.exit(1)); });
   app.on('render-process-gone', (_event, _webContents, details) => { void log.record('render-process-gone', new Error(details?.reason ?? 'renderer gone'), { ...details }); });

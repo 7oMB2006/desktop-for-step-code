@@ -6,9 +6,79 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { TaskWorkspaces } from '../electron/task-workspaces';
+import { randomUUID } from 'node:crypto';
+import { bindWorkerProject, checkoutGone, inspectIsolation, taskIsolation } from '../electron/worker-projects';
+import { WorkerJournal } from '../electron/worker-journal';
+import { WorkerTasks, type WorkerGrant } from '../electron/worker-tasks';
+import { directoryIdentity } from '../electron/external-connector-gateway';
 import { TaskHookWorkspaces } from '../electron/task-hook-workspaces';
 import type { SessionRuntime } from '../electron/session-runtimes';
 import { repositoryDiff, repositoryFileDiff } from '../electron/repository-diff';
+import { projectionSource } from '../electron/worker-projection';
+import { proposeWorkerEdit } from '../electron/worker-edit';
+import { WorkerNativeRuntime } from '../electron/worker-native';
+import { parseWorkerOperation, workerProtocol } from '../electron/worker-protocol';
+
+test('handoff projects only reviewed bytes, never the private native checkout', {
+  skip: process.platform !== 'win32' || process.env.DFSC_TEST_NATIVE_RPC !== '1',
+}, async t => {
+  const { project, service, git } = await fixture(t);
+  const reader = join(process.cwd(), 'runtime', 'windows-worker-read.exe');
+  await writeFile(join(project, '.gitignore'), 'cache/\n');
+  await writeFile(join(project, 'removed.txt'), 'old\n');
+  git(project, 'add', '.gitignore', 'removed.txt');
+  git(project, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'before');
+  const id = randomUUID(), generation = randomUUID();
+  const source = await directoryIdentity(project);
+  const binding = await taskIsolation(service, id, source, () => true);
+  const cwd = binding.directory.path;
+  const write = (file: string, text: string) => writeFile(join(cwd, file), text);
+  await mkdir(join(cwd, 'cache'));
+  await mkdir(join(cwd, 'src'));
+  await write('cache/session.txt', 'ignored');
+  await write('.env', 'private');
+  await write('local.txt', 'not shared');
+  await write('index.txt', 'unapproved modification');
+  await write('shared.txt', 'approved\n');
+  await write('src/feature.ts', 'export const enabled = true;\n');
+  await rename(join(cwd, 'removed.txt'), join(cwd, 'cache/removed.txt'));
+  let current = true;
+  const controller = new AbortController();
+  const open = () => projectionSource(service, reader, id, source, binding, () => current, controller.signal);
+  const preview = await open();
+  const review = await preview.review(generation);
+  assert.equal(review.ignored, 2);
+  assert.ok(review.changes.find(c => c.path === 'shared.txt')?.patch.includes('+approved'));
+  const selected = ['shared.txt', 'removed.txt', 'src/feature.ts'];
+  await assert.rejects(preview.approve(randomUUID(), review.digest, selected), /stale/);
+  const manifest = await preview.approve(generation, review.digest, selected);
+  assert.doesNotMatch(JSON.stringify(manifest), /private|ignored|unapproved|local\.txt/);
+  const read = (await open()).open(structuredClone(manifest));
+  assert.equal(await read('list', '.'), 'index.txt\nshared.txt\nsrc/');
+  assert.equal(await read('list', 'src'), 'feature.ts');
+  assert.equal(await read('read', 'index.txt'), 'base index\n');
+  assert.equal(await read('read', 'shared.txt'), 'approved\n');
+  assert.equal(await read('read', 'src/feature.ts'), 'export const enabled = true;\n');
+  for (const path of ['.git', '.env', 'cache/session.txt', 'local.txt', 'removed.txt', '../shared.txt',
+    'src/../local.txt', 'LOCAL.TXT', 'shared.txt.cases.json']) await assert.rejects(read('read', path), /scope/);
+  await assert.rejects(proposeWorkerEdit(reader, binding.directory, 'index.txt', 'unapproved',
+    'replacement', () => true, controller.signal, read), /scope/);
+  const diffGit = service.diffGit.bind(service);
+  const altered = t.mock.method(service, 'diffGit', async (...args: Parameters<typeof diffGit>) => {
+    const run = await diffGit(...args);
+    return async (...command: Parameters<typeof run>) =>
+      command[1].includes('cat-file') ? 'unexpected baseline content\n' : run(...command);
+  });
+  const inconsistent = await open();
+  await assert.rejects(inconsistent.open(manifest)('read', 'index.txt'), /stale/);
+  await assert.rejects(inconsistent.review(generation), /stale/);
+  altered.mock.restore();
+  await write('shared.txt', 'changed after approval');
+  await assert.rejects(read('read', 'shared.txt'), /stale/);
+  await assert.rejects(preview.approve(generation, review.digest, selected), /stale/);
+  current = false;
+  await assert.rejects(read('list', '.'), /stale/);
+});
 
 const execute = promisify(execFile);
 
@@ -32,6 +102,226 @@ async function fixture(t: TestContext) {
   git(project, '-c', 'user.name=Desktop Fixture', '-c', 'user.email=desktop@example.invalid', 'commit', '-m', 'base');
   return { git, env, project, profile, root, service: new TaskWorkspaces(profile) };
 }
+
+test('native drain, encrypted handoff and explicit resume survive restart without opening the raw checkout', {
+  skip: process.platform !== 'win32' || process.env.DFSC_TEST_NATIVE_RPC !== '1',
+}, async t => {
+  // Node runs after hooks in registration order. Release SQLite before fixture teardown.
+  let journal: WorkerJournal;
+  t.after(() => journal?.close());
+  const { project, profile, service } = await fixture(t);
+  const reader = join(process.cwd(), 'runtime', 'windows-worker-read.exe');
+  const cipher = { encrypt: (s: string) => Buffer.from(s).reverse(), decrypt: (b: Buffer) => Buffer.from(b).reverse().toString() };
+  journal = await WorkerJournal.open(profile, cipher);
+  const grant: WorkerGrant = {
+    current: () => true, revision: 'test', workers: new Map([['default', 'read']]), scratch: false,
+    projects: [await bindWorkerProject(project, { id: 'repo', access: 'read', isolated: true })],
+    hasWriter: () => false, releaseWriter: async () => {},
+    prepareIsolation: (...args) => taskIsolation(service, ...args),
+    projection: (...args) => projectionSource(service, reader, ...args),
+  };
+  const messages: string[] = [];
+  const reads: string[] = [];
+  const open = () => WorkerTasks.open(journal, () => grant, async e => {
+    messages.push(e.message);
+    if (e.projected) reads.push(await e.projected('read', 'shared.txt'), await e.projected('list', '.'));
+    return 'end_turn';
+  });
+  let tasks = await open();
+  const signal = new AbortController().signal;
+  const call = (method: string, params: object, caller = 'caller') => tasks.handle(caller,
+    parseWorkerOperation({ protocol: workerProtocol, method, params }), signal) as Promise<any>;
+  const ref = await call('dispatch', { worker: 'default', key: 'one', message: 'start', workspace: { mode: 'isolated', project: 'repo' } });
+  const { taskId, attemptId } = ref;
+  await tasks.flush();
+  const ready = () => true;
+  const row = () => tasks.localRows(() => ({ caller: 'test', model: 'fixture', project, cwd: project }))[0];
+  await tasks.recordExit('caller', taskId, attemptId);
+  await tasks.transfer(taskId, attemptId, { stop: false }, ready);
+  class NativeFixture extends WorkerNativeRuntime {
+    override checkpoint() { return undefined; }
+    override async start() {}
+    override async stop() {}
+    override require(): never { return undefined as never; }
+  }
+  let cwd = '';
+  await tasks.startNative(taskId, attemptId, row().generation!, ready, (ticket, authorized) => {
+    cwd = ticket.directory.path;
+    return new NativeFixture(ticket, { root: profile, node: '', entry: '', environment: () => ({}) }, authorized, () => {});
+  });
+  const generation = row().generation!;
+  await writeFile(join(cwd, 'shared.txt'), 'reviewed\n');
+  await writeFile(join(cwd, 'private.txt'), 'private marker');
+  await assert.rejects(tasks.reviewNative(taskId, attemptId, generation, ready, signal), /stale/);
+  let drained = false;
+  await tasks.drainNative(taskId, attemptId, generation, ready, async () => { drained = true; });
+  assert.equal(drained, true);
+  const review = await tasks.reviewNative(taskId, attemptId, generation, ready, signal);
+  await tasks.returnNative(taskId, attemptId, generation, review.digest, ['shared.txt'], 'confirmed brief', ready, signal);
+  journal.close();
+  journal = await WorkerJournal.open(profile, cipher);
+  tasks = await open();
+  const status = await call('status', { taskId });
+  assert.equal(status.handoffRequired, true);
+  assert.equal(status.resumeFrom, undefined);
+  await assert.rejects(call('handoff', ref, 'other'), /scope/);
+  const handoff = await call('handoff', ref);
+  assert.equal(handoff.summary, 'confirmed brief');
+  assert.doesNotMatch(JSON.stringify(handoff), /private/);
+  assert.deepEqual(messages, ['start']);
+  const follow = { taskId, key: 'two', previousAttempt: handoff.resumeFrom, message: 'verify' };
+  await assert.rejects(call('send', follow), /stale/);
+  await assert.rejects(call('send', { ...follow, acknowledge: 'a'.repeat(64) }), /stale/);
+  const next = await call('send', { ...follow, acknowledge: handoff.acknowledge });
+  await tasks.flush();
+  assert.match(messages[1], /confirmed brief/);
+  await assert.rejects(call('handoff', ref), /stale/);
+  await assert.rejects(call('send', { ...follow, key: 'again', acknowledge: handoff.acknowledge }), /stale/);
+  await call('send', { taskId, key: 'three', previousAttempt: next.attemptId, message: 'continue' });
+  await tasks.flush();
+  assert.deepEqual(reads, ['reviewed\n', 'index.txt\nshared.txt', 'reviewed\n', 'index.txt\nshared.txt']);
+});
+
+test('direct worker retention distinguishes a branch change at the very same commit', async t => {
+  const { service, project, git } = await fixture(t);
+  const before = await service.projectRevision(project);
+  const base = git(project, 'rev-parse', 'HEAD');
+  git(project, 'switch', '-c', 'other');
+  assert.equal(git(project, 'rev-parse', 'HEAD'), base);
+  assert.notEqual(await service.projectRevision(project), before);
+});
+
+test('worker checkout requires live authorization at registration and rejects changed baselines when resumed', async t => {
+  const { service, project, git } = await fixture(t);
+  const source = await directoryIdentity(project);
+  const id = randomUUID();
+  let checks = 0;
+  await assert.rejects(taskIsolation(service, id, source, () => ++checks === 1), /scope/);
+  assert.equal(git(project, 'branch', '--list', `dfsc-task-${id}`), '');
+  const binding = await taskIsolation(service, id, source, () => true);
+  assert.equal(binding.base, git(project, 'rev-parse', 'HEAD'));
+  assert.deepEqual(await taskIsolation(service, id, source, () => true, binding), binding);
+  git(binding.directory.path, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+    'commit', '--allow-empty', '-m', 'unique');
+  await assert.rejects(taskIsolation(service, id, source, () => true, binding), /scope/);
+  assert.notEqual(git(binding.directory.path, 'rev-parse', 'HEAD'), binding.base);
+});
+
+test('checkout quota requires the original binding and absence of directory, registration and branch', async t => {
+  const { service, project, git, root, profile } = await fixture(t);
+  const source = await directoryIdentity(project);
+  const cipher = { encrypt: (s: string) => Buffer.from(s).reverse(), decrypt: (b: Buffer) => Buffer.from(b).reverse().toString() };
+  let journal = await WorkerJournal.open(profile, cipher);
+  let runs = 0, simulateInterrupted = false;
+  const grant: WorkerGrant = {
+    current: () => true, revision: 'fixture', workers: new Map([['default', 'read']]), scratch: false,
+    projects: [await bindWorkerProject(project, { id: 'repo', access: 'read', isolated: true })],
+    async prepareIsolation(task, directory, current, previous, record) {
+      if (simulateInterrupted) {
+        await record('a'.repeat(40));
+        throw Error('fixture: incomplete registration');
+      }
+      return taskIsolation(service, task, directory, current, previous, record);
+    },
+    checkoutGone: (task, directory, binding, current) => checkoutGone(service, task, directory, binding, current),
+  };
+  const openTasks = () => WorkerTasks.open(journal, () => grant, async e => {
+    e.publish(`reply-${++runs}`);
+    return 'end_turn';
+  });
+  let tasks = await openTasks();
+  const call = (op: Parameters<typeof tasks.handle>[1]) => tasks.handle('fixture', op, new AbortController().signal) as Promise<any>;
+  const submit = (key: string) => call({ method: 'dispatch', key, worker: 'default',
+    workspace: { mode: 'isolated', project: 'repo' }, message: 'inspect' });
+  try {
+    const first = await submit('first');
+    await tasks.flush();
+    await call({ method: 'accept', ...first });
+    await tasks.recordExit('fixture', first.taskId, first.attemptId);
+    simulateInterrupted = true;
+    for (let i = 0; i < 7; i++) {
+      await submit(`incomplete-${i}`);
+      await tasks.flush();
+    }
+    simulateInterrupted = false;
+    await assert.rejects(submit('replacement'), /worker:limit/);
+    const id = first.taskId;
+    const binding = tasks.checkoutTarget(id, first.attemptId).binding;
+    await checkRemoval(id, binding);
+    const next = await submit('replacement');
+    await tasks.flush();
+    assert.equal((await call({ method: 'result', ...next })).summary, 'reply-2');
+    journal.close();
+    journal = await WorkerJournal.open(profile, cipher);
+    tasks = await openTasks();
+    assert.deepEqual(await submit('first'), first);
+    const result = await call({ method: 'result', ...first });
+    assert.equal(result.summary, 'reply-1');
+    assert.ok(result.checkoutReleasedAt);
+    await assert.rejects(submit('extra'), /worker:limit/);
+    assert.equal(runs, 2);
+    assert.ok(await service.find(id));
+  } finally {
+    await tasks.flush();
+    journal.close();
+  }
+
+  async function checkRemoval(id: string, binding: Awaited<ReturnType<typeof taskIsolation>>) {
+    const gone = (current = () => true) => checkoutGone(service, id, source, binding, current);
+    const path = binding.directory.path;
+    assert.equal(path, join(await realpath(profile), 'task-worktrees', id));
+    assert.equal(await gone(), false);
+    const parked = join(root, 'parked');
+    await rename(path, parked);
+    assert.equal(await gone(), false);
+    await rename(parked, path);
+    assert.equal(await realpath(path), path);
+    git(project, 'worktree', 'remove', path);
+    assert.equal(await gone(), false);
+    await assert.rejects(submit('replacement'), /worker:limit/);
+    git(project, 'branch', '-d', binding.branch);
+    assert.equal(await gone(), true);
+    assert.equal(await gone(() => false), false);
+    assert.equal(await checkoutGone(service, id, source, { ...binding, directory: { ...binding.directory, ino: '0' } }, () => true), false);
+    await mkdir(path);
+    await writeFile(join(path, 'unrelated.txt'), 'keep');
+    assert.equal(await gone(), false);
+    await assert.rejects(submit('replacement'), /worker:limit/);
+    assert.equal(await readFile(join(path, 'unrelated.txt'), 'utf8'), 'keep');
+    await rename(path, join(root, 'unrelated'));
+  }
+});
+
+test('checkout inspection protects untracked, ignored and unique changes without disturbing the index', async t => {
+  const { service, project, git, root } = await fixture(t);
+  const source = await directoryIdentity(project);
+  const id = randomUUID();
+  const binding = await taskIsolation(service, id, source, () => true);
+  const path = binding.directory.path;
+  const inspect = (current = () => true) => inspectIsolation(service, id, source, binding, current);
+  const initial = await inspect();
+  assert.deepEqual(initial, { checkedAt: initial.checkedAt, state: 'observed', tracked: false,
+    ignored: false, untracked: false, headChanged: false, beyondBase: false, sharedTip: true });
+  git(path, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'unique');
+  await writeFile(join(path, 'shared.txt'), 'changed\n');
+  await writeFile(join(path, '.gitignore'), 'ignored\n');
+  await writeFile(join(path, 'ignored'), 'private');
+  const index = git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'index');
+  const bytes = await readFile(index);
+  const report = await inspect();
+  assert.deepEqual(report, { checkedAt: report.checkedAt, state: 'observed', tracked: true,
+    ignored: true, untracked: true, headChanged: true, beyondBase: true, sharedTip: false });
+  assert.deepEqual(await readFile(index), bytes);
+  git(path, 'branch', 'another-ref');
+  const shared = await inspect();
+  assert.ok(shared.state === 'observed' && shared.sharedTip && shared.beyondBase);
+  let checks = 0;
+  assert.notEqual((await inspect(() => ++checks < 4)).state, 'observed');
+  await rename(path, join(root, 'saved'));
+  await mkdir(path);
+  assert.equal((await inspect()).state, 'binding');
+  assert.equal(await readFile(join(root, 'saved', 'ignored'), 'utf8'), 'private');
+});
 
 test('parallel task worktrees start at the source commit and isolate normal subprocess working directories', async t => {
   const { git, env, project, service } = await fixture(t);

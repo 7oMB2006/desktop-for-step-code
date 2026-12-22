@@ -25,6 +25,8 @@ type Actions = {
   openProject: () => void;
 };
 type Props = {
+  workerRows?: React.ReactNode;
+  externalOnly?: boolean;
   sessions: Session[];
   preferences: SidebarPreferences;
   platform: string;
@@ -251,8 +253,9 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
   const createIndependentLabel = emptyIndependent ? t('新建独立会话', 'New independent session') : undefined;
   return <nav ref={tree} className={`workspace-tree ${drag ? 'is-reordering' : ''}`} aria-label={t('工作区与会话', 'Workspaces and sessions')}
     onScroll={event => { event.currentTarget.dataset.scrolled = String(event.currentTarget.scrollTop > 0); }}>
+    {!props.externalOnly && <>
     {searching && <div className="session-search-status" role="status">{t(`找到 ${visible.length} 个会话`, `${visible.length} sessions found`)}</div>}
-    {searching && !visible.length && <p className="list-empty">{t('没有匹配的会话', 'No matching sessions')}</p>}
+    {searching && !visible.length && !props.workerRows && <p className="list-empty">{t('没有匹配的会话', 'No matching sessions')}</p>}
     {(!searching || independent.length > 0) && <section className="workspace-group independent-group" aria-label={independentLabel}>
       <div className="workspace-heading"><button type="button" className="workspace-toggle" aria-label={independentLabel}
         aria-expanded={emptyIndependent ? undefined : independentExpanded} aria-description={createIndependentLabel}
@@ -265,6 +268,9 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
         <span><SessionSearchText text={independentLabel} query={highlightQuery}/></span><small>{independent.length}</small></button></div>
       {!emptyIndependent && <div className="workspace-disclosure" aria-hidden={!independentExpanded} inert={!independentExpanded}><div className="workspace-sessions">{rows(independent, '__independent__')}</div></div>}
     </section>}
+    </>}
+    {props.workerRows}
+    {!props.externalOnly && <>
     {[...pinned].some(id => groups.has(id) && (!searching || groups.get(id)!.sessions.length > 0)) && <div className="pinned-projects">
       <div className="section-label">{t('置顶', 'Pinned')}</div>
       {[...pinned].flatMap(id => groups.has(id) ? [[id, groups.get(id)!] as [string, { path: string; sessions: Session[] }]] : []).map(renderWorkspace)}
@@ -273,5 +279,6 @@ const MemoizedTree = memo(function MemoizedTree(props: Props) {
       <IconButton title={t('添加工作区', 'Add workspace')} disabled={!available || loading} onClick={() => actions.openProject()}><Plus size={15}/></IconButton></div>}
     {[...groups].filter(([id]) => !pinned.has(id)).map(renderWorkspace)}
     {!searching && !groups.size && <button disabled={!available || loading} onClick={() => actions.openProject()}><FolderOpen size={15}/>{t('打开项目', 'Open project')}</button>}
+    </>}
   </nav>;
 });

@@ -45,9 +45,10 @@ test('every acceptance script is assigned exactly once or explicitly remains out
     assert.ok(!localOnly.includes(script));
     assert.equal(Object.values(acceptanceGroups).flat().filter(name => name === script).length, 1);
   }
+  assert.equal(acceptanceTimeouts['verify-workers-electron.mjs'], 720_000);
   for (const [script, timeout] of Object.entries(acceptanceTimeouts)) {
     assert.ok(Object.values(acceptanceGroups).flat().includes(script));
-    assert.equal(timeout, 300000);
+    if (script !== 'verify-workers-electron.mjs') assert.equal(timeout, 300000);
   }
 });
 

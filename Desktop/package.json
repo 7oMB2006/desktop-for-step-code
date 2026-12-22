@@ -1,6 +1,6 @@
 {
   "name": "desktop-for-step-code",
-  "version": "2.0.0-preview.1",
+  "version": "2.0.0-preview.2",
   "private": true,
   "description": "Community desktop client for Step Code",
   "author": "Desktop for Step Code contributors",
@@ -56,6 +56,7 @@
     "yauzl": "3.4.0"
   },
   "devDependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
     "@playwright/mcp": "0.0.86",
     "@resvg/resvg-js": "^2.6.2",
     "@types/mdast": "4.0.4",
@@ -74,6 +75,7 @@
     "pdfjs-dist": "6.5.438",
     "playwright": "1.60.0",
     "postcss": "8.5.28",
+    "quickjs-emscripten-core": "0.32.0",
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vite": "8.3.1"
@@ -182,6 +184,16 @@
       }
     ],
     "win": {
+      "extraResources": [
+        {
+          "from": "dist/dfsc.cjs",
+          "to": "workers/dfsc.cjs"
+        },
+        {
+          "from": "dist/windows-worker-key.exe",
+          "to": "workers/windows-worker-key.exe"
+        }
+      ],
       "target": [
         "nsis"
       ],

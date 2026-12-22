@@ -80,7 +80,9 @@ export type ScheduledHistoryEntry = Pick<CronHistoryEntry, 'id' | 'state' | 'upd
   & { sessionId?: string; chat?: { name: string; open: () => void } };
 type ScheduleHost = CronHost & { writable?: boolean };
 
-export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, runtimeTasksSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onRuntimeTasks, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange }: {
+export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsAttention = false, usageSelected = false, runtimeTasksSelected = false, sitesSelected = false, onNewSession, onScheduledTasks, onPlugins, onUsage, onRuntimeTasks, onSites, onSearchChange, onFulltextSearch, fulltextOpen = false, disabled = false, language = 'zh', sessionLabels, labelFilter = '', onLabelFilterChange, source, onSource }: {
+  source?: import('./worker-management').WorkerSource;
+  onSource?: (value: import('./worker-management').WorkerSource) => void;
   selected: boolean;
   pluginsSelected?: boolean;
   pluginsAttention?: boolean;
@@ -111,7 +113,7 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
   const searchTrigger = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (searchOpen) searchInput.current?.focus(); }, [searchOpen]);
   const closeSearch = () => {
-    setSearchOpen(false); setQuery(''); onSearchChange?.(''); onLabelFilterChange?.(''); searchTrigger.current?.focus();
+    setSearchOpen(false); setQuery(''); onSearchChange?.(''); onLabelFilterChange?.(''); onSource?.('daily'); searchTrigger.current?.focus();
   };
   return <div className="sidebar-task-actions" role="group" aria-label={zh ? '快捷入口' : 'Quick actions'}>
     <div className="sidebar-primary-actions">
@@ -173,6 +175,11 @@ export function SidebarTaskActions({ selected, pluginsSelected = false, pluginsA
       aria-hidden={!searchOpen} inert={!searchOpen} onKeyDown={event => {
         if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); closeSearch(); }
       }}><div>
+      {source && onSource && <div className="workbench-segmented worker-source" role="group" aria-label={zh ? '会话来源' : 'Session source'}>
+        {(['daily', 'external', 'all'] as const).map((value, i) => <button type="button" key={value}
+          aria-pressed={source === value} disabled={disabled} onClick={() => onSource(value)}>
+          {(zh ? ['日常', '外部 Agent', '全部'] : ['Daily', 'External', 'All'])[i]}</button>)}
+      </div>}
       {sessionLabels && onLabelFilterChange && <SessionLabelFilter labels={sessionLabels} selected={labelFilter}
         onSelect={onLabelFilterChange} searchOpen={searchOpen} disabled={disabled} language={language}/>}
       {onFulltextSearch && <button type="button" className="sidebar-fulltext-entry" disabled={disabled}

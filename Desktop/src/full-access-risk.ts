@@ -12,6 +12,11 @@ export function isFullAccessRisk(request: { method?: unknown; title?: unknown; o
     && Array.isArray(choices) && choices.length === options.length && options.every((value, index) => choices[index] === value);
 }
 
+export function isSessionAccessRisk(request: UIRequest): boolean {
+  return request.method === 'select' && request.title?.startsWith('Enable full access?\n\n') === true
+    && request.options?.length === 2 && request.options[0] === options[0] && request.options[1] === options[2];
+}
+
 export function fullAccessRiskPresentation(request: UIRequest | undefined, language: string) {
   if (!request || !isFullAccessRisk(request)) return undefined;
   return fullAccessRiskCopy(language);

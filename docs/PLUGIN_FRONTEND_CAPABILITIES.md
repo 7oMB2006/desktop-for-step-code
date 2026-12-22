@@ -44,11 +44,35 @@ const current = await host.bindings.read();
 await host.bindings.request({ revision: current.revision, mode: 'paused' });
 ```
 
-Storage is installation-scoped. Each partition holds at most 128 flat scalar
-preferences (4,096 characters per string, 32 KiB per row, 128 rows and 512 KiB
+Storage is installation-scoped. `write` replaces one partition with a plain
+object. A supporting client accepts nested objects and dense arrays of JSON
+values (at most six container levels including the root, 128 entries per
+container and 1,024 nodes including the root). Field names at every level
+start with an ASCII letter and contain at most 64 letters, digits, dots,
+underscores or hyphens. Credential-like names and values are rejected.
+The existing limits remain (4,096 characters per string, 32 KiB per row,
+128 rows and 512 KiB
 per installation). Four pending operations and 24 requests/second per installation
 are the limits. This is not a credential or authorization store. On `CONFLICT`
 read again and reconcile edits; never blindly retry. `QUOTA` means reduce data.
+
+```js
+const saved = await host.storage.write('plugin', (await host.storage.read('plugin')).revision,
+  { layout: { columns: ['title', 'date'], compact: true } });
+// Only when the owner requests a reset of this one partition:
+await host.storage.delete('plugin', saved.revision);
+```
+
+`delete` needs the declared scope and current revision, returns
+empty data with a fresh revision and signals `storage-changed`. The empty row
+still counts toward the partition limit to reject stale writers. It cannot select
+another account, workspace or installation. The desktop owner can clear all
+partitions in plugin details. Updating preserves them; a fresh installation
+does not inherit them. Structured values and deletion require an updated SDK
+and client (no released minimum assigned). Older clients reject these requests
+with `INVALID_REQUEST`; after a downgrade they read only scalar fields and
+replacing a partition there discards that partition's structured fields.
+
 Subscribe to `storage-changed`, `bindings-changed`, `permissions-changed` and
 `invalidated`. Re-read only the affected state. A binding proposal accepts
 `revision`, `mode`, `models` and `independentCapabilities` as applicable, never

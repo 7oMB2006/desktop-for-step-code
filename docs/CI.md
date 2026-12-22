@@ -162,9 +162,11 @@ No matrix fail-fast can hide another group's diagnosis.
 Windows `sessions` additionally builds and verifies an unsigned unpacked resident
 candidate for `verify-cold-submission-electron.mjs`. A clean checkout at the
 same pin and an isolated staged runtime leave the default source acceptance
-unchanged. Only this fixture consumes the packaged executable and its bundled
-Node; its receipt is part of the ordinary sessions gate and uploaded timings.
-It is excluded from macOS, where this Windows resident runtime is unavailable.
+unchanged. The cold-submission, resident-session-isolation and worker-package
+checks share this executable, each with its own disposable profile. The worker
+probe also compares the packaged launcher and key helper with the current build,
+without pairing an account or starting a model. These checks run in the ordinary
+sessions gate and are excluded from macOS, where this Windows candidate is unavailable.
 
 Windows `sessions` also owns the plugin-update and Cron v018 upgrade Electron
 checks. In run `49785197354`, `runtime` spent 19m06s on protocol tests and hit
@@ -174,8 +176,10 @@ sessions job finished in 21m01s. Reassigning them preserves every check and
 deadline and does not change the macOS schedule.
 
 `scripts/ci-windows.mjs` runs each group's scripts in the Desktop directory,
-stops on the first failure and prints named log groups. Every script has a
-five-minute deadline. The Windows job limit is 60 minutes for `runtime`, which
+stops on the first failure and prints named log groups. The default deadline is
+five minutes. `verify-workers-electron.mjs` has twelve minutes for its full
+pairing, restart, collaboration and native handoff sequence in one isolated profile.
+The Windows job limit is 60 minutes for `runtime`, which
 also runs the shared checks, and 45 minutes each for `interface` and `sessions`.
 Timeouts/cancellation terminate only the
 owned test process tree. Logs and the job summary report per-script durations;

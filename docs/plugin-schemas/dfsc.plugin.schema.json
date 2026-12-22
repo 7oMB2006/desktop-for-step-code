@@ -119,6 +119,7 @@
       "additionalProperties": false,
       "required": ["port", "guide", "auth", "managedEntry"],
       "properties": {
+        "storage": { "const": "directories-v1" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "path": { "type": "string", "default": "/", "maxLength": 256, "pattern": "^/(?:[a-zA-Z0-9_~.-]+/)*[a-zA-Z0-9_~.-]*(?![\\s\\S])" },
         "guide": { "type": "string", "maxLength": 256, "pattern": "\\.[mM][dD](?![\\s\\S])" },

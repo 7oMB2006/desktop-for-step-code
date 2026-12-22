@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  ExternalConnectorTasks, externalConnectorMethods, externalConnectorProtocol,
+  ExternalConnectorTasks,
   type ExternalGrant, type ExternalTaskHost, type ExternalTasksState, type ExternalTaskStore,
 } from '../electron/external-connector-tasks';
 import type { RuntimeEvent } from '../src/contracts';
@@ -57,8 +57,10 @@ function complete(value: ReturnType<typeof fixture>, content = 'Inspection compl
 test('external task capabilities advertise only the minimal model protocol', async () => {
   const f = fixture();
   assert.deepEqual(await f.call('system.capabilities'), {
-    protocol: externalConnectorProtocol, version: 1, agentId: grant.agentId, roots: grant.roots,
-    methods: [...externalConnectorMethods], approvals: 'local-with-explicit-task-delegation', oneRunPerTask: true,
+    protocol: 'dfsc-external-v1', version: 1, agentId: grant.agentId, roots: grant.roots,
+    methods: ['system.capabilities', 'task.create', 'run.submit', 'task.list', 'task.get', 'task.stop',
+      'approval.list', 'approval.respond', 'events.wait'],
+    approvals: 'local-with-explicit-task-delegation', oneRunPerTask: true,
     completedMeans: 'native-turn-ended-not-user-accepted',
   });
   await assert.rejects(f.call('approval.respond', { confirmed: true }), /connector:invalid-input/u);
@@ -82,6 +84,52 @@ test('create and submit persist intent and enforce exact idempotent content', as
   const serialized = JSON.stringify(f.state());
   assert.equal(serialized.includes('run-first'), false);
   assert.equal(serialized.includes('Inspect the project and report.'), false);
+});
+
+test('one cold tool catalog does not block another caller checking approvals or stopping', { timeout: 3000 }, async () => {
+  const f = fixture(), cold = await f.create();
+  const other = { ...grant, agentId: 'other-agent' };
+  const task = await f.call('task.create', { key: 'other', cwd: grant.roots[0], title: 'Other' }, other) as any;
+  let release!: () => void, started!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  f.host.ready = () => new Promise<void>(resolve => { release = resolve; started(); });
+  const pending = f.submit(cold.id);
+  await waiting;
+  try {
+    await f.call('approval.list', { taskId: task.id }, other);
+    assert.equal((await f.call('task.stop', { taskId: task.id }, other) as any).phase, 'stopped');
+    await f.call('task.stop', { taskId: cold.id });
+  } finally { release(); }
+  await assert.rejects(pending, /task-not-ready/);
+  assert.equal(f.counts().submissions, 0);
+});
+
+test('cold tool startup failure leaves no submission intent and the same key can be used when ready', async () => {
+  const f = fixture(), task = await f.create();
+  f.host.ready = async () => { throw new Error('STARTUP_NOT_READY'); };
+  await assert.rejects(f.submit(task.id), /connector:task-not-ready/);
+  assert.equal(f.state().tasks[0].phase, 'waiting');
+  assert.equal(f.state().tasks[0].submission, undefined);
+  assert.equal(f.counts().submissions, 0);
+  f.host.ready = async () => {};
+  await f.submit(task.id);
+  await f.submit(task.id);
+  assert.equal(f.counts().submissions, 1);
+});
+
+test('transport replacement or revocation while waiting for tools cannot admit a submission', async () => {
+  for (const revoke of [false, true]) {
+    const f = fixture(), task = await f.create();
+    let valid = true;
+    f.host.ready = async worker => {
+      if (revoke) valid = false;
+      else worker.rpc = { ...worker.rpc };
+    };
+    await assert.rejects(f.call('run.submit', { taskId: task.id, key: 'k', message: 'inspect' }, grant, () => valid),
+      { message: revoke ? 'connector:revoked' : 'connector:session-unavailable' });
+    assert.equal(f.counts().submissions, 0);
+    assert.equal(f.state().tasks[0].submission, undefined);
+  }
 });
 
 test('concurrent retries share one native creation and submission', async () => {

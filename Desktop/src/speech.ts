@@ -16,7 +16,7 @@ export interface SpeechBridge {
   speechSettings(): Promise<SpeechSettings>;
   saveSpeech(config: SpeechConfig, revision: string, key?: string): Promise<SpeechSettings>;
   acknowledgeSpeech(revision: string): Promise<SpeechSettings>;
-  beginSpeech(): Promise<{ id: string }>;
+  beginSpeech(owner?: import('./worker-management').NativeRef): Promise<{ id: string }>;
   transcribeSpeech(id: string, audio: Uint8Array, sequence?: number): Promise<string>;
   finishSpeech(id: string): Promise<void>;
   cancelSpeech(id: string): Promise<void>;

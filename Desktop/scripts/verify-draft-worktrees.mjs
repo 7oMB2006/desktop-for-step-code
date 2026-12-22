@@ -117,7 +117,8 @@ try {
     theme: 'light', language: 'zh', workspace: project, workspaces: [project], autoGenerateSessionTitles: false,
   }));
   await writeFile(join(runtime, 'config.toml'),
-    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n');
+    'defaultProvider = "fixture"\ndefaultModel = "fixture"\npermissionPreset = "ask"\n[telemetry]\nenabled = false\n'
+    + '[mcp_servers.steppage__steppage]\nenabled = false\n');
   await writeFile(join(runtime, 'models.json'), JSON.stringify({
     providers: { fixture: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions',
       apiKey: 'local-test-only', models: [{ id: 'fixture', name: 'Draft fixture model', contextWindow: 32768, maxTokens: 2048 }] } },
@@ -125,8 +126,8 @@ try {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(?:DESKTOP_|DFSC_|STEP|PI_|AI_AGENT|ELECTRON_|NODE_|GIT_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/iu.test(key)
     && !/(?:API_KEY|TOKEN|SECRET|PASSWORD|COOKIE|PRIVATE_KEY)$/iu.test(key)));
-  Object.assign(env, { DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1',
-    DESKTOP_STEPPAGE_BUNDLE: join(scratch, 'no-personal-steppage.mjs') });
+  Object.assign(env, { DESKTOP_TEST_USER_DATA: profile, DESKTOP_TEST_NO_FOCUS: '1' });
+  if (process.platform === 'win32') env.DESKTOP_STEPPAGE_BUNDLE = join(scratch, 'no-personal-steppage.mjs');
   const executablePath = process.env.DESKTOP_VERIFY_EXE;
   const launch = () => launchDesktopAcceptance(electron, {
     ...(executablePath ? { executablePath } : {}),

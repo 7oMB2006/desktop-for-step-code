@@ -4283,7 +4283,7 @@ function App() {
       onToggleExpanded={() => setExpandedRightPanel(expandedRightPanel === 'terminal' ? null : 'terminal')}
       overlay={!summarySpace} runtimeId={data.runtimeId} cwd={data.preferences.workspace} language={data.preferences.language}
       onClose={closeTerminal} onError={setError}/>
-    {workerTerminalOpen && collaboration && workerRow?.generation && <TerminalPanel key={workerOwner}
+    {workerTerminalOpen && collaboration && workerRow?.generation && <TerminalPanel key={`terminal:${workerOwner}`}
       native={{ binding: collaboration.binding, taskId: workerRow.taskId, attemptId: workerRow.attemptId, generation: workerRow.generation }}
       open replaced={false} rightHost={terminalRightHost} width={terminalWidth} onWidthChange={setTerminalWidth}
       expanded={inspectorExpanded} onToggleExpanded={() => setExpandedRightPanel(inspectorExpanded ? null : 'terminal')}
@@ -4306,7 +4306,7 @@ function App() {
         if (value !== 'fullscreen') setPluginSidebarWidth(value);
         setExpandedRightPanel(value === 'fullscreen' ? 'plugin-sidebar' : null);
       }}/>
-    {services && workerOwner ? <TakeoverFiles key={workerOwner} owner={workerOwner} preview={services.preview}
+    {services && workerOwner ? <TakeoverFiles key={`files:${workerOwner}`} owner={workerOwner} preview={services.preview}
       open={workerTool === 'file'} replaced={!!workerTool && workerTool !== 'file'}
       overlay={!summarySpace} expanded={inspectorExpanded && workerTool === 'file'} language={data.preferences.language}
       width={data.preferences.filePreviewWidth === 'wide' ? 'wide' : 'standard'}

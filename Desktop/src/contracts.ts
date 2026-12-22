@@ -232,6 +232,7 @@ export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge
   projectInstructions(owner: import('./project-instructions').ProjectInstructionsOwner): Promise<import('./project-instructions').ProjectInstructionsStatus>;
   finishFirstRun(outcome: 'completed' | 'skipped'): Promise<Snapshot>;
   capabilityCatalog(): Promise<import('./capabilities').CapabilityCatalog>;
+  draftSkills(): Promise<import('./composer-commands').ComposerCommand[]>;
   capabilitySkillDetail(id: string): Promise<import('./capabilities').CapabilitySkillDetail>;
   capabilitySkillFile(id: string, fileId: string): Promise<import('./capabilities').CapabilitySkillText>;
   pluginDesktopCatalog(): Promise<import('./capabilities').CapabilityCatalog>;

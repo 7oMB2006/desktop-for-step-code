@@ -1,6 +1,6 @@
 {
   "commit": "5309624e5deff3d8fee031f0853fe7e07bc68801",
-  "patch": "7467c4bbfe92fe822449a65a496e7882d1109a47",
+  "patch": "b5748f4a66e8ad4fc9661bd19c470a9dce638954",
   "patchedSources": {
     "apps/cli/src/bootstrap/environment.ts": "1e5e6d566ba1481a0d5df11f578ee8ea1bc9326d",
     "apps/cli/src/bootstrap/resident-desktop.ts": "7c9a6ef4f2661a62c6c356a14f9af1b3b12a9fd9",
@@ -34,8 +34,8 @@
     "packages/coding-agent/src/server/desktop-resident.ts": "d0dad7efb003bd9ee2bedf7fae3e14167cf5ec0a",
     "packages/coding-agent/src/step/desktop-plugin-host.ts": "b845b4e956619b2444e60d8ceba5483c9eb011fd",
     "packages/coding-agent/src/step/desktop-startup.ts": "d8b1dc815a70cb7d3b5c3df34e98d2b0c0ad0fe4",
-    "packages/coding-agent/src/step/mcp-startup.test.ts": "c0668ccaf4314c052cbda60be33d7fff4c371947",
-    "packages/coding-agent/src/step/mcp.ts": "a9a3b387969831bb4b4d60d86e9f2ea1ba970f7e",
+    "packages/coding-agent/src/step/mcp-startup.test.ts": "efadc95aaa19d931b7e8d3faa9b11a9a5b26b9dd",
+    "packages/coding-agent/src/step/mcp.ts": "0d12bf3f6cfe49883266d1618f8d951f64821116",
     "packages/coding-agent/src/step/plugins.ts": "660f7cdbdddf7175b7df9a4c5bcadd6f3939292f",
     "packages/coding-agent/src/step/session.ts": "68f0fea25360fc3c37219bedd6c2d1544d8a5eef",
     "packages/coding-agent/src/step/slash-commands.ts": "6843ddb25c0a592c1435edb0f3b6e38b25975c33",

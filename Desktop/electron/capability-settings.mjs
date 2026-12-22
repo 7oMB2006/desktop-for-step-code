@@ -869,6 +869,14 @@ export function createCapabilitySettings(upstream, options) {
     }
     return { plugins, available: [], marketplaces: [], mcp: [], skills: [], warnings: [] };
   }
+  async function draftSkills() {
+    const [user, plugins] = await Promise.all([userSkills(), pluginSkillEntries()]);
+    const commands = new Map();
+    for (const { enabled, name, description } of [...user, ...plugins.skills]) {
+      if (enabled && name && !commands.has(name)) commands.set(name, { name: `skill:${name}`, description, source: 'skill' });
+    }
+    return [...commands.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
   async function catalog() {
     let recovery;
     try {
@@ -1785,7 +1793,7 @@ export function createCapabilitySettings(upstream, options) {
     }
     return results;
   }
-  return { catalog, desktopCatalog, hostDescriptor, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
+  return { catalog, draftSkills, desktopCatalog, hostDescriptor, targetCatalog, initialize, mutate, importSkill, skillDetail, skillFile,
     scanSkillMigration, previewSkillMigration, fileSkillMigration, applySkillMigration,
     preflightUpdate: (input, signal) => {
       if (input?.action !== 'plugin-update') throw new CapabilityError('invalid-input');

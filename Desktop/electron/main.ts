@@ -6500,6 +6500,10 @@ async function handle(method: string, args: any[], surface: Surface = 'main', ma
       await localPluginWatch.reconcile(catalog.marketplaces);
       return catalog;
     }
+    case 'draftSkills': {
+      if (settingsMutation || updateInstalling || quitting || quitPending) throw new Error('Shared settings operation in progress');
+      return capabilityService.draftSkills();
+    }
     case 'hookSettings': return hooks.settings();
     case 'hookSaveUser': return hooks.saveUser(args[0]);
     case 'hookSetEnabled': return hooks.setEnabled(args[0]);
@@ -7993,7 +7997,7 @@ else app.whenReady().then(async () => {
       // Reads must not observe the admin transport halfway through an idle reload.
       if (providerApplication) await providerApplication;
       const capabilityMutation = ['capabilityMutate', 'pluginUpdateApply', 'pluginRemovalApply', 'capabilityImportSkill', 'skillMigrationApply', 'bvrSaveConfiguration', 'pluginSaveConfiguration', 'pluginSaveHostSettings', 'saveCompactionSettings'].includes(method);
-      const capabilityRead = ['capabilityCatalog', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
+      const capabilityRead = ['capabilityCatalog', 'draftSkills', 'capabilitySkillDetail', 'capabilitySkillFile', 'pluginDesktopCatalog', 'pluginDocument', 'pluginRepositoryInfo', 'pluginConfiguration', 'pluginPermissions', 'pluginHostSettings', 'pluginHostApprove', 'pluginWindowOpen', 'pluginFrontend', 'pluginWebuiOpen', 'pluginWebuiService',
         'webRemoteAction',
         'skillMigrationScan', 'skillMigrationPreview', 'skillMigrationFile',
         'pluginUpdatePreflight', 'pluginUpdateOperation', 'pluginRemovalPreflight', 'pluginRemovalOperation',

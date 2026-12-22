@@ -3810,11 +3810,7 @@ function App() {
         </ComposerContextBar>}
         <ComposerMenu favorites={quick.favorites} draft={navigationTarget ? navigationDraft : draft} setDraft={changeComposerDraft} commands={commands} language={data.preferences.language}
           capabilityRevision={capabilityRevision}
-          draftSkills={data.draftId && bridge?.capabilityCatalog ? async () => {
-            const { skills } = await bridge.capabilityCatalog();
-            return [...new Map(skills.filter(skill => skill.enabled).map(skill => [skill.name,
-              { name: `skill:${skill.name}`, description: skill.description, source: 'skill' }])).values()];
-          } : undefined}
+          draftSkills={data.draftId ? bridge?.draftSkills : undefined}
           scope={visibleSessionId ?? data.draftId ?? ''} disabled={composerToolsBlocked}
           referencesOpen={referencesOpen} setReferencesOpen={setReferencesOpen} messages={data.messages}
           canAddFiles={attachments.length < MAX_ATTACHMENTS}

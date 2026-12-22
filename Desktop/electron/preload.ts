@@ -139,6 +139,7 @@ const bridge: DesktopBridge = {
   btwCancel: input => invoke('btwCancel', input),
   btwClear: input => invoke('btwClear', input),
   capabilityCatalog: () => invoke('capabilityCatalog'),
+  draftSkills: () => invoke('draftSkills'),
   capabilitySkillDetail: id => invoke('capabilitySkillDetail', id),
   capabilitySkillFile: (id, fileId) => invoke('capabilitySkillFile', id, fileId),
   pluginDesktopCatalog: () => invoke('pluginDesktopCatalog'),

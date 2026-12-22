@@ -34,7 +34,7 @@ export function useQuickCommands(bridge: DesktopBridge | undefined, project: str
     const current = ++generation.current;
     if (!enabled) return;
     void bridge!.quickCommands(project).then(list => {
-      if (current === generation.current) setState({ key, list });
+      if (current === generation.current) setState(Array.isArray(list?.items) ? { key, list } : undefined);
     }).catch(() => {
       if (current === generation.current) report(t('无法读取快捷指令。', 'Could not load quick commands.'));
     });

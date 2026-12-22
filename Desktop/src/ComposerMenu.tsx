@@ -71,7 +71,7 @@ export function ComposerMenu(props: Props) {
     if (!discover || !load.current) return;
     let cancelled = false;
     void load.current().then(commands => {
-      if (!cancelled) setSkills({ key: skillKey, commands });
+      if (!cancelled) setSkills(Array.isArray(commands) ? { key: skillKey, commands } : { key: skillKey, commands: [], failed: true });
     }, () => {
       if (!cancelled) setSkills({ key: skillKey, commands: [], failed: true });
     });

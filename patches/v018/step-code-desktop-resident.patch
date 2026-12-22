@@ -4011,7 +4011,7 @@ index 3e8961785a4b9c8afc6adb0aca181b0389257e5f..d8b1dc815a70cb7d3b5c3df34e98d2b0
  			this.state.tools.every((tool) => tool.cleanupConfirmed !== false)
  		);
 diff --git a/packages/coding-agent/src/step/mcp-startup.test.ts b/packages/coding-agent/src/step/mcp-startup.test.ts
-index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff4c371947 100644
+index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..efadc95aaa19d931b7e8d3faa9b11a9a5b26b9dd 100644
 --- a/packages/coding-agent/src/step/mcp-startup.test.ts
 +++ b/packages/coding-agent/src/step/mcp-startup.test.ts
 @@ -1,4 +1,4 @@
@@ -4020,7 +4020,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
  
  import { createServer } from "node:http";
-@@ -12,23 +12,30 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
+@@ -12,23 +12,34 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
  import { createEventBus } from "../core/event-bus.ts";
  import { createExtensionRuntime, loadExtensionFromFactory } from "../core/extensions/loader.ts";
  import type { ExtensionMode } from "../core/extensions/types.ts";
@@ -4048,11 +4048,15 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  
  const config = vi.hoisted(() => ({ value: {} as StepConfigDocument }));
 +const pluginRoleCatalog = vi.hoisted(() => vi.fn(async (_root: string): Promise<unknown[]> => []));
-+vi.mock("../features/step-subagent-agents.ts", () => ({ loadPluginAgents: pluginRoleCatalog }));
++const personalRoleCatalog = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []));
++vi.mock("../features/step-subagent-agents.ts", () => ({
++	loadPluginAgents: pluginRoleCatalog,
++	discoverDesktopPersonalAgents: personalRoleCatalog,
++}));
  const builtin = vi.hoisted(() => ({ enabled: false, disabledUser: false }));
  const preinstall = vi.hoisted(() => vi.fn<() => Promise<{ installed: []; warnings: string[] }>>());
  const readiness = vi.hoisted(() => vi.fn<(input: { signal?: AbortSignal }) => Promise<StepPageReadiness>>());
-@@ -36,35 +43,48 @@ vi.mock("./config-toml.ts", () => ({ readGlobalStepConfig: () => config.value })
+@@ -36,35 +47,48 @@ vi.mock("./config-toml.ts", () => ({ readGlobalStepConfig: () => config.value })
  const pluginMocks = vi.hoisted(() => ({
  	dirs: [] as string[],
  	manifests: new Map<string, unknown>(),
@@ -4118,7 +4122,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  const cleanups: Array<() => Promise<void>> = [];
  beforeEach(() => {
  	config.value = {};
-@@ -72,12 +92,15 @@ beforeEach(() => {
+@@ -72,12 +96,15 @@ beforeEach(() => {
  	builtin.disabledUser = false;
  	preinstall.mockReset().mockResolvedValue({ installed: [], warnings: [] });
  	readiness.mockReset();
@@ -4134,7 +4138,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  	config.value = {};
  });
  
-@@ -87,7 +110,10 @@ async function slowServer(toolCount = 1) {
+@@ -87,7 +114,10 @@ async function slowServer(toolCount = 1) {
  		release = resolve;
  	});
  	let requested = false;
@@ -4145,7 +4149,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  		if (req.method !== "POST") {
  			res.writeHead(405).end();
  			return;
-@@ -101,6 +127,7 @@ async function slowServer(toolCount = 1) {
+@@ -101,6 +131,7 @@ async function slowServer(toolCount = 1) {
  		}
  		let result: unknown;
  		if (message.method === "initialize") {
@@ -4153,7 +4157,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  			result = {
  				protocolVersion: "2025-03-26",
  				capabilities: { tools: {} },
-@@ -127,7 +154,13 @@ async function slowServer(toolCount = 1) {
+@@ -127,7 +158,13 @@ async function slowServer(toolCount = 1) {
  		server.closeAllConnections();
  		await new Promise<void>((resolve) => server.close(() => resolve()));
  	});
@@ -4168,7 +4172,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  }
  
  /** The literal `${VAR}` / `${VAR:-fallback}` text a plugin writes in a header value. */
-@@ -149,6 +182,381 @@ async function setup(mode: ExtensionMode, sessionManager?: { getSessionId(): str
+@@ -149,6 +186,404 @@ async function setup(mode: ExtensionMode, sessionManager?: { getSessionId(): str
  	return { start, stop, extension, runtime, notify };
  }
  
@@ -4287,6 +4291,29 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
 +	} finally {
 +		vi.unstubAllEnvs();
 +	}
++});
++
++test("resident MCP defers active personal policies even without tools or installed plugins", async () => {
++	const cwd = process.cwd();
++	vi.stubEnv("STEP_CLIENT", "desktop-for-step-code");
++	vi.stubEnv("STEPCODE_STORAGE_ROOT_DIR", cwd);
++	const resident = residentMcpScope();
++	const prepare = () => resident(() => prepareResidentMcp({}, cwd, false));
++	personalRoleCatalog.mockResolvedValueOnce([
++		{ source: "personal" },
++		{ personalPolicy: { enabled: false } },
++		{ personalPolicy: { enabled: true, project: join(cwd, "elsewhere") } },
++	]);
++	await expect(prepare()).resolves.toBeUndefined();
++	for (const project of [undefined, cwd]) {
++		personalRoleCatalog.mockResolvedValueOnce([{ tools: [], personalPolicy: { enabled: true, project } }]);
++		await expect(prepare()).rejects.toMatchObject({
++			name: "ResidentLegacyRequired",
++			message: "Personal role dispatch requires a dedicated CLI",
++		});
++	}
++	personalRoleCatalog.mockRejectedValueOnce(new Error("incomplete"));
++	await expect(prepare()).rejects.toMatchObject({ name: "ResidentLegacyRequired" });
 +});
 +
 +async function pluginFixture(url?: string) {
@@ -4550,7 +4577,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  test("TUI binding returns before slow discovery finishes and publishes fast peers independently", async () => {
  	const slow = await slowServer();
  	const fast = await slowServer(3);
-@@ -166,6 +574,137 @@ test("TUI binding returns before slow discovery finishes and publishes fast peer
+@@ -166,6 +601,137 @@ test("TUI binding returns before slow discovery finishes and publishes fast peer
  	expect(harness.notify).not.toHaveBeenCalled();
  });
  
@@ -4689,7 +4716,7 @@ index 1b531de422b1de7d57fe2b8a6c353b5df5d624e2..c0668ccaf4314c052cbda60be33d7fff
  	const server = await slowServer(40);
  	config.value = { mcp_servers: { slow: { url: server.url } } };
 diff --git a/packages/coding-agent/src/step/mcp.ts b/packages/coding-agent/src/step/mcp.ts
-index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1ba970f7e 100644
+index ec36084a89a9a1f94e81b86874319b3344e0f27b..0d12bf3f6cfe49883266d1618f8d951f64821116 100644
 --- a/packages/coding-agent/src/step/mcp.ts
 +++ b/packages/coding-agent/src/step/mcp.ts
 @@ -1,4 +1,5 @@
@@ -4703,7 +4730,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  import type { AgentToolResult } from "@step-harness/agent-core";
  import type { ExtensionAPI, ExtensionFactory, ToolDefinition } from "../core/extensions/types.ts";
 +import { requireLegacyRuntime } from "../core/resident-admission.ts";
-+import { loadPluginAgents } from "../features/step-subagent-agents.ts";
++import { discoverDesktopPersonalAgents, loadPluginAgents } from "../features/step-subagent-agents.ts";
  import { theme } from "../theme/theme.ts";
 +import { getResidentProcessOwner, planOwnedSpawn, type ResidentProcessOwner } from "../utils/resident-processes.ts";
  import { readGlobalStepConfig } from "./config-toml.ts";
@@ -4738,7 +4765,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  const STEPPAGE_SERVER_NAME = `steppage${PLUGIN_SERVER_SEPARATOR}steppage`;
  const STEPPAGE_DEPLOY_TOOL_NAME = "page_deploy";
  const STEPPAGE_MANAGEMENT_URL = "https://platform.stepfun.com/sites";
-@@ -82,18 +94,219 @@ interface DiscoveredServer {
+@@ -82,18 +94,223 @@ interface DiscoveredServer {
  	pluginId?: string;
  	pluginRoot?: string;
  	hostConflict?: boolean;
@@ -4887,6 +4914,10 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
 +		// The native Job launcher does not forward Node's private IPC channel.
 +		const roles = await loadPluginAgents(path.join(desktopStorage, "plugins")).catch(() => undefined);
 +		if (!roles || roles.length) requireLegacyRuntime("Plugin role dispatch requires a dedicated CLI");
++		const personal = await discoverDesktopPersonalAgents(desktopStorage, true).catch(() => undefined);
++		if (!personal || personal.some(({ personalPolicy: policy }) =>
++			policy?.enabled && (!policy.project || path.relative(policy.project, path.resolve(cwd)) === "")
++		)) requireLegacyRuntime("Personal role dispatch requires a dedicated CLI");
 +	}
 +	const pluginDirs = await listStepMcpPluginDirectories(cwd, projectTrusted);
 +	const config = readGlobalStepConfig(process.env);
@@ -4959,7 +4990,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  const currentMcpToolOwners = new WeakMap<object, Map<string, ConnectedServer>>();
  const mcpExecutors = new WeakMap<ToolDefinition, ConnectedServer>();
  export function activeRoleServer(definition: ToolDefinition) {
-@@ -122,7 +335,7 @@ const pluginReloaders = new WeakMap<object, (request: ReloadRequest) => Promise<
+@@ -126,7 +343,7 @@ const pluginReloaders = new WeakMap<object, (request: ReloadRequest) => Promise<
  
  export async function desktopPluginReload(owner: object, sessionId: string, input: ReloadRequest) {
  	if (
@@ -4968,7 +4999,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  		input.sessionId !== sessionId ||
  		!["inspect", "reload"].includes(input.action) ||
  		typeof input.pluginId !== "string" ||
-@@ -177,11 +390,12 @@ function publishMcpToolOwners(
+@@ -181,11 +398,12 @@ function publishMcpToolOwners(
  	if (server.pluginId) for (const tool of tools) owners.set(remoteToolName(server, tool), server);
  }
  
@@ -4984,7 +5015,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  	const lines =
  		statuses.length === 0
  			? ["No MCP servers configured."]
-@@ -202,6 +416,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -206,6 +424,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  		let startup: Promise<void> | undefined;
  		let cancellation: AbortController | undefined;
  		let statuses: StepMcpStatus[] = [];
@@ -4992,7 +5023,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  		let desktopHost: DesktopPluginHost | undefined;
  		let desktopStartup: DesktopStartup | undefined;
  		const cleanupOperations = new Set<Promise<unknown>>();
-@@ -227,13 +442,17 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -231,13 +450,17 @@ export function createStepMcpExtension(): ExtensionFactory {
  			const controller = new AbortController();
  			cancellation = controller;
  			statuses = [];
@@ -5014,7 +5045,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  					: undefined;
  			const readiness = desktopStartup;
  			const launch = () => {
-@@ -246,14 +465,18 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -250,14 +473,18 @@ export function createStepMcpExtension(): ExtensionFactory {
  					// The old marker records manifest/uninstall intent only. Executable
  					// readiness is checked for each installed built-in before connecting.
  					try {
@@ -5037,7 +5068,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  					if (controller.signal.aborted) return;
  					const disabled = Object.entries(readGlobalStepConfig(process.env).mcp_servers ?? {})
  						.filter(
-@@ -274,7 +497,11 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -278,7 +505,11 @@ export function createStepMcpExtension(): ExtensionFactory {
  					);
  					statuses.push(...disabled);
  					desktopHost =
@@ -5050,7 +5081,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							? new DesktopPluginHost(
  									ctx.sessionManager,
  									() => ctx.sessionManager.getSessionId(),
-@@ -349,13 +576,10 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -353,13 +584,10 @@ export function createStepMcpExtension(): ExtensionFactory {
  									: undefined;
  							const installation =
  								storage && item.pluginRoot && item.pluginId
@@ -5067,7 +5098,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							if (installation) {
  								const fresh = await discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted());
  								if (
-@@ -375,6 +599,8 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -379,6 +607,8 @@ export function createStepMcpExtension(): ExtensionFactory {
  								onToolsChanged,
  								launchContext,
  								hot ? 30000 : undefined,
@@ -5076,7 +5107,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							);
  							connected = server;
  							server.pluginId = item.pluginId;
-@@ -420,6 +646,12 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -424,6 +654,12 @@ export function createStepMcpExtension(): ExtensionFactory {
  									if (server.retiring) return;
  									publishMcpToolOwners(sessionOwners, server, [], server.tools);
  									if (controller.signal.aborted) return;
@@ -5089,7 +5120,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  									pi.registerTools([], { remove: server.tools.map((tool) => remoteToolName(server, tool)) });
  									statuses[index] = { name: item.name, status: "failed", toolCount: 0 };
  									updateReadiness({
-@@ -439,11 +671,18 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -443,11 +679,18 @@ export function createStepMcpExtension(): ExtensionFactory {
  							void refreshCatalog();
  							return true;
  						} catch (error) {
@@ -5109,7 +5140,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							// Session shutdown joins startup and its cleanup before any replacement is exposed.
  							if (controller.signal.aborted) return;
  							statuses[index] = {
-@@ -454,7 +693,7 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -458,7 +701,7 @@ export function createStepMcpExtension(): ExtensionFactory {
  							updateReadiness({
  								status: "failed",
  								toolCount: 0,
@@ -5118,7 +5149,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							});
  							ctx.ui.notify(
  								describeMcpStartFailure({
-@@ -465,20 +704,26 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -469,20 +712,26 @@ export function createStepMcpExtension(): ExtensionFactory {
  								}),
  								"warning",
  							);
@@ -5150,7 +5181,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							hosted.add(item.name);
  							statuses[index] = { name: item.name, status: "disabled", toolCount: 0 };
  							const record = desktopHost
-@@ -530,8 +775,13 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -534,8 +783,13 @@ export function createStepMcpExtension(): ExtensionFactory {
  						};
  						if (hotReloads.has(pluginId)) return "busy";
  						const status = assess();
@@ -5165,7 +5196,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							const fresh = (await discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted())).filter(
  								(item) => item.pluginId === pluginId,
  							);
-@@ -548,14 +798,15 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -552,14 +806,15 @@ export function createStepMcpExtension(): ExtensionFactory {
  								index,
  							}));
  							if (updates.some(({ item }) => !item)) return "unsupported";
@@ -5188,7 +5219,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  							const checked = assess();
  							if (checked !== "ready") return checked;
  							const previous = servers.filter((server) => server.pluginId === pluginId);
-@@ -636,7 +887,9 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -640,7 +895,9 @@ export function createStepMcpExtension(): ExtensionFactory {
  			for (const server of closing) publishMcpToolOwners(owners, server, [], server.tools);
  			servers = [];
  			startup = undefined;
@@ -5199,7 +5230,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  			pi.registerTools([], {
  				remove: closing.flatMap((server) => server.tools.map((tool) => remoteToolName(server, tool))),
  			});
-@@ -647,12 +900,15 @@ export function createStepMcpExtension(): ExtensionFactory {
+@@ -651,12 +908,15 @@ export function createStepMcpExtension(): ExtensionFactory {
  
  type McpConnection = { client: Pick<Client, "close">; transport: ConnectedServer["transport"] };
  
@@ -5221,7 +5252,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  }
  
  export async function closeMcpForReload(server: McpConnection): Promise<void> {
-@@ -674,6 +930,10 @@ export async function closeMcpForReload(server: McpConnection): Promise<void> {
+@@ -678,6 +938,10 @@ export async function closeMcpForReload(server: McpConnection): Promise<void> {
  		}
  		return;
  	}
@@ -5232,7 +5263,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  	const pid = server.transport instanceof StdioClientTransport ? server.transport.pid : null;
  	await server.client.close();
  	if (!pid) return;
-@@ -749,13 +1009,23 @@ export async function ambiguousPluginServerNames(name: string): Promise<string[]
+@@ -753,13 +1017,23 @@ export async function ambiguousPluginServerNames(name: string): Promise<string[]
  	return matches.length > 1 ? matches : [];
  }
  
@@ -5258,7 +5289,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  	for (const [name, declaration] of Object.entries(config.mcp_servers ?? {})) {
  		if (!isRecord(declaration)) continue;
  		if (declaration.enabled === false) {
-@@ -770,52 +1040,65 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
+@@ -774,52 +1048,65 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
  		result.push(server);
  		globalServers.set(name, server);
  	}
@@ -5367,7 +5398,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  		}
  	}
  	return result;
-@@ -979,6 +1262,8 @@ export async function connectStepMcpServer(
+@@ -983,6 +1270,8 @@ export async function connectStepMcpServer(
  	onToolsChanged?: () => void,
  	launchContext?: string,
  	maxStartupMs = Infinity,
@@ -5376,7 +5407,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  ): Promise<ConnectedServer> {
  	const deadline = AbortSignal.any([
  		AbortSignal.timeout(
-@@ -988,7 +1273,15 @@ export async function connectStepMcpServer(
+@@ -992,7 +1281,15 @@ export async function connectStepMcpServer(
  	]);
  	let abort!: () => void;
  	let abandoned = false;
@@ -5393,7 +5424,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  	const cleanup = operation.then(
  		async (server) => {
  			if (abandoned) await closeStepMcpServer(server);
-@@ -1024,16 +1317,40 @@ async function connectStepMcpServerWithinBudget(
+@@ -1028,16 +1325,40 @@ async function connectStepMcpServerWithinBudget(
  	onToolsChanged: (() => void) | undefined,
  	launchContext: string | undefined,
  	startupSignal: AbortSignal,
@@ -5434,7 +5465,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  			// The trusted installer needs host setup variables (proxy/installer URL).
  			// The MCP transport still receives only the restricted server environment.
  			const readiness = await ensureStepPageReady({ env: { ...process.env, ...env }, signal: startupSignal });
-@@ -1041,19 +1358,32 @@ async function connectStepMcpServerWithinBudget(
+@@ -1045,19 +1366,32 @@ async function connectStepMcpServerWithinBudget(
  			command = readiness.command ?? command;
  		}
  		startupSignal.throwIfAborted();
@@ -5473,7 +5504,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  				? {
  						authProvider: createStoredMcpOAuthProvider(input.name, input.declaration.url, process.env),
  					}
-@@ -1074,7 +1404,7 @@ async function connectStepMcpServerWithinBudget(
+@@ -1078,7 +1412,7 @@ async function connectStepMcpServerWithinBudget(
  		return closing;
  	};
  	const closeOnAbort = () => {
@@ -5482,7 +5513,7 @@ index ec36084a89a9a1f94e81b86874319b3344e0f27b..a9a3b387969831bb4b4d60d86e9f2ea1
  	};
  	signal.addEventListener("abort", closeOnAbort, { once: true });
  	try {
-@@ -1092,7 +1422,13 @@ async function connectStepMcpServerWithinBudget(
+@@ -1096,7 +1430,13 @@ async function connectStepMcpServerWithinBudget(
  			callTimeoutMs,
  		};
  	} catch (error) {

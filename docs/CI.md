@@ -248,8 +248,13 @@ same verifier using the already checked archive, on the same runner as packaged
 interface acceptance. The verifier clones the official source over anonymous
 GitHub HTTPS in an isolated profile, records the default HEAD, and obtains the
 reviewed PR snapshot from the same remote for the install, settings, restart and
-removal checks. The receipt records both market revisions and the actual app and
-executable hashes. The Windows and macOS callers are read-only on GitHub and use
+removal checks. A checked client-side patch adapts only the pinned acceptance
+script, not the market metadata or installed package bytes. It verifies that
+the built-in GitHub workspace starts disabled without the package, stays off
+after installation, and preserves an explicit opt-in across restart and package
+removal. The test then explicitly disables the workspace in Settings.
+The receipt records both market revisions and the actual app and executable
+hashes. The Windows and macOS callers are read-only on GitHub and use
 the normal `pull_request` event without repository secrets.
 
 ## macOS Apple Silicon Preview

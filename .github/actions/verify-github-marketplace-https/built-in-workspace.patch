@@ -1,0 +1,85 @@
+diff --git a/integration/verify-dfsc-github.mjs b/integration/verify-dfsc-github.mjs
+--- a/integration/verify-dfsc-github.mjs
++++ b/integration/verify-dfsc-github.mjs
+@@ -141,5 +141,11 @@
+   await page.evaluate(runtimeId => window.desktop.command('get_commands', undefined, runtimeId), initiate.runtimeId);
+   const baseline = (await catalog()).plugins.map(plugin => plugin.id).sort();
+-  assert.equal((await status()).installed, false);
++  const assertWorkspace = async (enabled, message) => {
++    const current = await status();
++    assert.equal(current.installed, true, message);
++    assert.equal(current.enabled, enabled, message);
++  };
++  assert.ok(!baseline.includes(id), 'Expected a clean profile without the marketplace package');
++  await assertWorkspace(false, 'The built-in workspace starts disabled without the marketplace package');
+
+   const origin = httpsRevision ? canonicalOrigin : pathToFileURL(localMarket).href;
+@@ -205,12 +211,11 @@
+     await confirmation.getByRole('button', { name: '关闭', exact: true }).click();
+     await page.waitForFunction(async pluginId => !(await window.desktop.capabilityCatalog()).plugins.some(plugin => plugin.id === pluginId), id);
+-    assert.equal((await status()).installed, false);
+   };
+   await openMarketplace();
+   if (!httpsRevision) {
+     await install();
+-    assert.equal((await status()).installed, false, 'Identical package bytes from an unrecognized market do not grant the host capability');
++    await assertWorkspace(false, 'Installing from an unrecognized market does not enable the built-in workspace');
+     await uninstall();
+
+-    // Exercise the positive provenance gate without external transport in fixture mode.
++    // Continue with the canonical origin while using a local clone in fixture mode.
+     git(checkout, 'remote', 'set-url', 'origin', canonicalOrigin);
+@@ -224,20 +229,21 @@
+   await install();
+-  assert.equal((await status()).installed, true);
++  await assertWorkspace(false, 'Installing the reviewed package does not enable the built-in workspace');
+   screenshots.pluginInstalled = await captureScreenshot('plugin-installed.png');
+-  await center.getByRole('button', { name: '返回会话', exact: true }).click();
+-  await page.getByRole('button', { name: '设置', exact: true }).click();
+-  const settings = page.getByRole('dialog', { name: '设置', exact: true });
+-  await settings.getByRole('button', { name: 'GitHub', exact: true }).click();
+-  const toggle = settings.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true });
+-  await toggle.waitFor();
+-  if (await toggle.isChecked()) await toggle.click();
+-  await page.waitForFunction(async () => !(await window.desktop.githubStatus()).enabled);
++  const openWorkspaceToggle = async checked => {
++    await pluginCenter().getByRole('button', { name: '返回会话', exact: true }).click();
++    await page.getByRole('button', { name: '设置', exact: true }).click();
++    const settings = page.getByRole('dialog', { name: '设置', exact: true });
++    await settings.getByRole('button', { name: '集成', exact: true }).click();
++    const toggle = settings.getByRole('checkbox', { name: '启用 GitHub 工作区', exact: true, checked });
++    await toggle.waitFor();
++    return toggle;
++  };
++  const toggle = await openWorkspaceToggle(false);
+   await toggle.click();
+   await page.waitForFunction(async () => (await window.desktop.githubStatus()).enabled);
+   screenshots.githubSettings = await captureScreenshot('github-settings.png');
+   await closeDesktopFixtureAndWait(application);
+   application = undefined;
+   assert.deepEqual(await launch(), identity);
+-  assert.equal((await status()).installed, true);
+-  assert.equal((await status()).enabled, true);
++  await assertWorkspace(true, 'The built-in opt-in persists across restart');
+   await openMarketplace();
+@@ -246,7 +252,11 @@
+   await pluginCenter().getByRole('button', { name: '查看 GitHub 使用说明' }).click();
+   await uninstall();
+-  assert.equal((await status()).enabled, false);
++  await assertWorkspace(true, 'Uninstalling the market package does not disable the built-in workspace');
+   assert.deepEqual((await catalog()).plugins.map(plugin => plugin.id).sort(), baseline);
++  const enabledToggle = await openWorkspaceToggle(true);
++  await enabledToggle.click();
++  await page.waitForFunction(async () => (await window.desktop.githubStatus()).enabled === false);
++  await assertWorkspace(false, 'The built-in workspace can be disabled after uninstalling the market package');
+   assert.deepEqual(pageErrors, []);
+   if (httpsRevision) {
+     assert.equal(git(checkout, 'remote', 'get-url', 'origin'), canonicalOrigin);
+@@ -257,5 +267,7 @@
+     revision, marketRevision, resourceSource: lock.source, nativeDiscovery: true,
+     nativeUiInstallAndUninstall: true, installedBytesMatched: true,
+     nativeSettingsToggle: true, settingsPersistedAcrossRestart: true, realGitHubAccount: false,
++    builtInDisabledWithoutPackage: true, marketInstallDidNotEnableWorkspace: true,
++    marketUninstallPreservedWorkspace: true, nativeDisableAfterUninstall: true,
+     screenshots,
+     ...(httpsRevision ? { gitTransport: 'https-canonical', origin, defaultCloneRevision, downloadedRevision }

@@ -1,4 +1,5 @@
 import type { GitHubBridge } from './github-contract';
+import type { GitLabBridge } from './gitlab-contract';
 import type { WorkflowState } from './workflow-state';
 import type { SessionImportBridge } from './session-import';
 import type { SkillMigrationBridge } from './skill-migration';
@@ -221,7 +222,7 @@ export interface PluginWindowSnapshot {
   };
 }
 export interface DesktopBridge extends SessionImportBridge, SkillMigrationBridge, BtwBridge, BackgroundAgentClient, WindowConversationBridge,
-  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge, GitHubBridge {
+  RemoteBridge, WebRemoteBridge, ExternalConnectorBridge, SpeechBridge, WebSearchBridge, PluginUpdateBridge, PluginRemovalBridge, PluginReloadBridge, GitHubBridge, GitLabBridge {
   modelServicesSettings(): Promise<import('./model-services').ModelServicesSettings>;
   promptSuggestion(owner: string, prefix: string, requestId: string, round?: number): Promise<string | undefined>;
   cancelPromptSuggestion(requestId: string): Promise<void>;
@@ -557,7 +558,7 @@ export interface RepositoryStatusSnapshot {
 
 export type RepositoryStatusGroup = 'staged' | 'unstaged' | 'untracked' | 'conflicts';
 export type RepositoryWorkbenchStatus =
-  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; grouped?: boolean; changedCount: number; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
+  | { state: 'ready'; worktreeName: string; linkedWorktree: boolean; hosting?: 'github' | 'gitlab'; grouped?: boolean; changedCount: number; totals: Record<RepositoryStatusGroup, number> } & RepositoryStatusSnapshot
   | { state: 'not-git' | 'unavailable' | 'failed' };
 
 export interface RepositoryDiff {

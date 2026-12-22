@@ -28,6 +28,25 @@ async function fixture(t: TestContext) {
   return { sandbox, root };
 }
 
+test('hosting hint follows local fetch remotes and stays neutral for mixed or unknown hosts', async t => {
+  const { root } = await fixture(t);
+  async function hint() {
+    const status = await repositoryStatusForWorkbench(root);
+    assert.equal(status.state, 'ready');
+    assert.ok(!JSON.stringify(status).includes('private-name'));
+    return status.hosting;
+  }
+  assert.equal(await hint(), undefined);
+  await git(root, 'remote', 'add', 'origin', 'https://github.com/team/private-name.git');
+  assert.equal(await hint(), 'github');
+  await git(root, 'remote', 'add', 'other', 'git@gitlab.com:team/sub/private-name.git');
+  assert.equal(await hint(), undefined);
+  await git(root, 'remote', 'remove', 'origin');
+  assert.equal(await hint(), 'gitlab');
+  await git(root, 'remote', 'set-url', 'other', 'https://gitlab.com.example.org/team/private-name.git');
+  assert.equal(await hint(), undefined);
+});
+
 test('status separates index and worktree for the same file, excludes ignored paths and does not write the index', async t => {
   const { root } = await fixture(t);
   await writeFile(join(root, 'file.txt'), 'staged\n');

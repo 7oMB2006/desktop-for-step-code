@@ -17,7 +17,7 @@ const scope = { workspace: 'parent-project' }, sessionScope = { ...scope, sessio
 const owner = 'main-window:first-generation', prefix = '/repos/octo/test', checkOwner = () => {};
 const issue = { kind: 'issue-create', title: 'One issue', body: 'Use guarded operations' } as const;
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, installation: string | null = 'verified-installation') {
   // Match the native bootstrap's canonical userData path, including macOS /var aliases.
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-github-workspace-')), { encoding: 'utf8' });
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -25,7 +25,7 @@ async function fixture(t: TestContext) {
   await mkdir(runtime);
   const requests: { method: string; path: string; token: string }[] = [];
   const controls = {
-    installation: 'verified-installation', token: alpha, timestamp: Date.UTC(2026, 11, 1, 10), head,
+    installation, installationChecks: 0, token: alpha, timestamp: Date.UTC(2026, 11, 1, 10), head,
     branch: 'feature', source: { repository: 'octo/test', ref: 'feature' } as GitHubHeadSource | undefined,
     confirm: async (_preview: GitHubPreview) => true,
     selectedFile: undefined as string | undefined,
@@ -45,7 +45,10 @@ async function fixture(t: TestContext) {
         return Buffer.concat([ctx.update(value.subarray(12, -16)), ctx.final()]).toString('utf8');
       },
     },
-    installation: async () => controls.installation || undefined,
+    legacyInstallation: async () => {
+      controls.installationChecks++;
+      return controls.installation ?? undefined;
+    },
     resolveScope: async scope => ({ project: scope.workspace,
       worktree: scope.sessionId ? '/fixtures/session-worktree' : '/fixtures/project-worktree', sessionId: scope.sessionId }),
     enterCredential: async () => controls.token,
@@ -82,6 +85,84 @@ async function fixture(t: TestContext) {
     return account;
   };
   return { root, controls, options, requests, service, connect };
+}
+
+test('a fresh built-in workspace defaults to off, and a later plugin install does not opt in', async t => {
+  const f = await fixture(t, null);
+  assert.deepEqual(await Promise.all([f.service.githubStatus(), f.service.githubStatus()]), [
+    { installed: true, enabled: false, connections: [], remotes: [] },
+    { installed: true, enabled: false, connections: [], remotes: [] },
+  ]);
+  assert.equal(f.controls.installationChecks, 1);
+  f.controls.installation = 'installed-later';
+  const reopened = createGitHubWorkspace(f.options);
+  assert.equal((await reopened.githubStatus()).enabled, false);
+  await assert.rejects(reopened.githubConnect({}), { code: 'PLUGIN_DISABLED' });
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.controls.installationChecks, 1);
+  await reopened.githubSetEnabled(true);
+  assert.equal((await createGitHubWorkspace(f.options).githubStatus()).enabled, true);
+  assert.equal(f.requests.length, 0);
+});
+
+test('trusted legacy install preserves enabled default independently of subsequent marketplace changes', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.service.githubStatus()).enabled, true);
+  assert.equal(f.requests.length, 0);
+  const account = await f.connect();
+  f.controls.installation = null;
+  const reopened = createGitHubWorkspace(f.options);
+  assert.equal((await reopened.githubStatus(scope)).selectedId, account.id);
+  f.controls.request = async url => url.pathname === `${prefix}/issues` ? Response.json([]) : undefined;
+  await reopened.githubRead({ scope, query: { kind: 'issues' } });
+  assert.equal(f.controls.installationChecks, 1);
+});
+
+test('disabling the built-in workspace invalidates outstanding write approvals across re-enablement', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const preview = await f.service.githubPrepare({ scope, mutation: issue }, owner);
+  const count = f.requests.length;
+  await f.service.githubSetEnabled(false);
+  await f.service.githubSetEnabled(true);
+  await assert.rejects(f.service.githubConfirm(preview, owner, checkOwner), { code: 'STALE' });
+  assert.equal(f.requests.length, count);
+});
+
+for (const reason of ['disabled', 'removed', 'unverifiable'] as const) {
+  test(`legacy ${reason} stays dormant, preserving selections and encrypted credentials`, async t => {
+    const f = await fixture(t);
+    const account = await f.connect();
+    const author = { name: 'Legacy author', email: 'legacy@example.test' };
+    await f.service.githubAuthor({ id: account.id, revision: account.revision, author });
+    const oldFile = join(f.options.root, 'desktop-plugins', 'github-workbench.json');
+    const saved = JSON.parse(await readFile(oldFile, 'utf8'));
+    delete saved.builtIn;
+    saved.enabled = reason !== 'disabled';
+    await writeFile(oldFile, JSON.stringify(saved));
+    if (reason === 'removed') f.controls.installation = null;
+    const reopened = createGitHubWorkspace({
+      ...f.options,
+      legacyInstallation: reason === 'unverifiable' ? async () => { throw new Error('unavailable'); } : f.options.legacyInstallation,
+    });
+    f.requests.length = 0;
+    const status = await reopened.githubStatus(scope);
+    assert.equal(status.installed, true);
+    assert.equal(status.enabled, false);
+    assert.deepEqual(status.connections, [{ ...account, author }]);
+    assert.equal(status.selectedId, account.id);
+    const migrated = JSON.parse(await readFile(oldFile, 'utf8'));
+    assert.deepEqual(migrated, { ...saved, builtIn: true, enabled: false });
+    f.controls.installation = 'reinstalled';
+    const restored = createGitHubWorkspace(f.options);
+    await assert.rejects(restored.githubRead({ scope, query: { kind: 'issues' } }), { code: 'PLUGIN_DISABLED' });
+    assert.equal(f.requests.length, 0);
+    await restored.githubSetEnabled(true);
+    assert.equal(f.requests.length, 0);
+    f.controls.request = async url => url.pathname === `${prefix}/issues` ? Response.json([]) : undefined;
+    await restored.githubRead({ scope, query: { kind: 'issues' } });
+    assert(f.requests.length > 0 && f.requests.every(row => row.token === alpha));
+  });
 }
 
 test('one-time author survives reload without changing API selection and rejects stale profiles', async t => {
@@ -282,7 +363,7 @@ test('observes changed fields on the exact draft PR but not a pre-existing match
   assert.equal((await f.service.githubVerify(sameFields, checkOwner)).status, 'unknown');
 });
 
-test('credential commit rechecks renderer owner, installation and enable generation after remote verification', async t => {
+test('credential commit rechecks renderer owner and enable generation after remote verification', async t => {
   const f = await fixture(t);
   const account = await f.connect();
   f.controls.token = alphaNew;
@@ -296,11 +377,6 @@ test('credential commit rechecks renderer owner, installation and enable generat
   });
   await assert.rejects(reconnect(), /github:STALE/u);
   ownerValid = true;
-  f.controls.request = async url => {
-    if (url.pathname === '/user') f.controls.installation = 'replacement';
-    return undefined;
-  };
-  await assert.rejects(reconnect(), { code: 'STALE' });
   f.controls.request = async url => {
     if (url.pathname === '/user') {
       await f.service.githubSetEnabled(false);

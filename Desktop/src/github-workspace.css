@@ -20,11 +20,13 @@
   padding: 3px 10px 4px 3px;
 }
 .github-pulls.is-split .github-pr-list { border-inline-end: 1px solid var(--border); padding-inline-end: 16px; }
+.github-pulls.is-split .github-pr-list > .github-row:first-child { flex-wrap: nowrap; gap: 6px; }
+.github-pulls.is-split .github-pr-list > .github-row:first-child > button { flex: none; }
 .github-pulls.is-split .github-pr-list .github-item-list { gap: 4px; }
 .github-pulls.is-split .github-pr-list .github-item-list > li { border: 0; padding: 0; }
 .github-workspace .github-pr-list h3, .github-workspace .github-pulls > .github-row h3 { font-size: 18px; }
 .github-pr-search .github-field { position: relative; }
-.github-pr-filters { justify-self: start; }
+.github-pr-filters { justify-self: start; flex-wrap: wrap; min-width: 0; }
 .github-pulls.is-split .github-pr-filters { justify-self: stretch; }
 .github-pr-filters > button { flex: 1; padding-inline: 8px; }
 .github-pr-search .github-field > svg { position: absolute; inset: 10px auto auto 10px; color: var(--muted); pointer-events: none; }
@@ -37,7 +39,7 @@
   color: var(--ink); background: transparent; overflow-wrap: anywhere; font-size: 14px;
 }
 .github-workspace [data-pr=open] { --pr-icon: url('./git-pull-request-16.svg'); --pr-color: #1a7f37; --pr-bright: #3fb950; }
-.github-workspace [data-pr=draft] { --pr-icon: url('./git-pull-request-draft-16.svg'); --pr-color: #59636e; --pr-bright: #9198a1; }
+.github-workspace :where([data-pr]) { --pr-icon: url('./git-pull-request-draft-16.svg'); --pr-color: #59636e; --pr-bright: #9198a1; }
 .github-workspace [data-pr=merged] { --pr-icon: url('./git-merge-16.svg'); --pr-color: #8250df; --pr-bright: #ab7df8; }
 .github-workspace [data-pr=closed] { --pr-icon: url('./git-pull-request-closed-16.svg'); --pr-color: #cf222e; --pr-bright: #f85149; }
 .github-workspace [data-pr]::before {
@@ -192,6 +194,7 @@
 .github-pr-detail .github-item-list .github-row > svg { flex: none; }
 .github-workspace .github-pr-detail h4 { font-size: 15px; font-weight: 600; }
 .github-mark { display: inline-block; flex: none; vertical-align: -2px; background: currentColor; mask: url('./github-mark.svg') center / contain no-repeat; }
+.gitlab-mark { display: inline-block; flex: none; width: 18px; height: 18px; background: currentColor; mask: url('./gitlab-mark.svg') center / contain no-repeat; }
 .github-workspace h3, .github-settings h3 { font-size: 14px; }
 .github-workspace h4, .github-settings h4, .github-branch h4 { font-size: 13px; }
 .github-workspace p, .github-settings p, .github-branch p { margin: 0; }

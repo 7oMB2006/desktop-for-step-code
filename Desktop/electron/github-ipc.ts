@@ -21,14 +21,15 @@ button { padding: 7px 16px; }
 :focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }
 `;
 
-function nativeModal(parent: BrowserWindow, title: string, tokenPrompt: boolean,
-  content: { label: string; detail: string; confirm: string; cancel: string; lang: string }) {
+export function nativeModal(parent: BrowserWindow, title: string, tokenPrompt: boolean,
+  content: { label: string; detail: string; confirm: string; cancel: string; lang: string },
+  partition = 'dfsc-github-modal') {
   const modal = new BrowserWindow({
     parent, modal: true, show: false, title, width: 690, height: tokenPrompt ? 320 : 600,
     minWidth: 540, minHeight: tokenPrompt ? 290 : 400, autoHideMenuBar: true,
     backgroundColor: '#f4f5f7',
     webPreferences: {
-      partition: 'dfsc-github-modal', nodeIntegration: false, contextIsolation: true, sandbox: true,
+      partition, nodeIntegration: false, contextIsolation: true, sandbox: true,
       devTools: false, spellcheck: false, navigateOnDragDrop: false,
     },
   });
@@ -118,7 +119,7 @@ export function registerGitHubIpc(options: {
   const service = createGitHubWorkspace({
     root: options.root,
     credentialsDirectory: join(dirname(options.root), 'github-credentials'),
-    installation: options.installation,
+    legacyInstallation: options.installation,
     resolveScope: options.resolveScope,
     storage: {
       isEncryptionAvailable: () => safeStorage.isEncryptionAvailable()

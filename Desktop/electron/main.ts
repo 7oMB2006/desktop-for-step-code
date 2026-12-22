@@ -51,6 +51,7 @@ import { MiniChatWindow } from './mini-chat-window';
 import { PluginWindows } from './plugin-windows';
 import { PluginConnections } from './plugin-connection';
 import { registerGitHubIpc } from './github-ipc';
+import { registerGitLabIpc } from './gitlab-ipc';
 import { resolveGitHubScope } from './github-scope';
 import { pluginWindowMethodAllowed } from './plugin-window-policy';
 import { parseWindowPresentation } from './window-presentation';
@@ -7482,11 +7483,10 @@ else app.whenReady().then(async () => {
     webPreferences: { preload: join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true,
       ...(noAcceptanceFocus ? { backgroundThrottling: false } : {}), ...(backgroundAcceptance ? { disableDialogs: true } : {}) } });
   watchComposerWindow(window);
-  resolveGitIdentity = registerGitHubIpc({
+  const hosting: Omit<Parameters<typeof registerGitHubIpc>[0], 'installation'> = {
     window, root: dataRoot, language: () => preferences.language,
     generation: () => rendererGenerations.get(window.webContents.id),
     available: () => !quitting && !quitPending && !updateInstalling,
-    installation: () => capabilityService.githubInstallation(),
     resolveScope: scope => resolveGitHubScope(scope, {
       key: pathKey,
       registered: requested => preferences.workspaces.find(path => pathKey(path) === pathKey(requested)),
@@ -7504,7 +7504,9 @@ else app.whenReady().then(async () => {
       verifyTaskSession,
       samePath,
     }),
-  });
+  };
+  resolveGitIdentity = registerGitHubIpc({ ...hosting, installation: () => capabilityService.githubInstallation() });
+  registerGitLabIpc(hosting);
   const watchBackgroundVisibility = (view: BrowserWindow) => {
     const publish = () => {
       if (!view.isDestroyed() && !view.webContents.isDestroyed()) view.webContents.send('runtime-event', {

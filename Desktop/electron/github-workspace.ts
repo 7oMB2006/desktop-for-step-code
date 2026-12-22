@@ -20,7 +20,7 @@ type Receipt = GitHubOutcome & {
   startedAt: number; evidence: GitHubEvidence;
 };
 type Saved = { version: 1; enabled: boolean; projects: Record<string, string>; sessions: Record<string, string>; receipts: Receipt[];
-  authors?: Record<string, GitHubAuthor> };
+  authors?: Record<string, GitHubAuthor>; builtIn?: true };
 
 function validAuthor(value: unknown): value is GitHubAuthor {
   const a = value as GitHubAuthor | undefined;
@@ -29,7 +29,7 @@ function validAuthor(value: unknown): value is GitHubAuthor {
     && !/[\u0000-\u001f\u007f<>\u202a-\u202e\u2066-\u2069]/u.test(a.name + a.email)
     && redact(a.name + a.email) === a.name + a.email;
 }
-type Pin = { installation: string; enableGeneration: number; scope: GitHubScope; project: string; worktree: string; commonDir: string; remote: string;
+type Pin = { enableGeneration: number; scope: GitHubScope; project: string; worktree: string; commonDir: string; remote: string;
   repository: string; repositoryId: number; account: string; accountId: number; revision: string; branch?: string; headSha?: string;
   headSource?: GitHubHeadSource };
 type File = GitHubFileGrant & { path: string; pin: Pin; expires: number; owner: string };
@@ -46,7 +46,7 @@ const githubToken = /(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{16,}/gu;
 const redact = (text: string, token?: string) => (token ? text.replaceAll(token, '[redacted]') : text).replace(githubToken, '[redacted]');
 const display = (text: string) => redact(text).replace(/[\u0000-\u001f\u007f]/gu, ' ').slice(0, 500);
 
-const blankState = (): Saved => ({ version: 1, enabled: true, projects: {}, sessions: {}, receipts: [] });
+const blankState = (): Saved => ({ version: 1, enabled: false, projects: {}, sessions: {}, receipts: [] });
 const publicAccount = (account: GitHubAccount): GitHubConnection => ({
   id: account.accountKey, accountId: account.accountId, login: account.login, label: account.label, revision: account.revision,
 });
@@ -61,7 +61,8 @@ function validateSaved(value: unknown): value is Saved {
   const validChoices = (choices: unknown) => Boolean(choices && typeof choices === 'object' && !Array.isArray(choices)
     && Object.entries(choices).length <= sessionLimit
     && Object.entries(choices).every(([key, id]) => validHash.test(key) && typeof id === 'string' && githubUuid.test(id)));
-  return saved.version === 1 && typeof saved.enabled === 'boolean' && validChoices(saved.projects) && validChoices(saved.sessions)
+  return saved.version === 1 && (saved.builtIn === undefined || saved.builtIn === true)
+    && typeof saved.enabled === 'boolean' && validChoices(saved.projects) && validChoices(saved.sessions)
     && (saved.authors === undefined || !!saved.authors && typeof saved.authors === 'object' && !Array.isArray(saved.authors)
       && Object.entries(saved.authors).every(([key, author]) => githubUuid.test(key) && validAuthor(author)))
     && Array.isArray(saved.receipts) && saved.receipts.length <= receiptLimit * 2
@@ -136,7 +137,7 @@ export function createGitHubWorkspace(options: {
   root: string;
   credentialsDirectory: string;
   storage: Store;
-  installation(): Promise<string | undefined>;
+  legacyInstallation(): Promise<string | undefined>;
   resolveScope(scope: GitHubScope): Promise<Scope>;
   enterCredential(reconnect: boolean): Promise<string | undefined>;
   authorize?(source: GitHubLogin): Promise<string | undefined>;
@@ -162,20 +163,40 @@ export function createGitHubWorkspace(options: {
   let connecting = false;
   let enableGeneration = 0;
 
-  async function state(): Promise<Saved> {
+  async function readState(): Promise<Saved | undefined> {
     try {
       const bytes = await optionalFile(options.root, storagePath, 512 * 1024);
-      if (!bytes) return blankState();
+      if (!bytes) return;
       const parsed: unknown = JSON.parse(bytes.toString('utf8'));
       return validateSaved(parsed) ? parsed : fail('UNAVAILABLE');
     } catch { return fail('UNAVAILABLE'); }
   }
-  async function update<T>(change: (saved: Saved) => T): Promise<T> {
+  async function save(saved: Saved) {
+    try { await writePrivateData(options.root, storagePath, saved); }
+    catch { return fail('UNAVAILABLE'); }
+  }
+  let initialized: Promise<void> | undefined;
+  function initialize() {
+    return initialized ??= (async () => {
+      const old = await readState();
+      if (old?.builtIn) return;
+      // The legacy install was itself an opt-in; its default before the first
+      // settings write was enabled. Missing or unverifiable installs stay off.
+      const trusted = old?.enabled !== false && Boolean(await options.legacyInstallation().catch(() => undefined));
+      await save({ ...(old ?? blankState()), enabled: trusted, builtIn: true });
+    })().catch(error => { initialized = undefined; throw error; });
+  }
+  async function state(): Promise<Saved> {
+    await initialize();
+    const saved = await readState();
+    return saved?.builtIn ? saved : fail('UNAVAILABLE');
+  }
+  async function update<T>(change: (saved: Saved) => T, committed?: () => void): Promise<T> {
     const mutation = stateTail.then(async () => {
       const saved = await state();
       const result = change(saved);
-      try { await writePrivateData(options.root, storagePath, saved); }
-      catch { return fail('UNAVAILABLE'); }
+      await save(saved);
+      committed?.();
       return result;
     });
     stateTail = mutation.catch(() => undefined);
@@ -206,10 +227,11 @@ export function createGitHubWorkspace(options: {
       return fail('ASSET_CHANGED');
     }
   }
-  async function installed(requireEnabled = true) {
-    const [installation, saved] = await Promise.all([options.installation(), state()]);
-    if (!installation || (requireEnabled && !saved.enabled)) return fail('PLUGIN_DISABLED');
-    return { installation, saved };
+  async function enabledState() {
+    await stateTail;
+    const saved = await state();
+    if (!saved.enabled) return fail('PLUGIN_DISABLED');
+    return saved;
   }
   function selections(saved: Saved, scope: Scope) {
     const projectId = saved.projects[selectKey(scope.project)];
@@ -240,23 +262,24 @@ export function createGitHubWorkspace(options: {
   }
   async function context(scope: GitHubScope) {
     const generation = enableGeneration;
-    const [{ installation, saved }, { scope: resolved, info, remote }] = await Promise.all([installed(), current(scope)]);
+    const [saved, { scope: resolved, info, remote }] = await Promise.all([enabledState(), current(scope)]);
     const key = selections(saved, resolved).selectedId;
     if (!key) return fail('ACCOUNT_REQUIRED');
     const account = await credential(key);
+    if (enableGeneration !== generation) return fail('STALE');
     const access = await api(remote.repository, account);
     const pin: Pin = {
-      installation, enableGeneration: generation, scope, project: resolved.project, worktree: info.root, commonDir: info.commonDir, remote: remote.name,
+      enableGeneration: generation, scope, project: resolved.project, worktree: info.root, commonDir: info.commonDir, remote: remote.name,
       repository: access.client.slug, repositoryId: access.repositoryId, account: key, accountId: account.accountId, revision: account.revision,
       branch: info.branch, headSha: info.headSha, headSource: info.headSource,
     };
     return { account, pin, access, info };
   }
   async function unchanged(pin: Pin, trackHead = true, trackSource = false) {
-    const [{ installation, saved }, { scope: resolved, info, remote }, account] = await Promise.all([
-      installed(), current(pin.scope), credential(pin.account),
+    const [saved, { scope: resolved, info, remote }, account] = await Promise.all([
+      enabledState(), current(pin.scope), credential(pin.account),
     ]);
-    if (installation !== pin.installation || enableGeneration !== pin.enableGeneration || pin.project !== resolved.project
+    if (enableGeneration !== pin.enableGeneration || pin.project !== resolved.project
       || pin.worktree !== info.root || pin.commonDir !== info.commonDir || pin.remote !== remote.name
       || pin.repository.toLowerCase() !== remote.repository.toLowerCase() || selections(saved, resolved).selectedId !== pin.account
       || pin.accountId !== account.accountId || pin.revision !== account.revision
@@ -284,11 +307,8 @@ export function createGitHubWorkspace(options: {
 
   const service = {
     async githubStatus(value?: unknown): Promise<GitHubStatus> {
-      const installation = await options.installation().catch(() => undefined);
-      const base: GitHubStatus = { installed: Boolean(installation), enabled: false, connections: [], remotes: [] };
-      if (!installation) return base;
       const saved = await state();
-      const result = { ...base, enabled: saved.enabled };
+      const result: GitHubStatus = { installed: true, enabled: saved.enabled, connections: [], remotes: [] };
       try { result.connections = (await (await backend()).list()).map(account => ({
         ...publicAccount(account), author: saved.authors?.[account.accountKey],
       })); }
@@ -303,20 +323,19 @@ export function createGitHubWorkspace(options: {
 
     async githubSetEnabled(value: unknown) {
       const enabled = inputBoolean(value);
-      const { installation } = await installed(false);
       await update(saved => {
         saved.enabled = enabled;
+      }, () => {
         enableGeneration++;
         pending.clear();
         files.clear();
       });
-      if (await options.installation() !== installation) return fail('STALE');
     },
 
     async githubConnect(value: unknown, checkOwner = () => {}) {
       await stateTail;
       const generation = enableGeneration;
-      const { installation } = await installed();
+      await enabledState();
       const input = inputObject(value);
       const accountId = input.id === undefined ? undefined : inputUuid(input.id);
       const revision = accountId ? inputUuid(input.revision) : undefined;
@@ -331,14 +350,17 @@ export function createGitHubWorkspace(options: {
           : source.method === 'browser' ? { method: 'browser', clientId: inputString(source.clientId, 80) } : fail('BAD_INPUT');
         const token = login ? await options.authorize?.(login) : await options.enterCredential(Boolean(accountId));
         if (!token) return null;
-        checkOwner();
         if (!login && !/^github_pat_[A-Za-z0-9_]{20,480}$/u.test(token)) return fail('FINE_GRAINED_TOKEN_REQUIRED');
         const store = await backend();
+        const checkConnection = async () => {
+          await enabledState();
+          if (enableGeneration !== generation) return fail('STALE');
+          checkOwner();
+        };
+        await checkConnection();
         const beforeCommit = async (actor: { login: string }) => {
           if (login?.method === 'gh' && actor.login.toLowerCase() !== login.login.toLowerCase()) return fail('ACCOUNT_CHANGED');
-          await stateTail;
-          if ((await installed()).installation !== installation || enableGeneration !== generation) return fail('STALE');
-          checkOwner();
+          await checkConnection();
         };
         const result = accountId
           ? await store.reconnect(accountId, revision!, token, beforeCommit)
@@ -348,7 +370,7 @@ export function createGitHubWorkspace(options: {
     },
 
     async githubAuthor(value: unknown) {
-      await installed();
+      await enabledState();
       const input = inputObject(value);
       const key = inputUuid(input.id);
       const account = (await (await backend()).list()).find(item => item.accountKey === key);
@@ -366,7 +388,7 @@ export function createGitHubWorkspace(options: {
       const input = inputObject(value);
       const scope = await options.resolveScope(readScope(input.scope));
       if (scope.worktree !== cwd) return fail('STALE');
-      const { saved } = await installed();
+      const saved = await enabledState();
       const key = inputUuid(input.id);
       const once = inputBoolean(input.once);
       if (!once && selections(saved, scope).selectedId !== key) return fail('ACCOUNT_CHANGED');
@@ -377,7 +399,7 @@ export function createGitHubWorkspace(options: {
     },
 
     async githubDisconnect(value: unknown, checkOwner = () => {}) {
-      const { installation } = await installed(false);
+      await state();
       const input = inputObject(value);
       const key = inputUuid(input.id), revision = inputUuid(input.revision);
       const store = await backend();
@@ -385,7 +407,6 @@ export function createGitHubWorkspace(options: {
       if (!account) return fail('ACCOUNT_CHANGED');
       if (options.confirmDisconnect && !await options.confirmDisconnect(publicAccount(account))) return false;
       checkOwner();
-      if (await options.installation() !== installation) return fail('STALE');
       await store.disconnect(key, revision);
       await update(saved => { if (saved.authors) delete saved.authors[key]; });
       // Keep explicit selection ids, so a disconnected session override never falls back.
@@ -394,12 +415,10 @@ export function createGitHubWorkspace(options: {
     },
 
     async githubSelect(value: unknown) {
-      const { installation } = await installed(false);
       const input = inputObject(value);
       const scope = await options.resolveScope(readScope(input.scope));
       const connectionId = input.connectionId === null ? null : inputUuid(input.connectionId);
       if (connectionId) await credential(connectionId);
-      if (await options.installation() !== installation) return fail('STALE');
       await update(saved => {
         const choices = scope.sessionId ? saved.sessions : saved.projects;
         const key = selectKey(scope.project, scope.sessionId);
@@ -561,7 +580,7 @@ export function createGitHubWorkspace(options: {
 
     async githubVerify(value: unknown, checkOwner: () => void) {
       const generation = enableGeneration;
-      const { saved, installation } = await installed();
+      const saved = await enabledState();
       const receipt = saved.receipts.find(item => item.id === inputUuid(inputObject(value).id));
       if (!receipt) return fail('STALE');
       if (receipt.status !== 'unknown') return publicReceipt(receipt);
@@ -570,11 +589,12 @@ export function createGitHubWorkspace(options: {
       try {
         const account = await credential(receipt.accountKey);
         if (account.accountId !== receipt.accountId) return fail('ACCOUNT_CHANGED');
+        if (enableGeneration !== generation) return fail('STALE');
         const access = await api(receipt.repository, account);
         if (access.repositoryId !== receipt.repositoryId) return fail('REPOSITORY_CHANGED');
         const result = await observedMutation(access.client, receipt.evidence, receipt.startedAt);
-        if ((await installed()).installation !== installation
-          || (await credential(receipt.accountKey)).revision !== account.revision
+        await enabledState();
+        if ((await credential(receipt.accountKey)).revision !== account.revision
           || enableGeneration !== generation) return fail('STALE');
         checkOwner();
         if (result.observed) {

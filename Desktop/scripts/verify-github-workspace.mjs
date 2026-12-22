@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -6,6 +7,7 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { mkdtemp } from './test-profile.mjs';
+import { verifyGitLabWorkspace } from './gitlab-workspace-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-github-workspace-')));
 const project = join(profile, 'Fixture GitHub project');
@@ -13,6 +15,10 @@ const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const repository = 'fixture/example';
 await mkdir(project);
+const git = (...args) => execFileSync('git', ['-C', project, ...args], { windowsHide: true });
+git('init', '--quiet', '--template=', '--initial-branch=main');
+git('remote', 'add', 'origin', 'https://github.com/fixture/example.git');
+git('remote', 'add', 'team', 'git@gitlab.com:fixture/group/example.git');
 await mkdir('test-results', { recursive: true });
 await writeFile(join(profile, 'preferences.json'), JSON.stringify({
   language: 'en', theme: 'light', workspaces: [project], workspace: project,
@@ -28,13 +34,36 @@ try {
     ? { executablePath: process.env.DESKTOP_VERIFY_EXE } : { args: [resolve('.')] }), env, timeout: 60000 });
   page = await app.firstWindow();
   page.on('pageerror', error => errors.push(error.message));
+  phase = 'unconfigured built-ins and real local remotes';
+  const entry = page.locator('nav.right-tool-rail [aria-controls="git-panel"] + [aria-controls="collaboration-workspace"]');
+  await entry.click({ timeout: 90000 });
+  assert.equal(await page.getByRole('button', { name: 'Code collaboration', exact: true }).count(), 1);
+  assert.equal(await entry.getAttribute('aria-pressed'), 'true');
+  await entry.locator('svg').waitFor();
+  const remotes = page.getByRole('combobox', { name: 'Hosting remote' });
+  await remotes.waitFor();
+  assert.equal(await remotes.inputValue(), '');
+  assert.equal(await remotes.locator('option').count(), 3);
+  await remotes.selectOption({ label: 'GitLab · team · gitlab.com/fixture/group/example' });
+  await entry.locator('.gitlab-mark').waitFor();
+  await page.getByRole('button', { name: 'Open GitLab settings', exact: true }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await settings.getByRole('checkbox', { name: 'Enable GitLab workspace', checked: false }).waitFor();
+  await settings.getByRole('button', { name: 'Close', exact: true }).click();
+  await settings.waitFor({ state: 'hidden' });
+  await remotes.selectOption({ label: 'GitHub · origin · github.com/fixture/example' });
+  await entry.locator('.github-mark').waitFor();
+  await page.getByRole('button', { name: 'Enable GitHub in Integrations' }).waitFor();
+  await page.getByRole('button', { name: 'Close GitHub workspace' }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Code collaboration');
+  git('remote', 'remove', 'team');
   await app.evaluate(({ BrowserWindow, ipcMain }, { project, head, base, repository }) => {
     const window = BrowserWindow.getAllWindows()[0];
     if (process.env.DESKTOP_ACCEPTANCE_MODE !== 'background') {
       window.setOpacity(0); window.setIgnoreMouseEvents(true); window.showInactive();
     }
     window.setSize(1170, 850);
-    const fixture = { installed: false, enabled: false, accounts: [], selected: undefined, calls: [], staged: null, receipts: [],
+    const fixture = { installed: true, enabled: false, accounts: [], selected: undefined, calls: [], staged: null, receipts: [],
       requiredState: 'failed', includeMergeProof: true };
     globalThis.githubWorkspaceFixture = fixture;
     const issue = { number: 3, title: 'Fixture issue', body: '<script>fixture issue text</script>', state: 'open', author: 'fixture-one', url: `https://github.com/${repository}/issues/3` };
@@ -138,17 +167,10 @@ try {
     pushFixtureStatus();
   }, { project, head, base, repository });
 
-  phase = 'optional settings and connection';
+  phase = 'built-in settings and connection';
   await page.locator('.sidebar-settings').click();
-  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
-  const tab = settings.getByRole('button', { name: 'GitHub', exact: true });
-  await settings.waitFor();
-  assert.equal(await tab.count(), 0);
-  await app.evaluate(({ BrowserWindow }) => {
-    globalThis.githubWorkspaceFixture.installed = true;
-    BrowserWindow.getAllWindows()[0].webContents.send('runtime-event', { type: 'desktop_plugin_catalog_changed' });
-  });
-  await tab.click();
+  await settings.getByRole('button', { name: 'Integrations', exact: true }).click();
+  await settings.getByRole('button', { name: 'GitHub', exact: true }).click();
   const enableWorkspace = { name: 'Enable GitHub workspace', exact: true };
   await settings.getByRole('checkbox', { ...enableWorkspace, checked: false }).click();
   await settings.getByRole('checkbox', { ...enableWorkspace, checked: true }).waitFor();
@@ -176,7 +198,7 @@ try {
   phase = 'project workspace and separate identities';
   const openWorkspace = async () => {
     await page.getByRole('region', { name: project, exact: true }).locator('.workspace-heading').click({ button: 'right' });
-    await page.getByRole('menuitem', { name: 'GitHub workspace', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Code collaboration', exact: true }).click();
   };
   await openWorkspace();
   const workspace = page.getByRole('region', { name: 'GitHub workspace', exact: true });
@@ -400,10 +422,13 @@ try {
   calls = await app.evaluate(() => globalThis.githubWorkspaceFixture.calls);
   assert.equal(calls.filter(row => row.method === 'githubConfirm' && row.input.id === 'release-publish-fixture').length, 1);
   assert.equal(calls.filter(row => row.method === 'githubVerify').length, 1);
+  await workspace.getByRole('button', { name: 'Close GitHub workspace' }).click();
+  phase = 'GitLab collaboration';
+  await verifyGitLabWorkspace({ app, page, project });
   assert.deepEqual(errors, []);
-  console.log('GitHub workspace fixture passed optional settings, project identity, linked PR preview, exact job, required merge checks, and durable outcome verification.');
+  console.log('Collaboration passed local remote detection, built-in settings, project identity, linked PR preview, exact job, required merge checks, and durable outcome verification.');
 } catch (error) {
-  await page?.screenshot({ path: 'test-results/github-workspace-failure.png' }).catch(() => {});
+  await page?.screenshot({ path: 'test-results/github-workspace-failure.png', timeout: 5000 }).catch(() => {});
   throw new Error(`GitHub workspace acceptance failed during ${phase}`, { cause: error });
 } finally {
   if (app) await closeDesktopFixtureAndWait(app);

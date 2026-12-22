@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitMerge, MessageSquare, Plus, RotateCw, Search } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowRight, ChevronLeft, CircleCheck, CircleDashed, CircleX, Clock3, GitCommitHorizontal, GitMerge, MessageSquare, Plus, RotateCw } from 'lucide-react';
+import { Pagination, RequestEntry, RequestFilters, RequestSections, RequestSummary, useRequestLayout } from './CollaborationWorkspace';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { DisclosureChevron } from './DisclosureChevron';
 import { DisclosureSelect } from './DisclosureSelect';
-import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPage, GitHubPull, GitHubQuery, GitHubRequiredChecks, GitHubReview,
+import type { GitHubBridge, GitHubCheck, GitHubFileGrant, GitHubMutation, GitHubPull, GitHubQuery, GitHubRequiredChecks, GitHubReview,
   GitHubReadResult, GitHubRelease, GitHubRun, GitHubScope, GitHubStatus } from './github-contract';
 import { GitHubRequiredChecksView, requiredChecksAllowMerge, requiredChecksForHead } from './GitHubRequiredChecks';
 import type { GitHubPullTemplate, GitHubWorkspaceTarget } from './GitHubWorkspace';
@@ -28,17 +29,6 @@ function ReadFeedback({ reading, t }: { reading: { loading: boolean; error: unkn
   if (reading.loading) return <p className="github-muted" role="status">{t('正在读取 GitHub…', 'Reading GitHub…')}</p>;
   if (reading.error !== undefined) return <p className="github-error" role="alert">{gitHubError(reading.error, t)}</p>;
   return null;
-}
-
-function Pagination({ page, result, setPage, t, busy }: {
-  page: number; result: GitHubPage<unknown>; setPage(page: number): void; t: GitHubTranslate; busy?: boolean;
-}) {
-  if (page === 1 && result.complete) return null;
-  return <div className="github-row">
-    <button type="button" className="github-button" disabled={page === 1 || busy} onClick={() => setPage(page - 1)}><ChevronLeft size={13}/>{t('上一页', 'Previous')}</button>
-    <span className="github-mono">{t(`第 ${page} 页`, `Page ${page}`)}</span>
-    <button type="button" className="github-button" disabled={result.complete || busy} onClick={() => setPage(page + 1)}>{t('下一页', 'Next')}<ChevronRight size={13}/></button>
-  </div>;
 }
 
 function TitleBodyFields({ title, body, setTitle, setBody, t, disabled }: {
@@ -126,14 +116,7 @@ export function GitHubPulls(props: GitHubFormProps & {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'open' | 'closed' | 'all'>('open');
   const listing = !showCreate && !selected;
-  const pane = useRef<HTMLElement>(null);
-  const [wide, setWide] = useState(false);
-  useEffect(() => {
-    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 760));
-    observer.observe(pane.current!);
-    return () => observer.disconnect();
-  }, []);
-  const split = wide && !!selected;
+  const { pane, split, className } = useRequestLayout(!!selected);
   const pulls = useQuery(props, props.active && (listing || split) ? { kind: 'pulls', page, state: filter } : undefined);
   const term = search.trim().toLowerCase();
   const number = /^#?\d+$/.test(term) ? Number(term.replace(/^#/, '')) : 0;
@@ -148,7 +131,7 @@ export function GitHubPulls(props: GitHubFormProps & {
   };
   const back = <button type="button" className="icon-button" title={t('PR 列表', 'PR list')} aria-label={t('PR 列表', 'PR list')} disabled={disabled}
     onClick={() => { props.onNavigate(); setShowCreate(false); setSelected(undefined); }}><ChevronLeft size={18}/></button>;
-  return <section ref={pane} className={`github-stack github-pulls${split ? ' is-split' : ''}`}>
+  return <section ref={pane} className={className}>
     {showCreate && <div className="github-row">{back}<h3>{t('新建草稿 PR', 'New draft PR')}</h3></div>}
     {(listing || split) && <section className="github-stack github-pr-list" aria-label={t('PR 列表', 'PR list')}>
       <div className="github-row">
@@ -159,36 +142,20 @@ export function GitHubPulls(props: GitHubFormProps & {
           <Plus size={15}/>{!split && t('新建草稿 PR', 'New draft PR')}
         </button>
       </div>
-      <div className="workbench-segmented github-pr-filters" role="group" aria-label={t('PR 状态', 'PR status')}>
-        {([['open', t('开放', 'Open')], ['closed', t('已关闭', 'Closed')], ['all', t('全部', 'All')]] as const).map(([state, label]) =>
-          <button type="button" key={state} aria-pressed={filter === state} onClick={() => {
-            if (filter !== state) { setPage(1); setFilter(state); setSearch(''); }
-          }}>{label}</button>)}
-      </div>
-      <form className="github-row github-pr-search" onSubmit={event => {
-        event.preventDefault();
-        if (!disabled && lookup) openPull(number);
-        else if (!disabled && term && matches.length === 1) openPull(matches[0].number);
-      }}>
-        <label className="github-field github-grow">
-          <Search size={15}/>
-          <input type="search" value={search} aria-label={t('按编号打开 PR 或筛选本页', 'Open PR by number or filter this page')}
-            placeholder={t('PR 编号或筛选本页', 'PR # or filter this page')} onChange={event => setSearch(event.target.value)}/>
-        </label>
-        {lookup && <button type="submit" disabled={disabled} className="icon-button" aria-label={t('查询 PR', 'Look up PR')} title={t(`打开 #${number}`, `Open #${number}`)}><ArrowRight size={16}/></button>}
-      </form>
+      <RequestFilters kind="PR" t={t} filter={filter} onFilter={state => { setPage(1); setFilter(state); }}
+        options={[['open', t('开放', 'Open')], ['closed', t('已关闭', 'Closed')], ['all', t('全部', 'All')]]}
+        search={search} onSearch={setSearch} disabled={disabled} lookup={lookup ? number : undefined}
+        onOpen={() => { if (lookup) openPull(number); else if (term && matches.length === 1) openPull(matches[0].number); }}/>
     <ReadFeedback reading={pulls} t={t}/>
     {pulls.value && !matches.length && (lookup
       ? <button type="button" className="github-button" disabled={disabled} onClick={() => openPull(number)}>{t(`打开 PR #${number}`, `Open PR #${number}`)}</button>
       : <p className="github-muted" role="status">{term ? t('本页没有匹配的 PR。', 'No matches on this page.') : t('此页无 PR。', 'No pull requests on this page.')}</p>)}
     {pulls.value && <>
       <ul className="github-item-list">{matches.map(pull => <li key={pull.number}>
-        <button type="button" className="github-pr-entry" data-pr={pullState(pull)} aria-current={selected?.number === pull.number ? 'page' : undefined}
-          disabled={disabled} onClick={() => openPull(pull.number)}>
-          <strong>{pull.title}</strong>
-          <span>#{pull.number} · {pullLabel(pull, t)} · @{pull.author}</span>
-          <span className="github-route"><PullRoute pull={pull} repository={props.status.repository}/></span>
-        </button>
+        <RequestEntry title={pull.title} state={pullState(pull)} selected={selected?.number === pull.number}
+          disabled={disabled} onOpen={() => openPull(pull.number)} summary={`#${pull.number} · ${pullLabel(pull, t)} · @${pull.author}`}>
+          <PullRoute pull={pull} repository={props.status.repository}/>
+        </RequestEntry>
         {!split && <GitHubLink url={pull.url}>{t('在 GitHub 打开', 'Open on GitHub')}</GitHubLink>}
       </li>)}</ul>
       <Pagination page={page} result={pulls.value} setPage={setPage} t={t}/>
@@ -323,21 +290,16 @@ function GitHubPullDetail(props: GitHubFormProps & { selected: PullTarget; back:
       <RefreshButton t={t} disabled={detail.loading || disabled} onClick={() => { setRun(undefined); detail.reload(); }}/></div>
     <ReadFeedback reading={detail} t={t}/>
     {detail.value && pull && <>
-      <div className="github-route">
-        <span className="github-pr-state" data-pr={pullState(pull)}>{pullLabel(pull, t)}</span>
-        {pull.author && <strong>@{pull.author}</strong>}
-        <PullRoute pull={pull} repository={props.repository}/>
-        <span className="github-muted" title={pull.headSha}><GitCommitHorizontal size={14}/> {pull.headSha.slice(0, 8)}</span>
+      <RequestSummary state={pullState(pull)} label={pullLabel(pull, t)} author={pull.author} head={pull.headSha}
+        route={<PullRoute pull={pull} repository={props.repository}/>}>
         {pull.state === 'open' && !(pull.draft && pull.mergeableState === 'draft') && !(pull.mergeableState === 'blocked' && requiredChecks?.state === 'failed') && <span className="github-muted" title={pull.mergeableState}>
           {mergeLabels[pull.mergeableState || 'unknown'] ?? pull.mergeableState}
         </span>}
-      </div>
+      </RequestSummary>
       {pull.state === 'open' && requiredChecks && <GitHubRequiredChecksView compact requiredChecks={requiredChecks} t={t}/>}
-      <nav className="git-workbench-tabs github-pr-sections" aria-label={t('PR 内容', 'PR sections')}>
-        {([['checks', t('检查与工作流', 'Checks and workflows')], ['reviews', t('评审记录', 'Review history')],
-          ['description', t('说明', 'Description')]] as const).map(([id, label]) =>
-          <button type="button" key={id} aria-current={section === id ? 'page' : undefined} onClick={() => setSection(id)}>{label}</button>)}
-      </nav>
+      <RequestSections<typeof section> label={t('PR 内容', 'PR sections')} current={section} onChange={setSection}
+        sections={[['checks', t('检查与工作流', 'Checks and workflows')], ['reviews', t('评审记录', 'Review history')],
+          ['description', t('说明', 'Description')]]}/>
       {section === 'description' && <PullMarkdown body={pull.body || t('暂无说明。', 'No description.')}/>}
       {section === 'reviews' && <section className="github-stack" aria-label={t('评审记录', 'Review history')}>
           {detail.value.reviews.items.length === 0 && <p className="github-muted">{t('暂无评审记录。', 'No reviews returned.')}</p>}

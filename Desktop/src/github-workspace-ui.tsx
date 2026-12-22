@@ -44,8 +44,8 @@ export function gitHubError(error: unknown, t: GitHubTranslate): string {
   switch (code) {
     case 'BAD_INPUT': return t('请核对输入的分支、编号和完整提交 SHA。', 'Check the branches, numbers, and full commit SHA.');
     case 'BUSY': return t('此目标已有操作正在处理。', 'An operation is in progress for this target.');
-    case 'UNAVAILABLE': return t('GitHub 插件或当前目标暂不可用。', 'The GitHub plugin or current target is unavailable.');
-    case 'PLUGIN_DISABLED': return t('请在设置中启用 GitHub 插件。', 'Enable the GitHub plugin in Settings.');
+    case 'UNAVAILABLE': return t('GitHub 或当前目标暂不可用。', 'GitHub or the current target is unavailable.');
+    case 'PLUGIN_DISABLED': return t('请在集成设置中启用 GitHub。', 'Enable GitHub in Integrations.');
     case 'WORKSPACE_REQUIRED': return t('请先打开项目中已注册的目录。', 'Open a registered project directory first.');
     case 'SESSION_CHANGED': return t('请返回目标会话，再打开 GitHub 工作区。', 'Return to the target conversation, then reopen the GitHub workspace.');
     case 'ACCOUNT_REQUIRED': return t('请为此项目或会话选择一个连接。', 'Select a connection for this project or conversation.');

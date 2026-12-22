@@ -1,7 +1,7 @@
 import type { CapabilityCatalog, CapabilityPluginIcon } from './capabilities';
 
 export const rightRailBuiltins = [
-  'summary', 'context', 'btw', 'review', 'git', 'terminal', 'browser', 'file', 'subagent', 'turns',
+  'summary', 'context', 'btw', 'review', 'git', 'collaboration', 'terminal', 'browser', 'file', 'subagent', 'turns',
 ] as const;
 export type RightRailBuiltin = typeof rightRailBuiltins[number];
 const builtinIds: ReadonlySet<string> = new Set(rightRailBuiltins);
@@ -60,10 +60,15 @@ export function normalizeRightRailLayout(value?: unknown): RightRailLayout {
   const hidden = isObject(value) && Array.isArray(value.hidden) ? value.hidden.slice(0, rightRailBuiltins.length).filter(isBuiltin) : [];
   const items = new Set(order);
   const missing = rightRailBuiltins.filter(id => !items.has(id));
-  const normalized = [...[...items].slice(0, orderLimit - missing.length), ...missing];
+  let pluginSlots = orderLimit - rightRailBuiltins.length;
+  const normalized = [...[...items].filter(id => isBuiltin(id) || pluginSlots-- > 0), ...missing];
   if (items.has('review') && !items.has('git')) {
     normalized.splice(normalized.indexOf('git'), 1);
     normalized.splice(normalized.indexOf('review') + 1, 0, 'git');
+  }
+  if (!items.has('collaboration')) {
+    normalized.splice(normalized.indexOf('collaboration'), 1);
+    normalized.splice(normalized.indexOf('git') + 1, 0, 'collaboration');
   }
   return { order: normalized, hidden: [...new Set(hidden)] };
 }

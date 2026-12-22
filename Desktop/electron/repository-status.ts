@@ -190,6 +190,21 @@ export async function untrackedChildren(cwd: string, directory: string, offset: 
   return { entries, next: more ? index - 1 : undefined };
 }
 
+// Cosmetic hint only. Never forward remote URLs or infer trust for self-hosted instances.
+async function hostingHint(root: string) {
+  const lines = decodeGit(await git(root, ['remote', '-v'])).split('\n');
+  let hosting: 'github' | 'gitlab' | undefined;
+  for (const line of lines) {
+    if (!line.endsWith(' (fetch)')) continue;
+    const match = /^[^\t]+\t(?:git@(github|gitlab)\.com:|(?:https:\/\/|ssh:\/\/git@)(github|gitlab)\.com\/)[^\s/]+\/[^\s]+ \(fetch\)$/iu.exec(line);
+    if (!match) return;
+    const provider = (match[1] ?? match[2]).toLowerCase() === 'github' ? 'github' : 'gitlab';
+    if (hosting && hosting !== provider) return;
+    hosting = provider;
+  }
+  return hosting;
+}
+
 export async function repositoryStatusForWorkbench(cwd: string): Promise<RepositoryWorkbenchStatus> {
   const result = await repositoryStatus(cwd);
   if (result.state !== 'ready') return result;
@@ -197,6 +212,7 @@ export async function repositoryStatusForWorkbench(cwd: string): Promise<Reposit
   const limit = 200;
   return {
     ...summary, worktreeName: basename(root), linkedWorktree: gitDir !== commonDir,
+    hosting: await hostingHint(root).catch(() => undefined),
     grouped: untracked.some(entry => entry.path.endsWith('/')),
     changedCount: new Set([...staged, ...unstaged, ...untracked, ...conflicts].map(entry => entry.path)).size,
     staged: staged.slice(0, limit), unstaged: unstaged.slice(0, limit),

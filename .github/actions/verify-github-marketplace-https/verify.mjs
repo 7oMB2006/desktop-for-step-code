@@ -10,6 +10,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const GITHUB_MARKETPLACE_SHA = 'b3889e82d40be7b84efdfffa501e2bf6be7368bd';
 export const GITHUB_MARKETPLACE_ORIGIN = 'https://github.com/7oMB2006/dfsc-community-plugins.git';
 const root = fileURLToPath(new URL('../../../', import.meta.url));
+const fixturePath = 'integration/verify-dfsc-github.mjs';
+const clientPatch = fileURLToPath(new URL('./built-in-workspace.patch', import.meta.url));
 const launchEnvironmentKeys = /^(?:path|pathext|systemroot|windir|comspec|tmp|tmpdir|temp|lang|lc_all)$/iu;
 const fullSha = /^[a-f0-9]{40}$/u;
 
@@ -68,11 +70,17 @@ async function run() {
     assert.equal(git(checkout, 'rev-parse', 'FETCH_HEAD'), GITHUB_MARKETPLACE_SHA);
     git(checkout, 'checkout', '--detach', GITHUB_MARKETPLACE_SHA);
     assert.equal(git(checkout, 'rev-parse', 'HEAD'), GITHUB_MARKETPLACE_SHA);
+    // Adapt only the pinned verifier to the client's built-in workspace; never
+    // patch the market metadata or any of the bytes the native UI installs.
+    const patchArgs = ['--index', `--include=${fixturePath}`, clientPatch];
+    git(checkout, 'apply', '--check', ...patchArgs);
+    git(checkout, 'apply', ...patchArgs);
+    assert.equal(git(checkout, 'diff', '--cached', '--name-only', 'HEAD'), fixturePath);
 
     const output = requestedOutput ?? await mkdtemp(join(base, 'dfsc-marketplace-https-'));
     await mkdir(output, { recursive: true });
     const existing = new Set(await readdir(output));
-    execFileSync(process.execPath, [join(checkout, 'integration', 'verify-dfsc-github.mjs')], {
+    execFileSync(process.execPath, [join(checkout, fixturePath)], {
       cwd: checkout, stdio: 'inherit', timeout: 720000,
       // The market fixture passes this diagnostic flag through to isolated Electron.
       env: { ...verifierEnvironment, DFSC_DESKTOP_ROOT: join(root, 'Desktop'), DFSC_VERIFY_EXE: executable,
@@ -98,7 +106,9 @@ async function run() {
     assert.equal(result.appArchiveSha256, archiveHash);
     assert.equal(result.realGitHubAccount, false);
     for (const field of ['nativeDiscovery', 'nativeUiInstallAndUninstall', 'installedBytesMatched',
-      'nativeSettingsToggle', 'settingsPersistedAcrossRestart']) assert.equal(result[field], true, field);
+      'nativeSettingsToggle', 'settingsPersistedAcrossRestart', 'builtInDisabledWithoutPackage',
+      'marketInstallDidNotEnableWorkspace', 'marketUninstallPreservedWorkspace', 'nativeDisableAfterUninstall'])
+      assert.equal(result[field], true, field);
     await writeFile(join(output, 'verified-marketplace.json'), JSON.stringify(result, null, 2) + '\n', { flag: 'wx' });
     console.log(`Verified packaged official marketplace acceptance for ${appSha} at ${output}`);
   } finally {

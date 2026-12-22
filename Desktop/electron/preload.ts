@@ -34,6 +34,7 @@ new MutationObserver(() => {
 
 const invoke = (method: string, ...args: unknown[]) => ipcRenderer.invoke('desktop', method, ...args);
 const github = (method: string, value?: unknown) => ipcRenderer.invoke('desktop-github', method, value);
+const gitlab = (method: keyof import('../src/gitlab-contract').GitLabBridge, value?: unknown) => ipcRenderer.invoke('desktop-gitlab', method, value);
 const previewDropListeners = new Set<(event: FilePreviewDropEvent) => void>();
 let previewDropId = 0;
 const bridge: DesktopBridge = {
@@ -148,6 +149,14 @@ const bridge: DesktopBridge = {
   githubConfirm: input => github('githubConfirm', input),
   githubReceipts: scope => github('githubReceipts', scope),
   githubVerify: input => github('githubVerify', input),
+  gitlabStatus: scope => gitlab('gitlabStatus', scope),
+  gitlabSetEnabled: enabled => gitlab('gitlabSetEnabled', enabled),
+  gitlabConnect: input => gitlab('gitlabConnect', input),
+  gitlabDisconnect: input => gitlab('gitlabDisconnect', input),
+  gitlabSelect: input => gitlab('gitlabSelect', input),
+  gitlabRead: input => gitlab('gitlabRead', input),
+  gitlabPrepare: input => gitlab('gitlabPrepare', input),
+  gitlabConfirm: input => gitlab('gitlabConfirm', input),
   pluginRepositoryInfo: input => invoke('pluginRepositoryInfo', input),
   pluginConfiguration: input => invoke('pluginConfiguration', input),
   pluginSaveConfiguration: input => invoke('pluginSaveConfiguration', input),

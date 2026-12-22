@@ -1,13 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { ArrowLeft, CircleDot, GitBranch, GitPullRequest, History, RotateCw, Settings2, Tag } from 'lucide-react';
+import { CircleDot, GitPullRequest, History, RotateCw, Tag } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
-import { DisclosureChevron } from './DisclosureChevron';
+import { CollaborationWorkspace, RepositoryTabs } from './CollaborationWorkspace';
 import type { GitHubBridge, GitHubMutation, GitHubOutcome, GitHubPreview, GitHubScope, GitHubStatus } from './github-contract';
 import { GitHubRequiredChecksView, requiredChecksAllowMerge } from './GitHubRequiredChecks';
 import { GitHubIssues, GitHubPulls, GitHubReleases, type GitHubFormProps } from './GitHubWorkflow';
-import { gitHubError, GitHubFacts, GitHubLink, GitHubMark, githubTranslate, useGitHubRead, type GitHubLanguage, type GitHubTranslate } from './github-workspace-ui';
-import './plugin-workspace.css';
-import './github-workspace.css';
+import { gitHubError, GitHubFacts, GitHubLink, githubTranslate, useGitHubRead, type GitHubLanguage, type GitHubTranslate } from './github-workspace-ui';
 
 export interface GitHubWorkspaceTarget {
   scope: GitHubScope;
@@ -32,7 +30,6 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
 }) {
   const t = githubTranslate(language);
   const title = useId();
-  const close = useRef<HTMLButtonElement>(null);
   const locks = useRef({ identity: false, mutation: false });
   const [remote, setRemote] = useState(target.scope.remote ?? '');
   const [changing, setChanging] = useState(false);
@@ -49,9 +46,6 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
   const push = status?.remotes.find(item => item.name === (remote || (status.remotes.length === 1 ? status.remotes[0].name : '')));
   const disconnected = (connectionId?: string) => connectionId && !status?.connections.some(item => item.id === connectionId);
   const disabled = changing || mutating || repository.loading;
-  useEffect(() => {
-    close.current?.focus({ preventScroll: true });
-  }, []);
   const selectConnection = async (scope: GitHubScope, connectionId: string) => {
     if (locks.current.identity || locks.current.mutation) return;
     locks.current.identity = true; setChanging(true); setError(undefined);
@@ -59,26 +53,15 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
     catch (cause) { setError(cause); }
     finally { locks.current.identity = false; setChanging(false); repository.reload(); }
   };
-  return <section className="plugin-workspace github-workspace" aria-label={t('GitHub 工作区', 'GitHub workspace')} aria-busy={disabled}>
-    <header className="plugin-workspace-header">
-      <button type="button" ref={close} className="icon-button" aria-label={t('关闭 GitHub 工作区', 'Close GitHub workspace')}
-        data-tooltip={t('返回工作区', 'Back to workspace')} disabled={changing || mutating} onClick={onClose}><ArrowLeft size={18}/></button>
-      <GitHubMark size={22}/>
-      <div className="plugin-workspace-identity"><h1>GitHub</h1></div>
-      {status?.enabled ? <button type="button" className="git-workbench-location" aria-expanded={showIdentity} aria-controls={title}
-        disabled={!account || !status.repository} onClick={() => setIdentityOpen(!identityOpen)}>
-        <strong className="github-grow">{status.repository ?? target.workspaceName}</strong>
-        <bdi><GitBranch size={13}/> {status.branch ?? status.headSha?.slice(0, 8)}</bdi>
-        <span>{accountName ?? t('未选账户', 'No account selected')}</span>
-        <DisclosureChevron/>
-      </button> : null}
-      <button type="button" className="icon-button" title={t('刷新', 'Refresh')} onClick={repository.reload} disabled={disabled}><RotateCw size={15}/></button>
-      <button type="button" className="icon-button" title={t('账户设置', 'Account settings')} onClick={onSettings} disabled={changing || mutating}><Settings2 size={16}/></button>
-    </header>
-    <div className="github-workspace-body">
+  return <CollaborationWorkspace platform="GitHub" t={t} busy={changing || mutating} refreshing={repository.loading}
+    onClose={onClose} onRefresh={repository.reload} onSettings={onSettings} location={status?.enabled ? {
+      repository: status.repository ?? target.workspaceName, branch: status.branch ?? status.headSha?.slice(0, 8),
+      account: accountName, expanded: showIdentity, controls: title,
+      toggle: account && status.repository ? () => setIdentityOpen(!identityOpen) : undefined,
+    } : undefined}>
       {repository.loading && <p className="github-muted" role="status">{t('正在读取 GitHub 工作区…', 'Loading the GitHub workspace…')}</p>}
       {(error !== undefined || repository.error !== undefined) && <p className="github-error" role="alert">{gitHubError(error ?? repository.error, t)}</p>}
-      {status && (!status.installed || !status.enabled) && <p role="status">{t('在插件市场安装并在设置中启用 GitHub 插件。', 'Install the GitHub plugin from the marketplace and enable it in Settings.')}</p>}
+      {status && !status.enabled && <button type="button" className="github-button" onClick={onSettings}>{t('前往集成设置启用 GitHub', 'Enable GitHub in Integrations')}</button>}
       {status?.enabled && <>
         <div id={title} hidden={!showIdentity} className="github-stack">
         <strong className="github-text">{target.workspaceName}{target.sessionName ? ` · ${target.sessionName}` : ''}</strong>
@@ -102,7 +85,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
               {status.connections.map(connection => <option key={connection.id} value={connection.id}>{connection.label} — @{connection.login}</option>)}
             </DisclosureSelect>
           </label>}
-          {status.remotes.length > 0 && <label className="github-field">
+          {!target.scope.remote && status.remotes.length > 0 && <label className="github-field">
             {t('GitHub 远端', 'GitHub remote')}
             <DisclosureSelect value={remote || (status.remotes.length === 1 ? status.remotes[0].name : '')} disabled={disabled} onChange={event => {
               setRemote(event.currentTarget.value); setError(undefined);
@@ -130,8 +113,7 @@ export function GitHubWorkspace({ bridge, target, language, resolvePullTemplate,
           scope={scope} status={status} language={language} initialPull={target.pull} resolvePullTemplate={resolvePullTemplate}
           onBusy={busy => { locks.current.mutation = busy; setMutating(busy); }}/>}
       </>}
-    </div>
-  </section>;
+  </CollaborationWorkspace>;
 }
 
 type WorkTab = 'issues' | 'pulls' | 'releases' | 'activity';
@@ -195,17 +177,15 @@ function GitHubRepository({ bridge, scope, status, initialPull, resolvePullTempl
   }, [preview]);
   const tabs = [
     ['issues', t('议题', 'Issues'), CircleDot], ['pulls', t('拉取请求', 'Pull requests'), GitPullRequest],
-    ['releases', t('发布', 'Releases'), Tag], ['activity', t('操作记录', 'Activity'), History],
+    ['releases', t('发布', 'Releases'), Tag], ['activity', t('操作记录', 'Activity') + (hasUnknown ? ` (${Math.max(1, pending.length)})` : ''), History],
   ] as const;
   const form: GitHubFormProps = { bridge, scope, language, prepare, disabled: busy || Boolean(preview), revision: readRevision };
   return <div className="github-repository">
-    <nav className="git-workbench-tabs github-root-tabs" aria-label={t('GitHub 链路', 'GitHub workflow')}>
-      {tabs.map(([id, label, Icon]) => <button type="button" key={id} aria-current={tab === id ? 'page' : undefined}
-        disabled={busy || Boolean(preview)} onClick={() => {
-          if (id === 'pulls') setVisitedPulls(true);
-          setTab(id); setError(undefined);
-        }}><Icon size={14}/>{label}{id === 'activity' && hasUnknown ? ` (${Math.max(1, pending.length)})` : ''}</button>)}
-    </nav>
+    <RepositoryTabs label={t('GitHub 链路', 'GitHub workflow')} tabs={tabs} current={tab}
+      disabled={busy || Boolean(preview)} onChange={id => {
+        if (id === 'pulls') setVisitedPulls(true);
+        setTab(id); setError(undefined);
+      }}/>
     <div className="github-stack github-content">
     {hasUnknown && <p className="github-error" role="alert">{t('有操作结果待核对。请在「操作记录」中查询 GitHub 状态。', 'An outcome needs verification. Check GitHub status in Activity.')}</p>}
     {preview ? <section className="github-stack github-section" aria-label={t('写入预览', 'Write preview')}>

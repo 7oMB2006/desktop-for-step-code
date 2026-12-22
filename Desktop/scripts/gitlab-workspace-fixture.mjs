@@ -179,6 +179,10 @@ export async function verifyGitLabWorkspace({ app, page, project }) {
   assert.equal(await detail.getByRole('textbox', { name: 'Comment', exact: true }).inputValue(), 'A fixture GitLab comment.');
   await detail.getByRole('button', { name: 'Review comment', exact: true }).click();
   await preview.getByText(head, { exact: true }).waitFor();
+  assert.ok(await target.isDisabled());
+  assert.ok(await page.getByRole('combobox', { name: 'Collaboration project' }).isDisabled());
+  assert.ok(await page.locator('.right-tool-rail').evaluate(node => node.inert));
+  assert.ok(await page.locator('aside.sidebar').evaluate(node => node.inert));
   await preview.getByRole('button', { name: 'Open confirmation' }).click();
   await detail.getByText('A fixture GitLab comment.', { exact: true }).waitFor();
   await detail.getByRole('button', { name: 'Back to merge requests' }).click();

@@ -216,6 +216,28 @@ test('prepare requires GitLab policy; confirmation is one-time and rechecks poli
   assert.equal(f.seen.at(-1)?.url.pathname, '/api/v4/projects/1/merge_requests/2');
 });
 
+test('replaced, busy and expired previews cannot dispatch or create an unknown write', async t => {
+  const f = await fixture(t);
+  await f.connect();
+  const prepare = (owner: string) => f.service.gitlabPrepare({ scope, mutation: comment }, owner);
+  const old = await prepare('first');
+  const active = await prepare('first');
+  await assert.rejects(f.service.gitlabConfirm(old, 'first'), /gitlab:STALE/);
+  const other = await prepare('second');
+  f.state.confirm = async () => false;
+  const pending = f.service.gitlabConfirm(active, 'first');
+  const busy = await f.service.gitlabConfirm(other, 'second');
+  assert.equal(busy.status, 'rejected');
+  assert.equal(busy.code, 'BUSY');
+  assert.equal((await pending).status, 'cancelled');
+  const expires = await prepare('first');
+  t.mock.method(Date, 'now', () => expires.expiresAt);
+  const expired = await f.service.gitlabConfirm(expires, 'first');
+  assert.equal(expired.status, 'rejected');
+  assert.equal(expired.code, 'STALE');
+  assert.ok(f.seen.every(entry => entry.method === 'GET'));
+});
+
 test('create and comment check source/target, block quick actions and verify the resulting record', async t => {
   const f = await fixture(t);
   await f.connect();
@@ -243,7 +265,9 @@ test('cancellation and platform denial do not create a lock, ambiguous response 
   assert.equal(rejected.code, 'FORBIDDEN');
   f.state.denyWrite = false;
   f.state.loseWrite = true;
-  assert.equal((await f.service.gitlabConfirm(await preview(), 'owner')).status, 'unknown');
+  const unknown = await f.service.gitlabConfirm(await preview(), 'owner');
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.url, `${cloud}/group/nested/project/-/merge_requests/2`);
   const restarted = createGitLabWorkspace(f.options);
   const before = f.seen.length;
   await assert.rejects(restarted.gitlabPrepare({ scope, mutation: comment }, 'owner'), /gitlab:OUTCOME_UNKNOWN/);

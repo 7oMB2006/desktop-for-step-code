@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, GitBranch, GitCommitHorizontal, RotateCw, Search, Settings2, type LucideIcon } from 'lucide-react';
 import { DisclosureChevron } from './DisclosureChevron';
 import { GitHubMark } from './github-workspace-ui';
@@ -6,6 +6,7 @@ import './plugin-workspace.css';
 import './github-workspace.css';
 
 type Translate = (zh: string, en: string) => string;
+export const CollaborationBusy = createContext<(busy: boolean) => void>(() => {});
 
 export function CollaborationWorkspace({ platform, t, location, busy, refreshing, onClose, onRefresh, onSettings, children }: {
   platform: 'GitHub' | 'GitLab'; t: Translate; busy: boolean; refreshing: boolean;
@@ -13,6 +14,11 @@ export function CollaborationWorkspace({ platform, t, location, busy, refreshing
   onClose(): void; onRefresh(): void; onSettings(): void; children: ReactNode;
 }) {
   const back = useRef<HTMLButtonElement>(null);
+  const reportBusy = useContext(CollaborationBusy);
+  useLayoutEffect(() => {
+    reportBusy(busy);
+    return () => reportBusy(false);
+  }, [busy, reportBusy]);
   useEffect(() => { back.current?.focus({ preventScroll: true }); }, []);
   const lab = platform === 'GitLab';
   const backLabel = t('返回工作区', 'Back to workspace');

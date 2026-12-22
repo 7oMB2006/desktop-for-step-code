@@ -3,6 +3,7 @@ import { ArrowLeft, GitPullRequest, RotateCw, Settings2 } from 'lucide-react';
 import { DisclosureSelect } from './DisclosureSelect';
 import { IconButton } from './IconButton';
 import { GitHubSettings } from './GitHubSettings';
+import { CollaborationBusy } from './CollaborationWorkspace';
 import { GitHubWorkspace } from './GitHubWorkspace';
 import { GitLabSettings } from './GitLabSettings';
 import { GitLabWorkspace } from './GitLabWorkspace';
@@ -48,11 +49,13 @@ async function discover(bridge: DesktopBridge, scope: GitHubScope) {
 type Props = Omit<ComponentProps<typeof GitHubWorkspace>, 'bridge' | 'onSettings'> & {
   bridge: DesktopBridge; projects: { path: string; label: string }[]; revision: number;
   onProject(path: string): void;
+  busy: boolean;
+  onBusy(busy: boolean): void;
   onProvider(provider?: Provider): void;
   onSettings(provider: Provider): void;
 };
 
-export function Collaboration({ bridge, projects, target, language, revision, onProject, onProvider, onSettings, onClose, resolvePullTemplate }: Props) {
+export function Collaboration({ bridge, projects, target, language, revision, busy, onBusy, onProject, onProvider, onSettings, onClose, resolvePullTemplate }: Props) {
   const t = githubTranslate(language);
   const [refresh, setRefresh] = useState(0);
   const [selection, setSelection] = useState<string>();
@@ -78,31 +81,31 @@ export function Collaboration({ bridge, projects, target, language, revision, on
     onProvider(provider);
     return () => onProvider(undefined);
   }, [provider, onProvider]);
-  return <>
+  return <CollaborationBusy.Provider value={onBusy}>
     <div className="hosting-bar" role="group" aria-label={t('代码协作', 'Code collaboration')}>
       {!current && <IconButton title={t('返回会话', 'Back to conversation')} onClick={onClose}><ArrowLeft size={16}/></IconButton>}
       <GitPullRequest size={16} aria-hidden="true"/>
-      <DisclosureSelect autoFocus aria-label={t('协作项目', 'Collaboration project')} value={workspace}
+      <DisclosureSelect autoFocus disabled={busy} aria-label={t('协作项目', 'Collaboration project')} value={workspace}
         onChange={event => onProject(event.currentTarget.value)}>
         {!workspace && <option value="" disabled>{t('选择项目', 'Select project')}</option>}
         {projects.map(p => <option key={p.path} value={p.path} title={p.path}>
           {projects.some(other => other.path !== p.path && other.label === p.label) ? p.path : p.label}
         </option>)}
       </DisclosureSelect>
-      {!!options.length && workspace && <DisclosureSelect aria-label={t('代码托管远端', 'Hosting remote')}
+      {!!options.length && workspace && <DisclosureSelect disabled={busy} aria-label={t('代码托管远端', 'Hosting remote')}
         value={current ? identity(current) : ''} onChange={event => setSelection(event.currentTarget.value)}>
         {!current && <option value="" disabled>{t('选择远端', 'Select remote')}</option>}
         {options.map(d => <option key={identity(d)} value={identity(d)}>
           {platforms[d.provider]} · {d.name} · {d.origin.slice(8)}/{d.repository}
         </option>)}
       </DisclosureSelect>}
-      <IconButton title={t('重新读取远端', 'Reload remotes')} onClick={() => setRefresh(n => n + 1)}><RotateCw size={15}/></IconButton>
+      <IconButton disabled={busy} title={t('重新读取远端', 'Reload remotes')} onClick={() => setRefresh(n => n + 1)}><RotateCw size={15}/></IconButton>
     </div>
     {result?.failed.length && workspace ? <p className="github-error" role="alert">{result.failed.join(' / ')}
       {t('：无法读取项目远端。', ': Could not read project remotes.')}</p> : null}
     {current && chosen ? current.provider === 'github'
       ? <GitHubWorkspace key={identity(current)} bridge={bridge} language={language} resolvePullTemplate={resolvePullTemplate}
-          target={{ ...target, scope: chosen, pull: selection === undefined ? target.pull : undefined }}
+          target={{ ...target, scope: chosen, pull: selection === undefined || target.pull && 'create' in target.pull ? target.pull : undefined }}
           onSettings={() => onSettings('github')} onClose={onClose}/>
       : <GitLabWorkspace key={identity(current)} bridge={bridge} language={language} scope={chosen}
           onSettings={() => onSettings('gitlab')} onClose={onClose}/>
@@ -118,5 +121,5 @@ export function Collaboration({ bridge, projects, target, language, revision, on
             <Settings2 size={15}/>{platforms[id]} {t('设置', 'settings')}
           </button>)}</div>
       </section>}
-  </>;
+  </CollaborationBusy.Provider>;
 }

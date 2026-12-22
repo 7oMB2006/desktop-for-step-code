@@ -26,6 +26,7 @@ export function gitLabError(error: unknown, t: GitLabTranslate) {
     case 'MERGE_BLOCKED': return t('GitLab 当前不允许合并此请求。', 'GitLab currently blocks this merge.');
     case 'HEAD_CHANGED': return t('提交已变化，请刷新并核对当前提交。', 'The commit changed. Refresh and review the current commit.');
     case 'BUSY': return t('已有 GitLab 操作正在处理。', 'A GitLab action is already in progress.');
+    case 'OUTCOME_UNKNOWN': return t('上次写入结果未确认，请先在 GitLab 核对，不要重复提交。', 'Check the previous write in GitLab before submitting again.');
     case 'RATE_LIMITED': return t('GitLab 请求已达到限制，请稍后刷新。', 'GitLab rate-limited the request. Refresh later.');
     case 'PLATFORM_REJECTED': return t('GitLab 拒绝了此次写入。请刷新并核对目标状态。', 'GitLab rejected the write. Refresh and check the target state.');
     case 'SELECTION_LIMIT': return t('此设备已达到 GitLab 远端账户选择上限。', 'This device reached its GitLab remote account selection limit.');

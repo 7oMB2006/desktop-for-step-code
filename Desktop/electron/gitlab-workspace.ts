@@ -183,7 +183,7 @@ export function createGitLabWorkspace(options: {
     const snapshot = await service.snapshot(mutation, selected.info);
     const now = await context(scope, guard);
     if (!equalPin(selected.pin, now.pin)) return fail('STALE');
-    for (const [key, item] of pending) if (item.preview.expiresAt < Date.now()) pending.delete(key);
+    for (const [key, item] of pending) if (item.owner === owner || item.preview.expiresAt <= Date.now()) pending.delete(key);
     if (pending.size >= 32) return fail('BUSY');
     const id = randomUUID();
     const preview: GitLabPreview = { id, kind: mutation.kind, origin: selected.account.origin,
@@ -196,19 +196,20 @@ export function createGitLabWorkspace(options: {
     const { id } = record(value);
     if (!gitlabUuid(id)) return fail('BAD_INPUT');
     const draft = pending.get(id);
-    if (!draft || draft.owner !== owner || draft.preview.expiresAt < Date.now()) return fail('STALE');
-    if (confirming) return fail('BUSY');
+    if (!draft || draft.owner !== owner) return fail('STALE');
     pending.delete(id);
-    confirming = true;
     const { origin, repository, account, kind, target } = draft.preview;
     const result = (status: GitLabOutcome['status'], code?: string, url?: string): GitLabOutcome =>
       ({ id, origin, repository, account, kind, target, status, code, url });
+    if (draft.preview.expiresAt <= Date.now()) return result('rejected', 'STALE');
+    if (confirming) return result('rejected', 'BUSY');
+    confirming = true;
     const key = draft.writeKey;
     let dispatched = false;
     let reserved = false;
     let retainReservation = false;
     try {
-      const check = () => { guard(); if (draft.preview.expiresAt < Date.now()) return fail('STALE'); };
+      const check = () => { guard(); if (draft.preview.expiresAt <= Date.now()) return fail('STALE'); };
       const fresh = async () => {
         check();
         const selected = await context(draft.pin.scope, check);
@@ -237,8 +238,9 @@ export function createGitLabWorkspace(options: {
       return result('succeeded', undefined, url);
     } catch (error) {
       retainReservation = dispatched && !(error instanceof GitLabError && error.definitiveWriteRejection);
-      return retainReservation || gitlabCode(error) === 'OUTCOME_UNKNOWN'
-        ? result('unknown', 'OUTCOME_UNKNOWN') : result('rejected', gitlabCode(error));
+      if (!retainReservation && gitlabCode(error) !== 'OUTCOME_UNKNOWN') return result('rejected', gitlabCode(error));
+      const suffix = draft.mutation.kind === 'merge-request-create' ? '' : `/${draft.mutation.number}`;
+      return result('unknown', 'OUTCOME_UNKNOWN', `${origin}/${repository}/-/merge_requests${suffix}`);
     } finally {
       if (reserved && !retainReservation) await vault.update(state => {
         state.unresolved = state.unresolved.filter(item => item !== key);

@@ -37,7 +37,9 @@ export function GitHubBranchPanel({ bridge, scope, branch, headSha, language, on
       <button type="button" className="github-button" disabled={detected.loading || associated.loading || detail.loading}
         onClick={() => { setSelected(undefined); detected.reload(); associated.reload(); detail.reload(); }}
         aria-label={t('刷新 GitHub 检查', 'Refresh GitHub checks')}><RotateCw size={13}/></button>
-      <button type="button" className="github-button" onClick={() => onOpen(scope)}>{t('打开 GitHub 工作区', 'Open GitHub workspace')}</button>
+      <button type="button" className="github-button" onClick={() => onOpen({
+        ...scope, remote: scope.remote ?? (detected.value?.remotes.length === 1 ? detected.value.remotes[0].name : undefined),
+      })}>{t('打开 GitHub 工作区', 'Open GitHub workspace')}</button>
       {branch && headSha && detected.value?.enabled && !headMoved && <button type="button" className="github-button"
         onClick={() => onOpen(scope, { create: true })}><GitPullRequestDraft size={13} aria-hidden="true"/> {t('新建草稿 PR', 'New draft PR')}</button>}
     </div>

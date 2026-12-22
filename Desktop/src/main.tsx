@@ -668,6 +668,7 @@ function App() {
   const [gitProject, setGitProject] = useState<string>();
   const [gitGuidance, setGitGuidance] = useState<{ key: string; value: GitRepositoryGuidance }>();
   const [collaborationProvider, setCollaborationProvider] = useState<'github' | 'gitlab'>();
+  const [collaborationBusy, setCollaborationBusy] = useState(false);
   const [gitBadges, setGitBadges] = useState<Map<string, { branch: string | null; count: number; grouped?: boolean; hosting?: 'github' | 'gitlab' }>>(() => new Map());
   const [gitWidth, setGitWidth] = useState<'standard' | 'wide'>('standard');
   const selectedProject = data.taskWorkspace?.project ?? data.projectPath ?? data.preferences.workspace;
@@ -3210,7 +3211,7 @@ function App() {
     ] },
   ];
   const railHidden = sitesOpen || scheduledOpen || utilityViewOpen || remoteOpen && !workerOwner || (pluginsOpen && !githubTarget) || fulltextOpen;
-  const railInert = railHidden || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
+  const railInert = railHidden || collaborationBusy || Boolean(removeProject) || settingsOpen || Boolean(quitReview.request);
   const floatingPanelOpen = projectPickerOpen || queuePreviewOpen || liveChangesOpen || windowMenuOpen || pluginMenuOpen
     || Boolean(contextMenu) || Boolean(imageMenu);
   const panelOverlap = useNativePanelOverlap(floatingPanelOpen && !details
@@ -3596,7 +3597,7 @@ function App() {
     </SessionLabelContext>}
     {error && (settingsOpen || removeProject || mcpEdit || requests.length > 0) && <div className="modal-error" role="alert"><AlertCircle size={16}/><span>{reviewErrorText(error, zh)}</span><IconButton title="Dismiss" onClick={() => setError('')}><X size={16}/></IconButton></div>}
     {!isMini && compactSidebar && <button type="button" className="sidebar-backdrop" aria-label={t('关闭侧栏', 'Close sidebar')} aria-hidden={!compactSidebarOpen} inert={!compactSidebarOpen} onClick={() => setCompactSidebarOpen(false)}/>}
-    {!isMini && <aside className="sidebar" inert={settingsOpen || Boolean(removeProject) || !sidebarVisible}>
+    {!isMini && <aside className="sidebar" inert={collaborationBusy || settingsOpen || Boolean(removeProject) || !sidebarVisible}>
       <div className="sidebar-identity"><img src="./StepCode.svg" width="26" height="26" alt=""/><span className="sidebar-wordmark"><img className="wordmark-light" src="./wordmark-light.png" alt="Desktop for Step Code"/><img className="wordmark-dark" src="./wordmark-dark.png" alt="Desktop for Step Code"/></span>
         {bridge && data.themePacks?.some(pack => pack.id === data.preferences.theme && hasStellarUi(pack)) &&
           <StellarBrand motion={data.preferences.themeMotion !== false} paused={!sidebarVisible || settingsOpen || scheduledOpen || utilityViewOpen}/>}
@@ -3662,8 +3663,9 @@ function App() {
       }}/></main>}
     {bridge && githubTarget && <main id="collaboration-workspace" inert={settingsOpen || Boolean(removeProject)}>
       {!!requests.length && <div className="approval-notice"><TriangleAlert size={16}/><span>{t('当前会话有待确认的操作', 'The current session is awaiting approval')}</span>
-        <button onClick={() => { setPluginsOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
+        <button disabled={collaborationBusy} onClick={() => { setPluginsOpen(false); setApprovalOpen(true); }}>{t('查看', 'Review')}</button></div>}
       <Collaboration bridge={bridge} target={githubTarget} language={data.preferences.language}
+        busy={collaborationBusy} onBusy={setCollaborationBusy}
         onProvider={setCollaborationProvider}
         projects={data.preferences.workspaces.map(path => ({ path, label: workspaceTitle(path) }))}
         onProject={workspace => setPluginsOpen({ scope: { workspace }, workspaceName: workspaceTitle(workspace) })}

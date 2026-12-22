@@ -545,6 +545,7 @@ try {
     await prompt.fill('PERSONAL-ROLE-SENTINEL-V1');
     await page.keyboard.press('Escape');
     await form.getByRole('button', { name: '继续编辑' }).click();
+    assert.ok(await (nameMappingAvailable ? displayName : slug).evaluate(field => document.activeElement === field));
     assert.equal(await prompt.inputValue(), 'PERSONAL-ROLE-SENTINEL-V1');
     if (personalPolicy) await pickReview(model);
     else await model.selectOption(`${ids.review}/same-id`);

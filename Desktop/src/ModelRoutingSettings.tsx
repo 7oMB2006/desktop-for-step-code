@@ -77,8 +77,10 @@ export function SettingsModelPicker({ models, label, value, choices, language, o
     if (!open) return;
     const button = trigger.current, panel = popup.current;
     if (!button || !panel) return;
+    let anchor: DOMRect;
     const place = () => {
       const rect = button.getBoundingClientRect();
+      anchor = rect;
       const below = innerHeight - rect.bottom - 16, above = rect.top - 16;
       const up = below < 350 && above > below;
       panel.style.maxHeight = `${Math.min(430, up ? above : below)}px`;
@@ -91,6 +93,11 @@ export function SettingsModelPicker({ models, label, value, choices, language, o
     panel.querySelector('input')?.focus({ preventScroll: true });
     const dismiss = (event: Event) => {
       const target = event.target as Node;
+      // A scroll queued before opening can arrive after the picker has been placed.
+      if (event.type === 'scroll') {
+        const rect = button.getBoundingClientRect();
+        if (rect.top === anchor.top && rect.left === anchor.left) return;
+      }
       if (!button.contains(target) && !panel.contains(target)) setOpen(false);
     };
     window.addEventListener('resize', place);

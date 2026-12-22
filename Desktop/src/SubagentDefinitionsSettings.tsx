@@ -89,7 +89,7 @@ function PersonalEditor({ initial, language, modelCatalog, names, roleIds, names
   const [error, setError] = useState('');
   const [customSlug, setCustomSlug] = useState(false);
   const firstField = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => { firstField.current?.focus(); }, []);
+  useLayoutEffect(() => { if (!discard) firstField.current?.focus(); }, [discard]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(start);
   const normalizedName = draft.displayName.trim().normalize('NFC');
   const validName = !namesAvailable || normalizedName && draft.displayName.length <= 80 && normalizedName.length <= 80
@@ -101,7 +101,7 @@ function PersonalEditor({ initial, language, modelCatalog, names, roleIds, names
   const set = (patch: Partial<Editor>) => { setDraft(current => ({ ...current, ...patch })); setError(''); };
   function cancel() {
     if (busy) return;
-    if (discard) { setDiscard(false); requestAnimationFrame(() => firstField.current?.focus()); }
+    if (discard) setDiscard(false);
     else if (dirty) setDiscard(true);
     else onClose();
   }

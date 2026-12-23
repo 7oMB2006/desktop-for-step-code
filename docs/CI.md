@@ -53,6 +53,25 @@ tree cancellation. Run them locally without installing Desktop dependencies:
 node --test --test-concurrency=1 scripts/ci-*.test.mjs scripts/windows-ci-summary.test.mjs
 ```
 
+## Shadow Planning
+
+`scripts/ci-shadow.mjs` runs after normal classification and writes a non-gating
+summary for every pull request. It does not skip, cancel or satisfy any required
+job, and `CI result` continues to require the existing documentation route or
+all three Windows groups. The first observer only recognizes a registered Git
+workflow closure (worktree/session selectors, Git workbench and their recovery
+checks); shared entry points, CI/dependency changes, release signals and unknown
+paths fall back to a full-integration recommendation. The proposed check list
+is evidence for a later experiment, not a coverage claim.
+
+The summary records the policy version, complete merge-base paths, reason,
+proposed checks and the unchanged required gate. A future change may promote a
+closure only after independent forward samples show no unexplained misses and
+measurable wall-clock and runner-minute savings. Release-level pull requests
+remain full integration. Any promoted rule must keep a fast full-integration
+fallback and bind its execution receipt to the current merge SHA and policy
+version.
+
 ## Documentation Scope and Evidence
 
 Classification uses the complete PR merge-base diff, including both sides of

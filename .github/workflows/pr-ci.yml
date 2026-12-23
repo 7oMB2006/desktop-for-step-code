@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs-only: ${{ steps.classify.outputs.docs-only }}
+      shadow-route: ${{ steps.shadow.outputs.shadow-route }}
+      shadow-policy: ${{ steps.shadow.outputs.shadow-policy }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,6 +35,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/ci-policy.mjs classify
+      - name: Generate non-gating shadow plan
+        id: shadow
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SHADOW_RELEASE: ${{ startsWith(github.event.pull_request.title, 'release') || contains(github.event.pull_request.labels.*.name, 'release') }}
+        run: node scripts/ci-shadow.mjs plan
 
   documentation:
     name: Documentation checks

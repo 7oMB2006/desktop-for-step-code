@@ -1,6 +1,33 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { changedPaths, checkConclusion, docsOnly, githubMarketplaceChanged, isDocumentation, sharedChecksComplete, sharedWindowsStages } from './ci-policy.mjs';
+import { planShadow } from './ci-shadow.mjs';
+
+test('shadow planner proposes the registered Git closure without changing the gate', () => {
+  const plan = planShadow([
+    'Desktop/electron/task-workspaces.ts',
+    'Desktop/src/ComposerWorkspace.tsx',
+    'Desktop/scripts/verify-draft-worktrees.mjs',
+  ]);
+  assert.equal(plan.route, 'git-workflow-candidate');
+  assert.equal(plan.confidence, 'candidate');
+  assert.deepEqual(plan.proposedChecks.slice(0, 2), ['verify-git-workbench.mjs', 'verify-task-workspaces.mjs']);
+  assert.equal(plan.gateChanged, false);
+  assert.equal(plan.actualGate, 'full-integration');
+});
+
+test('shadow planner falls back for shared and unknown paths', () => {
+  const plan = planShadow(['Desktop/src/main.tsx', 'Desktop/electron/unknown-feature.ts']);
+  assert.equal(plan.route, 'full');
+  assert.equal(plan.confidence, 'unknown');
+  assert.deepEqual(plan.proposedChecks, []);
+});
+
+test('release signal always remains full integration', () => {
+  const plan = planShadow(['Desktop/src/ComposerWorkspace.tsx'], { release: true });
+  assert.equal(plan.route, 'full');
+  assert.ok(plan.reasons.includes('release-signal'));
+});
 
 test('only explicitly scoped documentation skips integration', () => {
   for (const path of ['README.md', 'TODO.md', 'docs/PLUGIN_AUTHORING.md', 'docs/THEME_PACKS.md', 'docs/MACOS.md',

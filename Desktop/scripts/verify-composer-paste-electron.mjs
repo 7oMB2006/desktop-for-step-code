@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { _electron as electron } from 'playwright';
 import { launchDesktopAcceptance } from './desktop-acceptance.mjs';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
-import { submitColdSessionFixture, submitSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { isSessionFixtureReminder, submitColdSessionFixture, submitSessionFixture, waitForNewSessionButton, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 import { mkdtemp } from './test-profile.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'dfsc-composer-paste-')));
@@ -41,8 +41,7 @@ const server = createServer(async (request, response) => {
     let raw = '';
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
-    const prompt = text(body.messages.findLast(value => value.role === 'user'
-      && !text(value).startsWith('<system-reminder>\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.')));
+    const prompt = text(body.messages.findLast(value => value.role === 'user' && !isSessionFixtureReminder(text(value))));
     const last = body.messages.at(-1);
     const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({
       id: 'composer-paste-fixture', object: 'chat.completion.chunk', created: 1, model: body.model,

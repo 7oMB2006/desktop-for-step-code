@@ -9,7 +9,7 @@ import { _electron as electron } from 'playwright';
 import { closeDesktopFixtureAndWait } from './close-desktop-fixture.mjs';
 import { settleLayout } from './settle-layout.mjs';
 import { verifyTooltipLayer } from './tooltip-layer-probe.mjs';
-import { waitForSessionFixtureSnapshot } from './session-fixture.mjs';
+import { isSessionFixtureReminder, waitForSessionFixtureSnapshot } from './session-fixture.mjs';
 
 const profile = await realpath(await mkdtemp(join(tmpdir(), 'desktop-mini-chat-')));
 const root = join(profile, 'step-runtime'), workspace = join(profile, 'project');
@@ -885,7 +885,7 @@ try {
   await mini.waitForFunction(async () => !(await window.desktop.snapshot()).state.isStreaming);
   assert.equal(requests.length, beforeProviderRequests + 1, 'The refreshed draft submits exactly one request');
   const providerUserMessages = requests.at(-1).messages.filter(message => message.role === 'user'
-    && !textOf(message.content).startsWith('<system-reminder>\nCurrent runtime context. This snapshot supersedes earlier runtime-context snapshots.'));
+    && !isSessionFixtureReminder(textOf(message.content)));
   assert.deepEqual(providerUserMessages.map(message => textOf(message.content)), [providerPrompt],
     'The submitted prompt contains no previous draft text');
   await main.evaluate(() => window.desktop.preferences({ theme: 'light', language: 'en' }));
